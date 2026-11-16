@@ -145,3 +145,6 @@ file through `--target-config`. To select another compatible target, configure
 both repositories with the same `-DFTLPU_HARDWARE_CONFIG=E:/path/to/target.json`.
 See the [JSON hardware configuration guide](../FTLPU-CMODEL/docs/hardware_configuration.zh-CN.md)
 for the schema, field derivations, commands, and validation constraints.
+
+For resizing the MEM/SR topology and validating a matching compiler/runtime
+build, see [MEM slice configuration and acceptance](docs/mem_slice_configuration.zh-CN.md).

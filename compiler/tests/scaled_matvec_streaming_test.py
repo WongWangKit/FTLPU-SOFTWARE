@@ -176,16 +176,36 @@ def audit_streaming(out):
                 segment=32 if node['readout_enabled'] else vd
                 pair_count=node['rank_one_update']['saved_input_bytes']//2
                 broadcast_cost=(vd//32)*80*pair_count+64
-                queues={}
+                # Identify the allocated correction tables by the SXM output
+                # streams actually written during the rank-one update. Their
+                # slice IDs and row bases are target-dependent workspace.
+                broadcast_streams=set()
+                transfers=[]
                 for line in lines:
-                    if 'ftlpu.schedule.mem_transfer' not in line:continue
                     fields={k:int(v) for k,v in re.findall(r'(\w+) = (-?\d+) : i64',line)}
-                    if not start<=fields.get('cycle',-1)<native['nominal_end'] or fields.get('slice') not in ((48,49,50,51) if node['rank_one_update']['saved_input_bytes']==4 else (50,51)):continue
-                    table_count=fields.get('repeat_count',1); address=fields['address']
-                    assert 0<=address and address+(table_count-1)*fields.get('address_stride',1)<vd
+                    if not start<=fields.get('cycle',-1)<native['nominal_end']:continue
+                    if 'ftlpu.schedule.sxm' in line and 'opcode = "transpose"' in line:
+                        streams=re.search(r'destination_streams = \[([^\]]+)\]',line)
+                        assert streams,line
+                        broadcast_streams.update(int(x) for x in re.findall(r'\d+',streams[1]))
+                    if 'ftlpu.schedule.mem_transfer' in line:transfers.append((fields,line))
+                table_queues={(f['hemisphere'],f['slice'],f['bank'])
+                    for f,l in transfers if 'opcode = "write"' in l
+                    and f['packed_stream'] in broadcast_streams}
+                assert table_queues and broadcast_streams
+                bases={q:min(f['address'] for f,l in transfers
+                    if (f['hemisphere'],f['slice'],f['bank'])==q and 'opcode = "write"' in l
+                    and f['packed_stream'] in broadcast_streams) for q in table_queues}
+                queues={}
+                for fields,line in transfers:
                     queue=(fields['hemisphere'],fields['slice'],fields['bank'])
+                    if queue not in table_queues:continue
+                    table_count=fields.get('repeat_count',1); address=fields['address']
+                    assert bases[queue]<=address and address+(table_count-1)*fields.get('address_stride',1)<bases[queue]+vd
                     queues.setdefault(queue,[]).append((fields['cycle'],fields['cycle']+table_count, 'opcode = "write"' in line))
                 assert {q[2] for q in queues}==({0,1} if heads>1 else {1})
+                assert all(len({q[1] for q in queues if q[0]==side and q[2]==bank})==2*pair_count
+                    for side in (0,1) for bank in {q[2] for q in queues})
                 for domains in queues.values():
                     domains.sort()
                     assert all(a[1]<=b[0] for a,b in zip(domains,domains[1:])),domains
@@ -202,6 +222,7 @@ def audit_streaming(out):
                     for h in range(1,heads):
                         assert int(transposes[h*(vd//32)*pair_count]['start'])==int(active[(h-1)*blocks]['start'])
                 node['rank_one_update'].update(runtime_multiply_issue_range=[int(active[0]['start']),int(active[-1]['end'])],
+                    broadcast_table_queues=[dict(hemisphere=q[0],slice=q[1],bank=q[2],base_row=bases[q]) for q in sorted(queues)],
                     runtime_vector_updates=sum(int(r['end'])-int(r['start']) for r in active),
                     runtime_segments=len(active),segment_boundary_cycles=2,
                     broadcast_banks=[1,0],broadcast_rows_per_bank=vd,
@@ -226,6 +247,7 @@ def main():
     p.add_argument('--with-update',action='store_true')
     p.add_argument('--with-readout',action='store_true')
     p.add_argument('--retain-input',action='store_true',help='Keep an original matrix snapshot live after the update')
+    p.add_argument('--full-fp32-ingress',action='store_true',help='Preserve all FP32 state/scale/value bits at VXM ingress; MXM still consumes the BF16 high pair')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     if a.with_readout:a.with_update=True
     if a.with_update:a.with_correction=True
@@ -239,7 +261,9 @@ def main():
     scale=np.array([[.125,.25,.375,.8125]],dtype='f4')
     key=bf16(rng.normal(0,.2,(heads,kd)).astype('f4'))
     query=bf16(rng.normal(0,.2,(heads,kd)).astype('f4'))
-    value=bf16(rng.normal(0,.2,(heads,vd)).astype('f4'))
+    value=rng.normal(0,.2,(heads,vd)).astype('f4')
+    if not a.full_fp32_ingress:value=bf16(value)
+    value_dtype='f32' if a.full_fp32_ingress else 'bf16'
     coefficient=np.array([[.0625,.875,.1875,.6875]],dtype='f4')
     g=LogicalGraph()
     mt,dt,kt,pt=(g.type(s,t) for s,t in [(matrix.shape,'f32'),(scale.shape,'f32'),(key.shape,'bf16'),((heads,vd),'f32')])
@@ -250,12 +274,12 @@ def main():
     inputs=[(matrix,'f32'),(scale,'f32'),(key,'bf16')]
     outputs=[(matrix.shape,'f32'),((heads,vd),'f32')]
     if a.with_correction:
-        vt=g.type(value.shape,'bf16')
+        vt=g.type(value.shape,value_dtype)
         src=f'''module {{ func.func @stage(%s: {mt}, %d: {dt}, %k: {kt}, %v: {vt}, %b: {dt}) -> ({mt}, {pt}, {pt}) {{
           %s1, %p, %delta = ftlpu.kernel.scaled_matvec %s, %d, %k epilogue(%v, %b) {{group_offset = 2 : i64}} : ({mt}, {dt}, {kt}, {vt}, {dt}) -> ({mt}, {pt}, {pt})
           return %s1, %p, %delta : {mt}, {pt}, {pt}
         }} }}'''
-        inputs += [(value,'bf16'),(coefficient,'f32')]
+        inputs += [(value,value_dtype),(coefficient,'f32')]
         outputs += [((heads,vd),'f32')]
         if a.with_update:
             src=src.replace('-> ('+mt+', '+pt+', '+pt+')','-> ('+mt+', '+pt+', '+pt+', '+mt+')').replace('%s1, %p, %delta =','%s1, %p, %delta, %updated =').replace('return %s1, %p, %delta : '+mt+', '+pt+', '+pt,'return %s1, %p, %delta, %updated : '+mt+', '+pt+', '+pt+', '+mt)
@@ -272,7 +296,8 @@ def main():
         values += g.run('matrix_reuse',snapshot,inputs[:3],outputs[:2])
     graph=g.write(out/'logical',values);kernel=out/'kernel.mlir';binary=out/'program.ftlpu'
     run([exe('compiler','ftlpu-graph-compile'),'--input',graph,'--output',kernel,'--emit-kernel','--target-config',a.target_config.resolve()],out/'import.log')
-    kernel.write_text(kernel.read_text().replace('module {','module attributes {ftlpu.sxm_wide = true, ftlpu.vector_bf16_spill = true, ftlpu.common_barrier_protocol = true} {',1))
+    precision_policy=', ftlpu.vector_fp32_ingress = true' if a.full_fp32_ingress else ''
+    kernel.write_text(kernel.read_text().replace('module {','module attributes {ftlpu.sxm_wide = true, ftlpu.vector_bf16_spill = true, ftlpu.common_barrier_protocol = true'+precision_policy+'} {',1))
     run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config.resolve(),'--icu-compression','raw-macro','--mxm-execution','ws'],out/'compile.log')
     os.environ['FTLPU_FILE_RUNNER_MODEL_SESSION']='1'
     os.environ['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE']='wide'
@@ -280,16 +305,17 @@ def main():
     saved=np.fromfile(out/'actual.0.bin','<f4').reshape(heads,vd,kd)
     actual=np.fromfile(out/'actual.1.bin','<f4').reshape(heads,vd)
     truncate=lambda x:(np.asarray(x,dtype='f4').view('u4') & np.uint32(0xffff0000)).view('f4')
-    expected=truncate(matrix).reshape(heads,vd,kd)*truncate(scale[:,2:2+heads]).reshape(heads,1,1)
+    ingress=lambda x:np.asarray(x,dtype='f4') if a.full_fp32_ingress else truncate(x)
+    expected=ingress(matrix).reshape(heads,vd,kd)*ingress(scale[:,2:2+heads]).reshape(heads,1,1)
     product=np.einsum('hvk,hk->hv',truncate(expected),key)
     metrics=dict(scaled=compare(saved,expected),product=compare(actual,product))
     if a.with_correction:
         delta=np.fromfile(out/'actual.2.bin','<f4').reshape(heads,vd)
-        ref=(value-truncate(actual))*truncate(coefficient[:,2:2+heads]).reshape(heads,1)
+        ref=(value-ingress(actual))*ingress(coefficient[:,2:2+heads]).reshape(heads,1)
         metrics['correction']=compare(delta,ref)
         if a.with_update:
             updated=np.fromfile(out/'actual.3.bin','<f4').reshape(heads,vd,kd)
-            ref=truncate(saved)+truncate(delta)[:,:,None]*key[:,None,:]
+            ref=ingress(saved)+ingress(delta)[:,:,None]*key[:,None,:]
             metrics['updated']=compare(updated,ref)
             if a.with_readout:
                 y=np.fromfile(out/'actual.4.bin','<f4').reshape(heads,vd)
@@ -298,6 +324,7 @@ def main():
         snapshot=np.fromfile(out/f'actual.{len(outputs)}.bin','<f4').reshape(matrix.shape)
         metrics['retained_input']=compare(snapshot,expected.reshape(matrix.shape))
     result=dict(status='passed' if all(m['nrmse']<.001 for m in metrics.values()) else 'failed',metrics=metrics,
+                fp32_ingress=a.full_fp32_ingress,
                 streaming=audit_streaming(out))
     (out/'summary.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2))
     assert result['status']=='passed'

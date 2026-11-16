@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check native L2 feedback semantics and the shared RMSNorm path on ICU/FU."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,29 @@ def main():
     for name in ('compile', 'runner', 'target-config', 'output-dir'):
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument("--native-only", action="store_true", help="Test normalization without the convolution producer")
+    p.add_argument('--sxm-architecture', choices=('wide', 'legacy'), default='legacy')
     a = p.parse_args()
+    wide = a.sxm_architecture == 'wide'
+    compiler_options = ['--icu-compression', 'raw-macro'] + (
+        ['--sxm-architecture', 'wide', '--common-barrier'] if wide else [])
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith('FTLPU_'):
+            env.pop(key)
+    env['FTLPU_FILE_RUNNER_MODEL_SESSION'] = '1'
+    if wide:
+        env['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE'] = 'wide'
+    def record_runtime(out, prefix):
+        exporter = a.runner.resolve().with_name('ftlpu_icu_program_export.exe' if sys.platform == 'win32' else 'ftlpu_icu_program_export')
+        with (out / 'export.log').open('w') as log:
+            subprocess.run([str(exporter), str(out / f'{prefix}.runtime.ftlpu'),
+                            str(out / 'runtime_icu_programs'), '--pre-execution-dir',
+                            str(out / f'{prefix}.pre_execution'), '--compute-imem-segments'],
+                           env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        signatures = {label: hashlib.sha256(path.read_bytes()).hexdigest() for label, path in
+                      dict(compiler=a.compile, runner=a.runner, target=a.target_config,
+                           program=out/'norm.ftlpu').items()}
+        (out/'sha256.json').write_text(json.dumps(signatures, indent=2)+'\n')
     results = []
     # Ones distinguish sum from mean; tiny inputs test the unscaled epsilon.
     # Non-power-of-two scale must remain an FP32 immediate, not BF16 gamma.
@@ -43,7 +66,7 @@ def main():
         binary = out / 'norm.ftlpu'
         subprocess.run([str(a.compile.resolve()), '--input', str(kernel),
                         '--input-stage', 'kernel', '--output', str(binary),
-                        '--target-config', str(a.target_config.resolve())], check=True)
+                        '--target-config', str(a.target_config.resolve()), *compiler_options], check=True)
         inputs = [x] if kind == 'l2' else [x, gamma]
         paths = []
         for i, v in enumerate(inputs):
@@ -52,14 +75,11 @@ def main():
             paths.append(str(path))
         listing = out / 'inputs.txt'
         listing.write_text('\n'.join(paths) + '\n', encoding='utf-8')
-        env = os.environ.copy()
-        env['FTLPU_FILE_RUNNER_MODEL_SESSION'] = '1'
-        for key in ('FTLPU_SESSION_LINK_ONLY', 'FTLPU_SESSION_STOP_CYCLE'):
-            env.pop(key, None)
         with (out / 'execution.log').open('w', encoding='utf-8') as log:
             subprocess.run([str(a.runner.resolve()), str(binary), str(listing),
                             str(out / 'norm'), str(out / 'runtime.pipeline.csv')],
                            env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        record_runtime(out, 'norm')
         actual = (np.fromfile(out / 'norm.0.bin', '<u2').astype(np.uint32) << 16).view(np.float32).reshape(x.shape)
         sq = x.astype(np.float64)**2
         expected = x / np.sqrt((sq.sum(axis=1, keepdims=True) if kind == 'l2'
@@ -94,10 +114,12 @@ def main():
                         '--emit-kernel', '--target-config', str(a.target_config.resolve())], check=True)
         subprocess.run([str(a.compile.resolve()), '--input', str(kernel), '--input-stage', 'kernel',
                         '--output', str(binary), '--target-config', str(a.target_config.resolve()),
-                        '--icu-compression', 'raw-macro'], check=True)
+                        *compiler_options], check=True)
         with (out / 'execution.log').open('w') as log:
-            subprocess.run([str(a.runner.resolve()), str(binary), str(out / 'inputs.txt'), str(out / 'norm')],
+            subprocess.run([str(a.runner.resolve()), str(binary), str(out / 'inputs.txt'), str(out / 'norm'),
+                            str(out / 'runtime.pipeline.csv')],
                            env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        record_runtime(out, 'norm')
         actual = (np.fromfile(out / 'norm.0.bin', '<u2').astype('u4') << 16).view('f4').reshape(x.shape)
         sq = x.astype('f8') ** 2
         expected = x / np.sqrt((sq.mean(axis=1, keepdims=True) if kind == 'rms'
@@ -127,14 +149,26 @@ def main():
         kernel.write_text(kernel.read_text().replace('module {',
             'module attributes {ftlpu.common_barrier_protocol = true} {', 1))
         subprocess.run([str(a.compile.resolve()), '--input', str(kernel), '--input-stage', 'kernel',
-                        '--output', str(binary), '--target-config', str(a.target_config.resolve())], check=True)
+                        '--output', str(binary), '--target-config', str(a.target_config.resolve()),
+                        *compiler_options], check=True)
         schedule = (out / 'decoder_layer.schedule.mlir').read_text(encoding='utf-8')
-        if 'l2norm.transpose_native_group' not in schedule:
+        if ('l2norm.direct_planar_ingress' if wide else 'l2norm.transpose_native_group') not in schedule:
             raise AssertionError('grouped input unexpectedly used the generic materialization path')
+        if wide:
+            plan = json.loads((out/'graph_plan.json').read_text())
+            for node in plan['nodes']:
+                for placement in [*node.get('direct_output_layouts', []),
+                                  *node.get('retained_output_layouts', []),
+                                  *node.get('temporary_workspaces', [])]:
+                    if isinstance(placement, dict) and 'distributed_16' in placement.get('kind', ''):
+                        raise AssertionError(f'wide normalization retained distributed scratch: {node["name"]}')
+            if 'fp16_mxm_distributed_16' in schedule or 'fp16_vxm_distributed_16' in schedule:
+                raise AssertionError('wide normalization schedule uses distributed16')
         with (out / 'execution.log').open('w', encoding='utf-8') as log:
             subprocess.run([str(a.runner.resolve()), str(binary), str(out / 'inputs.txt'),
                             str(out / 'norm'), str(out / 'runtime.pipeline.csv')],
                            env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        record_runtime(out, 'norm')
         actual = (np.fromfile(out / 'norm.0.bin', '<u2').astype(np.uint32) << 16).view(np.float32).reshape(-1, width)
         expected, _ = causal_depthwise_conv1d(x, w, np.zeros_like(w))
         expected = expected.reshape(-1, width).astype(np.float64)

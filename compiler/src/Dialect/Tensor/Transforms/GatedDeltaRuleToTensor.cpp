@@ -1,4 +1,5 @@
 #include "KernelToTensorLowering.hpp"
+#include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
 
 namespace ftlpu::compiler::tensor_lowering {
 namespace {
@@ -159,11 +160,14 @@ mlir::LogicalResult lower_gated_delta_rule(kernel::GatedDeltaRuleOp op,
         scratch.clear();
         // The native node owns bank 0 while running. Live graph edges are
         // allocated in bank 1 and copied at this explicit operator boundary.
-        for(int64_t pair=0;pair<52;pair+=2){
-            // Pair 50 retains transposed State at rows 5000..5511 while
-            // other native stages use the lower coefficient/copy workspace.
-            const int64_t rows=pair==50?6144:4096;
-            auto p=scratchPlan({pair,pair+1},"fp16_pair_planar","both",rows*64,rows,PlacementKind::Result);
+        std::string unavailable;
+        auto nativeTarget=target::LPUTargetModel::from_operation(op.getOperation());
+        if(mlir::failed(nativeTarget))return op.emitError("invalid native GDN target");
+        if(!analysis::native_gdn_workspace_fits(*nativeTarget,unavailable))
+            return op.emitError("native GDN workspace unavailable: ") << unavailable;
+        for(const auto &request:analysis::native_gdn_workspace()){
+            const int64_t rows=request.rows;
+            auto p=scratchPlan(request.slices,"fp16_pair_planar","both",rows*64,rows,PlacementKind::Result);
             if(mlir::failed(p))return op.emitError("cannot reserve native GDN arena");
             scratch.push_back(*p);
         }

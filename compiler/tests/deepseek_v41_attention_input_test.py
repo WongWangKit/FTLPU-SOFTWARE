@@ -15,7 +15,7 @@ import sys
 import numpy as np
 from deepseek_v41_swa_test import Model
 from deepseek_v41_qkv_norm_test import run, trace_times, bf16_input
-from deepseek_v41_qkv_reference import REVISION, tensor, project_bf16_activation, rope
+from deepseek_v41_qkv_reference import REVISION, tensor, project_bf16_activation, project_grouped_bf16_activation, rope
 from import_hf_decoder_layer import bf16, bf16_bits, read_bf16
 from deepseek_v41_native_rope_test import validate_rotary_pipeline
 from deepseek_v41_swa_core_test import reference as swa_reference
@@ -79,9 +79,12 @@ def main():
     p.add_argument('--with-qb-rope',action='store_true',help='Also append Q_B and Q/KV partial RoPE; implies --with-qkv-norm')
     p.add_argument('--rope-tile-overlap',action='store_true',help='Overlap the wide SXM tiles with the VXM RoPE computation')
     p.add_argument('--with-swa-core',action='store_true',help='Append shared planar causal SWA with sink; stops before inverse RoPE')
+    p.add_argument('--with-inverse-rope',action='store_true',help='Append context inverse RoPE; implies --with-swa-core, stops before output projection')
+    p.add_argument('--with-o-a',action='store_true',help='Append grouped output projection O_A; implies --with-inverse-rope, stops before O_B')
+    p.add_argument('--with-o-b',action='store_true',help='Append O_B to complete the attention output; excludes mHC and FFN')
     p.add_argument('--swa-package',type=Path,help='Imported layer-0 sink provenance and weights')
     p.add_argument('--allow-layout-copies',action='store_true',help='Record the unoptimized layout baseline; numerical limits stay unchanged')
-    a=p.parse_args();a.with_qb_rope|=a.with_swa_core;a.with_qkv_norm|=a.with_qb_rope
+    a=p.parse_args();a.with_o_a|=a.with_o_b;a.with_inverse_rope|=a.with_o_a;a.with_swa_core|=a.with_inverse_rope;a.with_qb_rope|=a.with_swa_core;a.with_qkv_norm|=a.with_qb_rope
     out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     previous=json.loads((out/'summary.json').read_text()) if a.validate_existing else None
     pkg=a.package.resolve();norm_pkg=a.norm_package.resolve()
@@ -142,6 +145,25 @@ def main():
             'attention_sinks=array<f32:'+','.join(f'{v:.9e}' for v in sinks)+'>')
         outputs.append(model.reshape('swa_context',context,(32,32768)))
         gold.append(swa_reference(gold[6].reshape(32,64,512),gold[7],sinks).reshape(32,32768))
+    if a.with_inverse_rope:
+        rotated=model.rotary('context_inverse_rope',model.reshape('context_heads',context,(32,64,512)),64,True)
+        outputs.append(model.reshape('context_inverse_rope_out',rotated,(32,32768)))
+        gold.append(rope(gold[8].reshape(32,64,512),64,10000,inverse=True).reshape(32,32768))
+    if a.with_o_a:
+        assert config['o_groups']==8 and config['o_lora_rank']==1024
+        w=tensor(a.swa_package/'weights',sink_meta,'wo_a','F8_E4M3',(8192,4096))
+        ws=tensor(a.swa_package/'weights',sink_meta,'wo_a_scale','F8_E8M0',(256,128))
+        oa_weights=(w,ws)
+        model.input('wo_a',w,'f8E4M3FN');model.input('wo_a_scale',ws,'f8E8M0FNU')
+        outputs.append(model.projection('o_a',outputs[9],'wo_a','wo_a_scale',32,8192,groups=8))
+        gold.append(project_grouped_bf16_activation(gold[9],w,ws,8))
+    if a.with_o_b:
+        w=tensor(a.swa_package/'weights',sink_meta,'wo_b','F8_E4M3',(5120,8192))
+        ws=tensor(a.swa_package/'weights',sink_meta,'wo_b_scale','F8_E8M0',(160,256))
+        ob_weights=(w,ws)
+        model.input('wo_b',w,'f8E4M3FN');model.input('wo_b_scale',ws,'f8E8M0FNU')
+        outputs.append(model.projection('o_b',outputs[10],'wo_b','wo_b_scale',32,5120))
+        gold.append(project_bf16_activation(gold[10],w,ws))
     model.write(outputs,rope_tile_overlap=a.rope_tile_overlap)
     for name,value in zip(outputs,gold):np.save(out/(name+'.expected.npy'),value)
     limit=dict(relative_l2=.01,cosine=.9999,projection_local_bf16_bit_mismatches=0,
@@ -149,9 +171,12 @@ def main():
     record=dict(status='preparing',scope='attention RMSNorm, Q_A/KV projections'
         +(' and Q_A/KV RMSNorm' if a.with_qkv_norm else '')
         +(', Q_B and Q/KV partial RoPE' if a.with_qb_rope else '')
-        +(', causal SWA core with sink' if a.with_swa_core else '')+' only; hc_pre fixture',
+        +(', causal SWA core with sink' if a.with_swa_core else '')
+        +(', context inverse RoPE' if a.with_inverse_rope else '')
+        +(', grouped output projection O_A' if a.with_o_a else '')
+        +(', output projection O_B' if a.with_o_b else '')+' only; hc_pre fixture',
         batch=1,sequence=32,input_shape=list(x.shape),outputs={n:list(v.shape) for n,v in zip(outputs,gold)},
-        diagnostic_outputs=outputs[:8] if a.with_swa_core else outputs[:6] if a.with_qb_rope else outputs[:3] if a.with_qkv_norm else [y],
+        diagnostic_outputs=outputs[:11] if a.with_o_b else outputs[:10] if a.with_o_a else outputs[:9] if a.with_inverse_rope else outputs[:8] if a.with_swa_core else outputs[:6] if a.with_qb_rope else outputs[:3] if a.with_qkv_norm else [y],
         persistent_state=None,revision=REVISION,raw_macro=True,rope_tile_overlap=a.rope_tile_overlap,
         allow_layout_copies=a.allow_layout_copies,
         precision='BF16 X/gamma/normalized/output; original E4M3FN weights + E8M0 block32 scales '
@@ -167,7 +192,16 @@ def main():
                            rotary_offset=448,theta=10000,positions=[0,31],yarn=False)
     if a.with_swa_core:
         record['swa']=dict(query_heads=64,kv_heads=1,head_dim=512,window=128,query_position=0,
-            sink_sha256=digest(sink_file),cache_writeback=False,inverse_rope=False,output_projection=False)
+            sink_sha256=digest(sink_file),cache_writeback=False,inverse_rope=a.with_inverse_rope,output_projection=False)
+    if a.with_o_a:
+        record['o_a']=dict(groups=8,input_shape=[32,32768],output_shape=[32,8192],
+            per_group_k=4096,per_group_n=1024,output_projection_o_b=False)
+        record['weight_sha256'].update({role:sink_meta['tensors'][role]['sha256'] for role in ('wo_a','wo_a_scale')})
+    if a.with_o_b:
+        record['swa']['output_projection']=True
+        record['o_a']['output_projection_o_b']=True
+        record['o_b']=dict(input_shape=[32,8192],output_shape=[32,5120])
+        record['weight_sha256'].update({role:sink_meta['tensors'][role]['sha256'] for role in ('wo_b','wo_b_scale')})
     if previous:
         record['validation_command']=record['command'];record['command']=previous['command']
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
@@ -190,6 +224,40 @@ def main():
             roles[name]=dict(pages=len(tasks),full_k=hidden,columns=width,
                             input_reused=[n.get('projection_input_reused') for n in nodes])
         assert not any('.qdq' in n['name'] for n in plan['nodes'])
+        if a.with_o_a:
+            pages=[n for n in plan['nodes'] if n['name'].startswith('o_a.group')]
+            tasks=[t for n in pages for t in n.get('native_projections',[])]
+            assert tasks and sum(t['n'] for t in tasks)==8192
+            assert all(t['kind']=='linear' and t['m']==32 and t['k']==4096 and
+                t['rhs_scale_block_count']==t['n']//32*128 for t in tasks)
+            native=[p for n in pages for p in n.get('access_plans',[])
+                    if p.get('strategy')=='projection_native_addresses']
+            assert len(native)==len(pages) and sum(p['copied_vectors'] for p in native)==32768
+            assert sum(not p['replica_reused'] for p in native)==8
+            oa_copies=[c for c in plan['linker_mem_transports'] if c['phase'].startswith('o_a.')]
+            assert oa_copies and all(c['reason']=='projection_remote_replication' and not c['local_tap'] for c in oa_copies)
+            assert sum(c['vectors'] for c in oa_copies)==32768
+            roles['o_a']=dict(groups=8,pages=len(tasks),full_k=4096,columns=8192,
+                native_input_access=native,remote_replication_bytes=32768*64)
+        if a.with_o_b:
+            pages=[n for n in plan['nodes'] if n['name'].startswith('o_b.')]
+            tasks=[t for n in pages for t in n.get('native_projections',[])]
+            assert tasks and sum(t['n'] for t in tasks)==5120
+            assert all(t['kind']=='linear' and t['m']==32 and t['k']==8192 and
+                t['rhs_scale_block_count']==t['n']//32*256 for t in tasks)
+            native=[p for n in pages for p in n.get('access_plans',[])
+                    if p.get('strategy')=='projection_native_addresses']
+            if native:
+                assert len(native)==len(pages)
+                assert native[0]['copied_vectors']==8192 and native[0]['direct_vectors']==8192
+                assert all(p['replica_reused'] and p['copied_vectors']==0 for p in native[1:])
+                copies=[c for c in plan['linker_mem_transports'] if c['phase'].startswith('o_b.')]
+                assert sum(c['vectors'] for c in copies)==8192
+                assert all(c['reason']=='projection_remote_replication' and not c['local_tap'] for c in copies)
+            else:
+                assert all(n['projection_input_reused'] for n in pages[1:])
+            roles['o_b']=dict(pages=len(tasks),full_k=8192,columns=5120,input_prepared_once=True,
+                native_input_access=native)
         if a.with_qb_rope:
             tasks=[t for n in plan['nodes'] if n['name'].startswith('q_b.') for t in n.get('native_projections',[])]
             assert tasks and sum(t['n'] for t in tasks)==32768
@@ -201,7 +269,7 @@ def main():
                 assert rotary and all(n.get('tile_pipeline') for n in rotary)
                 record['pipeline_structure']=validate_rotary_pipeline(plan,True)
             if not a.allow_layout_copies:
-                assert rotary and sum(n['transpose_input_vectors'] for n in rotary)==32*65*2
+                assert rotary and sum(n['transpose_input_vectors'] for n in rotary)==32*(65+64*int(a.with_inverse_rope))*2
                 assert all(n['intermediate_product_mem_writes']==0 for n in rotary)
                 assert not any('pair_rotation' in n['name'] for n in plan['nodes'])
             record['rotary_schedule']=dict(groups=rotary,cycles=sum(n['end']-n['start'] for n in rotary),
@@ -217,10 +285,9 @@ def main():
         if not a.allow_layout_copies:
             copies=plan.get('linker_mem_transports',[])
             if a.with_qb_rope:
-                # The new split-head context is packed only for the requested
-                # host diagnostic. Earlier Q/KV outputs remain direct exports.
                 exports=[c for c in copies if c['reason']=='graph_result_export']
-                assert not exports or (a.with_swa_core and all(c['phase']=='validation_export.8' for c in exports))
+                assert not exports, 'outputs must be gathered from native addresses'
+                assert not any(c['phase'].startswith('context_inverse_rope') for c in copies)
                 assert not any(c['phase'].startswith('q_b.') for c in copies)
             if a.with_qkv_norm:
                 # One inward read per native hemisphere, local tap + far write.
@@ -271,6 +338,16 @@ def main():
             measured['swa_context']['swa_local']=metrics(actual[8],local)
             assert measured['swa_context']['swa_local']['relative_l2']<limit['swa_local_relative_l2']
         record['metrics']=measured
+        if a.with_o_a:
+            local=project_grouped_bf16_activation(actual[9],*oa_weights,8)
+            measured['o_a']['projection_local_bf16_bit_mismatches']=int(np.count_nonzero(bf16_bits(local)!=bf16_bits(actual[10])))
+            measured['o_a']['projection_local_relative_l2']=metrics(actual[10],local)['relative_l2']
+            assert measured['o_a']['projection_local_bf16_bit_mismatches']==0
+        if a.with_o_b:
+            local=project_bf16_activation(actual[10],*ob_weights)
+            measured['o_b']['projection_local_bf16_bit_mismatches']=int(np.count_nonzero(bf16_bits(local)!=bf16_bits(actual[11])))
+            measured['o_b']['projection_local_relative_l2']=metrics(actual[11],local)['relative_l2']
+            assert measured['o_b']['projection_local_bf16_bit_mismatches']==0
         for i,(w,s) in enumerate(weights,1):
             local=project_bf16_activation(actual[0],w,s)
             measured[outputs[i]]['projection_local_bf16_bit_mismatches']=int(np.count_nonzero(
@@ -284,9 +361,11 @@ def main():
             local=project_bf16_activation(actual[3],*qb_weights)
             measured[outputs[5]]['projection_local_bf16_bit_mismatches']=int(np.count_nonzero(bf16_bits(local)!=bf16_bits(actual[5])))
             assert measured[outputs[5]]['projection_local_bf16_bit_mismatches']==0
-            for source,dest,heads in [(5,6,64),(4,7,1)]:
+            rotations=[(5,6,64,False),(4,7,1,False)]
+            if a.with_inverse_rope:rotations.append((8,9,64,True))
+            for source,dest,heads,inverse in rotations:
                 x=actual[source].reshape(32,heads,512);v=actual[dest].reshape(x.shape)
-                local=rope(x,64,10000)
+                local=rope(x,64,10000,inverse=inverse)
                 check=dict(full=metrics(v,local),rotary_tail=metrics(v[...,448:],local[...,448:]),
                     prefix_bit_mismatches=int(np.count_nonzero(bf16_bits(x[...,:448])!=bf16_bits(v[...,:448]))),
                     token0_bit_mismatches=int(np.count_nonzero(bf16_bits(x[0])!=bf16_bits(v[0]))))

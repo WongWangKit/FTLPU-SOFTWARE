@@ -236,19 +236,49 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
         for (const auto& piece : binding.pieces) {
             auto part = pack_binding_image(piece, data.subspan(offset, piece.byte_size), hardware);
             for (auto segment : part.segments) {
-                // Ambiguous physical aliases cannot describe independent pieces.
-                for (const auto& prior : result.segments)
-                    if (prior.hemisphere == segment.hemisphere && prior.slice == segment.slice &&
-                        std::uint64_t(prior.base_row) < std::uint64_t(segment.base_row) + segment.vector_count &&
-                        std::uint64_t(segment.base_row) < std::uint64_t(prior.base_row) + prior.vector_count)
-                        throw std::invalid_argument("overlapping native output pieces");
                 segment.byte_offset += result.data.size();
                 result.segments.push_back(segment);
             }
             result.data.insert(result.data.end(), part.data.begin(), part.data.end());
             offset += piece.byte_size;
         }
-        return result;
+        // Logical output order need not be DMA order. Adjacent physical rows
+        // from different token/head pieces share one C2C burst without an
+        // on-chip gather. Keep the binding pieces for logical unpacking, but
+        // canonicalize their address image before emitting hardware reads.
+        std::sort(result.segments.begin(), result.segments.end(),
+            [](const auto& a, const auto& b) {
+                return std::tie(a.hemisphere,a.slice,a.base_row)
+                    < std::tie(b.hemisphere,b.slice,b.base_row);
+            });
+        PackedWeightImage ordered;
+        ordered.data.reserve(result.data.size());
+        for (auto segment : result.segments) {
+            const auto bytes = std::uint64_t(segment.vector_count)*hardware.bytes_per_word;
+            if (segment.byte_offset > result.data.size() || bytes > result.data.size()-segment.byte_offset)
+                throw std::invalid_argument("native output segment exceeds its address image");
+            const auto offset = ordered.data.size();
+            ordered.data.insert(ordered.data.end(), result.data.begin()+segment.byte_offset,
+                result.data.begin()+segment.byte_offset+bytes);
+            bool merged = false;
+            if (!ordered.segments.empty()) {
+                auto& previous = ordered.segments.back();
+                if (previous.hemisphere == segment.hemisphere && previous.slice == segment.slice) {
+                    const auto end = std::uint64_t(previous.base_row)+previous.vector_count;
+                    if (segment.base_row < end)
+                        throw std::invalid_argument("overlapping native output pieces");
+                    if (segment.base_row == end) {
+                        previous.vector_count += segment.vector_count;
+                        merged = true;
+                    }
+                }
+            }
+            if (!merged) {
+                segment.byte_offset = offset;
+                ordered.segments.push_back(segment);
+            }
+        }
+        return ordered;
     }
     if(binding.layout == BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16) {
         auto physical=binding;

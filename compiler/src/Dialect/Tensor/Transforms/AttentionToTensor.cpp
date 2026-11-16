@@ -19,6 +19,14 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     mlir::IRRewriter& rewriter)
 {
     kernel::MatmulOp op = graph.output;
+    llvm::SmallVector<mlir::DictionaryAttr> retainedResiduals;
+    for (auto *user:op.getResult().getUsers()) {
+        auto add=llvm::dyn_cast<kernel::ElementwiseOp>(user);
+        if (!add || add.getKind()!="add") continue;
+        auto other=add.getLhs()==op.getResult()?add.getRhs():add.getLhs();
+        auto allocation=get_value_placement(other);
+        if (mlir::succeeded(allocation)) retainedResiduals.push_back(*allocation);
+    }
     const int64_t seq_len = graph.query.getM();
     const int64_t hidden = graph.query.getK();
     const int64_t query_heads = graph.query_rope.getHeads();
@@ -86,7 +94,11 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const mlir::Value key_norm_weight =
         graph.key_norm ? graph.key_norm.getWeight() : mlir::Value {};
     const bool has_qk_norm = query_norm_weight && key_norm_weight;
-    const bool has_qk_bias = query_bias || key_bias;
+    const auto qkNormModule=op->getParentOfType<mlir::ModuleOp>();
+    const auto wideSxm=qkNormModule?qkNormModule->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide"):mlir::BoolAttr{};
+    const bool planar_qk_norm=has_qk_norm && wideSxm && wideSxm.getValue()
+        && tile==32 && seq_len==tile && target.throughput().tile_rows==4
+        && target.memory().bytes_per_word==32 && target.throughput().lanes_per_tile==8;
     const bool has_attention_bias = query_bias || key_bias || value_bias;
     bool projection_rope_overlap = false;
     if (const auto module = op->getParentOfType<mlir::ModuleOp>())
@@ -134,23 +146,6 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         ? (weight_bank + 1) % target.memory().banks_per_slice : 0;
     const int64_t secondary_scratch_bank = paged_weights
         ? weight_bank : scratch_bank;
-    llvm::SmallVector<int64_t, 32> weight_slices;
-    if (native4) {
-        for (int64_t slice = 20; slice < 52; ++slice)
-            weight_slices.push_back(slice);
-    } else {
-        const auto selected = paged_weights
-            ? target.page_resident_attention_weight_slices()
-            : target.attention_weight_slices();
-        weight_slices.assign(selected.begin(), selected.end());
-    }
-    llvm::SmallVector<int64_t, 32> output_weight_slices;
-    if (native4 || paged_weights)
-        output_weight_slices = weight_slices;
-    else {
-        const auto selected = target.attention_output_weight_slices();
-        output_weight_slices.assign(selected.begin(), selected.end());
-    }
     const auto planar_activation_slices =
         target.attention_activation_slices();
     const auto activation_slices = planar_activation_slices;
@@ -172,7 +167,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const auto module = op->getParentOfType<mlir::ModuleOp>();
     const bool graph_weight_pages = module && module->hasAttr("ftlpu.runtime_weight_pages");
     const bool requires_weight_tiling = paged_weights
-        && (graph_weight_pages || std::max({q_weight_rows, k_weight_rows, v_weight_rows,
+        && (graph_weight_pages || target.paged_weight_storage_slices().size() == static_cast<size_t>(target.memory().w8a16_weight_slice_count) || std::max({q_weight_rows, k_weight_rows, v_weight_rows,
                 o_weight_rows}) > target.memory().sram_depth_rows
             || q_weight_rows + k_weight_rows + v_weight_rows
                     + o_weight_rows
@@ -190,6 +185,30 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         weight_tile_plan = std::move(*planned);
     }
     const bool tiled_weights = weight_tile_plan.has_value();
+    llvm::SmallVector<int64_t, 32> weight_slices;
+    if (native4) {
+        for (int64_t slice = 20; slice < 52; ++slice)
+            weight_slices.push_back(slice);
+    } else if (tiled_weights) {
+        // Page bank/group lifetimes own the weight pool. The non-tiled
+        // resident layout reserves a fourth plane after Gate/Up/Down, but
+        // that simultaneous residency is not required by a tiled program.
+        const auto& storage = weight_tile_plan->storage_slices;
+        weight_slices.assign(storage.begin(), storage.begin()
+            + weight_tile_plan->load_slice_count);
+    } else {
+        const auto selected = paged_weights
+            ? target.page_resident_attention_weight_slices()
+            : target.attention_weight_slices();
+        weight_slices.assign(selected.begin(), selected.end());
+    }
+    llvm::SmallVector<int64_t, 32> output_weight_slices;
+    if (native4 || paged_weights)
+        output_weight_slices = weight_slices;
+    else {
+        const auto selected = target.attention_output_weight_slices();
+        output_weight_slices.assign(selected.begin(), selected.end());
+    }
     const bool serial_attention_weight_pages = tiled_weights
         && weight_tile_plan->transfer_phase_count >= 4;
     const bool compact_rope_products =
@@ -213,7 +232,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // The overlapped schedule only retains one four-block projection wave.
     // Serial projection finishes every Q head before RoPE consumes any of
     // them, so each output block needs a distinct staging address.
-    const int64_t rope_staging_rows =
+    int64_t rope_staging_rows =
         (projection_rope_overlap ? 4
                                  : std::max(query_heads, kv_heads) * head_blocks)
         * seq_len;
@@ -244,13 +263,23 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // single logical token.  Scratch and initialized constants must begin
     // after that padded physical span, otherwise decode RoPE initialization
     // overwrites the still-live residual input.
-    const int64_t distributed_input_rows =
+    int64_t distributed_input_rows =
         ((seq_len + tile - 1) / tile) * (hidden / tile)
         * target.throughput().tile_rows;
+    // Legacy activation scratch shares the residual's slice groups. A
+    // planar residual has a longer physical row span than distributed16;
+    // preserve the real producer extent while allocating those buffers.
+    for (auto p:retainedResiduals)
+        distributed_input_rows=std::max(distributed_input_rows,
+            p.getAs<mlir::IntegerAttr>("base_row").getInt()
+            +p.getAs<mlir::IntegerAttr>("instruction_count").getInt());
     const int64_t output_activation_base = distributed_input_rows;
     // Serial matrix prefill can read token lanes directly from distributed
     // SRAM. Do not materialize a second full input in one planar MEM pair.
     auto inheritedInputPlacement = get_value_placement(graph.query.getLhs());
+    const bool planar_projection_input = mlir::succeeded(inheritedInputPlacement)
+        && inheritedInputPlacement->getAs<mlir::StringAttr>("kind").getValue()
+            == "fp16_pair_planar";
     const bool distributedInputAvailable = mlir::failed(inheritedInputPlacement)
         || inheritedInputPlacement->getAs<mlir::StringAttr>("kind").getValue()
             == "fp16_mxm_distributed_16";
@@ -321,11 +350,8 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             && probability_diagonal_base + probability_diagonal_rows > gamma.base_row)
             probability_diagonal_base = gamma.base_row - probability_diagonal_rows;
     }
-    const int64_t projection_bias_base =
+    int64_t projection_bias_base =
         context_base - projection_bias_total_rows;
-    const int64_t query_bias_base = projection_bias_base;
-    const int64_t key_bias_base = query_bias_base + query_bias_rows;
-    const int64_t value_bias_base = key_bias_base + key_bias_rows;
     const int64_t qk_norm_gamma_base =
         input_staging_base - 2 * head_dim;
     const auto query_gamma = gamma_placements.find(query_norm_weight);
@@ -357,7 +383,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const int64_t rope_mirror_base = decode
         ? std::max(rope_product_base + rope_product_rows,
             2 * distributed_input_rows)
-        : rope_product_base + rope_product_rows;
+        : std::max(rope_product_base + rope_product_rows,distributed_input_rows);
     const int64_t rope_staging_mirror_base = rope_mirror_base + rope_rows;
     // The function input remains live until the attention residual add. Keep
     // Q/V and score scratch above its distributed16 rows. The RoPE table and
@@ -386,7 +412,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const int64_t key_product_rows = compact_rope_products
         ? (direct_rope_streaming ? 1 : kv_heads * (head_blocks / 2) * 2 * seq_len)
         : rope_product_rows;
-    const int64_t rope_table_base = decode
+    int64_t rope_table_base = decode
         ? query_base
         : compact_prefill_sram
         ? rope_product_base + rope_product_rows
@@ -396,6 +422,16 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // remain live for QK and can occupy either scratch bank by rotary half.
     const int64_t rope_staging_base = projection_rope_overlap
         ? distributed_input_rows : query_base + query_rows;
+    // Each slice receives only tile_rows words for a complete token tile.
+    // Pack those physical rows under capacity pressure instead of keeping
+    // the historic seq_len-sized holes between adjacent output blocks.
+    const bool compact_rope_staging = !decode && !projection_rope_overlap
+        && seq_len==tile && target.throughput().mxms_per_hemisphere==1
+        && rope_staging_base+rope_staging_rows>target.memory().words_per_bank;
+    const int64_t rope_staging_head_stride=compact_rope_staging
+        ? target.throughput().tile_rows : seq_len;
+    if (compact_rope_staging)
+        rope_staging_rows=std::max(query_heads,kv_heads)*head_blocks*rope_staging_head_stride;
     // Value is independent of QK and may be projected before Key so the
     // following layer's weight refill can overlap the rest of attention.
     // Keep it beyond the transient RoPE product plane for that longer live
@@ -406,7 +442,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // its SRAM window must not be reused by later decoder stages. Keep it at
     // the high end of its slice group; ordinary attention scratch grows from
     // low rows and can retain its existing lifetime reuse.
-    const int64_t value_base = kv_cache_enabled
+    int64_t value_base = kv_cache_enabled
         ? target.memory().words_per_bank - value_rows
         : transient_value_base;
     const int64_t qk_norm_scratch_base = std::max({
@@ -414,13 +450,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         rope_mirror_base + rope_rows,
         rope_staging_base + rope_staging_rows,
         rope_staging_mirror_base + rope_staging_rows});
-    const int64_t qk_norm_input_base = qk_norm_scratch_base;
-    const int64_t qk_norm_output_base = qk_norm_scratch_base;
+    int64_t qk_norm_input_base = qk_norm_scratch_base;
+    int64_t qk_norm_output_base = qk_norm_scratch_base;
     const int64_t causal_mask_base = target.uses_dedicated_slice_roles()
         ? rope_rows : target.attention_mask_base_row();
     if (value_base < 0 || value_base + value_rows
             > target.memory().words_per_bank
-        || (has_qk_norm
+        || (has_qk_norm && !planar_qk_norm
             && (qk_norm_input_base + qk_norm_matrix_rows + 1
                     > input_staging_base
                 || qk_norm_output_base + qk_norm_matrix_rows
@@ -450,17 +486,87 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const llvm::SmallVector<int64_t, 2> scratch_banks {
         scratch_bank, secondary_scratch_bank};
     tensor::PhysicalMemoryAllocator physical_allocator(target);
-    // These compact gamma images are function inputs and remain resident
-    // until the post-attention RMSNorm materializes its local read layout.
+    for (auto p:retainedResiduals) {
+        tensor::PhysicalAllocation retained;
+        retained.name="attention.live_residual";
+        for (auto s:p.getAs<mlir::ArrayAttr>("slices"))
+            retained.slices.push_back(llvm::cast<mlir::IntegerAttr>(s).getInt());
+        retained.base_row=p.getAs<mlir::IntegerAttr>("base_row").getInt();
+        retained.rows=p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        retained.bank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+        retained.live_start=0;retained.live_end=7;retained.reserve_slice_port=false;
+        if (mlir::failed(physical_allocator.reserve(retained)))
+            return op.emitError("attention retained residual allocations overlap");
+    }
+    // Ordinary planar producers are consumed directly by the projection
+    // emitter. Preserve that actual storage through Q/K/V instead of
+    // reserving a second, unused planar staging image elsewhere.
+    if (planar_projection_input) {
+        const auto p = *inheritedInputPlacement;
+        tensor::PhysicalAllocation input;
+        input.name = "attention.planar_input";
+        for (auto s : p.getAs<mlir::ArrayAttr>("slices"))
+            input.slices.push_back(llvm::cast<mlir::IntegerAttr>(s).getInt());
+        input.base_row = p.getAs<mlir::IntegerAttr>("base_row").getInt();
+        input.rows = p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        input.bank = p.getAs<mlir::IntegerAttr>("bank").getInt();
+        input.live_start = 0; input.live_end = 2; input.reserve_slice_port = false;
+        const bool alreadyProtected = llvm::any_of(physical_allocator.allocations(),
+            [&](const tensor::PhysicalAllocation& a) {
+                return a.bank == input.bank && a.slices == input.slices
+                    && a.base_row <= input.base_row
+                    && a.base_row + a.rows >= input.base_row + input.rows
+                    && a.live_start == 0 && a.live_end >= input.live_end;
+            });
+        if (!alreadyProtected && mlir::failed(physical_allocator.reserve(input)))
+            return op.emitError("attention planar input overlaps retained storage");
+    }
+    // A previously lowered gate projection is live throughout attention.
+    // Reserve it before choosing any scratch, rather than detecting the
+    // collision only after every temporary has already been assigned.
+    mlir::FailureOr<tensor::PhysicalAllocation> gate_input = mlir::failure();
+    if (graph.output_gate
+        && !llvm::isa<mlir::BlockArgument>(graph.output_gate.getGate())) {
+        auto inherited = get_value_placement(graph.output_gate.getGate());
+        if (mlir::failed(inherited)) return mlir::failure();
+        tensor::PhysicalAllocation preserved;
+        preserved.name = "output_gate";
+        for (auto slice : inherited->getAs<mlir::ArrayAttr>("slices"))
+            preserved.slices.push_back(llvm::cast<mlir::IntegerAttr>(slice).getInt());
+        preserved.base_row = inherited->getAs<mlir::IntegerAttr>("base_row").getInt();
+        preserved.rows = inherited->getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        preserved.bank = inherited->getAs<mlir::IntegerAttr>("bank").getInt();
+        preserved.live_start = 0; preserved.live_end = 7;
+        preserved.reserve_slice_port = false;
+        if (mlir::failed(physical_allocator.reserve(preserved))) {
+            op.emitError("attention gate producer has an invalid live placement");
+            return mlir::failure();
+        }
+        gate_input = preserved;
+    }
+    // All gamma images are function inputs and are initialized before the
+    // executable starts. Ordinary two-plane broadcast storage is just as
+    // resident as compact four-plane storage. Ignoring the former allows a
+    // high-row KV cache or RoPE constant to overwrite the post-attention norm.
+    // Q/K head norm weights are reserved separately below on their own paths.
     for (const auto& entry : gamma_placements) {
         const auto& gamma = entry.second;
-        if (gamma.segment_rows <= 0) continue;
-        if (mlir::failed(physical_allocator.reserve({"resident_post_norm_gamma",
-                {gamma.slice_base, gamma.slice_base + 1,
-                    gamma.slice_base + 2, gamma.slice_base + 3},
-                gamma.base_row, gamma.segment_rows, 0, 7, false, gamma.bank}))) {
-            op.emitError("post-attention gamma conflicts with attention storage");
-            return mlir::failure();
+        if (entry.first == query_norm_weight || entry.first == key_norm_weight)
+            continue;
+        const int64_t elements = mlir::cast<mlir::ShapedType>(
+            entry.first.getType()).getNumElements();
+        const int64_t segmentRows = gamma.segment_rows > 0
+            ? gamma.segment_rows : target.memory().words_per_bank;
+        for (int64_t offset = 0, segment = 0; offset < elements;
+             offset += segmentRows, ++segment) {
+            if (mlir::failed(physical_allocator.reserve({"resident_norm_gamma",
+                    {gamma.slice_base + 2 * segment,
+                        gamma.slice_base + 2 * segment + 1},
+                    gamma.base_row, std::min(segmentRows, elements - offset),
+                    0, 7, false, gamma.bank}))) {
+                op.emitError("resident RMSNorm gamma conflicts with attention storage");
+                return mlir::failure();
+            }
         }
     }
     const int64_t value_bank = compact_rope_products
@@ -472,23 +578,30 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         for (int64_t slice : target.attention_value_slices())
             if (!llvm::is_contained(value_cache_slices, slice))
                 value_cache_slices.push_back(slice);
-        const bool valueReservationFailed =
-            mlir::failed(physical_allocator.reserve({"value_cache",
-                value_cache_slices, value_base, value_rows, 0, 7, false,
-                value_bank}))
-            || (split_value_banks
-                && mlir::failed(physical_allocator.reserve({"value_cache_second_bank",
-                    value_cache_slices, value_base, value_rows, 0, 7,
-                    false, scratch_bank})));
+        // Persistent cache addresses are compiler choices. Keep initialized
+        // constants and live tensors intact; reserve striped banks atomically.
+        bool valueReservationFailed = true;
+        for (int64_t row=value_base;row>=0;--row) {
+            auto candidate=physical_allocator;
+            if (mlir::failed(candidate.reserve({"value_cache",value_cache_slices,
+                    row,value_rows,0,7,false,value_bank}))) continue;
+            if (split_value_banks && mlir::failed(candidate.reserve({"value_cache_second_bank",
+                    value_cache_slices,row,value_rows,0,7,false,scratch_bank}))) continue;
+            physical_allocator=std::move(candidate);value_base=row;
+            valueReservationFailed=false;break;
+        }
         if (valueReservationFailed) {
             op.emitError(
                 "persistent Value cache overlaps attention scratch memory");
             return mlir::failure();
         }
     }
-    const auto weightStorage = target.weight_storage_slices();
+    auto weightStorage = target.weight_storage_slices();
+    if (weight_tile_plan)
+        weightStorage.assign(weight_tile_plan->storage_slices.begin(),
+            weight_tile_plan->storage_slices.end());
     const bool can_use_disjoint_q_rope_slices =
-        !decode && query_bias && tiled_weights && compact_rope_products &&
+        !decode && !planar_projection_input && query_bias && tiled_weights && compact_rope_products &&
         target.uses_dedicated_slice_roles() &&
         target.memory().banks_per_slice == 2 && !has_qk_norm &&
         seq_len > 0 && seq_len <= tile && hidden == 1536 &&
@@ -512,7 +625,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     llvm::SmallVector<int64_t, 16> projection_bias_slices;
     if (has_attention_bias) {
         const auto storage = target.activation_storage_slices();
-        if (storage.size() < 20 || projection_bias_base < 0) {
+        if (storage.size() < 16 || projection_bias_base < 0) {
             op.emitError(
                 "attention projection bias requires four activation slices "
                 "and reserved rows below the context buffer");
@@ -533,6 +646,9 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
                     + (wide_projection_bias ? 8 : 4));
         }
     }
+    mlir::FailureOr<tensor::PhysicalAllocation> planarNormInput=mlir::failure();
+    mlir::FailureOr<tensor::PhysicalAllocation> planarNormReplay=mlir::failure();
+    mlir::FailureOr<tensor::PhysicalAllocation> planarNormResult=mlir::failure();
     llvm::SmallVector<int64_t, 16> qk_norm_input_slices;
     llvm::SmallVector<int64_t, 16> qk_norm_output_slices;
     llvm::SmallVector<int64_t, 2> qk_norm_weight_slices;
@@ -573,14 +689,15 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         input_staging_slices.assign(
             input_staging_begin, input_staging_begin + 2);
     }
-    if (!direct_projection_input && mlir::failed(physical_allocator.reserve({"input_staging",
+    if (!direct_projection_input && !planar_projection_input
+        && mlir::failed(physical_allocator.reserve({"input_staging",
             input_staging_slices, input_staging_base,
             input_staging_rows, 0, 2, true, input_staging_bank}))) {
         op.emitError("failed to reserve the attention input staging buffer");
         return mlir::failure();
     }
     llvm::SmallVector<int64_t, 16> input_staging_pong_slices;
-    if (projection_rope_overlap && tiled_weights
+    if (projection_rope_overlap && tiled_weights && !planar_projection_input
         && target.throughput().mxms_per_hemisphere == 1
             && compact_rope_products && !direct_rope_streaming
             && input_staging_values.size() >= 10) {
@@ -741,11 +858,25 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     } else {
         rope_mirror_slices = rope_table_slices;
     }
-    if (mlir::failed(physical_allocator.reserve({"rope_table",
-            llvm::SmallVector<int64_t, 16>(
-                rope_table_slices.begin(), rope_table_slices.end()),
-            rope_table_base, rope_rows, 0, 7, false, rope_table_bank}))) {
-        op.emitError("failed to reserve the attention RoPE table");
+    const auto reserveRopeTable = [&](int64_t base) {
+        return physical_allocator.reserve({"rope_table",
+            llvm::SmallVector<int64_t, 16>(rope_table_slices.begin(), rope_table_slices.end()),
+            base, rope_rows, 0, 7, false, rope_table_bank});
+    };
+    bool ropeTableReserved = mlir::succeeded(reserveRopeTable(rope_table_base));
+    // The preferred address is only a layout hint. Preserve the selected
+    // streams/bank, but find an actual free row interval below resident norm
+    // constants. Failed reservations do not mutate the physical allocator.
+    for (int64_t base = std::min(rope_table_base - 1,
+             target.memory().words_per_bank - rope_rows);
+         !ropeTableReserved && base >= 0; --base) {
+        if (mlir::succeeded(reserveRopeTable(base))) {
+            rope_table_base = base;
+            ropeTableReserved = true;
+        }
+    }
+    if (!ropeTableReserved) {
+        op.emitError("no attention RoPE table rows outside resident constants and live storage");
         return mlir::failure();
     }
     if (mlir::failed(physical_allocator.reserve({"rope_staging",
@@ -770,38 +901,29 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         op.emitError("failed to reserve the Q RoPE staging mirror");
         return mlir::failure();
     }
-    if (has_qk_norm
-        && (mlir::failed(physical_allocator.reserve({"qk_norm_input",
-                qk_norm_input_slices, qk_norm_input_base,
-                qk_norm_matrix_rows + 1, 0, 2, false, scratch_bank}))
-            || mlir::failed(physical_allocator.reserve({"qk_norm_output",
-                qk_norm_output_slices, qk_norm_output_base,
-                qk_norm_matrix_rows, 0, 2, false,
-                secondary_scratch_bank})))) {
-        op.emitError("failed to reserve Q/K head RMSNorm scratch");
-        return mlir::failure();
+    if (has_qk_norm && !planar_qk_norm) {
+        const llvm::SmallVector<int64_t,1> inputBank {scratch_bank};
+        const llvm::SmallVector<int64_t,1> outputBank {secondary_scratch_bank};
+        auto input = physical_allocator.allocate({"qk_norm_input",
+            static_cast<int64_t>(qk_norm_input_slices.size()), qk_norm_input_base,
+            qk_norm_matrix_rows + 1, 0, 2, qk_norm_input_slices, false,
+            inputBank, {}, true});
+        auto output = physical_allocator.allocate({"qk_norm_output",
+            static_cast<int64_t>(qk_norm_output_slices.size()), qk_norm_output_base,
+            qk_norm_matrix_rows, 0, 2, qk_norm_output_slices, false,
+            outputBank, {}, true});
+        if (mlir::failed(input) || mlir::failed(output)) {
+            op.emitError("failed to allocate Q/K head RMSNorm scratch around live tensors");
+            return mlir::failure();
+        }
+        qk_norm_input_base = input->base_row;
+        qk_norm_output_base = output->base_row;
     }
     if (mlir::failed(physical_allocator.reserve({"rope_product",
             rope_product_slices, rope_product_base, rope_product_rows,
             0, 2, !compact_rope_products,
             rope_product_bank}))) {
         op.emitError("failed to reserve the attention RoPE product FIFO");
-        return mlir::failure();
-    }
-    int64_t next_bias_base = projection_bias_base;
-    const auto reserve_bias = [&](llvm::StringRef name, int64_t rows) {
-        if (rows == 0) return mlir::success();
-        const int64_t base = next_bias_base;
-        next_bias_base += rows;
-        return physical_allocator.reserve({name.str(),
-            projection_bias_slices, base, rows, 0, 2, false,
-            projection_bias_bank});
-    };
-    if (mlir::failed(reserve_bias("query_bias", query_bias_rows))
-        || mlir::failed(reserve_bias("key_bias", key_bias_rows))
-        || mlir::failed(reserve_bias("value_bias", value_bias_rows))) {
-        op.emitError(
-            "failed to reserve the attention projection-bias constants");
         return mlir::failure();
     }
     auto query_norm_weight_slices = qk_norm_weight_slices;
@@ -852,16 +974,20 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         op.emitError("failed to reserve the mirrored attention RoPE table");
         return mlir::failure();
     }
-    if (mlir::failed(physical_allocator.reserve({"probability_diagonal",
-            probability_diagonal_slices,
-            probability_diagonal_base,
-            query_heads * blocks * blocks
-                * target.throughput().tile_rows,
-            4, 5, true, probability_diagonal_bank}))) {
-        op.emitError(
-            "failed to reserve the attention probability-diagonal ports");
+    auto diagonal=physical_allocator.allocate({"probability_diagonal",
+        int64_t(probability_diagonal_slices.size()),probability_diagonal_base,
+        query_heads*blocks*blocks*target.throughput().tile_rows,
+        4,5,probability_diagonal_slices,true,{probability_diagonal_bank},{},true});
+    if (mlir::failed(diagonal))
+        diagonal=physical_allocator.allocate({"probability_diagonal",
+            int64_t(probability_diagonal_slices.size()),0,
+            query_heads*blocks*blocks*target.throughput().tile_rows,
+            4,5,probability_diagonal_slices,true,{probability_diagonal_bank},{},true});
+    if (mlir::failed(diagonal)) {
+        op.emitError("failed to reserve the attention probability-diagonal ports");
         return mlir::failure();
     }
+    probability_diagonal_base=diagonal->base_row;
     const auto output_activation_slice_values =
         target.attention_output_activation_slices(paged_weights);
     const llvm::SmallVector<int64_t, 16> output_activation_slices(
@@ -943,17 +1069,54 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     };
     for (int64_t group = 0; group < 2; ++group) {
         const auto querySlices = target.attention_query_iw_slices(group);
-        // Query is retained from projection completion through QK. Its
-        // production within stage 0..2 is ordered against transient staging
-        // by the projection scheduler; persistent constants span both phases.
+        // Query storage is live from its first projection/RoPE write through
+        // QK, including production in stage 0..2. Recording only the QK
+        // consumption interval permits those writes to overwrite resident
+        // K/V bias (or the remaining Q bias) before it is consumed.
         if (mlir::failed(physical_allocator.reserve({
                 "query_iw_half_" + std::to_string(group),
                 llvm::SmallVector<int64_t, 16>(querySlices.begin(), querySlices.end()),
-                query_base, query_rows, 2, 3, false, query_segment_banks[group]}))) {
+                query_base, query_rows, 0, 3, false, query_segment_banks[group]}))) {
             op.emitError("Query IW storage overlaps a live attention allocation");
             return mlir::failure();
         }
     }
+    // Projection biases are initialized before execution and must survive
+    // every preceding Q/K/V producer. Allocate their contiguous row image
+    // after Query's complete producer-to-consumer lifetime is reserved.
+    // Keep its chosen slices/bank so this changes storage, not stream routing
+    // or the legal serialized MEM issue domains.
+    if (projection_bias_total_rows > 0) {
+        const auto reserveBias = [&](int64_t base) {
+            return physical_allocator.reserve({"projection_bias",
+                projection_bias_slices, base, projection_bias_total_rows,
+                0, 3, false, projection_bias_bank});
+        };
+        bool reserved = mlir::succeeded(reserveBias(projection_bias_base));
+        for (int64_t base = std::min(projection_bias_base - 1,
+                 target.memory().words_per_bank - projection_bias_total_rows);
+             !reserved && base >= 0; --base) {
+            if (mlir::succeeded(reserveBias(base))) {
+                projection_bias_base = base;
+                reserved = true;
+            }
+        }
+        for (int64_t base = std::max<int64_t>(0, projection_bias_base + 1);
+             !reserved && base + projection_bias_total_rows <= target.memory().words_per_bank;
+             ++base) {
+            if (mlir::succeeded(reserveBias(base))) {
+                projection_bias_base = base;
+                reserved = true;
+            }
+        }
+        if (!reserved) {
+            op.emitError("no resident projection-bias rows outside live attention storage");
+            return mlir::failure();
+        }
+    }
+    const int64_t query_bias_base = projection_bias_base;
+    const int64_t key_bias_base = query_bias_base + query_bias_rows;
+    const int64_t value_bias_base = key_bias_base + key_bias_rows;
     for (int64_t group = 0; group < 2; ++group) {
         if (query_segment_banks[group] != key_bank) continue;
         for (int64_t slice : target.attention_query_iw_slices(group))
@@ -1203,31 +1366,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         op.emitError("cannot place the second attention context half");
         return mlir::failure();
     }
-    mlir::FailureOr<tensor::PhysicalAllocation> gate_input = mlir::failure();
     mlir::FailureOr<tensor::PhysicalAllocation> gated_context = mlir::failure();
     if (graph.output_gate) {
         const llvm::SmallVector<int64_t, 2> gate_banks {0, 1};
         const int64_t gate_base = std::max({
             qk_norm_scratch_base + qk_norm_matrix_rows + 1,
             rope_staging_base + rope_staging_rows, rope_mirror_base + rope_rows});
-        if (!llvm::isa<mlir::BlockArgument>(graph.output_gate.getGate())) {
-            auto inherited = get_value_placement(graph.output_gate.getGate());
-            if (mlir::failed(inherited)) return mlir::failure();
-            tensor::PhysicalAllocation preserved;
-            preserved.name = "output_gate";
-            for (auto slice : inherited->getAs<mlir::ArrayAttr>("slices"))
-                preserved.slices.push_back(llvm::cast<mlir::IntegerAttr>(slice).getInt());
-            preserved.base_row = inherited->getAs<mlir::IntegerAttr>("base_row").getInt();
-            preserved.rows = inherited->getAs<mlir::IntegerAttr>("instruction_count").getInt();
-            preserved.bank = inherited->getAs<mlir::IntegerAttr>("bank").getInt();
-            preserved.live_start = 0; preserved.live_end = 7;
-            preserved.reserve_slice_port = false;
-            if (mlir::failed(physical_allocator.reserve(preserved))) {
-                op.emitError("attention scratch overlaps the live gate projection");
-                return mlir::failure();
-            }
-            gate_input = preserved;
-        } else {
+        if (llvm::isa<mlir::BlockArgument>(graph.output_gate.getGate())) {
             gate_input = physical_allocator.allocate({"output_gate", 2, gate_base,
                 seq_len * query_width / tile, 0, 7, scratch_candidates, false, gate_banks});
         }
@@ -1249,10 +1394,15 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         > target.memory().words_per_bank;
     const int64_t result_rows = seq_len * ((hidden + tile * (partition_result ? 4 : 2) - 1)
         / (tile * (partition_result ? 4 : 2)));
+    llvm::SmallVector<int64_t,16> resultExcluded;
+    for (auto p:retainedResiduals)
+        if (p.getAs<mlir::IntegerAttr>("bank").getInt()==secondary_scratch_bank)
+            for (auto s:p.getAs<mlir::ArrayAttr>("slices"))
+                resultExcluded.push_back(llvm::cast<mlir::IntegerAttr>(s).getInt());
     auto vector_result = physical_allocator.allocate({"result",
         target.throughput().mxm_result_streams,
         0, result_rows, 5, 7,
-        scratch_candidates, true, result_banks});
+        scratch_candidates, true, result_banks,resultExcluded});
     if (mlir::failed(vector_result)) {
         op.emitError(
             "attention result cannot be placed without overlapping "
@@ -1331,8 +1481,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
                 fallbackBase, fallbackRows, "both",
                 std::max<int64_t>(0, weight_bank));
         const auto& tile_plan = weight_tile_plan->get(kind);
+        const auto& storage = weight_tile_plan->storage_slices;
+        const int64_t begin = tile_plan.slice_group_begin
+            * weight_tile_plan->load_slice_count;
+        const auto firstPageSlices = llvm::ArrayRef<int64_t>(storage)
+            .slice(begin, weight_tile_plan->load_slice_count);
         return with_weight_paging(make_attention_placement(rewriter,
-            layout, slices, tile_plan.base_row, tile_plan.rows, "both",
+            layout, firstPageSlices, tile_plan.base_row, tile_plan.rows, "both",
             tile_plan.bank), kind, phase);
     };
     auto inputPlacement = mlir::succeeded(inheritedInputPlacement)
@@ -1341,6 +1496,41 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             "fp16_mxm_activation_planar",
             activation_slices, 0, seq_len * hidden / tile,
             "both");
+    mlir::DictionaryAttr sourceInputPlacement;
+    if (inputPlacement.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar"
+        && inputPlacement.getAs<mlir::ArrayAttr>("slices").size()==2) {
+        // A normalized planar input survives all three projections. Raw
+        // projection writeback is pipelined with its activation reads, and
+        // Query/RoPE results are retained before K/V consume the same input.
+        // Treat both its complete physical span and its long read-domain
+        // queue ownership as resources, rather than reusing the old short
+        // distributed16 row reservation or inserting guessed issue delays.
+        tensor::PhysicalAllocation liveInput;
+        liveInput.name="projection_input";
+        for (auto s:inputPlacement.getAs<mlir::ArrayAttr>("slices"))
+            liveInput.slices.push_back(llvm::cast<mlir::IntegerAttr>(s).getInt());
+        liveInput.base_row=inputPlacement.getAs<mlir::IntegerAttr>("base_row").getInt();
+        liveInput.rows=seq_len*hidden/tile;
+        liveInput.bank=inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
+        liveInput.live_start=0;liveInput.live_end=3;liveInput.reserve_slice_port=true;
+        if (mlir::failed(physical_allocator.reserve(liveInput))) {
+            llvm::SmallVector<int64_t,64> candidates;
+            for (int64_t s=0;s<target.memory().slices_per_hemisphere;++s)
+                if (!llvm::is_contained(weightStorage,s)) candidates.push_back(s);
+            llvm::SmallVector<int64_t,2> banks {liveInput.bank};
+            for (int64_t bank=0;bank<target.memory().banks_per_slice;++bank)
+                if (bank!=liveInput.bank) banks.push_back(bank);
+            auto relocated=physical_allocator.allocate({"projection_input",2,0,
+                liveInput.rows,0,3,candidates,true,banks,liveInput.slices,true});
+            if (mlir::failed(relocated)) {
+                op.emitError("cannot allocate live planar attention input outside concurrent projection MEM ICU queues");
+                return mlir::failure();
+            }
+            sourceInputPlacement=inputPlacement;
+            inputPlacement=make_attention_placement(rewriter,"fp16_pair_planar",
+                relocated->slices,relocated->base_row,relocated->rows,"both",relocated->bank);
+        }
+    }
     if ((graph_weight_pages || direct_projection_input)
         && mlir::failed(inheritedInputPlacement)) {
         // Keep the complete activation tensor out of query-IW storage.
@@ -1352,6 +1542,27 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             "fp16_mxm_distributed_16", distributed, 0,
             blocks * (hidden / tile) * target.throughput().tile_rows,
             "both", scratch_bank);
+    }
+    if (planar_qk_norm) {
+        // Reserve the complete live attention plan first. Head normalization
+        // then requests ordinary two-plane ingress, replay and result regions.
+        // Its replay reads overlap normalized writes, so each owns its ICU.
+        llvm::SmallVector<int64_t,64> candidates;
+        for (int64_t s=0;s<target.memory().slices_per_hemisphere;++s)
+            if (!llvm::is_contained(weightStorage,s)
+                && !llvm::is_contained(query_norm_weight_slices,s)
+                && !llvm::is_contained(key_norm_weight_slices,s)) candidates.push_back(s);
+        const llvm::SmallVector<int64_t,2> banks {scratch_bank,secondary_scratch_bank};
+        const int64_t rows=seq_len*head_dim/tile;
+        planarNormInput=physical_allocator.allocate({"qk_norm.planar_input",2,0,rows,
+            0,2,candidates,true,banks,{},true});
+        planarNormReplay=physical_allocator.allocate({"qk_norm.planar_replay",2,0,rows+1,
+            0,2,candidates,true,banks,{},true});
+        planarNormResult=physical_allocator.allocate({"qk_norm.planar_result",2,0,rows,
+            0,2,candidates,true,banks,{},true});
+        if (mlir::failed(planarNormInput) || mlir::failed(planarNormReplay)
+            || mlir::failed(planarNormResult))
+            return op.emitError("cannot allocate independent ordinary planar Q/K normalization buffers");
     }
     const int64_t blocks_per_rotary_half =
         std::max<int64_t>(1, head_blocks / 2);
@@ -1448,7 +1659,8 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     auto plan = rewriter.getDictionaryAttr({
         rewriter.getNamedAttr("input", inputPlacement),
         rewriter.getNamedAttr("input_staging",
-            direct_projection_input ? inputPlacement : make_attention_placement(rewriter,
+            direct_projection_input || planar_projection_input
+                ? inputPlacement : make_attention_placement(rewriter,
                 "fp16_pair_planar", input_staging_slices,
                 input_staging_base, input_staging_rows, "both",
                 input_staging_bank)),
@@ -1540,11 +1752,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             compact_rope_products ? rope_mirror_base
                                   : probability_diagonal_base,
             rope_rows, "both", rope_mirror_bank)),
-        rewriter.getNamedAttr("rope_staging",
-            make_attention_placement(rewriter,
+        rewriter.getNamedAttr("rope_staging", [&] {
+            mlir::NamedAttrList staging(make_attention_placement(rewriter,
                 "fp16_rope_fifo_x16", rope_staging_slices,
-                rope_staging_base, rope_staging_rows, "both",
-                rope_staging_bank)),
+                rope_staging_base, rope_staging_rows, "both",rope_staging_bank));
+            staging.set("head_block_stride",rewriter.getI64IntegerAttr(rope_staging_head_stride));
+            return staging.getDictionary(rewriter.getContext());
+        }()),
         rewriter.getNamedAttr("rope_product", ropeProductPlacement),
         rewriter.getNamedAttr("rope_product_key",
             make_attention_placement(rewriter,
@@ -1563,6 +1777,11 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             result_rows, partition_result ? "both" : "east",
             vector_result->bank)),
     });
+    if (sourceInputPlacement) {
+        mlir::NamedAttrList plan_attributes(plan);
+        plan_attributes.set("source_input",sourceInputPlacement);
+        plan=plan_attributes.getDictionary(rewriter.getContext());
+    }
     if (!input_staging_pong_slices.empty()) {
         mlir::NamedAttrList plan_attributes(plan);
         plan_attributes.set("input_staging_pong",
@@ -1606,6 +1825,18 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             query_norm_weight_slices, query_norm_gamma_base, query_norm_bank));
         plan_attributes.set("key_norm_weight", gammaPlacement(
             key_norm_weight_slices, key_norm_gamma_base, key_norm_bank));
+        if (planar_qk_norm) {
+            const auto placement=[&](const tensor::PhysicalAllocation &p) {
+                return make_attention_placement(rewriter,"fp16_pair_planar",p.slices,
+                    p.base_row,p.rows,"both",p.bank);
+            };
+            for (auto name:{"query_norm_input","key_norm_input"})
+                plan_attributes.set(name,placement(*planarNormInput));
+            for (auto name:{"query_norm_replay","key_norm_replay"})
+                plan_attributes.set(name,placement(*planarNormReplay));
+            for (auto name:{"query_norm_output","key_norm_output"})
+                plan_attributes.set(name,placement(*planarNormResult));
+        } else {
         plan_attributes.set("query_norm_input",
             make_attention_placement(rewriter,
                 "fp16_vxm_distributed_16", qk_norm_input_slices,
@@ -1626,6 +1857,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
                 "fp16_vxm_distributed_16", qk_norm_output_slices,
                 qk_norm_output_base, qk_norm_matrix_rows, "both",
                 secondary_scratch_bank));
+        }
         plan = plan_attributes.getDictionary(rewriter.getContext());
     }
     if (has_attention_bias) {
@@ -1818,7 +2050,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     auto query = createProjection(
         graph.query.getLhs(), graph.query.getRhs(), query_bias,
         "query", matrixType(seq_len, query_width),
-        subplan({"input", "input_staging", "input_staging_pong",
+        subplan({"input", "source_input", "input_staging", "input_staging_pong",
             "query_weight", "query", "rope_staging",
             "rope_staging_alternate", "rope_product",
             "rope_mirror", "rope_staging_mirror", "query_bias"}));
@@ -1834,12 +2066,12 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         query.getResult(), query_norm_weight, "query",
         query.getResult().getType(),
         subplan({"rope", "query_norm_weight",
-            "query_norm_input", "query_norm_output"}));
+            "query_norm_input", "query_norm_output", "query_norm_replay"}));
     const mlir::Value rotatedKey = createRope(
         key.getResult(), key_norm_weight, "key",
         key.getResult().getType(),
         subplan({"key_norm_weight",
-            "key_norm_input", "key_norm_output"}));
+            "key_norm_input", "key_norm_output", "key_norm_replay"}));
     auto qk = createBatchMatmul(
         rotatedQuery, rotatedKey, "qk", scoreType,
         subplan({"score", "score_mxm1"}));

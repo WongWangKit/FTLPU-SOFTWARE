@@ -31,7 +31,7 @@ def run(command, log, env):
         raise RuntimeError(log.read_text(errors='replace')[-8000:])
 
 
-def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, module_attrs=()):
+def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, module_attrs=(), automatic_vector_policy=False):
     folder.mkdir(parents=True, exist_ok=True)
     ext = '.exe' if sys.platform == 'win32' else ''
     exe = lambda area, name: build / area / (name + ext)
@@ -45,9 +45,11 @@ def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, m
     kernel, binary = folder / 'kernel.mlir', folder / 'program.ftlpu'
     run([exe('compiler', 'ftlpu-graph-compile'), '--input', logical,
          '--output', kernel, '--emit-kernel', '--target-config', target], folder / 'graph.log', env)
+    vector_policy='' if automatic_vector_policy else (
+        'ftlpu.vector_fp32_ingress = true, ftlpu.vector_bf16_spill = true, '
+        'ftlpu.vector_bf16_rne_spill = '+str(not fp32_spills).lower()+', ')
     kernel.write_text(kernel.read_text().replace('module {', 'module attributes {'
-        'ftlpu.sxm_wide = true, ftlpu.vector_fp32_ingress = true, '
-        'ftlpu.vector_bf16_spill = true, ftlpu.vector_bf16_rne_spill = '+str(not fp32_spills).lower()+', '
+        'ftlpu.sxm_wide = true, '+vector_policy+
         'ftlpu.common_barrier_protocol = true' + ''.join(', ' + attr for attr in module_attrs) + '} {', 1))
     run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel',
          '--output', binary, '--target-config', target, '--icu-compression', 'raw-macro',

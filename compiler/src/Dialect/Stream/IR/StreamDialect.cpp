@@ -466,8 +466,30 @@ LogicalResult L2NormTaskOp::verify()
     if (failed(verify_task_allocations(getOperation(), getInputAllocations()))
         || failed(verify_task_allocations(getOperation(), getResultAllocations())))
         return failure();
-    if (getScratchAllocations().size() != 2)
-        return emitOpError("requires input and output feedback scratch");
+    const auto config=getOperation()->getAttrOfType<DictionaryAttr>("config");
+    const auto flag=config?config.getAs<BoolAttr>("planar_streaming"):BoolAttr{};
+    const bool planar=flag && flag.getValue();
+    if (getScratchAllocations().size() != (planar?1:2))
+        return emitOpError("requires one planar replay or two legacy feedback scratch allocations");
+    if(planar) {
+        if(input.getDimSize(0)!=32 || input.getDimSize(1)%32)
+            return emitOpError("planar streaming requires a 32-row, 32-column-aligned tile");
+        int role=0;
+        for(auto allocations:{getInputAllocations(),getScratchAllocations(),getResultAllocations()}) {
+            if(allocations.size()!=1)return emitOpError("planar streaming requires one allocation per role");
+            const auto item=llvm::dyn_cast<DictionaryAttr>(allocations[0]);
+            const auto p=item?item.getAs<DictionaryAttr>("placement"):DictionaryAttr{};
+            const auto kind=p?p.getAs<StringAttr>("kind"):StringAttr{};
+            const auto ids=p?p.getAs<ArrayAttr>("slices"):ArrayAttr{};
+            const auto side=p?p.getAs<StringAttr>("hemisphere"):StringAttr{};
+            const auto rows=p?p.getAs<IntegerAttr>("instruction_count"):IntegerAttr{};
+            if(!kind || kind.getValue()!="fp16_pair_planar" || !ids || ids.size()!=2
+                || !side || side.getValue()!="both" || !rows
+                || rows.getInt()<input.getDimSize(1)+(role==1?1:0))
+                return emitOpError("planar streaming requires mirrored two-plane storage and a scalar replay row");
+            ++role;
+        }
+    }
     if (failed(verify_task_allocations(getOperation(), getScratchAllocations())))
         return failure();
     return success();

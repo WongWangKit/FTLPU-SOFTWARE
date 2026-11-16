@@ -20,8 +20,10 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -99,7 +101,7 @@ def tool_keys(model, suite, pipeline=True):
         if suite != 'compile': keys.add('stage')
     elif model.startswith('qwen'):
         if suite == 'decode': keys.update(('opt', 'decode', 'export'))
-        elif suite != 'compile': keys.add('qwen2' if model.startswith('qwen2') else 'qwen3')
+        elif suite != 'compile': keys.add('decode' if model.startswith('qwen2') else 'qwen3')
     elif suite == 'official': keys.add('dense')
     elif suite != 'compile': keys.add('dense')
     if pipeline and suite != 'compile' and model != 'qwen3_0_6b': keys.add('export')
@@ -171,19 +173,100 @@ def case_scope(model, suite):
     return CATALOG[model]['scope']
 
 
+def render_hardware_header(target, build):
+    """Use the actual CModel generator, including physical routes and ICU RAM."""
+    cache = read_cache(build)
+    cmodel = Path(cache.get('FTLPU_CMODEL_DIR', str(ROOT.parent/'FTLPU-CMODEL')))
+    generator = cmodel/'cmake/FTLPUHardwareConfig.cmake'
+    cmake = cache.get('CMAKE_COMMAND') or shutil.which('cmake')
+    if not generator.is_file() or not cmake:
+        raise ValueError(f'Cannot validate runtime hardware: missing CMake or {generator}')
+    with tempfile.TemporaryDirectory(prefix='ftlpu-target-check-') as temporary:
+        folder = Path(temporary)
+        script = folder/'check.cmake'
+        header = folder/'hardware_config.hpp'
+        script.write_text('cmake_minimum_required(VERSION 3.20)\n'
+                          'include("${FTLPU_GENERATOR}")\n'
+                          'ftlpu_generate_hardware_config("${FTLPU_REQUESTED_CONFIG}" "${FTLPU_CHECK_HEADER}")\n',
+                          encoding='utf-8')
+        process = subprocess.run([str(cmake), '-DFTLPU_GENERATOR='+str(generator.resolve()),
+            '-DFTLPU_REQUESTED_CONFIG='+str(target.resolve()), '-DFTLPU_CHECK_HEADER='+str(header),
+            '-P', str(script)], text=True, encoding='utf-8', errors='replace',
+            capture_output=True, timeout=30)
+        if process.returncode:
+            raise ValueError('Hardware config validation failed: '+(process.stderr or process.stdout).strip()[-1500:])
+        return header.read_text(encoding='utf-8')
+
+
+def runtime_build_evidence(build, binary):
+    """Resolve a configured build or a hash-verified frozen runtime copy."""
+    relative_header = Path('generated/include/ftlpu/core/hardware_config.hpp')
+    if (build/relative_header).is_file():
+        return build, binary
+    manifest_path = build/'manifest.json'
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        relative_binary = binary.relative_to(build).as_posix()
+        item = next((value for key, value in manifest.get('files', {}).items()
+                     if key.replace('\\', '/') == relative_binary), None)
+        if item and binary.is_file():
+            source = Path(item['source'])
+            expected = item['sha256']
+            if digest(binary) != expected or not source.is_file() or digest(source) != expected:
+                raise ValueError(f'Frozen runtime hash mismatch: {binary}; recreate the matched toolchain')
+            for parent in source.parents:
+                if (parent/relative_header).is_file():
+                    return parent, source
+    raise ValueError(f'Cannot verify built hardware for {binary}: missing generated hardware_config.hpp '
+                     'or hash-verified manifest pointing to its original build; use a configured, matching build')
+
+
+def check_runtime_target(a, models, *, check_binaries=True):
+    """Reject incompatible/stale physical builds before model compilation."""
+    if a.suite == 'compile' or not a.target_config.is_file():
+        return []  # The compiler supports a dynamically selected target.
+    keys = sorted({key for model in models for key in tool_keys(model, a.suite, not a.no_pipeline)
+                   if TOOL_NAMES[key][0] == 'runtime'})
+    issues, checked = [], set()
+    for key in keys:
+        binary = executable(a.build_dir, a.config, key)
+        if check_binaries and not binary.is_file():
+            continue  # check_environment reports the missing executable.
+        try:
+            build, source = runtime_build_evidence(a.build_dir, binary)
+            header = build/'generated/include/ftlpu/core/hardware_config.hpp'
+            if build not in checked:
+                actual = header.read_text(encoding='utf-8')
+                requested = render_hardware_header(a.target_config, build)
+                if actual != requested:
+                    constants = lambda text: dict(re.findall(r'inline constexpr std::size_t (\w+) = ([^;]+);', text))
+                    left, right = constants(actual), constants(requested)
+                    changes = [f'{name}: build={left.get(name)}, requested={value}'
+                               for name, value in right.items() if left.get(name) != value]
+                    detail = '; '.join(changes[:8]) or 'stream topology or other build-time hardware fields differ'
+                    raise ValueError(f'Target differs from runtime build {build}: {detail}. '
+                                     'Configure and build a separate directory with FTLPU_HARDWARE_CONFIG; '
+                                     'changing the JSON alone does not rebuild CModel')
+                checked.add(build)
+            cache = read_cache(build)
+            cmodel = Path(cache.get('FTLPU_CMODEL_DIR', str(ROOT.parent/'FTLPU-CMODEL')))
+            contract_files = [header, cmodel/'include/ftlpu/core/hardware_params.hpp',
+                              ROOT/'runtime/include/ftlpu/software/runtime/target_abi.hpp']
+            if source.is_file():
+                newer = [path for path in contract_files if path.is_file()
+                         and path.stat().st_mtime_ns > source.stat().st_mtime_ns]
+                if newer:
+                    raise ValueError(f'Runtime build may be stale: {source} predates {newer[0]}; '
+                                     'rebuild it before running a model')
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            issues.append(str(error))
+    return list(dict.fromkeys(issues))
+
+
 def check_environment(a, models, *, check_binaries=True):
     issues = []
-    cache = read_cache(a.build_dir)
     if not a.target_config.is_file(): issues.append(f'Missing target config: {a.target_config}')
-    cached_target = cache.get('FTLPU_HARDWARE_CONFIG')
-    if cached_target and Path(cached_target).is_file() and a.target_config.is_file():
-        built = json.loads(Path(cached_target).read_text(encoding='utf-8'))
-        requested = json.loads(a.target_config.read_text(encoding='utf-8'))
-        # This selects existing IW/IWColumn hardware, not physical geometry.
-        for configuration in (built, requested):
-            configuration.get('throughput', {}).pop('mxm_prefill_weight_streams', None)
-        if built != requested:
-            issues.append('Target differs from the build configuration; configure a separate build with FTLPU_HARDWARE_CONFIG')
+    issues.extend(check_runtime_target(a, models, check_binaries=check_binaries))
     for dependency in ('numpy',):
         if importlib.util.find_spec(dependency) is None:
             issues.append(f'Missing Python dependency: {dependency}; python -m pip install {dependency}')
@@ -256,7 +339,8 @@ def commands(a, model, out, work):
                 '--model-dir', str(checkpoint_directory(a, model)), '--output-dir', str(package), '--seq-len', '32']))
         command = python + [str(ROOT/'compiler/tests/qwen3_5_resident_decoder_layer_test.py'),
             '--opt', opt, '--compile', compiler, '--runner', str(executable(a.build_dir,a.config,'stage')),
-            '--target-config', str(a.target_config), '--output-dir', str(out)]
+            '--target-config', str(a.target_config), '--output-dir', str(out),
+            '--sxm-architecture', getattr(a, 'sxm_architecture', 'wide')]
         if needs_checkpoint(model, a.suite): command += ['--package', str(package)]
         if a.suite == 'compile': command += ['--compile-only']
         elif not a.no_pipeline: command += ['--pipeline-csv', str(trace)]
@@ -267,17 +351,26 @@ def commands(a, model, out, work):
             phases.append(('decode', python + [str(ROOT/'compiler/tests/qwen2_5_1_5b_decode_cmodel_test.py'),
                 '--opt',opt,'--compile',compiler,'--runtime-test',str(executable(a.build_dir,a.config,'decode')),
                 '--icu-export',str(executable(a.build_dir,a.config,'export')), '--input',str(source),
-                '--target-config',str(a.target_config),'--output-dir',str(out)]))
+                '--target-config',str(a.target_config),'--output-dir',str(out),
+                '--sxm-architecture',getattr(a,'sxm_architecture','wide')]))
         else:
+            sxm = ['--sxm-architecture',getattr(a,'sxm_architecture','wide')] if model.startswith('qwen2') else []
             phases.append(('compile', [compiler, '--input',str(source),
                 '--output',str(out/'decoder_layer.ftlpu'),'--target-config',str(a.target_config),
                 '--weight-bank','1','--kv-cache-capacity','256',
                 '--icu-compression','raw-macro',
-                '--mxm-execution','vector','--ffn-schedule','fused','--attention-schedule','tail',
+                '--mxm-execution','ws','--ffn-schedule','fused','--attention-schedule','tail',
+                *sxm,
                 '--projection-rope-overlap',a.projection_rope_overlap]))
             if a.suite != 'compile':
-                phases.append(('cmodel', [str(executable(a.build_dir,a.config,'qwen2' if model.startswith('qwen2') else 'qwen3')),
-                                          str(out/'decoder_layer.ftlpu')]))
+                if model.startswith('qwen2'):
+                    phases.append(('fixture',python+[str(ROOT/'compiler/tests/qwen2_5_1_5b_prefill_cmodel_fixture.py'),
+                        '--output-dir',str(out/'fixture')]))
+                    phases.append(('cmodel',[str(executable(a.build_dir,a.config,'decode')),
+                        str(out/'decoder_layer.ftlpu'),str(out/'fixture')]))
+                else:
+                    phases.append(('cmodel', [str(executable(a.build_dir,a.config,'qwen3')),
+                                              str(out/'decoder_layer.ftlpu')]))
     elif a.suite == 'official' or model == 'glm4_9b':
         # Pass exact paths so checkpoint directory names need not match model IDs.
         checkpoint = checkpoint_directory(a,model)
@@ -388,6 +481,9 @@ def run_case(a, model):
     out.mkdir(parents=True,exist_ok=True); work.mkdir(parents=True,exist_ok=True)
     temp = ROOT/'tmp/model_tests/_temp'; temp.mkdir(parents=True,exist_ok=True)
     env = clean_environment(temp)
+    if model == 'qwen2_5_1_5b':
+        env['FTLPU_QWEN_SXM_ARCHITECTURE'] = getattr(a, 'sxm_architecture', 'wide')
+        env['FTLPU_QWEN_KV_DUMP_DIR'] = str(out/'kv')
     official = needs_checkpoint(model,a.suite)
     report = dict(model=model,suite=a.suite,status='running',scope=case_scope(model,a.suite),
         weights='device_projection_fixture_w8a16' if a.suite in ATTENTION_SUITES else
@@ -395,6 +491,7 @@ def run_case(a, model):
         runtime_attempted=False,runtime_executed=False,numeric_passed=False,started_at=datetime.now(timezone.utc).isoformat(),
         target_config=str(a.target_config),target_sha256=digest(a.target_config),phases=[],artifacts={},results=str(out),
         output_contract=output_contract(model, a.suite),
+        sxm_architecture=getattr(a, 'sxm_architecture', 'wide') if model in ('qwen2_5_1_5b','qwen3_5_0_8b') else None,
         entry_sha256=digest(Path(__file__)),
         output_contract_helper_sha256=digest(Path(__file__).resolve().parents[1]/'compiler/tools/model_test_outputs.py'))
     path = out/'runner.json'; write_json(path,report)
@@ -454,7 +551,16 @@ def run_case(a, model):
                 if native.is_file():
                     value=json.loads(native.read_text(encoding='utf-8'))
                     report['native_report']=native_name
-                    report['metrics']=value.get('hardware_vs_quantized_reference',value.get('max_abs_errors',{}))
+                    # Preserve the harness's scope, precision, limits, states
+                    # and provenance instead of replacing its metric family
+                    # with an empty legacy max_abs_errors fallback.
+                    report.setdefault('native_reports',{})[native_name]=value
+                    families={key:value[key] for key in ('hardware_vs_quantized_reference',
+                        'max_abs_errors','metrics','context_metrics','end_to_end_context_metrics',
+                        'state_metrics','local_metrics') if key in value}
+                    if families:
+                        report.setdefault('native_metric_families',{})[native_name]=families
+                        report['metrics']=next(iter(families.values()))
                     if value.get('status')!='passed': raise RuntimeError(f'{native_name} did not report numerical success')
             if model == 'glm4_9b' and (a.suite in ATTENTION_SUITES or a.suite == 'decode'):
                 report['cases'] = collect_graph_cases(a, out)
@@ -470,8 +576,9 @@ def run_case(a, model):
                 report['artifacts'].update(pipeline_csv=trace.name,pipeline_html='pipeline.html')
                 linked = next((p for p in (out/'linked.ftlpu',out/'decoder.linked.ftlpu',out/'resident.runtime.ftlpu') if p.is_file()),None)
                 if linked:
-                    export=[str(executable(a.build_dir,a.config,'export')),str(linked),str(out/'icu_programs')]
-                    pre_execution = next((p for p in (out/'pre_execution_programs',out/'pre_execution') if p.is_dir()),None)
+                    export=[str(executable(a.build_dir,a.config,'export')),str(linked),str(out/'icu_programs'),
+                            '--compute-imem-segments']
+                    pre_execution = next((p for p in (out/'pre_execution_programs',out/'pre_execution',out/'resident.pre_execution') if p.is_dir()),None)
                     if pre_execution: export+=['--pre-execution-dir',str(pre_execution)]
                     start = time.monotonic()
                     code = execute(export,out/'icu_export.runner.log',env)
@@ -500,6 +607,8 @@ def main(argv=None):
     parser.add_argument('--build-dir',type=Path,default=default_build())
     parser.add_argument('--config',default='Release')
     parser.add_argument('--target-config',type=Path)
+    parser.add_argument('--sxm-architecture',choices=('wide','local'),default='wide',
+                        help='Match Qwen2.5/Qwen3.5 compiler layout and CModel SXM mode')
     parser.add_argument('--projection-rope-overlap', choices=('off', 'on'), default='off',
                         help='Qwen prefill/compile scheduling; fixed-port chain VXM baseline uses off')
     parser.add_argument('--output-root',type=Path,help='Override results as ROOT/model/suite')

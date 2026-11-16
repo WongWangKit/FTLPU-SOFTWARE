@@ -54,6 +54,7 @@ mlir::LogicalResult FunctionMemoryPlanner::bind(
         found != allocations_.end())
         return found->second.slices == allocation.slices
                 && found->second.base_row == allocation.base_row
+                && found->second.bank == allocation.bank
             ? mlir::success()
             : mlir::failure();
     allocations_.try_emplace(value, allocation);
@@ -356,6 +357,20 @@ mlir::ArrayAttr make_task_allocations(mlir::OpBuilder& builder,
 mlir::FailureOr<mlir::ArrayAttr> get_value_task_allocations(
     mlir::Value value)
 {
+    if (llvm::isa<mlir::BlockArgument>(value)) {
+        // A function argument obtains its physical placement from its first
+        // lowered consumer. Keep later residual users tied to that actual
+        // image rather than inventing another layout for the same SSA value.
+        mlir::ArrayAttr found;
+        for (auto *user:value.getUsers()) {
+            auto norm=llvm::dyn_cast<tensor::RmsNormTaskOp>(user);
+            if (!norm || norm.getInput()!=value) continue;
+            const auto allocations=norm.getInputAllocations();
+            if (found && found!=allocations) return mlir::failure();
+            found=allocations;
+        }
+        if (found) return found;
+    }
     if (auto op = value.getDefiningOp<tensor::MatmulTaskOp>())
         return op.getResultAllocations();
     if (auto op = value.getDefiningOp<tensor::L2NormTaskOp>())

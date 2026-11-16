@@ -142,7 +142,12 @@ void validate_sequential_frontend(const QueueKey& key,
             && software::runtime::is_macro_schedule_command(p.physical_words.front());})) {
         std::optional<std::size_t> end;
         for(const auto& p:packets) {
-            if(end && p.start_cycle<=*end) throw std::runtime_error("interleaving Macro domains on one ICU");
+            if(end && p.start_cycle<=*end) throw std::runtime_error(
+                "interleaving Macro domains on one ICU: queue="
+                +std::string(raw_loop_queue_name(key.first))+"["+std::to_string(key.second)
+                +"] previous_final_cycle="+std::to_string(*end)
+                +" next_start_cycle="+std::to_string(p.start_cycle)
+                +" next_final_cycle="+std::to_string(p.final_cycle));
             end=p.final_cycle;
         }
         return; // Packed frontend bandwidth is checked by the real raw decoder.
@@ -1402,13 +1407,15 @@ void emit_compiled_mem_read_sync(software::runtime::BinaryProgram& program)
             if (nextTag > std::numeric_limits<std::uint16_t>::max())
                 throw std::runtime_error(
                     "KV-cache MEM_READ_SYNC exhausted synchronization tags");
-            const auto hemisphere =
-                static_cast<Hemisphere>(segment.hemisphere);
             const auto side = static_cast<std::size_t>(segment.hemisphere);
             const std::size_t lane = nextLane.at(side)++
                 % program.hardware.c2c_streams_per_direction;
-            const std::size_t queueIndex = InstructionControlUnit::mem_queue(
-                hemisphere, segment.slice, binding.bank);
+            // The compiler may target a different MEM geometry than the
+            // CModel it was linked against. Queue addresses belong to the
+            // executable target, including the West hemisphere offset.
+            const std::size_t queueIndex =
+                (side * program.hardware.slices_per_hemisphere + segment.slice)
+                    * program.hardware.banks_per_slice + binding.bank;
             auto queue = std::ranges::find_if(program.queues,
                 [&](const QueueProgram& candidate) {
                     return candidate.kind == QueueKind::Mem
@@ -1457,7 +1464,13 @@ void lower_direct_raw_macro(software::runtime::BinaryProgram& program)
             [](const auto& command) { return is_macro_schedule_command(command); });
         if (!allMacro) {
             try {
-                auto lowered = link_macro_queue_controls(queue);
+                // Descriptors are compiler records, not fixed-width iMEM
+                // words. A packed image may contain multiple template runs
+                // of up to 65536 records each. Bound linking by its input;
+                // analyze_physical_imem below enforces real SRAM/context
+                // capacity equally for pure-Macro and Macro+NOP queues.
+                auto lowered = link_macro_queue_controls(
+                    queue, queue.commands.size());
                 indices.emplace(Key {queue.kind, queue.index}, std::move(lowered.command_indices));
                 queue = std::move(lowered.queue);
             } catch (const std::exception& error) {
@@ -1498,8 +1511,31 @@ void lower_direct_raw_macro(software::runtime::BinaryProgram& program)
         try {
             static_cast<void>(plan_compute_imem_segments(program));
         } catch (const std::exception& error) {
-            throw std::runtime_error("raw-macro exceeds physical i-MEM or Active Context capacity: "
-                + std::string(error.what()));
+            std::string detail;
+            bool mxmDepthOverflow=false;
+            bool incompatibleOverflow=false;
+            for (const auto& queue : physical.queues) {
+                if (!queue.deployment_overflow()) continue;
+                const bool mxm=queue.kind==QueueKind::MxmLoad
+                    || queue.kind==QueueKind::MxmCompute
+                    || queue.kind==QueueKind::MxmDequant;
+                mxmDepthOverflow|=mxm && queue.physical_overflow();
+                incompatibleOverflow|=queue.macro_context_overflow()
+                    || (queue.physical_overflow() && !mxm
+                        && queue.kind!=QueueKind::Vxm
+                        && queue.kind!=QueueKind::SxmTranspose
+                        && queue.kind!=QueueKind::SxmPermute);
+                detail += " queue=" + std::string(queue_kind_name(queue.kind))
+                    + "[" + std::to_string(queue.index) + "]"
+                    + " physical_slots=" + std::to_string(queue.physical_slots)
+                    + " depth=" + std::to_string(queue.depth)
+                    + " peak_macro_contexts=" + std::to_string(queue.peak_macro_contexts)
+                    + " macro_context_capacity=" + std::to_string(queue.macro_context_capacity);
+            }
+            throw IcuImemCapacityError(
+                "raw-macro exceeds physical i-MEM or Active Context capacity: "
+                    + std::string(error.what()) + detail,
+                mxmDepthOverflow && !incompatibleOverflow,program.max_cycle);
         }
     }
 }

@@ -1,6 +1,10 @@
 #include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
+#include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
+#include "ftlpu/compiler/Analysis/memory_resource_attrs.hpp"
+#include "mlir/IR/Builders.h"
 
 #include <array>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -49,4 +53,114 @@ int main()
             && qk_candidate->slices[0] == 4
             && qk_candidate->slices[1] == 5,
         "excluded concurrent slices were selected");
+
+    tensor::PhysicalMemoryAllocator rows(target);
+    const std::array<int64_t, 2> pair {0, 1};
+    require(mlir::succeeded(rows.reserve({"live_gate", {0,1},
+        4096,1024,0,7,false,1})), "gate reservation failed");
+    auto norm = rows.allocate({"norm",2,4736,33,0,2,pair,false,bank1,{},true});
+    require(mlir::succeeded(norm) && norm->base_row == 5120,
+        "row search did not preserve the live gate and move norm past it");
+    require(mlir::failed(rows.allocate({"too_large",2,4736,
+        target.memory().words_per_bank,0,2,pair,false,bank1,{},true})),
+        "row search escaped SRAM capacity");
+    tensor::PhysicalMemoryAllocator ports(target);
+    require(mlir::succeeded(ports.reserve({"read_domain", {0,1},
+        0,32,0,3,true,1})), "queue reservation failed");
+    require(mlir::failed(ports.allocate({"write_domain",2,32,32,
+        1,2,pair,true,bank1,{},true})),
+        "row search bypassed MEM ICU exclusivity");
+    require(mlir::succeeded(ports.allocate({"after_drain",2,0,32,
+        3,4,pair,true,bank1,{},true})),
+        "row search failed to reuse a drained queue");
+
+    // The graph and Tensor adapters share this resource engine. Check the
+    // semantics which a storage-only row allocator cannot represent.
+    using analysis::MemoryResourcePlanner;
+    using analysis::MemoryResourceRequest;
+    MemoryResourcePlanner shared({28,2,8192,2});
+    require(shared.addConstraint({"retained.state",{4,5},{0},1,
+        0,512,0,8,true,false}), "state constraint rejected");
+    require(shared.addConstraint({"state.alias",{4},{0},1,
+        256,128,0,8,true,false}), "alias union rejected");
+    require(shared.addConstraint({"future.consumer.weight",{4,5},{0},1,
+        0,0,6,7,false,true}), "future queue constraint rejected");
+    MemoryResourceRequest read{"producer",64,2,7,true,
+        {{{4,5},{0},1,512},{{6,7},{0},1,0}},true,{}};
+    auto selected=shared.allocate(read);
+    require(selected && selected->slices==std::vector<int64_t>({6,7})
+        && shared.lastSearch().queue_rejections>0,
+        "future consumer queue was ignored for a row-disjoint producer");
+    read.name="other_hemisphere";read.candidates={{{4,5},{0},2,0}};
+    require(bool(shared.allocate(read)), "independent hemisphere could not reuse SRAM");
+    read.name="other_bank";read.candidates={{{4,5},{1},1,0}};
+    require(bool(shared.allocate(read)), "independent bank could not reuse SRAM");
+    read.name="after_weight_drain";read.live_start=7;read.live_end=8;
+    read.candidates={{{4,5},{0},1,512}};
+    require(bool(shared.allocate(read)), "half-open queue lifetime was not released");
+
+    MemoryResourcePlanner atomic({32,2,8192,2});
+    require(atomic.addConstraint({"bank1.state",{0,1,2,3},{1},2,
+        0,8192,0,10,true,false}), "bank1 state rejected");
+    MemoryResourceRequest stripe{"striped",512,0,5,true,
+        {{{0,1,2,3},{0,1},3,0}},true,{}};
+    const auto reservations=atomic.regions().size();
+    require(!atomic.allocate(stripe) && atomic.regions().size()==reservations,
+        "failed multi-bank allocation partially reserved a bank");
+    stripe.candidates={{{4,5,6,7},{1,0},3,0}};
+    const auto striped=atomic.allocate(stripe);
+    require(striped && striped->banks==std::vector<int64_t>({1,0}),
+        "striped allocation lost its starting bank");
+    stripe.name="overlap";stripe.candidates={{{4,5,6,7},{0},2,512}};
+    require(!atomic.allocate(stripe), "striped queue ownership missed bank 0");
+
+    MemoryResourcePlanner capacity({28,2,8192,2});
+    require(!capacity.reserve({"overflow",{0},{0},1,
+        4,std::numeric_limits<int64_t>::max(),0,1,true,false}),
+        "overflowed row endpoint accepted");
+    require(!capacity.reserve({"outside",{28},{0},1,0,1,0,1,true,false}),
+        "out-of-bounds physical slice accepted");
+    require(!capacity.reserve({"duplicate",{0,0},{0},1,0,1,0,1,true,false}),
+        "duplicate byte plane accepted");
+    require(!capacity.reserve({"side",{0},{0},4,0,1,0,1,true,false}),
+        "unknown hemisphere accepted");
+
+    mlir::MLIRContext context;
+    mlir::Builder builder(&context);
+    auto aliasView=builder.getDictionaryAttr({
+        builder.getNamedAttr("slices",builder.getI64ArrayAttr({0,1,0,1})),
+        builder.getNamedAttr("bank",builder.getI64IntegerAttr(0)),
+        builder.getNamedAttr("base_row",builder.getI64IntegerAttr(0)),
+        builder.getNamedAttr("instruction_count",builder.getI64IntegerAttr(32)),
+        builder.getNamedAttr("hemisphere",builder.getStringAttr("west"))});
+    MemoryResourcePlanner views({28,2,8192,2});
+    require(analysis::addMemoryPlacementConstraint(views,target,aliasView,
+        "aliased.read",0,1,true), "aliased queue view could not be imported");
+    MemoryResourceRequest aliased{"new.write",32,0,1,true,{{{0,1},{0},2,2048}}};
+    require(!views.allocate(aliased), "aliased queue constraint lost exclusivity");
+
+    MemoryResourcePlanner ordering({28,2,8192,2});
+    require(ordering.addConstraint({"occupied",{0,1},{0},3,0,32,0,1,true,false}),
+        "transport test constraint rejected");
+    MemoryResourceRequest transport{"copy",32,0,1,true,
+        {{{0,1},{0},3,0},{{2,3},{0},3,0}},true,{},true};
+    auto low=ordering.allocate(transport);
+    require(low && low->base_row==0 && low->slices.front()==2,
+        "transport selected higher rows before a free low-row route");
+
+    std::string reason;
+    require(analysis::native_gdn_workspace_fits(target,reason),
+        "baseline native GDN arena unexpectedly unavailable");
+    auto compactMemory=target.memory();
+    compactMemory.slices_per_hemisphere=48;
+    const target::LPUTargetModel compact(compactMemory,target.streams(),target.throughput());
+    require(!analysis::native_gdn_workspace_fits(compact,reason) &&
+            reason.find("arena.48")!=std::string::npos,
+        "native GDN selected an unavailable beta pair instead of falling back");
+    auto shallowMemory=target.memory();
+    shallowMemory.words_per_bank=shallowMemory.sram_depth_rows=4096;
+    const target::LPUTargetModel shallow(shallowMemory,target.streams(),target.throughput());
+    require(!analysis::native_gdn_workspace_fits(shallow,reason) &&
+            reason.find("arena.50")!=std::string::npos,
+        "native GDN transposed-state capacity was not checked");
 }

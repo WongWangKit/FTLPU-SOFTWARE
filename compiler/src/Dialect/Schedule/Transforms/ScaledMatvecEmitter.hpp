@@ -2,8 +2,81 @@
 // retains a scaled matrix while streaming BF16 values into MXM IW;
 // the contraction never reloads the scaled matrix from MEM.
 // Its optional scaled-residual epilogue consumes the returning MXM stream.
+mlir::LogicalResult planScaledMatvecRoles(kernel::ScaledMatvecOp op,
+    mlir::IRRewriter& r,const target::LPUTargetModel& target,bool graphPrototypes)
+{
+    struct Role { const char *name; mlir::DictionaryAttr home; };
+    llvm::SmallVector<Role> roles;
+    for(const char *name:{"matrix_placement","scale_placement","vector_placement",
+            "scaled_placement","product_placement","value_placement",
+            "coefficient_placement","correction_placement","updated_placement",
+            "query_placement","readout_placement"})
+        if(auto p=op->getAttrOfType<mlir::DictionaryAttr>(name))roles.push_back({name,p});
+    const auto legal=[&](mlir::DictionaryAttr p) {
+        const auto bank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+        const auto base=p.getAs<mlir::IntegerAttr>("base_row").getInt();
+        const auto rows=p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        if(bank<0 || bank>=target.memory().banks_per_slice || base<0 || rows<=0 ||
+            base>target.memory().sram_depth_rows || rows>target.memory().sram_depth_rows-base)return false;
+        return llvm::all_of(p.getAs<mlir::ArrayAttr>("slices"),[&](mlir::Attribute a) {
+            const auto id=llvm::cast<mlir::IntegerAttr>(a).getInt();
+            return id>=0 && id<target.memory().slices_per_hemisphere;
+        });
+    };
+    tensor::PhysicalMemoryAllocator allocator(target);
+    llvm::SmallVector<int64_t> candidates;
+    for(int64_t s=0;s<target.memory().slices_per_hemisphere;++s)candidates.push_back(s);
+    if(graphPrototypes) {
+        // These are only edge-role preferences. The graph owns their actual
+        // liveness and may give two returned values different final homes.
+        // Preserve existing legal preferences, but never let a historical
+        // slice ID reject the target before graph allocation can take over.
+        // The marker is removed only after that graph plan is complete.
+        op->setAttr("ftlpu.graph_role_prototypes",r.getUnitAttr());
+        std::set<std::pair<int64_t,int64_t>> occupied;
+        for(const auto& role:roles)if(legal(role.home))
+            for(auto s:role.home.getAs<mlir::ArrayAttr>("slices"))
+                occupied.emplace(role.home.getAs<mlir::IntegerAttr>("bank").getInt(),
+                    llvm::cast<mlir::IntegerAttr>(s).getInt());
+        for(auto [bank,slice]:occupied)
+            if(mlir::failed(allocator.reserve({"native.role.preference",{slice},0,
+                    target.memory().sram_depth_rows,0,1,true,bank})))
+                return op.emitError("invalid native role preference reservation");
+    }
+    for(const auto& role:roles) {
+        if(graphPrototypes && legal(role.home))continue;
+        auto p=role.home;
+        llvm::SmallVector<int64_t> preferred,banks;
+        for(auto s:p.getAs<mlir::ArrayAttr>("slices"))
+            preferred.push_back(llvm::cast<mlir::IntegerAttr>(s).getInt());
+        const auto originalBank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+        if(originalBank>=0 && originalBank<target.memory().banks_per_slice)banks.push_back(originalBank);
+        for(int64_t bank=0;bank<target.memory().banks_per_slice;++bank)
+            if(bank!=originalBank)banks.push_back(bank);
+        const auto base=p.getAs<mlir::IntegerAttr>("base_row").getInt();
+        const auto rows=p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        // Standalone kernels conservatively retain all public arguments and
+        // returned values for the full invocation. In particular, readout
+        // cannot overwrite the updated state just because the graph form
+        // usually relocates those two outputs later.
+        auto chosen=allocator.allocate({role.name,int64_t(preferred.size()),base,rows,
+            0,1,preferred,true,banks,{}});
+        if(mlir::failed(chosen))chosen=allocator.allocate({role.name,int64_t(preferred.size()),base,rows,
+            0,1,candidates,true,banks,{}});
+        if(mlir::failed(chosen))return op.emitError("native public role cannot fit physical MEM queues: ")<<role.name;
+        llvm::SmallVector<mlir::Attribute> ids;
+        for(auto id:chosen->slices)ids.push_back(r.getI64IntegerAttr(id));
+        mlir::NamedAttrList planned(p);
+        planned.set("slices",r.getArrayAttr(ids));
+        planned.set("bank",r.getI64IntegerAttr(chosen->bank));
+        planned.set("base_row",r.getI64IntegerAttr(chosen->base_row));
+        op->setAttr(role.name,planned.getDictionary(r.getContext()));
+    }
+    return mlir::success();
+}
+
 mlir::LogicalResult planScaledMatvecMemory(mlir::func::FuncOp function,
-    const target::LPUTargetModel& target)
+    const target::LPUTargetModel& target,bool graphPrototypes)
 {
     mlir::IRRewriter r(function.getContext());
     for (auto op : function.getOps<kernel::ScaledMatvecOp>()) {
@@ -42,7 +115,8 @@ mlir::LogicalResult planScaledMatvecMemory(mlir::func::FuncOp function,
             op->setAttr("coefficient_table",placement(r,broadcast,40,"both",1,true,32));
             if(op.getCorrection().size()>=2) {
                 op->setAttr("updated_placement",placement(r,m,44,"both",1,true,32));
-                // Two head-sized buffers, on independent MEM ICU banks.
+                // Prototypes for two head-sized buffers. The shared native
+                // workspace allocator assigns independent MEM ICU queues.
                 auto rows=mlir::RankedTensorType::get({p.getDimSize(1),32},full?r.getF32Type():r.getBF16Type());
                 op->setAttr("correction_table",placement(r,rows,full?48:50,"both",1,true,32));
                 op->setAttr("correction_table_alt",placement(r,rows,full?48:50,"both",0,true,32));
@@ -52,6 +126,7 @@ mlir::LogicalResult planScaledMatvecMemory(mlir::func::FuncOp function,
                 }
             }
         }
+        if(mlir::failed(planScaledMatvecRoles(op,r,target,graphPrototypes)))return mlir::failure();
     }
     return mlir::success();
 }
@@ -62,6 +137,27 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
     llvm::SmallVector<kernel::ScaledMatvecOp> ops;
     function.walk([&](kernel::ScaledMatvecOp op){ops.push_back(op);});
     for(auto op:ops) {
+        if(op->hasAttr("ftlpu.graph_role_prototypes"))
+            return op.emitError("scaled_matvec graph roles must be allocated before schedule emission");
+        llvm::SmallVector<mlir::DictionaryAttr> outputs;
+        for(const char *name:{"scaled_placement","product_placement","correction_placement",
+                "updated_placement","readout_placement"})
+            if(auto p=op->getAttrOfType<mlir::DictionaryAttr>(name))outputs.push_back(p);
+        for(size_t i=0;i<outputs.size();++i)for(size_t j=0;j<i;++j) {
+            const auto a=outputs[i],b=outputs[j];
+            const auto row=[&](mlir::DictionaryAttr p,const char *name) {
+                return p.getAs<mlir::IntegerAttr>(name).getInt();
+            };
+            const auto ah=a.getAs<mlir::StringAttr>("hemisphere").getValue();
+            const auto bh=b.getAs<mlir::StringAttr>("hemisphere").getValue();
+            if(ah!=bh && ah!="both" && bh!="both")continue;
+            if(row(a,"bank")!=row(b,"bank") ||
+                row(a,"base_row")>=row(b,"base_row")+row(b,"instruction_count") ||
+                row(b,"base_row")>=row(a,"base_row")+row(a,"instruction_count"))continue;
+            for(auto slice:a.getAs<mlir::ArrayAttr>("slices"))
+                if(llvm::is_contained(b.getAs<mlir::ArrayAttr>("slices"),slice))
+                    return op.emitError("scaled_matvec public outputs overlap physical SRAM");
+        }
         r.setInsertionPoint(op);
         const auto loc=op.getLoc();
         auto m=llvm::cast<mlir::RankedTensorType>(op.getMatrix().getType());
@@ -330,7 +426,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
             };
             for(int64_t h=0;h<heads;++h) {
               auto expanded=buffer(h);
-              // At this boundary bank(h+1) is either unused or was fully
+              // At this boundary buffer(h+1) is either unused or was fully
               // consumed by head h-1. Broadcast while head h computes.
               const int64_t nextReady=h+1<heads?broadcastHead(h+1,cursor):0;
               // A readout completes one value tile's K reduction before

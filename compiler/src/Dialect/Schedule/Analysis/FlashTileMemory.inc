@@ -14,10 +14,24 @@ mlir::FailureOr<mlir::DictionaryAttr> planFlashTileMemory(
         || target.throughput().mxm_weight_buffers<2
         || !target.supports_mxm_weight_activation_overlap())return mlir::failure();
     mlir::NamedAttrList plan;
+    tensor::PhysicalMemoryAllocator allocator(target);
+    llvm::SmallVector<int64_t> availableSlices;
+    for(int64_t slice=0;slice<target.memory().slices_per_hemisphere;++slice)availableSlices.push_back(slice);
     const auto add=[&](llvm::StringRef name,int64_t first,int64_t planes,int64_t bank,int64_t count,llvm::StringRef role={}) {
         if(count>target.memory().sram_depth_rows)throw std::runtime_error("Flash tile planar allocation exceeds SRAM depth");
         llvm::SmallVector<int64_t> slices;
         for(int64_t i=0;i<planes;++i)slices.push_back(first+i);
+        auto selected=allocator.allocate({name.str(),planes,0,count,0,1,slices,true,{bank},{}});
+        if(mlir::failed(selected))selected=allocator.allocate({name.str(),planes,0,count,0,1,
+            availableSlices,true,{bank},{}});
+        if(mlir::failed(selected)) {
+            llvm::SmallVector<int64_t> otherBanks;
+            for(int64_t bnk=0;bnk<target.memory().banks_per_slice;++bnk)if(bnk!=bank)otherBanks.push_back(bnk);
+            if(!otherBanks.empty())selected=allocator.allocate({name.str(),planes,0,count,0,1,
+                availableSlices,true,otherBanks,{}});
+        }
+        if(mlir::failed(selected))throw std::runtime_error("Flash resource allocation failed: "+name.str());
+        slices.assign(selected->slices.begin(),selected->slices.end());bank=selected->bank;
         mlir::NamedAttrList p({
             b.getNamedAttr("kind",b.getStringAttr(planes==4?"fp32_quad_planar":"fp16_pair_planar")),
             b.getNamedAttr("hemisphere",b.getStringAttr("both")),
@@ -53,7 +67,8 @@ mlir::FailureOr<mlir::DictionaryAttr> planFlashTileMemory(
     add("exp",12,4,0,32);
     add("inverse",16,4,0,1);
     add("context",20,2,1,pairs*tiles*d,"flash_context");
-    if(auto sink=config.getAs<mlir::BoolAttr>("has_sink_tensor");sink && sink.getValue())
+    if(auto sink=config.getAs<mlir::BoolAttr>("has_sink_tensor");sink && sink.getValue()) {
         add("sink",24,4,0,2*pairs*tiles);
+    }
     return plan.getDictionary(b.getContext());
 }

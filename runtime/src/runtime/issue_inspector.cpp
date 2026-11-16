@@ -348,26 +348,30 @@ const LogicalQueueTimeline* find_queue(
     return &*found;
 }
 
-} // namespace
+struct MacroIssueSpan {
+    std::uint32_t first, last;
+    std::size_t command_index;
+};
 
-std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
+std::optional<std::vector<MacroIssueSpan>> inspect_macro_spans(
     const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
 {
-    if (queue.kind != QueueKind::Mem ||
-        !std::ranges::all_of(queue.commands, [](const QueueCommand& command) {
-            return command.instruction_kind == InstructionKind::Mem &&
-                is_macro_schedule_command(command);
-        }))
+    if (!std::ranges::all_of(queue.commands, is_macro_schedule_command))
         return std::nullopt;
 
-    std::vector<MemIssueRun> runs;
-    for (const auto& command : queue.commands) {
+    std::vector<MacroIssueSpan> runs;
+    for (std::size_t index = 0; index < queue.commands.size(); ++index) {
+        const auto& command = queue.commands[index];
+        if (command.instruction_kind != instruction_kind_for(queue.kind))
+            throw std::invalid_argument("overlap proof Macro FU kind does not match its queue");
         const auto m = decode_macro_schedule_command(command);
-        const auto mem = isa::decode_mem_instruction(words64(command));
-        if (mem.opcode != MemOpcode::Read && mem.opcode != MemOpcode::Write)
-            throw std::invalid_argument("overlap proof requires direct MEM addresses");
+        if (queue.kind == QueueKind::Mem) {
+            const auto mem = isa::decode_mem_instruction(words64(command));
+            if (mem.opcode != MemOpcode::Read && mem.opcode != MemOpcode::Write)
+                throw std::invalid_argument("overlap proof requires direct MEM addresses");
+        }
         if (!m.inner_count || !m.outer_count || !m.inner_interval || !m.outer_interval)
-            throw std::invalid_argument("invalid MEM macro iteration space");
+            throw std::invalid_argument("invalid Macro iteration space");
 
         // Check the cycle bound first. The 32-bit cycle horizon and positive
         // intervals also bound (outer + inner), so signed address deltas fit
@@ -392,15 +396,22 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
             if (work_left == 0) throw LogicalIssueAnalysisLimit();
             --work_left;
             runs.push_back({static_cast<std::uint32_t>(first),
-                static_cast<std::uint32_t>(end), mem.stream});
+                static_cast<std::uint32_t>(end), index});
         };
-        for (std::size_t row = 0; row < m.outer_count; ++row) {
-            const auto begin = m.start_cycle + row * m.outer_interval;
-            if (m.inner_interval == 1) {
-                append(begin, begin + last_inner);
+        // Either encoded axis can be the consecutive vector train. Treat
+        // axis permutations identically; keep sparse gaps as exact points.
+        const bool transpose = m.outer_interval == 1 && m.inner_interval != 1;
+        const auto count = transpose ? m.outer_count : m.inner_count;
+        const auto interval = transpose ? m.outer_interval : m.inner_interval;
+        const auto rows = transpose ? m.inner_count : m.outer_count;
+        const auto row_interval = transpose ? m.inner_interval : m.outer_interval;
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto begin = m.start_cycle + row * row_interval;
+            if (interval == 1) {
+                append(begin, begin + count - 1);
             } else {
-                for (std::size_t col = 0; col < m.inner_count; ++col) {
-                    const auto cycle = begin + col * m.inner_interval;
+                for (std::size_t col = 0; col < count; ++col) {
+                    const auto cycle = begin + col * interval;
                     append(cycle, cycle);
                 }
             }
@@ -408,11 +419,55 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
     }
     // Rows or packets may be emitted out of time order. A queue has one issue
     // port even when colliding packets select different SRs or addresses.
-    std::ranges::sort(runs, {}, &MemIssueRun::first);
+    std::ranges::sort(runs, {}, &MacroIssueSpan::first);
     for (std::size_t i = 1; i < runs.size(); ++i)
         if (runs[i].first <= runs[i - 1].last)
-            throw std::runtime_error("multiple functional issues on one MEM queue cycle: queue="
-                + std::to_string(queue.index) + " cycle=" + std::to_string(runs[i].first));
+            throw std::runtime_error("multiple functional issues on one queue cycle: queue="
+                + std::string(queue_kind_name(queue.kind)) + "[" + std::to_string(queue.index)
+                + "] cycle=" + std::to_string(runs[i].first));
+    return runs;
+}
+
+} // namespace
+
+std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
+    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
+{
+    if (queue.kind != QueueKind::Mem) return std::nullopt;
+    const auto spans = inspect_macro_spans(program, queue, work_left);
+    if (!spans) return std::nullopt;
+    std::vector<MemIssueRun> runs;
+    runs.reserve(spans->size());
+    for (const auto& span : *spans) {
+        const auto mem = isa::decode_mem_instruction(words64(queue.commands[span.command_index]));
+        runs.push_back({span.first, span.last, mem.stream});
+    }
+    return runs;
+}
+
+std::optional<std::vector<MxmIssueRun>> inspect_mxm_macro_runs(
+    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
+{
+    if (queue.kind != QueueKind::MxmLoad && queue.kind != QueueKind::MxmCompute
+        && queue.kind != QueueKind::MxmDequant) return std::nullopt;
+    const auto spans = inspect_macro_spans(program, queue, work_left);
+    if (!spans) return std::nullopt;
+    std::vector<MxmIssueRun> runs;
+    runs.reserve(spans->size());
+    for (const auto& span : *spans) {
+        std::optional<std::size_t> result;
+        if (queue.kind != QueueKind::MxmDequant) {
+            const auto m = isa::decode_mxm_instruction(words64(queue.commands[span.command_index]));
+            if (m.opcode == MxmControlOpcode::AccumulatorRead
+                || (m.opcode == MxmControlOpcode::Compute
+                    && m.accumulator_destination == MxmAccumulatorDestination::Stream)
+                || (m.opcode == MxmControlOpcode::IS
+                    && m.decode_operation == MxmIsOperation::StreamCompute
+                    && m.accumulator_destination == MxmAccumulatorDestination::Stream))
+                result = m.stream_base;
+        }
+        runs.push_back({span.first, span.last, result});
+    }
     return runs;
 }
 

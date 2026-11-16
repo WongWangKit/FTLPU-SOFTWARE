@@ -570,6 +570,7 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
                     }
                     const auto begin = firstRead - commonBarrierDrainCycles(target);
                     emitCommonBarrierCandidate(rewriter, ffn.getLoc(), *binding, page, begin, firstRead);
+                    emission.common_stop_windows.push_back({begin, firstRead});
                     mlir::OperationState cost(ffn.getLoc(), TimelineOp::getOperationName());
                     cost.addAttributes({rewriter.getNamedAttr("name", rewriter.getStringAttr("common_barrier.schedule_cost")),
                         rewriter.getNamedAttr("start", rewriter.getI64IntegerAttr(firstRead - 2 * commonBarrierDrainCycles(target))),
@@ -606,7 +607,8 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
             for (int64_t hemisphere = 0;
                  hemisphere < memory.hemispheres; ++hemisphere) {
                 const int64_t activationBase =
-                    reduction * m + mTile * tile;
+                    get_base_row(context.activation_route.getPlacement())
+                    + reduction * m + mTile * tile;
                 const bool finalReduction = block.final_reduction;
                 const int64_t resultStreamBase =
                     finalReduction
@@ -744,7 +746,7 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
                                     const int64_t slice =
                                         context.activation_slices[byte];
                                     const int64_t issueCycle = consumerCycle
-                                        - context.activation_latency;
+                                        - context.eastMxmLatency(slice);
                                     emitFfnMemTransfer3D(rewriter,
                                         ffn.getLoc(),
                                         issueCycle,
@@ -1003,10 +1005,10 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
 
                 if (!finalReduction) continue;
 
-                const auto gateTempSlices = target.ffn_gate_temp_slices();
-                const auto upTempSlices = target.ffn_up_temp_slices();
+                const auto& gateTempSlices = context.gate_temp_slices;
+                const auto& upTempSlices = context.up_temp_slices;
                 const int64_t pairsPerTempGroup =
-                    memory.sram_depth_rows / (mTileCount * tempRowsPerTile);
+                    context.temp_group_rows / (mTileCount * tempRowsPerTile);
                 const int64_t tempGroup = pair / pairsPerTempGroup;
                 if (2 * tempGroup + 1
                         >= static_cast<int64_t>(gateTempSlices.size())
@@ -1116,7 +1118,8 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
                                             - computeCycle;
                                     }
                                     auto placement = schedule_placement(
-                                        rewriter, {targetSlice}, tempBase,
+                                        rewriter, {targetSlice}, tempBase+
+                                            (projection==0?context.gate_temp_base_row:context.up_temp_base_row),
                                         tempRowsPerTile, 1,
                                         context.hemisphereName(hemisphere),
                                         "bf16_swiglu_temp_byte",

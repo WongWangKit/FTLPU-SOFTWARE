@@ -77,11 +77,9 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
     const int64_t mxmResultToVxmLatency =
         target_.throughput().accumulator_to_vxm_latency
         - target_.mxm_first_result_latency();
-    // The passive bridge traverses the configured VXM columns. Its latency
-    // is independent of the MXM result-window geometry; derive the phase
-    // correction instead of advancing every target by a fixed two cycles.
-    const int64_t firstResultAdvance = mxmResultToVxmLatency
-        - target_.throughput().vxm_alus;
+    // The passive bridge follows physical SR links, not the ALU chain.
+    // Compose target route latencies directly; subtracting an ALU-count
+    // correction would cancel the topology change on smaller MEM fabrics.
     const auto vxmBridgeToMemLatency = [&](int64_t slice) {
         return target_.transport_latency(
             target::StreamEndpoint::VxmBridgeResult,
@@ -103,8 +101,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
             const auto bridgeLatency = vxmBridgeToMemLatency(slice);
             if (!bridgeLatency) return -1;
             const int64_t remoteLatency =
-                mxmResultToVxmLatency + *bridgeLatency
-                    - firstResultAdvance;
+                mxmResultToVxmLatency + *bridgeLatency;
             finalOutputHemisphereStagger = std::max(
                 finalOutputHemisphereStagger,
                 tile + std::abs(*localLatency - remoteLatency));
@@ -539,8 +536,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                         if (!bridgeLatency) return -1;
                                         writeCycle = resultStart
                                             + mxmResultToVxmLatency
-                                            + *bridgeLatency
-                                            - firstResultAdvance;
+                                            + *bridgeLatency;
                                         packedStream = byte;
                                     }
                                     const int64_t queue =
@@ -975,7 +971,6 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                                     : 0)
                                                 + mxmResultToVxmLatency
                                                 + *bridgeLatency
-                                                - firstResultAdvance
                                                 - (!singleMxm && half == 0 ? 1 : 0);
                                             packedStream = resultStream + byte
                                                 - target_.streams()

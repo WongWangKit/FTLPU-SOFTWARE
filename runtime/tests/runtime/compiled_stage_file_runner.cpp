@@ -108,8 +108,36 @@ try {
         if (argc == 5) session.enable_execution_trace();
         session.load(std::move(package));
         for (const auto& [name,bytes] : initialInputs) session.set_input(name,bytes);
+        const auto dumpDiagnosticSram = [&] {
+            if (std::getenv("FTLPU_FILE_RUNNER_DEBUG_SRAM") == nullptr) return;
+            std::ofstream dump(std::string(argv[3]) + ".sram.bin",
+                std::ios::binary);
+            for (std::uint16_t hemisphere = 0;
+                 hemisphere < program.hardware.hemispheres; ++hemisphere)
+                for (std::uint16_t slice = 0;
+                     slice < program.hardware.slices_per_hemisphere; ++slice)
+                    for (std::uint16_t bank = 0;
+                         bank < program.hardware.banks_per_slice; ++bank)
+                        for (std::uint32_t row = 0;
+                             row < program.hardware.sram_depth_rows; ++row)
+                            for (std::uint32_t byte = 0;
+                                 byte < program.hardware.bytes_per_word; ++byte) {
+                                const auto value = dma->chip()
+                                    .read_mem_sram_lane_byte(
+                                        static_cast<ftlpu::Hemisphere>(hemisphere),
+                                        slice, bank,
+                                        byte / program.hardware.lanes_per_tile,
+                                        row,
+                                        byte % program.hardware.lanes_per_tile);
+                                dump.put(static_cast<char>(value));
+                            }
+        };
         try { session.run(128); }
         catch (...) {
+            // Explicit debug snapshots also work after STOP_CYCLE, where the
+            // ordinary output C2C path correctly refuses an undrained program.
+            // Raw SRAM files are diagnostic evidence, never acceptance output.
+            dumpDiagnosticSram();
             if (std::getenv("FTLPU_FILE_RUNNER_DEBUG_ICU") != nullptr) {
                 for (std::size_t queue = 0; queue < ftlpu::InstructionControlUnit::kMemQueues; ++queue) {
                     const auto& state = dma->chip().icu().mem_iq(queue);
@@ -141,29 +169,7 @@ try {
         session.write_last_linked_program(std::string(argv[3]) + ".runtime.ftlpu");
         session.write_pre_execution_icu_programs(std::string(argv[3]) + ".pre_execution");
         if (argc == 5) session.write_execution_trace_csv(argv[4]);
-        if (std::getenv("FTLPU_FILE_RUNNER_DEBUG_SRAM") != nullptr) {
-            std::ofstream dump(std::string(argv[3]) + ".sram.bin",
-                std::ios::binary);
-            for (std::uint16_t hemisphere = 0;
-                 hemisphere < program.hardware.hemispheres; ++hemisphere)
-                for (std::uint16_t slice = 0;
-                     slice < program.hardware.slices_per_hemisphere; ++slice)
-                    for (std::uint16_t bank = 0;
-                         bank < program.hardware.banks_per_slice; ++bank)
-                        for (std::uint32_t row = 0;
-                             row < program.hardware.sram_depth_rows; ++row)
-                            for (std::uint32_t byte = 0;
-                                 byte < program.hardware.bytes_per_word; ++byte) {
-                                const auto value = dma->chip()
-                                    .read_mem_sram_lane_byte(
-                                        static_cast<ftlpu::Hemisphere>(hemisphere),
-                                        slice, bank,
-                                        byte / program.hardware.lanes_per_tile,
-                                        row,
-                                        byte % program.hardware.lanes_per_tile);
-                                dump.put(static_cast<char>(value));
-                            }
-        }
+        dumpDiagnosticSram();
         if (std::getenv("FTLPU_SESSION_LINK_ONLY") != nullptr) {
             std::cout << "linked_only=1 arithmetic_executed=0\n";
             return 0;

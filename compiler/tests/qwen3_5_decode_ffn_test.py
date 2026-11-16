@@ -84,7 +84,7 @@ def main():
             model=provenance['repo'], revision=provenance['revision'],
             layer=meta['layer'], hidden_size=h, intermediate_size=n,
             scope='isolated_prefill_ffn' if args.prefill else 'isolated_decode_ffn', activation_source='deterministic_synthetic_rms_normalized',
-            weights='official_checkpoint_per_tensor_W8A16', mxm_execution='vector',
+            weights='official_checkpoint_per_tensor_W8A16', mxm_execution='ws',
             clock_mhz=clock, ddr_bandwidth_GB_s=memory['ddr_peak_bandwidth_mbytes_per_second']/1000,
             pass_limits=dict(nrmse=.03, worst_request_nrmse=.04), status='failed')
         print(f'Running {"prefill" if args.prefill else "decode"} FFN rows={batch} schedule={args.ffn_schedule}', flush=True)

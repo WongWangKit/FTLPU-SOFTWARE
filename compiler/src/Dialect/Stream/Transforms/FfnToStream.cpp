@@ -309,6 +309,10 @@ mlir::LogicalResult lower_ffn(
             rewriter.getNamedAttr(
                 "rhs_scale", op.getUpScaleAttr()),
         }));
+    if(auto workspace=op.gate->getAttr("temporary_workspace"))
+        gate_task->setAttr("temporary_workspace",workspace);
+    if(auto workspace=op.up->getAttr("temporary_workspace"))
+        up_task->setAttr("temporary_workspace",workspace);
 
     mlir::OperationState swish_state(
         op.getLoc(), stream::SwishTaskOp::getOperationName());

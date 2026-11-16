@@ -21,14 +21,14 @@ mlir::FailureOr<AttentionWeightTilePlan> planAttentionWeightTiles(
     const auto& streams = target.streams();
     const int64_t tile = throughput.mxm_rows;
     const int64_t loadSlices = memory.w8a16_weight_slice_count;
-    const auto storage = target.weight_storage_slices();
+    const auto storage = target.paged_weight_storage_slices();
     if (hidden <= 0 || queryHeads <= 0 || kvHeads <= 0
         || headDim <= 0 || hidden % tile != 0
         || headDim % tile != 0 || memory.banks_per_slice < 2
         || initialBank < 0 || initialBank >= memory.banks_per_slice
         || (throughput.mxms_per_hemisphere != 1
             && throughput.mxms_per_hemisphere != 2)
-        || loadSlices <= 0 || storage.size() < 2 * loadSlices
+        || loadSlices <= 0 || storage.size() < loadSlices
         || storage.size() % loadSlices != 0
         || streams.c2c_streams_per_direction <= 0)
         return mlir::failure();

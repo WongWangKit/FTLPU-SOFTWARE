@@ -24,6 +24,7 @@
 #include "llvm/Support/InitLLVM.h"
 
 #include <filesystem>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -46,6 +47,7 @@ struct Args {
     std::filesystem::path input;
     std::filesystem::path output;
     std::filesystem::path target_config;
+    std::string sxm_architecture;
     InputStage input_stage{InputStage::StableHlo};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
@@ -92,6 +94,11 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--input-stage")
             args.input_stage = parse_input_stage(next());
         else if (argument == "--target-config") args.target_config = next();
+        else if (argument == "--sxm-architecture") {
+            args.sxm_architecture = next();
+            if (args.sxm_architecture != "wide" && args.sxm_architecture != "local")
+                throw std::runtime_error("SXM architecture must be wide or local");
+        }
         else if (argument == "--weight-bank")
             args.weight_bank = std::stoll(next());
         else if (argument == "--kv-cache-capacity")
@@ -169,6 +176,7 @@ Args parse_args(int argc, char** argv)
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
             "[--target-config target.json] [--weight-bank 0|1] "
+            "[--sxm-architecture wide|local] "
             "[--kv-cache-capacity tokens] "
             "[--mxm-execution auto|ws|is] "
             "[--icu-compression raw-macro] "
@@ -221,6 +229,9 @@ try {
     auto module = mlir::parseSourceFile<mlir::ModuleOp>(
         args.input.string(), &context);
     if (!module) return 1;
+    if (!args.sxm_architecture.empty())
+        (*module)->setAttr("ftlpu.sxm_wide",
+            mlir::BoolAttr::get(&context, args.sxm_architecture == "wide"));
     const auto inheritedProjectionRopeOverlap =
         (*module)->getAttrOfType<mlir::BoolAttr>(
             "ftlpu.projection_rope_overlap");
@@ -305,6 +316,13 @@ try {
         (*module)->setAttr("ftlpu.external_sram_preload",
             mlir::BoolAttr::get(&context, true));
 
+    const bool canRetrySerialWeights=!args.direct_ffn_up_3d
+        && (args.input_stage==InputStage::StableHlo || args.input_stage==InputStage::Kernel)
+        && effectiveCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro;
+    mlir::OwningOpRef<mlir::ModuleOp> sourceModule;
+    if(canRetrySerialWeights)
+        sourceModule=mlir::cast<mlir::ModuleOp>((*module)->clone());
+    const auto lowerProgram=[&](mlir::ModuleOp loweringModule) {
     mlir::PassManager passes(&context);
     // Verify the operator-owned closed-form Schedule IR once before direct
     // command lowering and verify the resulting Command IR once afterward.
@@ -355,16 +373,62 @@ try {
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_schedule_to_command_pass());
     if (args.pass_timing) llvm::errs() << "compile: running lowering and verification passes\n";
-    if (mlir::failed(passes.run(*module))) return 1;
+    if (mlir::failed(passes.run(loweringModule)))
+        throw std::runtime_error("compiler lowering or schedule verification failed");
     if (args.pass_timing) llvm::errs() << "compile: verifying Command IR\n";
-    if (mlir::failed(mlir::verify(*module))) return 1;
+    if (mlir::failed(mlir::verify(loweringModule)))
+        throw std::runtime_error("compiler Command IR verification failed");
 
     std::error_code error;
     std::filesystem::create_directories(args.output.parent_path(), error);
     if (args.pass_timing) llvm::errs() << "compile: encoding ICU image\n";
-    if (args.pass_timing) (*module)->setAttr("ftlpu.report_encoding_progress", mlir::UnitAttr::get(&context));
-    auto program =
-        ftlpu::compiler::target::translate_command_module(*module);
+    if (args.pass_timing) loweringModule->setAttr("ftlpu.report_encoding_progress", mlir::UnitAttr::get(&context));
+    return ftlpu::compiler::target::translate_command_module(loweringModule);
+    };
+    ftlpu::software::runtime::BinaryProgram program;
+    std::size_t retryBaselineMaxCycle=0;
+    int64_t selectedCompactQueryGroups=-1;
+    try {
+        program=lowerProgram(*module);
+    } catch(const ftlpu::compiler::target::IcuImemCapacityError& capacity) {
+        const auto inherited=sourceModule
+            ? (*sourceModule)->getAttrOfType<mlir::BoolAttr>("ftlpu.mxm_compact_serial_kv")
+            : mlir::BoolAttr{};
+        if(!canRetrySerialWeights || !capacity.serial_weight_retry_eligible
+            || (inherited && inherited.getValue())) throw;
+        std::cerr << "compiler resource retry: " << capacity.what()
+            << "\nretrying original high-level graph with serial K/V weight buffers; "
+               "physical hardware and dynamic C2C synchronization are unchanged\n";
+        retryBaselineMaxCycle=capacity.max_cycle;
+        const auto queryLimitAttr=(*module)->getAttrOfType<mlir::IntegerAttr>(
+            "ftlpu.mxm_compact_serial_query_group_limit");
+        const int64_t queryLimit=queryLimitAttr ? std::max<int64_t>(0,queryLimitAttr.getInt()) : 0;
+        for(int64_t queryGroups=0;queryGroups<=queryLimit;++queryGroups) {
+            // Every candidate starts from the imported high-level graph.
+            // Never alter or compress a previously lowered issue stream.
+            module=mlir::cast<mlir::ModuleOp>((*sourceModule)->clone());
+            (*module)->setAttr("ftlpu.mxm_compact_serial_kv",mlir::BoolAttr::get(&context,true));
+            (*module)->setAttr("ftlpu.mxm_compact_serial_query_groups",
+                mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),queryGroups));
+            try {
+                program=lowerProgram(*module);
+                selectedCompactQueryGroups=queryGroups;
+                break;
+            } catch(const ftlpu::compiler::target::IcuImemCapacityError& next) {
+                if(!next.serial_weight_retry_eligible || queryGroups==queryLimit) throw;
+                std::cerr << "compiler resource retry: serial_kv query_groups=" << queryGroups
+                    << " still exceeds MXM iMEM: " << next.what()
+                    << "\nretrying with " << queryGroups+1 << " complete compact Query groups\n";
+            }
+        }
+        std::cerr << "compiler resource retry accepted: strategy=serial_kv"
+            << " compact_query_groups=" << selectedCompactQueryGroups
+            << " original_max_cycle=" << capacity.max_cycle
+            << " max_cycle=" << program.max_cycle
+            << " extra_compute_schedule_cycles="
+            << (static_cast<std::int64_t>(program.max_cycle)
+                -static_cast<std::int64_t>(capacity.max_cycle)) << '\n';
+    }
     if (args.verify_icu_issues) {
         std::stringstream encoded(std::ios::in | std::ios::out | std::ios::binary);
         ftlpu::software::runtime::write_binary_program(program,encoded);
@@ -391,6 +455,21 @@ try {
     }
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
     ftlpu::software::runtime::write_binary_program(program, args.output);
+    auto resourcePlanPath=args.output;
+    resourcePlanPath += ".resource_plan.json";
+    std::ofstream resourcePlan(resourcePlanPath);
+    if(!resourcePlan) throw std::runtime_error("cannot write compiler resource plan");
+    resourcePlan << "{\n  \"strategy\": \""
+        << (selectedCompactQueryGroups>=0 ? "serial_kv" : "default")
+        << "\",\n  \"compact_query_groups\": " << std::max<int64_t>(0,selectedCompactQueryGroups)
+        << ",\n  \"physical_weight_buffers\": " << target.throughput().mxm_weight_buffers
+        << ",\n  \"original_max_cycle\": "
+        << (selectedCompactQueryGroups>=0 ? retryBaselineMaxCycle : program.max_cycle)
+        << ",\n  \"max_cycle\": " << program.max_cycle
+        << ",\n  \"extra_compute_schedule_cycles\": "
+        << (selectedCompactQueryGroups>=0
+            ? static_cast<std::int64_t>(program.max_cycle)-static_cast<std::int64_t>(retryBaselineMaxCycle) : 0)
+        << "\n}\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "ftlpu-compile failed: " << error.what() << '\n';

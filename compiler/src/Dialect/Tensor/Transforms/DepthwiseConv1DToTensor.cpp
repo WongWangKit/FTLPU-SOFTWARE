@@ -1,4 +1,8 @@
 #include "KernelToTensorLowering.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
+#include "ftlpu/compiler/Target/graph_weight_paging.hpp"
+
+#include <set>
 
 namespace ftlpu::compiler::tensor_lowering {
 
@@ -100,6 +104,94 @@ mlir::LogicalResult lower_depthwise_conv1d(kernel::DepthwiseConv1DOp op,
         }
         scratch.push_back(make_task_allocation(rewriter, *allocation,
             make_placement_attr(rewriter, *allocation)));
+    }
+
+    const auto target = target::LPUTargetModel::from_operation(op);
+    if (mlir::failed(target)) return mlir::failure();
+    const auto getPlacement = [](mlir::Attribute allocation) {
+        return llvm::cast<mlir::DictionaryAttr>(allocation)
+            .getAs<mlir::DictionaryAttr>("placement");
+    };
+    const auto legal = [&](mlir::DictionaryAttr p) {
+        const auto row = p.getAs<mlir::IntegerAttr>("base_row").getInt();
+        const auto rows = p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        const auto bank = p.getAs<mlir::IntegerAttr>("bank").getInt();
+        return row >= 0 && rows > 0 && row <= target->memory().sram_depth_rows
+            && rows <= target->memory().sram_depth_rows-row
+            && bank >= 0 && bank < target->memory().banks_per_slice
+            && llvm::all_of(p.getAs<mlir::ArrayAttr>("slices"), [&](mlir::Attribute a) {
+                const auto slice = llvm::cast<mlir::IntegerAttr>(a).getInt();
+                return slice >= 0 && slice < target->memory().slices_per_hemisphere;
+            });
+    };
+    // The fixed BF16 chain does not use the legacy second SiLU image. Do not
+    // invent storage for an unused, out-of-range compatibility descriptor.
+    // Keep existing legal descriptors unchanged for established targets.
+    if (resultType.getElementType().isBF16() && !legal(getPlacement(scratch.back())))
+        scratch.pop_back();
+    if (llvm::any_of(scratch, [&](mlir::Attribute a) { return !legal(getPlacement(a)); })) {
+        // Historical homes are preferences. A smaller target must allocate
+        // real private queues before the graph plans its live public values.
+        // Preserve every already legal private home; avoid operand and C2C
+        // queues while assigning only the out-of-range requests.
+        tensor::PhysicalMemoryAllocator physical(*target);
+        std::set<std::pair<int64_t,int64_t>> occupied;
+        const auto protect = [&](mlir::DictionaryAttr p) {
+            if (!legal(p)) return; // public graph roles may still be prototypes
+            const auto bank = p.getAs<mlir::IntegerAttr>("bank").getInt();
+            for (auto a : p.getAs<mlir::ArrayAttr>("slices"))
+                occupied.emplace(bank,llvm::cast<mlir::IntegerAttr>(a).getInt());
+        };
+        for (auto a : *input) protect(getPlacement(a));
+        for (auto a : *weight) protect(getPlacement(a));
+        for (auto a : *result) protect(getPlacement(a));
+        for (auto a : scratch) protect(getPlacement(a));
+        auto module = op->getParentOfType<mlir::ModuleOp>();
+        if (module && module->hasAttr("ftlpu.weight_paging_policy")) {
+            const auto pages = target::GraphWeightPaging::resolve(*target,module->getAttrDictionary());
+            if (pages.overlap)
+                for (int64_t bank=0;bank<target->memory().banks_per_slice;++bank)
+                    for (int64_t slice=pages.slice_base;slice<pages.slice_base+pages.slice_count;++slice)
+                        occupied.emplace(bank,slice);
+        }
+        for (auto [bank,slice] : occupied)
+            if (mlir::failed(physical.reserve({"conv.live",{slice},0,
+                    target->memory().sram_depth_rows,0,1,true,bank})))
+                return op.emitError("invalid Conv private workspace reservation");
+        llvm::SmallVector<int64_t> candidates;
+        for (int64_t slice=0;slice<target->memory().slices_per_hemisphere;++slice)
+            candidates.push_back(slice);
+        for (size_t index=0;index<scratch.size();++index) {
+            auto p=getPlacement(scratch[index]);
+            if (legal(p)) continue;
+            const auto count=p.getAs<mlir::ArrayAttr>("slices").size();
+            const auto rows=p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+            const auto preferred=p.getAs<mlir::IntegerAttr>("bank").getInt();
+            llvm::SmallVector<int64_t> banks{preferred};
+            for (int64_t bank=0;bank<target->memory().banks_per_slice;++bank)
+                if (bank!=preferred) banks.push_back(bank);
+            auto chosen=physical.allocate({"conv.scratch"+std::to_string(index),
+                int64_t(count),0,rows,0,1,candidates,true,banks,{}});
+            if (mlir::failed(chosen))
+                return op.emitError("Conv private workspace cannot fit independent MEM/C2C queues");
+            llvm::SmallVector<mlir::Attribute> ids;
+            for (auto slice:chosen->slices) ids.push_back(rewriter.getI64IntegerAttr(slice));
+            mlir::NamedAttrList home(p);
+            home.set("slices",rewriter.getArrayAttr(ids));
+            home.set("bank",rewriter.getI64IntegerAttr(chosen->bank));
+            home.set("base_row",rewriter.getI64IntegerAttr(chosen->base_row));
+            mlir::NamedAttrList allocation(llvm::cast<mlir::DictionaryAttr>(scratch[index]));
+            allocation.set("placement",home.getDictionary(rewriter.getContext()));
+            if (auto address=allocation.get("address")) {
+                mlir::NamedAttrList fields(llvm::cast<mlir::DictionaryAttr>(address));
+                fields.set("hemisphere",home.get("hemisphere"));
+                fields.set("slice",rewriter.getI64IntegerAttr(chosen->slices.front()));
+                fields.set("bank",rewriter.getI64IntegerAttr(chosen->bank));
+                fields.set("word",rewriter.getI64IntegerAttr(chosen->base_row));
+                allocation.set("address",fields.getDictionary(rewriter.getContext()));
+            }
+            scratch[index]=allocation.getDictionary(rewriter.getContext());
+        }
     }
 
     rewriter.setInsertionPoint(op);

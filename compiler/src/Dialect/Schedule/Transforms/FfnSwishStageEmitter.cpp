@@ -304,12 +304,12 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
     auto& rewriter = context.rewriter;
     auto& ffn = context.ffn;
     const auto& target = context.target;
-    const auto gateSlices = target.ffn_gate_temp_slices();
-    const auto upSlices = target.ffn_up_temp_slices();
+    const auto& gateSlices = context.gate_temp_slices;
+    const auto& upSlices = context.up_temp_slices;
     const int64_t tile = context.tile();
     const int64_t rows = context.projection_timeline.m_tile_count == 1
         ? std::min(tile, context.m()) : tile;
-    const int64_t pairsPerGroup = target.memory().sram_depth_rows
+    const int64_t pairsPerGroup = context.temp_group_rows
         / (context.projection_timeline.m_tile_count * rows);
     int64_t maxRead = 0, maxWrite = 0;
     for (auto slice : gateSlices) maxRead = std::max(maxRead, context.westLatency(slice));
@@ -321,6 +321,24 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
     // Multi-token-tile WRITE3D domains must retire completely before reuse.
     const bool streaming = context.strategy == FfnScheduleStrategy::Fused
         && context.projection_timeline.m_tile_count == 1;
+    auto stopWindows = projection.common_stop_windows;
+    std::sort(stopWindows.begin(), stopWindows.end(),
+        [](const auto& lhs, const auto& rhs) { return lhs.start < rhs.start; });
+    // The fused task includes both hemisphere mirror transfers, not only
+    // the VXM input/read domain. Derive its complete live interval from the
+    // same transport and local pipeline terms as emitHiddenMirrorCopies.
+    int64_t mirrorReadLatency = 0, mirrorBridgeLatency = 0;
+    for (int64_t slice : context.hidden_slices) {
+        mirrorReadLatency = std::max(mirrorReadLatency, context.westLatency(slice) + 1);
+        mirrorBridgeLatency = std::max(mirrorBridgeLatency, target.transport_latency(
+            target::StreamEndpoint::VxmBridgeResult, target::StreamEndpoint::Mem,
+            target::StreamDirection::East, slice).value());
+    }
+    const int64_t mirrorLastOffset = rows - 1 + ffn_swish_result_latency(target)
+        + maxWrite + mirrorReadLatency + 2
+        + (target.memory().hemispheres - 1)
+            * (tile + mirrorReadLatency + mirrorBridgeLatency + 1)
+        + mirrorBridgeLatency + rows - 1;
     int64_t inputCycle = streaming ? 0 : context.projection_timeline.final_projection_cycle
         + context.projection_timeline.accumulator_queue_release;
     if (!streaming)
@@ -343,6 +361,16 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
         if (streaming)
             inputCycle = std::max(inputCycle,
                 std::max(east.deferred_ready_cycle, west->deferred_ready_cycle) + maxRead + 2);
+        if (streaming) {
+            // Choose the closed task's launch before materializing any ICU
+            // domains. This preserves dynamic waits: no DDR completion time
+            // is predicted and no already-issued instruction is interrupted.
+            for (const auto& window : stopWindows) {
+                if (inputCycle - maxRead >= window.end) continue;
+                if (inputCycle + mirrorLastOffset < window.start) break;
+                inputCycle = window.end + maxRead;
+            }
+        }
         const auto group = east.pair / pairsPerGroup;
         if (2 * group + 1 >= gateSlices.size() || 2 * group + 1 >= upSlices.size())
             return mlir::failure();
@@ -356,11 +384,11 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
                 const auto upSlice = upSlices[2 * group + byte];
                 gateValue = context.emitSliceRead(completed->gate_temp,
                     context.activation_route, inputCycle - context.westLatency(gateSlice),
-                    gateSlice, address, rows, 1, completed->hemisphere * 16 + byte,
+                    gateSlice, address+context.gate_temp_base_row, rows, 1, completed->hemisphere * 16 + byte,
                     "west", "vxm_bf16", hemi).getOutput();
                 upValue = context.emitSliceRead(completed->up_temp,
                     context.activation_route, inputCycle - context.westLatency(upSlice),
-                    upSlice, address, rows, 1, completed->hemisphere * 16 + 2 + byte,
+                    upSlice, address+context.up_temp_base_row, rows, 1, completed->hemisphere * 16 + 2 + byte,
                     "west", "vxm_bf16", hemi).getOutput();
             }
         }
@@ -392,6 +420,9 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
             if (mlir::failed(emitHiddenMirrorCopies(context, tiles,
                     result.last_cycle, result)))
                 return mlir::failure();
+            if (result.last_cycle > inputCycle + mirrorLastOffset)
+                return ffn.getOperation()->emitError(
+                    "SwiGLU mirror exceeds its planned common-stop lifetime");
             inputCycle = result.last_cycle + maxRead + 2;
         } else {
             inputCycle += rows + latency + maxWrite + maxRead + 2;
@@ -416,13 +447,13 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
     auto& rewriter = context.rewriter;
     auto& ffn = context.ffn;
     const auto& target = context.target;
-    const auto gateSlices = target.ffn_gate_temp_slices();
-    const auto upSlices = target.ffn_up_temp_slices();
+    const auto& gateSlices = context.gate_temp_slices;
+    const auto& upSlices = context.up_temp_slices;
     const auto& timeline = context.projection_timeline;
     const int64_t tile = context.tile();
     const int64_t rows = timeline.m_tile_count == 1
         ? std::min(tile, context.m()) : tile;
-    const int64_t depth = target.memory().sram_depth_rows;
+    const int64_t depth = context.temp_group_rows;
     if (rows <= 0 || timeline.m_tile_count <= 0
         || depth < timeline.m_tile_count * rows || gateSlices.size() < 4) {
         ffn.getOperation()->emitError("invalid SR SwiGLU replay geometry");
@@ -513,11 +544,11 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                         // MEM register group costs one cycle.
                         const int64_t latency = std::abs(dstGroup - srcGroup);
                         emitFfnMemTransfer3D(rewriter, ffn.getLoc(), nextCycle,
-                            hemisphere, src, "read", base, packed,
+                            hemisphere, src, "read", base+context.gate_temp_base_row, packed,
                             rows, 1, 1, context.temp_bank, sourceDomain);
                         emitFfnMemTransfer3D(rewriter, ffn.getLoc(),
                             nextCycle + latency, hemisphere, dst, "write",
-                            replayBase, packed, samples, 1, 1, context.temp_bank);
+                            replayBase+context.gate_temp_base_row, packed, samples, 1, 1, context.temp_bank);
                         copyEnd = std::max(copyEnd, nextCycle + latency + samples);
                     }
                     const int64_t inputCycle = copyEnd + maxRead + 2;
@@ -529,18 +560,18 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                         auto gateRead = context.emitSliceRead(leader->gate_temp,
                             context.activation_route,
                             inputCycle - context.westLatency(gateSlice),
-                            gateSlice, base, rows, 1, stream + byte,
+                            gateSlice, base+context.gate_temp_base_row, rows, 1, stream + byte,
                             "west", "vxm_bf16", hemi);
                         setFfnLoopDomain3D(gateRead, rewriter, sourceDomain);
                         gateValue = gateRead.getOutput();
                         emitFfnMemTransfer3D(rewriter, ffn.getLoc(),
                             inputCycle + 8 - context.westLatency(replaySlice),
-                            hemisphere, replaySlice, "read", replayBase,
+                            hemisphere, replaySlice, "read", replayBase+context.gate_temp_base_row,
                             32 + stream + 4 + byte, samples, 1, 1, context.temp_bank);
                         auto upRead = context.emitSliceRead(leader->up_temp,
                             context.activation_route,
                             inputCycle + 9 - context.westLatency(upSlice),
-                            upSlice, base, rows, 1, stream + 2 + byte,
+                            upSlice, base+context.up_temp_base_row, rows, 1, stream + 2 + byte,
                             "west", "vxm_bf16", hemi);
                         setFfnLoopDomain3D(upRead, rewriter, sourceDomain);
                         upValue = upRead.getOutput();
@@ -611,8 +642,8 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
         std::min<int64_t>(pairStep, pairCount);
     const int64_t weightLoadCycles =
         context.projection_timeline.weight_load_cycles;
-    const auto gateTempSlices = target.ffn_gate_temp_slices();
-    const auto upTempSlices = target.ffn_up_temp_slices();
+    const auto& gateTempSlices = context.gate_temp_slices;
+    const auto& upTempSlices = context.up_temp_slices;
     if (tile <= 0 || mTileCount <= 0 || pairCount <= 0
         || throughput.mxm_block_rows <= 0 || memory.hemispheres <= 0
         || memory.hemispheres > 2
@@ -622,7 +653,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
         return mlir::failure();
     }
     const int64_t pairsPerTempGroup =
-        memory.sram_depth_rows / (mTileCount * tile);
+        context.temp_group_rows / (mTileCount * tile);
     const int64_t requiredTempSlices =
         2 * ((pairCount + pairsPerTempGroup - 1) / pairsPerTempGroup);
     if (pairsPerTempGroup <= 0
@@ -743,7 +774,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                             leader->gate_temp,
                             context.activation_route,
                             tileInputCycle - context.westLatency(gateSlice),
-                            gateSlice, tempBase, tile, 1,
+                            gateSlice, tempBase+context.gate_temp_base_row, tile, 1,
                             streamBase + byte, "west", "vxm_bf16",
                             context.hemisphereName(hemisphere));
                         setFfnLoopDomain3D(
@@ -753,7 +784,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                             leader->up_temp,
                             context.activation_route,
                             tileInputCycle - context.westLatency(upSlice),
-                            upSlice, tempBase, tile, 1,
+                            upSlice, tempBase+context.up_temp_base_row, tile, 1,
                             streamBase + 2 + byte, "west", "vxm_bf16",
                             context.hemisphereName(hemisphere));
                         setFfnLoopDomain3D(
@@ -887,13 +918,13 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
             gateValue = context.emitSliceRead(completed.gate_temp,
                 context.activation_route,
                 start - context.westLatency(gateSlice), gateSlice,
-                tempBase, tile, 1, tempStreamBase + byte, "west",
+                tempBase+context.gate_temp_base_row, tile, 1, tempStreamBase + byte, "west",
                 "vxm_bf16",
                 context.hemisphereName(completed.hemisphere)).getOutput();
             upValue = context.emitSliceRead(completed.up_temp,
                 context.activation_route,
                 start - context.westLatency(upSlice), upSlice,
-                tempBase, tile, 1, tempStreamBase + 2 + byte,
+                tempBase+context.up_temp_base_row, tile, 1, tempStreamBase + 2 + byte,
                 "west", "vxm_bf16",
                 context.hemisphereName(completed.hemisphere)).getOutput();
         }

@@ -165,6 +165,23 @@ std::vector<Box> split_boxes(const AffineLoopDomain& loop, MxmBufferSelection bu
     for(std::size_t axis=cut;axis<3;++axis) base.counts[axis]=1;
     const auto visit=[&](auto&& self,int axis,Box box)->void {
         if(axis<static_cast<int>(cut)) { boxes.push_back(box);return; }
+        if(static_cast<std::size_t>(axis)==terminalDimension
+            && terminalDimension<bufferAxis) {
+            // A terminal policy changes only at the last coordinate. Keep
+            // the preceding contiguous coordinates in one affine box when
+            // the selected weight buffer is constant across this axis.
+            // Higher axes remain enumerated: their nonterminal and terminal
+            // boxes must execute in order, never as interleaved ICU macros.
+            const auto count=loop.counts[axis];
+            if(count>1) {
+                auto prefix=box;
+                prefix.counts[axis]=count-1;
+                self(self,axis-1,prefix);
+            }
+            box.origin.index[axis]=count-1;
+            self(self,axis-1,box);
+            return;
+        }
         for(std::size_t i=0;i<loop.counts[axis];++i) {
             box.origin.index[axis]=i;self(self,axis-1,box);
         }

@@ -25,6 +25,36 @@ def require(text: str, marker: str, artifact: Path) -> None:
         raise AssertionError(f"{artifact} is missing {marker!r}")
 
 
+def verify_raw_staging_extent(stream_text: str, schedule_text: str, current_len: int) -> None:
+    """Reject raw Q/K copies that touch unproduced per-lane staging rows."""
+    placement = re.search(r'\brope_staging = \{([^}]*)\}', stream_text)
+    if placement is None:
+        raise AssertionError('WS decode is missing its raw Q/K staging allocation')
+    integer = lambda text, name: int(re.search(r'\b'+name+r' = (-?\d+) : i64', text).group(1))
+    base = integer(placement[1], 'base_row')
+    end = base + integer(placement[1], 'instruction_count')
+    bank = integer(placement[1], 'bank')
+    slices = {int(x) for x in re.search(r'slices = \[([^]]+)\]', placement[1])[1].split(',')}
+    qkv = next(line for line in schedule_text.splitlines()
+               if 'ftlpu.schedule.timeline' in line and 'name = "qkv"' in line)
+    qkv_end = integer(qkv, 'end')
+    checked = 0
+    for line in schedule_text.splitlines():
+        if 'ftlpu.schedule.mem_transfer {' not in line:
+            continue
+        if (integer(line, 'cycle') >= qkv_end or integer(line, 'bank') != bank
+            or integer(line, 'slice') not in slices
+            or not base <= integer(line, 'address') < end):
+            continue
+        checked += 1
+        # This entry's supported decode contract is one current token; its
+        # physical token lane owns one row, irrespective of the padded MXM tile.
+        if current_len == 1 and integer(line, 'repeat_count') != 1:
+            raise AssertionError('raw Q/K copy accesses unproduced decode rows: '+line.strip())
+    if not checked:
+        raise AssertionError('WS decode has no raw Q/K MEM domain to validate')
+
+
 def main() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -34,6 +64,7 @@ def main() -> None:
     parser.add_argument("--icu-export", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--target-config", type=Path, required=True)
+    parser.add_argument("--sxm-architecture", choices=("wide", "local"), default="wide")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -44,7 +75,7 @@ def main() -> None:
     parser.add_argument("--current-len", type=int, default=1)
     parser.add_argument("--kv-cache-capacity", type=int, default=256)
     parser.add_argument(
-        "--mxm-execution", choices=("auto", "native4", "vector"),
+        "--mxm-execution", choices=("auto", "ws", "is"),
         default="auto",
     )
     parser.add_argument(
@@ -58,10 +89,8 @@ def main() -> None:
     args = parser.parse_args()
     hardware = json.loads(args.target_config.read_text(encoding="utf-8"))
     if args.mxm_execution == "auto":
-        args.mxm_execution = (
-            "native4" if "native4x4" in hardware["mxm"]["supported_modes"]
-            else "vector"
-        )
+        # Match the compiler's Auto policy: WS unless IS is explicitly chosen.
+        args.mxm_execution = "ws"
     if args.past_len <= 0 or args.current_len <= 0:
         raise ValueError("decode lengths must be positive")
     if args.past_len % 32 != 0:
@@ -95,6 +124,7 @@ def main() -> None:
     stablehlo.write_text(source, encoding="utf-8")
 
     common = [
+        "--sxm-architecture", args.sxm_architecture,
         "--mxm-execution", args.mxm_execution,
         "--ffn-schedule", "fused",
         "--projection-rope-overlap", args.projection_rope_overlap,
@@ -127,8 +157,9 @@ def main() -> None:
     ], "icu-commands-to-binary")
 
     stream_text = stream.read_text(encoding="utf-8")
-    if args.mxm_execution == "vector":
-        require(stream_text, 'ftlpu.mxm_execution_policy = "vector"', stream)
+    if args.mxm_execution == "ws":
+        verify_raw_staging_extent(stream_text, schedule.read_text(encoding="utf-8"), args.current_len)
+        require(stream_text, 'ftlpu.mxm_execution_policy = "ws"', stream)
         require(stream_text, "tensor<1x1536xbf16>", stream)
         command_text = command.read_text(encoding="utf-8")
         require(command_text, 'ftlpu.command_lowering = "direct"', command)
@@ -136,7 +167,7 @@ def main() -> None:
         require(command_text, "ftlpu.command.weight_page", command)
         require(command_text, "ftlpu.command.vxm", command)
         if args.compile_only:
-            print(f"Qwen2.5-1.5B vector decode compiled: {binary}", flush=True)
+            print(f"Qwen2.5-1.5B WS decode compiled: {binary}", flush=True)
             return
         fixture_script = Path(__file__).with_name(
             "qwen2_5_1_5b_decode_cmodel_fixture.py"
@@ -148,6 +179,7 @@ def main() -> None:
             "--past-len", str(args.past_len),
         ], "generate-ddr-fixture")
         runtime_environment = os.environ.copy()
+        runtime_environment["FTLPU_QWEN_SXM_ARCHITECTURE"] = args.sxm_architecture
         runtime_environment["FTLPU_QWEN_C2C_LINKED_BINARY"] = str(
             linked_binary.resolve()
         )
@@ -165,10 +197,11 @@ def main() -> None:
         )
         run([
             str(args.icu_export), str(linked_binary), str(runtime_icu_programs),
+            "--compute-imem-segments",
             "--pre-execution-dir", str(pre_execution),
         ], "export-runtime-icu-programs")
         print(
-            "Qwen2.5-1.5B vector ICU/CModel decode passed: "
+            "Qwen2.5-1.5B WS ICU/CModel decode passed: "
             f"past={args.past_len}, current={args.current_len}, "
             f"capacity={args.kv_cache_capacity}, binary={binary}",
             flush=True,
@@ -177,7 +210,7 @@ def main() -> None:
     require(stream_text, f"ftlpu.decode_past_len = {args.past_len} : i64", stream)
     require(stream_text,
             f"ftlpu.decode_current_len = {args.current_len} : i64", stream)
-    require(stream_text, 'ftlpu.mxm_execution_policy = "native4"', stream)
+    require(stream_text, 'ftlpu.mxm_execution_policy = "is"', stream)
     require(stream_text, "tensor<1x1536xbf16>", stream)
     require(stream_text, 'kind = "fp16_rope_table_decode_compact"', stream)
     rope_mirror = re.search(
@@ -526,6 +559,7 @@ def main() -> None:
         "--past-len", str(args.past_len),
     ], "generate-ddr-fixture")
     runtime_environment = os.environ.copy()
+    runtime_environment["FTLPU_QWEN_SXM_ARCHITECTURE"] = args.sxm_architecture
     runtime_environment["FTLPU_QWEN_C2C_LINKED_BINARY"] = str(
         linked_binary.resolve()
     )
@@ -589,6 +623,7 @@ def main() -> None:
         )
     run([
         str(args.icu_export), str(linked_binary), str(runtime_icu_programs),
+        "--compute-imem-segments",
         "--pre-execution-dir", str(pre_execution),
     ], "export-runtime-icu-programs")
 

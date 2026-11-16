@@ -23,7 +23,17 @@ void planPlanarRotary(I ni) {
     }
     if(!valid)throw std::runtime_error("planar rotary requires contiguous BF16 producer words");
     const I column=ref.index%shape[1];I side,address;
-    if(text(p,"kind")=="fp16_hemisphere_pair_planar") {
+    if(p.get("dense_attention_role") && text(p,"dense_attention_role")=="flash_context") {
+      const auto mapped=densePhysical(p,shape,ref.index);
+      for(I lane=0;lane<32;++lane) {
+        const auto element=densePhysical(p,shape,ref.index+lane);
+        if(element.home!=mapped.home || element.index!=mapped.index+lane)
+          throw std::runtime_error("Flash-to-RoPE requires whole contiguous producer words");
+      }
+      if(mapped.index%32)throw std::runtime_error("unaligned Flash-to-RoPE source");
+      p=mapped.home;side=text(p,"hemisphere")=="west";
+      address=field(p,"base_row")+mapped.index/32;
+    } else if(text(p,"kind")=="fp16_hemisphere_pair_planar") {
       side=column/32%2;address=field(p,"base_row")+(column/64)*shape[0]+ref.index/shape[1];
     } else if(text(p,"kind")=="fp16_pair_planar") {
       side=text(p,"hemisphere")=="both"?block%2:I(text(p,"hemisphere")=="west");
@@ -35,6 +45,8 @@ void planPlanarRotary(I ni) {
   const auto coefRef=node.inputs[1].refs.front();
   auto coefficient=cache.at({coefRef.node,coefRef.output});busy.push_back(coefficient);
   node.in={coefficient};
+  node.accessPlans.push_back(J{{"operand",0},{"strategy","rotary_native_producer_addresses"},
+      {"vectors",blocks*rows},{"copied_vectors",0}});
   const auto readQueues=busy;
   for(I block=0;block<blocks;++block) {
     const I side=words[block*rows].side;

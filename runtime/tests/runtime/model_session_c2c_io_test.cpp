@@ -158,6 +158,41 @@ void test_mixed_bank_output_pieces()
         throw std::runtime_error("mixed-bank output did not read both physical banks through C2C");
 }
 
+void test_coalesced_output_piece_readback()
+{
+    auto input=make_binding(BindingAccess::Input);
+    input.layout=BindingLayout::Fp16PairPlanar;
+    input.shape={8,128};input.byte_size=8*128*2;
+    input.slices={32,33};input.base_row=0;
+    input.instruction_count=32;input.hemisphere_mask=2;
+    auto output=input;
+    output.access=BindingAccess::Output;output.name="output";output.role="result";
+    for(int token=7;token>=0;--token) {
+        auto piece=input;
+        piece.access=BindingAccess::Output;piece.shape={1,128};piece.byte_size=256;
+        piece.instruction_count=4;piece.base_row=token;piece.address_stride=8;
+        output.pieces.push_back(std::move(piece));
+    }
+    BinaryProgram program;
+    program.hardware.ddr_peak_bandwidth_mbytes_per_second=51200;
+    program.bindings={input,output};
+    ModelPackage package;
+    package.model_name="coalesced-native-output-roundtrip";package.architecture="test";
+    package.values={{"input",BindingElementType::BF16,{8,128},true,false},
+                    {"output",BindingElementType::BF16,{8,128},false,true}};
+    package.executables.push_back({"identity",program,{}});
+    package.invocations.push_back({"identity",0,{{0,"input"}},{{0,"output"}},{}});
+    std::vector<std::uint8_t> bytes(input.byte_size),expected;
+    for(std::size_t i=0;i<bytes.size();++i)bytes[i]=(i*23+i/67)%251;
+    for(int token=7;token>=0;--token)
+        expected.insert(expected.end(),bytes.begin()+token*256,bytes.begin()+(token+1)*256);
+    auto system=std::make_unique<C2cDmaSystem>();
+    ModelSession session(*system);
+    session.load(std::move(package));session.set_input("input",bytes);session.run();
+    if(session.value("output")!=expected || session.stats().c2c_egress_cycles==0)
+        throw std::runtime_error("coalesced C2C reads changed logical piece order");
+}
+
 } // namespace
 
 int main()
@@ -207,6 +242,7 @@ try {
     test_planar_output(BindingElementType::F32, BindingLayout::Fp32QuadPlanar,
                        {2048,128}, {8,9,10,11}, 1, 0);
     test_mixed_bank_output_pieces();
+    test_coalesced_output_piece_readback();
     std::cout << "model_session_c2c_io_test passed"
               << " ingress_bytes=" << stats.c2c_ingress_bytes
               << " ingress_cycles=" << stats.c2c_ingress_cycles

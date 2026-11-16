@@ -123,6 +123,74 @@ std::size_t physicalMxmQueue(
     return hemisphere * ftlpu::hw::kMxmsPerHemisphere + localMxm;
 }
 
+void verifyTerminalMacroBoxes(mlir::MLIRContext& context)
+{
+    using namespace ftlpu;
+    using namespace ftlpu::compiler;
+    using namespace ftlpu::software::runtime;
+    struct Case {
+        MxmBufferSelection buffer;
+        std::size_t terminal;
+        std::array<std::size_t, 3> counts;
+        std::array<std::size_t, 3> intervals;
+        std::size_t macros;
+    };
+    for (const auto& c : {
+             Case{MxmBufferSelection::Fixed, 2, {32,1,128}, {1,32,64}, 2},
+             Case{MxmBufferSelection::Fixed, 1, {4,5,3}, {1,8,64}, 6},
+             Case{MxmBufferSelection::ToggleDimension2, 1, {4,5,3}, {1,8,64}, 6},
+             Case{MxmBufferSelection::ToggleDimension1, 1, {4,5,3}, {1,8,64}, 15},
+             Case{MxmBufferSelection::Fixed, 2, {4,1,1}, {1,8,64}, 1}}) {
+        auto module=mlir::ModuleOp::create(mlir::UnknownLoc::get(&context));
+        auto function=mlir::func::FuncOp::create(module.getLoc(), "terminal_boxes",
+            mlir::FunctionType::get(&context, {}, {}));
+        module.push_back(function);
+        auto* block=function.addEntryBlock();
+        mlir::OpBuilder builder(block,block->begin());
+        MxmComputeDomain domain;
+        domain.loop.start_cycle=17;
+        domain.loop.counts=c.counts;
+        domain.loop.cycle_strides=c.intervals;
+        domain.weight_buffer_mode=c.buffer;
+        domain.terminal_dimension=c.terminal;
+        domain.terminal_mode={MxmAccumulatorDestination::Stream,true,
+            MxmAccumulatorOutputFormat::BFloat16};
+        std::string error;
+        require(mlir::succeeded(command::materializeMxmComputeMacroCommand(
+                    builder,module.getLoc(),0,domain,&error)),
+            "terminal Macro domain failed: "+error);
+        BinaryProgram binary;
+        binary.max_cycle=ftlpu::compiler::detail::affine_issue_offset(domain.loop,
+            DomainCoordinate{{c.counts[0]-1,c.counts[1]-1,c.counts[2]-1}})
+            +domain.loop.start_cycle;
+        binary.queues.push_back({QueueKind::MxmCompute,0,{}});
+        function.walk([&](command::MacroOp op) {
+            binary.queues.front().commands.push_back(command::readMacroCommand(op));
+        });
+        require(binary.queues.front().commands.size()==c.macros,
+            "terminal domain was not split into maximal sequential constant-policy boxes");
+        const auto inspected=inspect_logical_issues(binary);
+        const auto& actual=inspected.queues.front().issues;
+        std::size_t cursor=0;
+        for(std::size_t z=0;z<c.counts[2];++z)
+            for(std::size_t y=0;y<c.counts[1];++y)
+                for(std::size_t x=0;x<c.counts[0];++x) {
+                    const DomainCoordinate point{{x,y,z}};
+                    const auto expected=isa::encode_mxm_instruction(
+                        ftlpu::compiler::detail::mxm_compute_domain_instruction(domain,point));
+                    const auto& issue=actual.at(cursor++);
+                    const auto bits=std::uint64_t(issue.instruction.words[0])
+                        |(std::uint64_t(issue.instruction.words[1])<<32);
+                    require(issue.cycle==domain.loop.start_cycle
+                            +ftlpu::compiler::detail::affine_issue_offset(domain.loop,point)
+                            && bits==expected,
+                        "terminal Macro box changed a FU cycle, buffer or accumulator policy");
+                }
+        require(cursor==actual.size(),"terminal Macro box duplicated FU work");
+        module.erase();
+    }
+}
+
 } // namespace
 
 int main() try
@@ -184,6 +252,7 @@ int main() try
         ftlpu::compiler::command::CommandDialect>();
     mlir::MLIRContext context(registry);
     context.loadAllAvailableDialects();
+    verifyTerminalMacroBoxes(context);
     const auto location = mlir::UnknownLoc::get(&context);
     auto module = mlir::ModuleOp::create(location);
     auto oneMxmThroughput =

@@ -103,13 +103,13 @@ struct ThroughputModel {
     int64_t mxm_accumulator_blocks = hw::kMxmAccumulatorBlockCount;
     int64_t vxm_alus = hw::kVxmAluCount;
     int64_t vxm_cross_hemisphere_streams_enabled = 1;
-    int64_t vxm_weight_to_iw_latency = 16;
-    int64_t mem_to_sxm_latency = 14;
-    int64_t mem_to_mxm_latency = 16;
+    int64_t vxm_weight_to_iw_latency = hw::kVxmWeightToIwLatency;
+    int64_t mem_to_sxm_latency = hw::kMemToSxmLatency;
+    int64_t mem_to_mxm_latency = hw::kMemToMxmLatency;
     int64_t mxm0_accumulator_latency = 6;
     int64_t mxm1_accumulator_latency = 5;
-    int64_t accumulator_to_vxm_latency = 19;
-    int64_t accumulator_read_to_vxm_latency = 16;
+    int64_t accumulator_to_vxm_latency = hw::kAccumulatorToVxmLatency;
+    int64_t accumulator_read_to_vxm_latency = hw::kAccumulatorReadToVxmLatency;
     int64_t swiglu_write_latency = 13;
 };
 
@@ -214,6 +214,9 @@ public:
         return memory_.dedicated_slice_roles != 0;
     }
     llvm::SmallVector<int64_t> weight_storage_slices() const;
+    // A paging window consists of two equal sets of whole load groups.
+    // Unused remainder slices stay available to graph buffer planning.
+    llvm::SmallVector<int64_t> paged_weight_storage_slices() const;
     llvm::SmallVector<int64_t> activation_storage_slices() const;
     bool is_weight_storage_slice(int64_t slice) const;
     bool is_activation_storage_slice(int64_t slice) const;

@@ -55,8 +55,10 @@ int main()
     memory.w8a16_weight_slice_base = 20;
     memory.w8a16_weight_slice_count = 8;
     memory.w8a16_weight_slice_stride = 4;
+    auto singleMxmThroughput = target.throughput();
+    singleMxmThroughput.mxms_per_hemisphere = 1;
     const LPUTargetModel partitioned(
-        memory, target.streams(), target.throughput());
+        memory, target.streams(), singleMxmThroughput);
     const auto activations = partitioned.activation_storage_slices();
     const auto weights = partitioned.weight_storage_slices();
     if (activations.size() != 20 || activations.front() != 0
@@ -108,6 +110,40 @@ int main()
         if (!partitioned.is_activation_storage_slice(slice))
             throw std::logic_error(
                 "attention activation escaped the VXM-local slice pool");
+
+    // Resolve stale software placement preferences against a physical slice
+    // count. This exercises the public JSON entry, not a hand-adjusted model.
+    for (int64_t sliceCount : {24, 28, 32, 36, 40, 44, 48, 52, 64}) {
+        const std::string json = "{\"memory\":{\"automatic_layout\":true,"
+            "\"dedicated_slice_roles\":1,\"w8a16_weight_slice_count\":8,"
+            "\"w8a16_weight_slice_base\":48,\"w8a16_weight_slice_stride\":4,"
+            "\"slices_per_hemisphere\":" + std::to_string(sliceCount) + "}}";
+        std::string error;
+        const auto configured = LPUTargetModel::from_json(json, error);
+        if (mlir::failed(configured))
+            throw std::logic_error("automatic memory target failed: " + error);
+        const auto pool = configured->paged_weight_storage_slices();
+        if (pool.size() < 8 || (pool.size() != 8 && pool.size() % 16 != 0)
+            || pool.back() >= sliceCount
+            || configured->memory().w8a16_weight_slice_stride != 1
+            || configured->memory().w8a16_result_slice_base < 0)
+            throw std::logic_error("automatic memory target emitted an invalid page pool");
+        for (const auto slice : configured->memory().w8a16_output_weight_spare_slices)
+            if (slice < 0 || slice >= sliceCount)
+                throw std::logic_error("automatic memory target retained a stale spare slice");
+    }
+    std::string automaticError;
+    if (mlir::succeeded(LPUTargetModel::from_json(
+            R"({"memory":{"automatic_layout":true,"dedicated_slice_roles":1,"slices_per_hemisphere":20}})",
+            automaticError))
+        || automaticError.find("activation buffers and one complete weight page group")
+            == std::string::npos)
+        throw std::logic_error("insufficient dense strategy resources were not diagnosed");
+    std::string explicitError;
+    if (mlir::succeeded(LPUTargetModel::from_json(
+            R"({"memory":{"dedicated_slice_roles":1,"slices_per_hemisphere":48,"w8a16_weight_slice_base":48}})",
+            explicitError)))
+        throw std::logic_error("invalid explicit layout was silently adjusted");
     std::cout << "attention_target_layout_test passed\n";
     return 0;
     } catch (const std::exception& error) {

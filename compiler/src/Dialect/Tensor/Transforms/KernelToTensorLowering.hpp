@@ -46,6 +46,12 @@ struct Allocation {
     int64_t bank = 0;
 };
 
+// Ordinary planar buffers share the live SSA / active-queue allocator.
+mlir::FailureOr<Allocation> planar_buffer(mlir::Operation* current,
+    const target::LPUTargetModel& target, llvm::StringRef name,
+    PlacementKind kind, int64_t rows, int64_t bytes, int64_t preferredBank,
+    llvm::ArrayRef<mlir::DictionaryAttr> active, mlir::OpBuilder& builder);
+
 class RowAllocator {
 public:
     explicit RowAllocator(int64_t capacity_rows = 8192)

@@ -58,13 +58,13 @@ struct ExecutableHardwareConfig {
     // ISA discriminator: 0 = retired explicit-SR VALU, 1 = mirrored chain.
     // Packet width is identical, so old programs must not be reinterpreted.
     std::uint32_t vxm_reserved_feature{1};
-    std::uint32_t vxm_weight_to_iw_latency{16};
-    std::uint32_t mem_to_sxm_latency{14};
-    std::uint32_t mem_to_mxm_latency{16};
+    std::uint32_t vxm_weight_to_iw_latency{hw::kVxmWeightToIwLatency};
+    std::uint32_t mem_to_sxm_latency{hw::kMemToSxmLatency};
+    std::uint32_t mem_to_mxm_latency{hw::kMemToMxmLatency};
     std::uint32_t mxm0_accumulator_latency{6};
     std::uint32_t mxm1_accumulator_latency{5};
-    std::uint32_t accumulator_to_vxm_latency{19};
-    std::uint32_t accumulator_read_to_vxm_latency{16};
+    std::uint32_t accumulator_to_vxm_latency{hw::kAccumulatorToVxmLatency};
+    std::uint32_t accumulator_read_to_vxm_latency{hw::kAccumulatorReadToVxmLatency};
     std::uint32_t swiglu_write_latency{13};
     std::uint32_t mxm_accumulator_blocks{hw::kMxmAccumulatorBlockCount};
     std::uint32_t lpu_clock_mhz{500};

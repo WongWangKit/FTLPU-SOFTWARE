@@ -150,6 +150,13 @@ mlir::FailureOr<TileAddress> tileAddress(
             base + block * rows, preferredHemisphere,
             placementBank(placement)};
     if (kind.getValue() == "fp16_pair_planar") {
+        // Ordinary planar words keep one byte pair for every feature block.
+        // The historical four-slice ABI below partitions pairs/hemispheres.
+        if(slices.size()==2) {
+            const auto side=placement.getAs<mlir::StringAttr>("hemisphere").getValue();
+            return TileAddress{{slices[0],slices[1]},base+block*rows,
+                side=="both"?preferredHemisphere:side=="west"?1:0,placementBank(placement)};
+        }
         const int64_t pair = block % 2;
         if (slices.size() < static_cast<std::size_t>(2 * pair + 2))
             return mlir::failure();
@@ -259,11 +266,12 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
         resultPlacement.getAs<mlir::StringAttr>("kind").getValue();
     const auto resultSlices = placementSlices(resultPlacement);
     const bool resultDistributed = isDistributed16(resultPlacement);
+    const bool ordinaryPlanar=resultKind=="fp16_pair_planar" && resultSlices.size()==2;
     const auto layoutKind = [](mlir::DictionaryAttr placement) {
         const auto kind = placement.getAs<mlir::StringAttr>("kind");
         return kind ? kind.getValue() : llvm::StringRef("<missing>");
     };
-    if ((!resultDistributed && resultSlices.size() < 4)
+    if ((!resultDistributed && !ordinaryPlanar && resultSlices.size() < 4)
         || (resultDistributed && resultSlices.size() != 16)
         || (resultKind != "fp16_pair_planar"
             && resultKind != "fp16_mxm_activation_planar"
@@ -333,8 +341,12 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
         int64_t bridge = 0;
     };
     std::array<ResidueDuration, kColumnBlockResidues> residueDurations {};
-    const bool operandsMirrored = isDistributed16(lhsPlacement)
-        && isDistributed16(rhsPlacement);
+    const auto mirrored=[](mlir::DictionaryAttr p) {
+        return isDistributed16(p) || (p.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar"
+            && placementSlices(p).size()==2 && p.getAs<mlir::StringAttr>("hemisphere").getValue()=="both");
+    };
+    const bool operandsMirrored = mirrored(lhsPlacement)
+        && (scalarMultiply || mirrored(rhsPlacement));
     if (closedColumnDomain) {
         const auto blockDuration = [&](int64_t block)
             -> mlir::FailureOr<ResidueDuration> {
@@ -493,6 +505,9 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                 << layoutKind(rhsPlacement) << ", result="
                 << layoutKind(resultPlacement) << ", block=" << block
                 << ", hemisphere=" << hemisphere;
+        if(ordinaryPlanar && !scalarMultiply && !mirrored(lhsPlacement) &&
+           !mirrored(rhsPlacement) && lhs->hemisphere!=rhs->hemisphere)
+            return op.emitError("planar residual operands require a shared owning hemisphere");
 
         const int64_t vxmCycle = cycle;
         const auto emitOperand = [&](mlir::DictionaryAttr placement,
@@ -992,14 +1007,15 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
             }
             continue;
         }
-        const int64_t firstOutputHemisphere = scalarMultiply
+        const int64_t firstOutputHemisphere = ordinaryPlanar
+            ? (operandsMirrored?0:1-hemisphere) : scalarMultiply
             ? 1 - hemisphere :
             resultKind == "fp16_mxm_activation_planar"
             ? 0 : result->hemisphere;
         const int64_t outputHemispheres =
-            resultKind == "fp16_mxm_activation_planar" ? 2 : 1;
+            (ordinaryPlanar && operandsMirrored) || resultKind == "fp16_mxm_activation_planar" ? 2 : 1;
         const int64_t physicalOutputRow = result->row
-            + (scalarMultiply && result->hemisphere != firstOutputHemisphere
+            + (!ordinaryPlanar && scalarMultiply && result->hemisphere != firstOutputHemisphere
                 ? ((columnBlocks + 3) / 4) * rows : 0);
         for (int64_t outputHemisphere = firstOutputHemisphere;
              outputHemisphere
@@ -1029,7 +1045,27 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                  ? secondOutputCycle + rows + 1
                  : vxmCycle + outputPipelineLatency + rows + 1)
             + eastLatency(resultSlices[outputSliceCount - 1]));
-        if (scalarMultiply && result->hemisphere != firstOutputHemisphere) {
+        if(ordinaryPlanar && !operandsMirrored) {
+            // Only the owning operand hemisphere produces a valid sum.
+            // After all writes retire, mirror the completed ordinary word
+            // through passive SR forwarding; no second ALU computation or
+            // distributed16 temporary is needed.
+            const int64_t bridgeStream=20;
+            const int64_t bridgeCycle=cycle+std::max(passiveReadLatency(result->slices[0]),
+                passiveReadLatency(result->slices[1]));
+            for(int64_t byte=0;byte<2;++byte) {
+                const int64_t slice=result->slices[byte];
+                direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,
+                    bridgeCycle-passiveReadLatency(slice),
+                    firstOutputHemisphere*target.memory().slices_per_hemisphere+slice,
+                    "read",result->row,32+bridgeStream+byte,rows,1,1,1,1,0,1,1,0,-1,result->bank);
+                const int64_t writeCycle=bridgeCycle+bridgeWriteLatency(slice);
+                direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,writeCycle,
+                    (1-firstOutputHemisphere)*target.memory().slices_per_hemisphere+slice,
+                    "write",result->row,bridgeStream+byte,rows,1,1,1,1,0,1,1,0,-1,result->bank);
+                cycle=std::max(cycle,writeCycle+rows+1);
+            }
+        } else if (!ordinaryPlanar && scalarMultiply && result->hemisphere != firstOutputHemisphere) {
             const int64_t bridgeStream = 20;
             const int64_t bridgeCycle = cycle
                 + std::max(passiveReadLatency(result->slices[0]),

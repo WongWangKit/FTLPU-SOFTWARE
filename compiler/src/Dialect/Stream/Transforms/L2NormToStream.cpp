@@ -6,7 +6,10 @@ mlir::LogicalResult lower_l2_norm(tensor::L2NormTaskOp op, LoweringContext& cont
     auto input = get_task_allocation(op.getInputAllocations(), 0);
     auto output = get_task_allocation(op.getResultAllocations(), 0);
     auto feedbackInput = get_task_allocation(op.getScratchAllocations(), 0);
-    auto feedbackOutput = get_task_allocation(op.getScratchAllocations(), 1);
+    const auto config=op->getAttrOfType<mlir::DictionaryAttr>("config");
+    const auto planar=config?config.getAs<mlir::BoolAttr>("planar_streaming"):mlir::BoolAttr{};
+    auto feedbackOutput = planar && planar.getValue() ? output
+        : get_task_allocation(op.getScratchAllocations(), 1);
     if (mlir::failed(input) || mlir::failed(output)
         || mlir::failed(feedbackInput) || mlir::failed(feedbackOutput))
         return op.emitError("requires complete L2Norm input and result allocations");

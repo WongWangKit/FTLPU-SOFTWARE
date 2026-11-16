@@ -169,6 +169,16 @@ public:
             for (int64_t slice : target.activation_storage_slices())
                 if (!llvm::is_contained(distributedSlices, slice))
                     constantSlices.push_back(slice);
+            // Ordinary planar operands do not occupy a dedicated 16-slice
+            // plane. On a compact partition, resident constants use upper
+            // rows of ordinary activation pairs. Their exact placements are
+            // propagated to the norm and reserved by attention/FFN planners.
+            // Those planners still reject overlapping rows or ICU lifetimes.
+            if (constantSlices.size() < 2) {
+                const auto storage = target.activation_storage_slices();
+                if (storage.size() >= 4)
+                    constantSlices.assign(storage.end()-4, storage.end());
+            }
             if (constantSlices.size() < 2) {
                 function.emitError(
                     "feedback RMSNorm requires an activation constant slice pair");

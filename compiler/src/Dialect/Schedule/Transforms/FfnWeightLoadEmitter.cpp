@@ -1,4 +1,5 @@
 #include "FfnEmitterUtils.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Analysis/ffn_projection_timeline.hpp"
 
 #include "ftlpu/compiler/Support/float_format.hpp"
 
@@ -223,18 +224,11 @@ MxmLoadOp emitFfnWeightTile(
   if (localDequant) {
     const bool columnLoad = throughput.mxm_prefill_weight_streams == 1;
     const int64_t loadCycles = columnLoad ? throughput.mxm_rows : duration;
-    const int64_t packedLoadsPerDirectLoad =
-        (throughput.mxm_load_streams_per_cycle +
-         throughput.mxm_int8_load_streams_per_cycle - 1) /
-        throughput.mxm_int8_load_streams_per_cycle;
-    const int64_t streamPartitions =
-        std::max(throughput.mxms_per_hemisphere, packedLoadsPerDirectLoad);
-    const int64_t partitionWidth =
-        target.streams().streams_per_direction / streamPartitions;
-    const int64_t streamBase = localMxm * partitionWidth + partitionWidth -
-                               throughput.mxm_int8_load_streams_per_cycle;
+    const auto plannedStream = selectFfnWeightStream(target, localMxm);
+    assert(mlir::succeeded(plannedStream) && "FFN stream roles must be feasible");
+    const int64_t streamBase = *plannedStream;
     assert(streamBase >= 0 &&
-           streamBase + throughput.mxm_int8_load_streams_per_cycle <=
+           streamBase + (columnLoad ? 1 : throughput.mxm_int8_load_streams_per_cycle) <=
                target.streams().streams_per_direction &&
            "validated target must provide a disjoint INT8 weight window");
     for (int64_t stream = 0; stream < rawRoute.getStreamCount(); ++stream) {

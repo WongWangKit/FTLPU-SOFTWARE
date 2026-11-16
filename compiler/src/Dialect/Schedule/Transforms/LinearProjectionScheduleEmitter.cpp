@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace ftlpu::compiler::schedule {
 using namespace attention_detail;
@@ -101,6 +102,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         return mlir::failure();
     }
     const auto inputSlices = slices(inputPlacement);
+    const auto nativeInputs = inputPlacement.getAs<mlir::ArrayAttr>("projection_source_segments");
     const auto weightSlices = slices(weightPlacement);
     const auto resultSlices = slices(resultPlacement);
     const auto inputType =
@@ -229,6 +231,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             * target.throughput().lanes_per_tile
         + 3 + weightToIw + 1;
     const int64_t tokenBlocks = (m + tile - 1) / tile;
+    if(nativeInputs && (!localDequant || m!=tile || k%64 || solveOverlap || vectorOverlap)) {
+        op.emitError("native projection addresses require independent full-M32 locally dequantized tiles");
+        return mlir::failure();
+    }
     if (solveOverlap && (!localDequant || tokenBlocks != 1
         || replicated || tokenPartition)) {
         op.emitError("projection/solve overlap requires a single token tile "
@@ -259,10 +265,13 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const int64_t weightPage = pagedAttr && pagedAttr.getValue() ? 0 : -1;
     int64_t stagingEnd = 0;
     if (const auto source = memoryPlan.getAs<mlir::DictionaryAttr>("source_input")) {
-        stagingEnd = emitDistributedActivationStaging(rewriter, op.getLoc(), target,
-            source, inputPlacement, m, k);
+        const bool pair=source.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar"
+            && source.getAs<mlir::ArrayAttr>("slices").size()==2;
+        stagingEnd = pair
+            ? emitPlanarActivationStaging(rewriter, op.getLoc(), target, source,inputPlacement,m,k)
+            : emitDistributedActivationStaging(rewriter, op.getLoc(), target,source,inputPlacement,m,k);
         if (stagingEnd < 0) {
-            op.emitError("cannot stage distributed projection input");
+            op.emitError("cannot stage projection input with independent MEM ICU queues");
             return mlir::failure();
         }
     }
@@ -284,6 +293,43 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         return blockScales
             ? blockScales.asArrayRef()[(outputGroup * 2 + hemisphere) * reductionBlocks + reduction]
             : scaleFor(hemisphere);
+    };
+    const auto emitNativeInput = [&](int64_t hemisphere,int64_t computeCycle,
+                                     int64_t period,int64_t groupPeriod,int64_t activationStream) {
+        llvm::SmallVector<mlir::DictionaryAttr> words(reductionBlocks);
+        for(auto attr:nativeInputs) {
+            auto p=llvm::cast<mlir::DictionaryAttr>(attr);
+            if(p.getAs<mlir::IntegerAttr>("logical_side").getInt()!=hemisphere)continue;
+            const auto block=p.getAs<mlir::IntegerAttr>("logical_block").getInt();
+            if(block<0 || block>=reductionBlocks || words[block] || slices(p).size()!=2 ||
+                p.getAs<mlir::StringAttr>("hemisphere").getValue()!=(hemisphere?"west":"east") ||
+                p.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=m)
+                throw std::runtime_error("invalid native projection input word");
+            words[block]=p;
+        }
+        if(llvm::any_of(words,[](auto p){return !p;}))
+            throw std::runtime_error("incomplete native projection input words");
+        // Finish each segment before selecting the next one on a MEM ICU.
+        // N is outside this segment sequence; issuing an N-loop per segment
+        // would interleave unfinished instructions on the same queue.
+        for(int64_t group=0;group<outputGroups;++group)for(int64_t first=0;first<reductionBlocks;) {
+            auto p=words[first];const auto ids=slices(p);
+            const int64_t base=p.getAs<mlir::IntegerAttr>("base_row").getInt();
+            const int64_t bank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+            int64_t stop=first+1;
+            while(stop<reductionBlocks && slices(words[stop])==ids &&
+                words[stop].getAs<mlir::IntegerAttr>("bank").getInt()==bank &&
+                words[stop].getAs<mlir::IntegerAttr>("base_row").getInt()==base+(stop-first)*m)++stop;
+            for(int64_t byte=0;byte<2;++byte) {
+                const auto latency=target.transport_latency(target::StreamEndpoint::Mem,
+                    target::StreamEndpoint::MxmActivation,target::StreamDirection::East,ids[byte]);
+                if(!latency)throw std::runtime_error("native projection input route is unavailable");
+                emitMem3D(rewriter,op.getLoc(),computeCycle+group*groupPeriod+first*period-*latency,
+                    hemisphere*target.memory().slices_per_hemisphere+ids[byte],"read",base,
+                    activationStream+byte,m,1,1,"sram",-1,stop-first,period,m,1,1,0,bank);
+            }
+            first=stop;
+        }
     };
 
     if (localDequant && tokenBlocks == 1) {
@@ -340,7 +386,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 unit, 0, activationStream, resultStream, accumulatorAddress, dataFormat};
             gemm.emitLoad(rewriter, op.getLoc(), weightCycle, gemmBinding,
                 columnLoad ? 32 : 4, columnLoad, weightInputMode, weightStreamBase, "sram");
-            for (int64_t byte = 0; byte < 2; ++byte) {
+            if(nativeInputs)emitNativeInput(hemisphere,computeCycle,period,groupPeriod,activationStream);
+            else for (int64_t byte = 0; byte < 2; ++byte) {
                 const auto slice = inputSlices[byte];
                 const auto latency = target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::MxmActivation, target::StreamDirection::East, slice);

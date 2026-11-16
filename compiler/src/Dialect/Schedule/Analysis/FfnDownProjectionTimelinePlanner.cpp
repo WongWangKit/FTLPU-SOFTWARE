@@ -15,6 +15,9 @@ mlir::FailureOr<FfnDownProjectionTimeline> planFfnDownProjectionTimeline(
     const auto& memory = target.memory();
     const auto& throughput = target.throughput();
     const int64_t tile = throughput.mxm_rows;
+    const auto activationStream = target.supports_mxm_local_dequant()
+        ? selectFfnActivationStream(target) : mlir::FailureOr<int64_t>(0);
+    if (mlir::failed(activationStream)) return mlir::failure();
     if (lastSwishCycle < 0 || hiddenSlices.empty() || resultSlices.empty()
         || projection.blocks.empty())
         return mlir::failure();
@@ -166,11 +169,8 @@ mlir::FailureOr<FfnDownProjectionTimeline> planFfnDownProjectionTimeline(
                     && projection.m_tile_count > 1
                     && mTile + 1 == projection.m_tile_count;
                 if (target.supports_mxm_local_dequant()) {
-                    // Local INT8 weight input owns E0..E15 while the next
-                    // weight wave propagates to the MXMs. Keep the complete
-                    // activation wave on the disjoint upper stream bank.
                     tileSchedule.segments.push_back(
-                        {tile, throughput.mxm_load_streams_per_cycle});
+                        {tile, *activationStream});
                 } else if (!tileSchedule.prefetch_next_weight) {
                     tileSchedule.segments.push_back({tile, 0});
                 } else {

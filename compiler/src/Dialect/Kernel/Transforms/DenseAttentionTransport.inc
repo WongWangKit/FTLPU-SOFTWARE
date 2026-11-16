@@ -192,8 +192,21 @@ bool moveDenseAttention(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
     group->indices.push_back(from.index);
     group->positions.push_back(to.index);
   }
-  for (const auto &group : groups)
-    move(group.source, group.destination, group.sourceShape, group.destinationShape,
+  for (const auto &group : groups) {
+    auto source=group.source;
+    // A mirrored K producer can supply either fabric. A same-column bank
+    // change has no local SR tap: read the existing opposite-side replica
+    // directly instead of making a temporary round trip through MEM.
+    if(dst.get("dense_attention_role") && text(dst,"dense_attention_role")=="flash_key" &&
+        text(source,"kind")=="fp16_pair_planar" && text(source,"hemisphere")=="both") {
+      const auto side=text(group.destination,"hemisphere");
+      auto local=s.change(source,J{{"hemisphere",side}});
+      auto remote=s.change(source,J{{"hemisphere",side=="east"?"west":"east"}});
+      if(s.directPassiveCopy(local,group.destination))source=local;
+      else if(s.directPassiveCopy(remote,group.destination))source=remote;
+    }
+    move(source, group.destination, group.sourceShape, group.destinationShape,
         group.indices, group.positions);
+  }
   return true;
 }

@@ -1,8 +1,65 @@
 #include "AttentionEmitterUtils.hpp"
 
+#include "llvm/ADT/STLExtras.h"
+
 #include <algorithm>
+#include <stdexcept>
 
 namespace ftlpu::compiler::schedule::attention_detail {
+
+int64_t emitPlanarActivationStaging(mlir::IRRewriter &rewriter,
+    mlir::Location location, const target::LPUTargetModel &target,
+    mlir::DictionaryAttr source, mlir::DictionaryAttr destination,
+    int64_t rows, int64_t columns) {
+  const auto get=[](mlir::DictionaryAttr p,const char *key) {
+    return p.getAs<mlir::IntegerAttr>(key).getInt();
+  };
+  const auto src=source.getAs<mlir::ArrayAttr>("slices");
+  const auto dst=destination.getAs<mlir::ArrayAttr>("slices");
+  const auto pair=[](mlir::DictionaryAttr p) {
+    return p.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar"
+        && p.getAs<mlir::StringAttr>("hemisphere").getValue()=="both";
+  };
+  const int64_t tile=target.throughput().mxm_rows;
+  if (!pair(source) || !pair(destination) || src.size()!=2 || dst.size()!=2
+      || rows<=0 || columns<=0 || columns%tile
+      || target.memory().hemispheres!=2) return -1;
+  if (source==destination) return 0;
+  if (get(source,"bank")==get(destination,"bank"))
+    for (auto s:src) if (llvm::is_contained(dst,s)) return -1;
+  const int64_t count=rows*(columns/tile);
+  if (get(source,"base_row")+count>target.memory().words_per_bank
+      || get(destination,"base_row")+count>target.memory().words_per_bank)
+    return -1;
+  std::array<int64_t,2> readLatency{},writeLatency{},activationLatency{};
+  int64_t beat=0;
+  for (int64_t byte=0;byte<2;++byte) {
+    const auto s=llvm::cast<mlir::IntegerAttr>(src[byte]).getInt();
+    const auto d=llvm::cast<mlir::IntegerAttr>(dst[byte]).getInt();
+    auto r=target.transport_latency(target::StreamEndpoint::Mem,
+        target::StreamEndpoint::VxmInput,target::StreamDirection::West,s);
+    auto w=target.transport_latency(target::StreamEndpoint::VxmBridgeResult,
+        target::StreamEndpoint::Mem,target::StreamDirection::East,d);
+    auto a=target.transport_latency(target::StreamEndpoint::Mem,
+        target::StreamEndpoint::MxmActivation,target::StreamDirection::East,d);
+    if (!r || !w || !a) return -1;
+    readLatency[byte]=*r;writeLatency[byte]=*w;activationLatency[byte]=*a;
+    beat=std::max(beat,*r);
+  }
+  int64_t end=0;
+  for (int64_t h=0;h<2;++h) for (int64_t byte=0;byte<2;++byte) {
+    const auto s=llvm::cast<mlir::IntegerAttr>(src[byte]).getInt();
+    const auto d=llvm::cast<mlir::IntegerAttr>(dst[byte]).getInt();
+    emitMem(rewriter,location,beat-readLatency[byte],
+        h*target.memory().slices_per_hemisphere+s,"read",get(source,"base_row"),
+        32+h*16+byte,count,1,1,"sram",-1,get(source,"bank"));
+    emitMem(rewriter,location,beat+writeLatency[byte],
+        h*target.memory().slices_per_hemisphere+d,"write",get(destination,"base_row"),
+        (1-h)*16+byte,count,1,1,"sram",-1,get(destination,"bank"));
+    end=std::max(end,beat+writeLatency[byte]+count+activationLatency[byte]);
+  }
+  return end;
+}
 
 int64_t emitDistributedActivationStaging(mlir::IRRewriter &rewriter,
     mlir::Location location, const target::LPUTargetModel &target,
@@ -72,7 +129,14 @@ void emitMem3D(mlir::IRRewriter &rewriter, mlir::Location location,
                int64_t bank, int64_t weightPage, int64_t logicalBaseRow,
                int64_t outerGroupSize, int64_t outerInnerStride,
                int64_t outerGroupStride) {
-  const target::LPUTargetModel target;
+  // Callers encode a global MEM queue using the program's target topology.
+  // Decode with that same topology, never the compiler build's default
+  // slice count (which turns West slice 0 into East slice N on small chips).
+  auto targetModel = target::LPUTargetModel::from_operation(
+      rewriter.getInsertionBlock()->getParentOp());
+  if (mlir::failed(targetModel))
+    throw std::logic_error("attention MEM lowering requires a valid target");
+  const auto& target = *targetModel;
   const int64_t hemisphere =
       queue / target.memory().slices_per_hemisphere;
   const int64_t slice = queue % target.memory().slices_per_hemisphere;

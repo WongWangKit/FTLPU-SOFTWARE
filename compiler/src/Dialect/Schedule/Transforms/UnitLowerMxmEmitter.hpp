@@ -27,9 +27,40 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
     auto tile=get("solve_mxm.weight_tile");
     const auto wide=op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
     if(!wide || !wide.getValue() || target.memory().bytes_per_word!=32 ||
-       target.memory().slices_per_hemisphere<52 || target.memory().banks_per_slice<2 ||
+       target.memory().banks_per_slice<2 ||
        target.throughput().mxms_per_hemisphere!=1)
         return op.emitError("unit_lower_inverse/head_matmul require wide SXM, 32 lanes, two MEM banks and one MXM per hemisphere");
+    // Workspace addresses come from the common native resource plan. Validate
+    // every actual buffer instead of requiring a historical chip dimension.
+    for(auto attr:op->getAttrs())
+        if(auto p=llvm::dyn_cast<mlir::DictionaryAttr>(attr.getValue());p && p.get("slices") && p.get("instruction_count"))
+            if(mlir::failed(validateNativePlacement(op,p,attr.getName().strref(),target)))return mlir::failure();
+    if(singleBf16) {
+        const auto validPlacement=[&](mlir::DictionaryAttr p,llvm::StringRef name,int64_t minimumPlanes) -> mlir::LogicalResult {
+            if(!p)return op.emitError("head_matmul is missing planned placement: ")<<name;
+            const auto ids=p.getAs<mlir::ArrayAttr>("slices");
+            const auto bank=p.getAs<mlir::IntegerAttr>("bank");
+            const auto base=p.getAs<mlir::IntegerAttr>("base_row");
+            const auto rows=p.getAs<mlir::IntegerAttr>("instruction_count");
+            if(!ids || static_cast<int64_t>(ids.size())<minimumPlanes || !bank ||
+               bank.getInt()<0 || bank.getInt()>=target.memory().banks_per_slice ||
+               !base || base.getInt()<0 || !rows || rows.getInt()<=0 ||
+               base.getInt()>target.memory().sram_depth_rows ||
+               rows.getInt()>target.memory().sram_depth_rows-base.getInt())
+                return op.emitError("head_matmul planned placement is outside MEM bounds: ")<<name;
+            for(auto value:ids) {
+                const auto slice=llvm::dyn_cast<mlir::IntegerAttr>(value);
+                if(!slice || slice.getInt()<0 || slice.getInt()>=target.memory().slices_per_hemisphere)
+                    return op.emitError("head_matmul planned slice is outside the target hemisphere: ")<<name;
+            }
+            return mlir::success();
+        };
+        if(mlir::failed(validPlacement(lhs,"lhs",op.getLhs().getType().getElementType().isBF16()?2:4)) ||
+           mlir::failed(validPlacement(rhs,"rhs",op.getRhs().getType().getElementType().isBF16()?2:4)) ||
+           mlir::failed(validPlacement(out,"result",cast?2:4)) ||
+           (epilogue && mlir::failed(validPlacement(prior,"prior",4))))
+            return mlir::failure();
+    }
     const auto field=[](mlir::DictionaryAttr p,llvm::StringRef n){return p.getAs<mlir::IntegerAttr>(n).getInt();};
     const auto id=[](mlir::DictionaryAttr p,int64_t b){return llvm::cast<mlir::IntegerAttr>(p.getAs<mlir::ArrayAttr>("slices")[b]).getInt();};
     const auto partition=[](mlir::DictionaryAttr p){return p.getAs<mlir::StringAttr>("kind").getValue().starts_with("token_partition");};

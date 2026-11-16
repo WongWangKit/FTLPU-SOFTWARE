@@ -35,6 +35,7 @@ struct Args {
     std::filesystem::path input;
     std::filesystem::path output;
     std::filesystem::path target_config;
+    std::string sxm_architecture;
     std::string pipeline{"ftlpu-stablehlo-to-kernel"};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
@@ -66,6 +67,11 @@ Args parse_args(int argc, char** argv)
         if (arg == "--input") args.input = next();
         else if (arg == "--output") args.output = next();
         else if (arg == "--target-config") args.target_config = next();
+        else if (arg == "--sxm-architecture") {
+            args.sxm_architecture = next();
+            if (args.sxm_architecture != "wide" && args.sxm_architecture != "local")
+                throw std::runtime_error("SXM architecture must be wide or local");
+        }
         else if (arg == "--pipeline") args.pipeline = next();
         else if (arg == "--ffn-schedule") {
             const std::string strategy = next();
@@ -152,6 +158,7 @@ Args parse_args(int argc, char** argv)
                                  "[--ffn-schedule tail|fused] "
                                  "[--attention-schedule tail|fused] "
                                  "[--projection-rope-overlap on|off] "
+                                 "[--sxm-architecture wide|local] "
                                  "[--mxm-execution auto|ws|is] "
                                  "[--icu-compression raw-macro] "
 
@@ -187,6 +194,9 @@ try {
 
     auto module = mlir::parseSourceFile<mlir::ModuleOp>(args.input.string(), &context);
     if (!module) return 1;
+    if (!args.sxm_architecture.empty())
+        (*module)->setAttr("ftlpu.sxm_wide",
+            mlir::BoolAttr::get(&context, args.sxm_architecture == "wide"));
     const auto inheritedProjectionRopeOverlap =
         (*module)->getAttrOfType<mlir::BoolAttr>(
             "ftlpu.projection_rope_overlap");

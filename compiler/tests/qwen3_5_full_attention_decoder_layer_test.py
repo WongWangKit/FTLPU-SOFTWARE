@@ -20,6 +20,41 @@ def metrics(actual, expected):
                 cosine=float(a@b/(np.linalg.norm(a)*np.linalg.norm(b))))
 
 
+def validate_head_norm_bindings(schedule, expected_heads):
+    """Internal projected heads must never inherit paged-weight relocation."""
+    lines=schedule.splitlines()
+    heads=[i for i,line in enumerate(lines) if 'ftlpu.schedule.binding ' in line
+        and re.search(r'name = "attention\.(?:query|key)_norm_input\.head\d+"',line)]
+    if len(heads)!=expected_heads:
+        raise AssertionError('missing internal Q/K head-normalization bindings')
+    def integer(line,key):
+        match=re.search(r'\b'+key+r' = (-?\d+) : i64',line)
+        if not match:raise AssertionError(f'missing head-normalization {key}')
+        return int(match.group(1))
+    for index,begin in enumerate(heads):
+        binding=lines[begin]
+        if 'access = "internal"' not in binding:
+            raise AssertionError('projected head is incorrectly declared as an external input')
+        placement=re.search(r'placement = (\{[^{}]+\})',binding).group(1)
+        slices=[int(v) for v in re.search(r'slices = \[([^\]]+)\]',placement).group(1).split(',')]
+        bank,base,rows=(integer(placement,k) for k in ('bank','base_row','instruction_count'))
+        end=heads[index+1] if index+1<len(heads) else len(lines)
+        seen=set()
+        for line in lines[begin+1:end]:
+            if 'ftlpu.schedule.mem_transfer ' not in line or 'opcode = "read"' not in line:
+                continue
+            stream=integer(line,'packed_stream')
+            if stream not in (16,17) or integer(line,'slice')!=slices[stream-16]:continue
+            if integer(line,'repeat_count')!=rows:continue
+            if ('address_binding' in line or integer(line,'bank')!=bank
+                    or integer(line,'address')!=base):
+                raise AssertionError('internal head-normalization read was relocated to external storage')
+            seen.add((integer(line,'hemisphere'),stream))
+            if len(seen)==4:break
+        if seen!={(side,stream) for side in (0,1) for stream in (16,17)}:
+            raise AssertionError('head normalization does not read both complete internal planar replicas')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('compile','runner','model-dir','output-dir','target-config'):
@@ -28,6 +63,7 @@ def main():
     p.add_argument('--graph-compile',type=Path,help=argparse.SUPPRESS)
     p.add_argument('--layer',type=int,default=3)
     p.add_argument('--seq-len',type=int,default=32)
+    p.add_argument('--sxm-architecture',choices=('wide','local'),default='wide')
     p.add_argument('--compile-only',action='store_true')
     p.add_argument('--validate-only',action='store_true')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -49,7 +85,8 @@ def main():
         (out/'inputs.txt').write_text('\n'.join(inputs)+'\n')
         opt=a.opt or a.compile.resolve().with_name('ftlpu_opt.exe' if sys.platform=='win32' else 'ftlpu_opt')
         common=['--target-config',str(a.target_config.resolve()),'--weight-bank','0',
-            '--mxm-execution','vector','--ffn-schedule','fused','--projection-rope-overlap','off']
+            '--mxm-execution','ws','--ffn-schedule','fused','--projection-rope-overlap','off',
+            '--sxm-architecture',a.sxm_architecture]
         subprocess.run([str(opt),'--input',str(source),'--output',str(out/'decoder_layer.stream.mlir'),
             '--pipeline','ftlpu-kernel-to-stream',*common],check=True)
         stream=(out/'decoder_layer.stream.mlir').read_text()
@@ -69,12 +106,17 @@ def main():
             ffn_schedule='fused',attention_schedule='tail',projection_rope_overlap=False),indent=2)+'\n')
         subprocess.run([str(opt),'--input',str(out/'decoder_layer.stream.mlir'),'--output',str(out/'decoder_layer.schedule.mlir'),
             '--pipeline','ftlpu-stream-to-schedule',*common],check=True)
+        if a.sxm_architecture=='wide':
+            validate_head_norm_bindings((out/'decoder_layer.schedule.mlir').read_text(),
+                config['num_attention_heads']+config['num_key_value_heads'])
         subprocess.run([str(a.compile.resolve()),'--input',str(out/'decoder_layer.schedule.mlir'),'--input-stage','verified-schedule',
-            '--output',str(binary),'--target-config',str(a.target_config.resolve())],check=True)
+            '--output',str(binary),'--target-config',str(a.target_config.resolve()),
+            '--sxm-architecture',a.sxm_architecture],check=True)
         if a.compile_only: return
         for name in ('execution_identity.json','resident.0.bin','resident.runtime.ftlpu'):
             (out/name).unlink(missing_ok=True)
         environment=os.environ.copy();environment['FTLPU_SESSION_PROGRESS']='1'
+        environment['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE']=a.sxm_architecture
         environment.pop('FTLPU_SESSION_LINK_ONLY',None);environment.pop('FTLPU_SESSION_STOP_CYCLE',None)
         with (out/'execution.log').open('w',encoding='utf-8') as log:
             subprocess.run([str(a.runner.resolve()),str(binary),str(out/'inputs.txt'),str(prefix),str(out/'runtime.pipeline.csv')],
@@ -95,13 +137,14 @@ def main():
     comparisons['quantization_only']=metrics(reference(x,quantized,config),reference(x,weights,config))
     runtime_binary=Path(str(prefix)+'.runtime.ftlpu')
     exporter=a.runner.resolve().with_name('ftlpu_icu_program_export.exe' if sys.platform=='win32' else 'ftlpu_icu_program_export')
-    cmd=[str(exporter),str(runtime_binary),str(out/'runtime_icu_programs')]
+    cmd=[str(exporter),str(runtime_binary),str(out/'runtime_icu_programs'),'--compute-imem-segments']
     pre=Path(str(prefix)+'.pre_execution')
     if pre.exists():cmd+=['--pre-execution-dir',str(pre)]
     subprocess.run(cmd,check=True)
     log=(out/'execution.log').read_text();lines=[line for line in log.splitlines() if line.startswith('cycles=')]
     stats={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',lines[-1])} if lines else {}
     summary=dict(status='passed',model='Qwen/Qwen3.5-0.8B',layer_index=a.layer,layer_type='full_attention',seq_len=len(x),
+        sxm_architecture=a.sxm_architecture,
         hidden_size=config['hidden_size'],intermediate_size=config['intermediate_size'],query_heads=config['num_attention_heads'],
         kv_heads=config['num_key_value_heads'],head_dim=config['head_dim'],rotary_dim=int(config['head_dim']*.25),
         includes_ffn=True,attention_output_gate=True,qk_norm=True,synthetic_weights=False,program_count=1,runtime_run_calls=1,

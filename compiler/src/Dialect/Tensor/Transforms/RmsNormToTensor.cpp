@@ -1,10 +1,67 @@
 #include "KernelToTensorLowering.hpp"
 
 #include "ftlpu/compiler/Support/float_format.hpp"
+#include "ftlpu/compiler/Analysis/memory_resource_attrs.hpp"
 
 #include <algorithm>
+#include <map>
+#include <vector>
 
 namespace ftlpu::compiler::tensor_lowering {
+
+// Plan ordinary planar buffers against real producer placements and live
+// SSA results. Current operands and resident norm gamma own their MEM ICU
+// queues; other retained values only reserve their actual rows. Mirrored
+// storage is conservatively reserved on both fabrics.
+mlir::FailureOr<Allocation> planar_buffer(mlir::Operation* current,
+    const target::LPUTargetModel& target, llvm::StringRef name,
+    PlacementKind kind, int64_t rows, int64_t bytes, int64_t preferredBank,
+    llvm::ArrayRef<mlir::DictionaryAttr> active, mlir::OpBuilder& builder)
+{
+    analysis::MemoryResourcePlanner resources(analysis::memoryResourceLimits(target));
+    bool valid=true;
+    const auto protect=[&](mlir::DictionaryAttr p,bool queue) {
+        if(p)valid &= analysis::addMemoryPlacementConstraint(resources,target,p,
+            queue?"planar.active_queue":"planar.live",0,1,queue);
+    };
+    for(auto p:active)protect(p,true);
+    for(auto &prior:*current->getBlock()) {
+        if(&prior==current)break;
+        for(auto value:prior.getResults()) {
+            const bool live=llvm::any_of(value.getUsers(),[&](mlir::Operation* user) {
+                return user==current || user->getBlock()!=current->getBlock() || current->isBeforeInBlock(user);
+            });
+            if(!live)continue;
+            auto allocations=get_value_task_allocations(value);
+            if(mlir::succeeded(allocations))for(auto item:*allocations)
+                protect(llvm::cast<mlir::DictionaryAttr>(item).getAs<mlir::DictionaryAttr>("placement"),false);
+        }
+        // Gamma bindings may share queues with later norms at distinct rows.
+        // A residual retained across that norm must leave those queues free.
+        if(auto norm=llvm::dyn_cast<tensor::RmsNormTaskOp>(&prior))
+            for(auto item:norm.getWeightAllocations())
+                protect(llvm::cast<mlir::DictionaryAttr>(item).getAs<mlir::DictionaryAttr>("placement"),true);
+    }
+    if(!valid) {
+        current->emitError("invalid retained planar allocation");return mlir::failure();
+    }
+    const auto candidates=target.activation_storage_slices();
+    llvm::SmallVector<int64_t> banks{preferredBank};
+    for(int64_t bank=0;bank<target.memory().banks_per_slice;++bank)
+        if(bank!=preferredBank)banks.push_back(bank);
+    analysis::MemoryResourceRequest request;
+    request.name=name.str();request.rows=rows;request.reserve_queue=true;request.search_rows=true;
+    for(auto bank:banks)for(size_t first=0;first+2<=candidates.size();++first)
+        if(candidates[first+1]==candidates[first]+1)
+            request.candidates.push_back({{candidates[first],candidates[first+1]},{bank},3,0});
+    const auto allocation=resources.allocate(request);
+    if(!allocation) {
+        current->emitError("no planar buffer outside live storage/operand queues: ")<<name;
+        return mlir::failure();
+    }
+    return fixed_allocation(kind,allocation->slices,allocation->base_row,rows,bytes,
+        "fp16_pair_planar","both",allocation->banks.front());
+}
 
 static int64_t distributed_row_span(int64_t rows, int64_t columns,
     const target::LPUTargetModel& target)
@@ -50,7 +107,8 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
     const auto wide=module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
     const auto legacy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.norm_distributed16");
     if (wide && wide.getValue() && !(legacy && legacy.getValue())
-        && tile == 32 && rows == tile && memory.banks_per_slice >= 2
+        && tile == 32 && throughput.tile_rows == 4 && throughput.lanes_per_tile == 8
+        && memory.bytes_per_word == 32 && rows == tile && memory.banks_per_slice >= 2
         && hidden + 1 <= memory.words_per_bank) {
         // A 32-token tile is ordinary feature-block-major planar storage.
         // SXM supplies token lanes to VXM; only its replay is retained.
@@ -62,14 +120,58 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
             return fixed_allocation(kind,{storage[pair*2],storage[pair*2+1]},0,count,bytes,
                 layout,"both",bank);
         };
-        const auto input=alloc(PlacementKind::Activation,0,words,rows*hidden*2,0);
-        const auto replay=alloc(PlacementKind::VxmResult,1,hidden+1,(hidden+1)*tile*2,0);
-        const auto result=alloc(PlacementKind::FinalResult,2,words,rows*hidden*2,1);
-        const auto weight=feedbackWeightSliceBase>=0 && feedbackWeightSegmentRows<=0
-            ? fixed_allocation(PlacementKind::Weight,
-                {feedbackWeightSliceBase,feedbackWeightSliceBase+1},feedbackWeightBaseRow,
-                hidden,hidden*2,"fp16_vxm_gamma_broadcast","both",feedbackWeightBank)
+        auto input=alloc(PlacementKind::Activation,0,words,rows*hidden*2,0);
+        const auto producer=get_value_task_allocations(op.getInput());
+        if(mlir::succeeded(producer) && !producer->empty()) {
+            const auto p=llvm::cast<mlir::DictionaryAttr>((*producer)[0]).getAs<mlir::DictionaryAttr>("placement");
+            const auto ids=p.getAs<mlir::ArrayAttr>("slices");
+            if(p.getAs<mlir::StringAttr>("kind").getValue()!="fp16_pair_planar" ||
+               ids.size()!=2 || p.getAs<mlir::StringAttr>("hemisphere").getValue()!="both")
+                return op.emitError("wide planar RMSNorm requires a mirrored ordinary two-plane producer");
+            llvm::SmallVector<int64_t> slices;
+            for(auto id:ids)slices.push_back(llvm::cast<mlir::IntegerAttr>(id).getInt());
+            input=fixed_allocation(PlacementKind::Activation,slices,
+                p.getAs<mlir::IntegerAttr>("base_row").getInt(),
+                p.getAs<mlir::IntegerAttr>("instruction_count").getInt(),rows*hidden*2,
+                "fp16_pair_planar","both",p.getAs<mlir::IntegerAttr>("bank").getInt());
+        }
+        // Consume the function planner's exact resident gamma placement.
+        // A compact gamma is split over two byte-plane pairs, each holding
+        // segmentRows features. The shared feedback emitter already reads
+        // those segments directly; substituting an unrelated pair here makes
+        // attention's constant reservations disagree with the real binding.
+        const int64_t segmentRows=feedbackWeightSegmentRows>0
+            ? feedbackWeightSegmentRows : hidden;
+        llvm::SmallVector<int64_t> gammaSlices;
+        if(feedbackWeightSliceBase>=0)
+            for(int64_t segment=0;segment*segmentRows<hidden;++segment) {
+                gammaSlices.push_back(feedbackWeightSliceBase+2*segment);
+                gammaSlices.push_back(feedbackWeightSliceBase+2*segment+1);
+            }
+        if(feedbackWeightSliceBase>=0 && gammaSlices.size()!=2 && gammaSlices.size()!=4)
+            return op.emitError("planar RMSNorm gamma requires one or two planned byte-plane pairs");
+        const auto weight=feedbackWeightSliceBase>=0
+            ? fixed_allocation(PlacementKind::Weight,gammaSlices,feedbackWeightBaseRow,
+                std::min(hidden,segmentRows),hidden*2,"fp16_vxm_gamma_broadcast","both",feedbackWeightBank)
             : alloc(PlacementKind::Weight,3,hidden,hidden*2,1,"fp16_vxm_gamma_broadcast");
+        const auto inputPlacement=make_profile_placement(rewriter,input,input.layout,"both");
+        auto gammaPlacement=make_profile_placement(rewriter,weight,weight.layout,"both");
+        // Gamma is a resident activation-region constant, not a paged MXM
+        // matrix. Preserve its allocator-selected bank when the later
+        // --weight-bank pass assigns projection weights. Otherwise both its
+        // binding and reads move into RoPE/KV storage after allocation checks.
+        mlir::NamedAttrList gammaAttributes(gammaPlacement);
+        gammaAttributes.set("bank_locked",rewriter.getBoolAttr(true));
+        gammaPlacement=gammaAttributes.getDictionary(rewriter.getContext());
+        auto replayPlan=planar_buffer(op,target,"rmsnorm.replay",PlacementKind::VxmResult,
+            hidden+1,(hidden+1)*tile*2,0,{inputPlacement,gammaPlacement},rewriter);
+        if(mlir::failed(replayPlan))return mlir::failure();
+        const auto replay=*replayPlan;
+        auto resultPlan=planar_buffer(op,target,"rmsnorm.result",PlacementKind::FinalResult,
+            words,rows*hidden*2,1,{inputPlacement,gammaPlacement,
+                make_profile_placement(rewriter,replay,replay.layout,"both")},rewriter);
+        if(mlir::failed(resultPlan))return mlir::failure();
+        const auto result=*resultPlan;
         if(mlir::failed(planner.bind(op.getInput(),input))
             || mlir::failed(planner.bind(op.getWeight(),weight))
             || mlir::failed(planner.bind(op.getResult(),result)))
@@ -86,7 +188,8 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
             rewriter.getNamedAttr("axis",op.getAxisAttr()),
             rewriter.getNamedAttr("epsilon",op.getEpsilonAttr()),
             rewriter.getNamedAttr("input_allocations",allocations(input)),
-            rewriter.getNamedAttr("weight_allocations",allocations(weight)),
+            rewriter.getNamedAttr("weight_allocations",make_task_allocations(rewriter,
+                {make_task_allocation(rewriter,weight,gammaPlacement)})),
             rewriter.getNamedAttr("scratch_allocations",allocations(replay)),
             rewriter.getNamedAttr("result_allocations",allocations(result)),
             rewriter.getNamedAttr("config",rewriter.getDictionaryAttr({
@@ -396,7 +499,23 @@ mlir::LogicalResult lower_elementwise(kernel::ElementwiseOp op,
     mlir::ArrayAttr resultPlan;
     const auto resultType =
         llvm::cast<mlir::RankedTensorType>(op.getResult().getType());
-    if ((op.getKind() == "add" || op->hasAttr("rhs_immediate"))
+    const auto module=op->getParentOfType<mlir::ModuleOp>();
+    const auto wide=module?module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide"):mlir::BoolAttr{};
+    if(wide && wide.getValue() && resultType.getRank()==2 &&
+       resultType.getDimSize(0)==target.throughput().mxm_rows &&
+       target.memory().bytes_per_word==32 && resultType.getDimSize(1)%32==0 &&
+       is_lpu_16bit_float(resultType.getElementType()) &&
+       (op.getKind()=="add" || op->hasAttr("rhs_immediate"))) {
+        const auto lhs=llvm::cast<mlir::DictionaryAttr>((*lhsPlan)[lhsPlan->size()-1]).getAs<mlir::DictionaryAttr>("placement");
+        const auto rhs=llvm::cast<mlir::DictionaryAttr>((*rhsPlan)[rhsPlan->size()-1]).getAs<mlir::DictionaryAttr>("placement");
+        const auto elements=resultType.getNumElements();
+        auto result=planar_buffer(op,target,"residual.result",PlacementKind::FinalResult,
+            elements/target.memory().bytes_per_word,elements*2,
+            1-lhs.getAs<mlir::IntegerAttr>("bank").getInt(),{lhs,rhs},rewriter);
+        if(mlir::failed(result))return mlir::failure();
+        resultPlan=make_task_allocations(rewriter,{make_task_allocation(rewriter,*result,
+            make_profile_placement(rewriter,*result,result->layout,"both"))});
+    } else if ((op.getKind() == "add" || op->hasAttr("rhs_immediate"))
         && is_lpu_16bit_float(resultType.getElementType())
         && resultType.getRank() == 2
         && resultType.getDimSize(1) % 64 == 0) {

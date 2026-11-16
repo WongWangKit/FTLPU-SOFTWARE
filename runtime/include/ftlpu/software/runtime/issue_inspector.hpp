@@ -55,6 +55,16 @@ struct MemIssueRun {
 std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
     const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left);
 
+struct MxmIssueRun {
+    std::uint32_t first, last; // Inclusive consecutive FU issue cycles.
+    std::optional<std::size_t> result_stream; // Address induction never changes routing.
+};
+
+// Exact MXM issue occupancy and result routing, without allocating one entry
+// per vector. All induced operand bounds are checked before compacting runs.
+std::optional<std::vector<MxmIssueRun>> inspect_mxm_macro_runs(
+    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left);
+
 struct LogicalIssueMismatch {
     QueueKind kind{QueueKind::Mem};
     std::size_t index{0};

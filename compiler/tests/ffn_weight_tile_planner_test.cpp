@@ -181,6 +181,50 @@ try {
         }
     }
 
+    // Partial physical pools must not force an invalid/odd paging geometry.
+    // Pages use equal, complete load groups; the remainder is not reserved.
+    for (int64_t sliceCount : {28, 32, 36, 40, 44, 48, 52}) {
+        auto compactMemory = memory;
+        compactMemory.slices_per_hemisphere = sliceCount;
+        compactMemory.w8a16_weight_slice_base = 20;
+        compactMemory.w8a16_weight_slice_stride = 1;
+        const target::LPUTargetModel compactTarget(
+            compactMemory, target.streams(), throughput);
+        const auto candidate = tensor::planFfnWeightTiles(
+            {32, 1536, 8960, 1536}, compactTarget, 1);
+        const int64_t expectedSlices = sliceCount < 36 ? 8 : (sliceCount - 20) / 16 * 16;
+        if (mlir::failed(candidate)
+            || candidate->weight_storage_slice_count != expectedSlices
+            || static_cast<int64_t>(candidate->storage_slices.size()) != expectedSlices
+            || candidate->storage_slices.front() != 20
+            || candidate->storage_slices.back() >= sliceCount)
+            throw std::logic_error("compact FFN did not select a bounded page pool");
+        int64_t gateWaves = 0, upWaves = 0;
+        for (const auto& page : candidate->pages)
+            for (const auto& span : page.spans) {
+                if (span.slice_group_begin < 0 || span.slice_group_count <= 0
+                    || span.slice_group_begin + span.slice_group_count
+                        > candidate->slice_group_count
+                    || span.page_base_row < 0 || span.rows_per_slice <= 0
+                    || span.page_base_row + span.rows_per_slice > candidate->bank_rows
+                    || span.bank < 0 || span.bank >= compactMemory.banks_per_slice)
+                    throw std::logic_error("compact FFN page exceeds physical memory");
+                if (span.kind == tensor::FfnWeightTileKind::Gate) gateWaves += span.output_wave_count;
+                if (span.kind == tensor::FfnWeightTileKind::Up) upWaves += span.output_wave_count;
+            }
+        if (gateWaves != candidate->projection_wave_count || upWaves != gateWaves)
+            throw std::logic_error("compact FFN paging lost projection work");
+        for (const auto& page : candidate->pages)
+            for (size_t i=0; i<page.spans.size(); ++i)
+                for (size_t j=i+1; j<page.spans.size(); ++j) {
+                    const auto &a=page.spans[i], &b=page.spans[j];
+                    if (a.bank==b.bank && a.slice_group_begin < b.slice_group_begin+b.slice_group_count
+                        && b.slice_group_begin < a.slice_group_begin+a.slice_group_count
+                        && a.page_base_row < b.page_base_row+b.rows_per_slice
+                        && b.page_base_row < a.page_base_row+a.rows_per_slice)
+                        throw std::logic_error("Gate/Up page spans overwrite the same physical SRAM rows");
+                }
+    }
     std::cout << "ffn_weight_tile_planner_test passed: projection_pages="
               << projectionPages << " down_pages=" << downPages
               << " hidden_slices=" << plan->minimum_hidden_slices << '\n';

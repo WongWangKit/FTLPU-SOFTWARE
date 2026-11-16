@@ -23,13 +23,36 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
           : (inverse?-1.f:1.f)*(parity?1.f:-1.f)*std::sin(angle));
     }
     auto table=join(deltaConstant({2*rotaryDim,tokens},coefficients),name+".paired_coefficients",true);
-    std::vector<Tensor> perHead;
+    std::vector<Tensor> perHead(heads);
+    V headOrder=range(heads),owned[2];
+    bool flashOwned=true;
+    for(I h=0;h<heads;++h) {
+      const auto ref=resident.refs.at(h*width+rotaryOffset);
+      if(ref.node<0 || ref.output>=I(nodes[ref.node].out.size())) {flashOwned=false;break;}
+      auto home=nodes[ref.node].out[ref.output];
+      if(!home || !home.get("dense_attention_role") || text(home,"dense_attention_role")!="flash_context") {flashOwned=false;break;}
+      const auto headMajor=home.getAs<mlir::BoolAttr>("query_head_major");
+      if(!headMajor || !headMajor.getValue()) {flashOwned=false;break;}
+      const I group=field(home,"query_heads_per_kv"),dim=field(home,"head_dim");
+      if(group<=0 || dim!=width) {flashOwned=false;break;}
+      const I producerHead=ref.index%nodes[ref.node].outputs[ref.output].shape[1]/dim;
+      owned[(producerHead/group)%2].push_back(h);
+    }
+    if(flashOwned) {
+      if(owned[0].size()!=owned[1].size())
+        throw std::runtime_error("native Flash-to-RoPE requires balanced head ownership");
+      // Pair existing East/West heads in each iMEM-sized batch. This changes
+      // execution order only: the unrotated prefix remains a producer view.
+      headOrder.clear();
+      for(I i=0;i<I(owned[0].size());++i)for(I side=0;side<2;++side)headOrder.push_back(owned[side][i]);
+    }
     // At most 512 single-word accumulator configurations per hemisphere
     // group leave room for the real iMEM reload/sync controls.
     const I headBatch=512/rotaryDim;
     for(I h0=0;h0<heads;h0+=headBatch) {
       const I count=std::min(headBatch,heads-h0);std::vector<Tensor> rows,tails;
-      for(I h=h0;h<h0+count;++h) {
+      for(I slot=h0;slot<h0+count;++slot) {
+        const I h=headOrder[slot];
         V ids;for(I t=0;t<tokens;++t)for(I d=0;d<width;++d)ids.push_back((t*heads+h)*width+d);
         rows.push_back(view(resident,ids,{tokens,width}));
         tails.push_back(sliceColumns(rows.back(),rotaryOffset,rotaryDim));
@@ -43,7 +66,7 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
         if(rotaryOffset)parts.push_back(sliceColumns(rows[h],0,rotaryOffset));
         for(I block=0;block<rotaryDim/32;++block)parts.push_back(results[h*rotaryDim/32+block]);
         if(rotaryOffset+rotaryDim<width)parts.push_back(sliceColumns(rows[h],rotaryOffset+rotaryDim,width-rotaryOffset-rotaryDim));
-        perHead.push_back(concat(parts,1));
+        perHead[headOrder[h0+h]]=concat(parts,1);
       }
     }
     auto result=concat(perHead,1);result.shape=input.shape;return result;

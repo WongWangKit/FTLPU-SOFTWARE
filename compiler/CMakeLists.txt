@@ -72,6 +72,7 @@ file(GLOB_RECURSE FTLPU_RUNTIME_ABI_HEADERS CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/runtime/include/ftlpu/*.hpp")
 
 add_library(ftlpu_compiler
+    src/Analysis/MemoryResourcePlanner.cpp
     src/Dialect/Kernel/IR/KernelDialect.cpp
     src/Dialect/Kernel/Analysis/AttentionGraph.cpp
     src/Dialect/Kernel/Analysis/FfnGraph.cpp
@@ -343,6 +344,9 @@ add_executable(stream_route_plan_test tests/stream_route_plan_test.cpp)
 target_link_libraries(stream_route_plan_test PRIVATE ftlpu_compiler)
 add_test(NAME stream_route_plan_test COMMAND $<TARGET_FILE:stream_route_plan_test>)
 add_executable(ffn_schedule_builders_test tests/ffn_schedule_builders_test.cpp)
+add_executable(parametric_state_transport_test tests/parametric_state_transport_test.cpp)
+target_link_libraries(parametric_state_transport_test PRIVATE ftlpu_compiler)
+add_test(NAME parametric_state_transport_test COMMAND $<TARGET_FILE:parametric_state_transport_test>)
 target_link_libraries(ffn_schedule_builders_test PRIVATE ftlpu_compiler)
 add_test(NAME ffn_schedule_builders_test COMMAND $<TARGET_FILE:ffn_schedule_builders_test>)
 add_test(NAME ffn_projection_affine_test

@@ -63,10 +63,8 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
   const int64_t mxmResultToVxmLatency =
       target_.throughput().accumulator_to_vxm_latency
       - target_.mxm_first_result_latency();
-  // Forwarding traverses one configured VXM column per cycle. Derive its
-  // phase from that path rather than assuming a fixed MXM tile geometry.
-  const int64_t firstResultAdvance = mxmResultToVxmLatency
-        - target_.throughput().vxm_alus;
+  // Passive cross-hemisphere forwarding composes physical SR routes and
+  // does not traverse the VXM arithmetic chain.
   const auto remoteResultToMemLatency = [&](int64_t slice) {
     const auto bridgeLatency = target_.transport_latency(
         target::StreamEndpoint::VxmBridgeResult,
@@ -74,8 +72,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
         target::StreamDirection::East, slice);
     return bridgeLatency
         ? std::optional<int64_t>(
-              mxmResultToVxmLatency + *bridgeLatency
-                  - firstResultAdvance)
+              mxmResultToVxmLatency + *bridgeLatency)
         : std::nullopt;
   };
   const bool localDequant = target_.supports_mxm_local_dequant();
@@ -113,8 +110,8 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
     const int64_t bufferResidency =
         weightLoadLead + target_.mxm_result_window_cycles(projectionRows);
     projectionIssueInterval =
-        std::max(projectionIssueInterval,
-                 (bufferResidency + weightBuffers - 1) / weightBuffers);
+        std::max({projectionIssueInterval, weightLoadCycles,
+                  (bufferResidency + weightBuffers - 1) / weightBuffers});
   }
   const int64_t computeInterval = projectionIssueInterval;
   int64_t contextReadLatency = 0;
@@ -126,6 +123,32 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
                                         target::StreamEndpoint::MxmActivation,
                                         target::StreamDirection::East, slice)
                      .value_or(0));
+  // A shorter MEM fabric also shortens the passive result-return path.
+  // The first returned vector can reach an activation READ injection point
+  // before the last token has left it. Opposite hemispheres do not provide
+  // separate SR namespaces after the bridge. Select a disjoint result pair
+  // when the physical transfer windows overlap; do not pad a model's cycles.
+  int64_t resultStreamBase = 0;
+  for (int64_t slice : layout.contextSlices()) {
+    const auto returned = remoteResultToMemLatency(slice);
+    const auto activation = target_.transport_latency(
+        target::StreamEndpoint::Mem, target::StreamEndpoint::MxmActivation,
+        target::StreamDirection::East, slice);
+    if (!returned || !activation) return -1;
+    // A MEM write consumes SR one cycle after the passive link stages it.
+    const int64_t firstReturn = target_.mxm_first_result_latency() + *returned - 1;
+    const int64_t lastRead = (tokenBlocks - 1) * computeInterval
+        + projectionRows - 1 - *activation;
+    if (firstReturn <= lastRead) {
+      resultStreamBase = localDequant ? 4 : std::max<int64_t>(
+          4, target_.throughput().mxm_load_streams_per_cycle);
+      if (resultStreamBase + 2 > target_.streams().streams_per_direction ||
+          (localDequant && resultStreamBase + 2 > weightStreamBase))
+        throw std::runtime_error(
+            "output projection requires a result stream pair disjoint from activation and weight ingress");
+      break;
+    }
+  }
   // Reserve the output token window inside the configured ACC SRAM.
   // Its depth is independent from MEM and must not assume 32 contexts.
   const int64_t accumulatorCapacity =
@@ -354,7 +377,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           mxmReductionInterval, outerGroupInterval};
       const projection_detail::ProjectionGemmSchedule::Binding gemmBinding{
           hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
-          0, hemisphere * 2, 0, accumulatorAddress(0), dataFormat};
+          0, hemisphere * 2, resultStreamBase, accumulatorAddress(0), dataFormat};
       gemm.emitLoad(rewriter_, op_.getLoc(), loadCycle + loadToIw,
           gemmBinding, weightLoadCycles, columnLoad, "int8_dequant_bf16",
           weightStreamBase);
@@ -770,7 +793,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           emitMxm3D(
               rewriter_, op_.getLoc(), firstCompute,
               hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
-              "compute", weightBuffer, 0, hemisphere * 2, 0,
+              "compute", weightBuffer, 0, hemisphere * 2, resultStreamBase,
               accumulatorAddress(0), 1, finalOnly ? "stream" : "sram",
               finalOnly, "block", 0, dataFormat, llvm::StringRef{},
               finalOnly ? dataFormat : "fp32", computeDomain);
@@ -788,7 +811,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
               target::StreamEndpoint::Mem,
               target::StreamDirection::West, slice);
           const int64_t packedStream =
-              target_.streams().streams_per_direction + byte;
+              target_.streams().streams_per_direction + resultStreamBase + byte;
           const int64_t localWriteCycle = resultCycle + latency;
           const int64_t destinationHemisphere = partitionedResult ? outputGroup % 2 : 0;
           const bool remoteResult = hemisphere != destinationHemisphere;
@@ -815,7 +838,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
               emitMem3D(
                   rewriter_, op_.getLoc(), remoteWriteCycle,
                   destinationHemisphere * target_.memory().slices_per_hemisphere + slice, "write",
-                  layout.resultAddress(outputGroup, 0), byte,
+                  layout.resultAddress(outputGroup, 0), resultStreamBase + byte,
                   op_.getSeqLen(), 1, 1, "sram", -1, 1, 1, 0,
                   mergeResultOutputGroups ? outputGroups : 1,
                   mergeResultOutputGroups ? outerGroupInterval : 1,
@@ -848,15 +871,26 @@ int64_t AttentionScheduleEmitter::emitOutputGate(int64_t start) {
   };
   const auto gateSlices = gate.getAs<mlir::ArrayAttr>("slices");
   const int64_t rows = op_.getSeqLen(), blocks = op_.getHeadDim() / 32;
-  int64_t cursor = start + 64;
+  int64_t maxReadLatency = 0;
+  for (auto placement : {gate, context})
+    for (auto slice : placement.getAs<mlir::ArrayAttr>("slices"))
+      maxReadLatency = std::max(maxReadLatency,
+          *target_.transport_latency(target::StreamEndpoint::Mem,
+              target::StreamEndpoint::VxmInput, target::StreamDirection::West,
+              llvm::cast<mlir::IntegerAttr>(slice).getInt()));
+  // The mirrored depth-8 chains share their eight ICU configurations. The
+  // two stream operands are captured at the head; the context travels as
+  // Auxiliary through the sigmoid stages, then is consumed by C4/C12.
+  // This chain has one multiply, one cycle less than the SwiGLU chain.
+  constexpr int64_t chainResultLatency = 16;
+  int64_t cursor = start + maxReadLatency + 2;
   for (int64_t head = 0; head < op_.getQueryHeads(); ++head)
     for (int64_t block = 0; block < blocks; ++block) {
       const int64_t beat = cursor;
       int64_t end = cursor;
       for (int64_t h = 0; h < 2; ++h) {
-        const auto hemi = h == 0 ? "east" : "west";
-        const int64_t streamBase = h * 8;
-        const auto column = [h](int64_t c) { return h == 0 ? c : 15-c; };
+        const int64_t inputStream = h * 16;
+        const int64_t outputStream = 6 + h * 8;
         for (int64_t byte = 0; byte < 2; ++byte) {
           const bool stripedGate = gateSlices.size() == 4;
           const int64_t gateBlock = head*blocks+block;
@@ -864,45 +898,37 @@ int64_t AttentionScheduleEmitter::emitOutputGate(int64_t start) {
               (stripedGate ? 2*(gateBlock%2) : 0)+byte]).getInt();
           const int64_t cs = source.contextSlice(head, block, byte);
           const int64_t ds = dest.contextSlice(head, block, byte);
-          const auto read = [&](int64_t slice, int64_t address, int64_t bank, int64_t stream, int64_t delay = 0) {
+          const auto read = [&](int64_t slice, int64_t address, int64_t bank, int64_t stream) {
             const int64_t latency = *target_.transport_latency(target::StreamEndpoint::Mem,
                 target::StreamEndpoint::VxmInput, target::StreamDirection::West, slice);
-            emitMem3D(rewriter_, op_.getLoc(), beat+delay-latency,
+            emitMem3D(rewriter_, op_.getLoc(), beat-latency,
                 h*target_.memory().slices_per_hemisphere+slice, "read", address,
                 32+stream, rows, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, bank);
           };
           read(gs, get(gate,"base_row")+(stripedGate ? gateBlock/2 : gateBlock)*rows,
-              get(gate,"bank"), streamBase+byte);
-          read(cs, source.contextAddress(head,block,0), get(context,"bank"), (h == 0 ? 2 : 18)+byte, 8);
+              get(gate,"bank"), inputStream+byte);
+          read(cs, source.contextAddress(head,block,0), get(context,"bank"), inputStream+2+byte);
           const int64_t latency = *target_.transport_latency(target::StreamEndpoint::VxmResult,
               target::StreamEndpoint::Mem, target::StreamDirection::East, ds);
-          // Include the ordinary SR ingress/egress commit boundary as well
-          // as the arithmetic and eight passive VALU-column hops.
-          const int64_t write = beat + 26 + latency;
+          const int64_t write = beat + chainResultLatency + latency;
           emitMem3D(rewriter_, op_.getLoc(), write,
               (1-h)*target_.memory().slices_per_hemisphere+ds, "write",
-              dest.contextAddress(head,block,0), streamBase+byte,
+              dest.contextAddress(head,block,0), outputStream+byte,
               rows,1,1,"sram",-1,1,1,0,1,1,0,get(result,"bank"));
           end = std::max(end, write+rows);
         }
-        const auto alu = [&](int64_t c, const char* code, const char* lhs, int64_t li,
-                             const char* rhs, int64_t ri, float immediate = 0) {
-          emitVxmConfigured(rewriter_,op_.getLoc(),op_.getOutputGate(),beat-1,column(c),
-              code,lhs,li,0,rhs,ri,immediate,c==7 ? "bf16" : "fp32",
-              c==7 ? streamBase : -1,hemi,hemi,-1,8,rows,1,
-              llvm::StringRef(lhs).starts_with("stream") ? hemi : "",
-              llvm::StringRef(rhs).starts_with("stream") ? hemi : "");
-        };
-        alu(0,"negate","stream_bf16",32+streamBase,"immediate",0);
-        alu(1,"exp","alu",column(0),"immediate",0);
-        alu(2,"add","alu",column(1),"immediate",0,1);
-        alu(3,"reciprocal","alu",column(2),"immediate",0);
-        alu(4,"multiply","alu",column(3),"stream_bf16",32+(h == 0 ? 2 : 18));
-        alu(5,"bypass","alu",column(4),"immediate",0);
-        alu(6,"bypass","alu",column(5),"immediate",0);
-        alu(7,"bypass","alu",column(6),"immediate",0);
       }
-      cursor = end + 32;
+      const char* operations[] = {"negate", "exp", "add", "reciprocal",
+                                  "multiply", "bypass", "bypass", "bypass"};
+      for (int64_t stage = 0; stage < 8; ++stage)
+        emitVxmConfigured(rewriter_, op_.getLoc(), op_.getOutputGate(),
+            beat - 1, stage, operations[stage],
+            stage == 0 ? "stream_bf16" : "previous", stage == 0 ? 32 : 0, 0,
+            stage == 0 ? "stream_bf16" : stage == 4 ? "auxiliary" : "immediate",
+            stage == 0 ? 34 : 0, stage == 2 ? 1 : 0,
+            stage == 7 ? "bf16" : "fp32", stage == 7 ? 6 : -1,
+            "east", "west", -1, 8, rows, 1);
+      cursor = end + maxReadLatency + 2;
     }
   return cursor;
 }

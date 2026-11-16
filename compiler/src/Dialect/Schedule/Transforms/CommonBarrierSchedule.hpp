@@ -20,7 +20,8 @@ inline bool requestsRawMacroBarriers(mlir::Operation* operation, const target::L
     if (common && common.getValue()) return true;
     const auto mode = module ? module->getAttrOfType<mlir::StringAttr>("ftlpu.icu_compression") : mlir::StringAttr{};
     return mode && mode.getValue() == "raw-macro"
-        && target.icu_memory().queue_control_version == 0;
+        && (target.icu_memory().common_barrier_encoding_version == 1
+            || target.icu_memory().queue_control_version == 0);
 }
 
 inline int64_t commonBarrierDrainCycles(const target::LPUTargetModel& target)

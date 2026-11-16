@@ -136,6 +136,36 @@ void test_strided_output_pieces()
     require(rejected,"unbounded output-piece metadata accepted");
 }
 
+void test_physically_contiguous_output_pieces()
+{
+    BinaryBinding output;
+    output.access=BindingAccess::Output;
+    output.element_type=BindingElementType::BF16;
+    output.layout=BindingLayout::Fp16PairPlanar;
+    output.shape={32,128};output.byte_size=32*128*2;
+    output.slices={32,33};output.base_row=17;output.bank=1;
+    output.instruction_count=128;output.address_stride=1;output.hemisphere_mask=2;
+    for(int token=31;token>=0;--token) {
+        auto piece=output;
+        piece.pieces.clear();piece.shape={1,128};piece.byte_size=256;
+        piece.base_row=17+token;piece.address_stride=32;piece.instruction_count=4;
+        output.pieces.push_back(std::move(piece));
+    }
+    std::vector<std::uint8_t> values(output.byte_size);
+    for(std::size_t i=0;i<values.size();++i)values[i]=(i*19+i/53)%251;
+    const ExecutableHardwareConfig hw;
+    auto image=pack_binding_image(output,values,hw);
+    require(image.segments.size()==2,"contiguous physical rows retained token-piece DMA fragmentation");
+    for(const auto& segment:image.segments)
+        require(segment.base_row==17 && segment.vector_count==128,"output coalescing changed physical rows");
+    require(unpack_binding_image(output,image,hw)==values,"physical sorting changed logical output order");
+    auto alias=output;alias.pieces[31].base_row=alias.pieces[0].base_row;
+    bool rejected=false;
+    try {pack_binding_image(alias,values,hw);}
+    catch(const std::invalid_argument&) {rejected=true;}
+    require(rejected,"coalescing accepted duplicate physical output rows");
+}
+
 void test_attention16_paged_weight()
 {
     ExecutableHardwareConfig hardware;
@@ -972,6 +1002,7 @@ int main(int argc, char** argv)
 try {
     test_native_output_pieces();
     test_strided_output_pieces();
+    test_physically_contiguous_output_pieces();
     if (argc == 2 && std::string(argv[1]) == "--native-output-pieces") {
         std::cout << "Native output pieces passed\n";
         return 0;

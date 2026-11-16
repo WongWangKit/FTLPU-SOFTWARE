@@ -16,7 +16,9 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
     const auto id=[&](mlir::DictionaryAttr p,int byte) {return llvm::cast<mlir::IntegerAttr>(p.getAs<mlir::ArrayAttr>("slices")[byte]).getInt();};
     const auto route=[&](E from,E to,D direction,int64_t slice=0) {
         auto latency=target.transport_latency(from,to,direction,slice);
-        if(!latency)throw std::runtime_error("Flash tile requires a missing hardware route");
+        if(!latency)throw std::runtime_error("Flash tile requires a missing hardware route: from="
+            + std::to_string(static_cast<int>(from)) + " to=" + std::to_string(static_cast<int>(to))
+            + " slice=" + std::to_string(slice) + " slices=" + std::to_string(target.memory().slices_per_hemisphere));
         return *latency;
     };
     const int64_t width=op.getHeadDim(), blocks=width/32, group=op.getQueryHeads()/op.getKvHeads();
@@ -88,6 +90,77 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
     // never switches to another macro while a current macro remains active.
     int64_t mxmFree=96,loadFree=96,sxmFree=96,vxmFree=96,outputEnd=0;
     int64_t lastWeightBuffer=0;
+    struct QueryWord {mlir::DictionaryAttr home;int64_t address;};
+    std::map<std::pair<int64_t,int64_t>,QueryWord> queryWords;
+    if(auto segments=home("query").getAs<mlir::ArrayAttr>("flash_source_segments"))
+        for(auto attr:segments) {
+            auto p=llvm::cast<mlir::DictionaryAttr>(attr);
+            for(int64_t i=0;i<number(p,"instruction_count");++i)
+                if(!queryWords.emplace(std::pair{number(p,"logical_side"),number(p,"logical_row")+i},
+                    QueryWord{p,number(p,"base_row")+i*number(p,"address_stride")}).second)
+                    throw std::runtime_error("Flash native query descriptors overlap");
+        }
+    // Cross-hemisphere reads use the existing passive bridge. Ports 26/27
+    // are disjoint from this kernel's fixed VXM operands/results and SXM
+    // return streams; no bypass ALU is required or issued.
+    const int queryPort=queryWords.empty()?18:26;
+    struct QueryRead {mlir::DictionaryAttr home;int side,byte;int64_t offset,address,count,stride;int stream;};
+    using Queue=std::tuple<int,int64_t,int64_t>;
+    std::map<Queue,std::vector<std::pair<int64_t,int64_t>>> queryQueueUses;
+    const auto queryReads=[&](int side,int64_t pair,int64_t tile) {
+        std::vector<QueryRead> reads;
+        for(int64_t block=0;block<blocks;++block)for(int64_t row=0;row<32;) {
+            const auto logical=pair*queryRows*blocks+block*queryRows+tile*32+row;
+            auto word=queryWords.at({side,logical});
+            int64_t count=1,stride=0;
+            while(row+count<32) {
+                auto next=queryWords.at({side,logical+count});
+                if(next.home!=word.home)break;
+                const auto step=next.address-word.address;
+                if(count==1)stride=step;
+                if(step!=count*stride)break;
+                ++count;
+            }
+            const int sourceSide=word.home.getAs<mlir::StringAttr>("hemisphere").getValue()=="west";
+            for(int byte=0;byte<2;++byte) {
+                const int64_t latency=sourceSide==side
+                    ?route(E::Mem,E::MxmWeight,D::East,id(word.home,byte))
+                    :route(E::Mem,E::VxmInput,D::West,id(word.home,byte))+1
+                        +*target.stream_destination_column(E::MxmWeight,D::East,0);
+                reads.push_back({word.home,sourceSide,byte,block*period+row-latency,
+                    word.address,count,count==1?1:stride,queryPort+byte+(sourceSide==side?0:32)});
+            }
+            row+=count;
+        }
+        return reads;
+    };
+    const auto placeQueryReads=[&](const std::vector<QueryRead>& reads,int64_t earliest) {
+        int64_t load=earliest;
+        // Two consumers may read different heads from the same producer
+        // pair. Reserve full contiguous MEM domains, not interleaved FU
+        // beats, and delay the second MXM's load/compute together as needed.
+        for(bool retry=true;retry;) {
+            retry=false;
+            for(const auto &read:reads) {
+                const Queue queue{read.side,id(read.home,read.byte),number(read.home,"bank")};
+                for(const auto &[begin,end]:queryQueueUses[queue])
+                    if(load+read.offset<end && begin<load+read.offset+read.count) {
+                        load=end-read.offset;retry=true;
+                    }
+            }
+        }
+        for(const auto &read:reads) {
+            const Queue queue{read.side,id(read.home,read.byte),number(read.home,"bank")};
+            const auto begin=load+read.offset,end=begin+read.count;
+            for(const auto &busy:queryQueueUses[queue])
+                if(begin<busy.second && busy.first<end)
+                    throw std::runtime_error("Flash native query MEM domains interleave");
+            queryQueueUses[queue].push_back({begin,end});
+            mem(read.home,read.byte,read.side,begin,"read",read.address-number(read.home,"base_row"),
+                read.stream,read.count,read.stride);
+        }
+        return load;
+    };
     const auto qk=[&](int64_t pair,int64_t tile) {
         auto q=home("query"),k=home("key"),score=home(tile%2?"score_alt":"score");
         // K Q^T consumes each query vector as one MXM weight column. Q is
@@ -96,17 +169,21 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
         // LOAD and COMPUTE have independent ICUs. Fill the other weight
         // buffer during the last 32 compute beats of the preceding tile.
         const int64_t buffer=1-lastWeightBuffer;
-        const int64_t load=std::max(loadFree,mxmFree-32),compute=load+32;
+        const int64_t earliest=std::max(loadFree,mxmFree-32);
+        int64_t lastLoad=earliest,lastCompute=earliest+32;
         for(int side=0;side<2;++side) {
+            const int64_t load=queryWords.empty()?earliest:placeQueryReads(queryReads(side,pair,tile),earliest);
+            const int64_t compute=load+32;
+            lastLoad=std::max(lastLoad,load);lastCompute=std::max(lastCompute,compute);
             for(int byte=0;byte<2;++byte) {
-                mem(q,byte,side,load-route(E::Mem,E::MxmWeight,D::East,id(q,byte)),"read",
-                    pair*queryRows*blocks+tile*32,18+byte,32,1,blocks,period,queryRows);
+                if(queryWords.empty())mem(q,byte,side,load-route(E::Mem,E::MxmWeight,D::East,id(q,byte)),"read",
+                    pair*queryRows*blocks+tile*32,queryPort+byte,32,1,blocks,period,queryRows);
                 mem(k,byte,side,compute-route(E::Mem,E::MxmActivation,D::East,id(k,byte)),"read",
                     pair*width,4+byte,32,1,blocks,period,32);
             }
             MxmDomain3D iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
             iw.wave_count=blocks;iw.wave_interval=period;iw.weight_buffer_mode="toggle_dim1";
-            emitMxm3D(r,loc,load,side,"iw",buffer,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
+            emitMxm3D(r,loc,load,side,"iw",buffer,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,queryPort);
             auto cm=iw;cm.repeat_weight_column_stride=0;cm.terminal_dimension=1;
             cm.terminal_accumulator_destination="stream";cm.terminal_accumulator_clear=true;cm.terminal_accumulator_output_format="bf16";
             emitMxm3D(r,loc,compute,side,"compute",buffer,0,4,24,0,1,"sram",false,"block",0,"bf16","direct16","",cm);
@@ -114,11 +191,11 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
                 mem(score,byte,side,compute+(blocks-1)*period+pipeline+route(E::MxmResult,E::Mem,D::West,id(score,byte)),
                     "write_tap",0,56+byte,32);
         }
-        loadFree=load+(blocks-1)*period+32;
-        mxmFree=compute+(blocks-1)*period+32;
+        loadFree=lastLoad+(blocks-1)*period+32;
+        mxmFree=lastCompute+(blocks-1)*period+32;
         lastWeightBuffer=buffer^((blocks-1)%2);
         const int64_t ready=mxmFree+pipeline+route(E::MxmResult,E::Mem,D::West,id(score,1));
-        createTimeline(r,loc,"flash.qk.continuous_k",load,ready);
+        createTimeline(r,loc,"flash.qk.continuous_k",earliest,ready);
         return ready;
     };
     const auto maskHead=[&](int64_t begin,int64_t tile,int depth) {

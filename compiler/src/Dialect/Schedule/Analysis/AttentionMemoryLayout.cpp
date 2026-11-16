@@ -190,6 +190,7 @@ AttentionMemoryLayout::AttentionMemoryLayout(const AttentionTaskGraph& op,
       queryHeads_(op.getQueryHeads()), kvHeads_(op.getKvHeads()),
       headBlocks_(op.getHeadDim() / target.throughput().mxm_rows)
 {
+    ropeStagingHeadStride_=seqLen_;
     if (const auto resident =
             op.config().getAs<mlir::IntegerAttr>(
                 "kv_cache_resident_tokens"))
@@ -249,9 +250,9 @@ AttentionMemoryLayout::AttentionMemoryLayout(const AttentionTaskGraph& op,
     }
     if (const auto input = plan.getAs<mlir::DictionaryAttr>("input")) {
         const auto slices = input.getAs<mlir::ArrayAttr>("slices");
-        for (std::size_t i = 0; i < activationSlices_.size(); ++i)
-            activationSlices_[i] =
-                llvm::cast<mlir::IntegerAttr>(slices[i]).getInt();
+        activationSlices_.clear();
+        for (mlir::Attribute slice : slices)
+            activationSlices_.push_back(llvm::cast<mlir::IntegerAttr>(slice).getInt());
     }
     if (const auto key = plan.getAs<mlir::DictionaryAttr>("key")) {
         keyBase_ = key.getAs<mlir::IntegerAttr>("base_row").getInt();
@@ -294,10 +295,16 @@ AttentionMemoryLayout::AttentionMemoryLayout(const AttentionTaskGraph& op,
             plan.getAs<mlir::DictionaryAttr>("rope_staging")) {
         ropeStagingBase_ =
             staging.getAs<mlir::IntegerAttr>("base_row").getInt();
+        if (const auto stride=staging.getAs<mlir::IntegerAttr>("head_block_stride"))
+            ropeStagingHeadStride_=stride.getInt();
+        if (ropeStagingHeadStride_<=0 || (ropeStagingHeadStride_<seqLen_
+            && (seqLen_!=target.throughput().mxm_rows
+                || ropeStagingHeadStride_<target.throughput().tile_rows)))
+            throw std::invalid_argument("invalid compact RoPE staging row stride");
         if (const auto rows =
                 staging.getAs<mlir::IntegerAttr>("instruction_count"))
             ropeStagingOutputBlocks_ =
-                std::max<int64_t>(1, rows.getInt() / seqLen_);
+                std::max<int64_t>(1, rows.getInt() / ropeStagingHeadStride_);
         const auto slices = staging.getAs<mlir::ArrayAttr>("slices");
         for (std::size_t i = 0; i < ropeStagingSlices_.size(); ++i)
             ropeStagingSlices_[i] =
@@ -801,7 +808,7 @@ int64_t AttentionMemoryLayout::ropeStagingAddress(
     int64_t tokenBlock, int64_t row) const
 {
     return ropeStagingBase_
-        + ((head * headBlocks_ + half) % ropeStagingOutputBlocks_) * seqLen_
+        + ((head * headBlocks_ + half) % ropeStagingOutputBlocks_) * ropeStagingHeadStride_
         + tokenBlock * target_.throughput().mxm_rows + row;
 }
 

@@ -44,6 +44,7 @@ struct FfnWeightTilePage {
 };
 
 struct FfnWeightTilePlan {
+    llvm::SmallVector<int64_t> storage_slices;
     int64_t bank_rows;
     int64_t bank_bytes;
     int64_t weight_load_slice_count;

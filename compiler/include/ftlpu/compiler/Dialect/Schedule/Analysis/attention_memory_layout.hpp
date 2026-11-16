@@ -4,6 +4,7 @@
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Support/LogicalResult.h"
 
@@ -11,6 +12,15 @@
 #include <cstdint>
 
 namespace ftlpu::compiler::schedule {
+
+// A token tile is striped over token lanes. Partial tiles own only these
+// physical rows of each lane; padded rows are not valid copy operands.
+constexpr int64_t packedTokenLaneRows(int64_t validTokens,
+    int64_t tokenLane, int64_t tokenLanes)
+{
+    return validTokens <= tokenLane ? 0
+        : (validTokens - tokenLane + tokenLanes - 1) / tokenLanes;
+}
 
 // Native QK/Softmax/PV storage for a standalone, projection-free attention
 // core. KV length is physically padded to an MXM tile by the caller.
@@ -72,6 +82,7 @@ public:
     int64_t ropeStagingAddress(AttentionProjectionKind projection,
         int64_t head, int64_t half, int64_t tokenBlock,
         int64_t row) const;
+    int64_t ropeStagingHeadStride() const { return ropeStagingHeadStride_; }
     int64_t ropeProductAddress(AttentionProjectionKind projection,
         int64_t head, int64_t pairBlock, int64_t product,
         int64_t token) const;
@@ -175,7 +186,7 @@ private:
     WeightPagingLayout outputWeightPaging_ {};
     std::array<int64_t, 8> weightSlices_ {0, 4, 8, 12, 16, 20, 24, 28};
     std::array<int64_t, 8> outputWeightSlices_ {0, 4, 8, 12, 2, 18, 24, 28};
-    std::array<int64_t, 4> activationSlices_ {32, 33, 34, 35};
+    llvm::SmallVector<int64_t, 4> activationSlices_ {32, 33, 34, 35};
     std::array<int64_t, 4> keySlices_ {0, 1, 2, 3};
     std::array<std::array<int64_t, 16>, 2> queryIwSlices_ {};
     std::array<int64_t, 2> queryIwBanks_ {0, 0};
@@ -212,6 +223,7 @@ private:
     int64_t ropeBase_ = 7000;
     int64_t ropeMirrorBase_ = 7000;
     int64_t ropeStagingBase_ = 0;
+    int64_t ropeStagingHeadStride_ = 0;
     int64_t ropeStagingOutputBlocks_ = 4;
     int64_t ropeProductBase_ = 0;
     int64_t ropeProductKeyBase_ = 0;

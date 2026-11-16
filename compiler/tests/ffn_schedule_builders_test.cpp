@@ -288,6 +288,11 @@ int main(int argc, char** argv) try
         false, schedule::FfnProjectionOrder::GateThenUp);
     require(mlir::succeeded(columnProjection),
         "single-stream Gate/Up timeline failed");
+    const auto columnWeightStream = schedule::selectFfnWeightStream(columnTarget, 0);
+    const auto columnActivationStream = schedule::selectFfnActivationStream(columnTarget);
+    require(mlir::succeeded(columnWeightStream) && *columnWeightStream == 10
+            && mlir::succeeded(columnActivationStream) && *columnActivationStream == 22,
+        "FFN streams collide with passive Gate/Up or Down results on the peer fabric");
     for (std::size_t index = 0; index < columnProjection->blocks.size(); ++index) {
         const auto& block = columnProjection->blocks[index];
         require(block.weight_compute_cycle - block.dequant_start == 32,
@@ -379,9 +384,8 @@ int main(int argc, char** argv) try
                     && tile.segments.front().rows
                         == target.throughput().mxm_rows
                     && tile.segments.front().stream_base
-                        == target.throughput()
-                               .mxm_load_streams_per_cycle,
-                "local-dequant FFN down activation overlaps weight streams");
+                        == 22,
+                "local-dequant FFN activation must avoid weight, SwiGLU and crossed result streams");
         }
     }
     require(sawLocalDequantPrefetch,
@@ -397,8 +401,8 @@ int main(int argc, char** argv) try
         for (const auto& tileSchedule : block.tiles)
             require(tileSchedule.segments.size() == 1
                     && tileSchedule.segments.front().stream_base
-                        == singleMxmThroughput.mxm_load_streams_per_cycle,
-                "single-tile FFN down activation overlaps INT8 weight streams");
+                        == 22,
+                "single-tile FFN activation must avoid passive crossed result streams");
     require(singleMxmDown->blocks[1].dequant_start
             >= singleMxmDown->blocks[0].tiles.back().compute_cycle
                 + singleMxmTarget.mxm_result_window_cycles(

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace ftlpu::compiler::schedule {
@@ -1862,12 +1863,17 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
 // A planar 32-token tile feeds both passes without distributed16 scratch.
 // SXM -> VXM is tapped only to retain x across the full-width reduction;
 // the normalized stream goes straight back through SXM into its final home.
-mlir::Value emitStreamingPlanarRmsNorm(mlir::IRRewriter& rewriter,
-    stream::RmsNormTaskOp op, const target::LPUTargetModel& target,
+int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
+    mlir::Location location, mlir::Value inputValue, mlir::Value weightValue,
+    mlir::RankedTensorType type, const target::LPUTargetModel& target,
     mlir::DictionaryAttr input, mlir::DictionaryAttr weight,
-    mlir::DictionaryAttr replay, mlir::DictionaryAttr result, int64_t outputIndex)
+    mlir::DictionaryAttr replay, mlir::DictionaryAttr result,
+    double epsilon, bool l2Norm, float outputScale, int64_t start)
 {
-    const auto type=llvm::cast<mlir::RankedTensorType>(op.getInput().getType());
+    if(target.throughput().mxm_rows!=32 || target.throughput().tile_rows!=4
+        || target.throughput().lanes_per_tile!=8 || target.memory().bytes_per_word!=32
+        || type.getRank()!=2 || type.getDimSize(0)!=32 || type.getDimSize(1)%32)
+        throw std::runtime_error("streaming planar normalization requires an aligned 32-row tile and LPU32 geometry");
     const int64_t hidden=type.getDimSize(1), blocks=hidden/32;
     const auto inputIds=slices(input), replayIds=slices(replay), resultIds=slices(result);
     const auto latency=[&](target::StreamEndpoint src, target::StreamEndpoint dst,
@@ -1876,21 +1882,22 @@ mlir::Value emitStreamingPlanarRmsNorm(mlir::IRRewriter& rewriter,
     };
     using E=target::StreamEndpoint;
     using D=target::StreamDirection;
-    int64_t firstCapture=32;
-    for(auto id:inputIds) firstCapture=std::max(firstCapture,latency(E::Mem,E::SxmInput,D::East,id)+32);
+    const std::string prefix=l2Norm?"l2norm":"rmsnorm";
+    int64_t firstCapture=start+32;
+    for(auto id:inputIds) firstCapture=std::max(firstCapture,start+latency(E::Mem,E::SxmInput,D::East,id)+32);
     int64_t replayEnd=0;
     for(int64_t side=0;side<2;++side) {
-        emitSxm(rewriter,op.getLoc(),firstCapture,side,"transpose",{16,17},
+        emitSxm(rewriter,location,firstCapture,side,"transpose",{16,17},
             {32+side*16,33+side*16},attention_detail::identityMap(target),
             "wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t byte=0;byte<2;++byte) {
-            emitMem3D(rewriter,op.getLoc(),target,
+            emitMem3D(rewriter,location,target,
                 firstCapture-latency(E::Mem,E::SxmInput,D::East,inputIds[byte]),
                 side*target.memory().slices_per_hemisphere+inputIds[byte],
                 "read",baseRow(input),16+byte,hidden,1,1,1,1,0,1,1,0,
-                inputBindingIndex(op.getInput()),bank(input));
+                inputBindingIndex(inputValue),bank(input));
             const int64_t tap=firstCapture+35+latency(E::SxmResult,E::Mem,D::West,replayIds[byte]);
-            emitMem3D(rewriter,op.getLoc(),target,tap,
+            emitMem3D(rewriter,location,target,tap,
                 side*target.memory().slices_per_hemisphere+replayIds[byte],
                 "write_tap",baseRow(replay),32+side*16+byte,
                 hidden,1,1,1,1,0,1,1,0,-1,bank(replay));
@@ -1901,30 +1908,28 @@ mlir::Value emitStreamingPlanarRmsNorm(mlir::IRRewriter& rewriter,
     for(int64_t block=0;block<blocks;++block)
         arrivals.push_back(firstCapture+block*32+35+latency(E::SxmResult,E::VxmInput,D::West));
     int64_t normalized=0;
-    const auto feedbackEnd=emitVxmFeedbackImpl(rewriter,op.getLoc(),op.getInput(),op.getWeight(),
-        type,op.getEpsilon().convertToDouble(),target,replay,weight,result,replayEnd,
-        false,1.0f,arrivals,false,&normalized);
+    const auto feedbackEnd=emitVxmFeedbackImpl(rewriter,location,inputValue,weightValue,
+        type,epsilon,target,replay,weight,result,replayEnd,
+        l2Norm,outputScale,arrivals,false,&normalized);
     const int64_t capture=normalized+latency(E::VxmResult,E::SxmInput,D::East);
     int64_t end=feedbackEnd;
     for(int64_t side=0;side<2;++side) {
         const int64_t source=(1-side)*8+2;
-        emitSxm(rewriter,op.getLoc(),capture,side,"transpose",{source,source+1},{32,33},
+        emitSxm(rewriter,location,capture,side,"transpose",{source,source+1},{32,33},
             attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t byte=0;byte<2;++byte) {
             const auto write=capture+35+latency(E::SxmResult,E::Mem,D::West,resultIds[byte]);
-            emitMem3D(rewriter,op.getLoc(),target,write,
+            emitMem3D(rewriter,location,target,write,
                 side*target.memory().slices_per_hemisphere+resultIds[byte],
                 "write",baseRow(result),32+byte,hidden,1,1,1,1,0,1,1,0,-1,bank(result));
             end=std::max(end,write+hidden+4);
         }
     }
-    createTimeline(rewriter,op.getLoc(),"rmsnorm.direct_planar_ingress",0,replayEnd);
-    createTimeline(rewriter,op.getLoc(),"rmsnorm.sxm_vxm_streaming",arrivals.front(),arrivals.back()+32+4);
-    createTimeline(rewriter,op.getLoc(),"rmsnorm.vxm_sxm_direct",normalized,end);
-    createTimeline(rewriter,op.getLoc(),"rmsnorm.direct_planar_output",capture,end);
-    auto output=createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",type,result);
-    output->setAttr("name",rewriter.getStringAttr("rmsnorm.result."+std::to_string(outputIndex)));
-    return output.getValue();
+    createTimeline(rewriter,location,prefix+".direct_planar_ingress",start,replayEnd);
+    createTimeline(rewriter,location,prefix+".sxm_vxm_streaming",arrivals.front(),arrivals.back()+32+4);
+    createTimeline(rewriter,location,prefix+".vxm_sxm_direct",normalized,end);
+    createTimeline(rewriter,location,prefix+".direct_planar_output",capture,end);
+    return end;
 }
 
 mlir::LogicalResult lowerRmsNormFeedback(mlir::IRRewriter& rewriter,
@@ -1966,8 +1971,12 @@ mlir::LogicalResult lowerRmsNormFeedback(mlir::IRRewriter& rewriter,
             weightPlacement);
 
     if(planar) {
-        rewriter.replaceOp(op,emitStreamingPlanarRmsNorm(rewriter,op,target,
-            inputPlacement,weightPlacement,feedbackInputPlacement,resultPlacement,outputIndex));
+        emitStreamingPlanarNorm(rewriter,op.getLoc(),op.getInput(),op.getWeight(),inputType,target,
+            inputPlacement,weightPlacement,feedbackInputPlacement,resultPlacement,
+            op.getEpsilon().convertToDouble(),false,1.0f,0);
+        auto output=createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",inputType,resultPlacement);
+        output->setAttr("name",rewriter.getStringAttr("rmsnorm.result."+std::to_string(outputIndex)));
+        rewriter.replaceOp(op,output.getValue());
         return mlir::success();
     }
     if(op->hasAttr("native_planar_words")) {
@@ -2088,6 +2097,17 @@ mlir::LogicalResult lowerRmsNorm(mlir::IRRewriter& rewriter,
 
 } // namespace
 
+int64_t emitStreamingPlanarNorm(mlir::IRRewriter& rewriter,
+    mlir::Location location, mlir::Value inputValue, mlir::Value weightValue,
+    mlir::RankedTensorType type, const target::LPUTargetModel& target,
+    mlir::DictionaryAttr input, mlir::DictionaryAttr weight,
+    mlir::DictionaryAttr replay, mlir::DictionaryAttr result,
+    double epsilon, bool l2Norm, float outputScale, int64_t start)
+{
+    return emitStreamingPlanarNormImpl(rewriter,location,inputValue,weightValue,type,target,
+        input,weight,replay,result,epsilon,l2Norm,outputScale,start);
+}
+
 int64_t emitVxmFeedbackRmsNorm(mlir::IRRewriter& rewriter,
     mlir::Location location, mlir::Value input, mlir::Value weight,
     mlir::RankedTensorType inputType, double epsilon,
@@ -2112,6 +2132,20 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
         const auto input = allocationPlacement(op.getInputAllocations(), 0);
         const auto result = allocationPlacement(op.getResultAllocations(), 0);
         const auto feedbackInput = allocationPlacement(op.getScratchAllocations(), 0);
+        const auto config=op->getAttrOfType<mlir::DictionaryAttr>("config");
+        const auto planar=config?config.getAs<mlir::BoolAttr>("planar_streaming"):mlir::BoolAttr{};
+        if(planar && planar.getValue()) {
+            rewriter.setInsertionPoint(op);
+            if(auto arg=llvm::dyn_cast<mlir::BlockArgument>(op.getInput()))
+                createBinding(rewriter,op.getLoc(),op.getInput(),arg.getArgNumber(),
+                    "input","activation",inputType,input);
+            emitStreamingPlanarNorm(rewriter,op.getLoc(),op.getInput(),op.getInput(),inputType,target,
+                input,{},feedbackInput,result,op.getEpsilon().convertToDouble(),true,
+                op.getScale().convertToFloat(),0);
+            auto output=createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",inputType,result);
+            output->setAttr("name",rewriter.getStringAttr("l2norm.result."+std::to_string(outputIndex++)));
+            rewriter.replaceOp(op,output.getValue());continue;
+        }
         const auto feedbackOutput = allocationPlacement(op.getScratchAllocations(), 1);
         if (input.getAs<mlir::StringAttr>("kind").getValue() != "fp16_mxm_distributed_16"
             || (result.getAs<mlir::StringAttr>("kind").getValue() != "fp16_mxm_distributed_16"

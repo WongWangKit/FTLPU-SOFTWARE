@@ -136,6 +136,7 @@ def create_fixture(checkpoint, imported, build, target, folder):
     files += [f'{role}.i8.bin' for role in ROLES]
     files += [f'{role}_bias.bf16.bin' for role in ROLES]
     record = dict(status='running', model='GLM-4-9B W8A16', layer=0,
+        command=[sys.executable, *sys.argv],
         batch=1, sequence_length=32, positions=list(range(32)),
         scope='input RMSNorm, QKV projection, QKV bias, Q/K partial RoPE; no attention/O/FFN',
         output_shapes=dict(zip(('q', 'k', 'v'), OUTPUT_SHAPES)),
@@ -163,7 +164,8 @@ def create_fixture(checkpoint, imported, build, target, folder):
         run([exe('runtime', 'compiled_stage_file_runner'), binary, folder/'inputs.txt',
             folder/'actual', folder/'runtime.pipeline.csv'], folder/'execution.log', env)
         run([exe('runtime', 'ftlpu_icu_program_export'), folder/'actual.runtime.ftlpu',
-            folder/'icu_programs', '--pre-execution-dir', folder/'actual.pre_execution'], folder/'export.log', env)
+            folder/'icu_programs', '--pre-execution-dir', folder/'actual.pre_execution',
+            '--compute-imem-segments'], folder/'export.log', env)
         assert re.search(r'^cycles=.*\bhost_operations=0\b', (folder/'execution.log').read_text(), re.M)
         assert (sha(compiler), sha(graph_compiler), sha(runner)) == (
             record['compiler_sha256'], record['graph_compiler_sha256'], record['runner_sha256'])

@@ -291,6 +291,16 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             model.streams_.system_register_columns - 2;
         model.throughput_.mem_to_mxm_latency =
             model.streams_.system_register_columns;
+        // Same generated linear SR topology as CModel: one cycle per hop,
+        // plus the endpoint issue cycle. WS compute adds only its local MXM
+        // row pipeline; ACC_READ does not re-execute that pipeline.
+        model.throughput_.vxm_weight_to_iw_latency =
+            model.streams_.system_register_columns;
+        model.throughput_.accumulator_read_to_vxm_latency =
+            model.streams_.system_register_columns;
+        model.throughput_.accumulator_to_vxm_latency =
+            model.streams_.system_register_columns
+            + model.throughput_.mxm_pipeline_rows - 1;
 
         const auto* supported_modes = mxm->getArray("supported_modes");
         if (!supported_modes || supported_modes->empty()) {
@@ -465,6 +475,57 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
                 error = "enabled MXM count exceeds physical instances or physical count is not 1/2";
                 return mlir::failure();
             }
+        }
+    }
+    // Hardware configurations may retain software layout hints from a larger
+    // instance. In automatic mode these are preferences, not physical slice
+    // addresses. Resolve a bounded paging window in C++, before any operator
+    // lowering. Individual live buffers/transport scratch are still allocated
+    // by their operator and graph resource planners.
+    if (memory && memory->getBoolean("automatic_layout").value_or(false)) {
+        auto& m = model.memory_;
+        const auto& t = model.throughput_;
+        const int64_t alignment = model.streams_.mem_slices_per_register_group;
+        const int64_t loadPlanes = m.w8a16_weight_slice_count;
+        // Conservative requirements of the existing dense lowering strategy:
+        // its input wave plus a simultaneous result/parameter buffer. This is
+        // a software strategy requirement, not an SRAM hardware minimum.
+        // Keep the input plane as the strategy's minimum. Results and
+        // parameters may share different banks/row ranges when their real
+        // lifetimes allow it; operator/whole-graph allocation proves that.
+        // The extra result plane remains the preferred roomy partition.
+        const int64_t activationPlanes = 2 * t.mxm_block_rows;
+        const int64_t minimumBase = alignment > 0
+            ? (activationPlanes + alignment - 1) / alignment * alignment : 0;
+        const int64_t maximumBase = m.slices_per_hemisphere - loadPlanes;
+        if (!m.dedicated_slice_roles || alignment <= 0 || loadPlanes <= 0
+            || maximumBase < minimumBase) {
+            error = "automatic dense memory strategy cannot reserve its activation buffers and one complete weight page group";
+            return mlir::failure();
+        }
+        const int64_t roomyBase = (activationPlanes + std::max<int64_t>(2, t.mxm_result_streams)
+            + alignment - 1) / alignment * alignment;
+        const int64_t preferredBase = std::max(roomyBase, m.w8a16_weight_slice_base);
+        m.w8a16_weight_slice_base = preferredBase <= maximumBase
+            ? preferredBase : minimumBase;
+        m.w8a16_weight_slice_stride = 1;
+        const bool singleGroup = m.slices_per_hemisphere - m.w8a16_weight_slice_base < 2 * loadPlanes;
+        m.w8a16_output_weight_spare_slices = {{
+            m.w8a16_weight_slice_base + (singleGroup ? 4 : loadPlanes),
+            m.w8a16_weight_slice_base + (singleGroup ? 5 : loadPlanes + 1)}};
+        m.w8a16_activation_slice_base = 0;
+        m.w8a16_hidden_slice_base = 0;
+        m.w8a16_result_slice_base = m.w8a16_weight_slice_base - t.mxm_result_streams;
+        // Legacy fused placement fields are preferences too. Dedicated-role
+        // planners choose their own homes, but all serialized hints must fit.
+        const auto outside = [&](int64_t slice) {
+            return slice < 0 || slice >= m.slices_per_hemisphere;
+        };
+        if (llvm::any_of(m.w8a16_fused_gate_temp_slices, outside)
+            || llvm::any_of(m.w8a16_fused_up_temp_slices, outside)) {
+            int64_t slice = 0;
+            for (auto& value : m.w8a16_fused_gate_temp_slices) value = slice++;
+            for (auto& value : m.w8a16_fused_up_temp_slices) value = slice++;
         }
     }
     if (mlir::failed(model.validate(&error))) return mlir::failure();
@@ -898,8 +959,15 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
     if (throughput_.mem_to_sxm_latency
             != streams_.system_register_columns - 2
         || throughput_.mem_to_mxm_latency
-            != streams_.system_register_columns)
-        return fail("MEM transport latencies must match the stream-register topology");
+            != streams_.system_register_columns
+        || throughput_.vxm_weight_to_iw_latency
+            != streams_.system_register_columns
+        || throughput_.accumulator_read_to_vxm_latency
+            != streams_.system_register_columns
+        || throughput_.accumulator_to_vxm_latency
+            != streams_.system_register_columns
+                + throughput_.mxm_pipeline_rows - 1)
+        return fail("transport latencies must match the stream-register topology and local MXM pipeline");
     if (throughput_.mxm_rows % throughput_.tile_rows != 0
         || throughput_.mxm_columns % throughput_.lanes_per_tile != 0
         || throughput_.mxm_rows % throughput_.mxm_block_rows != 0)
@@ -971,7 +1039,9 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
     llvm::SmallDenseSet<int64_t, 16> gateWeightSet(
         gateWeightSlices.begin(), gateWeightSlices.end());
     for (int64_t slice : upWeightSlices) {
-        if (gateWeightSet.contains(slice))
+        if (gateWeightSet.contains(slice) &&
+            !(uses_dedicated_slice_roles() && paged_weight_storage_slices().size()
+                == static_cast<size_t>(memory_.w8a16_weight_slice_count)))
             return fail("Gate and Up weights must use independent slices");
     }
     return mlir::success();
@@ -1274,6 +1344,16 @@ llvm::SmallVector<int64_t> LPUTargetModel::weight_storage_slices() const
     return slices;
 }
 
+llvm::SmallVector<int64_t> LPUTargetModel::paged_weight_storage_slices() const
+{
+    auto slices = weight_storage_slices();
+    const int64_t load = memory_.w8a16_weight_slice_count;
+    if (load <= 0) return {};
+    const auto quantum = static_cast<std::size_t>(slices.size() < 2 * load ? load : 2 * load);
+    slices.resize(slices.size() / quantum * quantum);
+    return slices;
+}
+
 llvm::SmallVector<int64_t> LPUTargetModel::activation_storage_slices() const
 {
     llvm::SmallVector<int64_t> slices;
@@ -1401,7 +1481,8 @@ llvm::SmallVector<int64_t>
 LPUTargetModel::ffn_projection_weight_slices(
     FfnProjectionKind kind) const
 {
-    if (kind == FfnProjectionKind::Gate)
+    if (kind == FfnProjectionKind::Gate || (uses_dedicated_slice_roles()
+            && paged_weight_storage_slices().size() == static_cast<size_t>(memory_.w8a16_weight_slice_count)))
         return attention_weight_slices();
 
     llvm::SmallDenseSet<int64_t, 32> reserved;
@@ -1409,9 +1490,9 @@ LPUTargetModel::ffn_projection_weight_slices(
         reserved.insert(slice);
     for (int64_t slice : attention_weight_slices())
         reserved.insert(slice);
-    for (int64_t slice : memory_.w8a16_fused_gate_temp_slices)
+    for (int64_t slice : ffn_gate_temp_slices())
         reserved.insert(slice);
-    for (int64_t slice : memory_.w8a16_fused_up_temp_slices)
+    for (int64_t slice : ffn_up_temp_slices())
         reserved.insert(slice);
     llvm::SmallVector<int64_t> slices;
     const auto candidates = weight_storage_slices();

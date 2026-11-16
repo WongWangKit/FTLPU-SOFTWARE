@@ -21,9 +21,13 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
     const int64_t dim=op.getLhs().getType().getDimSize(1)/heads;
     const auto wide=op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
     if(!wide || !wide.getValue() || target.memory().bytes_per_word!=32 ||
-        target.memory().slices_per_hemisphere<50 || target.throughput().mxm_weight_buffers<2 ||
+        target.throughput().mxm_weight_buffers<2 ||
         target.throughput().mxms_per_hemisphere!=1 || !table)
         return op.emitError("weighted_gram requires wide SXM and planned 32-lane storage");
+    for(auto stage:{op,weightOp,tail,rowScale,headMask})if(stage)
+        for(auto attr:stage->getAttrs())
+            if(auto p=llvm::dyn_cast<mlir::DictionaryAttr>(attr.getValue());p && p.get("slices") && p.get("instruction_count"))
+                if(mlir::failed(validateNativePlacement(stage,p,attr.getName().strref(),target)))return mlir::failure();
     const auto field=[](mlir::DictionaryAttr p,llvm::StringRef name) {return p.getAs<mlir::IntegerAttr>(name).getInt();};
     const auto id=[](mlir::DictionaryAttr p,int64_t b) {return llvm::cast<mlir::IntegerAttr>(p.getAs<mlir::ArrayAttr>("slices")[b]).getInt();};
     const bool striped=static_cast<bool>(key.getAs<mlir::IntegerAttr>("bank_tile_rows"));

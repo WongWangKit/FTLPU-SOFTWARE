@@ -49,6 +49,11 @@ struct FfnEmissionContext {
     bool activation_distributed16;
     bool local_weight_dequant;
     int64_t temp_bank;
+    llvm::SmallVector<int64_t> gate_temp_slices;
+    llvm::SmallVector<int64_t> up_temp_slices;
+    int64_t gate_temp_base_row;
+    int64_t up_temp_base_row;
+    int64_t temp_group_rows;
 
     int64_t m() const { return static_cast<int64_t>(ffn.getM()); }
     int64_t k() const { return static_cast<int64_t>(ffn.getK()); }
@@ -81,6 +86,9 @@ struct FfnProjectionEmission {
     llvm::SmallVector<CompletedProjectionTile> completed_tiles;
     std::array<std::vector<FfnCycleWindow>, 2> temp_mem_busy_windows;
     std::vector<FfnMemResourceWindow> mem_busy_windows;
+    // Global computation must be drained before a dynamic page-readiness
+    // barrier. Concurrent SwiGLU and its hidden mirrors also own this constraint.
+    std::vector<FfnCycleWindow> common_stop_windows;
 };
 
 struct FfnSwishEmission {

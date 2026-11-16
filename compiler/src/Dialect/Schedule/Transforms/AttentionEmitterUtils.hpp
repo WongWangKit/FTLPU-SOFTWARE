@@ -174,6 +174,14 @@ int64_t emitDistributedActivationStaging(mlir::IRRewriter &rewriter,
     mlir::DictionaryAttr source, mlir::DictionaryAttr destination,
     int64_t rows, int64_t columns);
 
+// Copy a replicated, feature-block-major BF16/FP16 pair without arithmetic.
+// Each source traverses the passive bridge into the other replica; source
+// and destination MEM ICU queues must be independent during the copy.
+int64_t emitPlanarActivationStaging(mlir::IRRewriter &rewriter,
+    mlir::Location location, const target::LPUTargetModel &target,
+    mlir::DictionaryAttr source, mlir::DictionaryAttr destination,
+    int64_t rows, int64_t columns);
+
 AttentionProjectionKind projectionKind(int64_t index);
 
 void emitRopeOrCast(mlir::IRRewriter &rewriter, mlir::Location location,

@@ -3,6 +3,7 @@
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
+#include "ftlpu/software/runtime/issue_inspector.hpp"
 #include <iostream>
 #include <memory>
 #include <ranges>
@@ -12,8 +13,38 @@
 int main(int argc,char** argv) try {
     using namespace ftlpu;
     using namespace ftlpu::software::runtime;
-    if (argc!=2) throw std::invalid_argument("expected Raw paging container");
+    if (argc!=2 && argc!=3) throw std::invalid_argument("expected Raw paging container [--inspect]");
     auto program=read_binary_program(std::filesystem::path(argv[1]));
+    if (argc==3) {
+        if (std::string_view(argv[2])!="--inspect") throw std::invalid_argument("expected --inspect");
+        std::size_t budget=8'000'000, compact=0, expanded=0;
+        for (const auto& q:program.queues) {
+            std::size_t macros=0,native=0,nops=0,issues=0;
+            for(const auto& c:q.commands) {
+                if(is_macro_schedule_command(c)) {
+                    const auto m=decode_macro_schedule_command(c);++macros;
+                    issues+=m.inner_count*m.outer_count;
+                } else if (isa::decode_icu_command_opcode(c.command)==isa::IcuCommandOpcode::Nop) ++nops;
+                else {++native;++issues;}
+            }
+            if(q.kind==QueueKind::Mem) {
+                const auto before=budget;
+                const auto runs=inspect_mem_macro_runs(program,q,budget);
+                if(runs) compact+=before-budget;
+                else {
+                    expanded+=issues;
+                    std::cout<<"expanded MEM queue="<<q.index<<" macros="<<macros<<" native="<<native<<" nops="<<nops<<" issues="<<issues<<'\n';
+                }
+            } else {
+                const auto before=budget;
+                const auto runs=inspect_mxm_macro_runs(program,q,budget);
+                if(runs) compact+=before-budget;
+                else expanded+=issues;
+            }
+        }
+        std::cout<<"compact_work="<<compact<<" expanded_work="<<expanded<<" total="<<compact+expanded<<'\n';
+        return 0;
+    }
     auto system=std::make_unique<C2cDmaSystem>();
     auto plans=plan_weight_prefetches(program);
     schedule_weight_prefetches(program,plans);

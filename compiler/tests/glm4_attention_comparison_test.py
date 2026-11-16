@@ -94,7 +94,8 @@ def execute(args, batch, strategy, graph_outputs, folder, provenance, *,
     run([exe('runtime', 'compiled_stage_file_runner'), binary, folder/'inputs.txt',
          folder/'actual', folder/'runtime.pipeline.csv'], folder/'execution.log', env)
     run([exe('runtime', 'ftlpu_icu_program_export'), folder/'actual.runtime.ftlpu',
-         folder/'icu_programs', '--pre-execution-dir', folder/'actual.pre_execution'],
+         folder/'icu_programs', '--pre-execution-dir', folder/'actual.pre_execution',
+         '--compute-imem-segments'],
         folder/'export.log', env)
     assert re.search(r'^cycles=.*\bhost_operations=0\b', (folder/'execution.log').read_text(), re.M)
     assert provenance['compiler_sha256'] == sha(exe('compiler', 'ftlpu-compile'))

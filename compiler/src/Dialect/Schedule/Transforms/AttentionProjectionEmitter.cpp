@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <tuple>
+#include <stdexcept>
 
 namespace ftlpu::compiler::schedule {
 using namespace attention_detail;
@@ -22,6 +23,19 @@ int64_t functionArgumentIndex(mlir::Value value) {
   if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(value))
     return argument.getArgNumber();
   return -1;
+}
+
+void emitProjectionImemDrain(mlir::OpBuilder &builder,
+                            mlir::Location location, int64_t binding,
+                            int64_t page, int64_t begin, int64_t stop) {
+  mlir::OperationState state(location, TimelineOp::getOperationName());
+  state.addAttributes({
+      builder.getNamedAttr("name", builder.getStringAttr(
+          "imem.drain.attention.projection.binding:" + std::to_string(binding) +
+          ".page:" + std::to_string(page))),
+      builder.getNamedAttr("start", builder.getI64IntegerAttr(begin)),
+      builder.getNamedAttr("end", builder.getI64IntegerAttr(stop))});
+  builder.create(state);
 }
 
 llvm::SmallVector<int64_t> placementSlices(
@@ -38,6 +52,57 @@ int64_t placementBase(mlir::DictionaryAttr placement) {
 
 int64_t placementBankValue(mlir::DictionaryAttr placement) {
   return placement.getAs<mlir::IntegerAttr>("bank").getInt();
+}
+
+// Repack the existing raw token stripes using the passive cross-fabric
+// stream route. Both raw and planar head tensors are mirrored, so each side
+// sends its replica to the other side. No transpose or arithmetic is needed.
+int64_t emitRopeNormPlanarTransfer(mlir::IRRewriter &rewriter,
+    mlir::Location location,const target::LPUTargetModel &target,
+    const AttentionMemoryLayout &layout,AttentionProjectionKind kind,
+    int64_t head,int64_t seqLen,int64_t headDim,int64_t rawBank,
+    mlir::DictionaryAttr planar,bool rawToPlanar,int64_t start) {
+  const auto raw=layout.ropeStagingSlices();
+  const auto pair=placementSlices(planar);
+  const int64_t tile=target.throughput().mxm_rows;
+  const int64_t lanes=target.throughput().lanes_per_tile;
+  const int64_t tileRows=target.throughput().tile_rows;
+  if (seqLen!=tile || pair.size()!=2 || raw.size()!=2*lanes
+      || headDim%tile) throw std::logic_error("unsupported planar head repacking shape");
+  const auto readLatency=[&](int64_t s) {
+    return target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,
+        target::StreamDirection::West,s).value();
+  };
+  const auto writeLatency=[&](int64_t s) {
+    return target.transport_latency(target::StreamEndpoint::VxmBridgeResult,target::StreamEndpoint::Mem,
+        target::StreamDirection::East,s).value();
+  };
+  int64_t lead=0;
+  for (auto s:rawToPlanar?raw:llvm::ArrayRef<int64_t>(pair))lead=std::max(lead,readLatency(s));
+  const int64_t beat=start+lead;
+  int64_t end=start;
+  for (int64_t block=0;block<headDim/tile;++block)for(int64_t side=0;side<2;++side) {
+    const int64_t at=beat+block*seqLen;
+    const int64_t rawAddress=layout.ropeStagingAddress(kind,head,block,0,0);
+    const int64_t planarAddress=placementBase(planar)+block*seqLen;
+    for (int64_t byte=0;byte<2;++byte) {
+      const int64_t s=pair[byte];
+      const int64_t cycle=rawToPlanar?at+writeLatency(s):at-readLatency(s);
+      emitMem(rewriter,location,cycle,side*target.memory().slices_per_hemisphere+s,
+          rawToPlanar?"write":"read",planarAddress,
+          rawToPlanar?(1-side)*16+byte:32+side*16+byte,seqLen,1,1,"sram",-1,placementBankValue(planar));
+      end=std::max(end,cycle+seqLen);
+      for (int64_t lane=0;lane<lanes;++lane) {
+        const int64_t rs=raw[(2*lane+byte+2*block)%raw.size()];
+        const int64_t rc=rawToPlanar?at+lane-readLatency(rs):at+lane+writeLatency(rs);
+        emitMem(rewriter,location,rc,side*target.memory().slices_per_hemisphere+rs,
+            rawToPlanar?"read":"write",rawAddress,
+            rawToPlanar?32+side*16+byte:(1-side)*16+byte,tileRows,lanes,1,"sram",-1,rawBank);
+        end=std::max(end,rc+(tileRows-1)*lanes+1);
+      }
+    }
+  }
+  return end;
 }
 
 // Convert one projected head between the RoPE FIFO's MXM-oriented layout and
@@ -158,14 +223,16 @@ int64_t AttentionScheduleEmitter::emitProjections() {
   // accumulator before its feedback result is available is illegal, but
   // waiting for the full 32-row tile leaves 26 idle issue slots after every
   // reduction.  Keep prefill at the tile cadence and use the actual feedback
-  // dependency for decode.
+  // dependency for decode, bounded by the physical weight ingress rate.
+  // Ping-pong buffers hide latency; they do not provide a second load port.
   const int64_t projectionIssueInterval =
       op_.getSeqLen() == 1
-          ? std::max(target_.throughput().mxm0_accumulator_latency,
-                     target_.throughput().mxm1_accumulator_latency)
+          ? std::max({target_.throughput().mxm0_accumulator_latency,
+                      target_.throughput().mxm1_accumulator_latency,
+                      target_.supports_mxm_local_dequant()
+                              && target_.throughput().mxm_prefill_weight_streams == 1
+                          ? tile : target_.throughput().tile_rows})
           : tile;
-  const int64_t projectionReductionInterval =
-      tokenBlocks * projectionIssueInterval;
   // RoPE and the legacy head layouts still operate on one 32-row logical
   // tile.  Keep that domain width separate from the reduced decode cadence.
   const int64_t projectionCycleSpan = tokenBlocks * tile;
@@ -185,7 +252,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                           : mlir::IntegerAttr{};
     const int64_t requiredRows =
         std::max(op_.getQueryHeads(), op_.getKvHeads()) *
-        projectionHeadBlocks * op_.getSeqLen();
+        projectionHeadBlocks * layout.ropeStagingHeadStride();
     if (!rows || rows.getInt() < requiredRows) {
       op_.emitError("serial Q/K projection requires a full-head RoPE "
                     "staging allocation; rerun StableHLO-to-Stream with "
@@ -230,6 +297,17 @@ int64_t AttentionScheduleEmitter::emitProjections() {
   llvm::SmallVector<int64_t, 16> inputSlices;
   for (mlir::Attribute value : inputPlacement.getAs<mlir::ArrayAttr>("slices"))
     inputSlices.push_back(llvm::cast<mlir::IntegerAttr>(value).getInt());
+  const bool inputPairPlanar=inputKind && inputKind.getValue()=="fp16_pair_planar"
+      && inputSlices.size()==2;
+  if((inputDistributed16 && inputSlices.size()!=16)
+      || (!inputDistributed16 && !inputPairPlanar && inputSlices.size()!=4)) {
+    op_.emitError("attention projection input has an unsupported physical plane count");
+    return -1;
+  }
+  if(inputPairPlanar && inputPlacement.getAs<mlir::StringAttr>("hemisphere").getValue()!="both") {
+    op_.emitError("attention pair-planar projection input must be resident in both hemispheres");
+    return -1;
+  }
   llvm::SmallVector<int64_t, 2> inputStagingSlices;
   if (inputStagingPlacement)
     for (mlir::Attribute value :
@@ -465,7 +543,6 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               target::StreamEndpoint::VxmResult,
               target::StreamEndpoint::Mem,
               target::StreamDirection::East, destinationSlice);
-          const int64_t source = 1 - hemisphere;
           const int64_t vxmSrTraversal = 0;
           const int64_t writeCycle = stagingCycle + 1
               + destinationLatency + vxmSrTraversal;
@@ -497,7 +574,37 @@ int64_t AttentionScheduleEmitter::emitProjections() {
     phaseStart = std::max(phaseStart, lastWriteCycle + activationLatency + 1);
   }
 
+  if (const auto source=op_.getMemoryPlan().getAs<mlir::DictionaryAttr>("source_input")) {
+    const int64_t ready=emitPlanarActivationStaging(rewriter_,op_.getLoc(),target_,
+        source,inputPlacement,op_.getSeqLen(),op_.getHidden());
+    if (ready<0) {
+      op_.emitError("cannot stage planar attention input with independent MEM ICU queues");
+      return -1;
+    }
+    phaseStart=std::max(phaseStart,ready);
+  }
+
   if (target_.throughput().mxms_per_hemisphere == 1) {
+    const auto module=op_.output->getParentOfType<mlir::ModuleOp>();
+    const auto compactKvAttr=module
+        ? module->getAttrOfType<mlir::BoolAttr>("ftlpu.mxm_compact_serial_kv")
+        : mlir::BoolAttr{};
+    const bool compactSerialKv=compactKvAttr && compactKvAttr.getValue();
+    const auto compactQueryAttr=module
+        ? module->getAttrOfType<mlir::IntegerAttr>("ftlpu.mxm_compact_serial_query_groups")
+        : mlir::IntegerAttr{};
+    const int64_t compactSerialQueryGroups=compactQueryAttr
+        ? compactQueryAttr.getInt() : 0;
+    if(compactSerialQueryGroups<0) {
+      op_.emitError("compact serial Query group count must be non-negative");
+      return -1;
+    }
+    if((compactSerialKv || compactSerialQueryGroups>0)
+        && (tokenBlocks!=1 || projectionRows!=tile
+        || !localDequant)) {
+      op_.emitError("compact serial K/V requires one complete token tile and local weight dequantization");
+      return -1;
+    }
     const int64_t accumulatorCapacity = target_.throughput().mxm_accumulator_blocks * tile;
     if (tokenBlocks * tile > accumulatorCapacity) {
       op_.emitError("attention projection token window exceeds physical accumulator capacity");
@@ -529,6 +636,20 @@ int64_t AttentionScheduleEmitter::emitProjections() {
          ++projectionPosition) {
       const int64_t projection = projectionOrder[projectionPosition];
       const auto kind = projectionKind(projection);
+      // Resource fallback: keep the physical two-buffer MXM unchanged, but
+      // use one weight buffer for K/V so its entire nonterminal K range is
+      // one constant-policy Macro. Each next load waits for the preceding
+      // compute to release that buffer, including the superlane skew.
+      const bool serialEntireProjection=compactSerialKv
+          && kind!=AttentionProjectionKind::Query;
+      const bool hasSerialQueryGroups=kind==AttentionProjectionKind::Query
+          && compactSerialQueryGroups>0;
+      const int64_t selectedWeightBuffers=serialEntireProjection
+          ? 1 : target_.throughput().mxm_weight_buffers;
+      const int64_t projectionReductionInterval=serialEntireProjection
+          ? weightLoadCycles+loadToIw
+              +target_.mxm_result_window_cycles(projectionRows)
+          : tokenBlocks*projectionIssueInterval;
       const mlir::Value projectionBias = projectionBiases[projection];
       const char *biasPlacementNames[] = {
           "query_bias", "key_bias", "value_bias"};
@@ -572,11 +693,22 @@ int64_t AttentionScheduleEmitter::emitProjections() {
       const int64_t projectionOutputBlocks =
           projectionHeads[projection] * projectionHeadBlocks;
       const int64_t projectionGroups = (projectionOutputBlocks + 3) / 4;
+      if(module && kind==AttentionProjectionKind::Query && tokenBlocks==1
+          && projectionRows==tile && localDequant) {
+        const auto previous=module->getAttrOfType<mlir::IntegerAttr>(
+            "ftlpu.mxm_compact_serial_query_group_limit");
+        module->setAttr("ftlpu.mxm_compact_serial_query_group_limit",
+            rewriter_.getI64IntegerAttr(std::max(projectionGroups,
+                previous ? previous.getInt() : int64_t{0})));
+      }
       const bool projectionCanOverlap =
-          projectionRopeOverlap &&
+          !serialEntireProjection && !hasSerialQueryGroups && projectionRopeOverlap &&
           (kind == AttentionProjectionKind::Query ||
            secondaryActivationOverlap);
-      if (!projection_rope_overlap_enabled_) {
+      const bool commonProjectionPage =
+          requestsRawMacroBarriers(op_.output.getOperation(), target_)
+          && layout.weightPage(kind, 0) >= 0;
+      if (!projection_rope_overlap_enabled_ || commonProjectionPage) {
         // phaseStart is the MXM weight ingress time. MEM reads issue earlier;
         // their page-ready SYNC must not split the preceding passive-SR copy.
         int64_t readLead = 0;
@@ -585,20 +717,23 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           for (int64_t slice : layout.weightSlices(kind, hemisphere * 2))
             readLead = std::max(readLead, weightReadLatency(slice));
         phaseStart = std::max(phaseStart, postprocessReady + readLead);
-        if (requestsRawMacroBarriers(op_.output.getOperation(), target_)
-            && layout.weightPage(kind, 0) >= 0) {
+        if (commonProjectionPage) {
           // Q, V and K can reuse SRAM. The whole-attention entry barrier
           // cannot guard a later projection whose page replaces Q weights.
           // Serial projection postprocessing has drained at this boundary.
           const int64_t page = layout.weightPage(kind, 0);
-          if (layout.weightPage(kind, projectionOutputBlocks - 1) != page) {
-            op_.emitError("common-barrier Q/K/V projection requires an intra-projection page boundary");
-            return -1;
-          }
           const int64_t begin = phaseStart;
           const int64_t stop = begin + commonBarrierDrainCycles(target_);
           emitCommonBarrierCandidate(rewriter_, op_.getLoc(),
               functionArgumentIndex(projectionValues[projection]), page, begin, stop);
+          // Unlike a general prefetch candidate, this boundary follows the
+          // preceding projection's complete MEM/VXM postprocessing, plus a
+          // full on-chip drain. Resident compute iMEM can therefore reload
+          // here without splitting an ICU domain or retaining FU state.
+          if (projection > 0)
+            emitProjectionImemDrain(rewriter_, op_.getLoc(),
+                functionArgumentIndex(projectionValues[projection]),
+                page, begin, stop);
           phaseStart = stop + readLead;
         }
       }
@@ -607,9 +742,10 @@ int64_t AttentionScheduleEmitter::emitProjections() {
       // intervening work: flatten all halves into the third read domain counter
       // and use blocked-outer addressing for [group][half] physical layout.
       bool mergeProjectionWeightReads =
+          !hasSerialQueryGroups &&
           (projectionCanOverlap || !projection_rope_overlap_enabled_) &&
           tokenBlocks == 1 &&
-          target_.throughput().mxm_weight_buffers == 2 &&
+          selectedWeightBuffers == 2 &&
           projectionOutputBlocks == projectionGroups * 4 &&
           projectionGroups > 1;
       // On a compact decode target the Value bias and the next output
@@ -799,13 +935,49 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             !serialQueryProductsFirst ||
             scheduleGroup >= 2 * projectionGroups;
         const int64_t outputGroup = scheduleGroup % projectionGroups;
+        const bool serialWeightBuffer=serialEntireProjection
+            || (hasSerialQueryGroups && outputGroup<compactSerialQueryGroups);
+        const int64_t selectedWeightBuffers=serialWeightBuffer
+            ? 1 : target_.throughput().mxm_weight_buffers;
+        const int64_t projectionReductionInterval=serialWeightBuffer
+            ? weightLoadCycles+loadToIw
+                +target_.mxm_result_window_cycles(projectionRows)
+            : tokenBlocks*projectionIssueInterval;
+        if (emitProjectionPass && outputGroup > 0
+            && requestsRawMacroBarriers(op_.output.getOperation(), target_)) {
+          const int64_t page = layout.weightPage(kind, outputGroup * 4);
+          const int64_t previousPage = layout.weightPage(kind, (outputGroup - 1) * 4);
+          if (page >= 0 && page != previousPage) {
+            // A smaller weight pool may split a single projection into
+            // several pages. Finish the preceding complete output group,
+            // then rendezvous on this page before any of its MEM reads.
+            // Only on-chip drain is static; actual C2C completion releases
+            // the common barrier dynamically.
+            int64_t readLead = 0;
+            for (int64_t hemisphere = 0;
+                 hemisphere < target_.memory().hemispheres; ++hemisphere)
+              for (int64_t slice : layout.weightSlices(kind,
+                       outputGroup * 4 + hemisphere * 2))
+                readLead = std::max(readLead, weightReadLatency(slice));
+            const int64_t previousDrain = deferPostprocess
+                ? deferredRawWriteEnds[outputGroup - 1] : postprocessReady;
+            const int64_t begin = std::max(phaseStart, previousDrain + 1);
+            const int64_t stop = begin + commonBarrierDrainCycles(target_);
+            emitCommonBarrierCandidate(rewriter_, op_.getLoc(),
+                functionArgumentIndex(projectionValues[projection]), page, begin, stop);
+            emitProjectionImemDrain(rewriter_, op_.getLoc(),
+                functionArgumentIndex(projectionValues[projection]),
+                page, begin, stop);
+            phaseStart = stop + readLead;
+          }
+        }
         // The Q staging write and its first cross-hemisphere copy read visit
         // the same four SRAM rows with different issue rates. Keep their
         // common address domain until both times are known, then emit one
         // hardware read/write domain pair descriptor for each physical bank queue.
         const bool qWriteRead2D = projectionCanOverlap &&
             kind == AttentionProjectionKind::Query && !deferPostprocess &&
-            !op_.hasQkNorm() && tokenBlocks == 1 &&
+            !op_.hasQkNorm() && tokenBlocks == 1 && currentTokens == tile &&
             target_.memory().banks_per_slice > 1 &&
             ropeStagingMirrorSlices.size() ==
                 layout.ropeStagingSlices().size() &&
@@ -998,10 +1170,10 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                            : overlapActivationStreamBase)
                     : 0;
             const int64_t weightBuffer =
-                projectionBlock % target_.throughput().mxm_weight_buffers;
+                projectionBlock % selectedWeightBuffers;
             const int64_t dequantStart = phaseStart;
             int64_t weightDomainCount = 0;
-            if (target_.throughput().mxm_weight_buffers > 2) {
+            if (selectedWeightBuffers > 2) {
               weightDomainCount = 1;
               nextWeightDomain = reductionBlock + 1;
             } else if (reductionBlock == nextWeightDomain) {
@@ -1024,7 +1196,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             int64_t computeDomainCount = 0;
             if (reductionBlock == nextComputeDomain) {
               computeDomainCount = nextWeightDomain - reductionBlock;
-              if (target_.throughput().mxm_weight_buffers > 2)
+              if (selectedWeightBuffers > 2)
                 computeDomainCount = 1;
               if (tokenBlocks > 1 && reductionBlock + 1 < hiddenBlocks &&
                   reductionBlock + computeDomainCount == hiddenBlocks)
@@ -1122,11 +1294,11 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                             projectionValues[projection],
                             projectionScales[projection], weightLoadCycles);
               if ((weightDomainCount != 0 ||
-                   target_.throughput().mxm_weight_buffers > 2) &&
+                   selectedWeightBuffers > 2) &&
                   (!mergeProjectionMxm ||
                    (outputGroup == 0 && half == 0))) {
                 const int64_t loadGroupCount =
-                    target_.throughput().mxm_weight_buffers > 2
+                    selectedWeightBuffers > 2
                         ? 1
                         : weightDomainCount;
                 MxmDomain3D loadDomain;
@@ -1136,7 +1308,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 loadDomain.group_count = loadGroupCount;
                 loadDomain.group_interval = projectionReductionInterval;
                 if (loadGroupCount > 1 &&
-                    target_.throughput().mxm_weight_buffers == 2)
+                    selectedWeightBuffers == 2)
                   loadDomain.weight_buffer_mode = "toggle_dim2";
                 if (mergeProjectionMxm) {
                   const projection_detail::ProjectionGemmSchedule gemm{
@@ -1305,9 +1477,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         layout.activationAddress(reductionBlock, 0) +
                         (inputDistributed16
                              ? placementBase(inputStagingPlacement)
-                             : 0);
+                             : inputBase);
                     for (int64_t byte = 0;
-                         byte < (inputDistributed16 ? 2 : 4); ++byte) {
+                         byte < ((inputDistributed16 || inputPairPlanar) ? 2 : 4); ++byte) {
                       const int64_t slice = projectionActivationSlices[byte];
                       const int64_t readToActivation =
                           *target_.transport_latency(
@@ -1354,7 +1526,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                   computeDomain.group_count = computeDomainCount;
                   computeDomain.group_interval = projectionReductionInterval;
                   if (computeDomainCount > 1 &&
-                      target_.throughput().mxm_weight_buffers == 2)
+                      selectedWeightBuffers == 2)
                     computeDomain.weight_buffer_mode = "toggle_dim2";
                   if (terminalDomain) {
                     computeDomain.terminal_dimension = 2;
@@ -1779,7 +1951,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                           layout.valuePackAddress(
                                               head, headBlock,
                                               cacheTokenBlock, 0)
-                                    : 0);
+                                    : inputBase);
                           rawWriteEnd = std::max(
                               rawWriteEnd,
                               cycle +
@@ -1851,8 +2023,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             // by rawWriteEnd and may overlap a different accumulator window.
             const int64_t lastCompute = firstCompute
                 + (tokenBlocks - 1) * computeSpacing;
-            phaseStart = lastCompute + projectionIssueInterval -
-                         (weightLoadCycles + loadToIw);
+            phaseStart = serialWeightBuffer
+                ? dequantStart+projectionReductionInterval
+                : lastCompute+projectionIssueInterval-(weightLoadCycles+loadToIw);
             ++projectionBlock;
           }
           if (serialValueBiasGroups && half == 0)
@@ -1882,7 +2055,10 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             tokenBlocks == 1 && currentTokens == 1;
         const int64_t ropeLaneCount = singletonRopeDomain ? 1 : blockRows;
         const int64_t ropeRowsPerLane = singletonRopeDomain ? 1 : tileRows;
-        const int64_t blockIssues = tile / blockRows;
+        // Replication must use the populated physical row extent too. In
+        // decode each raw output block owns one staging row; copying the
+        // padded four-row prefill extent overwrites subsequent raw blocks.
+        const int64_t blockIssues = ropeRowsPerLane;
         const auto ropeTokenCycleOffset = [&](int64_t token) {
           const int64_t tokenBlock = token / tile;
           const int64_t tokenWithinBlock = token % tile;
@@ -2067,7 +2243,30 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               stagingBankFor(headBlock, sourceHemisphere);
           const int64_t destinationStagingBank =
               stagingBankFor(headBlock, destinationHemisphere);
-          for (int64_t stream = 0; stream < 16; ++stream) {
+          for (int64_t stream = 0; stream < 2 * ropeLaneCount; ++stream) {
+            const int64_t tokenLane = stream / 2;
+            const auto emitCopyDomain = [&](int64_t cycle, int64_t queue,
+                                             llvm::StringRef opcode,
+                                             int64_t address, int64_t sr,
+                                             int64_t bank) {
+              if (currentTokens % tile == 0) {
+                emitMem3D(rewriter_, op_.getLoc(), cycle, queue, opcode,
+                    address, sr, blockIssues, 1, 1, "sram", -1,
+                    tokenBlocks, blockIssues, tile, 1, 1, 0, bank);
+                return;
+              }
+              // Keep full tiles affine, but describe a partial tile by its
+              // actual token-lane rows. A rounded row rectangle can destroy
+              // the next output block when its staging stride is compact.
+              for (int64_t tokenBlock = 0; tokenBlock < tokenBlocks; ++tokenBlock) {
+                const auto count = packedTokenLaneRows(
+                    validTokensInBlock(tokenBlock), tokenLane, blockRows);
+                if (count == 0) continue;
+                emitMem3D(rewriter_, op_.getLoc(), cycle + tokenBlock * blockIssues,
+                    queue, opcode, address + tokenBlock * tile, sr,
+                    count, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, bank);
+              }
+            };
             const int64_t sourceChannel =
                 (stream + 2 * headBlock) % 16;
             const int64_t slice = stagingSliceFor(headBlock,
@@ -2159,13 +2358,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 }
               }
             } else {
-              emitMem3D(
-                  rewriter_, op_.getLoc(), copyReadCycle,
+              emitCopyDomain(copyReadCycle,
                   sourceHemisphere * memory.slices_per_hemisphere + slice,
-                  "read", address, 32 + replicateStream,
-                  blockIssues, 1, 1,
-                  "sram", -1, tokenBlocks, blockIssues, tile, 1, 1, 0,
-                  sourceStagingBank);
+                  "read", address, 32 + replicateStream, sourceStagingBank);
             }
             // A replicated Q/K block is injected at its local MEM boundary,
             // crosses the passive bridge, then returns to the destination
@@ -2175,15 +2370,11 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 1 +
                 destinationSlice /
                     target_.streams().mem_slices_per_register_group;
-            emitMem3D(
-                rewriter_, op_.getLoc(), replicateCycle + latency,
+            emitCopyDomain(replicateCycle + latency,
                 destinationHemisphere * memory.slices_per_hemisphere +
                     destinationSlice,
                 "write", mirroredStagingAddress(address),
-                replicateStream,
-                blockIssues, 1, 1, "sram", -1,
-                tokenBlocks, blockIssues, tile, 1, 1, 0,
-                destinationStagingBank);
+                replicateStream, destinationStagingBank);
             replicateEnd = std::max(
                 replicateEnd,
                 replicateCycle + latency + tokenBlocks * blockIssues);
@@ -2229,6 +2420,41 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           }
           const int64_t normStart = std::max(
               replicateCycle, replicateEnd + maxStagingReadLatency + 1);
+          const bool planarNorm=normInputPlacement.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar";
+          const auto normReplay=op_.getMemoryPlan().getAs<mlir::DictionaryAttr>(
+              kind==AttentionProjectionKind::Query?"query_norm_replay":"key_norm_replay");
+          if (planarNorm) {
+            if (!normReplay) { op_.emitError("planar Q/K norm requires a replay allocation");return -1; }
+            const auto inputEnd=emitRopeNormPlanarTransfer(rewriter_,op_.getLoc(),target_,layout,kind,
+                head,op_.getSeqLen(),op_.getHeadDim(),stagingBank,normInputPlacement,true,normStart);
+            const auto headType=mlir::RankedTensorType::get({op_.getSeqLen(),op_.getHeadDim()},elementType);
+            // This is an internally produced head, not the external Q/K
+            // weight. Giving the weight SSA value to the shared normalizer
+            // would attach its paged binding to these activation reads and
+            // relocate their bank during page lowering.
+            int64_t headBindingIndex=0;
+            op_.output->getParentOfType<mlir::func::FuncOp>().walk([&](BindingOp binding) {
+              if (binding.getAccess()=="internal")
+                headBindingIndex=std::max<int64_t>(headBindingIndex,binding.getIndex()+1);
+            });
+            mlir::OperationState headBindingState(op_.getLoc(),BindingOp::getOperationName());
+            headBindingState.addTypes(headType);
+            headBindingState.addAttributes({
+                rewriter_.getNamedAttr("index",rewriter_.getI64IntegerAttr(headBindingIndex)),
+                rewriter_.getNamedAttr("access",rewriter_.getStringAttr("internal")),
+                rewriter_.getNamedAttr("role",rewriter_.getStringAttr("workspace")),
+                rewriter_.getNamedAttr("bytes",rewriter_.getI64IntegerAttr(headType.getNumElements()*2)),
+                rewriter_.getNamedAttr("placement",normInputPlacement),
+                rewriter_.getNamedAttr("name",rewriter_.getStringAttr(
+                    std::string("attention.")+normInputName+".head"+std::to_string(head)))});
+            auto headBinding=llvm::cast<BindingOp>(rewriter_.create(headBindingState));
+            const auto normEnd=emitStreamingPlanarNorm(rewriter_,op_.getLoc(),headBinding.getValue(),
+                normWeight,headType,target_,normInputPlacement,normWeightPlacement,normReplay,
+                normOutputPlacement,epsilonAttr.getValueAsDouble(),false,1.0f,inputEnd);
+            const auto outputEnd=emitRopeNormPlanarTransfer(rewriter_,op_.getLoc(),target_,layout,kind,
+                head,op_.getSeqLen(),op_.getHeadDim(),stagingBank,normOutputPlacement,false,normEnd);
+            replicateCycle=outputEnd;replicateEnd=outputEnd;
+          } else {
           const int64_t transposeEnd = emitRopeNormTranspose(
               rewriter_, op_.getLoc(), target_, layout, kind, head,
               op_.getSeqLen(), op_.getHeadDim(), stagingBank,
@@ -2246,6 +2472,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               normOutputPlacement, false, feedbackEnd);
           replicateCycle = restoreEnd;
           replicateEnd = restoreEnd;
+          }
         }
 
         // Two depth-4 chains preserve the table operand in Auxiliary.
@@ -3832,10 +4059,13 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               const int64_t rows = segmentRows[segment];
               const int64_t streamBase = segmentStreams[segment];
               const int64_t segmentCycle = computeCycle + rowOffset;
-              if (inputDistributed16) {
+              if (inputDistributed16 || inputPairPlanar) {
                 for (int64_t byte = 0; byte < 2; ++byte) {
+                  const auto latency=*target_.transport_latency(
+                      target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,
+                      target::StreamDirection::East,projectionActivationSlices[byte]);
                   emitMem(rewriter_, op_.getLoc(),
-                          segmentCycle - activationLatency,
+                          segmentCycle - latency,
                           hemisphere * target_.memory().slices_per_hemisphere +
                               projectionActivationSlices[byte],
                           "read", inputAddress + rowOffset, streamBase + byte,
@@ -3859,7 +4089,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       dataFormat);
               emitMxm(rewriter_, op_.getLoc(), segmentCycle, hemisphere * 2 + 1,
                       "compute", weightBuffer, 0,
-                      streamBase + (inputDistributed16 ? 0 : 2), 4, rows, 1,
+                      streamBase + ((inputDistributed16 || inputPairPlanar) ? 0 : 2), 4, rows, 1,
                       accumulatorAddress, 1, destination, true, "block", 0,
                       dataFormat);
               rowOffset += rows;

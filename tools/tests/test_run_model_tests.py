@@ -61,12 +61,15 @@ class EntryPointTests(unittest.TestCase):
 
     def test_prefill_compiles_directly_without_layout_regression_assertions(self):
         plan = entry.commands(self.args, 'qwen2_5_1_5b', self.root/'out', self.root/'work')
-        self.assertEqual([phase for phase, _ in plan], ['compile', 'cmodel'])
+        self.assertEqual([phase for phase, _ in plan], ['compile', 'fixture', 'cmodel'])
         self.assertEqual(plan[0][1][0], str(entry.executable(self.args.build_dir,'Release','compile')))
         self.assertEqual(plan[0][1][-1], 'on')
         # The numerical harness validates K/V state as well as the layer output.
         command = plan[0][1]
         self.assertEqual(command[command.index('--kv-cache-capacity') + 1], '256')
+        self.assertEqual(command[command.index('--sxm-architecture') + 1], 'wide')
+        self.assertEqual(plan[-1][1][0],str(entry.executable(self.args.build_dir,'Release','decode')))
+        self.assertEqual(plan[-1][1][-1],str(self.root/'out/fixture'))
         self.assertFalse(any('pipeline_test.py' in arg for _, cmd in plan for arg in cmd))
 
     def test_local_pinned_checkpoint_is_not_redownloaded(self):
@@ -102,12 +105,62 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(env['HF_TOKEN'],'test credential')
 
     def test_doctor_rejects_target_different_from_runtime_build(self):
-        self.args.build_dir.mkdir()
-        cached = self.root/'cached.json'
-        cached.write_text('{"clock":750}')
-        (self.args.build_dir/'CMakeCache.txt').write_text('FTLPU_HARDWARE_CONFIG:FILEPATH='+str(cached))
-        issues = entry.check_environment(self.args,['qwen2_5_1_5b'],check_binaries=False)
-        self.assertTrue(any('differs' in issue for issue in issues))
+        header = self.args.build_dir/'generated/include/ftlpu/core/hardware_config.hpp'
+        header.parent.mkdir(parents=True)
+        header.write_text('inline constexpr std::size_t kMemSlicesPerHemisphere = 52;\n')
+        # The cached JSON may already have been edited in place. The build's
+        # generated physical contract must still reject the old 52-slice run.
+        self.target.write_text('{"mem":{"slices_per_hemisphere":48}}')
+        (self.args.build_dir/'CMakeCache.txt').write_text('FTLPU_HARDWARE_CONFIG:FILEPATH='+str(self.target))
+        requested = 'inline constexpr std::size_t kMemSlicesPerHemisphere = 48;\n'
+        with patch.object(entry, 'render_hardware_header', return_value=requested):
+            issues = entry.check_environment(self.args,['qwen2_5_1_5b'],check_binaries=False)
+        self.assertTrue(any('build=52, requested=48' in issue for issue in issues), issues)
+
+    def test_doctor_allows_software_layout_changes_with_same_physical_header(self):
+        header = self.args.build_dir/'generated/include/ftlpu/core/hardware_config.hpp'
+        header.parent.mkdir(parents=True)
+        physical = 'inline constexpr std::size_t kMemSlicesPerHemisphere = 48;\n'
+        header.write_text(physical)
+        self.target.write_text('{"memory":{"automatic_layout":true},"external_memory":{"lpu_clock_mhz":750}}')
+        with patch.object(entry, 'render_hardware_header', return_value=physical):
+            self.assertEqual(entry.check_runtime_target(self.args,['qwen2_5_1_5b'],check_binaries=False), [])
+
+    def test_doctor_rejects_unverifiable_or_stale_runtime(self):
+        binary = entry.executable(self.args.build_dir, self.args.config, 'decode')
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'old runtime')
+        issues = entry.check_runtime_target(self.args,['qwen2_5_1_5b'])
+        self.assertTrue(any('Cannot verify built hardware' in issue for issue in issues), issues)
+        header = self.args.build_dir/'generated/include/ftlpu/core/hardware_config.hpp'
+        header.parent.mkdir(parents=True)
+        header.write_text('physical header')
+        os.utime(binary, (10, 10)); os.utime(header, (20, 20))
+        with patch.object(entry, 'render_hardware_header', return_value='physical header'):
+            issues = entry.check_runtime_target(self.args,['qwen2_5_1_5b'])
+        self.assertTrue(any('may be stale' in issue for issue in issues), issues)
+
+    def test_frozen_runtime_requires_matching_source_and_copy_hashes(self):
+        binary = entry.executable(self.args.build_dir, self.args.config, 'decode')
+        binary.parent.mkdir(parents=True)
+        source_build = self.root/'original build'
+        source = source_build/'runtime'/binary.name
+        source.parent.mkdir(parents=True)
+        header = source_build/'generated/include/ftlpu/core/hardware_config.hpp'
+        header.parent.mkdir(parents=True)
+        header.write_text('physical header')
+        for path in (source, binary): path.write_bytes(b'matched runtime')
+        relative = str(binary.relative_to(self.args.build_dir))
+        (self.args.build_dir/'manifest.json').write_text(json.dumps(dict(files={
+            relative: dict(source=str(source), sha256=entry.digest(source))})))
+        self.assertEqual(entry.runtime_build_evidence(self.args.build_dir, binary), (source_build, source))
+        binary.write_bytes(b'other geometry')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            entry.runtime_build_evidence(self.args.build_dir, binary)
+
+    def test_compile_only_can_target_other_geometry_without_runtime(self):
+        self.args.suite = 'compile'
+        self.assertEqual(entry.check_runtime_target(self.args,['qwen2_5_1_5b']), [])
 
     def test_official_validation_rejects_changed_config_and_wrong_publisher(self):
         checkpoint = entry.checkpoint_directory(self.args,'qwen3_5_0_8b')
@@ -148,6 +201,33 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(report['status'],'compiled')
         self.assertFalse(report['numeric_passed'])
         self.assertFalse(report['runtime_executed'])
+
+    def test_native_metrics_keep_current_fields_scope_precision_and_limits(self):
+        for field in ('metrics','context_metrics','hardware_vs_quantized_reference','max_abs_errors'):
+            with self.subTest(field=field):
+                native=dict(status='passed',scope='attention core only',
+                    precision='BF16 operands, FP32 accumulation',limits=dict(relative_l2=.03),
+                    persistent_state='unchanged external KV',**{field:dict(relative_l2=.002)})
+                def passed(command,log,env):
+                    (log.parent/'summary.json').write_text(json.dumps(native))
+                    return 0
+                report=self.run_with_fake_backend([('cmodel',['fake-runtime'])],passed)
+                self.assertTrue(report['numeric_passed'])
+                self.assertEqual(report['metrics'],native[field])
+                self.assertEqual(report['native_reports']['summary.json'],native)
+                self.assertEqual(report['native_metric_families']['summary.json'][field],native[field])
+
+    def test_two_native_reports_and_state_metrics_are_not_overwritten(self):
+        summary=dict(status='passed',metrics=dict(hidden=dict(relative_l2=.002)),
+                     state_metrics=dict(kv=dict(bit_mismatches=0)))
+        result=dict(status='passed',context_metrics=dict(relative_l2=.003))
+        def passed(command,log,env):
+            for name,value in [('summary.json',summary),('result.json',result)]:
+                (log.parent/name).write_text(json.dumps(value))
+            return 0
+        report=self.run_with_fake_backend([('cmodel',['fake-runtime'])],passed)
+        self.assertEqual(report['native_reports'],{'summary.json':summary,'result.json':result})
+        self.assertEqual(report['native_metric_families']['summary.json']['state_metrics'],summary['state_metrics'])
 
     def test_failed_backend_cannot_reuse_previous_success(self):
         out = entry.result_directory(self.args,'llama3_2_1b')

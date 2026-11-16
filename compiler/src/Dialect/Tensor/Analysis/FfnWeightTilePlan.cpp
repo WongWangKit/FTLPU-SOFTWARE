@@ -21,8 +21,8 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
     const int64_t tile = throughput.mxm_rows;
     const int64_t rowsPerWeightTile = throughput.tile_rows;
     const int64_t weightSlices = memory.w8a16_weight_slice_count;
-    const int64_t storageSlices =
-        static_cast<int64_t>(target.weight_storage_slices().size());
+    const auto storage = target.paged_weight_storage_slices();
+    const int64_t storageSlices = static_cast<int64_t>(storage.size());
     if (!target.supports_w8a16_ffn_shape(
             shape.m, shape.k, shape.hidden, shape.n)
         || memory.banks_per_slice < 2 || initialBank < 0
@@ -30,7 +30,7 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
         || memory.sram_depth_rows <= 0
         || memory.bytes_per_word <= 0 || memory.hemispheres <= 0
         || tile <= 0 || rowsPerWeightTile <= 0 || weightSlices <= 0
-        || storageSlices < 2 * weightSlices
+        || storageSlices < weightSlices
         || storageSlices % weightSlices != 0
         || streams.c2c_streams_per_direction <= 0
         || throughput.mxms_per_hemisphere < 1
@@ -46,20 +46,24 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
         / ((throughput.mxms_per_hemisphere == 1
                ? memory.hemispheres : 1) * tile);
     const int64_t sliceGroupCount = storageSlices / weightSlices;
-    if (sliceGroupCount % 2 != 0) return mlir::failure();
+    const bool rowSplitRoles = sliceGroupCount == 1;
+    if (!rowSplitRoles && sliceGroupCount % 2 != 0) return mlir::failure();
     const target::weight_pages::Geometry pageGeometry{
         memory.sram_depth_rows, memory.banks_per_slice, sliceGroupCount};
-    const int64_t splitProjectionGroupsPerRole = sliceGroupCount / 2;
+    const int64_t splitProjectionGroupsPerRole = std::max<int64_t>(1, sliceGroupCount / 2);
     // Two adjacent 64-column projection waves share one doubled physical
     // reduction-row stripe. Keep the per-group capacity even and leave one
     // complete pair below the raw SRAM limit; an odd tail still occupies the
     // full doubled stripe and therefore does not save rows.
     const target::weight_pages::ItemLayout projectionLayout{
         projectionRowsPerWave, 2, projectionRowsPerWave};
+    const target::weight_pages::Geometry projectionGeometry{
+        rowSplitRoles ? memory.sram_depth_rows / 2 : memory.sram_depth_rows,
+        memory.banks_per_slice, sliceGroupCount};
     const int64_t projectionWavesPerGroup =
-        target::weight_pages::itemsPerGroup(pageGeometry, projectionLayout);
+        target::weight_pages::itemsPerGroup(projectionGeometry, projectionLayout);
     if (projectionWavesPerGroup <= 0) return mlir::failure();
-    const bool bankLevelPingPong = projectionWaves
+    const bool bankLevelPingPong = !rowSplitRoles && projectionWaves
         <= sliceGroupCount * projectionWavesPerGroup;
     const int64_t projectionGroupsPerRole = bankLevelPingPong
         ? sliceGroupCount : splitProjectionGroupsPerRole;
@@ -68,6 +72,7 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
     if (projectionWavesPerPage <= 0) return mlir::failure();
 
     FfnWeightTilePlan result;
+    result.storage_slices = storage;
     result.bank_rows = memory.sram_depth_rows;
     result.bank_bytes = memory.sram_depth_rows * memory.bytes_per_word;
     result.weight_load_slice_count = weightSlices;
@@ -77,7 +82,7 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
     result.projection_waves_per_page = projectionWavesPerPage;
     result.projection_slice_groups_per_role = projectionGroupsPerRole;
     result.projection_gate_slice_group_base = 0;
-    result.projection_up_slice_group_base = bankLevelPingPong
+    result.projection_up_slice_group_base = bankLevelPingPong || rowSplitRoles
         ? 0 : projectionGroupsPerRole;
     result.projection_waves_per_slice_group = projectionWavesPerGroup;
     result.bank_level_ping_pong = bankLevelPingPong;
@@ -95,7 +100,7 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
     };
 
     const auto projectionPages = target::weight_pages::splitItems(
-        projectionWaves, projectionGroupsPerRole, pageGeometry, projectionLayout);
+        projectionWaves, projectionGroupsPerRole, projectionGeometry, projectionLayout);
     if (projectionPages.empty()) return mlir::failure();
     for (const auto& itemPage : projectionPages) {
         const int64_t wave = itemPage.item_begin;
@@ -112,7 +117,7 @@ mlir::FailureOr<FfnWeightTilePlan> planFfnWeightTiles(
         page.spans.push_back({FfnWeightTileKind::Up,
             bankLevelPingPong
                 ? (initialBank + 1) % memory.banks_per_slice : -1,
-            0, result.projection_up_slice_group_base,
+            rowSplitRoles ? memory.sram_depth_rows / 2 : 0, result.projection_up_slice_group_base,
             projectionGroupsPerRole,
             projectionWavesPerGroup, wave, count, 0, reductionBlocks,
             1, rows});

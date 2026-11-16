@@ -43,6 +43,8 @@ def main():
                         help='small seq32 causal/GQA regression; never a real-weight acceptance run')
     parser.add_argument('--export-context', action='store_true',
                         help='legacy diagnostic benchmark: export context in the primary invocation')
+    parser.add_argument('--strategy', choices=('all', 'dense', 'flash'), default='all',
+                        help='Run one unchanged numerical acceptance path when only that program changed')
     args = parser.parse_args()
     args.build_dir = args.build_dir.resolve()
     args.target_config = args.target_config.resolve()
@@ -51,6 +53,7 @@ def main():
     extension = '.exe' if sys.platform == 'win32' else ''
     target = json.loads(args.target_config.read_text())
     provenance = dict(
+        command=[sys.executable, *sys.argv],
         compiler_sha256=sha(args.build_dir/'compiler'/('ftlpu-compile'+extension)),
         graph_compiler_sha256=sha(args.build_dir/'compiler'/('ftlpu-graph-compile'+extension)),
         runner_sha256=sha(args.build_dir/'runtime'/('compiled_stage_file_runner'+extension)),
@@ -109,7 +112,8 @@ def main():
         unmasked = reference(query, key, value, 128 ** -.5, False, 0)
         assert errors(unmasked, expected)['relative_l2'] > .1, 'causal test is insensitive'
     variants = {}
-    for strategy in ('dense', 'flash'):
+    strategies = ('dense', 'flash') if args.strategy == 'all' else (args.strategy,)
+    for strategy in strategies:
         folder = args.output_dir/strategy
         folder.mkdir(parents=True, exist_ok=True)
         storage = (dict(scaled_score='BF16', row_max='BF16', probability='BF16 normalized P before PV',
@@ -193,6 +197,13 @@ def main():
             raise
         finally:
             report.write_text(json.dumps(record, indent=2)+'\n')
+    if args.strategy != 'all':
+        selected = dict(status='passed', strategy=args.strategy, **provenance,
+                        result=variants[args.strategy][1],
+                        comparison_performed=False,
+                        note='Only the selected strategy was executed; any earlier comparison retains its original provenance')
+        (args.output_dir/'selected_result.json').write_text(json.dumps(selected, indent=2)+'\n')
+        return
     assert constants_manifest(args.output_dir/'dense') == constants_manifest(args.output_dir/'flash')
     dense, flash = (variants[s][1] for s in ('dense', 'flash'))
     before, after = (r['phase']['timing']['runtime_cycles'] for r in (dense, flash))

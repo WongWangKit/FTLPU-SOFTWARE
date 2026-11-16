@@ -1,12 +1,66 @@
 #include "KernelToTensorLowering.hpp"
 
 #include "ftlpu/compiler/Dialect/Tensor/Analysis/ffn_weight_tile_plan.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 
 #include "llvm/ADT/STLExtras.h"
+#include <map>
+#include <set>
+#include <vector>
 
 namespace ftlpu::compiler::tensor_lowering {
+
+// Merge aliases before reserving the values retained across an FFN. Passive
+// values occupy their rows; actively streamed operands and C2C pages own their
+// entire MEM ICU queue until the corresponding stage drains.
+static mlir::FailureOr<tensor::PhysicalMemoryAllocator> ffn_resources(
+    mlir::Operation* op, const target::LPUTargetModel& target,
+    llvm::ArrayRef<mlir::DictionaryAttr> retained,
+    llvm::ArrayRef<mlir::DictionaryAttr> active,
+    llvm::ArrayRef<int64_t> weightSlices)
+{
+    using Range=std::pair<int64_t,int64_t>;
+    std::map<std::pair<int64_t,int64_t>,std::vector<Range>> occupied;
+    std::set<std::pair<int64_t,int64_t>> queues;
+    const auto protect=[&](mlir::DictionaryAttr p,bool port) {
+        if(!p)return;
+        const auto ids=p.getAs<mlir::ArrayAttr>("slices");
+        const auto bank=p.getAs<mlir::IntegerAttr>("bank");
+        const auto base=p.getAs<mlir::IntegerAttr>("base_row");
+        const auto count=p.getAs<mlir::IntegerAttr>("instruction_count");
+        if(!ids || !bank || !base || !count)return;
+        for(auto id:ids) {
+            const auto key=std::make_pair(bank.getInt(),llvm::cast<mlir::IntegerAttr>(id).getInt());
+            occupied[key].push_back(port?Range{0,target.memory().sram_depth_rows}
+                :Range{base.getInt(),base.getInt()+count.getInt()});
+            if(port)queues.insert(key);
+        }
+    };
+    for(auto p:retained)protect(p,false);
+    for(auto p:active)protect(p,true);
+    for(int64_t bank=0;bank<target.memory().banks_per_slice;++bank)
+        for(int64_t slice:weightSlices) {
+            occupied[{bank,slice}]={{0,target.memory().sram_depth_rows}};
+            queues.insert({bank,slice});
+        }
+    tensor::PhysicalMemoryAllocator result(target);
+    for(auto &[key,ranges]:occupied) {
+        llvm::sort(ranges);
+        std::vector<Range> merged;
+        for(auto range:ranges)
+            if(!merged.empty() && range.first<=merged.back().second)
+                merged.back().second=std::max(merged.back().second,range.second);
+            else merged.push_back(range);
+        for(auto [begin,end]:merged)
+            if(mlir::failed(result.reserve({"ffn.live",{key.second},begin,end-begin,
+                0,1,queues.count(key)!=0,key.first}))) {
+                op->emitError("invalid live allocation in FFN resource plan");return mlir::failure();
+            }
+    }
+    return result;
+}
 
 mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     const target::LPUTargetModel& target, EastMemoryAllocator& allocator,
@@ -64,15 +118,6 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             up_weight_slices.push_back(slice);
             down_weight_slices.push_back(slice);
         }
-    } else {
-        const auto gateSelected = target.ffn_projection_weight_slices(
-            target::FfnProjectionKind::Gate);
-        const auto upSelected = target.ffn_projection_weight_slices(
-            target::FfnProjectionKind::Up);
-        const auto downSelected = target.ffn_down_projection_weight_slices();
-        gate_weight_slices.assign(gateSelected.begin(), gateSelected.end());
-        up_weight_slices.assign(upSelected.begin(), upSelected.end());
-        down_weight_slices.assign(downSelected.begin(), downSelected.end());
     }
     llvm::SmallVector<int64_t> activation_slices;
     llvm::SmallVector<int64_t> hidden_slices = target.ffn_hidden_slices();
@@ -171,7 +216,11 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     const bool graphWeightPages = module && module->hasAttr("ftlpu.runtime_weight_pages");
     const bool requiresLifetimePaging = weight_bank >= 0
         && (follows_paged_attention || graphWeightPages);
-    if (!native4 && (requiresWeightPaging || requiresLifetimePaging)) {
+    const bool compactWeightPool = target.uses_dedicated_slice_roles()
+        && target.paged_weight_storage_slices().size() == static_cast<size_t>(memory.w8a16_weight_slice_count);
+    if (compactWeightPool && weight_bank < 0)
+        return op.emitError("compact weight pool requires paged weights");
+    if (!native4 && (requiresWeightPaging || requiresLifetimePaging || compactWeightPool)) {
         auto planned = tensor::planFfnWeightTiles(
             {m, k, hidden, n}, target, initialWeightBank,
             requiresLifetimePaging);
@@ -185,6 +234,45 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             hidden_slices = target.mxm_distributed_activation_slices();
     }
     const bool tiledWeights = weightTilePlan.has_value();
+    if (tiledWeights) {
+        // Runtime pages describe the actual bank/group lifetimes. They can
+        // reuse the weight pool after an earlier consumer has drained; do not
+        // first require three permanently disjoint Gate/Up/Down planes.
+        // Keep the base placement consistent with the first physical page;
+        // withWeightPaging below records every subsequent bank/group/row.
+        const auto& storage = weightTilePlan->storage_slices;
+        const auto firstPageSlices = [&](tensor::FfnWeightTileKind kind,
+                                         auto& slices) {
+            for (const auto& page : weightTilePlan->pages)
+                for (const auto& span : page.spans) {
+                    if (span.kind != kind) continue;
+                    const int64_t begin = span.slice_group_begin
+                        * weightTilePlan->weight_load_slice_count;
+                    const int64_t end = begin
+                        + weightTilePlan->weight_load_slice_count;
+                    if (begin < 0 || end > static_cast<int64_t>(storage.size()))
+                        return false;
+                    slices.assign(storage.begin() + begin, storage.begin() + end);
+                    return true;
+                }
+            return false;
+        };
+        if (!firstPageSlices(tensor::FfnWeightTileKind::Gate, gate_weight_slices)
+            || !firstPageSlices(tensor::FfnWeightTileKind::Up, up_weight_slices)
+            || !firstPageSlices(tensor::FfnWeightTileKind::Down, down_weight_slices)) {
+            op.emitError("FFN weight page exceeds the configured weight slice pool");
+            return mlir::failure();
+        }
+    } else if (!native4) {
+        const auto gateSelected = target.ffn_projection_weight_slices(
+            target::FfnProjectionKind::Gate);
+        const auto upSelected = target.ffn_projection_weight_slices(
+            target::FfnProjectionKind::Up);
+        const auto downSelected = target.ffn_down_projection_weight_slices();
+        gate_weight_slices.assign(gateSelected.begin(), gateSelected.end());
+        up_weight_slices.assign(upSelected.begin(), upSelected.end());
+        down_weight_slices.assign(downSelected.begin(), downSelected.end());
+    }
     const int64_t planarHiddenRows = m * hidden / throughput.mxm_rows;
     const bool planarHiddenExceedsSram =
         memory.w8a16_hidden_base_row + planarHiddenRows
@@ -214,13 +302,29 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         : mlir::IntegerAttr{};
     const int64_t inputBank = inheritedInputBank
         ? inheritedInputBank.getInt() : 0;
+    const auto wide = module ? module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide") : mlir::BoolAttr{};
+    const bool planOrdinaryResources = w8a16 && !native4 && wide && wide.getValue()
+        && throughput.vxm_alus == 16 && !hiddenDistributed16;
+    llvm::SmallVector<mlir::DictionaryAttr> retainedAcrossFfn;
+    if(planOrdinaryResources)for(auto &prior:*op->getBlock()) {
+        if(&prior==op.getOperation())break;
+        for(auto value:prior.getResults()) {
+            if(!llvm::any_of(value.getUsers(),[&](mlir::Operation* user) {
+                return user->getBlock()!=op->getBlock() || op->isBeforeInBlock(user);
+            }))continue;
+            auto allocations=get_value_task_allocations(value);
+            if(mlir::succeeded(allocations))for(auto item:*allocations)
+                if(auto p=llvm::cast<mlir::DictionaryAttr>(item).getAs<mlir::DictionaryAttr>("placement"))
+                    retainedAcrossFfn.push_back(p);
+        }
+    }
     const int64_t workingBank = target.uses_dedicated_slice_roles()
         && memory.banks_per_slice > 1
         ? (inputBank + 1) % memory.banks_per_slice
         : pagedWeights
             ? (initialWeightBank + 1) % memory.banks_per_slice : 0;
-    const auto gateTempSlices = target.ffn_gate_temp_slices();
-    const auto upTempSlices = target.ffn_up_temp_slices();
+    auto gateTempSlices = target.ffn_gate_temp_slices();
+    auto upTempSlices = target.ffn_up_temp_slices();
     const bool hiddenOverlapsTempSlices = llvm::any_of(hidden_slices,
         [&](int64_t hiddenSlice) {
             return llvm::is_contained(gateTempSlices, hiddenSlice)
@@ -234,7 +338,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         && target.uses_dedicated_slice_roles()
         && memory.banks_per_slice > 1
         && hiddenOverlapsTempSlices;
-    const int64_t hiddenBank = tiledWeights || isolateNonPagedTemporaries
+    int64_t hiddenBank = tiledWeights || isolateNonPagedTemporaries
         ? inputBank : workingBank;
     int64_t hiddenBaseRow = memory.w8a16_hidden_base_row;
     int64_t liveInputEndRow = 0;
@@ -277,7 +381,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     int64_t hiddenRowCount = hiddenDistributed16
         ? distributedHiddenRows : planarHiddenRows;
     if (hiddenBaseRow + hiddenRowCount > memory.sram_depth_rows
-        && tiledWeights && !hiddenDistributed16) {
+        && tiledWeights && !hiddenDistributed16 && !planOrdinaryResources) {
         // Some dense models have a smaller input width but a large FFN
         // intermediate (for example Llama-3.2 2048 -> 8192). The planar
         // hidden value fits in an empty bank, yet not above the still-live
@@ -291,7 +395,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             hiddenBaseRow = std::max(
                 memory.w8a16_hidden_base_row, liveInputEndRow);
     }
-    if (hiddenBaseRow + hiddenRowCount > memory.sram_depth_rows) {
+    if (hiddenBaseRow + hiddenRowCount > memory.sram_depth_rows && !planOrdinaryResources) {
         op.emitError(
             "FFN hidden allocation cannot remain disjoint from its live input")
             << ": bank_rows=" << memory.sram_depth_rows
@@ -299,6 +403,46 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             << ", hidden_rows=" << hiddenRowCount
             << ", input_end=" << liveInputEndRow;
         return mlir::failure();
+    }
+    int64_t plannedTempBank=-1,gateTempBaseRow=0,upTempBaseRow=0;
+    int64_t tempResidentRows=0;
+    llvm::SmallVector<int64_t> resourceWeightSlices;
+    if(tiledWeights)resourceWeightSlices.assign(weightTilePlan->storage_slices.begin(),weightTilePlan->storage_slices.end());
+    else for(auto ids:{llvm::ArrayRef<int64_t>(gate_weight_slices),llvm::ArrayRef<int64_t>(up_weight_slices),llvm::ArrayRef<int64_t>(down_weight_slices)})
+        for(auto slice:ids)if(!llvm::is_contained(resourceWeightSlices,slice))resourceWeightSlices.push_back(slice);
+    llvm::SmallVector<int64_t> resourceCandidates;
+    for(int64_t slice=0;slice<memory.slices_per_hemisphere;++slice)resourceCandidates.push_back(slice);
+    if(planOrdinaryResources) {
+        const auto inputPlacement=mlir::succeeded(inheritedInputPlacement)?*inheritedInputPlacement:
+            make_profile_placement(rewriter,fixed_allocation(PlacementKind::Activation,activation_slices,
+                0,inputRows,m*k*2,inputKind,"both",inputBank),inputKind,"both");
+        auto resources=ffn_resources(op,target,retainedAcrossFfn,{inputPlacement},resourceWeightSlices);
+        if(mlir::failed(resources))return mlir::failure();
+        llvm::SmallVector<int64_t> banks{hiddenBank};
+        for(int64_t bank=0;bank<memory.banks_per_slice;++bank)if(bank!=hiddenBank)banks.push_back(bank);
+        auto h=resources->allocate({"ffn.hidden",static_cast<int64_t>(hidden_slices.size()),
+            hiddenBaseRow,hiddenRowCount,0,1,hidden_slices,true,banks,{},true});
+        if(mlir::failed(h))h=resources->allocate({"ffn.hidden",static_cast<int64_t>(hidden_slices.size()),
+            0,hiddenRowCount,0,1,resourceCandidates,true,banks,{},true});
+        if(mlir::failed(h))return op.emitError("FFN hidden has no storage outside live values, input and C2C queues");
+        hidden_slices.assign(h->slices.begin(),h->slices.end());hiddenBank=h->bank;hiddenBaseRow=h->base_row;
+        const int64_t pairs=hidden/((throughput.mxms_per_hemisphere==1?memory.hemispheres:1)*throughput.mxm_rows);
+        tempResidentRows=pairs*((m+throughput.mxm_rows-1)/throughput.mxm_rows)*std::min(m,throughput.mxm_rows);
+        llvm::SmallVector<int64_t> tempBanks{workingBank};
+        for(int64_t bank=0;bank<memory.banks_per_slice;++bank)if(bank!=workingBank)tempBanks.push_back(bank);
+        for(int64_t bank:tempBanks) {
+            auto trial=*resources;
+            auto gate=trial.allocate({"ffn.gate_temp",4,0,tempResidentRows,0,1,gateTempSlices,true,{bank},{},true});
+            if(mlir::failed(gate))gate=trial.allocate({"ffn.gate_temp",4,0,tempResidentRows,0,1,resourceCandidates,true,{bank},{},true});
+            if(mlir::failed(gate))continue;
+            auto up=trial.allocate({"ffn.up_temp",2,0,tempResidentRows,0,1,upTempSlices,true,{bank},{},true});
+            if(mlir::failed(up))up=trial.allocate({"ffn.up_temp",2,0,tempResidentRows,0,1,resourceCandidates,true,{bank},{},true});
+            if(mlir::failed(up))continue;
+            gateTempSlices.assign(gate->slices.begin(),gate->slices.end());gateTempBaseRow=gate->base_row;
+            upTempSlices.assign(up->slices.begin(),up->slices.end());upTempBaseRow=up->base_row;
+            plannedTempBank=bank;break;
+        }
+        if(plannedTempBank<0)return op.emitError("FFN projection temporaries have no independent live/C2C queues");
     }
     const bool resultOverlapsHidden = llvm::any_of(result_slices,
         [&](int64_t resultSlice) {
@@ -316,10 +460,103 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     // Dual-MXM temporaries also occupy the persistent-residual slice group.
     // The residual is retained in the input bank, so Down must use the dead
     // Gate/Up bank after SwiGLU has drained.
-    const int64_t resultBank = target.uses_dedicated_slice_roles()
+    int64_t resultBank = target.uses_dedicated_slice_roles()
         && memory.banks_per_slice > 1
         && (resultOverlapsHidden || reuseDualMxmTemps)
         ? workingBank : inputBank;
+    // The final residual can have a retained pair-planar copy in addition to
+    // its RMSNorm input layout. Keep Down away from that live allocation and
+    // give the following add independent MEM ICU queues. Derive this from the
+    // actual consumer operands instead of assuming a particular MXM count or
+    // the bank chosen by an earlier normalization strategy.
+    llvm::SmallVector<mlir::DictionaryAttr> retainedResiduals;
+    for (auto* user : op.getResult().getUsers()) {
+        auto add = llvm::dyn_cast<kernel::ElementwiseOp>(user);
+        if (!add || add.getKind() != "add") continue;
+        const auto other = add.getLhs() == op.getResult()
+            ? add.getRhs() : add.getLhs();
+        const auto allocations = get_value_task_allocations(other);
+        if (mlir::failed(allocations) || allocations->empty()) continue;
+        const auto last = llvm::cast<mlir::DictionaryAttr>(
+            (*allocations)[allocations->size() - 1]);
+        if (const auto placement = last.getAs<mlir::DictionaryAttr>("placement"))
+            retainedResiduals.push_back(placement);
+    }
+    const auto resultQueueAvailable = [&](int64_t bank) {
+        if (bank == hiddenBank && resultOverlapsHidden) return false;
+        for (const auto placement : retainedResiduals) {
+            const auto retainedBank = placement.getAs<mlir::IntegerAttr>("bank");
+            const auto slices = placement.getAs<mlir::ArrayAttr>("slices");
+            if (!retainedBank || !slices || retainedBank.getInt() != bank) continue;
+            if (llvm::any_of(slices, [&](mlir::Attribute slice) {
+                    return llvm::is_contained(result_slices,
+                        llvm::cast<mlir::IntegerAttr>(slice).getInt());
+                })) return false;
+        }
+        return true;
+    };
+    int64_t resultBaseRow=0;
+    if(planOrdinaryResources) {
+        llvm::SmallVector<mlir::DictionaryAttr> active(retainedResiduals);
+        active.push_back(make_profile_placement(rewriter,
+            fixed_allocation(PlacementKind::VxmResult,hidden_slices,hiddenBaseRow,hiddenRowCount,
+                hidden_pass_bytes,"fp16_mxm_activation_planar","both",hiddenBank),
+            "fp16_mxm_activation_planar","both"));
+        auto resources=ffn_resources(op,target,retainedAcrossFfn,active,resourceWeightSlices);
+        if(mlir::failed(resources))return mlir::failure();
+        llvm::SmallVector<int64_t> banks{resultBank};
+        for(int64_t bank=0;bank<memory.banks_per_slice;++bank)if(bank!=resultBank)banks.push_back(bank);
+        const int64_t resultRows=((n+down_wave_columns-1)/down_wave_columns)*m;
+        auto selected=resources->allocate({"ffn.down.result",static_cast<int64_t>(result_slices.size()),
+            0,resultRows,0,1,result_slices,true,banks,{},true});
+        if(mlir::failed(selected))selected=resources->allocate({"ffn.down.result",static_cast<int64_t>(result_slices.size()),
+            0,resultRows,0,1,resourceCandidates,true,banks,{},true});
+        if(mlir::failed(selected))return op.emitError("FFN Down has no storage outside retained values, hidden and C2C queues");
+        result_slices.assign(selected->slices.begin(),selected->slices.end());
+        resultBank=selected->bank;resultBaseRow=selected->base_row;
+    } else if (w8a16 && !retainedResiduals.empty() && !resultQueueAvailable(resultBank)) {
+        bool found = false;
+        for (int64_t bank = 0; bank < memory.banks_per_slice; ++bank) {
+            if (!resultQueueAvailable(bank)) continue;
+            resultBank = bank;
+            found = true;
+            break;
+        }
+        if (!found) {
+            tensor::PhysicalMemoryAllocator results(target);
+            tensor::PhysicalAllocation liveHidden{
+                "ffn.down.live_hidden", {}, hiddenBaseRow, hiddenRowCount,
+                0, 1, true, hiddenBank};
+            liveHidden.slices.assign(hidden_slices.begin(), hidden_slices.end());
+            if (mlir::failed(results.reserve(std::move(liveHidden))))
+                return op.emitError("invalid FFN Down hidden allocation");
+            for (const auto placement : retainedResiduals) {
+                tensor::PhysicalAllocation residual{
+                    "ffn.down.live_residual", {},
+                    placement.getAs<mlir::IntegerAttr>("base_row").getInt(),
+                    placement.getAs<mlir::IntegerAttr>("instruction_count").getInt(),
+                    0, 1, true, placement.getAs<mlir::IntegerAttr>("bank").getInt()};
+                for (const auto slice : placement.getAs<mlir::ArrayAttr>("slices"))
+                    residual.slices.push_back(llvm::cast<mlir::IntegerAttr>(slice).getInt());
+                if (mlir::failed(results.reserve(std::move(residual))))
+                    return op.emitError("FFN hidden and retained residual allocations overlap");
+            }
+            // Gate/Up and SwiGLU have drained when Down begins, so their
+            // activation-region queues are reusable. Weight-page queues are
+            // excluded by construction, even if a page is not resident yet.
+            const auto candidates = target.activation_storage_slices();
+            llvm::SmallVector<int64_t> banks{workingBank};
+            if (workingBank != inputBank) banks.push_back(inputBank);
+            const auto replacement = results.allocate({"ffn.down.result",
+                static_cast<int64_t>(result_slices.size()), 0,
+                ((n + down_wave_columns - 1) / down_wave_columns) * m,
+                0, 1, candidates, true, banks, {}});
+            if (mlir::failed(replacement))
+                return op.emitError("FFN Down result has no queues independent of live hidden and residual buffers");
+            result_slices.assign(replacement->slices.begin(), replacement->slices.end());
+            resultBank = replacement->bank;
+        }
+    }
     const bool largeSramProfile =
         memory.banks_per_slice * memory.words_per_bank >= 17000;
     const int64_t ffnWeightBase = pagedWeights
@@ -369,7 +606,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         get_static_tensor_bytes(graph.output.getResult().getType());
     const auto result = w8a16 && mlir::succeeded(result_bytes)
         ? mlir::FailureOr<Allocation>(fixed_allocation(PlacementKind::FinalResult,
-            result_slices, 0,
+            result_slices, resultBaseRow,
             ((n + down_wave_columns - 1) / down_wave_columns) * m,
             *result_bytes, {},
             "both", target.uses_dedicated_slice_roles()
@@ -401,13 +638,11 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         : 0;
     llvm::SmallVector<mlir::Attribute> weightStorageSliceAttrs;
     if (tiledWeights || native4) {
-        // weight_storage_slices() returns a SmallVector by value. Keep that
-        // vector alive while materializing the MLIR attributes; constructing
-        // an ArrayRef from it in a conditional expression leaves a dangling
-        // reference and can encode arbitrary slice IDs in page_storage_slices.
-        const llvm::SmallVector<int64_t> weightStorageSlices = native4
-            ? gate_weight_slices
-            : target.weight_storage_slices();
+        // Both owners outlive this view. Use the actual paging window rather
+        // than reserving unused physical tail slices in every binding.
+        const llvm::ArrayRef<int64_t> weightStorageSlices = native4
+            ? llvm::ArrayRef<int64_t>(gate_weight_slices)
+            : llvm::ArrayRef<int64_t>(weightTilePlan->storage_slices);
         for (int64_t slice : weightStorageSlices)
             weightStorageSliceAttrs.push_back(
                 rewriter.getI64IntegerAttr(slice));
@@ -724,25 +959,26 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
                          "split the FFN output channels before lowering");
             return mlir::failure();
         }
-        const int64_t tempBank = memory.banks_per_slice > 1
+        const int64_t tempBank = plannedTempBank>=0?plannedTempBank:memory.banks_per_slice > 1
                 && (tiledWeights || hiddenOverlapsTempSlices)
             ? (hiddenBank + 1) % memory.banks_per_slice : hiddenBank;
-        const auto tempPlacement = [&](llvm::ArrayRef<int64_t> slices) {
+        const auto tempPlacement = [&](llvm::ArrayRef<int64_t> slices,int64_t baseRow) {
             mlir::NamedAttrList attrs(hidden0_placement);
             attrs.set("kind", rewriter.getStringAttr("bf16_swiglu_temp_byte"));
+            attrs.set("hemisphere", rewriter.getStringAttr("both"));
             llvm::SmallVector<mlir::Attribute> sliceAttrs;
             for (int64_t slice : slices)
                 sliceAttrs.push_back(rewriter.getI64IntegerAttr(slice));
             attrs.set("slices", rewriter.getArrayAttr(sliceAttrs));
             attrs.set("bank", rewriter.getI64IntegerAttr(tempBank));
-            attrs.set("base_row", rewriter.getI64IntegerAttr(0));
+            attrs.set("base_row", rewriter.getI64IntegerAttr(baseRow));
             attrs.set("instruction_count", rewriter.getI64IntegerAttr(residentRows));
             return attrs.getDictionary(rewriter.getContext());
         };
         gate_task->setAttr("temporary_workspace", tempPlacement(
-            llvm::ArrayRef<int64_t>(gateTempSlices).take_front(4)));
+            llvm::ArrayRef<int64_t>(gateTempSlices).take_front(4),gateTempBaseRow));
         up_task->setAttr("temporary_workspace", tempPlacement(
-            llvm::ArrayRef<int64_t>(upTempSlices).take_front(2)));
+            llvm::ArrayRef<int64_t>(upTempSlices).take_front(2),upTempBaseRow));
     }
 
     mlir::OperationState swish_state(op.getLoc(),

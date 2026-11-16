@@ -1,4 +1,6 @@
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
+#include "ftlpu/compiler/Analysis/planar_graph_scratch.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
@@ -10,6 +12,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APFloat.h"
 #include <algorithm>
+#include <set>
 
 namespace ftlpu::compiler::schedule {
 namespace {
@@ -33,6 +36,114 @@ mlir::DictionaryAttr placement(mlir::IRRewriter& r,
         r.getNamedAttr("address_stride", r.getI64IntegerAttr(1)),
         r.getNamedAttr("hemisphere", r.getStringAttr(hemisphere)),
     });
+}
+
+mlir::LogicalResult validateNativePlacement(mlir::Operation *op,
+    mlir::DictionaryAttr p,llvm::StringRef name,const target::LPUTargetModel& target)
+{
+    if(!p)return op->emitError("missing native buffer: ")<<name;
+    const auto ids=p.getAs<mlir::ArrayAttr>("slices");
+    const auto bank=p.getAs<mlir::IntegerAttr>("bank"),base=p.getAs<mlir::IntegerAttr>("base_row"),
+        rows=p.getAs<mlir::IntegerAttr>("instruction_count");
+    if(!ids || ids.empty() || !bank || bank.getInt()<0 || bank.getInt()>=target.memory().banks_per_slice ||
+        !base || base.getInt()<0 || !rows || rows.getInt()<=0 ||
+        base.getInt()>target.memory().sram_depth_rows || rows.getInt()>target.memory().sram_depth_rows-base.getInt())
+        return op->emitError("native buffer exceeds MEM capacity: ")<<name;
+    for(auto value:ids) {
+        const auto slice=llvm::dyn_cast<mlir::IntegerAttr>(value);
+        if(!slice || slice.getInt()<0 || slice.getInt()>=target.memory().slices_per_hemisphere)
+            return op->emitError("native buffer slice exceeds target: ")<<name;
+    }
+    return mlir::success();
+}
+
+// All workspace requests in a fused native region coexist conservatively.
+// Operand/result queues and prefetched weight queues are unavailable even if
+// a row-disjoint allocation would fit. The same allocator also serves graph
+// transport and Attention, keeping SRAM capacity and queue rules in one place.
+mlir::LogicalResult planNativeVectorWorkspaces(mlir::func::FuncOp function,
+    const target::LPUTargetModel& target, bool relocateGraphPreferences = false)
+{
+    struct Request { mlir::Operation *op; std::string name; mlir::DictionaryAttr p; };
+    llvm::SmallVector<Request> requests;
+    std::set<std::pair<int64_t,int64_t>> occupied;
+    bool hasGraphPreferences = false;
+    if(function->hasAttr("ftlpu.native_workspaces_planned"))return mlir::success();
+    for(auto &operation:function.front()) {
+      auto *op=&operation;
+      if(!llvm::isa<kernel::VectorAluOp,kernel::ScaledMatvecOp>(op))continue;
+      const bool contraction=llvm::isa<kernel::ScaledMatvecOp>(op);
+      const bool graphPreferences=contraction && op->hasAttr("ftlpu.graph_role_prototypes");
+      hasGraphPreferences |= graphPreferences;
+      for(auto attr:op->getAttrs()) {
+        auto p=llvm::dyn_cast<mlir::DictionaryAttr>(attr.getValue());
+        if(!p || !p.get("slices") || !p.get("instruction_count"))continue;
+        auto name=attr.getName().strref();
+        if(name.starts_with("ftlpu.vector_") || (contraction && name.ends_with("_placement"))) {
+            if(mlir::failed(validateNativePlacement(op,p,name,target)))return mlir::failure();
+            // These public roles will be assigned by whole-graph liveness.
+            // A provisional address must not prevent private workspaces from
+            // fitting before that allocation has even run. The graph reserves
+            // the chosen private queues and verifies final public placements.
+            if (relocateGraphPreferences && graphPreferences) continue;
+            const int64_t bank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+            for(auto v:p.getAs<mlir::ArrayAttr>("slices")) {
+                const int64_t slice=llvm::cast<mlir::IntegerAttr>(v).getInt();
+                occupied.insert({bank,slice});
+                if(p.get("bank_tile_rows"))
+                    for(int64_t b=0;b<target.memory().banks_per_slice;++b)occupied.insert({b,slice});
+            }
+        } else if(name.starts_with("solve") || name.starts_with("gram_scale.") || name=="weighted_gram.r_table" ||
+            (contraction && (name=="scale_table" || name=="coefficient_table" ||
+                name=="correction_table" || name=="correction_table_alt")))
+            requests.push_back({op,name.str(),p});
+      }
+    }
+    if(requests.empty())return mlir::success();
+    auto module=function->getParentOfType<mlir::ModuleOp>();
+    if(module && module->hasAttr("ftlpu.weight_paging_policy")) {
+        auto pages=target::GraphWeightPaging::resolve(target,module->getAttrDictionary());
+        if(pages.overlap)for(int64_t bank=0;bank<target.memory().banks_per_slice;++bank)
+            for(int64_t s=pages.slice_base;s<pages.slice_base+pages.slice_count;++s)occupied.insert({bank,s});
+    }
+    tensor::PhysicalMemoryAllocator allocator(target);
+    for(auto [bank,slice]:occupied)
+        if(mlir::failed(allocator.reserve({"native.live",{slice},0,target.memory().sram_depth_rows,0,1,true,bank})))
+            return function.emitError("invalid native live buffer queue");
+    llvm::SmallVector<int64_t> all;
+    for(int64_t slice=0;slice<target.memory().slices_per_hemisphere;++slice)all.push_back(slice);
+    mlir::Builder b(function.getContext());
+    for(const auto& request:requests) {
+        const auto p=request.p;
+        const int64_t bank=p.getAs<mlir::IntegerAttr>("bank").getInt();
+        const int64_t rows=p.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+        llvm::SmallVector<int64_t> preferred;
+        for(auto v:p.getAs<mlir::ArrayAttr>("slices"))preferred.push_back(llvm::cast<mlir::IntegerAttr>(v).getInt());
+        auto chosen=allocator.allocate({request.name,int64_t(preferred.size()),0,rows,0,1,preferred,true,{bank},{}});
+        if(mlir::failed(chosen))chosen=allocator.allocate({request.name,int64_t(preferred.size()),0,rows,0,1,all,true,{bank},{}});
+        // ScaledMatvec's two correction images need independent MEM ICU
+        // queues, not a fixed tail slice or bank number. The emitter obtains
+        // each buffer's bank and route from its placement. Preserve its old
+        // preferred bank when feasible, then use any other physical bank.
+        if(mlir::failed(chosen) && llvm::isa<kernel::ScaledMatvecOp>(request.op)) {
+            llvm::SmallVector<int64_t> otherBanks;
+            for(int64_t b=0;b<target.memory().banks_per_slice;++b)if(b!=bank)otherBanks.push_back(b);
+            if(!otherBanks.empty())chosen=allocator.allocate({request.name,int64_t(preferred.size()),0,rows,0,1,all,true,otherBanks,{}});
+        }
+        if(mlir::failed(chosen)) {
+            if (!relocateGraphPreferences && hasGraphPreferences)
+                return planNativeVectorWorkspaces(function,target,true);
+            return request.op->emitError("native workspace cannot fit outside live/C2C queues: ")<<request.name;
+        }
+        llvm::SmallVector<mlir::Attribute> ids;
+        for(auto slice:chosen->slices)ids.push_back(b.getI64IntegerAttr(slice));
+        mlir::NamedAttrList planned(p);planned.set("slices",b.getArrayAttr(ids));
+        planned.set("base_row",b.getI64IntegerAttr(chosen->base_row));
+        planned.set("bank",b.getI64IntegerAttr(chosen->bank));
+        request.op->setAttr(request.name,planned.getDictionary(function.getContext()));
+    }
+    function->setAttr("ftlpu.native_workspaces_planned",b.getUnitAttr());
+    return mlir::success();
 }
 
 struct Storage {
@@ -164,11 +275,15 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
         }
         return {0};
     }
-    const bool fixed = head->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_bf16_spill");
+    const auto function=head->getParentOfType<mlir::func::FuncOp>();
+    const bool fixed = function->hasAttr("ftlpu.vector_bf16_spill") || function->hasAttr("ftlpu.vector_fixed_ports");
     const auto tokenPolicy=head->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_token_halves");
     const bool originalChain=fixed && tokenPolicy && tokenPolicy.getValue();
+    const auto fp32Policy=head->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_fp32_ingress");
+    const bool fixedPorts=fixed || (fp32Policy && fp32Policy.getValue()) ||
+        head->hasAttr("ftlpu.vector_require_fp32");
     llvm::SmallVector<int64_t> columns{columnFor(head,
-        fixed && !head.getUseImmediate() && head.getLhs()==head.getRhs()?1:0)};
+        fixedPorts && !head.getUseImmediate() && head.getLhs()==head.getRhs()?1:0)};
     if (head.getKind()=="cumsum_rows" || head.getKind()=="causal_exp_difference" || head.getKind()=="weighted_gram" || (head.getKind()=="unit_lower_solve" || head.getKind()=="unit_lower_solve_blocked") || head.getKind()=="head_scale" || head.getKind()=="unit_lower_inverse" || head.getKind()=="head_matmul") return columns;
     while (packed && !head.getReduce() && columns.size() < ops.size()) {
         auto prior = ops[columns.size() - 1];
@@ -544,11 +659,17 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         read(lhsType,lhsStorage,0,false);
         const bool same=op.getLhs()==op.getRhs();
         if(!op.getUseImmediate() && !same) read(rhsType,rhsStorage,rhsPort,true);
+        // Only odd columns own a local reduction accumulator. Self binary
+        // operations first pass through the fixed-port head, then consume
+        // its retained original at C1; place their reduction at C3.
+        const int64_t reductionColumn=(columns.back()+1)|1;
+        if(op.getReduce() && reductionColumn>=8)
+            return op.emitError("scalar chain has no accumulator column after arithmetic");
         int64_t latency=8;
         mlir::Value current=op.getLhs();
         for(int64_t col=0;col<8;++col) {
             auto at=llvm::find(columns,col);
-            const bool arithmetic=at!=columns.end(), reduction=op.getReduce() && col==1;
+            const bool arithmetic=at!=columns.end(), reduction=op.getReduce() && col==reductionColumn;
             auto member=arithmetic?chain[at-columns.begin()]:op;
             auto reductionKind=op->getAttrOfType<mlir::StringAttr>("reduction_kind");
             auto opcode=reduction?(reductionKind?reductionKind.getValue():llvm::StringRef("add")):
@@ -600,7 +721,8 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
     }
     if (auto seed=op->getAttrOfType<mlir::BoolAttr>("reduction_seed_first"); seed && seed.getValue())
         return op.emitError("first-element reduction currently requires fixed scalar FP32 ingress");
-    if (update || op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_bf16_spill")) {
+    if (update || op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_bf16_spill") ||
+        op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_fixed_ports")) {
         if (!packed || op.getReduce() || !lhsStorage.both || !outStorage.both
             || (!op.getUseImmediate() && !rhsStorage.both))
             return op.emitError("fixed-chain BF16 spill requires packed mirrored storage and no reduction")
@@ -897,9 +1019,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
 } // namespace
 
 mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
-    const target::LPUTargetModel& target)
+    const target::LPUTargetModel& target, bool graphPrototypes)
 {
-    if (mlir::failed(planScaledMatvecMemory(function,target))) return mlir::failure();
+    if (mlir::failed(planScaledMatvecMemory(function,target,graphPrototypes))) return mlir::failure();
     // Expand mathematical unary operators before storage planning. Importers
     // supply sigmoid/softplus semantics, never a hardware approximation or
     // instruction sequence. Every generated value is executed by VXM.
@@ -985,7 +1107,7 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     }
     llvm::SmallVector<kernel::VectorAluOp> ops;
     function.walk([&](kernel::VectorAluOp op) { ops.push_back(op); });
-    if (ops.empty()) return mlir::success();
+    if (ops.empty()) return planNativeVectorWorkspaces(function,target);
     // Capture phases finish before the binary stream starts. Their sources
     // may share MEM queues with ordinary data reads without simultaneous use.
     llvm::SmallVector<mlir::Attribute> captured;
@@ -1025,8 +1147,13 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
                 int64_t prior = -1;
                 for (auto id : ids) {
                     const auto slice = llvm::dyn_cast<mlir::IntegerAttr>(id);
-                    if (!slice || slice.getInt() < 0 || slice.getInt() >= target.memory().slices_per_hemisphere ||
-                        (prior >= 0 && slice.getInt() != prior + 1))
+                    if (!slice)
+                        return op.emitError("vector memory plan slice must be an integer");
+                    if (slice.getInt() < 0 || slice.getInt() >= target.memory().slices_per_hemisphere)
+                        return op.emitError("vector memory plan slice is outside the target hemisphere: ")
+                            << slice.getInt() << " not in [0, "
+                            << target.memory().slices_per_hemisphere << ") in " << name;
+                    if (prior >= 0 && slice.getInt() != prior + 1)
                         return op.emitError("vector memory plan requires consecutive byte-plane slices");
                     prior = slice.getInt();
                 }
@@ -1094,8 +1221,22 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     struct Live { int64_t slot; int64_t end; };
     llvm::SmallVector<Live> live;
     const int64_t slotsPerBank = (target.memory().slices_per_hemisphere - 16) / 4;
-    const int64_t capacity = slotsPerBank * target.memory().banks_per_slice;
-    if (slotsPerBank <= 0) return function.emitError("no vector graph scratch slice groups");
+    llvm::SmallVector<Storage> scratchSlots;
+    // Preserve the roomy-target ordering, then use unoccupied ingress banks.
+    // Reserve actual inputs, not all banks in the entire 16-slice prefix.
+    for (int64_t bank = 0; bank < target.memory().banks_per_slice; ++bank)
+        for (int64_t slot = 0; slot < slotsPerBank; ++slot)
+            scratchSlots.push_back({16 + slot * 4, bank, true});
+    for (int64_t bank = 0; bank < target.memory().banks_per_slice; ++bank)
+        for (int64_t slice = 0; slice < std::min<int64_t>(16, target.memory().slices_per_hemisphere); slice += 4) {
+            const bool occupied = llvm::any_of(storage, [&](const auto& entry) {
+                const auto& input = entry.second;
+                return input.bank == bank && slice < input.slice + 4 && input.slice < slice + 4;
+            });
+            if (!occupied) scratchSlots.push_back({slice, bank, true});
+        }
+    const int64_t capacity = scratchSlots.size();
+    if (!capacity) return function.emitError("no vector graph scratch slice groups");
     const bool requireFp32 = llvm::any_of(ops, [](auto alu) {
         return alu->hasAttr("ftlpu.vector_require_fp32");
     });
@@ -1105,7 +1246,8 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         const auto type=llvm::cast<mlir::RankedTensorType>(value.getType());
         const bool wordPacked=packed && !(update && type.getDimSize(1)==1);
         return placement(r, type,
-            st.slice, (fixedScalar || update || timeReduction || function->hasAttr("ftlpu.vector_bf16_spill")) ? "both" : st.west ? "west" : "east", st.bank, wordPacked, target.memory().bytes_per_word);
+            st.slice, (fixedScalar || update || timeReduction || function->hasAttr("ftlpu.vector_bf16_spill") ||
+                function->hasAttr("ftlpu.vector_fixed_ports")) ? "both" : st.west ? "west" : "east", st.bank, wordPacked, target.memory().bytes_per_word);
     };
     for (auto [index, op] : llvm::enumerate(ops)) {
         llvm::erase_if(live, [&](const Live& item) { return item.end < static_cast<int64_t>(index); });
@@ -1115,8 +1257,8 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         if (slot == capacity) return op.emitError("vector graph live values exceed MEM capacity");
         if (!storage.contains(op.getLhs()) || !storage.contains(op.getRhs()))
             return op.emitError("vector graph operand has no storage plan");
-        const Storage output = ops.size() == 1 ? Storage{48, 0, true}
-            : Storage{16 + (slot % slotsPerBank) * 4, slot / slotsPerBank, true};
+        const Storage output = ops.size() == 1 ? Storage{planar_graph_scratch_slice(target), 0, true}
+            : scratchSlots[slot];
         op->setAttr("ftlpu.vector_lhs_placement", plan(op.getLhs(), storage.lookup(op.getLhs())));
         op->setAttr("ftlpu.vector_rhs_placement", plan(op.getRhs(), storage.lookup(op.getRhs())));
         op->setAttr("ftlpu.vector_result_placement", plan(op.getResult(), output));
@@ -1244,7 +1386,7 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         storage[op.getResult()] = output;
         live.push_back({slot, lastUse.lookup(op.getResult())});
     }
-    return mlir::success();
+    return planNativeVectorWorkspaces(function,target);
 }
 
 mlir::LogicalResult lowerVectorAluSchedules(mlir::IRRewriter& r,

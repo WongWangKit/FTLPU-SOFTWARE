@@ -29,6 +29,16 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
 mlir::LogicalResult lowerRmsNormSchedules(mlir::IRRewriter& rewriter,
     mlir::func::FuncOp function, const target::LPUTargetModel& target);
 
+// A mirrored 32-row planar tile goes through wide SXM and the fixed VXM
+// reduction chain. Replay owns width + 1 rows on two independent MEM queues;
+// input/result each own width rows. Returns the actual final drain cycle.
+int64_t emitStreamingPlanarNorm(mlir::IRRewriter& rewriter,
+    mlir::Location location, mlir::Value inputValue, mlir::Value weightValue,
+    mlir::RankedTensorType type, const target::LPUTargetModel& target,
+    mlir::DictionaryAttr input, mlir::DictionaryAttr weight,
+    mlir::DictionaryAttr replay, mlir::DictionaryAttr result,
+    double epsilon, bool l2Norm, float outputScale, int64_t start);
+
 // Emit the VXM feedback implementation used by fused operations that already
 // own their input, gamma, and scratch placements.
 int64_t emitVxmFeedbackRmsNorm(mlir::IRRewriter& rewriter,
@@ -55,8 +65,10 @@ mlir::LogicalResult lowerVectorAluSchedules(
     const target::LPUTargetModel& target);
 
 // Assign native VXM graph storage before emitting any hardware domains. A
-// containing graph may replace returned-value placements after this step.
+// containing graph may request provisional roles and must finalize all of
+// them through its lifetime planner before schedule emission.
 mlir::LogicalResult planVectorAluMemory(
-    mlir::func::FuncOp function, const target::LPUTargetModel& target);
+    mlir::func::FuncOp function, const target::LPUTargetModel& target,
+    bool graphPrototypes = false);
 
 } // namespace ftlpu::compiler::schedule

@@ -13,6 +13,9 @@ mlir::FailureOr<FfnProjectionTimeline> planFfnProjectionTimeline(
     const auto& memory = target.memory();
     const auto& throughput = target.throughput();
     const int64_t tile = throughput.mxm_rows;
+    const auto activationStream = localWeightDequant
+        ? selectFfnActivationStream(target) : mlir::FailureOr<int64_t>(0);
+    if (mlir::failed(activationStream)) return mlir::failure();
     if (!target.supports_w8a16_ffn_shape(
             shape.m, shape.k, shape.hidden, shape.n)
         || weightSlices.empty() || tile <= 0
@@ -150,7 +153,7 @@ mlir::FailureOr<FfnProjectionTimeline> planFfnProjectionTimeline(
                         static_cast<std::size_t>(hemisphere)];
                     if (localWeightDequant) {
                         segments.push_back(
-                            {tile, throughput.mxm_load_streams_per_cycle});
+                            {tile, *activationStream});
                         continue;
                     }
                     const int64_t nextWeightDistance =

@@ -189,6 +189,12 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
         activationRoute.getPlacement().getAs<mlir::StringAttr>("kind");
     const bool activationDistributed16 = activationKind
         && activationKind.getValue() == "fp16_mxm_distributed_16";
+    const auto activationHemisphere = activationRoute.getPlacement()
+        .getAs<mlir::StringAttr>("hemisphere");
+    const bool ordinaryPlanarActivation = activationKind
+        && activationKind.getValue() == "fp16_pair_planar"
+        && activationSlices.size() == 2
+        && activationHemisphere && activationHemisphere.getValue() == "both";
     auto hiddenSlices = get_slices(ffn.getHidden0Placement());
     const auto hiddenKind =
         ffn.getHidden0Placement().getAs<mlir::StringAttr>("kind");
@@ -200,16 +206,25 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
     const auto& memory = target.memory();
     const int64_t hiddenBank = ffn.getHidden0Placement()
         .getAs<mlir::IntegerAttr>("bank").getInt();
-    const auto gateTempSlices = target.ffn_gate_temp_slices();
-    const auto upTempSlices = target.ffn_up_temp_slices();
+    const auto gateWorkspace=ffn.gate->getAttrOfType<mlir::DictionaryAttr>("temporary_workspace");
+    const auto upWorkspace=ffn.up->getAttrOfType<mlir::DictionaryAttr>("temporary_workspace");
+    auto gateTempSlices = gateWorkspace?get_slices(gateWorkspace):target.ffn_gate_temp_slices();
+    auto upTempSlices = upWorkspace?get_slices(upWorkspace):target.ffn_up_temp_slices();
+    const int64_t gateTempBase=gateWorkspace?get_base_row(gateWorkspace):0;
+    const int64_t upTempBase=upWorkspace?get_base_row(upWorkspace):0;
+    const int64_t tempGroupRows=std::min(memory.sram_depth_rows-gateTempBase,memory.sram_depth_rows-upTempBase);
     const bool tempOverlapsHiddenSlices = llvm::any_of(hiddenSlices,
         [&](int64_t slice) {
             return llvm::is_contained(gateTempSlices, slice)
                 || llvm::is_contained(upTempSlices, slice);
         });
-    const int64_t tempBank = memory.banks_per_slice > 1
+    const int64_t tempBank = gateWorkspace?gateWorkspace.getAs<mlir::IntegerAttr>("bank").getInt():memory.banks_per_slice > 1
             && (pagedWeights || tempOverlapsHiddenSlices)
         ? (hiddenBank + 1) % memory.banks_per_slice : hiddenBank;
+    if((bool(gateWorkspace)!=bool(upWorkspace)) ||
+       (upWorkspace && upWorkspace.getAs<mlir::IntegerAttr>("bank").getInt()!=tempBank) || tempGroupRows<=0) {
+        ffn.getOperation()->emitError("inconsistent FFN temporary resource plan");return mlir::failure();
+    }
     auto resultSlices = get_slices(ffn.getResultPlacement());
     auto executionPolicy =
         target::mxm_execution_policy_from_operation(
@@ -266,7 +281,7 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
         || upWeightSlices.size()
             != static_cast<std::size_t>(
                 memory.w8a16_weight_slice_count)
-        || (!activationDistributed16
+        || (!activationDistributed16 && !ordinaryPlanarActivation
             && activationSlices.size()
                 != static_cast<std::size_t>(
                     throughput.mxm_activation_streams))
@@ -376,6 +391,7 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
         activationDistributed16,
         execution->uses_local_dequant(),
         tempBank,
+        std::move(gateTempSlices),std::move(upTempSlices),gateTempBase,upTempBase,tempGroupRows,
     });
 }
 

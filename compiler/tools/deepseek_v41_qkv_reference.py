@@ -141,17 +141,31 @@ def project_bf16_activation(x, weight, weight_scale):
     return result
 
 
+def project_grouped_bf16_activation(x, weight, weight_scale, groups):
+    """Independent logical grouped projection; each group has its own K axis."""
+    if groups<=0 or x.shape[1]%groups or weight.shape[0]%groups:
+        raise ValueError("Inconsistent grouped projection dimensions")
+    k=x.shape[1]//groups;n=weight.shape[0]//groups
+    if weight.shape[1]!=k or n%32 or k%32:
+        raise ValueError("Grouped projection requires complete K32/N32 blocks")
+    return np.concatenate([project_bf16_activation(x[:,g*k:(g+1)*k],
+        weight[g*n:(g+1)*n],weight_scale[g*(n//32):(g+1)*(n//32)])
+        for g in range(groups)],axis=1)
+
+
 def norm(x, gamma, eps):
     inv_rms = np.float32(1) / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(eps))
     return bf16((x * inv_rms) * gamma)
 
 
-def rope(x, dim, theta):
+def rope(x, dim, theta, inverse=False):
     tail = x[..., -dim:]
     freqs = 1 / np.power(np.float32(theta), np.arange(0, dim, 2, dtype=np.float32) / dim)
     angles = np.outer(np.arange(len(x), dtype=np.float32), freqs)
     shape = (len(x),) + (1,) * (x.ndim - 2) + (dim // 2,)
     c, s = np.cos(angles).reshape(shape), np.sin(angles).reshape(shape)
+    if inverse:
+        s = -s
     result = x.copy()
     result[..., -dim::2] = bf16(tail[..., ::2] * c - tail[..., 1::2] * s)
     result[..., -dim + 1::2] = bf16(tail[..., ::2] * s + tail[..., 1::2] * c)

@@ -457,6 +457,39 @@ void require_kv_state_matches(const std::string &label,
     throw std::logic_error(label + " persistent KV state mismatch");
 }
 
+void require_decode_kv_state_matches(const std::string &label,
+    const std::vector<std::uint8_t> &state,
+    const std::vector<std::uint8_t> &expected,
+    const std::vector<std::uint8_t> &initialized,
+    std::size_t current_tokens) {
+  constexpr std::size_t bytes_per_token = 2 * 2 * 128;
+  const std::size_t current_bytes = current_tokens * bytes_per_token;
+  if (current_tokens == 0 || expected.size() < current_bytes ||
+      expected.size() % bytes_per_token != 0 || state.size() < expected.size())
+    throw std::logic_error(label + " has an invalid decode validation extent");
+  const std::size_t prefix_bytes = expected.size() - current_bytes;
+  if (initialized.size() < prefix_bytes)
+    throw std::logic_error(label + " initialized prefix is too short");
+  std::size_t prefix_byte_mismatches = 0;
+  for (std::size_t index = 0; index < prefix_bytes; ++index)
+    prefix_byte_mismatches += state[index] != initialized[index];
+  std::cout << "Qwen decode KV prefix summary: name=" << label
+            << " tokens=" << prefix_bytes / bytes_per_token
+            << " byte_mismatches=" << prefix_byte_mismatches << '\n';
+  if (prefix_byte_mismatches != 0)
+    throw std::logic_error(label + " modified the persistent KV prefix");
+  std::cout << "Qwen decode KV current extent: name=" << label
+            << " token_begin=" << prefix_bytes / bytes_per_token
+            << " tokens=" << current_tokens << '\n';
+  // Keep the original point tolerance and aggregate limits, but apply them
+  // to the values computed by this invocation. An exact old prefix must not
+  // dilute errors in the newly appended token(s).
+  require_kv_state_matches(label + ".current",
+      std::vector<std::uint8_t>(state.begin() + prefix_bytes, state.end()),
+      std::vector<std::uint8_t>(expected.begin() + prefix_bytes, expected.end()),
+      false);
+}
+
 void require_zero_state(const std::string &label,
                         const std::vector<std::uint8_t> &state) {
   const auto nonzero = std::count_if(
@@ -790,6 +823,21 @@ std::vector<std::uint8_t> download_key_products(
 } // namespace
 
 int main(int argc, char **argv) try {
+  if (argc == 4 && std::string_view(argv[1]) == "--validate-saved-kv") {
+    const std::filesystem::path fixture(argv[2]), dump(argv[3]);
+    const auto input = read_bytes(fixture / "input.bf16.bin");
+    constexpr std::size_t input_token_bytes = 1536 * 2;
+    if (input.empty() || input.size() % input_token_bytes != 0)
+      throw std::logic_error("saved Qwen input has an invalid token count");
+    for (const auto *name : {"key", "value"})
+      require_decode_kv_state_matches(std::string("layers.0.") + name + "_cache",
+          read_bytes(dump / (std::string(name) + "_cache.actual.bf16.bin")),
+          read_bytes(fixture / (std::string("golden.") + name + ".bf16.bin")),
+          read_bytes(fixture / (std::string("past_") + name + ".bf16.bin")),
+          input.size() / input_token_bytes);
+    std::cout << "Saved Qwen decode KV validation passed (no model execution)\n";
+    return 0;
+  }
   if (argc != 3)
     throw std::runtime_error(
         "usage: compiled_qwen_real_decoder_layer_runtime_test "
@@ -802,6 +850,8 @@ int main(int argc, char **argv) try {
   const bool skip_numeric_checks =
       std::getenv("FTLPU_SKIP_QWEN_NUMERIC_CHECK") != nullptr;
   BinaryProgram program = read_binary_program(std::filesystem::path(argv[1]));
+  const auto current_token_count =
+      find_binding(program, BindingAccess::Input, 0).shape.at(0);
   const std::uint32_t compiled_ddr_bandwidth =
       program.hardware.ddr_peak_bandwidth_mbytes_per_second;
   std::uint32_t runtime_ddr_bandwidth = compiled_ddr_bandwidth;
@@ -917,7 +967,19 @@ int main(int argc, char **argv) try {
                       std::move(state_refs),
                       0});
 
-  ftlpu::C2cDmaSystem system;
+  const char *sxm_choice = std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE");
+  if (sxm_choice && std::string_view(sxm_choice) != "wide"
+      && std::string_view(sxm_choice) != "local")
+    throw std::invalid_argument("FTLPU_QWEN_SXM_ARCHITECTURE must be wide or local");
+  const auto sxm_architecture = sxm_choice && std::string_view(sxm_choice) == "wide"
+      ? ftlpu::SxmTransposeArchitecture::WideStreaming
+      : ftlpu::SxmTransposeArchitecture::LocalBlocks;
+  std::cout << "sxm_architecture="
+            << (sxm_architecture == ftlpu::SxmTransposeArchitecture::WideStreaming
+                    ? "wide" : "local") << '\n';
+  ftlpu::C2cDmaSystem system(ftlpu::Ddr4Config{},
+      ftlpu::hw::config::kDmaFifoDepthVectors,
+      ftlpu::SystemHardwareConfiguration{}, sxm_architecture);
   ModelSession session(system);
   if (const char *bandwidth = std::getenv("FTLPU_DDR_BANDWIDTH_MBPS")) {
     const auto parsed = std::stoull(bandwidth);
@@ -972,6 +1034,14 @@ int main(int argc, char **argv) try {
           std::getenv("FTLPU_QWEN_C2C_PRE_EXECUTION_DIR"))
     session.write_pre_execution_icu_programs(pre_execution_directory);
 
+  // Completed hardware execution remains useful evidence when a later
+  // numerical check fails. Preserve the real runtime trace before checking
+  // outputs or persistent-state contents.
+  if (trace_path != nullptr)
+    session.write_execution_trace_csv(trace_path);
+  if (mem_trace_path != nullptr)
+    session.write_mem_execution_trace_csv(mem_trace_path);
+
   std::vector<std::uint8_t> key_state;
   std::vector<std::uint8_t> value_state;
   if (has_kv_state) {
@@ -985,19 +1055,21 @@ int main(int argc, char **argv) try {
     }
     if (!skip_numeric_checks
         && std::getenv("FTLPU_SKIP_QWEN_KV_CHECK") == nullptr) {
-      require_kv_state_matches(
-          "layers.0.key_cache", key_state,
-          read_bytes(fixture / "golden.key.bf16.bin"), !decode);
-      require_kv_state_matches(
-          "layers.0.value_cache", value_state,
-          read_bytes(fixture / "golden.value.bf16.bin"), !decode);
+      if (decode) {
+        require_decode_kv_state_matches("layers.0.key_cache", key_state,
+            read_bytes(fixture / "golden.key.bf16.bin"),
+            read_bytes(fixture / "past_key.bf16.bin"), current_token_count);
+        require_decode_kv_state_matches("layers.0.value_cache", value_state,
+            read_bytes(fixture / "golden.value.bf16.bin"),
+            read_bytes(fixture / "past_value.bf16.bin"), current_token_count);
+      } else {
+        require_kv_state_matches("layers.0.key_cache", key_state,
+            read_bytes(fixture / "golden.key.bf16.bin"));
+        require_kv_state_matches("layers.0.value_cache", value_state,
+            read_bytes(fixture / "golden.value.bf16.bin"));
+      }
     }
   }
-
-  if (trace_path != nullptr)
-    session.write_execution_trace_csv(trace_path);
-  if (mem_trace_path != nullptr)
-    session.write_mem_execution_trace_csv(mem_trace_path);
 
   if (const char *binding_text =
           std::getenv("FTLPU_TRACE_QWEN_WEIGHT_PAGE")) {
