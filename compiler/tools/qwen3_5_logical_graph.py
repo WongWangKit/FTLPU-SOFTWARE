@@ -11,6 +11,7 @@ class LogicalGraph:
     type = staticmethod(tensor_type)
     def __init__(self):
         self.nodes = []
+        self.attention_stages = {}
 
     def run(self, name, source, inputs, outputs, **kwargs):
         node = len(self.nodes)
@@ -129,7 +130,7 @@ class LogicalGraph:
         path.write_text(json.dumps(result,separators=(',',':'))+'\n',encoding='utf-8')
         return path
 
-    def attention(self,x,weights,packed,scales,c,initial_state=None,conv_state=None):
+    def attention_inputs(self,x,weights,packed,scales,c,conv_state=None):
         project=lambda name,value:self.project(name,value,packed[name],scales[name])
         n=self.norm('input_norm',x,bf16(1+weights.input_norm),c.rms_norm_eps)
         qkv=project('in_proj_qkv',n)
@@ -149,26 +150,42 @@ class LogicalGraph:
             window=Value.concatenate([cached[-(c.conv_kernel_size-1):],qkv])
             mixed=self.conv(window,weights.conv1d)[-x.shape[0]:]
             next_conv=window[-c.conv_kernel_size:]
-        q=mixed[:,:c.key_width].reshape(-1,c.num_key_heads,c.key_head_dim).repeat(c.num_value_heads//c.num_key_heads,1).reshape(-1,c.key_head_dim)
-        k=mixed[:,c.key_width:2*c.key_width].reshape(-1,c.num_key_heads,c.key_head_dim).repeat(c.num_value_heads//c.num_key_heads,1).reshape(-1,c.key_head_dim)
-        v=mixed[:,2*c.key_width:]
-        q=self.norm('query_l2',q,np.ones(c.key_head_dim,np.float32),1e-6,False,1/np.sqrt(c.key_head_dim)).reshape(x.shape[0],-1)
-        k=self.norm('key_l2',k,np.ones(c.key_head_dim,np.float32),1e-6,False).reshape(x.shape[0],-1)
+        q,k,v=self.normalize_qkv(mixed,c)
         z=project('in_proj_z',n)
         beta,logdecay=self.gates(n,packed,scales,weights.dt_bias,weights.a_log)
         decay=self.vector_tiles('delta_decay',[(logdecay,'f32')],
             lambda g:g.add(0,kind='exp',immediate=0))
-        state=np.zeros((c.num_value_heads*c.key_head_dim,c.value_head_dim),np.float32) if initial_state is None else np.asarray(initial_state,dtype=np.float32).reshape(c.num_value_heads*c.key_head_dim,c.value_head_dim)
-        core,state=self.delta(q,k,v,decay,beta,state,c)
+        self.attention_stages=dict(normalized_input=n,qkv=qkv,conv=mixed,q=q,k=k,v=v,
+            beta=beta,decay=decay)
+        return (q,k,v,decay,beta),z,next_conv
+
+    def normalize_qkv(self,mixed,c):
+        q=mixed[:,:c.key_width].reshape(-1,c.num_key_heads,c.key_head_dim).repeat(c.num_value_heads//c.num_key_heads,1).reshape(-1,c.key_head_dim)
+        k=mixed[:,c.key_width:2*c.key_width].reshape(-1,c.num_key_heads,c.key_head_dim).repeat(c.num_value_heads//c.num_key_heads,1).reshape(-1,c.key_head_dim)
+        v=mixed[:,2*c.key_width:]
+        q=self.norm('query_l2',q,np.ones(c.key_head_dim,np.float32),1e-6,False,1/np.sqrt(c.key_head_dim)).reshape(mixed.shape[0],-1)
+        k=self.norm('key_l2',k,np.ones(c.key_head_dim,np.float32),1e-6,False).reshape(mixed.shape[0],-1)
+        return q,k,v
+
+    def attention_output(self,core,z,weights,packed,scales,c):
         normalized=self.norm('delta_output_norm',core.reshape(-1,c.value_head_dim),
             weights.delta_norm,c.rms_norm_eps).reshape(core.shape)
+        self.attention_stages.update(core=core,normalized_output=normalized)
+        return self.delta_output_projection(normalized,z,packed,scales)
+
+    def delta_output_projection(self,normalized,z,packed,scales):
         def apply_gate(graph):
             gate=graph.add(1,graph.sigmoid(1),dtype='bf16')
             return graph.add(0,gate,dtype='bf16')
         gated=self.vector_tiles('delta_output_gate',[(normalized,'bf16'),(z,'bf16')],apply_gate)
-        attention=project('out_proj',gated)
-        self.attention_stages=dict(normalized_input=n,qkv=qkv,conv=mixed,q=q,k=k,v=v,
-            beta=beta,decay=decay,core=core,normalized_output=normalized,z=z,gated=gated)
+        self.attention_stages.update(z=z,gated=gated)
+        return self.project('out_proj',gated,packed['out_proj'],scales['out_proj'])
+
+    def attention(self,x,weights,packed,scales,c,initial_state=None,conv_state=None):
+        inputs,z,next_conv=self.attention_inputs(x,weights,packed,scales,c,conv_state)
+        state=np.zeros((c.num_value_heads*c.key_head_dim,c.value_head_dim),np.float32) if initial_state is None else np.asarray(initial_state,dtype=np.float32).reshape(c.num_value_heads*c.key_head_dim,c.value_head_dim)
+        core,state=self.delta(*inputs,state,c)
+        attention=self.attention_output(core,z,weights,packed,scales,c)
         return attention,state,next_conv
 
     def layer(self,x,weights,packed,scales,c):

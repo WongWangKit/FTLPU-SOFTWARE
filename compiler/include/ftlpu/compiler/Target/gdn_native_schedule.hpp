@@ -194,6 +194,16 @@ public:
             finish(name+".rows"+std::to_string(first));
         }
     }
+    std::vector<GdnEpoch> lower_product(std::size_t inner, std::size_t columns,
+                                       std::size_t rows = 32) {
+        if ((inner != 32 && inner != 128) || (columns != 32 && columns != 128) ||
+            (rows != 1 && rows != 32))
+            throw std::invalid_argument("native product supports 1 or 32 rows and 32 or 128 BF16 features");
+        epochs_.clear();
+        product("attention.product", {10,0,rows,inner}, {12,0,inner,columns},
+                {40,0,rows,columns});
+        return std::move(epochs_);
+    }
     std::vector<GdnEpoch> lower(std::size_t tokens=64, bool broadcast_gates=false) {
         if(!tokens || tokens%32 || tokens>1024)
             throw std::invalid_argument("native GDN requires 1..32 complete chunk32 blocks");
