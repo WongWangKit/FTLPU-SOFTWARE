@@ -58,23 +58,29 @@ def main():
     p.add_argument('--head-dim',type=int,default=512)
     p.add_argument('--rotary-dim',type=int,default=64)
     p.add_argument('--rotary-offset',type=int,default=448)
+    p.add_argument('--theta',type=float,default=10000.0)
     p.add_argument('--rope-tile-overlap',action='store_true')
+    p.add_argument('--half-split',action='store_true',help='Exercise ordinary half-split RoPE through the shared compiler lowering')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     x=(np.random.default_rng(1907).normal(size=(a.sequence,a.heads,a.head_dim)).astype('f4') if a.synthetic
        else np.load(a.reference_dir/'q_pre_rope.npy')[:,:a.heads].copy())
     x=(bf16_bits(x).astype('u4')<<16).view('f4')
     m=Model(out);m.input('x',x)
     def rotary(name,value,inverse=False):
-        return m.op(name,'rope',[value],x.shape,f'heads={a.heads}:i64,head_dim={a.head_dim}:i64,theta=1.000000e+04:f32,'
-            f'rotary_dim={a.rotary_dim}:i64,rotary_offset={a.rotary_offset}:i64,interleaved=true,inverse={str(inverse).lower()}')
+        return m.op(name,'rope',[value],x.shape,f'heads={a.heads}:i64,head_dim={a.head_dim}:i64,theta={a.theta:.9e}:f32,'
+            f'rotary_dim={a.rotary_dim}:i64,rotary_offset={a.rotary_offset}:i64,interleaved={str(not a.half_split).lower()},inverse={str(inverse).lower()}')
     y=rotary('rope','x');z=rotary('inverse',y,True)
     m.write([m.reshape('forward_output',y,(a.sequence,a.heads*a.head_dim)),m.reshape('inverse_output',z,(a.sequence,a.heads*a.head_dim))],rope_tile_overlap=a.rope_tile_overlap)
     def reference(value,sign):
-        angle=np.arange(a.sequence,dtype='f8')[:,None,None]*10000**(-np.arange(0,a.rotary_dim,2,dtype='f8')/a.rotary_dim)[None,None,:]
+        angle=np.arange(a.sequence,dtype='f8')[:,None,None]*a.theta**(-np.arange(0,a.rotary_dim,2,dtype='f8')/a.rotary_dim)[None,None,:]
         result=value.copy();tail=value[...,a.rotary_offset:a.rotary_offset+a.rotary_dim]
-        rotated=(tail[...,::2]+1j*tail[...,1::2])*np.exp(sign*1j*angle)
-        result[...,a.rotary_offset:a.rotary_offset+a.rotary_dim:2]=(bf16_bits(rotated.real.astype('f4')).astype('u4')<<16).view('f4')
-        result[...,a.rotary_offset+1:a.rotary_offset+a.rotary_dim:2]=(bf16_bits(rotated.imag.astype('f4')).astype('u4')<<16).view('f4')
+        half=a.rotary_dim//2
+        low,high=(tail[...,:half],tail[...,half:]) if a.half_split else (tail[...,::2],tail[...,1::2])
+        rotated=(low+1j*high)*np.exp(sign*1j*angle)
+        lo=slice(a.rotary_offset,a.rotary_offset+half) if a.half_split else slice(a.rotary_offset,a.rotary_offset+a.rotary_dim,2)
+        hi=slice(a.rotary_offset+half,a.rotary_offset+a.rotary_dim) if a.half_split else slice(a.rotary_offset+1,a.rotary_offset+a.rotary_dim,2)
+        result[...,lo]=(bf16_bits(rotated.real.astype('f4')).astype('u4')<<16).view('f4')
+        result[...,hi]=(bf16_bits(rotated.imag.astype('f4')).astype('u4')<<16).view('f4')
         return result
     expected=reference(x,1);inverse=reference(expected,-1)
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
@@ -82,11 +88,16 @@ def main():
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1')
     record=dict(status='running',relative_l2_limit=.001,scope='forward and inverse partial RoPE',
                 synthetic=a.synthetic,shape=list(x.shape),rotary_dim=a.rotary_dim,rotary_offset=a.rotary_offset,
-                rope_tile_overlap=a.rope_tile_overlap)
+                rope_tile_overlap=a.rope_tile_overlap,half_split=a.half_split,theta=a.theta)
     try:
         run([exe('compiler','ftlpu-compile'),'--input',out/'kernel.mlir','--input-stage','kernel','--target-config',a.target_config.resolve(),
              '--icu-compression','raw-macro','--output',out/'program.ftlpu'],out/'compile.log',env)
-        record['pipeline_structure']=validate_rotary_pipeline(json.loads((out/'graph_plan.json').read_text()),a.rope_tile_overlap)
+        plan=json.loads((out/'graph_plan.json').read_text())
+        if a.half_split:
+            assert not any(n.get('native_planar_rotary') for n in plan['nodes'])
+            record['pipeline_structure']=dict(status='passed',lowering='ordinary planar vector arithmetic')
+        else:
+            record['pipeline_structure']=validate_rotary_pipeline(plan,a.rope_tile_overlap)
         run([exe('runtime','compiled_stage_file_runner'),out/'program.ftlpu',out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log',env)
         run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs','--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
         metrics=[]

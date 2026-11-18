@@ -38,6 +38,10 @@ std::optional<fc::analysis::PlanarReadPlan> analyzePlanarView(
   if(value.refs.empty() || value.shape.size()!=2)return fail("no_matrix_view");
   const auto first=value.refs.front();const Key source{first.node,first.output};
   const auto &producer=planner.nodes[source.first].outputs[source.second];
+  // Native attention uses head ownership and token ordering that differ
+  // from an ordinary mirrored column-major planar matrix. Byte-plane count
+  // alone cannot establish an affine read view; use densePhysical transport.
+  if(home.get("dense_attention_role"))return fail("native_attention_ownership");
   const auto kind=text(home,"kind");
   const bool scalarWords=kind=="fp16_scalar_broadcast_planar" || kind=="fp32_scalar_broadcast_planar";
   const bool packedWords=kind=="fp16_pair_planar" || kind=="fp32_quad_planar";
@@ -87,7 +91,7 @@ bool planSegmentedMxmRhs(I ni,I operand) {
     if(producer.dtype!="bf16" || producer.shape.size()!=2 || producer.shape[1]!=32 ||
         text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both" ||
         slices(home).size()!=2 || home.get("storage_shape") || home.get("storage_offset") ||
-        home.get("planar_read") || first.index%32 || first.index<0)return false;
+        home.get("planar_read") || home.get("dense_attention_role") || first.index%32 || first.index<0)return false;
     for(I other=0;other<I(node.in.size());++other)
       if(other!=operand && overlap(home,node.in[other]))return false;
     for(auto p:node.out)if(overlap(home,p))return false;

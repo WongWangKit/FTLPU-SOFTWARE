@@ -1,0 +1,171 @@
+{
+  "status": "passed",
+  "scope": "independent mHC all",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "layer": 0,
+  "branch": "attn",
+  "tokens": 32,
+  "streams": 4,
+  "hidden": 5120,
+  "real_full_shape": true,
+  "raw_macro": true,
+  "persistent_state": null,
+  "fixture": "unequal-streams",
+  "projection_mapping": "BF16 MXM W*X^T, K partitioned across hemispheres; bounded continuous K32 domains retain FP32 ACC, FP32 partial-page sums and normalization before BF16 output",
+  "external_memory": {
+    "dma_fifo_depth_vectors": 16,
+    "lpu_clock_mhz": 500,
+    "ddr_peak_bandwidth_mbytes_per_second": 51200,
+    "ddr_scheduling_efficiency_percent": 90,
+    "ddr_read_latency_cycles": 35,
+    "ddr_write_latency_cycles": 25,
+    "ddr_read_latency_jitter_cycles": 15,
+    "ddr_write_latency_jitter_cycles": 10,
+    "ddr_request_queue_depth": 256,
+    "ddr_latency_random_seed": 1179929680
+  },
+  "timing_scope": "Data ingress + simulated execution; diagnostic readback separate; instruction-image DMA loading is not timed by ModelSession.",
+  "precision": "BF16 X/Y/incoming mix/weights/scale/base; FP32 projection sums and Sinkhorn intermediates; BF16 normalized projection, pre/post/comb and final output boundaries",
+  "sinkhorn_iterations": 20,
+  "limits": {
+    "relative_l2": 0.01,
+    "cosine": 0.9999,
+    "row_column_sum_error_vs_reference": 0.01
+  },
+  "outputs": [
+    "pre",
+    "post",
+    "comb",
+    "projection",
+    "collapsed",
+    "expanded"
+  ],
+  "diagnostic_output_view": "[flattened feature,token]; transposed back for comparison only",
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\deepseek_v41_mhc_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem40_v93",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem40.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_mhc",
+    "--weights",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_mhc\\weights"
+  ],
+  "cpu_bf16_policy_difference_from_original_fp32": {
+    "pre": {
+      "finite": true,
+      "relative_l2": 0.0011044535354808695,
+      "cosine": 0.9999993904690911,
+      "max_abs": 0.0019332170486450195
+    },
+    "post": {
+      "finite": true,
+      "relative_l2": 0.0025797807249465345,
+      "cosine": 0.9999984946210697,
+      "max_abs": 0.0016888082027435303
+    },
+    "comb": {
+      "finite": true,
+      "relative_l2": 0.0018017887100667007,
+      "cosine": 0.9999985694742392,
+      "max_abs": 0.0026507973670959473
+    },
+    "projection": {
+      "finite": true,
+      "relative_l2": 0.002336455313317444,
+      "cosine": 0.9999973031921359,
+      "max_abs": 0.05023384094238281
+    }
+  },
+  "signatures": {
+    "kernel": "966ed6b05ec59ef1b76ef6b46e5e637666fb546c52f5751fe003817e6e4b4673",
+    "target": "ff2093ad2cc9547b101632a7af22d76ff781f42a446f266ab285e245725d88ec",
+    "compiler": "0ee0e077ac71ac28a4f181c8a05629474c443446f55d85780959fa47907e18be",
+    "runner": "b60b6a193ca9431dd4678aef12556c892a75c738a793d2c6c1946e0d5b057ce8"
+  },
+  "metrics": {
+    "pre": {
+      "finite": true,
+      "relative_l2": 0.0007561025729892229,
+      "cosine": 0.999999723023778,
+      "max_abs": 0.00390625
+    },
+    "post": {
+      "finite": true,
+      "relative_l2": 0.001776044486389545,
+      "cosine": 0.9999984712152231,
+      "max_abs": 0.001953125
+    },
+    "comb": {
+      "finite": true,
+      "relative_l2": 0.0016498378516032577,
+      "cosine": 0.9999986584193012,
+      "max_abs": 0.00390625
+    },
+    "projection": {
+      "finite": true,
+      "relative_l2": 0.0007813029823280495,
+      "cosine": 0.9999996960313837,
+      "max_abs": 0.03125
+    },
+    "collapsed": {
+      "finite": true,
+      "relative_l2": 0.0,
+      "cosine": 1.0000000000000002,
+      "max_abs": 0.0
+    },
+    "expanded": {
+      "finite": true,
+      "relative_l2": 0.0019312871034198984,
+      "cosine": 0.9999981504164797,
+      "max_abs": 0.03125
+    }
+  },
+  "runtime": {
+    "cycles": "185186",
+    "outputs": "6",
+    "execution_epochs": "1",
+    "weight_page_prefetches": "0",
+    "weight_page_prefetch_bytes": "0",
+    "weight_page_runtime_wait_cycles": "0",
+    "imem_reload_cycles": "0",
+    "imem_reload_count": "0",
+    "synchronized_writes": "0",
+    "host_operations": "0",
+    "table_input_rows": "0",
+    "table_input_cycles": "0",
+    "table_input_physical_bytes": "0",
+    "table_address_plan_us": "0"
+  },
+  "timing": {
+    "trace_end_exclusive": 395302,
+    "invocation_cycles": 185186,
+    "cold_cycles_through_compute": 328166,
+    "initial_ingress_cycles": 142980,
+    "diagnostic_readback_cycles": 67136,
+    "weight_page_runtime_wait_cycles": 0
+  },
+  "mxm_compute_blocks": {
+    "MXM.E0.Compute": 320,
+    "MXM.W0.Compute": 320
+  },
+  "sinkhorn_checks": {
+    "row_sum_max_abs": 0.05373847484588623,
+    "column_sum_max_abs": 0.002803504467010498,
+    "nonnegative": true,
+    "reference_row_sum_max_abs": 0.053741633892059326,
+    "reference_column_sum_max_abs": 0.0020961761474609375,
+    "row_sum_error_vs_reference": 0.0048828125,
+    "column_sum_error_vs_reference": 0.004883229732513428,
+    "note": "Finite 20-iteration Sinkhorn does not guarantee convergence within 1% of unity; compare the same algorithm, and report convergence separately."
+  },
+  "local_post_using_device_coefficients": {
+    "finite": true,
+    "relative_l2": 0.0,
+    "cosine": 1.0,
+    "max_abs": 0.0
+  }
+}

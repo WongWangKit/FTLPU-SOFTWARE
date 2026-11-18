@@ -32,6 +32,20 @@ bool matchSquareSum(kernel::VectorAluOp square,kernel::VectorAluOp sum) {
       sum.getResult().getType().getElementType().isF32();
 }
 
+bool matchProductSum(kernel::VectorAluOp product,kernel::VectorAluOp sum) {
+  if(!product || !sum || product.getKind()!="multiply" || product.getUseImmediate() || product.getReduce() ||
+      product.getLhs()==product.getRhs() || !hasPlanarArithmeticContract(product) ||
+      !reduceAlongRows(sum) || sum.getLhs()!=product.getResult() || sum.getRhs()!=product.getResult() ||
+      sum.getKind()!="multiply" || !sum.getUseImmediate() || sum.getImmediate().convertToFloat()!=1.f ||
+      !llvm::all_of(product.getResult().getUsers(),[&](auto *user){return user==sum.getOperation();}))return false;
+  const auto a=product.getLhs().getType(),b=product.getRhs().getType();
+  const auto kind=sum->getAttrOfType<mlir::StringAttr>("reduction_kind");
+  return isPlanarArithmeticType(a) && isPlanarArithmeticType(b) && a.getShape()==b.getShape() &&
+      a.getDimSize(1)%32==0 && !(a.getElementType().isF32() && !b.getElementType().isF32()) &&
+      product.getResult().getType().getElementType().isF32() &&
+      sum.getResult().getType().getElementType().isF32() && kind && kind.getValue()=="add";
+}
+
 bool matchAddScale(kernel::VectorAluOp add,kernel::VectorAluOp mul) {
   if(!add || !mul || add.getKind()!="add" || add.getUseImmediate() || add.getReduce() ||
       mul.getKind()!="multiply" || mul.getUseImmediate() || mul.getReduce() ||
@@ -148,6 +162,8 @@ mlir::LogicalResult emitPointwiseFold(mlir::IRRewriter &r,
 mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
     llvm::ArrayRef<kernel::VectorAluOp> chain,const target::LPUTargetModel &target,bool squareSum) {
   auto head=chain.front(),tail=chain.back();const auto loc=head.getLoc();
+  const bool productSum=matchProductSum(head,tail);
+  const bool reduction=squareSum || productSum;
   const bool addScale=matchAddScale(head,tail);
   auto x=head.getLhs().getType(),out=tail.getResult().getType();
   const int64_t rows=x.getDimSize(0),words=x.getDimSize(1)/32;
@@ -158,7 +174,7 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
   const auto coefficientType=(addScale?tail:head).getRhs().getType();
   const auto secondType=(addScale?head:tail).getRhs().getType();
   auto xs=storageOf(xp),cs=storageOf(cp),ys=storageOf(yp),os=storageOf(op);
-  if(!xs.both || !os.both || (!squareSum && (!cs.both || !ys.both)))
+  if(!xs.both || !os.both || (productSum && !cs.both) || (!reduction && (!cs.both || !ys.both)))
     return head.emitError("planar arithmetic fusion requires mirrored fixed-port storage");
   r.setInsertionPoint(head);
   llvm::SmallVector<mlir::Value> bound;
@@ -195,11 +211,14 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
   int64_t cursor=96;
   for(int64_t word=0;word<words;++word) {
     int64_t last=0;
-    if(squareSum) {
+    if(reduction) {
       const int64_t begin=cursor;
       read(xs,x,word,begin,0,rows);
-      alu(begin-1,0,"bypass",x.getElementType().isF32()?"stream_f32":"stream_bf16","immediate",0,rows,4);
-      alu(begin-1,1,"multiply","previous","original",0,rows,4);
+      if(productSum)read(cs,coefficientType,word,begin,coefficientType.getElementType().isF32()?4:2,rows);
+      alu(begin-1,0,productSum?"multiply":"bypass",x.getElementType().isF32()?"stream_f32":"stream_bf16",
+          productSum?(coefficientType.getElementType().isF32()?"stream_f32":"stream_bf16"):"immediate",
+          productSum?(coefficientType.getElementType().isF32()?4:2):0,rows,4);
+      alu(begin-1,1,productSum?"bypass":"multiply","previous",productSum?"immediate":"original",0,rows,4);
       alu(begin-1,2,"bypass","previous","immediate",0,rows,4);
       alu(begin-1,3,"add","previous","accumulator",0,1,4,true,true,rows==1,false,"fp32",2);
       if(rows>2)alu(begin,3,"add","previous","accumulator",0,rows-2,4,false,true,false,false,"fp32",2);
@@ -218,7 +237,7 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
       alu(begin-1,3,"bypass","previous","immediate",0,rows,4,false,false,true,false,out.getElementType().isF32()?"fp32":"bf16",2);
       last=begin+rows+5;
     }
-    const int64_t count=squareSum?1:rows,first=last-count;
+    const int64_t count=reduction?1:rows,first=last-count;
     for(int side=0;side<2;++side)for(int byte=0;byte<(out.getElementType().isF32()?4:2);++byte) {
       const auto slice=os.slice+byte;
       direct_domain_detail::emitMem3D(r,loc,target,first+slice/4,side*target.memory().slices_per_hemisphere+slice,"write",
@@ -227,7 +246,7 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
     cursor=last+(os.slice+3)/4+16;
   }
   mlir::OperationState timeline(loc,TimelineOp::getOperationName());
-  timeline.addAttributes({r.getNamedAttr("name",r.getStringAttr(squareSum?"vector.square_sum_chain":addScale?"vector.add_scale_chain":"vector.scale_add_chain")),
+  timeline.addAttributes({r.getNamedAttr("name",r.getStringAttr(productSum?"vector.product_sum_chain":squareSum?"vector.square_sum_chain":addScale?"vector.add_scale_chain":"vector.scale_add_chain")),
       r.getNamedAttr("start",r.getI64IntegerAttr(96)),r.getNamedAttr("end",r.getI64IntegerAttr(cursor))});r.create(timeline);
   mlir::OperationState binding(loc,BindingOp::getOperationName());binding.addTypes(out);
   binding.addAttributes({r.getNamedAttr("index",r.getI64IntegerAttr(0)),r.getNamedAttr("access",r.getStringAttr("output")),

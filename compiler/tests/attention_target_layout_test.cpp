@@ -83,11 +83,10 @@ int main()
     const LPUTargetModel undersized(
         undersizedMemory, target.streams(), target.throughput());
     std::string validationError;
-    if (mlir::succeeded(undersized.validate(&validationError))
-        || validationError.find("at least 16 MEM slices")
-            == std::string::npos)
+    if (mlir::failed(undersized.validate(&validationError))
+        || undersized.mxm_distributed_activation_slices().size() != 12)
         throw std::logic_error(
-            "an undersized SXM activation plane was accepted");
+            "a valid planar target was rejected or expanded beyond its activation pool");
     const auto allWeightSlicesAreLocalToMxm =
         [&](llvm::ArrayRef<int64_t> slices) {
             return std::all_of(slices.begin(), slices.end(),
@@ -113,7 +112,7 @@ int main()
 
     // Resolve stale software placement preferences against a physical slice
     // count. This exercises the public JSON entry, not a hand-adjusted model.
-    for (int64_t sliceCount : {24, 28, 32, 36, 40, 44, 48, 52, 64}) {
+    for (int64_t sliceCount : {16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 64}) {
         const std::string json = "{\"memory\":{\"automatic_layout\":true,"
             "\"dedicated_slice_roles\":1,\"w8a16_weight_slice_count\":8,"
             "\"w8a16_weight_slice_base\":48,\"w8a16_weight_slice_stride\":4,"
@@ -134,7 +133,7 @@ int main()
     }
     std::string automaticError;
     if (mlir::succeeded(LPUTargetModel::from_json(
-            R"({"memory":{"automatic_layout":true,"dedicated_slice_roles":1,"slices_per_hemisphere":20}})",
+            R"({"memory":{"automatic_layout":true,"dedicated_slice_roles":1,"slices_per_hemisphere":8}})",
             automaticError))
         || automaticError.find("activation buffers and one complete weight page group")
             == std::string::npos)

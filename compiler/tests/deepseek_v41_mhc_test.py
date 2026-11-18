@@ -88,7 +88,7 @@ def main():
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     config_bytes=a.target_config.read_bytes()
     a.target_config=out/'target_config.json';a.target_config.write_bytes(config_bytes)
-    if not 0<a.hidden<=5120 or a.hidden%32 or a.tokens<=0 or a.tokens%32:raise ValueError('Expected D32 within 5120 and complete token32 tiles')
+    if not 0<a.hidden<=5120 or a.hidden%32 or a.tokens<=0 or (a.tokens!=1 and a.tokens%32):raise ValueError('Expected D32 within 5120 and token1 or complete token32 tiles')
     manifest=json.loads((a.weights/'provenance.json').read_text())
     if manifest['revision']!=REVISION:raise ValueError('checkpoint revision mismatch')
     params={};original={}

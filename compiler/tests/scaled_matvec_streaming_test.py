@@ -203,9 +203,12 @@ def audit_streaming(out):
                     table_count=fields.get('repeat_count',1); address=fields['address']
                     assert bases[queue]<=address and address+(table_count-1)*fields.get('address_stride',1)<bases[queue]+vd
                     queues.setdefault(queue,[]).append((fields['cycle'],fields['cycle']+table_count, 'opcode = "write"' in line))
-                assert {q[2] for q in queues}==({0,1} if heads>1 else {1})
-                assert all(len({q[1] for q in queues if q[0]==side and q[2]==bank})==2*pair_count
-                    for side in (0,1) for bank in {q[2] for q in queues})
+                # Ping-pong needs independent physical queues, not particular
+                # bank numbers. Small targets may place the two tables on
+                # different slices in the same bank.
+                table_count=min(heads,2)
+                assert all(len({q for q in queues if q[0]==side})==2*pair_count*table_count
+                    for side in (0,1)),queues
                 for domains in queues.values():
                     domains.sort()
                     assert all(a[1]<=b[0] for a,b in zip(domains,domains[1:])),domains
@@ -225,7 +228,8 @@ def audit_streaming(out):
                     broadcast_table_queues=[dict(hemisphere=q[0],slice=q[1],bank=q[2],base_row=bases[q]) for q in sorted(queues)],
                     runtime_vector_updates=sum(int(r['end'])-int(r['start']) for r in active),
                     runtime_segments=len(active),segment_boundary_cycles=2,
-                    broadcast_banks=[1,0],broadcast_rows_per_bank=vd,
+                    broadcast_banks=sorted({q[2] for q in queues}),broadcast_rows_per_table=vd,
+                    broadcast_table_count=table_count,
                     next_head_broadcast_overlapped=heads>1,head_boundary_wait_cycles=sum(g-2 for g in gaps))
             offset+=node['blocks_per_hemisphere']
             if node['readout_enabled']:
@@ -241,7 +245,11 @@ def main():
     p=argparse.ArgumentParser()
     for name in ('build-dir','target-config','output-dir'):
         p.add_argument('--'+name,required=True,type=Path)
-    p.add_argument('--key-dim',type=int,default=64,choices=(32,64,96))
+    p.add_argument('--key-dim',type=int,default=64,choices=(32,64,96,128))
+    p.add_argument('--heads',type=int,default=2,choices=(1,2))
+    p.add_argument('--value-dim',type=int,default=64,choices=(32,64,128))
+    p.add_argument('--coefficient-width',type=int,default=4,choices=(4,16))
+    p.add_argument('--produced-query',action='store_true',help='Materialize Q from a preceding native operator')
     p.add_argument('--single-tile',action='store_true')
     p.add_argument('--with-correction',action='store_true')
     p.add_argument('--with-update',action='store_true')
@@ -253,18 +261,20 @@ def main():
     if a.with_update:a.with_correction=True
     build=a.build_dir.resolve();suffix='.exe' if sys.platform=='win32' else ''
     exe=lambda area,name:build/area/(name+suffix)
-    heads,kd,vd=(1,32,32) if a.single_tile else (2,a.key_dim,64)
+    heads,kd,vd=(1,32,32) if a.single_tile else (a.heads,a.key_dim,a.value_dim)
     rng=np.random.default_rng(35261030)
     matrix=rng.normal(0,.2,(heads*vd,kd)).astype('f4')
     # A nonzero packed group offset catches accidental reuse of head 0's
     # coefficient when a large matrix is split into native head ranges.
     scale=np.array([[.125,.25,.375,.8125]],dtype='f4')
+    scale=np.tile(scale,(1,a.coefficient_width//4))
     key=bf16(rng.normal(0,.2,(heads,kd)).astype('f4'))
     query=bf16(rng.normal(0,.2,(heads,kd)).astype('f4'))
     value=rng.normal(0,.2,(heads,vd)).astype('f4')
     if not a.full_fp32_ingress:value=bf16(value)
     value_dtype='f32' if a.full_fp32_ingress else 'bf16'
     coefficient=np.array([[.0625,.875,.1875,.6875]],dtype='f4')
+    coefficient=np.tile(coefficient,(1,a.coefficient_width//4))
     g=LogicalGraph()
     mt,dt,kt,pt=(g.type(s,t) for s,t in [(matrix.shape,'f32'),(scale.shape,'f32'),(key.shape,'bf16'),((heads,vd),'f32')])
     src=f'''module {{ func.func @stage(%s: {mt}, %d: {dt}, %k: {kt}) -> ({mt}, {pt}) {{
@@ -286,7 +296,14 @@ def main():
             outputs += [(matrix.shape,'f32')]
             if a.with_readout:
                 src=src.replace('%b: '+dt+')','%b: '+dt+', %q: '+kt+')').replace('epilogue(%v, %b)','epilogue(%v, %b, %q)').replace('('+mt+', '+dt+', '+kt+', '+vt+', '+dt+')','('+mt+', '+dt+', '+kt+', '+vt+', '+dt+', '+kt+')').replace('-> ('+mt+', '+pt+', '+pt+', '+mt+')','-> ('+mt+', '+pt+', '+pt+', '+mt+', '+pt+')').replace('%delta, %updated =','%delta, %updated, %y =').replace('return %s1, %p, %delta, %updated : '+mt+', '+pt+', '+pt+', '+mt,'return %s1, %p, %delta, %updated, %y : '+mt+', '+pt+', '+pt+', '+mt+', '+pt)
-                inputs += [(query,'bf16')];outputs += [((heads,vd),'f32')]
+                query_input=query
+                if a.produced_query:
+                    producer=f'''module {{ func.func @stage(%q: {kt}) -> {kt} {{
+                      %o = ftlpu.kernel.vector_alu %q, %q {{kind = "multiply", use_immediate = true, immediate = 1.0 : f32, reduce = false}} : ({kt}, {kt}) -> {kt}
+                      return %o : {kt}
+                    }} }}'''
+                    query_input=g.run('query_producer',producer,[(query,'bf16')],[(query.shape,'bf16')])[0]
+                inputs += [(query_input,'bf16')];outputs += [((heads,vd),'f32')]
     values=g.run('scaled_matvec',src,inputs,outputs)
     if a.retain_input:
         snapshot=f'''module {{ func.func @stage(%m: {mt}, %d: {dt}, %k: {kt}) -> ({mt}, {pt}) {{

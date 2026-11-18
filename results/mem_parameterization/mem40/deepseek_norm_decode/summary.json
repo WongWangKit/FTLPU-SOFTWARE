@@ -1,0 +1,1244 @@
+{
+  "status": "passed",
+  "scope": "attention RMSNorm, Q_A/KV projections and Q_A/KV RMSNorm only; hc_pre fixture",
+  "batch": 1,
+  "sequence": 1,
+  "input_shape": [
+    1,
+    5120
+  ],
+  "outputs": {
+    "attention_rmsnorm": [
+      1,
+      5120
+    ],
+    "q_a": [
+      1,
+      1280
+    ],
+    "kv_raw": [
+      1,
+      512
+    ],
+    "q_norm": [
+      1,
+      1280
+    ],
+    "kv_norm": [
+      1,
+      512
+    ]
+  },
+  "final_output_only": false,
+  "diagnostic_outputs": [
+    "attention_rmsnorm",
+    "q_a",
+    "kv_raw"
+  ],
+  "persistent_state": null,
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "raw_macro": true,
+  "rope_tile_overlap": false,
+  "allow_layout_copies": false,
+  "precision": "BF16 X/gamma/normalized/output; original E4M3FN weights + E8M0 block32 scales dequantized to BF16 at MXM IW; FP32 RMSNorm and ordered K32 projection accumulation",
+  "epsilon": 1e-20,
+  "limits": {
+    "relative_l2": 0.01,
+    "cosine": 0.9999,
+    "projection_local_bf16_bit_mismatches": 0,
+    "rope_local_relative_l2": 0.001,
+    "rope_prefix_bit_mismatches": 0,
+    "swa_local_relative_l2": 0.01
+  },
+  "input_sha256": "bcbcf8fe56ec10fdec60140743520cc8c1d785f6c43e6dce0a2649c1a1ea4b58",
+  "weight_sha256": {
+    "q_norm": "7919a604ea3c9620bc341898a407cc2771610c257cabb9d835784256613dbf4f",
+    "kv_norm": "0cba279e2e82c994906aa0c17a8869218a2d86e160cc6f9d24a7b149f95a3c56",
+    "wq_a_scale": "4909da08f5d035d4e6261164db2a759faad63571dee44255243cf7037b19e864",
+    "wq_a": "a729c0867367336208eceea20a1972eab655e2a143f7299e5c69dd0e1aac984b",
+    "wkv_scale": "7f971f72951f79bd44682bf27310fc02a4ae1d73cdec9d53f1c7140b0f09819b",
+    "wkv": "b0e1eb835f7cca73a56fad836cb23728836ee5ad26a365af34723378dba7fb81"
+  },
+  "gamma_sha256": "8da5f030521de75302cf72788d716244e2a48fb5901b8fb5d97c24fe3dc3946f",
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\deepseek_v41_attention_input_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem40_v87",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem40.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_norm_decode",
+    "--package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_qkv_prefill",
+    "--norm-package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_attention_rmsnorm",
+    "--model-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_assessment\\official_config.json",
+    "--with-qkv-norm",
+    "--tokens",
+    "1"
+  ],
+  "structure": {
+    "roles": {
+      "partial_tile": {
+        "logical_rows": 1,
+        "physical_mxm_rows": 32
+      }
+    },
+    "graph_nodes": 9,
+    "linker_mem_transports": [
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 15929,
+        "local_tap": false,
+        "phase": "q_a.page0",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 10796,
+        "vectors": 5120
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 21092,
+        "local_tap": false,
+        "phase": "q_a.page0",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 15961,
+        "vectors": 5120
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 130093,
+        "local_tap": false,
+        "phase": "kv_raw.page0",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 124960,
+        "vectors": 5120
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 135256,
+        "local_tap": false,
+        "phase": "kv_raw.page0",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 130125,
+        "vectors": 5120
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 177164,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 176966,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 177394,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 177196,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 384,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 177624,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 192,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 177426,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 416,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 177854,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 192,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 177656,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 768,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 178084,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 384,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 177886,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 800,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 178314,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 384,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 178116,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1152,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 178416,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 576,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 178346,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1184,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 178518,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 576,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 178448,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 181776,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 640,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 181578,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 182006,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 640,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 181808,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 384,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 182108,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 832,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 182038,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 416,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 182210,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 832,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 182140,
+        "vectors": 64
+      }
+    ],
+    "native_output_archive_copies": 0,
+    "activation_qdq_nodes": 0,
+    "projection_inputs_alias_norm_output": null,
+    "projection_input_placement": {}
+  },
+  "signatures": {
+    "kernel": "18ff7667f3db334234c8aead7a371e446b97a7fd02f91e84554c3161603b3b92",
+    "program": "1acb91f73942898d7b7c34f3422666f11f9a2b5af282622670a3f41444fc6299",
+    "target": "ff2093ad2cc9547b101632a7af22d76ff781f42a446f266ab285e245725d88ec",
+    "compiler": "224ce7ab519704e1d4e3c0aa837f3fd4c9bd212090e85e4ff5d130d526c4e6a2",
+    "runner": "b60b6a193ca9431dd4678aef12556c892a75c738a793d2c6c1946e0d5b057ce8",
+    "exporter": "56d8e4254967e266dfa044efaee11f316705f65e0ea3c953482643069836c040"
+  },
+  "icu_export_validation": {
+    "status": "passed",
+    "opcode_domains": {
+      "MEM_WRITE_MACRO": 68,
+      "MEM_READ_MACRO": 188,
+      "MEM_WRITE_TAP_MACRO": 36,
+      "MXM_LOAD_MACRO": 8960,
+      "MXM_COMPUTE_MACRO": 8960,
+      "MXM_DEQUANT_MACRO": 8960,
+      "SXM_TRANSPOSE_MACRO": 12
+    },
+    "physical_images": {
+      "mem_E_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 22
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 22
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 36,
+        "physical_words": 3,
+        "decoded_domains": 2
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 36,
+        "physical_words": 3,
+        "decoded_domains": 2
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 132,
+        "physical_words": 11,
+        "decoded_domains": 12
+      },
+      "mem_E_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 132,
+        "physical_words": 11,
+        "decoded_domains": 12
+      },
+      "mem_E_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_E_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_E_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_E_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_E_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_E_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_W_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 22
+      },
+      "mem_W_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 22
+      },
+      "mem_W_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 36,
+        "physical_words": 3,
+        "decoded_domains": 2
+      },
+      "mem_W_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 36,
+        "physical_words": 3,
+        "decoded_domains": 2
+      },
+      "mem_W_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 132,
+        "physical_words": 11,
+        "decoded_domains": 12
+      },
+      "mem_W_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 132,
+        "physical_words": 11,
+        "decoded_domains": 12
+      },
+      "mem_W_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_W_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_W_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 3
+      },
+      "mem_W_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 3
+      },
+      "mem_W_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 72,
+        "physical_words": 6,
+        "decoded_domains": 0
+      },
+      "mem_W_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 84,
+        "physical_words": 7,
+        "decoded_domains": 5
+      },
+      "mem_W_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 84,
+        "physical_words": 7,
+        "decoded_domains": 5
+      },
+      "mxm_load_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 29168,
+        "physical_words": 1823,
+        "decoded_domains": 4480
+      },
+      "mxm_load_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 29168,
+        "physical_words": 1823,
+        "decoded_domains": 4480
+      },
+      "mxm_compute_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 47648,
+        "physical_words": 2978,
+        "decoded_domains": 4480
+      },
+      "mxm_compute_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 47648,
+        "physical_words": 2978,
+        "decoded_domains": 4480
+      },
+      "mxm_dequant_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 1216,
+        "physical_words": 76,
+        "decoded_domains": 4480
+      },
+      "mxm_dequant_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 1200,
+        "physical_words": 75,
+        "decoded_domains": 4480
+      },
+      "vxm_alu0.icu.csv.imem.bin": {
+        "bytes": 6084,
+        "physical_words": 507,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.imem.bin": {
+        "bytes": 6084,
+        "physical_words": 507,
+        "decoded_domains": 0
+      },
+      "vxm_alu2.icu.csv.imem.bin": {
+        "bytes": 6084,
+        "physical_words": 507,
+        "decoded_domains": 0
+      },
+      "vxm_alu3.icu.csv.imem.bin": {
+        "bytes": 6156,
+        "physical_words": 513,
+        "decoded_domains": 0
+      },
+      "sxm_transpose_E.icu.csv.imem.bin": {
+        "bytes": 84,
+        "physical_words": 7,
+        "decoded_domains": 6
+      },
+      "sxm_transpose_W.icu.csv.imem.bin": {
+        "bytes": 84,
+        "physical_words": 7,
+        "decoded_domains": 6
+      },
+      "c2c_dma_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.imem.bin": {
+        "bytes": 1800,
+        "physical_words": 150,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.imem.bin": {
+        "bytes": 1800,
+        "physical_words": 150,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.imem.bin": {
+        "bytes": 648,
+        "physical_words": 54,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.imem.bin": {
+        "bytes": 648,
+        "physical_words": 54,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      }
+    }
+  },
+  "metrics": {
+    "attention_rmsnorm": {
+      "relative_l2": 0.0015348268972531717,
+      "cosine": 0.999998911624777,
+      "finite": true,
+      "max_absolute_error": 0.00048828125
+    },
+    "q_a": {
+      "relative_l2": 0.002602480051348201,
+      "cosine": 0.9999967562815288,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "kv_raw": {
+      "relative_l2": 0.002548851642402175,
+      "cosine": 0.9999967522473622,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "q_norm": {
+      "relative_l2": 0.003199008177722225,
+      "cosine": 0.999994883495563,
+      "finite": true,
+      "max_absolute_error": 0.015625,
+      "norm_local": {
+        "relative_l2": 5.7550811755177375e-05,
+        "cosine": 0.9999999983441625,
+        "finite": true,
+        "max_absolute_error": 0.001953125
+      }
+    },
+    "kv_norm": {
+      "relative_l2": 0.003176510924163112,
+      "cosine": 0.9999950553455476,
+      "finite": true,
+      "max_absolute_error": 0.00390625,
+      "norm_local": {
+        "relative_l2": 0.0014803845312369949,
+        "cosine": 0.9999989764570311,
+        "finite": true,
+        "max_absolute_error": 0.00390625
+      }
+    }
+  },
+  "runtime": {
+    "cycles": 183702,
+    "outputs": 5,
+    "execution_epochs": 7,
+    "weight_page_prefetches": 6,
+    "weight_page_prefetch_bytes": 9175040,
+    "weight_page_runtime_wait_cycles": 46,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "synchronized_writes": 286720,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "timing": {
+    "trace_end_exclusive": 223535,
+    "invocation_cycles": 183748,
+    "cold_cycles_through_compute": 220346,
+    "initial_ingress_cycles": 36598,
+    "diagnostic_readback_cycles": 3189,
+    "weight_page_wait_cycles": 46,
+    "imem_reload_cycles": 0,
+    "compute_cycles": 183702,
+    "invocation_excluding_weight_page_wait_cycles": 183702
+  },
+  "runtime_pipeline": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_norm_decode\\runtime.pipeline.csv",
+  "runtime_icu_index": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_norm_decode\\runtime_icu_programs\\index.csv"
+}

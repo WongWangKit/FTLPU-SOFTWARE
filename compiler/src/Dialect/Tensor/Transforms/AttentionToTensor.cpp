@@ -19,6 +19,12 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     mlir::IRRewriter& rewriter)
 {
     kernel::MatmulOp op = graph.output;
+    // This composite still uses a full SXM staging plane. Smaller physical
+    // targets remain valid for ordinary planar kernels, but must not enter
+    // this layout or index its fixed sixteen-plane views.
+    if (target.uses_dedicated_slice_roles()
+        && target.activation_storage_slices().size() < 16)
+        return op.emitError("legacy composite attention requires 16 activation slices; use a planar attention graph on this target");
     llvm::SmallVector<mlir::DictionaryAttr> retainedResiduals;
     for (auto *user:op.getResult().getUsers()) {
         auto add=llvm::dyn_cast<kernel::ElementwiseOp>(user);
@@ -372,7 +378,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // Compact products use the four parameter/temporary slices, outside
     // the persistent distributed16 input. Their low rows can start at zero;
     // leaving an input-sized hole here needlessly displaces resident gamma.
-    const int64_t rope_product_base = compact_rope_products ? 0 : distributed_input_rows;
+    int64_t rope_product_base = compact_rope_products ? 0 : distributed_input_rows;
     // Decode RoPE is compact and only needs two rows per resident token.
     // Its long-lived primary copy shares activation slices with the transient
     // score plane, so place it immediately after that plane. The persistent
@@ -399,7 +405,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     // Dual-MXM QK needs two score planes concurrently with both Query
     // halves. Those allocations share activation slices, so preserve their
     // disjoint row ranges even on a compact prefill target.
-    const int64_t query_base = compact_decode_sram
+    int64_t query_base = compact_decode_sram
             || (compact_prefill_sram
                 && target.throughput().mxms_per_hemisphere == 1)
         ? distributed_input_rows : score_base + score_rows;
@@ -478,7 +484,10 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             << ", rope_product_rows=" << rope_product_rows
             << ", context_rows=" << context_rows
             << ", score_end=" << score_base + score_rows
-            << ", query_end=" << query_base + query_rows;
+            << ", query_end=" << query_base + query_rows
+            << ", rope_staging_end=" << rope_staging_base + rope_staging_rows
+            << ", rope_product_end=" << rope_product_base + rope_product_rows
+            << ", key_product_end=" << key_product_base + key_product_rows;
         return mlir::failure();
     }
     llvm::SmallVector<int64_t, 36> scratch_candidates;
@@ -923,8 +932,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             rope_product_slices, rope_product_base, rope_product_rows,
             0, 2, !compact_rope_products,
             rope_product_bank}))) {
-        op.emitError("failed to reserve the attention RoPE product FIFO");
-        return mlir::failure();
+        const llvm::SmallVector<int64_t, 1> banks {rope_product_bank};
+        const auto product = physical_allocator.allocate({"rope_product",
+            int64_t(rope_product_slices.size()), 0, rope_product_rows,
+            0, 2, rope_product_slices, !compact_rope_products, banks, {}, true});
+        if (mlir::failed(product))
+            return op.emitError("failed to reserve the attention RoPE product FIFO");
+        rope_product_base = product->base_row;
     }
     auto query_norm_weight_slices = qk_norm_weight_slices;
     auto key_norm_weight_slices = qk_norm_weight_slices;
@@ -1067,19 +1081,33 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             ? (scratch_bank + 1) % target.memory().banks_per_slice
             : scratch_bank,
     };
-    for (int64_t group = 0; group < 2; ++group) {
+    const auto reserveQuery = [&](int64_t base) {
+      auto candidate = physical_allocator;
+      for (int64_t group = 0; group < 2; ++group) {
         const auto querySlices = target.attention_query_iw_slices(group);
         // Query storage is live from its first projection/RoPE write through
         // QK, including production in stage 0..2. Recording only the QK
         // consumption interval permits those writes to overwrite resident
         // K/V bias (or the remaining Q bias) before it is consumed.
-        if (mlir::failed(physical_allocator.reserve({
+        if (mlir::failed(candidate.reserve({
                 "query_iw_half_" + std::to_string(group),
                 llvm::SmallVector<int64_t, 16>(querySlices.begin(), querySlices.end()),
-                query_base, query_rows, 0, 3, false, query_segment_banks[group]}))) {
-            op.emitError("Query IW storage overlaps a live attention allocation");
-            return mlir::failure();
-        }
+                base, query_rows, 0, 3, false, query_segment_banks[group]})))
+            return false;
+      }
+      physical_allocator = std::move(candidate);
+      query_base = base;
+      return true;
+    };
+    // Both rotary halves share a row origin. Search them atomically so a
+    // failed second bank never leaves a stale first-bank reservation behind.
+    bool queryReserved = reserveQuery(query_base);
+    for (int64_t base = 0; !queryReserved
+         && base + query_rows <= target.memory().words_per_bank; ++base)
+        queryReserved = reserveQuery(base);
+    if (!queryReserved) {
+        op.emitError("Query IW storage overlaps a live attention allocation");
+        return mlir::failure();
     }
     // Projection biases are initialized before execution and must survive
     // every preceding Q/K/V producer. Allocate their contiguous row image

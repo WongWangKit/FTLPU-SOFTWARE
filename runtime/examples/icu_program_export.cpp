@@ -593,8 +593,8 @@ try {
 
     // Reproduce the exact segmentation/relative waits used by CModelRuntime.
     // This is an export of the linked image, not a new lowering or schedule.
-    // MEM/MXM queues remain resident; only the runtime's overflowed compute
-    // queues are reloaded at compiler-declared drain boundaries.
+    // Overflowed MEM/MXM/VXM/SXM compute queues are reloaded at compiler
+    // drains; transport and global synchronization tables stay resident.
     std::vector<ftlpu::software::runtime::BinaryProgram> computeSegments;
     std::set<std::pair<QueueKind, std::size_t>> reloadedQueues;
     if (exportComputeSegments) {

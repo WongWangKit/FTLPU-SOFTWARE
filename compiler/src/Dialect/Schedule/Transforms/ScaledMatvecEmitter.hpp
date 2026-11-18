@@ -115,11 +115,14 @@ mlir::LogicalResult planScaledMatvecMemory(mlir::func::FuncOp function,
             op->setAttr("coefficient_table",placement(r,broadcast,40,"both",1,true,32));
             if(op.getCorrection().size()>=2) {
                 op->setAttr("updated_placement",placement(r,m,44,"both",1,true,32));
-                // Prototypes for two head-sized buffers. The shared native
-                // workspace allocator assigns independent MEM ICU queues.
+                // A second head buffer is used only by inter-head overlap.
+                // A one-head tile never accesses it: do not reserve its
+                // four FP32 queues across the entire connected graph.
+                // Multi-head tiles retain independent ping-pong queues.
                 auto rows=mlir::RankedTensorType::get({p.getDimSize(1),32},full?r.getF32Type():r.getBF16Type());
                 op->setAttr("correction_table",placement(r,rows,full?48:50,"both",1,true,32));
-                op->setAttr("correction_table_alt",placement(r,rows,full?48:50,"both",0,true,32));
+                if(k.getDimSize(0)>1)
+                    op->setAttr("correction_table_alt",placement(r,rows,full?48:50,"both",0,true,32));
                 if(op.getEpilogue().size()==3) {
                     op->setAttr("query_placement",placement(r,k,full?32:30,"both",1,true,32));
                     op->setAttr("readout_placement",placement(r,p,44,"both",1,true,32));
@@ -144,6 +147,11 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                 "updated_placement","readout_placement"})
             if(auto p=op->getAttrOfType<mlir::DictionaryAttr>(name))outputs.push_back(p);
         for(size_t i=0;i<outputs.size();++i)for(size_t j=0;j<i;++j) {
+            // The whole-graph planner may prove KS is not observable outside
+            // this operator. Its final write drains before the rank-one
+            // phase begins below, so only updated state/readout may reuse
+            // those bytes. All public snapshots retain the disjoint check.
+            if(j==1 && i>=3 && op->hasAttr("ftlpu.product_contraction_lifetime"))continue;
             const auto a=outputs[i],b=outputs[j];
             const auto row=[&](mlir::DictionaryAttr p,const char *name) {
                 return p.getAs<mlir::IntegerAttr>(name).getInt();
@@ -324,11 +332,25 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                     if(vb==0 && kb==0) {
                         // Leave the preceding head's final multiply time to
                         // consume its beta before replacing the local scalar.
-                        const bool preview=start+63<begin+31+heads*(vd/32)*(kd/32)*32;
+                        // A short MEM/SR fabric can return a single-K-tile
+                        // result before +63. Drain the complete four-ALU
+                        // capture chain before the first epilogue result.
+                        const auto forward=*target.transport_latency(target::StreamEndpoint::VxmResult,
+                            target::StreamEndpoint::Mem,target::StreamDirection::East,0)
+                            + *target.transport_latency(target::StreamEndpoint::Mem,
+                            target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
+                        const auto returning=*target.transport_latency(target::StreamEndpoint::MxmResult,
+                            target::StreamEndpoint::Mem,target::StreamDirection::West,0)
+                            + *target.transport_latency(target::StreamEndpoint::Mem,
+                            target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
+                        const int64_t firstArrival=start+(kd/32-1)*32+depth+forward+32
+                            +target.mxm_first_result_latency()+returning;
+                        const int64_t capture=std::min<int64_t>(start+63,firstArrival-5);
+                        const bool preview=capture<begin+31+heads*(vd/32)*(kd/32)*32;
                         for(int64_t side=0;side<2;++side)for(int b=0;b<inputBytes;++b)
-                            mem(coefficientTable,b+inputHigh,side,start+63-preview-id(coefficientTable,b+inputHigh)/4,
+                            mem(coefficientTable,b+inputHigh,side,capture-preview-id(coefficientTable,b+inputHigh)/4,
                                 "read",h+op.getGroupOffset(),32+side*16+8+b,1+preview,0);
-                        chain(start+63,true);
+                        chain(capture,true);
                     }
                     if(kb==kd/32-1) {
                         const auto forward=*target.transport_latency(target::StreamEndpoint::VxmResult,

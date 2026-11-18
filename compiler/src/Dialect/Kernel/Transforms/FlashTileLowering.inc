@@ -6,7 +6,7 @@ bool nativeFlashTileEligible(const Tensor& q,const Tensor& k,const Tensor& v,I p
         && k.shape==v.shape && q.shape[3]==k.shape[3]
         && q.dtype=="bf16" && k.dtype=="bf16" && v.dtype=="bf16"
         && k.shape[2]%2==0 && q.shape[2]%k.shape[2]==0
-        && (q.shape[3]==32 || q.shape[3]==64 || q.shape[3]==128 || q.shape[3]==512)
+        && (q.shape[3]==32 || q.shape[3]==64 || q.shape[3]==128 || q.shape[3]==256 || q.shape[3]==512)
         && q.shape[0]*q.shape[2]*q.shape[3]/2 <= target.memory().sram_depth_rows
         && target.throughput().mxms_per_hemisphere==1
         && target.throughput().mxm_weight_buffers>=2

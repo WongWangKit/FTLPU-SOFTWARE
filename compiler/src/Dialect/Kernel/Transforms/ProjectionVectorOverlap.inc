@@ -1,15 +1,157 @@
+// Consume completed projection page i while page i+1 executes. A statistics
+// node owns the complete page's preparation and reductions, so its K staging
+// is shared and no partial consumer is launched before its producer finishes.
+bool planProjectionPageConsumerOverlap(Planner &planner,std::vector<Tensor> &finals) {
+  auto &nodes=planner.nodes;const I count=nodes.size();
+  std::map<I,V> after,before;
+  std::set<I> moved;
+  for(I i=0;i<count;++i) {
+    const auto &n=nodes[i];
+    if(!n.module || !n.function->hasAttr("ftlpu.projection_page_statistics") ||
+        n.inputs.size()!=4 || n.inputs[1].refs.empty() || n.parallel>=0 || n.projectionConvGroup>=0)continue;
+    const I producer=n.inputs[1].refs.front().node;
+    if(producer<0 || producer+1>=count ||
+        !llvm::all_of(n.inputs[1].refs,[&](const Ref &r){return r.node==producer && r.output==0;}))continue;
+    const I next=producer+1;
+    const auto &p=nodes[producer],&q=nodes[next];
+    if(p.projectionPageFamily<0 || q.projectionPageFamily!=p.projectionPageFamily ||
+        q.parallel>=0 || q.projectionSolvePeer>=0 || q.projectionConvGroup>=0 ||
+        q.inputs.size()!=2 || q.inputs[0].shape!=p.inputs[0].shape ||
+        q.inputs[0].dtype!="bf16" || q.inputs[1].dtype!="f8E4M3FN")continue;
+    V ingress;bool independent=true;
+    for(I operand:{0,2,3})for(const auto &ref:n.inputs[operand].refs) {
+      const auto &source=nodes[ref.node];
+      if(source.module || source.inputs.size()!=1 || !source.inputs[0].external()) {independent=false;break;}
+      if(ref.node>next && !llvm::is_contained(ingress,ref.node))ingress.push_back(ref.node);
+    }
+    if(!independent)continue;
+    for(I source:ingress)if(moved.insert(source).second)before[next].push_back(source);
+    after[next].push_back(i);moved.insert(i);
+  }
+  if(after.empty())return false;
+  V order;
+  for(I i=0;i<count;++i) {
+    if(moved.count(i))continue;
+    if(auto b=before.find(i);b!=before.end())order.insert(order.end(),b->second.begin(),b->second.end());
+    order.push_back(i);
+    if(auto a=after.find(i);a!=after.end())order.insert(order.end(),a->second.begin(),a->second.end());
+  }
+  V remap(count);for(I i=0;i<count;++i)remap[order[i]]=i;
+  std::map<I,I> groups;
+  for(const auto &[page,consumers]:after) {
+    groups[page]=page;
+    auto op=*nodes[page].function.getOps<fc::tensor::ProjectionTaskOp>().begin();
+    mlir::NamedAttrList config(op.getConfig());
+    config.set("projection_vector_overlap",mlir::BoolAttr::get(&planner.context,true));
+    config.set("projection_consumer_overlap",mlir::BoolAttr::get(&planner.context,true));
+    op->setAttr("config",config.getDictionary(&planner.context));
+    nodes[page].function->removeAttr("ftlpu.imem_drain_after");
+    for(I child:consumers) {
+      groups[child]=page;
+      nodes[child].function->removeAttr("ftlpu.imem_drain_after");
+    }
+    nodes[consumers.back()].function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&planner.context));
+  }
+  const auto remapTensor=[&](Tensor &t){for(auto &r:t.refs)r.node=remap.at(r.node);};
+  std::vector<Node> reordered;reordered.reserve(count);
+  for(I old:order) {
+    auto &n=nodes[old];for(auto &a:n.inputs)remapTensor(a);for(auto &a:n.outputs)remapTensor(a);
+    for(I *id:{&n.parallel,&n.pointwiseGroup,&n.projectionPageFamily,&n.projectionSolvePeer,&n.projectionConvGroup})
+      if(*id>=0)*id=remap.at(*id);
+    if(auto group=groups.find(old);group!=groups.end()) {
+      n.projectionConvGroup=remap[group->second];n.projectionVectorMember=true;
+    }
+    reordered.push_back(std::move(n));
+  }
+  for(auto &a:finals)remapTensor(a);nodes=std::move(reordered);return true;
+}
+
+// Hoist pure external-input coefficient arithmetic beside a later FP8 page.
+// This is a logical SSA reorder, before liveness, placement or instruction
+// emission. Queue/SR/weight-bank proofs below still decide whether it runs
+// concurrently. No dependent projection consumer is moved ahead of its data.
+bool planExternalProjectionVectorOverlap(Planner &planner,std::vector<Tensor> &finals) {
+  auto &nodes=planner.nodes;const I count=nodes.size();
+  I projection=-1;
+  for(I i=count-1;i>=0;--i) {
+    auto &n=nodes[i];
+    if(!n.module || n.parallel>=0 || n.projectionSolvePeer>=0 || n.projectionConvGroup>=0 ||
+        n.inputs.size()!=2 || n.outputs.size()!=1 || n.inputs[0].shape.size()!=2 ||
+        n.inputs[0].shape[0]!=32 || n.inputs[0].dtype!="bf16" || n.inputs[1].dtype!="f8E4M3FN" ||
+        !n.inputs[1].external() || n.outputs[0].shape[1]%64)continue;
+    auto ops=n.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if(std::distance(ops.begin(),ops.end())!=1 || (*ops.begin()).getKind()!="linear")continue;
+    auto op=*ops.begin();
+    if(auto replicated=op.getConfig().getAs<mlir::BoolAttr>("replicated_result");replicated && replicated.getValue())continue;
+    auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());
+    if(mlir::failed(policy))continue;
+    auto strategy=fc::target::plan_mxm_execution_strategy(
+        {32,n.outputs[0].shape[1],n.inputs[0].shape[1],true,true,true,true},planner.target,*policy);
+    if(mlir::succeeded(strategy) && strategy->uses_local_dequant()){projection=i;break;}
+  }
+  if(projection<0)return false;
+  V moved;
+  for(I i=projection+1;i<count;++i) {
+    auto &n=nodes[i];
+    if(!n.module || n.parallel>=0 || n.projectionSolvePeer>=0 || n.projectionConvGroup>=0 ||
+        n.outputs.size()!=1 || n.outputs[0].dtype!="f32" || n.outputs[0].shape.size()!=2 ||
+        n.outputs[0].shape[1]%32 || !n.function->hasAttr("ftlpu.vector_bf16_spill") ||
+        n.function->hasAttr("ftlpu.imem_drain_after") || n.inputs.empty() ||
+        !llvm::all_of(n.inputs,[](const Tensor &a){return a.external();}))continue;
+    bool pure=true,arithmetic=false;
+    for(auto &operation:n.function.front()) {
+      if(llvm::isa<mlir::func::ReturnOp>(operation))continue;
+      auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(operation);
+      if(!alu || alu.getReduce() || (alu.getKind()!="multiply" && alu.getKind()!="add" && alu.getKind()!="subtract")) {pure=false;break;}
+      arithmetic=true;
+    }
+    if(pure && arithmetic)moved.push_back(i);
+  }
+  if(moved.empty())return false;
+  V order;for(I i=0;i<count;++i) {
+    if(llvm::is_contained(moved,i))continue;
+    order.push_back(i);if(i==projection)order.insert(order.end(),moved.begin(),moved.end());
+  }
+  V remap(count);for(I i=0;i<count;++i)remap[order[i]]=i;
+  const I leader=remap[projection];
+  auto op=*nodes[projection].function.getOps<fc::tensor::ProjectionTaskOp>().begin();
+  mlir::NamedAttrList config(op.getConfig());
+  config.set("projection_vector_overlap",mlir::BoolAttr::get(&planner.context,true));
+  op->setAttr("config",config.getDictionary(&planner.context));
+  // Keep the mandatory FP8 iMEM boundary, after the whole concurrent group.
+  if(nodes[projection].function->hasAttr("ftlpu.imem_drain_after")) {
+    nodes[projection].function->removeAttr("ftlpu.imem_drain_after");
+    nodes[moved.back()].function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&planner.context));
+  }
+  const auto remapTensor=[&](Tensor &t){for(auto &r:t.refs)r.node=remap.at(r.node);};
+  std::vector<Node> reordered;reordered.reserve(count);
+  for(I old:order) {
+    auto &n=nodes[old];for(auto &a:n.inputs)remapTensor(a);for(auto &a:n.outputs)remapTensor(a);
+    for(I *id:{&n.parallel,&n.pointwiseGroup,&n.projectionPageFamily,&n.projectionSolvePeer,&n.projectionConvGroup})
+      if(*id>=0)*id=remap.at(*id);
+    if(old==projection || llvm::is_contained(moved,old)){n.projectionConvGroup=leader;n.projectionVectorMember=true;}
+    reordered.push_back(std::move(n));
+  }
+  for(auto &a:finals)remapTensor(a);nodes=std::move(reordered);return true;
+}
+
 // Delay terminal FP32 pointwise work until an independent later projection.
 // Plan the complete group before liveness and allocation; only exports may
 // consume a delayed value, so the stable move preserves every SSA dependency.
 void planProjectionVectorOverlap(Planner &planner, std::vector<Tensor> &finals) {
   auto enabled=planner.policies.getAs<mlir::BoolAttr>("ftlpu.projection_vector_overlap");
-  if(!enabled || !enabled.getValue())return;
+  auto consumer=planner.policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
+  const bool vectors=enabled && enabled.getValue(),consumers=consumer && consumer.getValue();
+  if(!vectors && !consumers)return;
   const auto &target=planner.target;
   const auto &hw=target.throughput();
   if(target.memory().hemispheres!=2 || hw.mxms_per_hemisphere!=1 || hw.mxm_rows!=32 ||
      hw.mxm_prefill_weight_streams!=1 || hw.mxm_weight_buffers!=2 ||
      !target.supports_mxm_weight_activation_overlap() || target.streams().streams_per_direction!=32)
     return;
+  if(consumers && planProjectionPageConsumerOverlap(planner,finals))return;
+  if(!vectors)return;
+  if(planExternalProjectionVectorOverlap(planner,finals))return;
   auto &nodes=planner.nodes;
   const I count=nodes.size();
   std::set<I> consumed, exported;

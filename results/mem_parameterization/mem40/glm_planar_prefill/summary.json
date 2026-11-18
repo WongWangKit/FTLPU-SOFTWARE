@@ -1,0 +1,699 @@
+{
+  "status": "passed",
+  "model": "zai-org/glm-4-9b",
+  "layer": 0,
+  "layer_type": "full_attention",
+  "scope": "complete seq32 decoder with partial RoPE, attention, FFN and new K/V; initial KV empty",
+  "synthetic_weights": false,
+  "checkpoint_provenance": {
+    "repo": "zai-org/glm-4-9b",
+    "revision": "8cd2b585357ba9e702647ac4e6fa4fafe5cc7bee",
+    "layer": 0,
+    "layer_prefix": "transformer.encoder.layers.0",
+    "source": "official_publisher_huggingface_repository",
+    "config_sha256": "7286156f4dac3fe67c8fbbfe7e69611a6f79c6c84ad27da3a64f91113577e027",
+    "embedding_token_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31
+    ],
+    "tensors": {
+      "transformer.embedding.word_embeddings.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          151552,
+          4096
+        ],
+        "downloaded_shape": [
+          32,
+          4096
+        ],
+        "range": [
+          2016,
+          264159
+        ],
+        "bytes": 262144,
+        "sha256": "fea5ff548949fbf55e5857ed1e5d81fa2fa75fb60ce2a15dbbd4819e98d0f9ba"
+      },
+      "transformer.encoder.layers.0.input_layernorm.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4096
+        ],
+        "downloaded_shape": [
+          4096
+        ],
+        "range": [
+          1241516000,
+          1241524191
+        ],
+        "bytes": 8192,
+        "sha256": "a7107bb061a719e1dc94d9ac16af82578beb60268066f2d8f523c5964dc7ece2"
+      },
+      "transformer.encoder.layers.0.mlp.dense_4h_to_h.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4096,
+          13696
+        ],
+        "downloaded_shape": [
+          4096,
+          13696
+        ],
+        "range": [
+          1241524192,
+          1353721823
+        ],
+        "bytes": 112197632,
+        "sha256": "8492da0a8742253e97d82e3f1babc1227c858f2da51026e828c7806ce4cf581f"
+      },
+      "transformer.encoder.layers.0.mlp.dense_h_to_4h.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          27392,
+          4096
+        ],
+        "downloaded_shape": [
+          27392,
+          4096
+        ],
+        "range": [
+          1353721824,
+          1578117087
+        ],
+        "bytes": 224395264,
+        "sha256": "e71d629877b4ddf3f1091b0f1a4122c70713fb5811592c1d4f3a28f2d6cd7fdb"
+      },
+      "transformer.encoder.layers.0.post_attention_layernorm.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4096
+        ],
+        "downloaded_shape": [
+          4096
+        ],
+        "range": [
+          1578117088,
+          1578125279
+        ],
+        "bytes": 8192,
+        "sha256": "c5837478b94d76ca2c92e8478b109604a04ef2673fbe7ca4160e61720504614a"
+      },
+      "transformer.encoder.layers.0.self_attention.dense.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4096,
+          4096
+        ],
+        "downloaded_shape": [
+          4096,
+          4096
+        ],
+        "range": [
+          1578125280,
+          1611679711
+        ],
+        "bytes": 33554432,
+        "sha256": "e07f17969760049f2a6ad3fe815a3414f4e4f371e095e163b25eec8cabf5cba4"
+      },
+      "transformer.encoder.layers.0.self_attention.query_key_value.bias": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4608
+        ],
+        "downloaded_shape": [
+          4608
+        ],
+        "range": [
+          1611679712,
+          1611688927
+        ],
+        "bytes": 9216,
+        "sha256": "8b4864dfece44d4cc747d34491a55b6faa76552ae1684196a24099404214cc40"
+      },
+      "transformer.encoder.layers.0.self_attention.query_key_value.weight": {
+        "file": "model-00001-of-00010.safetensors",
+        "dtype": "BF16",
+        "original_shape": [
+          4608,
+          4096
+        ],
+        "downloaded_shape": [
+          4608,
+          4096
+        ],
+        "range": [
+          1611688928,
+          1649437663
+        ],
+        "bytes": 37748736,
+        "sha256": "04f0c016e6212e359b89fe4e6ee0fc8cabf5a83b14165c0bdeb4e32c29dd52c6"
+      }
+    },
+    "subset_sha256": "b2a3cdd2d53e810800bb984a5909ec554ff74046924d6cbbe0540a3f4cb9452e"
+  },
+  "imported_metadata": {
+    "model": "glm4_9b",
+    "architecture": "ChatGLMModel",
+    "model_type": "chatglm",
+    "layer": 0,
+    "seq_len": 32,
+    "hidden_size": 4096,
+    "intermediate_size": 13696,
+    "query_heads": 32,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "query_width": 4096,
+    "kv_width": 256,
+    "rope_theta": 10000.0,
+    "rope_type": "default",
+    "rotary_dim": 64,
+    "uses_rope": true,
+    "rms_norm_eps": 1.5625e-07,
+    "residual_scale": 1.0,
+    "embedding_scale": 1.0,
+    "scales": {
+      "query": 0.004213828740157481,
+      "key": 0.005567175196850393,
+      "value": 0.00046521284448818896,
+      "output": 0.0005843996062992126,
+      "gate": 0.0036755659448818897,
+      "up": 0.00019319789616141733,
+      "down": 0.004921259842519685
+    },
+    "source_tensors": {
+      "query": "transformer.encoder.layers.0.self_attention.query_key_value.weight",
+      "key": "transformer.encoder.layers.0.self_attention.query_key_value.weight",
+      "value": "transformer.encoder.layers.0.self_attention.query_key_value.weight",
+      "output": "transformer.encoder.layers.0.self_attention.dense.weight",
+      "gate": "transformer.encoder.layers.0.mlp.dense_h_to_4h.weight",
+      "up": "transformer.encoder.layers.0.mlp.dense_h_to_4h.weight",
+      "down": "transformer.encoder.layers.0.mlp.dense_4h_to_h.weight"
+    },
+    "embedding_tensor": "transformer.embedding.word_embeddings.weight",
+    "attention_bias": true,
+    "attention_bias_operands": true,
+    "source_attention_bias": true,
+    "ignored_attention_bias": false,
+    "bias_roles": [
+      "key",
+      "query",
+      "value"
+    ],
+    "bias_operand_roles": [
+      "key",
+      "query",
+      "value"
+    ],
+    "qk_norm": false,
+    "qk_norm_roles": [],
+    "qk_norm_tensors": {},
+    "bias_tensors": {
+      "query": "transformer.encoder.layers.0.self_attention.query_key_value.bias",
+      "key": "transformer.encoder.layers.0.self_attention.query_key_value.bias",
+      "value": "transformer.encoder.layers.0.self_attention.query_key_value.bias"
+    },
+    "activation_element_type": "bf16",
+    "input_source": "embedding",
+    "checkpoint_provenance": {
+      "repo": "zai-org/glm-4-9b",
+      "revision": "8cd2b585357ba9e702647ac4e6fa4fafe5cc7bee",
+      "layer": 0,
+      "layer_prefix": "transformer.encoder.layers.0",
+      "source": "official_publisher_huggingface_repository",
+      "config_sha256": "7286156f4dac3fe67c8fbbfe7e69611a6f79c6c84ad27da3a64f91113577e027",
+      "embedding_token_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "tensors": {
+        "transformer.embedding.word_embeddings.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            151552,
+            4096
+          ],
+          "downloaded_shape": [
+            32,
+            4096
+          ],
+          "range": [
+            2016,
+            264159
+          ],
+          "bytes": 262144,
+          "sha256": "fea5ff548949fbf55e5857ed1e5d81fa2fa75fb60ce2a15dbbd4819e98d0f9ba"
+        },
+        "transformer.encoder.layers.0.input_layernorm.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4096
+          ],
+          "downloaded_shape": [
+            4096
+          ],
+          "range": [
+            1241516000,
+            1241524191
+          ],
+          "bytes": 8192,
+          "sha256": "a7107bb061a719e1dc94d9ac16af82578beb60268066f2d8f523c5964dc7ece2"
+        },
+        "transformer.encoder.layers.0.mlp.dense_4h_to_h.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4096,
+            13696
+          ],
+          "downloaded_shape": [
+            4096,
+            13696
+          ],
+          "range": [
+            1241524192,
+            1353721823
+          ],
+          "bytes": 112197632,
+          "sha256": "8492da0a8742253e97d82e3f1babc1227c858f2da51026e828c7806ce4cf581f"
+        },
+        "transformer.encoder.layers.0.mlp.dense_h_to_4h.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            27392,
+            4096
+          ],
+          "downloaded_shape": [
+            27392,
+            4096
+          ],
+          "range": [
+            1353721824,
+            1578117087
+          ],
+          "bytes": 224395264,
+          "sha256": "e71d629877b4ddf3f1091b0f1a4122c70713fb5811592c1d4f3a28f2d6cd7fdb"
+        },
+        "transformer.encoder.layers.0.post_attention_layernorm.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4096
+          ],
+          "downloaded_shape": [
+            4096
+          ],
+          "range": [
+            1578117088,
+            1578125279
+          ],
+          "bytes": 8192,
+          "sha256": "c5837478b94d76ca2c92e8478b109604a04ef2673fbe7ca4160e61720504614a"
+        },
+        "transformer.encoder.layers.0.self_attention.dense.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4096,
+            4096
+          ],
+          "downloaded_shape": [
+            4096,
+            4096
+          ],
+          "range": [
+            1578125280,
+            1611679711
+          ],
+          "bytes": 33554432,
+          "sha256": "e07f17969760049f2a6ad3fe815a3414f4e4f371e095e163b25eec8cabf5cba4"
+        },
+        "transformer.encoder.layers.0.self_attention.query_key_value.bias": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4608
+          ],
+          "downloaded_shape": [
+            4608
+          ],
+          "range": [
+            1611679712,
+            1611688927
+          ],
+          "bytes": 9216,
+          "sha256": "8b4864dfece44d4cc747d34491a55b6faa76552ae1684196a24099404214cc40"
+        },
+        "transformer.encoder.layers.0.self_attention.query_key_value.weight": {
+          "file": "model-00001-of-00010.safetensors",
+          "dtype": "BF16",
+          "original_shape": [
+            4608,
+            4096
+          ],
+          "downloaded_shape": [
+            4608,
+            4096
+          ],
+          "range": [
+            1611688928,
+            1649437663
+          ],
+          "bytes": 37748736,
+          "sha256": "04f0c016e6212e359b89fe4e6ee0fc8cabf5a83b14165c0bdeb4e32c29dd52c6"
+        }
+      },
+      "subset_sha256": "b2a3cdd2d53e810800bb984a5909ec554ff74046924d6cbbe0540a3f4cb9452e"
+    },
+    "checkpoint_kind": "official_layer_subset",
+    "qk_column_permutation": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127
+    ],
+    "source_rope_layout": "interleaved_pairs"
+  },
+  "input_shape": [
+    32,
+    4096
+  ],
+  "output_shapes": [
+    [
+      32,
+      4096
+    ],
+    [
+      32,
+      256
+    ],
+    [
+      32,
+      256
+    ]
+  ],
+  "input_source": "existing official checkpoint importer input.bf16.bin",
+  "precision": "Existing symmetric per-tensor W8; BF16 activation/bias/scale/RoPE coefficients/output; FP32 accumulation; bias BF16 before partial RoPE",
+  "pass_limits": {
+    "reference": "unchanged official GLM W8A16 oracle",
+    "hidden_relative_l2": 0.05,
+    "new_kv_relative_l2": 0.03,
+    "source": "glm4_decode_test.py"
+  },
+  "imported_file_sha256": {
+    "down.i8.bin": "a816e5ae7a2ccc4188cb9d895eb032881b40a18548515a1dcb20e848626c5a57",
+    "gate.i8.bin": "9ea9f22e6b3f05839e87b18ee0f178a6a956251e96ac83dd99830daf9ca1d0eb",
+    "golden.attention.bf16.bin": "788c2d662b1387a768aea6f2bea3a6d082c696615ae9d843e1374b2704fcd92f",
+    "golden.bf16.bin": "145db09518308700aca112dd48e7252cb0ca587c1ace22951a01b576b1669078",
+    "golden.context.bf16.bin": "0dca490940c76bbda89a1bcf1f784a67179c7a54e926cbe306f8cec203341252",
+    "golden.down.bf16.bin": "5494fb4376c0c4f2538926baee20a9f1a7c8f30223eaa5a6e096e03d85d232bf",
+    "golden.key.bf16.bin": "a2950f35d018f7c21cc71c584537f9c8ec597a74272493a2d643c14d82d747cd",
+    "golden.norm0.bf16.bin": "72adfd6cd585446123bb512a14f73dc678215c62ed3b152f113d96cffab611ca",
+    "golden.norm1.bf16.bin": "55000821368763206e3dcd7c518277a38f0425c2dca4005145239d2d66c2e07d",
+    "golden.probability.bf16.bin": "1fd2043af176fc0cb9c7f463ddccf1c274a30aa832aa7b1f4356116438f91cd7",
+    "golden.query.bf16.bin": "14772f877f8af924c4695febeebdde9cf95f843a561c912480640fe277c6a458",
+    "golden.residual0.bf16.bin": "a1f1924896a3c138d3ba3291910b96afdec7691084416d881a77e0d3aa1f9073",
+    "golden.scores.bf16.bin": "32ec6937ff6603988ae4782b312bab05a129e80c68525868d51cf3b7c297c0a1",
+    "golden.swiglu.bf16.bin": "cf1890953c0f3e128f4bcdb0aa40a51ab0cd69dda52b4b07781bf5d91ae22d1a",
+    "golden.value.bf16.bin": "c3b928a3f20ef4ea991ea816f623fa29acc918d4c444805cafb2094fe0f851fb",
+    "input.bf16.bin": "fea5ff548949fbf55e5857ed1e5d81fa2fa75fb60ce2a15dbbd4819e98d0f9ba",
+    "input_layernorm.bf16.bin": "a7107bb061a719e1dc94d9ac16af82578beb60268066f2d8f523c5964dc7ece2",
+    "key.i8.bin": "ae43ed49e347d420f3c6085e60570e01b0bf262a6b583b796d97dfb4585a1624",
+    "key_bias.bf16.bin": "54f815018306fe8b5e02ed8a3a4073c0e7f0c8a0d685f97a93132d563a92ad5a",
+    "metadata.json": "08f0a8a89a2993cf0dc5d9ac601c09123799715e9f8d80d1ca5f62c1e5fb2d11",
+    "output.i8.bin": "5855c7b3a1fb2f9ac7abcfd9682948dfeb5510f08ea6756613b36bba3d653229",
+    "post_attention_layernorm.bf16.bin": "c5837478b94d76ca2c92e8478b109604a04ef2673fbe7ca4160e61720504614a",
+    "quant_scales.f32.bin": "cb762fa221dd971396e9c459af8341fe50d1b8166126f02a69a676e5afbcbf0e",
+    "query.i8.bin": "c75c0b69ae97db3c4b289743e876689f817ead89dc6b131731e03fbd3d3e01f3",
+    "query_bias.bf16.bin": "0ff65c898be3d6d9f8f92b50121395409824c5fe7b469b177a9a58d56e393b13",
+    "token_ids.i64.bin": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780",
+    "up.i8.bin": "364d3334b47251b84d723007dfcacf58ce388a020ed3f718be18408fb074389e",
+    "value.i8.bin": "c49fdc142a9c34a9db73554288327c7765aa1943e1d5626b97e5398279083dee",
+    "value_bias.bf16.bin": "52b8f5e1e696708666fe917f7224f98bb4e169d7af7ffb130d416c20f41a9c94"
+  },
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\glm4_planar_decoder_layer_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem40_v93",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem40.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\glm_planar_prefill",
+    "--checkpoint",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\models\\official_dense\\glm4_9b",
+    "--imported",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\tmp\\model_tests\\glm4_9b\\golden"
+  ],
+  "target_sha256": "ff2093ad2cc9547b101632a7af22d76ff781f42a446f266ab285e245725d88ec",
+  "kernel_sha256": "be56f9d7a17daf30ce464348d2b9fa8016ff9487ee4ab2c5efd678c3f8c2dffe",
+  "executable_sha256": {
+    "ftlpu-compile": "0ee0e077ac71ac28a4f181c8a05629474c443446f55d85780959fa47907e18be",
+    "compiled_stage_file_runner": "b60b6a193ca9431dd4678aef12556c892a75c738a793d2c6c1946e0d5b057ce8"
+  },
+  "build_dir": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem40_v93",
+  "ordinary_planar_only": true,
+  "metrics": [
+    {
+      "output": "hidden",
+      "finite": true,
+      "max_abs": 0.00390625,
+      "mean_abs": 4.040533690385928e-05,
+      "relative_l2": 0.009055079843732137,
+      "cosine": 0.999959002778516
+    },
+    {
+      "output": "key_cache",
+      "finite": true,
+      "max_abs": 0.125,
+      "mean_abs": 0.0006291810423135757,
+      "relative_l2": 0.0008712052744475111,
+      "cosine": 0.9999996205455908
+    },
+    {
+      "output": "value_cache",
+      "finite": true,
+      "max_abs": 0.00048828125,
+      "mean_abs": 1.044097007252276e-05,
+      "relative_l2": 0.0017862115679789133,
+      "cosine": 0.999998405056169
+    }
+  ],
+  "execution_stats": {
+    "cycles": 3481880,
+    "outputs": 3,
+    "execution_epochs": 179,
+    "weight_page_prefetches": 178,
+    "weight_page_prefetch_bytes": 203948032,
+    "weight_page_runtime_wait_cycles": 111488,
+    "imem_reload_cycles": 201013,
+    "imem_reload_count": 1,
+    "synchronized_writes": 6373376,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "timing": {
+    "trace_end_exclusive": 3890162,
+    "invocation_cycles": 3794381,
+    "cold_cycles_through_compute": 3867518,
+    "initial_ingress_cycles": 73137,
+    "diagnostic_readback_cycles": 22644
+  },
+  "program_sha256": "936365fb84a1d173bf13b8e261b9a8c6f34554de36fa4dd160b3a7d28de6e37d"
+}

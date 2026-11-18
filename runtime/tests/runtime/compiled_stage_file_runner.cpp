@@ -208,6 +208,8 @@ try {
                   << " weight_page_prefetches=" << stats.weight_page_prefetches
                   << " weight_page_prefetch_bytes=" << stats.weight_page_prefetch_bytes
                   << " weight_page_runtime_wait_cycles=" << stats.weight_page_runtime_wait_cycles
+                  << " imem_reload_cycles=" << stats.imem_reload_cycles
+                  << " imem_reload_count=" << stats.imem_reload_count
                   << " synchronized_writes=" << stats.weight_page_synchronized_writes
                   << " host_operations=" << stats.host_operations << '\n';
         return 0;

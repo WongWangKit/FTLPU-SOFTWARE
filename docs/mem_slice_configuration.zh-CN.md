@@ -1,6 +1,77 @@
 # MEM slice 参数化与验收
 
-**2026-11-16 补充：24 slices 已完成真实 CModel 的 5 个数值入口（GLM QKV、dense/Flash core，DeepSeek mHC、Norm、SWA）；完整 Qwen 层和 GLM 完整 decoder 仍受布局/状态容量限制。** 最低完整声明范围配置仍为每半球 28 slices。最终 v47 与本轮实际执行的 8 个子图程序及 257 个输入绑定完全一致；28/32 各 10/10 编译回归通过。详见 [24-slice 进展与剩余问题](mem24_progress.zh-CN.md)。
+> 2026-11-18：三模型七档 prefill/decode 验收 **84/84 通过**，范围为每半球
+> 20/24/28/32/36/40/44 slices，不包含 Qwen2.5。每档 6 项 prefill、6 项 decode，
+> 均完成最终 v93 编译器验证和匹配物理 CModel 的数值验收；没有放宽硬件或数值阈值。
+> 下文旧版结果仅为历史记录。最新实际回执、数值及运行产物汇总见
+> [七档验收表](../results/mem_parameterization/three_model_20_44/acceptance.md)。
+
+本轮 Qwen3.5 覆盖官方 layer0 linear 和 layer3 full-attention 完整 decoder 层；
+GLM4 覆盖官方 layer0 完整 decoder 层。DeepSeek 覆盖官方 mHC、attention
+input/Norm/QKV，以及连接的 QKV/Norm/RoPE/SWA 子图，尚不包括完整 MoE decoder。
+Prefill 为 seq32；状态型 decode 从**同一物理配置实际 prefill 输出**读取非零
+recurrent/Conv 或 KV 历史，再执行一个 token。除 hidden 外还检查更新后的状态、
+新增 KV，以及应保持不变的历史 KV/Conv 部分。mHC 和输入归一化为无状态的单 token 测试。
+
+新增单项入口为 `Q35-L-D`、`Q35-F-D`、`GLM-D`、`DS-MHC-D`、`DS-NORM-D`、
+`DS-SWA-D`，例如：
+
+```powershell
+python tools/run_mem_configuration_tests.py --slices 20 --toolchain results/mem_parameterization/toolchain_mem20_v93 --target-config results/mem_parameterization/generated_config/ftlpu-lpu32-mem20.json --case Q35-L-D
+python tools/collect_three_model_mem_acceptance.py
+```
+
+先完成相应配置的 prefill，再运行状态型 decode。固定输出位于
+`results/mem_parameterization/mem<N>/`，数值 summary、实际 runtime pipeline 和
+`runtime_icu_programs/index.csv` 均保留在对应测试目录。矩阵工具
+`tools/run_three_model_mem_matrix.py` 支持按阶段、配置及用例筛选；`--resume`
+只保留目标配置、可执行文件哈希及实际产物检查均通过的已完成格子。
+并发阶段应使用不同的 `--report-dir`，禁止两个进程同时覆盖同一个测试目录。
+单项入口对输出目录持有进程级文件锁；并发的相同调用等待后，只有目标配置、
+可执行文件、程序、实际产物和历史状态均一致才复用刚完成的通过回执。
+`--prefill-matrix` 会等待同配置 prefill 的通过回执；`collect_three_model_mem_acceptance.py --seal`
+只允许在 84 项全部通过后生成最终产物哈希，未完成时会明确拒绝。
+上游矩阵尚未创建对应配置或用例条目时继续等待，不将缺失条目误判为测试失败。
+
+矩阵使用 `results/mem_parameterization/toolchain_mem<N>_<version>/` 保存独立工具链。
+编译器构建在 `build-ftlpu-r-direct/compiler/`、各配置 runtime 构建在
+`build-ftlpu-mem<N>/runtime/` 时，可用 `tools/freeze_mem_compiler_tools.py --version <version>`
+冻结编译器和两仓库源码证据，再用 `tools/freeze_mem_runtime_tools.py --version <version> --slices <N>`
+组合对应物理 runtime。工具拒绝覆盖哈希不同的同名冻结可执行文件；代码变化后使用新版本名。
+
+统一最终版本的矩阵入口：
+
+```powershell
+python tools/finalize_three_model_mem_matrix.py --version v93 --jobs 3
+python tools/collect_three_model_mem_acceptance.py --seal
+```
+
+它重新验证旧数值回执：目标配置与物理 runner 必须一致，新编译器产生的程序和
+全部 packed inputs 必须逐字节相同，才能保留旧运行证据；不相同则重新数值执行。
+等价编译在独立目录内进行，不覆盖原测试的布局与输入。
+需要换版本时，在 `results/mem_parameterization/three_model_20_44/final/STOP`
+创建文件，等待当前格子完成及调度器退出，再移除该文件并启动新版本。
+不要通过强杀 Windows 调度父进程尝试保留其子进程：Job 清理可能同时终止数值测试。
+
+本轮已修复 FFN Down 的短 token 尾块越界写：输出按实际 token 数分配，MEM
+Write 必须只写有效行，不能无条件写满 32 行。旧版的 1-token 回归曾出现
+`[0,1)` 分配对应 `[0,32)` 写入，并在 28 slices 覆盖仍存活的 K RoPE 输出。
+修复版边界回归覆盖 1/32 tokens，且 28-slice 完整 full-attention decode 已通过
+新增 KV 与历史 KV 检查；最终全部七档的 prefill/decode 也均已通过。
+边界回归结果见 `tmp/mem_parameterization/ffn_bounds_v93/summary.json`，旧版
+复现记录见 `tmp/mem_parameterization/ffn_bounds_v92.log`。
+
+本轮最小已验证配置为每半球 20 slices（每组 4 slices）。这是上述 seq32、
+past32/current1 和声明层/子图范围内的结论，不代表任意序列长度或完整 MoE 模型。
+配套 CModel 至少需要 `36aacdc`（drained iMEM continuation reloads）；请同步更新
+两个仓库。通用编译器沿用标准 LPU32 构建配置，各目标 CModel/runtime 则分别按
+对应物理 MEM 配置构建，不能将编译器构建规格和每项测试的物理目标混为一谈。
+七档配置仅改变 slice 数及其派生物理路由、C2C 端点位置，审计见
+`results/mem_parameterization/three_model_20_44/configuration_audit.json`。
+
+> 2026-11-16 最新小配置更新（v58）：24 slices/半球已通过官方 Qwen3.5-0.8B linear 完整单层 seq32 数值验收，三份输出与 28-slice 基线逐字节一致；总时延为 4.377610 ms，对比 28 slices 的 2.915288 ms。20/24/28 slices 分别为 4/10、6/10、10/10 编译通过，覆盖全部既定范围的最低配置仍为每半球 28 slices。见 [24 slices 及以下探测](mem_below24_exploration.zh-CN.md)。下文历史版本结论保留原验收范围。
+
+**历史 v47 验收（2026-11-16）：24 slices 当时完成真实 CModel 的 5 个数值入口（GLM QKV、dense/Flash core，DeepSeek mHC、Norm、SWA）；完整 Qwen 层和 GLM 完整 decoder 当时仍受布局/状态容量限制。** 最低完整声明范围配置为每半球 28 slices。v47 与当轮实际执行的 8 个子图程序及 257 个输入绑定完全一致；28/32 各 10/10 编译回归通过。详见 [24-slice 进展与剩余问题](mem24_progress.zh-CN.md)。
 
 **2026-11-16：资源分配主路径已统一到公共 C++ 分配器（v43）。** 28/32/48 各 10/10 编译通过；28/32 的 Qwen2.5 prefill 重新数值运行通过，其余入口通过程序、输入、target 和 runtime 精确等价复核保留原数值结论。范围与证据见 [统一 MEM 资源分配](unified_memory_resources.zh-CN.md)；最小已验证配置仍为每半球 28 slices。
 

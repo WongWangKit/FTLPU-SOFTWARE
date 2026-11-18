@@ -119,7 +119,7 @@ try {
     identified.target_name = "compute_reload_identity_fixture";
     identified.target_abi ^= 1;
     const auto planned = plan_compute_imem_segments(identified);
-    require(planned.size() == 2, "common compute reload must validate both segments");
+    require(planned.size() == 1, "coalesced NOP waits should fit a single validated image");
     for (const auto& part : planned) {
         require(part.target_name == identified.target_name && part.target_abi == identified.target_abi,
             "compute segment export must preserve target identity");
@@ -143,7 +143,7 @@ try {
     runtime.load(common);runtime.run_cycles(1100);
     require(system->icu().vxm_iq(0).issued_count()==1,"first compute segment did not issue");
     runtime.run_cycles(1100);
-    require(system->icu().vxm_iq(0).issued_count()==1 && system->icu().vxm_iq(1).issued_count()==2,
+    require(system->icu().vxm_iq(0).issued_count()==2 && system->icu().vxm_iq(1).issued_count()==2,
         "compute reload lost its issue or reset the independent tail queue");
     require(system->icu().mem_iq(0).issued_count()==2,
         "compute reload reset or repeated the independent MEM program");

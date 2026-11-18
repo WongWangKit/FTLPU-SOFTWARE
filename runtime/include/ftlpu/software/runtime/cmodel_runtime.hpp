@@ -112,6 +112,8 @@ public:
     {
         return instruction_prefill_cycles_;
     }
+    std::size_t imem_reload_cycles() const noexcept { return imem_reload_cycles_; }
+    std::size_t imem_reload_count() const noexcept { return imem_reload_count_; }
     void dispatch_icu_cycles(std::size_t cycles, std::ostream* log = nullptr);
     void run_cycles(std::size_t cycles, std::ostream* log = nullptr);
     IcuFrontendStatistics icu_frontend_statistics() const noexcept;
@@ -133,6 +135,9 @@ private:
     std::vector<BinaryProgram> compute_imem_segments_{};
     std::vector<std::pair<QueueKind, std::size_t>> compute_imem_queues_{};
     std::size_t compute_imem_segment_{0}, compute_imem_boundary_{0};
+    bool compute_imem_reloading_{false};
+    std::optional<std::size_t> compute_imem_reload_begin_{};
+    std::size_t imem_reload_cycles_{0}, imem_reload_count_{0}, imem_reload_bytes_{0};
     void advance_queue_releases();
     void sample_queue_progress();
     std::vector<QueueExecutionProgress> queue_progress_{};

@@ -498,14 +498,14 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     std::size_t preparedBoundary=0;
     auto initialQueues=program.queues;
     if (!imem.fits()) {
-        // Reload only overflowing compute queues. MEM, MXM and transport
-        // keep their original programs and global common-barrier timeline.
+        // Reload overflowing compute queues at compiler drains. Transport
+        // and global common-barrier state stay resident across all segments.
         const bool supported=!timed && program.common_barrier_protocol &&
             std::all_of(imem.queues.begin(),imem.queues.end(),[](const auto& q) {
                 return !q.deployment_overflow() ||
                     (q.physical_overflow()
                      && !q.macro_context_overflow() &&
-                     (q.kind==QueueKind::Vxm || q.kind==QueueKind::SxmTranspose || q.kind==QueueKind::SxmPermute));
+                     q.kind<=QueueKind::SxmPermute);
             });
         if (supported) {
             for(const auto& q:imem.queues)if(q.physical_overflow())
@@ -588,6 +588,8 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     queue_releases_=std::move(prepared.queue_releases_);
     compute_imem_segments_=std::move(preparedSegments);compute_imem_queues_=std::move(preparedQueues);
     compute_imem_segment_=0;compute_imem_boundary_=preparedBoundary;
+    compute_imem_reloading_=false;compute_imem_reload_begin_.reset();
+    imem_reload_cycles_=imem_reload_count_=imem_reload_bytes_=0;
     for (std::size_t tile=0;tile<VxmSlice::kTileCount;++tile)
         for (std::size_t lane=0;lane<hw::kLanesPerTile;++lane)
             system_.vxm_unit().superlane(tile).lane(lane).set_statistics_timeline_retention(false);
@@ -674,7 +676,11 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     task_loaded_=true;direct_done_cycle_.reset();
     if(!timed) {
         system_.icu().set_program_loading(false);
-        if(c2c_system_) c2c_system_->program_loader().begin_direct_program(system_.cycle(),newGeneration);
+        if(c2c_system_) {
+            auto& loader=c2c_system_->program_loader();
+            loader.begin_direct_program(system_.cycle(),newGeneration);
+            loader.set_continuation_pending(compute_imem_segments_.size()>1);
+        }
     }
     uploaded_inputs_.clear();
     system_.icu().set_program_issue_enabled(!timed);
@@ -2355,16 +2361,83 @@ void CModelRuntime::notify_common_page_commit(std::uint64_t generation, std::uin
 
 void CModelRuntime::reload_drained_compute_imem()
 {
+    auto& icu=system_.icu();
+    if(compute_imem_reloading_) {
+        const auto& loader=c2c_system_->program_loader();
+        if(!loader.started())return;
+        const auto& stats=loader.statistics();
+        const auto begin=*compute_imem_reload_begin_;
+        const auto end=*stats.program_start;
+        imem_reload_cycles_+=end-begin;
+        ++imem_reload_count_;
+        imem_reload_bytes_+=stats.effective_bytes;
+        if(stats.frontend_ready && stats.all_images_committed)
+            instruction_prefill_cycles_+=*stats.frontend_ready-*stats.all_images_committed;
+        if(execution_trace_enabled_)
+            execution_trace_.record_interval(begin-loaded_physical_cycle_,end-loaded_physical_cycle_,
+                "ICU.Reload","segment="+std::to_string(compute_imem_segment_)
+                +" bytes="+std::to_string(stats.effective_bytes));
+        compute_imem_reloading_=false;compute_imem_reload_begin_.reset();
+        return;
+    }
     if(compute_imem_segments_.empty() || compute_imem_segment_+1>=compute_imem_segments_.size()
         || executed_cycles_!=compute_imem_boundary_)return;
-    if(!system_.vxm_unit().idle())
-        throw std::runtime_error("compiler iMEM drain reached while VXM is active");
-    auto& icu=system_.icu();
+    if(c2c_system_) {
+        // The static cut must include all compute consumers, not only their
+        // producers. Draining a pending result while its future MEM write is
+        // paused would discard the SR value and silently change numerics.
+        if(!compute_imem_reload_begin_ && !system_.common_compute_resources_drained())
+            throw std::runtime_error("compiler iMEM drain reached with pending FU/SR compute data");
+        if(!compute_imem_reload_begin_)compute_imem_reload_begin_=system_.cycle();
+        icu.set_program_issue_enabled(false);
+        // Compute is drained; finish page DMA on the physical clock.
+        if(!system_.program_resources_drained() || !c2c_system_->ddr4().drained())return;
+        const auto& part=compute_imem_segments_[compute_imem_segment_+1];
+        constexpr std::uint64_t imageBase=0x2'0000'0000;
+        auto images=prepare_program_images(part.queues,imageBase,loaded_mxms_per_hemisphere_);
+        for(const auto& [kind,index]:compute_imem_queues_) {
+            const auto physical=(kind==QueueKind::MxmLoad || kind==QueueKind::MxmCompute || kind==QueueKind::MxmDequant)
+                ? (index/loaded_mxms_per_hemisphere_)*hw::kMxmsPerHemisphere+index%loaded_mxms_per_hemisphere_ : index;
+            if(std::ranges::none_of(images,[&](const auto& image){
+                return image.descriptor.kind==static_cast<IcuMacroQueueKind>(kind) && image.descriptor.queue_index==physical;
+            })) {
+                // Empty segments still retire the old queue image.
+                ProgramImage empty{};empty.kind=static_cast<IcuMacroQueueKind>(kind);empty.queue_index=physical;
+                empty.mode=ftlpu::IcuQueueMode::Native;
+                icu.visit_program_queue(empty.kind,physical,false,[&](auto& q){
+                    using Q=std::decay_t<decltype(q)>;empty.physical_word_bytes=Q::instruction_bits/8;
+                });
+                images.push_back({empty,{}});
+            }
+        }
+        std::vector<ProgramImage> descriptors;
+        for(auto& image:images) {
+            image.descriptor.generation=execution_generation_;
+            for(std::size_t offset=0;offset<image.bytes.size();offset+=hw::kPhysicalVectorBytes) {
+                C2cVector vector{};
+                for(std::size_t b=0;b<hw::kPhysicalVectorBytes && offset+b<image.bytes.size();++b)
+                    vector.payload[b/hw::kLanesPerTile][b%hw::kLanesPerTile]=image.bytes[offset+b];
+                c2c_system_->ddr4().initialize_vector(image.descriptor.source_address+offset,vector);
+            }
+            descriptors.push_back(image.descriptor);
+        }
+        auto& loader=c2c_system_->program_loader();
+        loader.submit(std::move(descriptors),system_.cycle(),true);
+        loader.set_dependencies_ready(true);loader.start();
+        compute_imem_reloading_=true;
+        ++compute_imem_segment_;compute_imem_boundary_+=part.max_cycle;
+        loader.set_continuation_pending(compute_imem_segment_+1<compute_imem_segments_.size());
+        return;
+    }
+    if(!system_.common_compute_resources_drained())
+        throw std::runtime_error("compiler iMEM drain reached while compute resources are active");
     const auto reset=[](auto& queue) {
         if(!queue.done())throw std::runtime_error("compiler iMEM drain reached with unfinished ICU instructions");
         queue.reset();
     };
     for(const auto& [kind,index]:compute_imem_queues_) {
+        if(kind<=QueueKind::MxmDequant)
+            throw std::runtime_error("MEM/MXM iMEM reload requires the modeled DDR program loader");
         if(kind==QueueKind::Vxm)reset(icu.vxm_iq(index));
         else if(kind==QueueKind::SxmTranspose)reset(icu.sxm_transpose_iq(static_cast<Hemisphere>(index)));
         else if(kind==QueueKind::SxmPermute)reset(icu.sxm_permute_iq(static_cast<Hemisphere>(index)));
@@ -2593,6 +2666,8 @@ void CModelRuntime::print_icu_frontend_performance(std::ostream& os) const
        << statistics.macro_max_context_active_lifetime_cycles
        << " instruction_prefill_cycles="
        << instruction_prefill_cycles_ << '\n';
+    os << "runtime perf resource=ICU.reload count=" << imem_reload_count_
+       << " cycles=" << imem_reload_cycles_ << " bytes=" << imem_reload_bytes_ << '\n';
 
     for (const auto& queue : icu_macro_queue_frontend_statistics()) {
         const auto& decoder = queue.decoder;

@@ -248,10 +248,12 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs) {
   const I block=std::min<I>(d,target.memory().words_per_bank/32*32);
   std::vector<Tensor> tiles;
   for(I token=0;token<tokens;token+=32) {
-    std::vector<Tensor> streams;
-    for(I output=0;output<h;++output) {
-      std::vector<Tensor> pieces;
-      for(I first=0;first<d;first+=block) {
+    std::vector<std::vector<Tensor>> pieces(h);
+    // Prepare each immutable sublayer block once for all output streams.
+    // Keep the block loop outermost so its lifetime does not grow with D.
+    for(I first=0;first<d;first+=block) {
+      Tensor sublayer;
+      for(I output=0;output<h;++output) {
         const I width=std::min(block,d-first);
         const auto prefix=name+".t"+std::to_string(token)+".h"+std::to_string(output)+".d"+std::to_string(first);
         Tensor sum;
@@ -261,12 +263,13 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs) {
           sum=stream?mhcScaleAdd(prefix+".weighted_add"+std::to_string(stream),x,c,sum):
               mhcAlu(prefix+".residual_mul0",x,c,"multiply");
         }
-        auto x=mhcTokenBlock(prefix+".sublayer",inputs[0],token,first,width);
-        auto result=mhcScaleAdd(prefix+".result",x,mhcCoefficient(inputs[2],token,output,h),sum,"bf16");
-        pieces.push_back(deltaTranspose(result));mhcDrain();
+        if(output==0)sublayer=mhcTokenBlock(prefix+".sublayer",inputs[0],token,first,width);
+        auto result=mhcScaleAdd(prefix+".result",sublayer,mhcCoefficient(inputs[2],token,output,h),sum,"bf16");
+        pieces[output].push_back(deltaTranspose(result));mhcDrain();
       }
-      streams.push_back(concat(pieces,1));
     }
+    std::vector<Tensor> streams;
+    for(auto &stream:pieces)streams.push_back(concat(stream,1));
     tiles.push_back(concat(streams,1));
   }
   auto result=concat(tiles);result.shape=residual.shape;return result;

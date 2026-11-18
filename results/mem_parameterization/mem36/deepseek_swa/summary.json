@@ -1,0 +1,5750 @@
+{
+  "status": "passed",
+  "scope": "attention RMSNorm, Q_A/KV projections and Q_A/KV RMSNorm, Q_B and Q/KV partial RoPE, causal SWA core with sink only; hc_pre fixture",
+  "batch": 1,
+  "sequence": 32,
+  "input_shape": [
+    32,
+    5120
+  ],
+  "outputs": {
+    "attention_rmsnorm": [
+      32,
+      5120
+    ],
+    "q_a": [
+      32,
+      1280
+    ],
+    "kv_raw": [
+      32,
+      512
+    ],
+    "q_norm": [
+      32,
+      1280
+    ],
+    "kv_norm": [
+      32,
+      512
+    ],
+    "q_b": [
+      32,
+      32768
+    ],
+    "q_rope_out": [
+      32,
+      32768
+    ],
+    "kv_rope_out": [
+      32,
+      512
+    ],
+    "swa_context": [
+      32,
+      32768
+    ]
+  },
+  "final_output_only": false,
+  "diagnostic_outputs": [
+    "attention_rmsnorm",
+    "q_a",
+    "kv_raw",
+    "q_norm",
+    "kv_norm",
+    "q_b",
+    "q_rope_out",
+    "kv_rope_out"
+  ],
+  "persistent_state": null,
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "raw_macro": true,
+  "rope_tile_overlap": true,
+  "allow_layout_copies": false,
+  "precision": "BF16 X/gamma/normalized/output; original E4M3FN weights + E8M0 block32 scales dequantized to BF16 at MXM IW; FP32 RMSNorm and ordered K32 projection accumulation",
+  "epsilon": 1e-20,
+  "limits": {
+    "relative_l2": 0.01,
+    "cosine": 0.9999,
+    "projection_local_bf16_bit_mismatches": 0,
+    "rope_local_relative_l2": 0.001,
+    "rope_prefix_bit_mismatches": 0,
+    "swa_local_relative_l2": 0.01
+  },
+  "input_sha256": "0d23bce21079ba3c228e79452e200eccda83f752869a03cef8c4fb007a359e3b",
+  "weight_sha256": {
+    "q_norm": "7919a604ea3c9620bc341898a407cc2771610c257cabb9d835784256613dbf4f",
+    "kv_norm": "0cba279e2e82c994906aa0c17a8869218a2d86e160cc6f9d24a7b149f95a3c56",
+    "wq_a_scale": "4909da08f5d035d4e6261164db2a759faad63571dee44255243cf7037b19e864",
+    "wq_a": "a729c0867367336208eceea20a1972eab655e2a143f7299e5c69dd0e1aac984b",
+    "wq_b_scale": "9fc430d280a320b100efdb10fb19f45dff67adb54ad581c956dc048697749f2e",
+    "wq_b": "40f6f20ff7886deb63bc02fcae30c396cbe1719330958d5511546ac0df8a7dbe",
+    "wkv_scale": "7f971f72951f79bd44682bf27310fc02a4ae1d73cdec9d53f1c7140b0f09819b",
+    "wkv": "b0e1eb835f7cca73a56fad836cb23728836ee5ad26a365af34723378dba7fb81"
+  },
+  "gamma_sha256": "8da5f030521de75302cf72788d716244e2a48fb5901b8fb5d97c24fe3dc3946f",
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\deepseek_v41_attention_input_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem36_v93",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem36.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem36\\deepseek_swa",
+    "--package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_qkv_prefill",
+    "--norm-package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_attention_rmsnorm",
+    "--model-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_assessment\\official_config.json",
+    "--with-swa-core",
+    "--swa-package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_swa_prefill",
+    "--rope-tile-overlap"
+  ],
+  "rope": {
+    "heads_q": 64,
+    "heads_kv": 1,
+    "head_dim": 512,
+    "rotary_dim": 64,
+    "rotary_offset": 448,
+    "theta": 10000,
+    "positions": [
+      0,
+      31
+    ],
+    "yarn": false
+  },
+  "swa": {
+    "query_heads": 64,
+    "kv_heads": 1,
+    "head_dim": 512,
+    "window": 128,
+    "query_position": 0,
+    "sink_sha256": "8261d2b0e189178150491aa63c397ce052114c4ef144a8f1cd5642b06598a532",
+    "cache_writeback": false,
+    "inverse_rope": false,
+    "output_projection": false
+  },
+  "pipeline_structure": {
+    "status": "passed",
+    "enabled": true,
+    "groups": 9,
+    "overlapped_output_tiles": 32,
+    "inter_tile_gap_cycles": 1560
+  },
+  "rotary_schedule": {
+    "groups": [
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 826509,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads0",
+        "native_planar_rotary": true,
+        "node": 31,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 825594,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 825626,
+            "output_ready": 825860,
+            "output_sxm": 825787,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 825771,
+            "vxm_start": 825707
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 825658,
+            "output_ready": 825924,
+            "output_sxm": 825851,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 825835,
+            "vxm_start": 825771
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 825819,
+            "output_ready": 826053,
+            "output_sxm": 825980,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 825964,
+            "vxm_start": 825900
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 825883,
+            "output_ready": 826117,
+            "output_sxm": 826044,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 826028,
+            "vxm_start": 825964
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826012,
+            "output_ready": 826246,
+            "output_sxm": 826173,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 826157,
+            "vxm_start": 826093
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826076,
+            "output_ready": 826310,
+            "output_sxm": 826237,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 826221,
+            "vxm_start": 826157
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826205,
+            "output_ready": 826445,
+            "output_sxm": 826366,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 826350,
+            "vxm_start": 826286
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826269,
+            "output_ready": 826509,
+            "output_sxm": 826430,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 826414,
+            "vxm_start": 826350
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 827424,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads8",
+        "native_planar_rotary": true,
+        "node": 32,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 826509,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 826541,
+            "output_ready": 826781,
+            "output_sxm": 826702,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 826686,
+            "vxm_start": 826622
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826573,
+            "output_ready": 826845,
+            "output_sxm": 826766,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 826750,
+            "vxm_start": 826686
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826734,
+            "output_ready": 826974,
+            "output_sxm": 826895,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 826879,
+            "vxm_start": 826815
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826798,
+            "output_ready": 827038,
+            "output_sxm": 826959,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 826943,
+            "vxm_start": 826879
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826927,
+            "output_ready": 827167,
+            "output_sxm": 827088,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 827072,
+            "vxm_start": 827008
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826991,
+            "output_ready": 827231,
+            "output_sxm": 827152,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 827136,
+            "vxm_start": 827072
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827120,
+            "output_ready": 827360,
+            "output_sxm": 827281,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 827265,
+            "vxm_start": 827201
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827184,
+            "output_ready": 827424,
+            "output_sxm": 827345,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 827329,
+            "vxm_start": 827265
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 828339,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads16",
+        "native_planar_rotary": true,
+        "node": 33,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 827424,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 827456,
+            "output_ready": 827690,
+            "output_sxm": 827617,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 827601,
+            "vxm_start": 827537
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827488,
+            "output_ready": 827754,
+            "output_sxm": 827681,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 827665,
+            "vxm_start": 827601
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827649,
+            "output_ready": 827883,
+            "output_sxm": 827810,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 827794,
+            "vxm_start": 827730
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827713,
+            "output_ready": 827947,
+            "output_sxm": 827874,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 827858,
+            "vxm_start": 827794
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827842,
+            "output_ready": 828076,
+            "output_sxm": 828003,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 827987,
+            "vxm_start": 827923
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827906,
+            "output_ready": 828146,
+            "output_sxm": 828067,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 828051,
+            "vxm_start": 827987
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828035,
+            "output_ready": 828275,
+            "output_sxm": 828196,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 828180,
+            "vxm_start": 828116
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828099,
+            "output_ready": 828339,
+            "output_sxm": 828260,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 828244,
+            "vxm_start": 828180
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 829254,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads24",
+        "native_planar_rotary": true,
+        "node": 34,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 828339,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 828371,
+            "output_ready": 828611,
+            "output_sxm": 828532,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 828516,
+            "vxm_start": 828452
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828403,
+            "output_ready": 828675,
+            "output_sxm": 828596,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 828580,
+            "vxm_start": 828516
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828564,
+            "output_ready": 828804,
+            "output_sxm": 828725,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 828709,
+            "vxm_start": 828645
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828628,
+            "output_ready": 828868,
+            "output_sxm": 828789,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 828773,
+            "vxm_start": 828709
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828757,
+            "output_ready": 828997,
+            "output_sxm": 828918,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 828902,
+            "vxm_start": 828838
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828821,
+            "output_ready": 829061,
+            "output_sxm": 828982,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 828966,
+            "vxm_start": 828902
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828950,
+            "output_ready": 829190,
+            "output_sxm": 829111,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 829095,
+            "vxm_start": 829031
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829014,
+            "output_ready": 829254,
+            "output_sxm": 829175,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 829159,
+            "vxm_start": 829095
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 830169,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads32",
+        "native_planar_rotary": true,
+        "node": 35,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 829254,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 829286,
+            "output_ready": 829526,
+            "output_sxm": 829447,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 829431,
+            "vxm_start": 829367
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829318,
+            "output_ready": 829590,
+            "output_sxm": 829511,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 829495,
+            "vxm_start": 829431
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829479,
+            "output_ready": 829719,
+            "output_sxm": 829640,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 829624,
+            "vxm_start": 829560
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829543,
+            "output_ready": 829783,
+            "output_sxm": 829704,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 829688,
+            "vxm_start": 829624
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829672,
+            "output_ready": 829912,
+            "output_sxm": 829833,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 829817,
+            "vxm_start": 829753
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829736,
+            "output_ready": 829976,
+            "output_sxm": 829897,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 829881,
+            "vxm_start": 829817
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829865,
+            "output_ready": 830105,
+            "output_sxm": 830026,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 830010,
+            "vxm_start": 829946
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829929,
+            "output_ready": 830169,
+            "output_sxm": 830090,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 830074,
+            "vxm_start": 830010
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              18,
+              19
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 831084,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads40",
+        "native_planar_rotary": true,
+        "node": 36,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 830169,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 830201,
+            "output_ready": 830441,
+            "output_sxm": 830362,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 830346,
+            "vxm_start": 830282
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830233,
+            "output_ready": 830505,
+            "output_sxm": 830426,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 830410,
+            "vxm_start": 830346
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830394,
+            "output_ready": 830634,
+            "output_sxm": 830555,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 830539,
+            "vxm_start": 830475
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830458,
+            "output_ready": 830698,
+            "output_sxm": 830619,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 830603,
+            "vxm_start": 830539
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830587,
+            "output_ready": 830827,
+            "output_sxm": 830748,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 830732,
+            "vxm_start": 830668
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830651,
+            "output_ready": 830891,
+            "output_sxm": 830812,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 830796,
+            "vxm_start": 830732
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830780,
+            "output_ready": 831020,
+            "output_sxm": 830941,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 830925,
+            "vxm_start": 830861
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830844,
+            "output_ready": 831084,
+            "output_sxm": 831005,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 830989,
+            "vxm_start": 830925
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              18,
+              19
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 831999,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads48",
+        "native_planar_rotary": true,
+        "node": 37,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 831084,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 831116,
+            "output_ready": 831356,
+            "output_sxm": 831277,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 831261,
+            "vxm_start": 831197
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831148,
+            "output_ready": 831420,
+            "output_sxm": 831341,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 831325,
+            "vxm_start": 831261
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831309,
+            "output_ready": 831549,
+            "output_sxm": 831470,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 831454,
+            "vxm_start": 831390
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831373,
+            "output_ready": 831613,
+            "output_sxm": 831534,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 831518,
+            "vxm_start": 831454
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831502,
+            "output_ready": 831742,
+            "output_sxm": 831663,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 831647,
+            "vxm_start": 831583
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831566,
+            "output_ready": 831806,
+            "output_sxm": 831727,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 831711,
+            "vxm_start": 831647
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831695,
+            "output_ready": 831935,
+            "output_sxm": 831856,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 831840,
+            "vxm_start": 831776
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831759,
+            "output_ready": 831999,
+            "output_sxm": 831920,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 831904,
+            "vxm_start": 831840
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              18,
+              19
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 832914,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads56",
+        "native_planar_rotary": true,
+        "node": 38,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 831999,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 832031,
+            "output_ready": 832271,
+            "output_sxm": 832192,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 832176,
+            "vxm_start": 832112
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832063,
+            "output_ready": 832335,
+            "output_sxm": 832256,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 832240,
+            "vxm_start": 832176
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832224,
+            "output_ready": 832464,
+            "output_sxm": 832385,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 832369,
+            "vxm_start": 832305
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832288,
+            "output_ready": 832528,
+            "output_sxm": 832449,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 832433,
+            "vxm_start": 832369
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832417,
+            "output_ready": 832657,
+            "output_sxm": 832578,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 832562,
+            "vxm_start": 832498
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832481,
+            "output_ready": 832721,
+            "output_sxm": 832642,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 832626,
+            "vxm_start": 832562
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832610,
+            "output_ready": 832850,
+            "output_sxm": 832771,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 832755,
+            "vxm_start": 832691
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832674,
+            "output_ready": 832914,
+            "output_sxm": 832835,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 832819,
+            "vxm_start": 832755
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 799,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              16,
+              17
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 833186,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "kv_rope.paired_heads0",
+        "native_planar_rotary": true,
+        "node": 40,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 832914,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 832946,
+            "output_ready": 833186,
+            "output_sxm": 833107,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 833091,
+            "vxm_start": 833027
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 64,
+        "transpose_output_vectors": 64,
+        "x_read_domains_per_tile_per_plane": 1
+      }
+    ],
+    "cycles": 7592,
+    "intermediate_product_mem_writes": 0
+  },
+  "swa_schedule": {
+    "groups": [
+      {
+        "access_plans": [
+          {
+            "copied_vectors": 0,
+            "operand": 0,
+            "segments": 512,
+            "strategy": "flash_native_query_addresses",
+            "vectors": 16384
+          }
+        ],
+        "attention_core_schedule": "flash_tile_pipeline",
+        "direct_output_layouts": [
+          {
+            "bank": 1,
+            "bank_tile_rows": 0,
+            "base_row": 0,
+            "hemisphere": "both",
+            "kind": "fp16_pair_planar",
+            "rows": 8192,
+            "slices": [
+              12,
+              13
+            ]
+          }
+        ],
+        "name": "swa.heads0.tiles",
+        "native_chunkwise_state": false,
+        "native_ffn": false,
+        "native_projections": [],
+        "node": 41,
+        "nominal_end": 860225,
+        "nominal_start": 838754,
+        "norm_tight_start": false,
+        "norm_weight_reused": false,
+        "projection_conv_enabled": false,
+        "projection_conv_group": -1,
+        "projection_input_reused": false,
+        "projection_solve_peer": -1,
+        "projection_vector_enabled": false,
+        "projection_vector_group": -1,
+        "retained_output_layouts": [],
+        "state_dtype": "",
+        "state_head_index": -1,
+        "state_output_index": -1,
+        "state_output_shape": [],
+        "stateful_mixer": false,
+        "temporary_workspaces": [],
+        "tight_serial_schedule": false,
+        "weight_page_workspaces": []
+      },
+      {
+        "access_plans": [],
+        "attention_core_schedule": "flash_tile_pipeline",
+        "direct_output_layouts": [
+          {
+            "bank": 1,
+            "bank_tile_rows": 0,
+            "base_row": 0,
+            "hemisphere": "both",
+            "kind": "fp16_pair_planar",
+            "rows": 8192,
+            "slices": [
+              14,
+              15
+            ]
+          }
+        ],
+        "name": "swa.heads32.tiles",
+        "native_chunkwise_state": false,
+        "native_ffn": false,
+        "native_projections": [],
+        "node": 42,
+        "nominal_end": 900623,
+        "nominal_start": 882572,
+        "norm_tight_start": false,
+        "norm_weight_reused": false,
+        "projection_conv_enabled": false,
+        "projection_conv_group": -1,
+        "projection_input_reused": false,
+        "projection_solve_peer": -1,
+        "projection_vector_enabled": false,
+        "projection_vector_group": -1,
+        "retained_output_layouts": [],
+        "state_dtype": "",
+        "state_head_index": -1,
+        "state_output_index": -1,
+        "state_output_shape": [],
+        "stateful_mixer": false,
+        "temporary_workspaces": [],
+        "tight_serial_schedule": false,
+        "weight_page_workspaces": []
+      }
+    ],
+    "compute_cycles": 39522
+  },
+  "structure": {
+    "roles": {
+      "q_a": {
+        "pages": 4,
+        "full_k": 5120,
+        "columns": 1280,
+        "input_reused": [
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "kv_raw": {
+        "pages": 2,
+        "full_k": 5120,
+        "columns": 512,
+        "input_reused": [
+          false,
+          true
+        ]
+      },
+      "q_b": {
+        "pages": 21,
+        "full_k": 1280,
+        "columns": 32768
+      }
+    },
+    "graph_nodes": 43,
+    "linker_mem_transports": [
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 156946,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 156300,
+        "vectors": 640
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 157624,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 156978,
+        "vectors": 640
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 160942,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 736,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 160680,
+        "vectors": 256
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 161236,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 736,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 160974,
+        "vectors": 256
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 833676,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5120,
+        "source_side": "east",
+        "source_slice": 32,
+        "start": 833218,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834166,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5120,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 833708,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 834238,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 834198,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834306,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 834270,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 834374,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 834338,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834446,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 834406,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 24,
+        "end": 838618,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 32,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 838574,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 24,
+        "end": 838690,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 32,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 838650,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 860715,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5792,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 860480,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 860982,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6048,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 860747,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 64,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 861121,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6304,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 861014,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 512,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 861390,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5792,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 861153,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 544,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 861659,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6048,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 861422,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 576,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 861800,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6304,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 861691,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 3136,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 861971,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6400,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 861832,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 96,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 862238,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6560,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 862003,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 128,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 862505,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6816,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 862270,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 160,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 862676,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7072,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 862537,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 3648,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 862849,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6400,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 862708,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 608,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 863118,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6560,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 862881,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 640,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 863387,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6816,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 863150,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 672,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 863560,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7072,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 863419,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 4256,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 863699,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7200,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 863592,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 192,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 863966,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7328,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 863731,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 224,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 864233,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7584,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 863998,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 256,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 864436,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7840,
+        "source_side": "east",
+        "source_slice": 34,
+        "start": 864265,
+        "vectors": 160
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 4768,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 864577,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7200,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 864468,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 704,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 864846,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7328,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 864609,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 736,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 865115,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7584,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 864878,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 768,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 865320,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 7840,
+        "source_side": "west",
+        "source_slice": 34,
+        "start": 865147,
+        "vectors": 160
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 5376,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 865421,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 865352,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 288,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 865682,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 865453,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 320,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 865943,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 352,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 865714,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 352,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 866172,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 608,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 865975,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 5888,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 866275,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 0,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 866204,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 800,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 866538,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 866307,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 832,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 866801,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 352,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 866570,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 864,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867032,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 608,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 866833,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 6496,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867133,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 800,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 867064,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1408,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867362,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 896,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 867165,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 416,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867623,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1120,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 867394,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867884,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1376,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 867655,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7008,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 867987,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 800,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 867916,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1920,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 868218,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 896,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 868019,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 928,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 868481,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1120,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 868250,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 960,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 868744,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1376,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 868513,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 869005,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1632,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 868776,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 869492,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1888,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 869037,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 992,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 869755,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1632,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 869524,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 512,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 870240,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 1888,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 869787,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 64,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 870503,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2400,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 870272,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 96,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 870766,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2656,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 870535,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 128,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871029,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2912,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 870798,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 160,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871100,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3168,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 871061,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 576,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871361,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2400,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 871132,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 608,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871622,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2656,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 871393,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 640,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871883,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 2912,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 871654,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 672,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 871952,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3168,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 871915,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1184,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 872183,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3200,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 871984,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 192,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 872446,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3424,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 872215,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 224,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 872709,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3680,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 872478,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 256,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 872812,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3936,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 872741,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 1696,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 873041,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3200,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 872844,
+        "vectors": 192
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 704,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 873302,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3424,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 873073,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 736,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 873563,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3680,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 873334,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 768,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 873664,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 3936,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 873595,
+        "vectors": 64
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 2304,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 873863,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4000,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 873696,
+        "vectors": 160
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 288,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 874126,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4192,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 873895,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 320,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 874389,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4448,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 874158,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 352,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 874524,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4704,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 874421,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 2816,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 874721,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4000,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 874556,
+        "vectors": 160
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 800,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 874982,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4192,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 874753,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 832,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 875243,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4448,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 875014,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 864,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 875376,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4704,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 875275,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 3424,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 875543,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4800,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 875408,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 384,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 875806,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4960,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 875575,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 416,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 876069,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5216,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 875838,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 876236,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5472,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 876101,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 3936,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 876401,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4800,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 876268,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 896,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 876662,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 4960,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 876433,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 928,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 876923,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5216,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 876694,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 960,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 877088,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5472,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 876955,
+        "vectors": 128
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 4544,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 877223,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5600,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 877120,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 877486,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5728,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 877255,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 5056,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 877619,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5600,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 877518,
+        "vectors": 96
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 992,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 877880,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5728,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 877651,
+        "vectors": 224
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7168,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 877951,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6656,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 877912,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7680,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878020,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6656,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 877983,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7200,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878091,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6688,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878052,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7712,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878160,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6688,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878123,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7232,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878231,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6720,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878192,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7744,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878300,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6720,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878263,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7264,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878371,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6752,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878332,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7776,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878440,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6752,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878403,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7296,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878511,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6784,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878472,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7808,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878580,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6784,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878543,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7328,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878651,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6816,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878612,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7840,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878720,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6816,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878683,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7360,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878791,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6848,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878752,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7872,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878860,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6848,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878823,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7392,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 878931,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6880,
+        "source_side": "west",
+        "source_slice": 8,
+        "start": 878892,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7904,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879000,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6880,
+        "source_side": "east",
+        "source_slice": 8,
+        "start": 878963,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7424,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879071,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 31,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879032,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7936,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879140,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 31,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879103,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7456,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879211,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 63,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879172,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7968,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879280,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 63,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879243,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7488,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879351,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 95,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879312,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8000,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879420,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 95,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879383,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7520,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879491,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 127,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879452,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8032,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879560,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 127,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879523,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7552,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879631,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 159,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879592,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8064,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879700,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 159,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879663,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7584,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879771,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 191,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879732,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8096,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879840,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 191,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879803,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7616,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879911,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 223,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 879872,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8128,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 879980,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 223,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 879943,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7648,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 880051,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 255,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880012,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8160,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 880120,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 255,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880083,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7168,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880189,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 287,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880152,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7680,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880260,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 287,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880221,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7200,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880329,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 319,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880292,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7712,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880400,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 319,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880361,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7232,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880469,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 351,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880432,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7744,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880540,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 351,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880501,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7264,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880609,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 383,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880572,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7776,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880680,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 383,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880641,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7296,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880749,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 415,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880712,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7808,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880820,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 415,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880781,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7328,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880889,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 447,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880852,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7840,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 880960,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 447,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 880921,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7360,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881029,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 479,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 880992,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7872,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881100,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 479,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881061,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7392,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881169,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 511,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881132,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7904,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881240,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 511,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881201,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7424,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881309,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 543,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881272,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7936,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881380,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 543,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881341,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7456,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881449,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 575,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881412,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7968,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881520,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 575,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881481,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7488,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881589,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 607,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881552,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8000,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881660,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 607,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881621,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7520,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881729,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 639,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881692,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8032,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881800,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 639,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881761,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7552,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881869,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 671,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881832,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8064,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 881940,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 671,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 881901,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7584,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882009,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 703,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 881972,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8096,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882080,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 703,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 882041,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7616,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882149,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 735,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 882112,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8128,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882220,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 735,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 882181,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 7648,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882289,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 767,
+        "source_side": "west",
+        "source_slice": 10,
+        "start": 882252,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 8160,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 882360,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 767,
+        "source_side": "east",
+        "source_slice": 10,
+        "start": 882321,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 24,
+        "end": 882436,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 64,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 882392,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 24,
+        "end": 882508,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 64,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 882468,
+        "vectors": 32
+      }
+    ],
+    "native_output_archive_copies": 0,
+    "activation_qdq_nodes": 0,
+    "projection_inputs_alias_norm_output": true,
+    "projection_input_placement": {
+      "bank": 1,
+      "bank_tile_rows": 0,
+      "base_row": 0,
+      "hemisphere": "both",
+      "kind": "fp16_pair_planar",
+      "rows": 5120,
+      "slices": [
+        32,
+        33
+      ]
+    }
+  },
+  "signatures": {
+    "kernel": "8099a27a05e2ea06928d661b558b1882a078619574ef921bd8f592e5b867c341",
+    "program": "462d0de68e0365b72314cedac474386413477ad39e152d10b8f3b67eabf18290",
+    "target": "80375c5362fe06c6f6a3954c876c4585641730883b8efd996bf93d5688dc727a",
+    "compiler": "0ee0e077ac71ac28a4f181c8a05629474c443446f55d85780959fa47907e18be",
+    "runner": "dd3deed33d17d31cdd3eccadff65323013634105be81a5e69c8744af8b26e9c5",
+    "exporter": "7e5123e55dbd7c0be2d74187bdec0bebe5a787cdd02bd7990bc1627dd21cfba1"
+  },
+  "icu_export_validation": {
+    "status": "passed",
+    "opcode_domains": {
+      "MEM_WRITE_TAP_MACRO": 148,
+      "MEM_WRITE_MACRO": 2432,
+      "MEM_READ_MACRO": 13328,
+      "MXM_LOAD_MACRO": 51008,
+      "MXM_COMPUTE_MACRO": 51008,
+      "MXM_DEQUANT_MACRO": 49920,
+      "SXM_TRANSPOSE_MACRO": 432
+    },
+    "physical_images": {
+      "mem_E_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 840,
+        "physical_words": 70,
+        "decoded_domains": 94
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 120
+      },
+      "mem_E_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 840,
+        "physical_words": 70,
+        "decoded_domains": 94
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 120
+      },
+      "mem_E_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 324,
+        "physical_words": 27,
+        "decoded_domains": 99
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 324,
+        "physical_words": 27,
+        "decoded_domains": 99
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice04_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 35
+      },
+      "mem_E_slice04_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 104
+      },
+      "mem_E_slice04_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice05_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 35
+      },
+      "mem_E_slice05_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 104
+      },
+      "mem_E_slice05_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice06_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice06_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice07_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice07_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice08_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_E_slice08_bank1.icu.csv.imem.bin": {
+        "bytes": 720,
+        "physical_words": 60,
+        "decoded_domains": 154
+      },
+      "mem_E_slice09_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_E_slice09_bank1.icu.csv.imem.bin": {
+        "bytes": 720,
+        "physical_words": 60,
+        "decoded_domains": 154
+      },
+      "mem_E_slice10_bank1.icu.csv.imem.bin": {
+        "bytes": 876,
+        "physical_words": 73,
+        "decoded_domains": 2074
+      },
+      "mem_E_slice11_bank1.icu.csv.imem.bin": {
+        "bytes": 876,
+        "physical_words": 73,
+        "decoded_domains": 2074
+      },
+      "mem_E_slice12_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_E_slice12_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_E_slice13_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_E_slice13_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_E_slice14_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_E_slice14_bank1.icu.csv.imem.bin": {
+        "bytes": 612,
+        "physical_words": 51,
+        "decoded_domains": 82
+      },
+      "mem_E_slice15_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_E_slice15_bank1.icu.csv.imem.bin": {
+        "bytes": 612,
+        "physical_words": 51,
+        "decoded_domains": 82
+      },
+      "mem_E_slice16_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_E_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 65
+      },
+      "mem_E_slice17_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_E_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 65
+      },
+      "mem_E_slice18_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_E_slice18_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_E_slice19_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_E_slice19_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_E_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_E_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_E_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_E_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_E_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_E_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_E_slice34_bank1.icu.csv.imem.bin": {
+        "bytes": 528,
+        "physical_words": 44,
+        "decoded_domains": 222
+      },
+      "mem_E_slice35_bank1.icu.csv.imem.bin": {
+        "bytes": 528,
+        "physical_words": 44,
+        "decoded_domains": 222
+      },
+      "mem_W_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 768,
+        "physical_words": 64,
+        "decoded_domains": 154
+      },
+      "mem_W_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice00_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 372,
+        "physical_words": 31,
+        "decoded_domains": 120
+      },
+      "mem_W_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 768,
+        "physical_words": 64,
+        "decoded_domains": 154
+      },
+      "mem_W_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 372,
+        "physical_words": 31,
+        "decoded_domains": 120
+      },
+      "mem_W_slice01_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 300,
+        "physical_words": 25,
+        "decoded_domains": 99
+      },
+      "mem_W_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 300,
+        "physical_words": 25,
+        "decoded_domains": 99
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice04_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 35
+      },
+      "mem_W_slice04_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 624,
+        "physical_words": 52,
+        "decoded_domains": 108
+      },
+      "mem_W_slice04_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice05_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 35
+      },
+      "mem_W_slice05_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 624,
+        "physical_words": 52,
+        "decoded_domains": 108
+      },
+      "mem_W_slice05_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice06_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 4
+      },
+      "mem_W_slice06_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice06_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice07_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice07_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice07_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 4
+      },
+      "mem_W_slice08_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_W_slice08_bank1.icu.csv.imem.bin": {
+        "bytes": 720,
+        "physical_words": 60,
+        "decoded_domains": 154
+      },
+      "mem_W_slice09_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_W_slice09_bank1.icu.csv.imem.bin": {
+        "bytes": 720,
+        "physical_words": 60,
+        "decoded_domains": 154
+      },
+      "mem_W_slice10_bank1.icu.csv.imem.bin": {
+        "bytes": 876,
+        "physical_words": 73,
+        "decoded_domains": 2074
+      },
+      "mem_W_slice11_bank1.icu.csv.imem.bin": {
+        "bytes": 876,
+        "physical_words": 73,
+        "decoded_domains": 2074
+      },
+      "mem_W_slice12_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_W_slice12_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_W_slice13_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_W_slice13_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_W_slice14_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_W_slice14_bank1.icu.csv.imem.bin": {
+        "bytes": 612,
+        "physical_words": 51,
+        "decoded_domains": 82
+      },
+      "mem_W_slice15_bank0.icu.csv.imem.bin": {
+        "bytes": 408,
+        "physical_words": 34,
+        "decoded_domains": 64
+      },
+      "mem_W_slice15_bank1.icu.csv.imem.bin": {
+        "bytes": 612,
+        "physical_words": 51,
+        "decoded_domains": 82
+      },
+      "mem_W_slice16_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_W_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 65
+      },
+      "mem_W_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice17_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_W_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 65
+      },
+      "mem_W_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice18_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_W_slice18_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_W_slice19_bank0.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 128
+      },
+      "mem_W_slice19_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_W_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_W_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_W_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_W_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 80
+      },
+      "mem_W_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_W_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_W_slice34_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 222
+      },
+      "mem_W_slice35_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 222
+      },
+      "mxm_load_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 165824,
+        "physical_words": 10364,
+        "decoded_domains": 25504
+      },
+      "mxm_load_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 165808,
+        "physical_words": 10363,
+        "decoded_domains": 25504
+      },
+      "mxm_compute_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 271088,
+        "physical_words": 16943,
+        "decoded_domains": 25504
+      },
+      "mxm_compute_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 271088,
+        "physical_words": 16943,
+        "decoded_domains": 25504
+      },
+      "mxm_dequant_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 31104,
+        "physical_words": 1944,
+        "decoded_domains": 24960
+      },
+      "mxm_dequant_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 29648,
+        "physical_words": 1853,
+        "decoded_domains": 24960
+      },
+      "vxm_alu0.icu.csv.execution_segment_2.imem.bin": {
+        "bytes": 14952,
+        "physical_words": 1246,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_0.imem.bin": {
+        "bytes": 6312,
+        "physical_words": 526,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_3.imem.bin": {
+        "bytes": 14592,
+        "physical_words": 1216,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_1.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_3.imem.bin": {
+        "bytes": 2688,
+        "physical_words": 224,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_0.imem.bin": {
+        "bytes": 18504,
+        "physical_words": 1542,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_2.imem.bin": {
+        "bytes": 22092,
+        "physical_words": 1841,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_1.imem.bin": {
+        "bytes": 18600,
+        "physical_words": 1550,
+        "decoded_domains": 0
+      },
+      "vxm_alu2.icu.csv.imem.bin": {
+        "bytes": 9924,
+        "physical_words": 827,
+        "decoded_domains": 0
+      },
+      "vxm_alu3.icu.csv.imem.bin": {
+        "bytes": 10764,
+        "physical_words": 897,
+        "decoded_domains": 0
+      },
+      "vxm_alu4.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu5.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu6.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu7.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "sxm_transpose_E.icu.csv.imem.bin": {
+        "bytes": 624,
+        "physical_words": 52,
+        "decoded_domains": 216
+      },
+      "sxm_transpose_W.icu.csv.imem.bin": {
+        "bytes": 624,
+        "physical_words": 52,
+        "decoded_domains": 216
+      },
+      "c2c_dma_E.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.imem.bin": {
+        "bytes": 8100,
+        "physical_words": 675,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.imem.bin": {
+        "bytes": 8100,
+        "physical_words": 675,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.imem.bin": {
+        "bytes": 2916,
+        "physical_words": 243,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.imem.bin": {
+        "bytes": 2916,
+        "physical_words": 243,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      }
+    }
+  },
+  "metrics": {
+    "attention_rmsnorm": {
+      "relative_l2": 0.0011902051287230183,
+      "cosine": 0.9999992956331077,
+      "finite": true,
+      "max_absolute_error": 0.00048828125
+    },
+    "q_a": {
+      "relative_l2": 0.00206281957555812,
+      "cosine": 0.9999978789174547,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "kv_raw": {
+      "relative_l2": 0.002121384656785269,
+      "cosine": 0.9999977577322302,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "q_norm": {
+      "relative_l2": 0.002600851773255814,
+      "cosine": 0.9999966183214625,
+      "finite": true,
+      "max_absolute_error": 0.03125,
+      "norm_local": {
+        "relative_l2": 0.001323098988476075,
+        "cosine": 0.999999124966732,
+        "finite": true,
+        "max_absolute_error": 0.03125
+      }
+    },
+    "kv_norm": {
+      "relative_l2": 0.002528991190378709,
+      "cosine": 0.9999968055889297,
+      "finite": true,
+      "max_absolute_error": 0.0078125,
+      "norm_local": {
+        "relative_l2": 0.0009623103704954606,
+        "cosine": 0.999999538694598,
+        "finite": true,
+        "max_absolute_error": 0.00390625
+      }
+    },
+    "q_b": {
+      "relative_l2": 0.003010956041159767,
+      "cosine": 0.9999954680047543,
+      "finite": true,
+      "max_absolute_error": 0.0625,
+      "projection_local_bf16_bit_mismatches": 0
+    },
+    "q_rope_out": {
+      "relative_l2": 0.0030438849472790956,
+      "cosine": 0.9999953682674869,
+      "finite": true,
+      "max_absolute_error": 0.0625,
+      "rope_local": {
+        "full": {
+          "relative_l2": 3.7484610882761e-06,
+          "cosine": 0.9999999999929745,
+          "finite": true,
+          "max_absolute_error": 0.00390625
+        },
+        "rotary_tail": {
+          "relative_l2": 9.61036306236023e-06,
+          "cosine": 0.9999999999538205,
+          "finite": true,
+          "max_absolute_error": 0.00390625
+        },
+        "prefix_bit_mismatches": 0,
+        "token0_bit_mismatches": 0
+      }
+    },
+    "kv_rope_out": {
+      "relative_l2": 0.002538236808853421,
+      "cosine": 0.9999967824803833,
+      "finite": true,
+      "max_absolute_error": 0.0078125,
+      "rope_local": {
+        "full": {
+          "relative_l2": 0.0,
+          "cosine": 1.0000000000000002,
+          "finite": true,
+          "max_absolute_error": 0.0
+        },
+        "rotary_tail": {
+          "relative_l2": 0.0,
+          "cosine": 1.0,
+          "finite": true,
+          "max_absolute_error": 0.0
+        },
+        "prefix_bit_mismatches": 0,
+        "token0_bit_mismatches": 0
+      }
+    },
+    "swa_context": {
+      "relative_l2": 0.0036859346254018007,
+      "cosine": 0.9999932312002863,
+      "finite": true,
+      "max_absolute_error": 0.009877018729349651,
+      "swa_local": {
+        "relative_l2": 0.0024036897914377817,
+        "cosine": 0.9999971114618207,
+        "finite": true,
+        "max_absolute_error": 0.004967754848790862
+      }
+    }
+  },
+  "runtime": {
+    "cycles": 900750,
+    "outputs": 9,
+    "execution_epochs": 28,
+    "weight_page_prefetches": 27,
+    "weight_page_prefetch_bytes": 51118080,
+    "weight_page_runtime_wait_cycles": 25164,
+    "imem_reload_cycles": 7273,
+    "imem_reload_count": 3,
+    "synchronized_writes": 1597440,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "timing": {
+    "trace_end_exclusive": 1338054,
+    "invocation_cycles": 933187,
+    "cold_cycles_through_compute": 970589,
+    "initial_ingress_cycles": 37402,
+    "diagnostic_readback_cycles": 367465,
+    "weight_page_wait_cycles": 25164,
+    "imem_reload_cycles": 7273,
+    "compute_cycles": 900750,
+    "invocation_excluding_weight_page_wait_cycles": 908023
+  },
+  "runtime_pipeline": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem36\\deepseek_swa\\runtime.pipeline.csv",
+  "runtime_icu_index": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem36\\deepseek_swa\\runtime_icu_programs\\index.csv"
+}

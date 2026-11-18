@@ -9,7 +9,7 @@ mlir::FailureOr<mlir::DictionaryAttr> planFlashTileMemory(
     const int64_t rows=q*(h/kh), pairs=kh/2, tiles=rows/32;
     if(target.throughput().mxm_rows!=32 || target.throughput().mxms_per_hemisphere!=1
         || target.memory().hemispheres!=2 || target.memory().banks_per_slice<2
-        || target.memory().slices_per_hemisphere<24 || kh%2 || rows%32
+        || kh%2 || rows%32
         || integer("kv_seq_len")!=32 || integer("actual_kv_len")!=32 || d%32
         || target.throughput().mxm_weight_buffers<2
         || !target.supports_mxm_weight_activation_overlap())return mlir::failure();

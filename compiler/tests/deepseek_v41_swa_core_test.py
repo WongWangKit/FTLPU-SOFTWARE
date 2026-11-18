@@ -13,10 +13,14 @@ from import_hf_decoder_layer import bf16, bf16_bits, read_bf16
 from deepseek_v41_qkv_reference import act_quant, dequant_act, rope
 
 
-def reference(q, kv, sinks, causal=True):
+def reference(q, kv, sinks, causal=True, window=0, query_position=0):
     scores = np.einsum('thd,sd->hts', q.astype('f8'), kv.astype('f8')) / np.sqrt(q.shape[-1])
     if causal:
-        scores = np.where(np.arange(len(kv))[None, None, :] <= np.arange(len(q))[None, :, None], scores, -np.inf)
+        positions=np.arange(len(q))+query_position
+        valid=np.arange(len(kv))[None,:]<=positions[:,None]
+        if window:
+            valid &= np.arange(len(kv))[None,:]>positions[:,None]-window
+        scores = np.where(valid[None,:,:], scores, -np.inf)
     maximum = np.maximum(scores.max(-1, keepdims=True), sinks[:, None, None])
     numerator = np.exp(scores - maximum)
     probabilities = numerator / (numerator.sum(-1, keepdims=True) + np.exp(sinks[:, None, None] - maximum))

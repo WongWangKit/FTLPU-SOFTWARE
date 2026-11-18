@@ -32,7 +32,10 @@ async function main() {
   stream.on('data', bytes => hash.update(bytes));
   const bytes = fs.statSync(csv).size;
   await worker.onmessage({data: {file: {size: bytes, stream: () => Readable.toWeb(stream)}}});
-  if (!complete || endCycle !== summary.timing.trace_end_exclusive) throw new Error('Incomplete trace');
+  // Older model reports keep timing in a separate acceptance record. Allow
+  // its independently collected end cycle without modifying the run summary.
+  const expectedEnd = summary.timing?.trace_end_exclusive ?? Number(process.argv[3]);
+  if (!Number.isSafeInteger(expectedEnd) || !complete || endCycle !== expectedEnd) throw new Error('Incomplete trace');
   const report = {status: 'passed', scope: 'Actual Pipeline Viewer CSV worker; no browser rendering assertion',
     csv, sha256: hash.digest('hex'), bytes, patterns, resources: [...resources].sort(),
     trace_end_exclusive: endCycle};

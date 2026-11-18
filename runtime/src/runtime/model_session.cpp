@@ -2694,6 +2694,8 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
               << ", logical_cycles=" << runtime_.logical_cycles()
               << ", physical_cycles=" << invocationPhysicalCycles
               << ", instruction_prefill_cycles=" << runtime_.instruction_prefill_cycles()
+              << ", imem_reload_cycles=" << runtime_.imem_reload_cycles()
+              << ", imem_reload_count=" << runtime_.imem_reload_count()
               << ", ingress_cycles=" << stats_.c2c_ingress_cycles
               << ", initial_wait_cycles=" << stats_.weight_page_initial_wait_cycles
               << '\n';
@@ -2711,6 +2713,8 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
   stats_.main_logical_cycles += runtime_.logical_cycles();
   stats_.main_physical_cycles += invocationPhysicalCycles;
   stats_.instruction_prime_cycles += runtime_.instruction_prefill_cycles();
+  stats_.imem_reload_cycles += runtime_.imem_reload_cycles();
+  stats_.imem_reload_count += runtime_.imem_reload_count();
   const auto& poolStats=runtime_.queue_control_pool_statistics();
   stats_.qctl_prime_reads+=poolStats.prime_reads;stats_.qctl_run_reads+=poolStats.run_reads;
   stats_.qctl_max_arbitration_wait=std::max(stats_.qctl_max_arbitration_wait,poolStats.max_arbitration_wait);
@@ -2727,7 +2731,7 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
   stats_.transport_commit_segments += overlap.commit_segments;
   if (program.common_barrier_protocol)
     stats_.weight_page_runtime_wait_cycles +=
-        invocationPhysicalCycles - runtime_.logical_cycles();
+        invocationPhysicalCycles - runtime_.logical_cycles() - runtime_.imem_reload_cycles();
   const std::size_t lookaheadBoundaryCycles =
       settle_executable_weight_lookahead();
   if(std::getenv("FTLPU_SESSION_STOP_CYCLE")==nullptr && !runtime_.run_until_complete(10'000'000))

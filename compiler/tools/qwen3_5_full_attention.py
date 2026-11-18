@@ -164,7 +164,7 @@ def dense_layer_inputs(x, weights, packed):
         (packed[n].T.copy(),'i8') for n in ('gate','up','down')]
 
 
-def reference_attention(n, w, c):
+def reference_attention(n, w, c, stage_outputs=None):
     """FP32 attention in original checkpoint head/rotary order."""
     rms = lambda x, gamma: x/np.sqrt(np.mean(x*x,axis=-1,keepdims=True)+c['rms_norm_eps'])*(1+gamma)
     h,k,d = (c[name] for name in ('num_attention_heads','num_key_value_heads','head_dim'))
@@ -180,7 +180,10 @@ def reference_attention(n, w, c):
     def rotate(a):
         low,high = a[:,:,:rotary//2],a[:,:,rotary//2:rotary]
         return np.concatenate((low*cos-high*sin,high*cos+low*sin,a[:,:,rotary:]),axis=-1)
-    q,key = rotate(q).transpose(1,0,2),np.repeat(rotate(key),h//k,axis=1).transpose(1,0,2)
+    key = rotate(key)
+    if stage_outputs is not None:
+        stage_outputs.update(key_cache=key.copy(),value_cache=v.copy())
+    q,key = rotate(q).transpose(1,0,2),np.repeat(key,h//k,axis=1).transpose(1,0,2)
     v = np.repeat(v,h//k,axis=1).transpose(1,0,2)
     scores = q@key.transpose(0,2,1)/np.float32(np.sqrt(d))
     scores = np.where(np.triu(np.ones((len(x),len(x)),bool),1),-np.inf,scores)
@@ -189,11 +192,11 @@ def reference_attention(n, w, c):
     return (context/(1+np.exp(-gate)))@w['self_attn.o_proj'].T
 
 
-def reference(x, w, c):
+def reference(x, w, c, stage_outputs=None):
     """Independent FP32 complete-layer equations."""
     rms = lambda x, gamma: x/np.sqrt(np.mean(x*x,axis=-1,keepdims=True)+c['rms_norm_eps'])*(1+gamma)
     n = rms(x,w['input_layernorm'])
-    attention = reference_attention(n,w,c)
+    attention = reference_attention(n,w,c,stage_outputs)
     r = x+attention
     ffn = rms(r,w['post_attention_layernorm'])
     gate,up = ffn@w['mlp.gate_proj'].T,ffn@w['mlp.up_proj'].T

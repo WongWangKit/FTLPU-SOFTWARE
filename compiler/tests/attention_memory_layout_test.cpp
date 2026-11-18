@@ -184,7 +184,7 @@ int main() try
     }
     // The FP32 sink needs its own four queues even when the old tail group
     // (24..27) does not physically exist. Check the whole Flash tile contract.
-    for (int64_t sliceCount : {24,28,32,48}) {
+    for (int64_t sliceCount : {16,20,24,28,32,48}) {
         auto memory=target.memory();
         memory.slices_per_hemisphere=sliceCount;
         auto throughput=target.throughput();

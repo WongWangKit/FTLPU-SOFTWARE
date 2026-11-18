@@ -263,6 +263,12 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     };
 
     if (!programIssueEnabled) {
+        if (icu.program_loading()) {
+            // Every queue is frozen while physical iMEM is written/primed.
+            // Its previous last_trace is not another FU or transport issue.
+            record("ICU.ImemLoadWait", "wait=instruction_image_load_or_prime");
+            return;
+        }
         std::ostringstream detail;
         detail << "wait=page_ready";
         if (waitingPage != nullptr)

@@ -495,8 +495,13 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
         // lifetimes allow it; operator/whole-graph allocation proves that.
         // The extra result plane remains the preferred roomy partition.
         const int64_t activationPlanes = 2 * t.mxm_block_rows;
+        // Ordinary planar kernels do not need the legacy 16-slice SXM
+        // staging plane. Keep only the physical ingress/result requirement
+        // here; each lowering must prove its own scratch/queue footprint.
+        const int64_t minimumPlanes = std::max({int64_t(4),
+            t.mxm_activation_streams, t.mxm_result_streams});
         const int64_t minimumBase = alignment > 0
-            ? (activationPlanes + alignment - 1) / alignment * alignment : 0;
+            ? (minimumPlanes + alignment - 1) / alignment * alignment : 0;
         const int64_t maximumBase = m.slices_per_hemisphere - loadPlanes;
         if (!m.dedicated_slice_roles || alignment <= 0 || loadPlanes <= 0
             || maximumBase < minimumBase) {
@@ -507,7 +512,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             + alignment - 1) / alignment * alignment;
         const int64_t preferredBase = std::max(roomyBase, m.w8a16_weight_slice_base);
         m.w8a16_weight_slice_base = preferredBase <= maximumBase
-            ? preferredBase : minimumBase;
+            ? preferredBase : maximumBase / alignment * alignment;
         m.w8a16_weight_slice_stride = 1;
         const bool singleGroup = m.slices_per_hemisphere - m.w8a16_weight_slice_base < 2 * loadPlanes;
         m.w8a16_output_weight_spare_slices = {{
@@ -1007,9 +1012,10 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
                 * memory_.w8a16_weight_slice_stride))
         return fail("configured W8A16 weight slices are outside a hemisphere");
     if (uses_dedicated_slice_roles()
-        && activation_storage_slices().size() < 16)
-        return fail(
-            "dedicated activation storage requires at least 16 MEM slices for the SXM plane");
+        && activation_storage_slices().size() < static_cast<size_t>(
+            std::max({int64_t(4), throughput_.mxm_activation_streams,
+                throughput_.mxm_result_streams})))
+        return fail("dedicated activation storage cannot hold planar ingress/result planes");
     for (int64_t slice : memory_.w8a16_fused_gate_temp_slices)
         if (!valid_slice(slice)) return fail("gate temporary slice is invalid");
     for (int64_t slice : memory_.w8a16_fused_up_temp_slices)
@@ -1453,7 +1459,7 @@ LPUTargetModel::mxm_distributed_activation_slices() const
     if (uses_dedicated_slice_roles()) {
         const auto storage = activation_storage_slices();
         return llvm::SmallVector<int64_t>(
-            storage.begin(), storage.begin() + 16);
+            storage.begin(), storage.begin() + std::min<size_t>(16, storage.size()));
     }
     llvm::SmallDenseSet<int64_t, 16> reserved;
     for (int64_t slice : attention_weight_slices())

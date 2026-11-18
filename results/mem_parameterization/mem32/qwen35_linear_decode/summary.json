@@ -1,0 +1,108 @@
+{
+  "status": "passed",
+  "model": "qwen35-linear",
+  "scope": "complete decoder layer; batch1 decode1 from actual seq32 prefill state",
+  "state_source": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem32\\qwen35_linear",
+  "state_sha256": {
+    "resident.1.bin": "fb7e946b2c189779d68cdbeddb623f8bd77868af2cbd430982e7a84d7a2203cc",
+    "resident.2.bin": "288cfef2c9e0af519db3447fa97209c85bc3ab1f3ba33c574bf77bdbad41c639"
+  },
+  "prefill_summary_sha256": "fb34249248dfdf40bb93369b5f844e67493e4f65bd5e09958aa0c76e9e0bed90",
+  "target_sha256": "bb7df743da2f8dd0bb502cfa643025a5aee5b19d6e2205c520f9e7af93a69014",
+  "input_shape": [
+    1,
+    1024
+  ],
+  "output_shapes": [
+    [
+      1,
+      1024
+    ],
+    [
+      2048,
+      128
+    ],
+    [
+      4,
+      6144
+    ]
+  ],
+  "limits": {
+    "nrmse": 0.03,
+    "cosine": 0.999,
+    "new_glm_kv_relative_l2": 0.03
+  },
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\stateful_decoder_step_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem32_v93",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem32.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem32\\qwen35_linear_decode",
+    "--model",
+    "qwen35-linear",
+    "--prefill-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem32\\qwen35_linear"
+  ],
+  "host_intermediate_operations": 0,
+  "program_sha256": "d7ba250922f73b693a5ad600381ea95ed7f66804031724f70545801336550bf6",
+  "ordinary_planar_only": true,
+  "executable_sha256": {
+    "ftlpu-compile": "0ee0e077ac71ac28a4f181c8a05629474c443446f55d85780959fa47907e18be",
+    "ftlpu-graph-compile": "da715628fdea1b0a9601189fad42425ad1a8ffaeb6ffde40e20699f4a95c6328",
+    "compiled_stage_file_runner": "9dd8d943619f8b7c919711d2d9cd77bf2af58586edf29b50824b9fef8deb9b74",
+    "ftlpu_icu_program_export": "bda6482d884742f7575f5d65a4195198c1a64e8f067c0e5db11e4fbd8706830d"
+  },
+  "test_sha256": "d4c99663d00dfe8bbc253305cfbfbe94f6cdc1976f2a5e8f79ad592b71304315",
+  "kernel_sha256": "9459bc3896dc525a1e5c960e1ce342a014fdcce5a1f1da247bd3886a6268f79b",
+  "metrics": [
+    {
+      "output": "hidden",
+      "nrmse": 0.009257775076263417,
+      "cosine": 0.9999678533138795,
+      "max_abs": 0.0014491677284240723
+    },
+    {
+      "output": "recurrent_state",
+      "nrmse": 0.0016404427957206096,
+      "cosine": 0.9999988520319997,
+      "max_abs": 0.008044302463531494
+    },
+    {
+      "output": "conv_state",
+      "nrmse": 0.0016546449737414406,
+      "cosine": 0.9999987871571941,
+      "max_abs": 0.05169677734375
+    }
+  ],
+  "new_conv": {
+    "nrmse": 0.0033933908913705187,
+    "cosine": 0.9999969936517146,
+    "max_abs": 0.05169677734375
+  },
+  "execution_stats": {
+    "cycles": 617028,
+    "outputs": 3,
+    "execution_epochs": 20,
+    "weight_page_prefetches": 19,
+    "weight_page_prefetch_bytes": 21626880,
+    "weight_page_runtime_wait_cycles": 68350,
+    "imem_reload_cycles": 3634,
+    "imem_reload_count": 1,
+    "synchronized_writes": 675840,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "timing": {
+    "trace_end_exclusive": 797610,
+    "invocation_cycles": 689012,
+    "cold_cycles_through_compute": 727345,
+    "initial_ingress_cycles": 38333,
+    "diagnostic_readback_cycles": 70265
+  }
+}

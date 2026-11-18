@@ -17,13 +17,16 @@ void planPlanarRotary(I ni) {
     const I at=row*value.shape[1]+block*32;const auto ref=value.refs.at(at);
     auto p=cache.at({ref.node,ref.output});
     const auto &shape=planner.nodes[ref.node].outputs[ref.output].shape;
-    bool valid=shape.size()==2 && shape[1]%32==0 && ref.index%32==0 && slices(p).size()==2 && !p.get("storage_shape");
+    const bool attentionContext=p.get("dense_attention_role") &&
+        (text(p,"dense_attention_role")=="flash_context" || text(p,"dense_attention_role")=="context");
+    bool valid=shape.size()==2 && shape[1]%32==0 && ref.index%32==0 &&
+        (attentionContext || (slices(p).size()==2 && !p.get("storage_shape")));
     for(I lane=0;valid && lane<32;++lane) {
       const auto r=value.refs[at+lane];valid=r.node==ref.node && r.output==ref.output && r.index==ref.index+lane;
     }
     if(!valid)throw std::runtime_error("planar rotary requires contiguous BF16 producer words");
     const I column=ref.index%shape[1];I side,address;
-    if(p.get("dense_attention_role") && text(p,"dense_attention_role")=="flash_context") {
+    if(attentionContext) {
       const auto mapped=densePhysical(p,shape,ref.index);
       for(I lane=0;lane<32;++lane) {
         const auto element=densePhysical(p,shape,ref.index+lane);
@@ -31,7 +34,7 @@ void planPlanarRotary(I ni) {
           throw std::runtime_error("Flash-to-RoPE requires whole contiguous producer words");
       }
       if(mapped.index%32)throw std::runtime_error("unaligned Flash-to-RoPE source");
-      p=mapped.home;side=text(p,"hemisphere")=="west";
+      p=mapped.home;side=text(p,"hemisphere")=="both"?block%2:I(text(p,"hemisphere")=="west");
       address=field(p,"base_row")+mapped.index/32;
     } else if(text(p,"kind")=="fp16_hemisphere_pair_planar") {
       side=column/32%2;address=field(p,"base_row")+(column/64)*shape[0]+ref.index/shape[1];

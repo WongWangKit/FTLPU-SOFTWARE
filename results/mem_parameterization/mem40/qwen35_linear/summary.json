@@ -1,0 +1,367 @@
+{
+  "status": "passed",
+  "execution": "single_resident_icu_program",
+  "arithmetic_backend": "CModel ICU/FU",
+  "sxm_architecture": "wide",
+  "hardware_lowering": "Native Kernel entry, shared decoder graph recognition and FFN lowering, whole-graph Tensor memory planning",
+  "lowering_path": {
+    "entry": "kernel",
+    "graph_matcher": "match_decoder_graph",
+    "ffn_subgraphs": 1,
+    "deltanet_subgraphs": 1,
+    "shared_native_rhs_reuses": 0,
+    "projection_conv_sram_fallback": false,
+    "projection_vector_fallback": false,
+    "projection_vector_fallback_reason": "",
+    "scaled_matvec_head_limit": 32,
+    "tight_fit_memory": false,
+    "weight_page_rows": 4096,
+    "weight_page_capacity_fallback": false,
+    "memory_planning": "whole_graph_tensor_before_schedule"
+  },
+  "graph_memory_planning": "tensor_subgraph_before_schedule",
+  "native_output_archive_copies": 0,
+  "layer_type": "linear_attention",
+  "seq_len": 32,
+  "hidden_size": 1024,
+  "intermediate_size": 3584,
+  "synthetic_weights": false,
+  "host_intermediate_transfers": 0,
+  "program_count": 1,
+  "runtime_run_calls": 1,
+  "ddr_c2c_paging": true,
+  "reference": "FP32 NumPy equations with the same W8A16 quantized weights",
+  "pass_limits": {
+    "nrmse": 0.03,
+    "cosine": 0.999
+  },
+  "binary_bytes": 3736710,
+  "compiler_binary_sha256": "c7dbe120bd224a4af178c2331493a26fb3a84e979bd6070a6ad6311bdace2840",
+  "runtime_binary_bytes": 3764554,
+  "runtime_binary_sha256": "57cd2c2033f5746fe683c825f7f9dc2161877648c59910b9c40beb71e787bb69",
+  "execution_log_path": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\qwen35_linear\\execution.log",
+  "execution_stats": {
+    "cycles": 1234023,
+    "outputs": 3,
+    "execution_epochs": 17,
+    "weight_page_prefetches": 16,
+    "weight_page_prefetch_bytes": 21561344,
+    "weight_page_runtime_wait_cycles": 71112,
+    "imem_reload_cycles": 247945,
+    "imem_reload_count": 38,
+    "synchronized_writes": 673792,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "cycles_note": "execution_stats.cycles is the static schedule plus drain; runtime waits and initial transfers are in runtime.pipeline.csv",
+  "max_abs_errors": {
+    "output": {
+      "max_abs": 0.005357861518859863,
+      "nrmse": 0.008471041657365902,
+      "cosine": 0.9999662822064318
+    },
+    "recurrent_state": {
+      "max_abs": 0.021788597106933594,
+      "nrmse": 0.0071365070402945475,
+      "cosine": 0.9999877580170485
+    },
+    "conv_state": {
+      "max_abs": 0.06342697143554688,
+      "nrmse": 0.0037352716090824976,
+      "cosine": 0.9999972312940973
+    }
+  },
+  "checkpoint_provenance": {
+    "repo": "Qwen/Qwen3.5-0.8B",
+    "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+    "layer_prefix": "model.language_model.layers.0",
+    "embedding_token_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31
+    ],
+    "tensors": {
+      "model.language_model.embed_tokens.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          248320,
+          1024
+        ],
+        "downloaded_shape": [
+          32,
+          1024
+        ],
+        "range": [
+          70216,
+          135751
+        ],
+        "bytes": 65536,
+        "sha256": "4be13427a39c4a34166f7b46c66295888e1a8b0ad85aa3684597352f9b9e3107"
+      },
+      "model.language_model.layers.0.input_layernorm.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          1024
+        ],
+        "downloaded_shape": [
+          1024
+        ],
+        "range": [
+          508629576,
+          508631623
+        ],
+        "bytes": 2048,
+        "sha256": "032420ad60956b0e62b5f4afbfc3a51a7148c79946f746ea4eb6b0ceb6c67e37"
+      },
+      "model.language_model.layers.0.linear_attn.A_log": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          16
+        ],
+        "downloaded_shape": [
+          16
+        ],
+        "range": [
+          59848,
+          59911
+        ],
+        "bytes": 64,
+        "sha256": "ad78e0805c16a73f70c722e837d1d342df3d9714bea32d353d976e155dd73494"
+      },
+      "model.language_model.layers.0.linear_attn.conv1d.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          6144,
+          1,
+          4
+        ],
+        "downloaded_shape": [
+          6144,
+          1,
+          4
+        ],
+        "range": [
+          508631624,
+          508680775
+        ],
+        "bytes": 49152,
+        "sha256": "130344a7183ae52ad58fc5da96539f28071b64d452bb3acf0890a7947da44188"
+      },
+      "model.language_model.layers.0.linear_attn.dt_bias": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          16
+        ],
+        "downloaded_shape": [
+          16
+        ],
+        "range": [
+          508680776,
+          508680807
+        ],
+        "bytes": 32,
+        "sha256": "058cec20af625f4e3971da95b131af08db8f9ab26b1301b90c6f6401c5243388"
+      },
+      "model.language_model.layers.0.linear_attn.in_proj_a.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          16,
+          1024
+        ],
+        "downloaded_shape": [
+          16,
+          1024
+        ],
+        "range": [
+          508680808,
+          508713575
+        ],
+        "bytes": 32768,
+        "sha256": "e5197a79fc1daa00d06a0c04fd11a97ac3c10a6bd6460e957fd8383700d5d87b"
+      },
+      "model.language_model.layers.0.linear_attn.in_proj_b.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          16,
+          1024
+        ],
+        "downloaded_shape": [
+          16,
+          1024
+        ],
+        "range": [
+          508713576,
+          508746343
+        ],
+        "bytes": 32768,
+        "sha256": "02bab6a0eb77ad51435f77665d173876993d725ca3cd953f90c2b0754735db5e"
+      },
+      "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          6144,
+          1024
+        ],
+        "downloaded_shape": [
+          6144,
+          1024
+        ],
+        "range": [
+          508746344,
+          521329255
+        ],
+        "bytes": 12582912,
+        "sha256": "8904cdb2c2e3aa5fc158d074e3b84fb5165a6637f2bd38f67fb93b29406fe0dc"
+      },
+      "model.language_model.layers.0.linear_attn.in_proj_z.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          2048,
+          1024
+        ],
+        "downloaded_shape": [
+          2048,
+          1024
+        ],
+        "range": [
+          521329256,
+          525523559
+        ],
+        "bytes": 4194304,
+        "sha256": "5a44325d73004f42dcd55558d357ceeccb54fafb9b7048071634ab1027e1c17d"
+      },
+      "model.language_model.layers.0.linear_attn.norm.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          128
+        ],
+        "downloaded_shape": [
+          128
+        ],
+        "range": [
+          59912,
+          60423
+        ],
+        "bytes": 512,
+        "sha256": "b92121af2866c2e156749dc12e27d5f873abb1595291be3a7465c8c65fd6e439"
+      },
+      "model.language_model.layers.0.linear_attn.out_proj.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          1024,
+          2048
+        ],
+        "downloaded_shape": [
+          1024,
+          2048
+        ],
+        "range": [
+          525523560,
+          529717863
+        ],
+        "bytes": 4194304,
+        "sha256": "cbee28fc3b42e07e491fffd593b2ee9ec58ae952dc9133e178f8a80ea916d308"
+      },
+      "model.language_model.layers.0.mlp.down_proj.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          1024,
+          3584
+        ],
+        "downloaded_shape": [
+          1024,
+          3584
+        ],
+        "range": [
+          529717864,
+          537057895
+        ],
+        "bytes": 7340032,
+        "sha256": "57c93b2a4452740b0b82386debc7c66df7774f98425a0253dd9d3e7006e989ac"
+      },
+      "model.language_model.layers.0.mlp.gate_proj.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          3584,
+          1024
+        ],
+        "downloaded_shape": [
+          3584,
+          1024
+        ],
+        "range": [
+          537057896,
+          544397927
+        ],
+        "bytes": 7340032,
+        "sha256": "ac1e1d4df4f3adca7e0bc15ee7310ce093f9108baa712cfb86f57b03e6d6e140"
+      },
+      "model.language_model.layers.0.mlp.up_proj.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          3584,
+          1024
+        ],
+        "downloaded_shape": [
+          3584,
+          1024
+        ],
+        "range": [
+          544397928,
+          551737959
+        ],
+        "bytes": 7340032,
+        "sha256": "0317b5f7a4e522c75c5013a70f14c510262b79596ac298ef52b5e04740d76367"
+      },
+      "model.language_model.layers.0.post_attention_layernorm.weight": {
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "original_shape": [
+          1024
+        ],
+        "downloaded_shape": [
+          1024
+        ],
+        "range": [
+          551737960,
+          551740007
+        ],
+        "bytes": 2048,
+        "sha256": "9c5f1eafa39cd5af93a2f9fadafd3362bc886938ab1a1db3954baea7887fe303"
+      }
+    },
+    "subset_sha256": "add745f4b9b7b4a5a9a89551b263748cd50ddbe49e1dd1268c14d94163d74751"
+  },
+  "runtime_icu_program_directory": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\qwen35_linear\\runtime_icu_programs"
+}

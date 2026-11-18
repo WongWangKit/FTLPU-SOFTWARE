@@ -1,0 +1,97 @@
+{
+  "status": "passed",
+  "allowed_fields": [
+    ".mem.slices_per_hemisphere",
+    ".stream_topology.bindings.c2c.rx_output.column",
+    ".stream_topology.bindings.c2c.tx_input.column",
+    ".stream_topology.bindings.mem.boundary_columns",
+    ".stream_topology.fabric_template.columns",
+    ".stream_topology.fabric_template.paths"
+  ],
+  "configurations": [
+    {
+      "slices_per_hemisphere": 20,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem20.json",
+      "sha256": "c12e05b7663a9eb18064d2ab17e1fc9496ce3a01cf9e406bf3d1eb9f171dc32d",
+      "changed_fields_against_mem20": []
+    },
+    {
+      "slices_per_hemisphere": 24,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem24.json",
+      "sha256": "0b138a9dfb51b69c8c7322c40799c6c1bbcbbd9f7fb11b846f8f2b9e5f975228",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    },
+    {
+      "slices_per_hemisphere": 28,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem28.json",
+      "sha256": "fb0962c428907e159a4503661137da5d6c66749c91b75ba0aa255918a06de74b",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    },
+    {
+      "slices_per_hemisphere": 32,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem32.json",
+      "sha256": "bb7df743da2f8dd0bb502cfa643025a5aee5b19d6e2205c520f9e7af93a69014",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    },
+    {
+      "slices_per_hemisphere": 36,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem36.json",
+      "sha256": "80375c5362fe06c6f6a3954c876c4585641730883b8efd996bf93d5688dc727a",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    },
+    {
+      "slices_per_hemisphere": 40,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem40.json",
+      "sha256": "ff2093ad2cc9547b101632a7af22d76ff781f42a446f266ab285e245725d88ec",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    },
+    {
+      "slices_per_hemisphere": 44,
+      "target": "results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem44.json",
+      "sha256": "d425361c77e96ac8b51a2e920b67c75d0a92850e595a9d555dc267d2724437a6",
+      "changed_fields_against_mem20": [
+        ".mem.slices_per_hemisphere",
+        ".stream_topology.bindings.c2c.rx_output.column",
+        ".stream_topology.bindings.c2c.tx_input.column",
+        ".stream_topology.bindings.mem.boundary_columns",
+        ".stream_topology.fabric_template.columns",
+        ".stream_topology.fabric_template.paths"
+      ]
+    }
+  ]
+}

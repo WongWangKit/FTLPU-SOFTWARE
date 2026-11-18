@@ -21,6 +21,7 @@ def main():
     p.add_argument('--token-halves', action='store_true')
     p.add_argument('--with-projection', action='store_true')
     p.add_argument('--paired-projections', action='store_true', help='Two narrow matrices with independent INT8 scales')
+    p.add_argument('--independent-inputs', action='store_true', help='Separate precomputed B/A inputs without projection scheduling')
     p.add_argument('--fp32-ingress', action='store_true')
     p.add_argument('--decay-factor', action='store_true', help='Fuse a separate exp consumer of log-decay')
     p.add_argument('--with-recurrence', action='store_true', help='Check direct gate homes over two FP32 State steps')
@@ -52,17 +53,20 @@ def main():
         operand=graph.project('gate_projection',raw,weight,.01)
         x=bf16(raw @ bf16(weight.astype('f4')*.01).T)
     a_operand=operand; a_reference=x
+    if a.independent_inputs:
+        a_operand=a_reference=bf16(rng.normal(0,1,x.shape))
     if a.paired_projections:
         weight_a=rng.integers(-27,28,(width,64),dtype=np.int8)
         a_operand=graph.project('other_projection',raw,weight_a,.023)
         a_reference=bf16(raw @ bf16(weight_a.astype('f4')*.023).T)
+    separate=a.paired_projections or a.independent_inputs
     gate_inputs=([(operand,'bf16'),(a_operand,'bf16'),(bias,'f32'),(scale,'f32')]
-                 if a.paired_projections else [(operand,'bf16'),(bias,'f32'),(scale,'f32')])
+                 if separate else [(operand,'bf16'),(bias,'f32'),(scale,'f32')])
     g = VectorGraph(graph, 'gates', gate_inputs)
     beta = g.add(0, kind='sigmoid', immediate=0)
-    biased = g.add(1 if a.paired_projections else 0, 2 if a.paired_projections else 1, kind='add')
+    biased = g.add(1 if separate else 0, 2 if separate else 1, kind='add')
     softplus = g.add(biased, kind='softplus', immediate=0)
-    decay = g.add(softplus, 3 if a.paired_projections else 2)
+    decay = g.add(softplus, 3 if separate else 2)
     finals = g.finish((beta, decay))
     if a.with_prefix:
         prefix = graph.vector_tiles('gate_prefix', [(finals[1], 'f32')],
@@ -105,7 +109,8 @@ def main():
             assert np.all(actual[tail] < 0), 'negative scale times positive softplus must stay negative'
         errors.append(error)
     report = dict(status='passed', shape=list(x.shape), nrmse=errors,
-                  precision=('Full FP32 intermediate ingress; FP32 chain arithmetic/output; BF16 projection input'
+                  precision=('Full FP32 intermediate ingress; FP32 chain arithmetic/output'
+                             + ('; BF16 projection input' if a.paired_projections else '')
                              if a.fp32_ingress else 'BF16 upper-plane ingress at spill boundaries, FP32 chain arithmetic and output ABI'))
     if a.log_softplus:
         if not a.decay_factor: report['tail_max_relative_error'] = tail_relative

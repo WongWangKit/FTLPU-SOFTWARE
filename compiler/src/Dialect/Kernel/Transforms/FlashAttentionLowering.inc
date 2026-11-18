@@ -100,9 +100,9 @@ Tensor flashRowCoefficients(const std::string &name, Tensor x, I live, I tile,
 
 Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     const Tensor &k, const Tensor &v, const Tensor &out,
-    float scale, bool causal, I position) {
+    float scale, bool causal, I position, mlir::DenseF32ArrayAttr sinks={}) {
   if(nativeFlashTileEligible(q,k,v,position))
-    return lowerNativeFlashTile(name,q,k,v,out,scale,causal,position);
+    return lowerNativeFlashTile(name,q,k,v,out,scale,causal,position,sinks);
   const I firstNode=nodes.size();
   const I batch=q.shape[0], qt=q.shape[1], qh=q.shape[2], kd=q.shape[3];
   const I kt=k.shape[1], kh=k.shape[2], vd=v.shape[3], group=qh/kh;
@@ -132,6 +132,16 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
       // Keep its lifetime explicit so the memory planner protects the home.
       ActivationRhsTiles sharedQuery;
       Tensor maximum, denominator, numerator, inverse;
+      Tensor sink;
+      if(sinks) {
+        std::vector<float> values;
+        for(I side=0;side<2;++side) {
+          const I h=std::min<I>(pair+side,groups-1)%kh;
+          for(I r=0;r<tile;++r)
+            values.push_back(sinks.asArrayRef()[h*group+(qr+std::min(r,live-1))%group]);
+        }
+        sink=deltaConstant({1,2*tile},values);
+      }
       for(I first=0;first<kt;first+=tile) {
         if(causal && first>position+(qr+live-1)/group) break;
         const auto prefix=name+".group"+std::to_string(pair)+".q"+
@@ -164,15 +174,20 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         }
         auto blockMax=flashTimeOp(prefix+".row_max",score,"multiply","f32",nullptr,1.f,"max");
         auto nextMax=first?flashTimeOp(prefix+".max_update",maximum,"max","f32",&blockMax):blockMax;
+        if(!first && sinks)nextMax=flashTimeOp(prefix+".sink_max",nextMax,"max","f32",&sink);
         auto probability=flashExpDifference(prefix+".shift_exp",score,nextMax);
         // A one-key tile already is its FP32 column sum; reuse the producer.
         const bool singleBlock=first==0 && (first+tile>=kt ||
             (causal && first+tile>position+(qr+live-1)/group));
         Tensor blockSum;
-        if(singleBlock && keys>1)
+        if(singleBlock && keys>1 && !sinks)
           inverse=flashSumInverse(prefix+".row_sum_inverse",probability);
         else blockSum=keys==1?probability:
             flashTimeOp(prefix+".row_sum",probability,"multiply","f32",nullptr,1.f,"add");
+        if(!first && sinks) {
+          auto sinkProbability=flashExpDifference(prefix+".sink_exp",sink,nextMax);
+          blockSum=flashTimeOp(prefix+".sink_sum",blockSum,"add","f32",&sinkProbability);
+        }
         Tensor product;
         if (keys == 1) {
           // A single key contributes the outer product P[:,0] * V[0,:].

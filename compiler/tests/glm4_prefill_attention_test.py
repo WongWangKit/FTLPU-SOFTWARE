@@ -45,6 +45,8 @@ def main():
                         help='legacy diagnostic benchmark: export context in the primary invocation')
     parser.add_argument('--strategy', choices=('all', 'dense', 'flash'), default='all',
                         help='Run one unchanged numerical acceptance path when only that program changed')
+    parser.add_argument('--allow-cross-target-fixture', action='store_true',
+                        help='Reuse hash-verified logical QKV tensors from another target; core-only acceptance, not projection acceptance on this target')
     args = parser.parse_args()
     args.build_dir = args.build_dir.resolve()
     args.target_config = args.target_config.resolve()
@@ -84,7 +86,12 @@ def main():
         # benchmark. Keep their original compiler/runtime provenance even when
         # testing a new compiler or CModel; do not attribute projection execution
         # to the current runner. load_generated_fixture verifies artifact hashes.
-        assert fixture_record['target_sha256'] == provenance['target_sha256'], 'projection target mismatch'
+        same_projection_target = fixture_record['target_sha256'] == provenance['target_sha256']
+        assert same_projection_target or args.allow_cross_target_fixture, 'projection target mismatch'
+        provenance['projection_target_matches_core'] = same_projection_target
+        provenance['projection_executed_on_current_target'] = False
+        if not same_projection_target:
+            provenance['scope'] += '; immutable logical QKV fixture from a different target, no current-target projection acceptance'
         provenance['projection_fixture_reused'] = True
         provenance['projection_runner_matches_core'] = (
             fixture_record['runner_sha256'] == provenance['runner_sha256'])

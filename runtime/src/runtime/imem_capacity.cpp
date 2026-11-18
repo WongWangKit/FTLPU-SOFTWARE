@@ -374,14 +374,69 @@ std::vector<BinaryProgram> plan_compute_imem_segments(const BinaryProgram& progr
         if (!queue.deployment_overflow()) continue;
         if (!queue.physical_overflow()
             || queue.macro_context_overflow()
-            || (queue.kind != QueueKind::Vxm && queue.kind != QueueKind::SxmTranspose
-                && queue.kind != QueueKind::SxmPermute))
-            throw std::invalid_argument("iMEM reload cannot split MEM/MXM or bypass Active Context capacity");
+            || queue.kind > QueueKind::SxmPermute)
+            throw std::invalid_argument("iMEM reload cannot split transport or bypass Active Context capacity");
         for (const auto& source : program.queues)
             if (source.kind == queue.kind && source.index == queue.index)
                 subset.queues.push_back(source);
     }
-    return split_resident_program_at_drains(subset);
+    const auto pieces=split_resident_program_at_drains(subset);
+    // Operator drains are legal cut points, not mandatory image reloads.
+    // Keep adjacent operators in one image while every physical queue fits.
+    const auto merge=[&](std::size_t begin,std::size_t end) {
+        BinaryProgram merged;
+        merged.target_name=subset.target_name;merged.target_abi=subset.target_abi;
+        merged.hardware=subset.hardware;
+        std::vector<std::size_t> nativeCursor;
+        for(auto n=begin;n<end;++n) {
+            for(const auto& source:pieces[n].queues) {
+                auto found=std::find_if(merged.queues.begin(),merged.queues.end(),[&](const auto& q){
+                    return q.kind==source.kind && q.index==source.index;
+                });
+                if(found==merged.queues.end()) {
+                    merged.queues.push_back({source.kind,source.index,{}});
+                    nativeCursor.push_back(0);found=std::prev(merged.queues.end());
+                }
+                const auto qi=static_cast<std::size_t>(found-merged.queues.begin());
+                if(source.kind==QueueKind::Vxm) {
+                    if(merged.max_cycle>nativeCursor[qi])
+                        found->commands.push_back({isa::encode_icu_nop(merged.max_cycle-nativeCursor[qi])});
+                    nativeCursor[qi]=merged.max_cycle;
+                }
+                for(auto cmd:source.commands) {
+                    if(is_macro_schedule_command(cmd)) {
+                        cmd.extension_words[1]+=static_cast<std::uint32_t>(merged.max_cycle);
+                        found->requires_raw_macro=true;
+                    } else if(isa::decode_icu_command_opcode(cmd.command)==isa::IcuCommandOpcode::Nop)
+                        nativeCursor[qi]+=is_icu_control_raw_word_command(cmd)?decode_icu_control_raw_word(cmd).count:isa::decode_icu_nop_cycles(cmd.command);
+                    else ++nativeCursor[qi];
+                    found->commands.push_back(std::move(cmd));
+                }
+            }
+            merged.max_cycle+=pieces[n].max_cycle;
+        }
+        return merged;
+    };
+    std::vector<BinaryProgram> result;
+    for(std::size_t begin=0;begin<pieces.size();) {
+        std::size_t best=begin+1,limit=pieces.size()+1;
+        auto accepted=pieces[begin];
+        for(std::size_t count=2;best<pieces.size();count*=2) {
+            const auto end=std::min(begin+count,pieces.size());
+            auto candidate=merge(begin,end);
+            if(!analyze_physical_imem(candidate).fits()) {limit=end;break;}
+            best=end;accepted=std::move(candidate);
+            if(end==pieces.size())break;
+        }
+        while(best+1<limit) {
+            const auto end=best+(limit-best)/2;
+            auto candidate=merge(begin,end);
+            if(analyze_physical_imem(candidate).fits()){best=end;accepted=std::move(candidate);}
+            else limit=end;
+        }
+        result.push_back(std::move(accepted));begin=best;
+    }
+    return result;
 }
 
 } // namespace ftlpu::software::runtime

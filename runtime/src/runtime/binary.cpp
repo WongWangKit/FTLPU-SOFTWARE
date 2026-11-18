@@ -566,7 +566,7 @@ void write_binding(std::ostream& os, const BinaryBinding& binding)
     // Host output descriptors may enumerate row runs of a large planar
     // concat. This bound protects the software container parser; it is not
     // a hardware queue or iMEM capacity (C2C submits bounded batches).
-    if (binding.pieces.size() > 65536)
+    if (binding.pieces.size() > 1048576)
         throw std::runtime_error("too many binding pieces");
     write_scalar<std::uint32_t>(os, static_cast<std::uint32_t>(binding.pieces.size()));
     for (const auto& piece : binding.pieces) {
@@ -676,7 +676,7 @@ BinaryBinding read_binding(std::istream& is, std::uint32_t version, bool child =
     }
     if (version >= 41) {
         const auto count = read_scalar<std::uint32_t>(is);
-        if (count > 65536 || (child && count))
+        if (count > 1048576 || (child && count))
             throw std::runtime_error("invalid binding piece count");
         for (std::uint32_t i = 0; i < count; ++i)
             binding.pieces.push_back(read_binding(is, version, true));
@@ -1289,7 +1289,7 @@ BinaryBinding read_binding(ByteReader& reader, std::uint32_t version, bool child
     }
     if (version >= 41) {
         const auto count = reader.read<std::uint32_t>();
-        if (count > 65536 || (child && count))
+        if (count > 1048576 || (child && count))
             throw std::runtime_error("invalid binding piece count");
         for (std::uint32_t i = 0; i < count; ++i)
             binding.pieces.push_back(read_binding(reader, version, true));

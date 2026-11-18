@@ -50,13 +50,49 @@ Tensor lowerBlockQuantizedActivation(const std::string &name,const Tensor &input
   // preparation can consume the token-lane views directly and skips this.
   return tokenLanes && materializeResult?join(result,name+".token_major"):result;
 }
+Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
+    const Tensor &weight,const Tensor &output) {
+  const I m=input.shape[0],k=input.shape[1],n=weight.shape[1];
+  if(input.dtype!="bf16" || weight.dtype!="bf16" || k%32 || n%32 || m<1 || m>32)
+    throw std::runtime_error("native BF16 projection requires M1..32, K32/N32");
+  const I perSide=((n+63)/64)*32;V wi,xi;
+  for(I side=0;side<2;++side)for(I row=0;row<perSide;++row)for(I d=0;d<k;++d)
+    wi.push_back(d*n+std::min<I>(side*perSide+row,n-1));
+  for(I side=0;side<2;++side)for(I d=0;d<k;++d)for(I t=0;t<32;++t)
+    xi.push_back(std::min(t,m-1)*k+d);
+  Tensor out;out.shape={2,perSide,32};out.dtype=output.dtype;
+  auto result=lowerActivationBatchMatmul(name,view(weight,wi,{2,perSide,k}),
+      view(input,xi,{2,k,32}),out,false,nullptr,nullptr,true,true,true);
+  if(m<32) {
+    // Consumers may pad/repeat a short token prefix. Establish complete
+    // feature rows before that view so SXM sees whole transpose tiles;
+    // a repeated partial transpose cannot be implemented by a MEM copy.
+    V order;for(I t=0;t<32;++t)for(I d=0;d<n;++d)order.push_back(d*32+t);
+    auto rows=join(view(result,order,{32,n}),name+".partial_token_rows");
+    return sliceRows(rows,0,m);
+  }
+  V order;for(I t=0;t<m;++t)for(I d=0;d<n;++d)order.push_back(d*32+t);
+  return view(result,order,output.shape);
+}
 Tensor lowerProjection(const std::string &name, const Tensor &input,
                        const Tensor &weight, const Tensor &output,
                        mlir::DictionaryAttr attributes,
                        bool quantizeActivation = false) {
   const I tile = target.throughput().mxm_rows;
   const I m = input.shape[0], k = input.shape[1], n = weight.shape[1];
+  if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
+    return lowerNativeBf16Projection(name,input,weight,output);
   const bool fp8 = weight.dtype == "f8E4M3FN";
+  // A decode token occupies a partial M tile. Keep block-FP8 scale and K
+  // accumulation semantics identical to prefill; discard inactive output rows.
+  if (fp8 && tile == 32 && m > 0 && m < tile) {
+    V order;
+    for (I row=0;row<tile;++row)
+      for (I col=0;col<k;++col) order.push_back(std::min(row,m-1)*k+col);
+    auto padded=view(input,order,{tile,k});
+    auto result=output;result.shape[0]=tile;
+    return sliceRows(lowerProjection(name,padded,weight,result,attributes,quantizeActivation),0,m);
+  }
   if (tile != 32 || m <= 0 || n <= 0 || k <= 0 || k % tile
       || (m > tile && m % tile)
       || (fp8 && (m % tile || n % (2 * tile))))

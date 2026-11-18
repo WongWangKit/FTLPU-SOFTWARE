@@ -148,6 +148,45 @@ int main()
     require(low && low->base_row==0 && low->slices.front()==2,
         "transport selected higher rows before a free low-row route");
 
+    MemoryResourcePlanner accessWindows({4,2,64,2});
+    require(accessWindows.reserve({"retained",{0},{0},1,0,16,0,10,true,true,
+        {{0,2},{8,10}}}), "explicit access windows rejected");
+    MemoryResourceRequest idle{"idle_queue_user",16,2,8,true,{{{0},{0},1,16}},true};
+    require(bool(accessWindows.allocate(idle)),
+        "resident data unnecessarily monopolized its idle queue");
+    idle.name="storage_overlap";idle.candidates={{{0},{0},1,0}};idle.search_rows=false;
+    require(!accessWindows.allocate(idle), "idle queue incorrectly released resident bytes");
+    idle.name="instruction_overlap";idle.live_start=1;idle.live_end=3;
+    idle.candidates={{{0},{0},1,32}};
+    require(!accessWindows.allocate(idle), "active coarse command was interleaved");
+    require(!accessWindows.reserve({"invalid_access",{1},{0},1,0,16,2,4,true,true,
+        {{1,3}}}), "access outside storage lifetime accepted");
+    require(!accessWindows.reserve({"empty_access",{1},{0},1,0,16,2,4,true,true,
+        {{3,3}}}), "zero-length instruction interval accepted");
+    // Both sides may have multiple complete instruction domains; do not use
+    // the encompassing residency interval to invent a queue conflict.
+    MemoryResourceRequest gaps{"gaps",16,0,10,true,{{{2},{0},1,0}},true};
+    gaps.queue_accesses={{0,2},{8,10}};
+    require(bool(accessWindows.allocate(gaps)), "gapped request rejected");
+    idle={"between",16,2,8,true,{{{2},{0},1,16}},true};
+    require(bool(accessWindows.allocate(idle)), "half-open access gap not reused");
+
+    MemoryResourcePlanner fragmented({2,1,8,1});
+    require(fragmented.reserve({"fixed",{1},{0},1,3,5,0,5,true,false}),
+        "fragment test setup failed");
+    const auto original=fragmented;
+    MemoryResourceRequest small{"small",3,0,5,false,
+        {{{0},{0},1,0},{{1},{0},1,0}},true};
+    require(fragmented.allocate(small)->slices.front()==0,
+        "default placement unexpectedly changed");
+    MemoryResourceRequest large{"large",8,0,5,false,{{{0},{0},1,0}},true};
+    require(!fragmented.allocate(large), "fragment test did not exercise first-fit failure");
+    fragmented=original; // Full replan, not mutation of an exported address.
+    small.prefer_tight_fit=true;
+    auto tight=fragmented.allocate(small);
+    require(tight && tight->slices.front()==1 && bool(fragmented.allocate(large)),
+        "bounded tight-fit replan did not preserve the large free interval");
+
     std::string reason;
     require(analysis::native_gdn_workspace_fits(target,reason),
         "baseline native GDN arena unexpectedly unavailable");

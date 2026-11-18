@@ -294,8 +294,8 @@ class LogicalGraph:
             beta=beta,decay=decay,core=core,normalized_output=normalized,z=z,gated=gated)
         return attention,state,next_conv
 
-    def layer(self,x,weights,packed,scales,c):
-        attention,state,conv_state=self.attention(x,weights,packed,scales,c)
+    def layer(self,x,weights,packed,scales,c,initial_state=None,conv_state=None):
+        attention,state,conv_state=self.attention(x,weights,packed,scales,c,initial_state,conv_state)
         residual=self.vector_tiles('residual0',[(x,'bf16'),(attention,'bf16')],lambda g:g.add(0,1,kind='add',dtype='bf16'))
         ffn=self.norm('post_attention_norm',residual,bf16(1+weights.post_attention_norm),c.rms_norm_eps)
         down=self.ffn(ffn,packed,scales)

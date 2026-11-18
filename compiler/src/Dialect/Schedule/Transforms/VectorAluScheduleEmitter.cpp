@@ -230,7 +230,7 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
         return first;
     };
     auto head = ops.front();
-    if(packed && ops.size()>=2 && (matchScaleAdd(head,ops[1]) || matchAddScale(head,ops[1]) || matchSquareSum(head,ops[1])))
+    if(packed && ops.size()>=2 && (matchScaleAdd(head,ops[1]) || matchAddScale(head,ops[1]) || matchSquareSum(head,ops[1]) || matchProductSum(head,ops[1])))
         return {0,1};
     if(packed)if(auto fold=matchPointwiseFold(ops);!fold.columns.empty())return fold.columns;
     if (packed && ops.size() >= 2 && reduceAlongRows(head)) {
@@ -306,7 +306,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
     Storage rhsStorage, Storage outStorage, bool packed, int64_t queueBase,
     llvm::ArrayRef<kernel::VectorAluOp> chain, llvm::ArrayRef<int64_t> columns)
 {
-    if(chain.size()==2 && (matchScaleAdd(op,chain[1]) || matchAddScale(op,chain[1]) || matchSquareSum(op,chain[1])))
+    if(chain.size()==2 && (matchScaleAdd(op,chain[1]) || matchAddScale(op,chain[1]) || matchSquareSum(op,chain[1]) || matchProductSum(op,chain[1])))
         return emitPlanarArithmeticFusion(r,chain,target,matchSquareSum(op,chain[1]));
     if(!matchPointwiseFold(chain).columns.empty())return emitPointwiseFold(r,chain,target);
     if(op.getKind()=="head_last_row_scale_transpose") {
@@ -1219,7 +1219,6 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             ++inputSlot;
         }
     struct Live { int64_t slot; int64_t end; };
-    llvm::SmallVector<Live> live;
     const int64_t slotsPerBank = (target.memory().slices_per_hemisphere - 16) / 4;
     llvm::SmallVector<Storage> scratchSlots;
     // Preserve the roomy-target ordering, then use unoccupied ingress banks.
@@ -1235,8 +1234,74 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             });
             if (!occupied) scratchSlots.push_back({slice, bank, true});
         }
+    // Concurrent DMA/producer queues are unavailable in every bank, even
+    // when a private vector scratch value would occupy different SRAM rows.
+    if(auto excluded=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_excluded_mem_slices")) {
+        llvm::SmallVector<int64_t> ids;
+        for(auto value:excluded) {
+            auto id=llvm::dyn_cast<mlir::IntegerAttr>(value);
+            if(!id || id.getInt()<0 || id.getInt()>=target.memory().slices_per_hemisphere)
+                return function.emitError("invalid excluded vector MEM slice");
+            ids.push_back(id.getInt());
+        }
+        llvm::erase_if(scratchSlots,[&](const Storage &st) {
+            return llvm::any_of(ids,[&](int64_t id){return st.slice<=id && id<st.slice+4;});
+        });
+    }
     const int64_t capacity = scratchSlots.size();
     if (!capacity) return function.emitError("no vector graph scratch slice groups");
+    // The ordinary ALU chain only writes its tail to MEM. Under pressure,
+    // do not charge SRAM slots for values carried by its Previous connection.
+    // Keep the existing placement when it fits, so larger targets retain
+    // their validated addresses. Specialized multi-output fusions are not
+    // treated as register-only chains here.
+    llvm::SmallVector<bool> registerOnly(ops.size(),false);
+    for(std::size_t first=0;first<ops.size();) {
+        const auto columns=chainColumns(llvm::ArrayRef(ops).drop_front(first),packed);
+        const auto chain=llvm::ArrayRef(ops).slice(first,columns.size());
+        const bool ordinary=llvm::all_of(chain,[](auto op) {
+            const auto kind=op.getKind();
+            return !op.getReduce() && (kind=="add" || kind=="subtract" || kind=="multiply" ||
+                kind=="negate" || kind=="max" || kind=="min" || kind=="exp" || kind=="log" ||
+                kind=="reciprocal" || kind=="rsqrt" || kind=="bypass" || kind=="cast");
+        });
+        if(ordinary)for(std::size_t i=0;i+1<chain.size();++i) {
+            auto stage=chain[i];
+            registerOnly[first+i]=llvm::all_of(stage.getResult().getUsers(),[&](auto *user) {
+                return llvm::any_of(chain,[&](auto candidate){return candidate.getOperation()==user;});
+            });
+        }
+        first+=chain.size();
+    }
+    llvm::SmallVector<Storage> outputs;
+    const auto allocateOutputs=[&](bool compact) {
+        auto homes=storage;
+        llvm::SmallVector<Live> live;
+        outputs.clear();
+        for(auto [index,op]:llvm::enumerate(ops)) {
+            llvm::erase_if(live,[&](const Live &item){return item.end<static_cast<int64_t>(index);});
+            if(compact && registerOnly[index]) {
+                // A shape-compatible descriptor is kept for IR bookkeeping;
+                // the emitter does not issue a read or write for this value.
+                outputs.push_back(homes.lookup(op.getLhs()));
+            } else {
+                int64_t slot=0;
+                for(;slot<capacity;++slot)
+                    if(llvm::none_of(live,[&](const Live &item){return item.slot==slot;}))break;
+                if(slot==capacity)return false;
+                outputs.push_back(ops.size()==1?Storage{planar_graph_scratch_slice(target),0,true}:scratchSlots[slot]);
+                live.push_back({slot,lastUse.lookup(op.getResult())});
+            }
+            homes[op.getResult()]=outputs.back();
+        }
+        return true;
+    };
+    bool compact=false;
+    if(!allocateOutputs(false)) {
+        compact=true;
+        if(!allocateOutputs(true))return function.emitError("vector graph live values exceed MEM capacity after register-chain allocation");
+        function->setAttr("ftlpu.vector_register_temporaries",r.getUnitAttr());
+    }
     const bool requireFp32 = llvm::any_of(ops, [](auto alu) {
         return alu->hasAttr("ftlpu.vector_require_fp32");
     });
@@ -1250,15 +1315,10 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
                 function->hasAttr("ftlpu.vector_fixed_ports")) ? "both" : st.west ? "west" : "east", st.bank, wordPacked, target.memory().bytes_per_word);
     };
     for (auto [index, op] : llvm::enumerate(ops)) {
-        llvm::erase_if(live, [&](const Live& item) { return item.end < static_cast<int64_t>(index); });
-        int64_t slot = 0;
-        for (; slot < capacity; ++slot)
-            if (llvm::none_of(live, [&](const Live& item) { return item.slot == slot; })) break;
-        if (slot == capacity) return op.emitError("vector graph live values exceed MEM capacity");
         if (!storage.contains(op.getLhs()) || !storage.contains(op.getRhs()))
             return op.emitError("vector graph operand has no storage plan");
-        const Storage output = ops.size() == 1 ? Storage{planar_graph_scratch_slice(target), 0, true}
-            : scratchSlots[slot];
+        const Storage output = outputs[index];
+        if(compact && registerOnly[index])op->setAttr("ftlpu.vector_register_result",r.getUnitAttr());
         op->setAttr("ftlpu.vector_lhs_placement", plan(op.getLhs(), storage.lookup(op.getLhs())));
         op->setAttr("ftlpu.vector_rhs_placement", plan(op.getRhs(), storage.lookup(op.getRhs())));
         op->setAttr("ftlpu.vector_result_placement", plan(op.getResult(), output));
@@ -1384,7 +1444,6 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         }
         op->setAttr("ftlpu.vector_packed", r.getBoolAttr(packed));
         storage[op.getResult()] = output;
-        live.push_back({slot, lastUse.lookup(op.getResult())});
     }
     return planNativeVectorWorkspaces(function,target);
 }

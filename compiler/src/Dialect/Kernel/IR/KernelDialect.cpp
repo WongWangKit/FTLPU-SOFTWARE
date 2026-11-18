@@ -100,10 +100,10 @@ LogicalResult BlockFp8ProjectionOp::verify()
         || !isa<Float8E4M3FNType>(w.getElementType()) || !isa<Float8E8M0FNUType>(s.getElementType()))
         return emitOpError("requires BF16 activation/output, E4M3FN weights and UE8M0 scales");
     const auto m = x.getDimSize(0), k = x.getDimSize(1), n = w.getDimSize(0);
-    if (m <= 0 || m % 32 || k <= 0 || k % (32*groups) || n <= 0 || n % (64*groups)
+    if (m <= 0 || (m > 32 && m % 32) || k <= 0 || k % (32*groups) || n <= 0 || n % (64*groups)
         || w.getDimSize(1) != k/groups || s.getDimSize(0) != n / 32 || s.getDimSize(1) != k/groups / 32
         || y.getDimSize(0) != m || y.getDimSize(1) != n)
-        return emitOpError("requires M/K aligned to 32, N aligned to 64 and matching scale/output shapes");
+        return emitOpError("requires M1..32 or aligned M, K32, N64 and matching scale/output shapes");
     return success();
 }
 
@@ -120,9 +120,9 @@ LogicalResult BlockFp8ScaleOp::verify()
     return success();
 }
 
-static bool hcStreamType(RankedTensorType type) {
+static bool hcStreamType(RankedTensorType type, bool partialTokens=false) {
     return type.hasStaticShape() && type.getRank()==3 && type.getElementType().isBF16()
-        && type.getDimSize(0)>0 && type.getDimSize(0)%32==0
+        && type.getDimSize(0)>0 && (partialTokens || type.getDimSize(0)%32==0)
         && type.getDimSize(1)>=2 && type.getDimSize(1)<=8
         && type.getDimSize(2)>0 && type.getDimSize(2)%32==0;
 }
@@ -131,7 +131,7 @@ static bool hcTensorType(RankedTensorType type, ArrayRef<int64_t> shape) {
 }
 LogicalResult HcMixesOp::verify() {
     auto x=getInput().getType();
-    if(!hcStreamType(x)) return emitOpError("requires BF16 X[T,H,D], T/D aligned to 32, 2 <= H <= 8");
+    if(!hcStreamType(x,true)) return emitOpError("requires BF16 X[T,H,D], positive T, D aligned to 32, 2 <= H <= 8");
     const int64_t t=x.getDimSize(0),h=x.getDimSize(1),d=x.getDimSize(2),fields=h*(h+2);
     if(!hcTensorType(getWeight().getType(),{fields,h*d}) || !hcTensorType(getScale().getType(),{3})
        || !hcTensorType(getBase().getType(),{fields}) || !hcTensorType(getPre().getType(),{t,h})
@@ -146,14 +146,14 @@ LogicalResult HcMixesOp::verify() {
 }
 LogicalResult HcPreOp::verify() {
     auto x=getInput().getType();
-    if(!hcStreamType(x) || !hcTensorType(getPre().getType(),{x.getDimSize(0),x.getDimSize(1)})
+    if(!hcStreamType(x,true) || !hcTensorType(getPre().getType(),{x.getDimSize(0),x.getDimSize(1)})
        || !hcTensorType(getResult().getType(),{x.getDimSize(0),x.getDimSize(2)}))
-        return emitOpError("requires BF16 X[T,H,D], pre[T,H] and result[T,D], T/D aligned to 32");
+        return emitOpError("requires BF16 X[T,H,D], pre[T,H] and result[T,D], positive T and D aligned to 32");
     return success();
 }
 LogicalResult HcPostOp::verify() {
     auto x=getResidual().getType();
-    if(!hcStreamType(x))return emitOpError("requires BF16 residual[T,H,D], T/D aligned to 32");
+    if(!hcStreamType(x,true))return emitOpError("requires BF16 residual[T,H,D], positive T and D aligned to 32");
     const int64_t t=x.getDimSize(0),h=x.getDimSize(1),d=x.getDimSize(2);
     if(!hcTensorType(getInput().getType(),{t,d}) || !hcTensorType(getPost().getType(),{t,h})
        || !hcTensorType(getComb().getType(),{t,h,h}) || getResult().getType()!=x)

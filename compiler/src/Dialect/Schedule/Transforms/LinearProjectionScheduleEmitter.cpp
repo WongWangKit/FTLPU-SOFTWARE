@@ -253,11 +253,15 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         op.emitError("projection/vector overlap requires hemisphere-local OneVector projection tiles");
         return mlir::failure();
     }
-    // Vector kernels use fixed VXM operand/result ports. A concurrent MXM uses
-    // the independent E10/11 activation and W10/11 result pairs.
+    // C3/C7 FP32 results occupy forward ports 2..17. A page consumer
+    // and the wide transpose uses forward 16..19. Keep MXM activations on
+    // 20/21, with MXM results on reverse
+    // 10/11 (packed 42/43), outside VXM reverse operand ports 0..7/16..23.
+    const auto consumerAttr=op.getConfig().getAs<mlir::BoolAttr>("projection_consumer_overlap");
+    const bool consumerOverlap=vectorOverlap && consumerAttr && consumerAttr.getValue();
     const int64_t resultStream = vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
     const auto activationStreamFor = [&](int64_t hemisphere) {
-        return (vectorOverlap || solveOverlap) ? resultStream : hemisphere * 2;
+        return consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
     };
     const int64_t weightStreamBase = target.streams().streams_per_direction
         - ((vectorOverlap || solveOverlap) ? 1 : target.throughput().mxm_int8_load_streams_per_cycle);

@@ -96,10 +96,12 @@ bool contains(const V &v, I x) {
 bool overlap(mlir::DictionaryAttr a, mlir::DictionaryAttr b) {
   // A segmented matrix read aliases several producer queues. Reserve every
   // queue in ordinary allocation/conflict checks, not just its first home.
-  if(auto segments=a.getAs<mlir::ArrayAttr>("mxm_rhs_segments"))
-    return llvm::any_of(segments,[&](auto p){return overlap(llvm::cast<mlir::DictionaryAttr>(p),b);});
-  if(auto segments=b.getAs<mlir::ArrayAttr>("mxm_rhs_segments"))
-    return llvm::any_of(segments,[&](auto p){return overlap(a,llvm::cast<mlir::DictionaryAttr>(p));});
+  for(auto name:{"mxm_rhs_segments","flash_source_segments","projection_source_segments"}) {
+    if(auto segments=a.getAs<mlir::ArrayAttr>(name))
+      return llvm::any_of(segments,[&](auto p){return overlap(llvm::cast<mlir::DictionaryAttr>(p),b);});
+    if(auto segments=b.getAs<mlir::ArrayAttr>(name))
+      return llvm::any_of(segments,[&](auto p){return overlap(a,llvm::cast<mlir::DictionaryAttr>(p));});
+  }
   if (text(a, "hemisphere") != text(b, "hemisphere") &&
       text(a, "hemisphere") != "both" && text(b, "hemisphere") != "both")
     return false;
@@ -319,6 +321,7 @@ struct Node {
   I projectionConvGroup = -1;
   bool projectionConvReady = false;
   bool projectionVectorMember = false;
+  bool residentProjectionInput = false;
   I pointwiseGroup = -1, pointwiseRow = 0;
   V pointwiseShape;
   bool recurrent = false;
@@ -514,6 +517,16 @@ public:
     if (mlir::failed(pm.run(*n.module)))
       throw std::runtime_error("native tensor lowering failed: " + n.name);
     if (std::getenv("FTLPU_GRAPH_PROGRESS")) llvm::errs()<<"graph: tensor planned "<<n.name<<"\n";
+    if(n.function->hasAttr("ftlpu.projection_page_statistics")) {
+      const auto paging=fc::target::GraphWeightPaging::resolve(target,policies);
+      if(paging.overlap) {
+        llvm::SmallVector<mlir::Attribute> excluded;
+        mlir::Builder b(&context);
+        for(I slice=paging.slice_base;slice<paging.slice_base+paging.slice_count;++slice)
+          excluded.push_back(b.getI64IntegerAttr(slice));
+        n.function->setAttr("ftlpu.vector_excluded_mem_slices",b.getArrayAttr(excluded));
+      }
+    }
     if (mlir::failed(fc::schedule::planVectorAluMemory(n.function, target, true)))
       throw std::runtime_error("native vector storage planning failed: " +
                                n.name);
@@ -673,6 +686,17 @@ public:
     };
     n.function.walk([&](mlir::Operation *op) {
       for (auto attr : op->getAttrs()) {
+        if(auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(op)) {
+          // Register-only chain descriptors are not native SRAM workspaces.
+          // Reserve the real ingress and chain tail, not bookkeeping homes
+          // attached to Previous/ALU values that never issue MEM traffic.
+          const auto name=attr.getName().strref();
+          if(name=="ftlpu.vector_result_placement" && op->hasAttr("ftlpu.vector_register_result"))continue;
+          auto value=name=="ftlpu.vector_lhs_placement"?alu.getLhs():
+                     name=="ftlpu.vector_rhs_placement"?alu.getRhs():mlir::Value{};
+          if(value)if(auto *producer=value.getDefiningOp();
+              producer && producer->hasAttr("ftlpu.vector_register_result"))continue;
+        }
         bool returned = false;
         std::set<std::string> graphRoles;
         for (I idx = 0; idx < I(n.inputs.size()); ++idx) {
@@ -1246,6 +1270,7 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
   #include "DenseAttentionLowering.inc"
   #include "ProjectionGraphLowering.inc"
   #include "RotaryGraphLowering.inc"
+  #include "PlanarAttentionGraphLowering.inc"
   #include "MhcGraphLowering.inc"
 
   std::vector<Tensor> lower(const J &j, std::vector<Tensor> input,
@@ -1277,10 +1302,28 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         std::vector<Tensor> arguments;
         for(auto operand:operation->getOperands())
           arguments.push_back(input.at(llvm::cast<mlir::BlockArgument>(operand).getArgNumber()));
+        const I live=arguments[0].shape[0], padded=(live+31)/32*32;
+        if(live!=padded) {
+          // Each token is independent; unused lanes repeat the last live row.
+          // Mixes parameters are constant across tokens and must not be padded.
+          const I count=llvm::isa<fc::kernel::HcMixesOp>(operation)?1:arguments.size();
+          for(I i=0;i<count;++i) {
+            auto &arg=arguments[i];const I width=arg.size()/live;V order;
+            for(I row=0;row<padded;++row)for(I col=0;col<width;++col)
+              order.push_back(std::min(row,live-1)*width+col);
+            auto shape=arg.shape;shape[0]=padded;arg=view(arg,order,shape);
+          }
+        }
+        std::vector<Tensor> result;
         if(auto op=llvm::dyn_cast<fc::kernel::HcMixesOp>(operation))
-          return lowerHcMixes(name,arguments,op.getIterations(),op.getEpsilon().convertToFloat(),op.getNormEpsilon().convertToFloat());
-        if(llvm::isa<fc::kernel::HcPreOp>(operation))return {lowerHcPre(name,arguments[0],arguments[1])};
-        return {lowerHcPost(name,arguments)};
+          result=lowerHcMixes(name,arguments,op.getIterations(),op.getEpsilon().convertToFloat(),op.getNormEpsilon().convertToFloat());
+        else if(llvm::isa<fc::kernel::HcPreOp>(operation))result={lowerHcPre(name,arguments[0],arguments[1])};
+        else result={lowerHcPost(name,arguments)};
+        if(live!=padded)for(auto &value:result) {
+          auto shape=value.shape;shape[0]=live;
+          value=view(value,range(value.size()/padded*live),shape);
+        }
+        return result;
       }
     }
     if(parsedFunction.front().getOperations().size()==2 && input.size()==1 && outputs.size()==1)
@@ -1294,7 +1337,24 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         if(interleaved && interleaved.getValue()) {
           if(mlir::failed(op.verify())) throw std::runtime_error("invalid standalone RoPE");
           const auto inverse=op->getAttrOfType<mlir::BoolAttr>("inverse");
+          const auto parameter=[&](llvm::StringRef key,float fallback) {
+            auto value=op->getAttrOfType<mlir::FloatAttr>(key);return value?value.getValueAsDouble():fallback;
+          };
           return {lowerInterleavedRotary(name,input[0],integer(op,"rotary_dim",op.getHeadDim()),
+              integer(op,"rotary_offset",0),op.getTheta().convertToFloat(),inverse && inverse.getValue(),integer(op,"position_offset",0),integer(op,"position_stride",1),
+              integer(op,"yarn_original_length",0),parameter("yarn_factor",1.f),parameter("yarn_beta_fast",32.f),parameter("yarn_beta_slow",1.f))};
+        }
+        const auto factor=op->getAttrOfType<mlir::FloatAttr>("attention_factor");
+        const I rotaryDim=integer(op,"rotary_dim",op.getHeadDim());
+        const auto wide=policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
+        if(wide && wide.getValue() && input[0].dtype=="bf16" &&
+           input[0].shape.size()==3 && input[0].shape[0]%32==0 &&
+           input[0].shape[2]%32==0 && rotaryDim>0 && rotaryDim<=256 &&
+           rotaryDim%64==0 && integer(op,"rotary_offset",0)%32==0 &&
+           (!factor || factor.getValueAsDouble()==1.0)) {
+          if(mlir::failed(op.verify()))throw std::runtime_error("invalid standalone RoPE");
+          const auto inverse=op->getAttrOfType<mlir::BoolAttr>("inverse");
+          return {lowerHalfSplitRotary(name,input[0],integer(op,"rotary_dim",op.getHeadDim()),
               integer(op,"rotary_offset",0),op.getTheta().convertToFloat(),inverse && inverse.getValue(),integer(op,"position_offset",0))};
         }
       }
@@ -1472,6 +1532,14 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
     if (input.size()==1 && outputs.size()==1 && llvm::all_of(parsedFunction.front(),[](mlir::Operation& op) {
           return llvm::isa<fc::kernel::ReshapeOp,mlir::func::ReturnOp>(op);
         })) return {view(input[0],range(input[0].size()),outputs[0].shape)};
+    if(parsedFunction.front().getOperations().size()==2 && input.size()==2 && outputs.size()==1)
+      if(auto op=llvm::dyn_cast<fc::kernel::ElementwiseOp>(parsedFunction.front().front())) {
+        const auto arg=[](mlir::Value v){return llvm::cast<mlir::BlockArgument>(v).getArgNumber();};
+        auto result=deltaAlu(name,input[arg(op.getLhs())],input[arg(op.getRhs())],
+            op.getKind().str(),false,outputs[0].dtype,true,true);
+        nodes.back().function->setAttr("ftlpu.vector_independent_ports",mlir::BoolAttr::get(&context,true));
+        return {result};
+      }
     auto patterns = fc::kernel::match_decoder_graph(*parsed->getOps<mlir::func::FuncOp>().begin());
     if (!patterns.ffns.empty()) {
       auto &ffn = patterns.ffns.front();
@@ -1521,8 +1589,13 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
       // instructions. Decode retains its independent native strategy.
       const I workspaceRows = target.memory().sram_depth_rows /
           (retainedAcrossFfn ? 2 : 1);
+      // The FFN hidden activation stores every logical column in each
+      // mirrored planar home. Hemisphere output parallelism does not halve
+      // its row footprint. Bound N by that actual representation so the
+      // native subgraph never falls back to distributed16 for an oversized
+      // hidden matrix.
       const I batch = hw.vxm_alus == 16 && m >= tile
-          ? (workspaceRows / tokenRows) * alignment
+          ? ((workspaceRows / tokenRows) * tile / alignment) * alignment
           : hidden;
       if (batch <= 0)
         throw std::runtime_error("FFN token tile exceeds on-chip temporary capacity");
@@ -1609,6 +1682,8 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
     }
     if (!patterns.attentions.empty()) {
       auto &attention = patterns.attentions.front();
+      if(patterns.attentions.size()==1 && planarAttentionEligible(attention))
+        return lowerPlanarAttention(name,attention,parsedFunction,input);
       const I m = attention.query.getM(), width = attention.query.getK();
       const I heads = attention.query_rope.getHeads();
       const I kvHeads = attention.key_rope.getHeads();
@@ -1766,7 +1841,7 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
     }
     if ((source.find("ftlpu.kernel.rms_norm") != std::string::npos
          || source.find("ftlpu.kernel.l2_norm") != std::string::npos)
-        && input[0].shape[0] > 1 && input[0].shape[0] < 32) {
+        && input[0].shape[0] >= 1 && input[0].shape[0] < 32) {
       // Independent normalization rows may occupy a partial hardware tile.
       // Duplicate a logical row in unused lanes; retain only live results.
       const I live = input[0].shape[0];
@@ -2049,6 +2124,12 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         throw std::runtime_error("gdn_prefill_strategy must be tokenwise or chunkwise");
       if(strategy && strategy.getValue()=="tokenwise")
         return lowerTokenwiseDelta(name,input,outputs,heads,delta.getKeyDim(),delta.getValueDim());
+      // Short recurrence scans use target-aware, bounded state groups too.
+      // The legacy decode arena contains fixed slice IDs and cannot describe
+      // a reduced-MEM target, even when only one token is computed.
+      if(!strategy && input[0].shape[0]<32 && input[0].dtype=="bf16" &&
+          delta.getKeyDim()%32==0 && delta.getValueDim()%32==0)
+        return lowerTokenwiseDelta(name,input,outputs,heads,delta.getKeyDim(),delta.getValueDim());
       if(input[5].dtype=="bf16")
         throw std::runtime_error("BF16 recurrent State storage currently requires explicit tokenwise strategy");
       const I requestedChunk=integer(delta,"chunk_size",integer(function,"ftlpu.gdn_chunk_size"));
@@ -2266,6 +2347,7 @@ public:
   mlir::Location loc;
   mlir::DictionaryAttr maskPlacement;
   I cursor = 64, internal = 1000, bridges = 0, period, group;
+  std::set<I> concurrentTransportStreams;
   llvm::json::Array transportDomains;
   std::string transportPhase = "initialization";
   std::string transportReason = "initialization_layout";
@@ -2500,7 +2582,12 @@ public:
     if (!sameCopyFormat(src,dst)) return false;
     const auto ss=slices(src), ds=slices(dst);
     return text(src,"hemisphere")!=text(dst,"hemisphere") ||
-        (ss[0]/group!=ds[0]/group && ss[1]/group!=ds[1]/group);
+        llvm::all_of(llvm::zip(ss,ds),[&](auto planes) {
+          // FP32 has four byte planes. A shifted quad can cross SR columns
+          // for its low pair while its high pair remains in the same one.
+          // Every plane needs a real hop; otherwise use the passive bridge.
+          return std::get<0>(planes)/group!=std::get<1>(planes)/group;
+        });
   }
   void scalarDomain(mlir::DictionaryAttr src, mlir::DictionaryAttr dst, I a,
                     I z, const Domain &d, bool tapLocal = false) {
@@ -2515,9 +2602,20 @@ public:
       // interval. Native Conv/projection domains use the same contract.
       const std::array<I,3> copyIntervals={1,d.count[0],d.count[0]*d.count[1]};
       I maxLatency = 0;
+      I copyStream=20;
+      const I directions=target.streams().streams_per_direction;
+      for(;copyStream+I(ss.size())<=directions;++copyStream) {
+        bool free=true;
+        for(I p=0;p<I(ss.size());++p)
+          free &= !concurrentTransportStreams.count(copyStream+p) &&
+                  !concurrentTransportStreams.count(directions+copyStream+p);
+        if(free)break;
+      }
+      if(copyStream+I(ss.size())>directions)
+        throw GraphSramAllocationFailure("no independent passive transport SR range");
       for (I p = 0; p < I(ss.size()); ++p) {
         I sourceGroup = ss[p] / group, destGroup = ds[p] / group;
-        I readStream = 20 + p, writeStream = 20 + p, latency = 0;
+        I readStream = copyStream + p, writeStream = copyStream + p, latency = 0;
         if (text(src, "hemisphere") != text(dst, "hemisphere")) {
           readStream += target.streams().streams_per_direction;
           // Passive SR crosses at the VXM input boundary, without traversing
@@ -3081,6 +3179,31 @@ public:
   I transportNode = -1;
   llvm::json::Array transportBufferPlan;
   llvm::json::Array memoryResourceAllocations;
+  bool tightFitMemory = false;
+  std::map<I, fc::analysis::MemoryAccessInterval> accessStageCache;
+  fc::analysis::MemoryAccessInterval accessStage(I index) {
+    if(auto found=accessStageCache.find(index);found!=accessStageCache.end())return found->second;
+    I begin=index,end=index+1;
+    // Enclose the whole concurrent group. No queue may be borrowed between
+    // beats of a coarse instruction, including paired/overlapped producers.
+    bool changed=true;
+    while(changed) {
+      changed=false;
+      for(I member=begin;member<end && member<I(planner.nodes.size());++member) {
+        const auto& node=planner.nodes[member];
+        for(I peer=0;peer<I(planner.nodes.size());++peer) {
+          const auto& other=planner.nodes[peer];
+          if((node.parallel>=0 && node.parallel==other.parallel) ||
+              (node.projectionConvGroup>=0 && node.projectionConvGroup==other.projectionConvGroup) ||
+              node.projectionSolvePeer==peer || other.projectionSolvePeer==member) {
+            if(peer<begin) { begin=peer;changed=true; }
+            if(peer>=end) { end=peer+1;changed=true; }
+          }
+        }
+      }
+    }
+    return accessStageCache[index]={begin,end};
+  }
   mlir::DictionaryAttr allocateTransportBuffer(mlir::DictionaryAttr preferred,
       llvm::ArrayRef<mlir::DictionaryAttr> protectedBuffers) {
     const I planes=slices(preferred).size(), rows=field(preferred,"instruction_count");
@@ -3304,6 +3427,19 @@ public:
                : t.dtype == "f32" ? 4
                                   : 2,
       depth = s.target.memory().sram_depth_rows;
+    // Value-x16 may repeat the same physical slice group for different head
+    // blocks. Those blocks occupy different rows, already covered by rows;
+    // repeated routing entries are not additional physical byte planes.
+    V valueSliceMap;
+    if(prototype && text(prototype,"kind")=="fp16_value_x16") {
+      V unique;
+      for(I slice:slices(prototype)) {
+        auto it=std::find(unique.begin(),unique.end(),slice);
+        if(it==unique.end()) {valueSliceMap.push_back(unique.size());unique.push_back(slice);}
+        else valueSliceMap.push_back(it-unique.begin());
+      }
+      planes=unique.size();
+    }
     // Final view materialization starts after all native kernels. Earlier
     // kernel scratch reservations must not prevent reusing their SRAM here.
     // Nonzero external state is uploaded before the first node, even when
@@ -3322,7 +3458,12 @@ public:
     // A directly consumed producer is read concurrently with that consumer's
     // weight domain. Disjoint SRAM rows do not permit two READ3Ds on one ICU.
     // Prove this at producer placement, before the consumer adopts its home.
-    std::vector<mlir::DictionaryAttr> consumerConcurrentQueues;
+    struct ConsumerQueue { mlir::DictionaryAttr home; fc::analysis::MemoryAccessInterval access; };
+    std::vector<ConsumerQueue> consumerConcurrentQueues;
+    std::vector<fc::analysis::MemoryAccessInterval> accesses;
+    bool knownAccesses=key.first>=0 && key.first<I(planner.nodes.size())
+        && bool(planner.nodes[key.first].module);
+    if(key.first>=0)accesses.push_back(accessStage(key.first));
     if (key.first >= 0)
       for (I user=key.first+1; user<=dead && user<I(planner.nodes.size()); ++user) {
         auto& consumer=planner.nodes[user];
@@ -3332,16 +3473,24 @@ public:
           });
         });
         if (!reads) continue;
+        // Virtual views/joins can forward a storage alias to later users.
+        // Until those alias accesses are traced transitively, keep the old
+        // whole-residency reservation rather than treating the view as a drain.
+        knownAccesses &= bool(consumer.module);
+        const auto access=accessStage(user);
+        accesses.push_back(access);
         for (auto input:consumer.in)
           if (text(input,"kind")=="w8a16_mxm_weight_striped")
-            consumerConcurrentQueues.push_back(input);
+            consumerConcurrentQueues.push_back({input,access});
         // Conv streams its causal input while writing the partial MAC image.
         // Both members of a paired Conv group contribute their reflected
         // private queues; row-disjoint direct ingress is still a conflict.
         if (consumer.function && !consumer.function.getOps<fc::tensor::DepthwiseConv1DTaskOp>().empty())
-          consumerConcurrentQueues.insert(consumerConcurrentQueues.end(),
-              consumer.workspaces.begin(),consumer.workspaces.end());
+          for(auto workspace:consumer.workspaces)
+            consumerConcurrentQueues.push_back({workspace,access});
       }
+    if(key.first>=0 && dead==I(planner.nodes.size()))accesses.push_back({dead,dead+1});
+    if(!knownAccesses)accesses.clear();
     // A concurrent projection and its consumer groups can touch native
     // scratch throughout the same physical interval. Enclose that interval
     // when testing fixed (non-allocator) workspace row reservations.
@@ -3350,6 +3499,10 @@ public:
     if(dead>=0 && dead<I(planner.nodes.size()) && planner.nodes[dead].projectionConvGroup>=0) {
       const I group=planner.nodes[dead].projectionConvGroup;
       while(dead+1<I(planner.nodes.size()) && planner.nodes[dead+1].projectionConvGroup==group)++dead;
+    }
+    for(auto access:accesses) {
+      born=std::min(born,access.begin);
+      dead=std::max(dead,access.end-1);
     }
     V pairs;
     // Keep immutable constants in activation storage where possible. Filling
@@ -3416,13 +3569,22 @@ public:
       }
     };
     for(const auto& entry:live)protect(entry.second,"graph.live",born,dead+1);
-    for(auto p:forbiddenQueues)protect(p,"operator.concurrent",born,dead+1,true);
-    for(auto p:consumerConcurrentQueues)protect(p,"consumer.concurrent",born,dead+1,true);
+    // Operator-private queues are concurrent at production, not for the
+    // entire residency of the retained result. Unknown/external requests
+    // retain their conservative interval.
+    const auto producerAccess=knownAccesses?accessStage(key.first)
+        :fc::analysis::MemoryAccessInterval{born,dead+1};
+    for(auto p:forbiddenQueues)protect(p,"operator.concurrent",producerAccess.begin,producerAccess.end,true);
+    for(auto q:consumerConcurrentQueues)protect(q.home,"consumer.concurrent",q.access.begin,q.access.end,true);
     for(const auto& busy:exclusiveReadQueues)
       if(key!=busy.owner)protect(busy.p,"exclusive.read",busy.begin,busy.end+1,true);
     const auto addRegion=[&](std::string name,I slice,I bank,unsigned side,I row,I count,I begin,I end) {
-      if(!resources.addConstraint({std::move(name),{slice},{bank},side,row,count,begin,end,true,false}))
-        throw GraphSramAllocationFailure("invalid native resource reservation");
+      if(!resources.addConstraint({name,{slice},{bank},side,row,count,begin,end,true,false}))
+        throw GraphSramAllocationFailure("invalid native resource reservation: "+name+
+            " slice="+std::to_string(slice)+" bank="+std::to_string(bank)+
+            " side="+std::to_string(side)+" rows="+std::to_string(row)+"+"+std::to_string(count)+
+            " live="+std::to_string(begin)+".."+std::to_string(end)+
+            (begin>=0 && begin<I(planner.nodes.size())?" node="+planner.nodes[begin].name:""));
     };
     for(const auto& [location,ranges]:native)
       for(auto [begin,end]:ranges)addRegion("transport.workspace",location.second,1,
@@ -3440,6 +3602,8 @@ public:
     request.name="graph."+std::to_string(key.first)+":"+std::to_string(key.second);
     request.rows=rows;request.live_start=born;request.live_end=dead+1;
     request.reserve_queue=true;request.search_rows=true;
+    request.queue_accesses=accesses;
+    request.prefer_tight_fit=tightFitMemory;
     // Preserve deterministic ordering, including inherited layout preferences.
     for(const auto& entry:live)request.row_candidates.push_back(field(entry.second,"base_row")+
         field(entry.second,"instruction_count"));
@@ -3486,6 +3650,11 @@ public:
           :(planes==4?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar"),
           result->slices,hemisphere,allocationBank,row,rows);
       if(prototype)p=s.change(p,J{{"kind",text(prototype,"kind")},{"instruction_count",rows}});
+      if(!valueSliceMap.empty()) {
+        V routed;
+        for(I index:valueSliceMap)routed.push_back(result->slices[index]);
+        p=s.change(p,J{{"slices",s.array(routed)}});
+      }
       if(prototype && prototype.get("partition_row_sides")) {
         mlir::NamedAttrList mapped(p);
         for(auto name:{"partition_row_sides","partition_row_indices","partition_storage_rows"})
@@ -3500,11 +3669,17 @@ public:
       if(prototype && field(prototype,"bank_tile_rows"))
         p=s.change(p,J{{"bank_tile_rows",field(prototype,"bank_tile_rows")}});
       const auto& stats=resources.lastSearch();
+      llvm::json::Array queueAccesses;
+      for(auto access:request.queue_accesses)
+        queueAccesses.push_back(J{{"begin",access.begin},{"end_exclusive",access.end}});
       memoryResourceAllocations.push_back(J{{"name",request.name},{"side",hemisphere},
           {"slices",s.array(result->slices)},{"banks",s.array(result->banks)},
           {"base_row",row},{"rows",rows},{"live_start",born},{"live_end_exclusive",dead+1},
           {"candidates_checked",stats.candidates},{"storage_rejections",stats.storage_rejections},
-          {"queue_rejections",stats.queue_rejections}});
+          {"queue_rejections",stats.queue_rejections},
+          {"queue_accesses",std::move(queueAccesses)},
+          {"queue_interval_policy",accesses.empty()?"whole_residency":"complete_node_groups"},
+          {"placement_policy",tightFitMemory?"tight_fit":"first_fit"}});
       cache[key]=p;live[key]=p;
       return p;
     }
@@ -3739,9 +3914,21 @@ public:
                 (text(p,"kind")=="token_partition_planar" ||
                  text(p,"kind")=="token_partition_east_first_planar"))) {
       last[{-2, index}] = directLastUse;
-      p = allocate({-2, index}, t, text(p, "hemisphere"), !scalar(p),
+      try {
+        p = allocate({-2, index}, t, text(p, "hemisphere"), !scalar(p),
                    forbiddenQueues.empty() && !(text(p,"kind")=="fp16_pair_planar" && slices(p).size()>2)
                        ?mlir::DictionaryAttr{}:p,forbiddenQueues);
+      } catch(const GraphSramAllocationFailure&) {
+        // A mirrored immutable vector need not occupy both fabrics from
+        // program start. Retain a single-side planar upload and let the
+        // ordinary graph transport materialize both sides at its consumer.
+        // This is a storage fallback, not a relaxation of consumer queues.
+        if(!s.planarTransport() || text(original,"hemisphere")!="both" ||
+           text(original,"kind")!="fp32_quad_planar" ||
+           t.shape.size()!=2 || t.shape[0]!=1)throw;
+        p=allocate({-2,index},t,"east",1,
+            s.change(original,J{{"hemisphere","east"}}));
+      }
     } else {
       I row = 512;
       for (auto h : {"east", "west"})
@@ -3816,7 +4003,7 @@ public:
        (!distributed && !fp32 && text(src,"kind")!="fp16_pair_planar") ||
        (!fp32 && text(dst,"kind")!="fp16_pair_planar") || slices(src).size()!=(distributed?16:planes) ||
        slices(dst).size()!=planes || sourceShape.size()!=2 || destShape.size()!=2 ||
-       sourceShape[1]%32 || destShape[1]%32 || ix.empty() || ix.size()%1024 ||
+       sourceShape[1]%32 || destShape[1]%32 || ix.empty() || ix.size()%32 ||
        (distributed && field(src,"bank_tile_rows")))return false;
     std::map<Key,std::map<Key,I>> tiles;
     for(I j=0;j<I(ix.size());++j) {
@@ -3824,7 +4011,8 @@ public:
       tiles[{row/32,col/32}][{row%32,col%32}]=ix[j];
     }
     for(const auto &[tile,values]:tiles) {
-      if(values.size()!=1024 || !values.count({0,0}))return false;
+      const I liveRows=std::min<I>(32,destShape[0]-tile.first*32);
+      if(liveRows<1 || values.size()!=size_t(liveRows*32) || !values.count({0,0}))return false;
       const I origin=values.at({0,0}),sr=origin/sourceShape[1],sc=origin%sourceShape[1];
       if(sc%32 || sr+32>sourceShape[0] || sc+32>sourceShape[1] || (distributed && sr%32))return false;
       for(const auto &[rc,index]:values)
@@ -3836,6 +4024,7 @@ public:
           ? (sr/32*(sourceShape[1]/32)+sc/32)*s.target.throughput().tile_rows
           : sc/32*sourceShape[0]+sr;
       const I destWord=tile.second*destShape[0]+tile.first*32;
+      const I liveRows=std::min<I>(32,destShape[0]-tile.first*32);
       // Wide SXM transposes two opaque byte planes per pass. FP32 uses
       // two serial passes over the same matrix tile, preserving all bits.
       for(I planeBase=0;planeBase<planes;planeBase+=2) {
@@ -3870,14 +4059,16 @@ public:
                   +1+slices(to)[planeBase+byte]/s.target.streams().mem_slices_per_register_group
               : *s.target.transport_latency(fc::target::StreamEndpoint::SxmResult,
                     fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,slices(to)[planeBase+byte]);
-          s.mem(capture+35+wr,to,planeBase+byte,"write",field(to,"base_row")+destWord,(cross?4:36)+side*2+byte,{32,1,1},{1,0,0});
+          // Capture the full physical tile, but drain only logical rows.
+          // Decode views commonly select one token lane from D x 32 data.
+          s.mem(capture+35+wr,to,planeBase+byte,"write",field(to,"base_row")+destWord,(cross?4:36)+side*2+byte,{liveRows,1,1},{1,0,0});
           end=std::max(end,capture+35+wr+36);
         }
       }
       s.cursor=end;
       }
       if(sh!="both" && dh=="both") {
-        const auto words=range(32,destWord);
+        const auto words=range(liveRows,destWord);
         s.copy(s.change(dst,J{{"hemisphere",sh}}),s.change(dst,J{{"hemisphere",sh=="west"?"east":"west"}}),words,words);
       }
       s.emit("timeline",J{{"name","imem.drain.packed_transpose"},
@@ -4928,6 +5119,12 @@ public:
   #include "RotaryTilePipeline.inc"
   void planMemory() {
     reserveAttentionInitializers();
+    std::set<I> residentFamilies;
+    std::map<I,mlir::DictionaryAttr> residentHomes;
+    for(auto &n:planner.nodes)if(n.module && n.projectionPageFamily>=0)
+      for(auto op:n.function.getOps<fc::tensor::ProjectionTaskOp>())
+        if(auto flag=op.getConfig().getAs<mlir::BoolAttr>("projection_consumer_overlap");flag && flag.getValue())
+          residentFamilies.insert(n.projectionPageFamily);
     I joined = 0;
     for (I ni = 0; ni < I(planner.nodes.size()); ++ni) {
       auto &node = planner.nodes[ni];
@@ -4955,7 +5152,26 @@ public:
         continue;
       }
       node.stagedInputs.assign(node.inputs.size(), false);
-      if(node.projectionVectorMember && node.projectionConvGroup==ni) {
+      if(residentFamilies.count(node.projectionPageFamily) && node.inputs[0].external()) {
+        const I family=node.projectionPageFamily;
+        if(!residentHomes.count(family)) {
+          std::vector<mlir::DictionaryAttr> busy;
+          I end=ni;
+          for(I pi=ni;pi<I(planner.nodes.size());++pi) {
+            auto &page=planner.nodes[pi];
+            if(page.projectionPageFamily!=family)continue;
+            end=pi;busy.push_back(page.in[1]);
+            reserveProjectionConvQueues(pi,busy);
+            for(I ci=pi+1;ci<I(planner.nodes.size()) && planner.nodes[ci].projectionConvGroup==pi;++ci)
+              end=ci;
+          }
+          const Key inputKey{ni,-200};last[inputKey]=end;
+          residentHomes[family]=allocate(inputKey,node.inputs[0],"both",1,node.in[0],busy);
+        }
+        node.residentProjectionInput=true;
+        node.in[0]=residentHomes.at(family);
+        for(auto &slot:node.inputSlots[0])slot.set(node.in[0]);
+      } else if(node.projectionVectorMember && node.projectionConvGroup==ni) {
         std::vector<mlir::DictionaryAttr> busy;
         reserveProjectionConvQueues(ni,busy);
         busy.push_back(node.in[1]);
@@ -4970,7 +5186,8 @@ public:
       for (I idx=0;idx<I(node.inputs.size());++idx) {
         // This activation has a queue-exclusive home for the whole concurrent
         // group. Ordinary producer aliases would bypass that reservation.
-        if(idx==0 && node.projectionVectorMember && node.projectionConvGroup==ni)continue;
+        if(idx==0 && (node.residentProjectionInput ||
+            (node.projectionVectorMember && node.projectionConvGroup==ni)))continue;
         auto home=externalVectorHomes.find({ni,idx});
         if(home==externalVectorHomes.end()) continue;
         node.in[idx]=home->second;
@@ -5313,6 +5530,20 @@ public:
                   s.b.getNamedAttr("row",s.b.getI64IntegerAttr(address))}));
             }
           if(valid) {
+            // Native words may live on either hemisphere. The emitter stages
+            // opposite-side words into a real local window before the MAC
+            // phase. Allocate that window even though no generic graph copy
+            // is needed; a standalone slice preference is not physical SRAM.
+            std::vector<mlir::DictionaryAttr> busy=node.workspaces;
+            for(I other=1;other<I(node.in.size());++other)busy.push_back(node.in[other]);
+            for(const auto& word:words) {
+              auto p=llvm::cast<mlir::DictionaryAttr>(word).getAs<mlir::DictionaryAttr>("placement");
+              if(!llvm::is_contained(busy,p))busy.push_back(p);
+            }
+            const Key staging{ni,-idx-1};last[staging]=ni;
+            auto home=allocate(staging,value,text(node.in[idx],"hemisphere"),true,node.in[idx],busy);
+            node.in[idx]=home;
+            for(auto &slot:node.inputSlots[idx])slot.set(home);
             node.inputSlots[idx][0].op->setAttr("native_window_words",s.b.getArrayAttr(words));
             node.stagedInputs[idx]=true;
             continue;
@@ -5618,6 +5849,7 @@ public:
         }
         const I wordElements = s.target.memory().bytes_per_word;
         if (!node.function->hasAttr("ftlpu.vector_bf16_spill")
+            && !node.function->hasAttr("ftlpu.vector_fixed_ports")
             && text(firstPlacement, "kind") == "fp16_hemisphere_pair_planar"
             && text(node.in[idx], "kind") == "fp16_pair_planar"
             && slices(firstPlacement).size() == 2 && !firstPlacement.get("storage_shape")
@@ -5712,6 +5944,12 @@ public:
         }
         if (node.stagedInputs[idx])
           continue;
+        // Attention Q/K/V are mathematical ownership layouts, not generic
+        // planar matrices. Equal shape and byte-plane count do not imply
+        // equal physical token/head order. Keep the consumer transport when
+        // a plain producer has not established that storage contract.
+        if(old.get("dense_attention_role")!=src.get("dense_attention_role"))
+          continue;
         if (text(src, "kind") != text(old, "kind") ||
             text(src, "hemisphere") != text(old, "hemisphere") ||
             slices(src).size() != slices(old).size())
@@ -5726,10 +5964,77 @@ public:
       // destination by its actual copy/alias behavior, independently of the
       // native operator kind. External residency and private native tables
       // participate in the same lifetime check as retained producer outputs.
+      bool tightFitVectorPorts=false;
+      if(tightFitMemory)node.function.walk([&](fc::kernel::VectorAluOp op) {
+        tightFitVectorPorts |= !op.getUseImmediate() && op.getLhs()!=op.getRhs();
+      });
       for (I idx = 0; idx < I(node.inputs.size()); ++idx) {
         auto &value = node.inputs[idx];
-        if (node.stagedInputs[idx] || (node.recurrent && idx == 5)) continue;
         auto p = node.in[idx];
+        if(idx==0 && node.residentProjectionInput)continue;
+        bool tightFitConflict=false;
+        // A compact ALU chain streams its ingress while writing the MEM
+        // tails of earlier chains. Row-disjoint homes on a private tail's
+        // ICU still cannot issue those two domains concurrently.
+        if(node.function->hasAttr("ftlpu.vector_register_temporaries"))
+          for(auto workspace:node.workspaces)
+            if(overlap(p,workspace))tightFitConflict=true;
+        if(tightFitVectorPorts) {
+          for(I other=0;other<I(node.in.size());++other)
+            if(other!=idx && overlap(p,node.in[other]))tightFitConflict=true;
+          // Composite vector regions also read private intermediate values.
+          // An external operand in a different row of that same queue is
+          // still illegal when both operands are issued together.
+          for(const auto& slot:node.inputSlots[idx]) {
+            auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(slot.op);
+            if(!alu || alu.getUseImmediate() || alu.getLhs()==alu.getRhs())continue;
+            auto other=alu->getAttrOfType<mlir::DictionaryAttr>(
+                slot.attr=="ftlpu.vector_lhs_placement"
+                    ?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+            if(other && overlap(p,slot.reflect(other)))tightFitConflict=true;
+          }
+        }
+        // Native contraction reads K while scaling the matrix with its
+        // private broadcast table. Public input aliases must preserve that
+        // queue separation even when their SRAM row ranges do not overlap.
+        // Phase-zero scale/coefficient ingress is already drained before
+        // these reads and does not need a separate table queue here.
+        for(const auto& slot:node.inputSlots[idx]) {
+          auto contraction=llvm::dyn_cast<fc::kernel::ScaledMatvecOp>(slot.op);
+          if(!contraction)continue;
+          // Public inputs are materialized before native execution. A later
+          // input (notably Q in readout) must survive private table writes
+          // from earlier phases, even if its reads never overlap in time.
+          for(const char* name:{"scale_table","coefficient_table",
+                                "correction_table","correction_table_alt"}) {
+            auto workspace=contraction->getAttrOfType<mlir::DictionaryAttr>(name);
+            if(!workspace)continue;
+            auto other=slot.reflect(workspace);
+            if(overlap(p,other) &&
+               field(p,"base_row")<field(other,"base_row")+field(other,"instruction_count") &&
+               field(other,"base_row")<field(p,"base_row")+field(p,"instruction_count"))
+              tightFitConflict=true;
+          }
+          if(slot.attr!="matrix_placement" && slot.attr!="vector_placement" &&
+             slot.attr!="value_placement")continue;
+          auto table=contraction->getAttrOfType<mlir::DictionaryAttr>("scale_table");
+          if(table && overlap(p,slot.reflect(table)))tightFitConflict=true;
+          // The beta capture/epilogue reads its broadcast table while C0
+          // is still streaming matrix tiles. Distinct rows on that ICU
+          // cannot carry the two simultaneously active read domains.
+          auto coefficientTable=contraction->getAttrOfType<mlir::DictionaryAttr>("coefficient_table");
+          if(coefficientTable && overlap(p,slot.reflect(coefficientTable)))tightFitConflict=true;
+          for(const char* peer:{"matrix_placement","vector_placement","value_placement"})
+            if(slot.attr!=peer)
+              if(auto other=contraction->getAttrOfType<mlir::DictionaryAttr>(peer);
+                  other && overlap(p,slot.reflect(other)))tightFitConflict=true;
+        }
+        std::vector<mlir::DictionaryAttr> concurrentQueues;
+        if(node.projectionVectorMember && node.projectionConvGroup!=ni) {
+          reserveProjectionConvQueues(ni,concurrentQueues);
+          for(auto queue:concurrentQueues)if(overlap(p,queue))tightFitConflict=true;
+        }
+        if ((node.stagedInputs[idx] && !tightFitConflict) || (node.recurrent && idx == 5)) continue;
         if (auto paged=p.getAs<mlir::BoolAttr>("paged_weight"); paged && paged.getValue()) continue;
         bool alias = false;
         if (value.external()) {
@@ -5754,7 +6059,14 @@ public:
         // can be scalar-broadcast while the value operand is packed, but
         // their MEM ICUs must still be distinct, even for disjoint rows.
         const auto update=node.function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed_update");
-        bool conflict=false;
+        // Unmaterialized public roles are only preferences. A view spanning
+        // several projection pages cannot inherit one producer home, and its
+        // historical staging slice may not exist on this target.
+        bool conflict=tightFitConflict || field(p,"bank")<0 ||
+            field(p,"bank")>=s.target.memory().banks_per_slice ||
+            field(p,"base_row")<0 || field(p,"instruction_count")<=0 ||
+            field(p,"base_row")+field(p,"instruction_count")>s.target.memory().sram_depth_rows ||
+            llvm::any_of(slices(p),[&](I id){return id<0 || id>=s.target.memory().slices_per_hemisphere;});
         if((update && update.getValue()) || node.function->hasAttr("ftlpu.vector_independent_ports"))
           for(I other=0;other<I(node.in.size());++other)
             if(other!=idx && overlap(p,node.in[other])) conflict=true;
@@ -5767,10 +6079,14 @@ public:
         const Key staging{ni, -idx-1};
         last[staging] = ni;
         std::vector<mlir::DictionaryAttr> busy = node.workspaces;
+        busy.insert(busy.end(),concurrentQueues.begin(),concurrentQueues.end());
         for (I other = 0; other < I(node.in.size()); ++other)
           if (other != idx) busy.push_back(node.in[other]);
         p = allocate(staging,value,text(p,"hemisphere"),!scalar(p),p,busy);
         node.in[idx] = p;
+        // A previously adopted producer view now needs a normal planned
+        // materialization; keep its immutable/source binding unchanged.
+        if(tightFitConflict)node.stagedInputs[idx]=false;
         for (auto &slot : node.inputSlots[idx]) slot.set(p);
       }
       for (I oi = 0; oi < I(node.outputs.size()); ++oi) {
@@ -5817,6 +6133,18 @@ public:
         if (planRetainedRmsNorm(ni,oi) || planRetainedAttention(ni,oi) || planInPlacePointwise(ni,oi) || planGroupedPointwise(ni,oi))
           continue;
         if (oi==3 && llvm::isa<fc::kernel::ScaledMatvecOp>(node.outputSlots[oi].op)) {
+          // The contraction/product phase drains completely before rank-one
+          // update begins. If KS has no graph consumer, its SRAM is dead at
+          // this boundary (the correction uses the returning MXM stream).
+          // Keep observable KS snapshots live; never retire scaled state or
+          // correction, which the update still reads.
+          const Key productKey{ni,1};
+          if(last.count(productKey) && last.at(productKey)==ni) {
+            live.erase(productKey);
+            node.outputSlots[oi].op->setAttr("ftlpu.product_contraction_lifetime",s.b.getUnitAttr());
+            node.accessPlans.push_back(J{{"decision","retire_internal_scaled_matvec_product"},
+                {"output",1},{"before_output",3},{"boundary","contraction_drain_before_rank_one"}});
+          }
           // The rank-one phase starts only after scaling/contraction drains.
           // Reuse a dead external matrix home, preserving the separately
           // retained scaled matrix. Never overwrite a shared/live snapshot.
@@ -5903,7 +6231,47 @@ public:
               && s.target.throughput().mxm_weight_activation_overlap_enabled)
             node.out[oi]=s.change(node.out[oi],J{{"bank_tile_rows",4}});
         }
-        auto busy = node.in;
+        std::vector<mlir::DictionaryAttr> busy;
+        for(const auto& slots:node.inputSlots)for(const auto& slot:slots)
+          if(auto words=slot.op->getAttrOfType<mlir::ArrayAttr>("native_window_words"))
+            for(auto word:words) {
+              auto p=llvm::cast<mlir::DictionaryAttr>(word).getAs<mlir::DictionaryAttr>("placement");
+              if(!llvm::is_contained(busy,p))busy.push_back(p);
+            }
+        for(I operand=0;operand<I(node.in.size());++operand) {
+          auto home=node.in[operand];
+          const bool legal=llvm::all_of(slices(home),[&](I id) {
+            return id>=0 && id<s.target.memory().slices_per_hemisphere;
+          });
+          if(legal)busy.push_back(home);
+          else if(node.stagedInputs[operand]) {
+            // A direct native reader can retain its standalone prototype
+            // while consuming actual producer word descriptors. Reserve the
+            // physical producer queues, never nonexistent prototype slices.
+            for(const auto& ref:node.inputs[operand].refs)
+              if(auto p=cache.find({ref.node,ref.output});p!=cache.end() &&
+                  !llvm::is_contained(busy,p->second))busy.push_back(p->second);
+          } else throw GraphSramAllocationFailure("unassigned native operand: "+node.name);
+        }
+        const bool compactChain=node.function->hasAttr("ftlpu.vector_register_temporaries") &&
+            llvm::isa<fc::kernel::VectorAluOp>(node.outputSlots[oi].op);
+        llvm::SmallVector<mlir::Operation*> outputChain;
+        if(compactChain) {
+          outputChain.push_back(node.outputSlots[oi].op);
+          for(size_t step=0;step<outputChain.size();++step)
+            for(auto operand:outputChain[step]->getOperands())
+              if(auto *producer=operand.getDefiningOp();producer &&
+                  producer->hasAttr("ftlpu.vector_register_result") &&
+                  !llvm::is_contained(outputChain,producer))outputChain.push_back(producer);
+          // Separate ALU chains drain before the next chain starts. Keep
+          // the queue exclusions of this chain's ingress; live[] continues
+          // to protect the SRAM bytes of every other input and output.
+          busy.clear();
+          for(I input=0;input<I(node.in.size());++input)
+            if(llvm::any_of(node.inputSlots[input],[&](const auto& slot) {
+                return llvm::is_contained(outputChain,slot.op);
+              }))busy.push_back(node.in[input]);
+        }
         for(auto input:node.in)
           if(auto segments=input.getAs<mlir::ArrayAttr>("flash_source_segments"))
             for(auto segment:segments)busy.push_back(llvm::cast<mlir::DictionaryAttr>(segment));
@@ -5929,19 +6297,54 @@ public:
         // not merely disjoint SRAM rows (e.g. softmax denominator and result).
         if (llvm::isa<fc::kernel::VectorAluOp>(node.outputSlots[oi].op))
           for (I other=0; other<I(node.out.size()); ++other)
-            if (other!=oi) busy.push_back(node.out[other]);
+            if (other!=oi && (!compactChain || llvm::any_of(outputChain,[&](auto *op) {
+                  return llvm::any_of(op->getOperands(),[&](auto value) {
+                    return value.getDefiningOp()==node.outputSlots[other].op;
+                  });
+                }))) busy.push_back(node.out[other]);
         if(node.function->hasAttr("ftlpu.native_silu_multiply"))
           for(const auto &operand:node.inputs)for(const auto &ref:operand.refs) {
             auto home=cache.find({ref.node,ref.output});
             if(home!=cache.end() && std::find(busy.begin(),busy.end(),home->second)==busy.end())busy.push_back(home->second);
           }
-        if (oi==4 && llvm::isa<fc::kernel::ScaledMatvecOp>(node.outputSlots[oi].op)) {
-          // Rank-one/readout begins after all decay, V and beta reads finish.
-          // K and Q remain live; other input queues may hold readout at
-          // disjoint addresses without intersecting those earlier domains.
-          busy={node.in[2],node.in[5]};
+        if (llvm::isa<fc::kernel::ScaledMatvecOp>(node.outputSlots[oi].op)) {
+          // Packed scale/beta ingress finishes before contraction starts;
+          // all following phases consume the private broadcast tables.
+          // Their source queues can therefore accept results at disjoint
+          // rows. allocate() still protects live source SRAM addresses.
+          busy.clear();
+          const I heads=node.inputs[2].shape[0];
+          for(I operand=0;operand<I(node.in.size());++operand) {
+            // KS is written only during contraction, before any query read.
+            // For a one-head tile the correction broadcast also finishes
+            // before readout starts. Different addresses on the query queue
+            // are therefore legal for these two phase-local results.
+            const bool queryAfterResult=operand==5 && (oi==1 || (oi==2 && heads==1));
+            if(operand!=1 && operand!=4 && !queryAfterResult)busy.push_back(node.in[operand]);
+          }
+          if(oi>=3) {
+            // Updated-state writes and readout both start after all original
+            // matrix and V reads drain. Only K and Q remain public readers.
+            busy={node.in[2]};
+            if(node.in.size()>5)busy.push_back(node.in[5]);
+          }
         }
-        busy.insert(busy.end(), node.workspaces.begin(), node.workspaces.end());
+        for(auto workspace:node.workspaces) {
+          auto contraction=llvm::dyn_cast<fc::kernel::ScaledMatvecOp>(node.outputSlots[oi].op);
+          // Correction expansion starts after the contraction drain. KS is
+          // never read from MEM by that phase; its optional public snapshot
+          // still has live storage, but need not reserve an idle ICU queue.
+          if(contraction && oi==1 &&
+              (workspace==contraction->getAttr("correction_table") ||
+               workspace==contraction->getAttr("correction_table_alt")))continue;
+          // Scale and beta tables are read only by the earlier contraction.
+          // Their SRAM is still reserved, but their queues are idle during
+          // rank-one update/readout; correction tables remain concurrent.
+          if(contraction && oi>=3 &&
+              (workspace==contraction->getAttr("scale_table") ||
+               workspace==contraction->getAttr("coefficient_table")))continue;
+          busy.push_back(workspace);
+        }
         // Direct planar RMSNorm reads later feature words while the SXM taps
         // earlier words into its replay buffer. Reserve distinct MEM ICU
         // queues at the producer, even when the SRAM rows do not overlap.
@@ -6310,7 +6713,7 @@ public:
       const auto p=usage(page);
       std::string reason="enabled";
       if(!p.mxm || p.vxm || p.sxm || p.mem.empty() ||
-         llvm::any_of(p.streams,[](I sr){return sr!=10 && sr!=11 && sr!=31 && sr!=42 && sr!=43;}))
+         llvm::any_of(p.streams,[](I sr){return sr!=10 && sr!=11 && sr!=20 && sr!=21 && sr!=31 && sr!=42 && sr!=43;}))
         reason="serialized_projection_resources";
       I end=i+1;
       llvm::json::Array names;
@@ -6341,7 +6744,10 @@ public:
       }
       for(I j=i;j<end;++j) {
         auto& member=planner.nodes[j];
-        if(member.function->hasAttr("ftlpu.imem_drain_after"))reason="serialized_drain";
+        // A trailing vector drain occurs after max(projection, vector) end.
+        // Never reload an ICU in the middle of a concurrent group.
+        if(member.function->hasAttr("ftlpu.imem_drain_after") &&
+            !(page.projectionVectorMember && j==end-1))reason="serialized_drain";
         for(I output=0;output<I(member.outputs.size());++output)
           if(retainedOutputHomes.count({j,output}))reason="serialized_output_copy";
       }
@@ -6414,7 +6820,12 @@ public:
         if(queues.count({mem.getHemisphere(),mem.getSlice(),integer(op,"bank")}) ||
            streams.count(mem.getPackedStream()) ||
            (weightPingPong && weightSlotSlices.count(mem.getSlice())))
-          throw GraphSramAllocationFailure("projection/vector preparation shares a MEM queue or SR");
+          throw GraphSramAllocationFailure("projection/vector preparation shares a MEM queue or SR: node="+
+              std::to_string(ni)+" hemisphere="+std::to_string(mem.getHemisphere())+
+              " slice="+std::to_string(mem.getSlice())+" bank="+std::to_string(integer(op,"bank"))+
+              " stream="+std::to_string(mem.getPackedStream())+
+              " queue_conflict="+std::to_string(queues.count({mem.getHemisphere(),mem.getSlice(),integer(op,"bank")}))+
+              " sr_conflict="+std::to_string(streams.count(mem.getPackedStream())));
       } else if(op->getName().getStringRef().starts_with("ftlpu.schedule.sxm")) {
         for(auto name:{"source_streams","destination_streams"})
           if(auto ids=op->getAttrOfType<mlir::ArrayAttr>(name))
@@ -6775,6 +7186,7 @@ public:
       mlir::Operation *watermark;
     };
     std::optional<ResidentNormWeight> residentNormWeight;
+    std::map<I,ResidentNormWeight> residentProjectionBindings;
     struct StagedProjectionInput {
       I page;
       mlir::DictionaryAttr home;
@@ -6808,6 +7220,11 @@ public:
     for (I ni = 0; ni < I(planner.nodes.size()); ++ni) {
       auto &node = planner.nodes[ni];
       transportNode=ni;
+      s.concurrentTransportStreams.clear();
+      if(node.projectionVectorMember && node.projectionConvReady && node.projectionConvGroup!=ni)
+        planner.nodes[node.projectionConvGroup].function.walk([&](fc::schedule::MemTransferOp op) {
+          s.concurrentTransportStreams.insert(op.getPackedStream());
+        });
       bool nativeRmsNorm=false, reusedNormWeight=false;
       auto *vectorWatermark=&s.function.front().back();
       bool reusedProjectionInput = false;
@@ -7022,6 +7439,20 @@ public:
             else if (!node.stagedInputs[idx]) {
               auto prior = nodeInput(ni,idx);
               bool reuse=false;
+              const bool residentInput=idx==0 && node.residentProjectionInput;
+              if(residentInput)if(auto it=residentProjectionBindings.find(node.projectionPageFamily);
+                  it!=residentProjectionBindings.end() && it->second.binding==prior.index && it->second.home==p) {
+                reuse=true;
+                for(auto *writer=it->second.watermark->getNextNode();writer;writer=writer->getNextNode()) {
+                  if(auto mem=llvm::dyn_cast<fc::schedule::MemTransferOp>(writer)) {
+                    const auto side=mem.getHemisphere()?"west":"east";
+                    if(mem.getOpcode().starts_with("write") && integer(writer,"bank")==field(p,"bank") &&
+                        contains(slices(p),mem.getSlice()) &&
+                        (text(p,"hemisphere")=="both" || text(p,"hemisphere")==side))reuse=false;
+                  } else if(llvm::isa<fc::schedule::MemWriteRead2DOp,fc::schedule::MemWriteOp>(writer))reuse=false;
+                }
+                reusedProjectionInput=reuse;
+              }
               const bool normWeight=nativeRmsNorm && text(p,"kind")=="fp16_vxm_gamma_broadcast";
               if(normWeight && residentNormWeight && residentNormWeight->binding==prior.index
                   && residentNormWeight->home==p) {
@@ -7037,6 +7468,8 @@ public:
               if (prior.p != p && !reuse)
                 move(prior.p, p, a.shape, a.shape, range(a.size()),
                      range(a.size()));
+              if(residentInput)
+                residentProjectionBindings[node.projectionPageFamily]=ResidentNormWeight{prior.index,p,&s.function.front().back()};
               if(normWeight) {
                 residentNormWeight=ResidentNormWeight{prior.index,p,&s.function.front().back()};
                 reusedNormWeight=reuse;
@@ -7379,7 +7812,7 @@ public:
     };
     bool usedTxHome=false;
     auto selectOutputHome=[&](I i,bool preferTx)->OutputHome {
-      auto &value = finals[i];
+      auto value = finals[i];
       bool identity = !value.refs.empty();
       auto first = value.refs[0];
       for (I j = 0; j < I(value.refs.size()); ++j)
@@ -7485,7 +7918,7 @@ public:
           if(!merged)pieces.push_back(p);
           at+=count;
         }
-        if(direct && at==value.size() && !pieces.empty() && pieces.size()<=65536) {
+        if(direct && at==value.size() && !pieces.empty() && pieces.size()<=1048576) {
           auto attrs=mlir::NamedAttrList(firstPlacement.getValue());
           attrs.erase("storage_shape");
           attrs.set("output_pieces",s.b.getArrayAttr(pieces));
@@ -7582,6 +8015,11 @@ public:
         if (!externalPlanar || (native.get("dense_attention_role") && llvm::StringRef(text(native,"dense_attention_role")).starts_with("flash_")))
           identity = false;
       }
+      // A narrow logical matrix need not consume a whole MEM row per scalar
+      // during diagnostic gathering. Pack its flat order into full vectors;
+      // the public logical shape remains in finals and output coverage.
+      if(!identity && value.shape.back()%32 && value.size()%32==0)
+        value.shape={1,value.size()};
       mlir::DictionaryAttr finalPrototype;
       if (!identity && value.dtype == "bf16"
           && value.size()/s.target.memory().bytes_per_word > s.target.memory().sram_depth_rows
@@ -7635,6 +8073,9 @@ public:
     // TX-optimized home can fragment the only legal run for a later large
     // tensor. Choose the complete set before emitting the first copy.
     std::vector<OutputHome> outputHomes(finals.size());
+    // Export homes coexist until HostOutput. Avoid a default-inserted zero
+    // lifetime when a later gather consults an earlier final allocation.
+    for(I i:externalOutputs)last[{-3,i}]=planner.nodes.size();
     try {
       for(I i:externalOutputs)outputHomes[i]=selectOutputHome(i,true);
     } catch(const GraphSramAllocationFailure &) {
@@ -7650,7 +8091,10 @@ public:
       const auto &home=outputHomes[i];
       s.transportPhase="validation_export."+std::to_string(i);
       s.transportReason="graph_result_export";
-      if(home.gather)materialize(finals[i],home.placement);
+      if(home.gather) {
+        auto gathered=finals[i];gathered.shape=home.shape;
+        materialize(gathered,home.placement);
+      }
       Tensor exported=finals[i];
       exported.shape=home.shape;
       s.binding(exported,home.placement,"output",i,"output"+std::to_string(i));
@@ -7718,9 +8162,18 @@ public:
           {"release_before_node",field(value.p,"page_release_before_node",-1)},
           {"rows",field(value.p,"page_rows")},{"slices",s.array(slices(value.p))}});
     }
+    llvm::json::Array inputSourceReport;
+    for (I i=0;i<I(inputs.size());++i) {
+      const auto &input=inputs[i];
+      inputSourceReport.push_back(J{{"binding_index",i},{"logical_argument",input.constant},
+          {"source_offset",input.sourceOffset},{"source_contiguous",input.sourceContiguous},
+          {"shape",s.array(input.shape)},{"dtype",input.dtype}});
+    }
     planStream << llvm::json::Value(
         J{{"planning", "tensor_subgraph_before_schedule"},
+          {"input_sources",std::move(inputSourceReport)},
           {"memory_resource_planner","shared_resource_constraints_v1"},
+          {"memory_placement_policy",tightFitMemory?"tight_fit":"first_fit"},
           {"memory_resource_allocations",std::move(memoryResourceAllocations)},
           {"external_output_indices",s.array(V(externalOutputs.begin(),externalOutputs.end()))},
           {"resident_output_views",std::move(residentOutputs)},
@@ -7868,12 +8321,79 @@ void ftlpu::compiler::import_logical_kernel_graph(const fs::path &input,
   module->print(stream); stream << '\n';
 }
 
+// A capacity fallback schedules complete producer/consumer groups depth-first.
+// Tensor views remain aliases; no transfers or FU instructions are synthesized.
+static void scheduleAttentionConsumers(Planner &planner,std::vector<Tensor> &finals) {
+  const I count=planner.nodes.size();
+  const bool attention=llvm::any_of(planner.nodes,[](const Node &n){
+    auto function=n.function;
+    return function && !function.getOps<fc::kernel::AttentionCoreOp>().empty();
+  });
+  if(!attention || llvm::any_of(planner.nodes,[](const Node &n){return n.recurrent || n.ffn;}))return;
+  V parent(count);std::iota(parent.begin(),parent.end(),0);
+  std::function<I(I)> root=[&](I n)->I {return parent[n]==n?n:parent[n]=root(parent[n]);};
+  const auto unite=[&](I a,I b){a=root(a);b=root(b);parent[std::max(a,b)]=std::min(a,b);};
+  std::map<std::pair<I,I>,I> groups;
+  std::map<std::tuple<I,I,V,I,I>,I> projectionRows;
+  for(I i=0;i<count;++i) {
+    const auto &n=planner.nodes[i];
+    // Finish every M tile of an immutable projection page together. Otherwise
+    // a row-major consumer requests only M0 of every head group and pins all
+    // full-sequence context producers until it eventually requests M32.
+    if(n.projectionPageFamily>=0 && n.inputs.size()==2 && n.inputs[1].external()) {
+      const auto &w=n.inputs[1];
+      // Only tie M tiles that actually retain a common producer output.
+      // Independent producer tiles can flow into projection immediately;
+      // grouping them by weight alone would pin the whole attention tensor.
+      std::set<std::pair<I,I>> sources;
+      for(const auto& ref:n.inputs[0].refs)if(ref.node>=0)sources.emplace(ref.node,ref.output);
+      for(auto [producer,output]:sources) {
+        auto [it,added]=projectionRows.emplace(std::make_tuple(w.constant,w.sourceOffset,w.shape,producer,output),i);
+        if(!added)unite(i,it->second);
+      }
+    }
+    for(auto [kind,id]:{std::pair<I,I>{0,n.parallel},{1,n.pointwiseGroup},{2,n.projectionConvGroup}})
+      if(id>=0){auto [it,added]=groups.emplace(std::make_pair(kind,id),i);if(!added)unite(i,it->second);}
+    if(n.projectionSolvePeer>=0)unite(i,n.projectionSolvePeer);
+  }
+  std::map<I,V> members;for(I i=0;i<count;++i)members[root(i)].push_back(i);
+  std::map<I,std::set<I>> dependencies;
+  for(I i=0;i<count;++i) {
+    const auto add=[&](const Tensor &t){for(const auto &r:t.refs)if(r.node>=0 && root(r.node)!=root(i))dependencies[root(i)].insert(root(r.node));};
+    for(const auto &t:planner.nodes[i].inputs)add(t);
+    if(planner.nodes[i].materializedView)add(*planner.nodes[i].materializedView);
+  }
+  V order,state(count,0);
+  std::function<void(I)> visit=[&](I group){
+    if(state[group]==2)return;
+    if(state[group]==1)throw std::runtime_error("cyclic attention scheduling group");
+    state[group]=1;for(I dep:dependencies[group])visit(dep);
+    for(I n:members[group])order.push_back(n);state[group]=2;
+  };
+  for(const auto &t:finals)for(const auto &r:t.refs)if(r.node>=0)visit(root(r.node));
+  for(I i=0;i<count;++i)visit(root(i));
+  V remap(count);for(I i=0;i<count;++i)remap[order[i]]=i;
+  const auto tensor=[&](Tensor &t){for(auto &r:t.refs)if(r.node>=0)r.node=remap[r.node];};
+  std::vector<Node> reordered;reordered.reserve(count);
+  for(I old:order) {
+    auto &n=planner.nodes[old];
+    for(auto &t:n.inputs)tensor(t);for(auto &t:n.outputs)tensor(t);
+    if(n.materializedView)tensor(*n.materializedView);
+    for(I *id:{&n.parallel,&n.pointwiseGroup,&n.projectionPageFamily,&n.projectionConvGroup,&n.projectionSolvePeer})
+      if(*id>=0)*id=remap.at(*id);
+    reordered.push_back(std::move(n));
+  }
+  planner.nodes=std::move(reordered);for(auto &t:finals)tensor(t);
+  if(std::getenv("FTLPU_GRAPH_PROGRESS"))llvm::errs()<<"graph: consumer-first attention order applied to "<<count<<" nodes\n";
+}
+
 static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     mlir::ModuleOp module, const fs::path &directory, bool retainNativeRhs,
     bool allowConvOverlap, bool allowVectorOverlap,
     I &nativeRhsReuses, bool &plannedConvOverlap, bool &plannedVectorOverlap,
     const std::string &vectorFallbackReason, I scaledMatvecHeadLimit,
-    I &maxScaledMatvecHeadsUsed) {
+    I &maxScaledMatvecHeadsUsed, bool tightFitMemory,
+    I weightPageRowLimit, I &effectiveWeightPageRows) {
   auto &context = *module.getContext();
   auto function = *module.getOps<mlir::func::FuncOp>().begin();
   if (!function.getBody().hasOneBlock() ||
@@ -7890,9 +8410,11 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   planner.persistentState = !graph.delta_nets.empty();
   planner.hasAttention = !graph.attentions.empty();
   for (auto &ffn : graph.ffns)
-    for (auto *user : ffn.output.getResult().getUsers())
+    for (auto *user : ffn.output.getResult().getUsers()) {
       if (auto pointwise=llvm::dyn_cast<fc::kernel::VectorAluOp>(user))
         planner.retainedAcrossFfn |= !pointwise.getUseImmediate() && !pointwise.getReduce();
+      planner.retainedAcrossFfn |= llvm::isa<fc::kernel::ElementwiseOp>(user);
+    }
   // A head normalization that views the Conv result can consume distributed16
   // directly. Other Conv graphs keep their established planar result layout.
   const auto fromConvolution = [&](const auto &self, mlir::Value value) -> bool {
@@ -7928,10 +8450,13 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   mlir::NamedAttrList policies;
   for (auto name : {"ftlpu.weight_page_ping_pong", "ftlpu.common_transport_overlap", "ftlpu.vector_fp32_ingress", "ftlpu.mxm_execution_policy", "ftlpu.projection_rope_overlap", "ftlpu.rope_tile_overlap", "ftlpu.vector_bf16_spill", "ftlpu.vector_bf16_rne_spill", "ftlpu.gdn_decode_retrieval_mxm", "ftlpu.gdn_prefill_strategy", "ftlpu.common_barrier_protocol", "ftlpu.icu_compression", "ftlpu.ffn_schedule", "ftlpu.sxm_wide", "ftlpu.norm_distributed16", "ftlpu.depthwise_conv_distributed_output", "ftlpu.l2_head_partition", "ftlpu.vector_log_softplus", "ftlpu.vector_bf16_token_halves"})
     if (auto attr = module->getAttr(name)) policies.set(name,attr);
-  for(auto name:{"ftlpu.weight_paging_policy","ftlpu.weight_page_rows","ftlpu.projection_solve_overlap","ftlpu.projection_conv_overlap","ftlpu.elide_overwritten_packed_copies","ftlpu.native_output_pieces","ftlpu.passive_sr_multicast","ftlpu.projection_vector_overlap","ftlpu.external_output_indices"})
+  for(auto name:{"ftlpu.weight_paging_policy","ftlpu.weight_page_rows","ftlpu.projection_solve_overlap","ftlpu.projection_conv_overlap","ftlpu.elide_overwritten_packed_copies","ftlpu.native_output_pieces","ftlpu.passive_sr_multicast","ftlpu.projection_vector_overlap","ftlpu.projection_page_statistics","ftlpu.projection_consumer_overlap","ftlpu.external_output_indices"})
     if(auto attr=module->getAttr(name)) policies.set(name,attr);
   if(!allowConvOverlap)policies.set("ftlpu.projection_conv_overlap",mlir::BoolAttr::get(&context,false));
   if(!allowVectorOverlap)policies.set("ftlpu.projection_vector_overlap",mlir::BoolAttr::get(&context,false));
+  if(!allowVectorOverlap)policies.set("ftlpu.projection_consumer_overlap",mlir::BoolAttr::get(&context,false));
+  if(weightPageRowLimit>0)
+    policies.set("ftlpu.weight_page_rows",mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),weightPageRowLimit));
   auto weightPolicy=fc::target::GraphWeightPaging::resolve(*target,policies.getDictionary(&context));
   bool hasWeightDemand=false;
   function.walk([&](fc::kernel::BlockFp8ProjectionOp) { hasWeightDemand = true; });
@@ -7943,6 +8468,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   // An automatic policy must not move scratch or change allocation choices
   // in a recurrence/normalization-only graph that has no weight page demand.
   weightPolicy.overlap &= hasWeightDemand;
+  effectiveWeightPageRows=weightPolicy.overlap?weightPolicy.rows:0;
   planner.policies = weightPolicy.attributes(&context,policies.getDictionary(&context));
   const auto wideConv=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
   const auto legacyConv=planner.policies.getAs<mlir::BoolAttr>("ftlpu.depthwise_conv_distributed_output");
@@ -7983,6 +8509,17 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       groupOf[op] = group;
     }
     groups[group].assign(ffn.operations.begin(),ffn.operations.end());
+  }
+  for(auto &attention:graph.attentions) {
+    if(!planner.planarAttentionEligible(attention))continue;
+    I group=nextGroup++;
+    for(auto *op:attention.operations) {
+      auto &old=groups[groupOf.find(op)->second];llvm::erase(old,op);groupOf[op]=group;
+    }
+    groups[group].assign(attention.operations.begin(),attention.operations.end());
+    // Matcher membership is not topological (head norms/output gates are
+    // appended after recognition). Clone in SSA order before regional lowering.
+    llvm::sort(groups[group],[](auto *lhs,auto *rhs){return lhs->isBeforeInBlock(rhs);});
   }
   // Two independent narrow projections share X and fit one MXM output word
   // per hemisphere. Preserve each INT8 scale rather than requantizing either
@@ -8171,12 +8708,25 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   fs::create_directories(directory);
   nativeRhsReuses = planner.nativeRhsReuses;
   maxScaledMatvecHeadsUsed = planner.maxScaledMatvecHeadsUsed;
+  if(tightFitMemory)scheduleAttentionConsumers(planner,finals);
   Linker linker(planner,std::move(finals),directory);
+  linker.tightFitMemory=tightFitMemory;
   plannedConvOverlap=llvm::any_of(planner.nodes,[](const Node& node){
     return node.projectionConvGroup>=0 && !node.projectionVectorMember;
   });
   plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember;});
   linker.build();
+  if(tightFitMemory) {
+    // A capacity fit is only a candidate: native emitters may impose further
+    // exact-cycle queue constraints. Validate before accepting the restart;
+    // failure resumes the bounded shape/overlap fallbacks from the original
+    // SSA, with no address edits or post-hoc instruction splitting.
+    mlir::PassManager verifier(&context);
+    verifier.enableVerifier(false);
+    verifier.addNestedPass<mlir::func::FuncOp>(fc::create_verify_schedule_pass());
+    if(mlir::failed(verifier.run(*linker.s.module)))
+      throw GraphSramAllocationFailure("tight-fit placement failed exact-cycle schedule verification");
+  }
   (*linker.s.module)->setAttr("ftlpu.decoder_graph_matcher",mlir::StringAttr::get(&context,"shared"));
   std::ofstream(directory/"lowering_path.json") << "{\"entry\":\"kernel\",\"graph_matcher\":\"match_decoder_graph\",\"ffn_subgraphs\":"
       << graph.ffns.size() << ",\"deltanet_subgraphs\":" << graph.delta_nets.size()
@@ -8185,6 +8735,9 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       << ",\"projection_vector_fallback\":" << (allowVectorOverlap?"false":"true")
       << ",\"projection_vector_fallback_reason\":" << std::quoted(vectorFallbackReason)
       << ",\"scaled_matvec_head_limit\":" << scaledMatvecHeadLimit
+      << ",\"tight_fit_memory\":" << (tightFitMemory?"true":"false")
+      << ",\"weight_page_rows\":" << effectiveWeightPageRows
+      << ",\"weight_page_capacity_fallback\":" << (weightPageRowLimit>0?"true":"false")
       << ",\"memory_planning\":\"whole_graph_tensor_before_schedule\"}\n";
   return std::move(linker.s.module);
 }
@@ -8193,18 +8746,48 @@ mlir::OwningOpRef<mlir::ModuleOp> ftlpu::compiler::lower_connected_decoder_graph
     mlir::ModuleOp module, const fs::path &directory) {
   bool allowConvOverlap=true,allowVectorOverlap=true,retainNativeRhs=true;
   I scaledMatvecHeadLimit=32;
+  I weightPageRowLimit=0;
+  auto function=*module.getOps<mlir::func::FuncOp>().begin();
+  auto target=fc::target::LPUTargetModel::from_operation(function);
+  if(mlir::failed(target))throw std::runtime_error("invalid target");
+  // Keep at least one full-K projection item in each page. Explicit user
+  // page sizes remain fixed; automatic sizing is a bounded graph restart.
+  I minimumWeightPageRows=target->throughput().tile_rows;
+  bool canResizeWeightPages=!module->hasAttr("ftlpu.weight_page_rows");
+  function.walk([&](fc::kernel::BlockFp8ProjectionOp){canResizeWeightPages=false;});
+  function.walk([&](fc::kernel::MatmulOp op) {
+    if(!op.getRhs().getType().getElementType().isInteger(8))return;
+    const I tile=target->throughput().mxm_rows;
+    minimumWeightPageRows=std::max(minimumWeightPageRows,
+        ((I(op.getK())+tile-1)/tile)*target->throughput().tile_rows);
+  });
+  bool tightFitMemory=false;
   std::string vectorFallbackReason;
   for(;;) {
     bool plannedConvOverlap=false;
     bool plannedVectorOverlap=false;
     I nativeRhsReuses=0;
     I maxScaledMatvecHeadsUsed=0;
+    I effectiveWeightPageRows=0;
     try {
       return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
                                         allowConvOverlap,allowVectorOverlap,nativeRhsReuses,
                                         plannedConvOverlap,plannedVectorOverlap,vectorFallbackReason,
-                                        scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed);
+                                        scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed,tightFitMemory,
+                                        weightPageRowLimit,effectiveWeightPageRows);
     } catch(const GraphSramAllocationFailure &error) {
+      // Keep all established first-fit/tiling successes. Try exactly one
+      // whole-graph placement restart only after those strategies are spent.
+      if(tightFitMemory) {
+        if(!canResizeWeightPages || effectiveWeightPageRows<=minimumWeightPageRows)throw;
+        const I alignment=target->throughput().tile_rows;
+        weightPageRowLimit=std::max(minimumWeightPageRows,
+            (effectiveWeightPageRows/2/alignment)*alignment);
+        tightFitMemory=false;
+        llvm::errs()<<"graph: SRAM pressure; retry complete lowering with "
+            <<weightPageRowLimit<<" rows per weight page: "<<error.what()<<"\n";
+        continue;
+      }
       // Retry from SSA with shorter live ranges. Keep the existing State tile
       // reuse when serializing projection/conv suffices to fit the program.
       if(allowVectorOverlap && plannedVectorOverlap) {
@@ -8224,7 +8807,10 @@ mlir::OwningOpRef<mlir::ModuleOp> ftlpu::compiler::lower_connected_decoder_graph
             <<"graph: SRAM pressure; retry scaled_matvec with at most "
             <<scaledMatvecHeadLimit<<" heads per tile: "<<error.what()<<"\n";
       }
-      else throw;
+      else {
+        tightFitMemory=true;
+        llvm::errs()<<"graph: SRAM pressure; retry complete placement with tight-fit rows: "<<error.what()<<"\n";
+      }
     }
   }
 }

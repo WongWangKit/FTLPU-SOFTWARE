@@ -17,6 +17,11 @@ struct MemoryResourceLimits {
     int64_t hemispheres = 2;
 };
 
+struct MemoryAccessInterval {
+    int64_t begin;
+    int64_t end;
+};
+
 struct MemoryResourceRegion {
     std::string name;
     std::vector<int64_t> slices;
@@ -28,6 +33,9 @@ struct MemoryResourceRegion {
     int64_t live_end = 1;
     bool storage = true;
     bool reserve_queue = false;
+    // Empty preserves the conservative whole-residency queue reservation.
+    // Nonempty intervals cover complete non-preemptible instruction domains.
+    std::vector<MemoryAccessInterval> queue_accesses;
 };
 
 // A lowering supplies ordered, legal layout/route candidates, never an
@@ -52,6 +60,9 @@ struct MemoryResourceRequest {
     // Short-lived transport buffers prefer low rows across all routes;
     // retained tensors normally prefer their producer/consumer route first.
     bool prefer_low_rows = false;
+    std::vector<MemoryAccessInterval> queue_accesses;
+    // Used by a bounded restart from SSA, never to relocate committed homes.
+    bool prefer_tight_fit = false;
 };
 
 struct MemoryResourceSearchStats {
@@ -59,6 +70,7 @@ struct MemoryResourceSearchStats {
     int64_t capacity_rejections = 0;
     int64_t storage_rejections = 0;
     int64_t queue_rejections = 0;
+    std::string blocking_region;
 };
 
 class MemoryResourcePlanner {

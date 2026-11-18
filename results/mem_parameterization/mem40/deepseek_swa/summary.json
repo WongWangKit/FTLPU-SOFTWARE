@@ -1,0 +1,3222 @@
+{
+  "status": "passed",
+  "scope": "attention RMSNorm, Q_A/KV projections and Q_A/KV RMSNorm, Q_B and Q/KV partial RoPE, causal SWA core with sink only; hc_pre fixture",
+  "batch": 1,
+  "sequence": 32,
+  "input_shape": [
+    32,
+    5120
+  ],
+  "outputs": {
+    "attention_rmsnorm": [
+      32,
+      5120
+    ],
+    "q_a": [
+      32,
+      1280
+    ],
+    "kv_raw": [
+      32,
+      512
+    ],
+    "q_norm": [
+      32,
+      1280
+    ],
+    "kv_norm": [
+      32,
+      512
+    ],
+    "q_b": [
+      32,
+      32768
+    ],
+    "q_rope_out": [
+      32,
+      32768
+    ],
+    "kv_rope_out": [
+      32,
+      512
+    ],
+    "swa_context": [
+      32,
+      32768
+    ]
+  },
+  "final_output_only": false,
+  "diagnostic_outputs": [
+    "attention_rmsnorm",
+    "q_a",
+    "kv_raw",
+    "q_norm",
+    "kv_norm",
+    "q_b",
+    "q_rope_out",
+    "kv_rope_out"
+  ],
+  "persistent_state": null,
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "raw_macro": true,
+  "rope_tile_overlap": true,
+  "allow_layout_copies": false,
+  "precision": "BF16 X/gamma/normalized/output; original E4M3FN weights + E8M0 block32 scales dequantized to BF16 at MXM IW; FP32 RMSNorm and ordered K32 projection accumulation",
+  "epsilon": 1e-20,
+  "limits": {
+    "relative_l2": 0.01,
+    "cosine": 0.9999,
+    "projection_local_bf16_bit_mismatches": 0,
+    "rope_local_relative_l2": 0.001,
+    "rope_prefix_bit_mismatches": 0,
+    "swa_local_relative_l2": 0.01
+  },
+  "input_sha256": "0d23bce21079ba3c228e79452e200eccda83f752869a03cef8c4fb007a359e3b",
+  "weight_sha256": {
+    "q_norm": "7919a604ea3c9620bc341898a407cc2771610c257cabb9d835784256613dbf4f",
+    "kv_norm": "0cba279e2e82c994906aa0c17a8869218a2d86e160cc6f9d24a7b149f95a3c56",
+    "wq_a_scale": "4909da08f5d035d4e6261164db2a759faad63571dee44255243cf7037b19e864",
+    "wq_a": "a729c0867367336208eceea20a1972eab655e2a143f7299e5c69dd0e1aac984b",
+    "wq_b_scale": "9fc430d280a320b100efdb10fb19f45dff67adb54ad581c956dc048697749f2e",
+    "wq_b": "40f6f20ff7886deb63bc02fcae30c396cbe1719330958d5511546ac0df8a7dbe",
+    "wkv_scale": "7f971f72951f79bd44682bf27310fc02a4ae1d73cdec9d53f1c7140b0f09819b",
+    "wkv": "b0e1eb835f7cca73a56fad836cb23728836ee5ad26a365af34723378dba7fb81"
+  },
+  "gamma_sha256": "8da5f030521de75302cf72788d716244e2a48fb5901b8fb5d97c24fe3dc3946f",
+  "command": [
+    "D:\\Apps\\Anaconda3\\python.exe",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\compiler\\tests\\deepseek_v41_attention_input_test.py",
+    "--build-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\toolchain_mem40_v93",
+    "--target-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\generated_config\\ftlpu-lpu32-mem40.json",
+    "--output-dir",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_swa",
+    "--package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_qkv_prefill",
+    "--norm-package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_attention_rmsnorm",
+    "--model-config",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_assessment\\official_config.json",
+    "--with-swa-core",
+    "--swa-package",
+    "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\deepseek_v41_flash_layer0_swa_prefill",
+    "--rope-tile-overlap"
+  ],
+  "rope": {
+    "heads_q": 64,
+    "heads_kv": 1,
+    "head_dim": 512,
+    "rotary_dim": 64,
+    "rotary_offset": 448,
+    "theta": 10000,
+    "positions": [
+      0,
+      31
+    ],
+    "yarn": false
+  },
+  "swa": {
+    "query_heads": 64,
+    "kv_heads": 1,
+    "head_dim": 512,
+    "window": 128,
+    "query_position": 0,
+    "sink_sha256": "8261d2b0e189178150491aa63c397ce052114c4ef144a8f1cd5642b06598a532",
+    "cache_writeback": false,
+    "inverse_rope": false,
+    "output_projection": false
+  },
+  "pipeline_structure": {
+    "status": "passed",
+    "enabled": true,
+    "groups": 9,
+    "overlapped_output_tiles": 32,
+    "inter_tile_gap_cycles": 1608
+  },
+  "rotary_schedule": {
+    "groups": [
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 826550,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads0",
+        "native_planar_rotary": true,
+        "node": 31,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 825633,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 825665,
+            "output_ready": 825902,
+            "output_sxm": 825828,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 825811,
+            "vxm_start": 825747
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 825697,
+            "output_ready": 825966,
+            "output_sxm": 825892,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 825875,
+            "vxm_start": 825811
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 825860,
+            "output_ready": 826097,
+            "output_sxm": 826023,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 826006,
+            "vxm_start": 825942
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 825924,
+            "output_ready": 826161,
+            "output_sxm": 826087,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 826070,
+            "vxm_start": 826006
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826055,
+            "output_ready": 826292,
+            "output_sxm": 826218,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 826201,
+            "vxm_start": 826137
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826119,
+            "output_ready": 826356,
+            "output_sxm": 826282,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 826265,
+            "vxm_start": 826201
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826250,
+            "output_ready": 826486,
+            "output_sxm": 826413,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 826396,
+            "vxm_start": 826332
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826314,
+            "output_ready": 826550,
+            "output_sxm": 826477,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 826460,
+            "vxm_start": 826396
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 827467,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads8",
+        "native_planar_rotary": true,
+        "node": 32,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 826550,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 826582,
+            "output_ready": 826818,
+            "output_sxm": 826745,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 826728,
+            "vxm_start": 826664
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826614,
+            "output_ready": 826882,
+            "output_sxm": 826809,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 826792,
+            "vxm_start": 826728
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826777,
+            "output_ready": 827013,
+            "output_sxm": 826940,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 826923,
+            "vxm_start": 826859
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 826841,
+            "output_ready": 827077,
+            "output_sxm": 827004,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 826987,
+            "vxm_start": 826923
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 826972,
+            "output_ready": 827208,
+            "output_sxm": 827135,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 827118,
+            "vxm_start": 827054
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827036,
+            "output_ready": 827272,
+            "output_sxm": 827199,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 827182,
+            "vxm_start": 827118
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827167,
+            "output_ready": 827403,
+            "output_sxm": 827330,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 827313,
+            "vxm_start": 827249
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827231,
+            "output_ready": 827467,
+            "output_sxm": 827394,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 827377,
+            "vxm_start": 827313
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 828384,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads16",
+        "native_planar_rotary": true,
+        "node": 33,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 827467,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 827499,
+            "output_ready": 827736,
+            "output_sxm": 827662,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 827645,
+            "vxm_start": 827581
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827531,
+            "output_ready": 827800,
+            "output_sxm": 827726,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 827709,
+            "vxm_start": 827645
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827694,
+            "output_ready": 827931,
+            "output_sxm": 827857,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 827840,
+            "vxm_start": 827776
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827758,
+            "output_ready": 827995,
+            "output_sxm": 827921,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 827904,
+            "vxm_start": 827840
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 827889,
+            "output_ready": 828126,
+            "output_sxm": 828052,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 828035,
+            "vxm_start": 827971
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 827953,
+            "output_ready": 828189,
+            "output_sxm": 828116,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 828099,
+            "vxm_start": 828035
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828084,
+            "output_ready": 828320,
+            "output_sxm": 828247,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 828230,
+            "vxm_start": 828166
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828148,
+            "output_ready": 828384,
+            "output_sxm": 828311,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 828294,
+            "vxm_start": 828230
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 829301,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads24",
+        "native_planar_rotary": true,
+        "node": 34,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 828384,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 828416,
+            "output_ready": 828652,
+            "output_sxm": 828579,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 828562,
+            "vxm_start": 828498
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828448,
+            "output_ready": 828716,
+            "output_sxm": 828643,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 828626,
+            "vxm_start": 828562
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828611,
+            "output_ready": 828847,
+            "output_sxm": 828774,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 828757,
+            "vxm_start": 828693
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828675,
+            "output_ready": 828911,
+            "output_sxm": 828838,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 828821,
+            "vxm_start": 828757
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 828806,
+            "output_ready": 829042,
+            "output_sxm": 828969,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 828952,
+            "vxm_start": 828888
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 828870,
+            "output_ready": 829106,
+            "output_sxm": 829033,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 829016,
+            "vxm_start": 828952
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829001,
+            "output_ready": 829237,
+            "output_sxm": 829164,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 829147,
+            "vxm_start": 829083
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829065,
+            "output_ready": 829301,
+            "output_sxm": 829228,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 829211,
+            "vxm_start": 829147
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 830218,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads32",
+        "native_planar_rotary": true,
+        "node": 35,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 829301,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 829333,
+            "output_ready": 829569,
+            "output_sxm": 829496,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 829479,
+            "vxm_start": 829415
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829365,
+            "output_ready": 829633,
+            "output_sxm": 829560,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 829543,
+            "vxm_start": 829479
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829528,
+            "output_ready": 829764,
+            "output_sxm": 829691,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 829674,
+            "vxm_start": 829610
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829592,
+            "output_ready": 829828,
+            "output_sxm": 829755,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 829738,
+            "vxm_start": 829674
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829723,
+            "output_ready": 829959,
+            "output_sxm": 829886,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 829869,
+            "vxm_start": 829805
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829787,
+            "output_ready": 830023,
+            "output_sxm": 829950,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 829933,
+            "vxm_start": 829869
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 829918,
+            "output_ready": 830154,
+            "output_sxm": 830081,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 830064,
+            "vxm_start": 830000
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 829982,
+            "output_ready": 830218,
+            "output_sxm": 830145,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 830128,
+            "vxm_start": 830064
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 831135,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads40",
+        "native_planar_rotary": true,
+        "node": 36,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 830218,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 830250,
+            "output_ready": 830486,
+            "output_sxm": 830413,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 830396,
+            "vxm_start": 830332
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830282,
+            "output_ready": 830550,
+            "output_sxm": 830477,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 830460,
+            "vxm_start": 830396
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830445,
+            "output_ready": 830681,
+            "output_sxm": 830608,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 830591,
+            "vxm_start": 830527
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830509,
+            "output_ready": 830745,
+            "output_sxm": 830672,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 830655,
+            "vxm_start": 830591
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830640,
+            "output_ready": 830876,
+            "output_sxm": 830803,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 830786,
+            "vxm_start": 830722
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830704,
+            "output_ready": 830940,
+            "output_sxm": 830867,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 830850,
+            "vxm_start": 830786
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 830835,
+            "output_ready": 831071,
+            "output_sxm": 830998,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 830981,
+            "vxm_start": 830917
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 830899,
+            "output_ready": 831135,
+            "output_sxm": 831062,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 831045,
+            "vxm_start": 830981
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 832052,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads48",
+        "native_planar_rotary": true,
+        "node": 37,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 831135,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 831167,
+            "output_ready": 831403,
+            "output_sxm": 831330,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 831313,
+            "vxm_start": 831249
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831199,
+            "output_ready": 831467,
+            "output_sxm": 831394,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 831377,
+            "vxm_start": 831313
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831362,
+            "output_ready": 831598,
+            "output_sxm": 831525,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 831508,
+            "vxm_start": 831444
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831426,
+            "output_ready": 831662,
+            "output_sxm": 831589,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 831572,
+            "vxm_start": 831508
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831557,
+            "output_ready": 831793,
+            "output_sxm": 831720,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 831703,
+            "vxm_start": 831639
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831621,
+            "output_ready": 831857,
+            "output_sxm": 831784,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 831767,
+            "vxm_start": 831703
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 831752,
+            "output_ready": 831988,
+            "output_sxm": 831915,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 831898,
+            "vxm_start": 831834
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 831816,
+            "output_ready": 832052,
+            "output_sxm": 831979,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 831962,
+            "vxm_start": 831898
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "input",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              14,
+              15
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 832969,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "q_rope.paired_heads56",
+        "native_planar_rotary": true,
+        "node": 38,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 832052,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 832084,
+            "output_ready": 832320,
+            "output_sxm": 832247,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 832230,
+            "vxm_start": 832166
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832116,
+            "output_ready": 832384,
+            "output_sxm": 832311,
+            "slot": 1,
+            "token_tile": 0,
+            "vxm_end": 832294,
+            "vxm_start": 832230
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832279,
+            "output_ready": 832515,
+            "output_sxm": 832442,
+            "slot": 2,
+            "token_tile": 0,
+            "vxm_end": 832425,
+            "vxm_start": 832361
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832343,
+            "output_ready": 832579,
+            "output_sxm": 832506,
+            "slot": 3,
+            "token_tile": 0,
+            "vxm_end": 832489,
+            "vxm_start": 832425
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832474,
+            "output_ready": 832710,
+            "output_sxm": 832637,
+            "slot": 4,
+            "token_tile": 0,
+            "vxm_end": 832620,
+            "vxm_start": 832556
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832538,
+            "output_ready": 832774,
+            "output_sxm": 832701,
+            "slot": 5,
+            "token_tile": 0,
+            "vxm_end": 832684,
+            "vxm_start": 832620
+          },
+          {
+            "buffer": 0,
+            "input_sxm": 832669,
+            "output_ready": 832905,
+            "output_sxm": 832832,
+            "slot": 6,
+            "token_tile": 0,
+            "vxm_end": 832815,
+            "vxm_start": 832751
+          },
+          {
+            "buffer": 1,
+            "input_sxm": 832733,
+            "output_ready": 832969,
+            "output_sxm": 832896,
+            "slot": 7,
+            "token_tile": 0,
+            "vxm_end": 832879,
+            "vxm_start": 832815
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 512,
+        "transpose_output_vectors": 512,
+        "x_read_domains_per_tile_per_plane": 1
+      },
+      {
+        "accumulation": "fp32",
+        "buffers": [
+          {
+            "bank": 1,
+            "base_row": 768,
+            "role": "input",
+            "slices": [
+              38,
+              39
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "input",
+            "slices": [
+              8,
+              9
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 31,
+            "role": "output",
+            "slices": [
+              10,
+              11
+            ],
+            "slot": 0,
+            "words_per_plane": 32
+          },
+          {
+            "bank": 1,
+            "base_row": 0,
+            "role": "output",
+            "slices": [
+              12,
+              13
+            ],
+            "slot": 1,
+            "words_per_plane": 32
+          }
+        ],
+        "end": 833237,
+        "feature_interval": 2,
+        "feature_order": "even_then_odd_per_tile",
+        "intermediate_product_mem_writes": 0,
+        "name": "kv_rope.paired_heads0",
+        "native_planar_rotary": true,
+        "node": 40,
+        "output": "bf16_rne",
+        "rotary_dim": 64,
+        "start": 832969,
+        "tile_compute_interval": 64,
+        "tile_pipeline": true,
+        "tiles": [
+          {
+            "buffer": 0,
+            "input_sxm": 833001,
+            "output_ready": 833237,
+            "output_sxm": 833164,
+            "slot": 0,
+            "token_tile": 0,
+            "vxm_end": 833147,
+            "vxm_start": 833083
+          }
+        ],
+        "tokens": 32,
+        "transpose_input_vectors": 64,
+        "transpose_output_vectors": 64,
+        "x_read_domains_per_tile_per_plane": 1
+      }
+    ],
+    "cycles": 7604,
+    "intermediate_product_mem_writes": 0
+  },
+  "swa_schedule": {
+    "groups": [
+      {
+        "access_plans": [
+          {
+            "copied_vectors": 0,
+            "operand": 0,
+            "segments": 512,
+            "strategy": "flash_native_query_addresses",
+            "vectors": 16384
+          }
+        ],
+        "attention_core_schedule": "flash_tile_pipeline",
+        "direct_output_layouts": [
+          {
+            "bank": 1,
+            "bank_tile_rows": 0,
+            "base_row": 0,
+            "hemisphere": "both",
+            "kind": "fp16_pair_planar",
+            "rows": 8192,
+            "slices": [
+              8,
+              9
+            ]
+          }
+        ],
+        "name": "swa.heads0.tiles",
+        "native_chunkwise_state": false,
+        "native_ffn": false,
+        "native_projections": [],
+        "node": 41,
+        "nominal_end": 860353,
+        "nominal_start": 838833,
+        "norm_tight_start": false,
+        "norm_weight_reused": false,
+        "projection_conv_enabled": false,
+        "projection_conv_group": -1,
+        "projection_input_reused": false,
+        "projection_solve_peer": -1,
+        "projection_vector_enabled": false,
+        "projection_vector_group": -1,
+        "retained_output_layouts": [],
+        "state_dtype": "",
+        "state_head_index": -1,
+        "state_output_index": -1,
+        "state_output_shape": [],
+        "stateful_mixer": false,
+        "temporary_workspaces": [],
+        "tight_serial_schedule": false,
+        "weight_page_workspaces": []
+      },
+      {
+        "access_plans": [
+          {
+            "copied_vectors": 0,
+            "operand": 0,
+            "segments": 512,
+            "strategy": "flash_native_query_addresses",
+            "vectors": 16384
+          }
+        ],
+        "attention_core_schedule": "flash_tile_pipeline",
+        "direct_output_layouts": [
+          {
+            "bank": 1,
+            "bank_tile_rows": 0,
+            "base_row": 0,
+            "hemisphere": "both",
+            "kind": "fp16_pair_planar",
+            "rows": 8192,
+            "slices": [
+              12,
+              13
+            ]
+          }
+        ],
+        "name": "swa.heads32.tiles",
+        "native_chunkwise_state": false,
+        "native_ffn": false,
+        "native_projections": [],
+        "node": 42,
+        "nominal_end": 882677,
+        "nominal_start": 860788,
+        "norm_tight_start": false,
+        "norm_weight_reused": false,
+        "projection_conv_enabled": false,
+        "projection_conv_group": -1,
+        "projection_input_reused": false,
+        "projection_solve_peer": -1,
+        "projection_vector_enabled": false,
+        "projection_vector_group": -1,
+        "retained_output_layouts": [],
+        "state_dtype": "",
+        "state_head_index": -1,
+        "state_output_index": -1,
+        "state_output_shape": [],
+        "stateful_mixer": false,
+        "temporary_workspaces": [],
+        "tight_serial_schedule": false,
+        "weight_page_workspaces": []
+      }
+    ],
+    "compute_cycles": 43409
+  },
+  "structure": {
+    "roles": {
+      "q_a": {
+        "pages": 4,
+        "full_k": 5120,
+        "columns": 1280,
+        "input_reused": [
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "kv_raw": {
+        "pages": 2,
+        "full_k": 5120,
+        "columns": 512,
+        "input_reused": [
+          false,
+          true
+        ]
+      },
+      "q_b": {
+        "pages": 21,
+        "full_k": 1280,
+        "columns": 32768
+      }
+    },
+    "graph_nodes": 43,
+    "linker_mem_transports": [
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 156956,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 156310,
+        "vectors": 640
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 157634,
+        "local_tap": true,
+        "phase": "q_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 96,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 156988,
+        "vectors": 640
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 0,
+        "end": 160956,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 736,
+        "source_side": "east",
+        "source_slice": 4,
+        "start": 160694,
+        "vectors": 256
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 32,
+        "destination_side": "east",
+        "destination_slice": 0,
+        "end": 161250,
+        "local_tap": true,
+        "phase": "kv_norm",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr_multicast",
+        "source_bank": 1,
+        "source_row": 736,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 160988,
+        "vectors": 256
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 833727,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5120,
+        "source_side": "east",
+        "source_slice": 32,
+        "start": 833269,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834217,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 5120,
+        "source_side": "west",
+        "source_slice": 32,
+        "start": 833759,
+        "vectors": 448
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 834296,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "west",
+        "source_slice": 36,
+        "start": 834249,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 448,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834371,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "west",
+        "source_slice": 36,
+        "start": 834328,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "east",
+        "destination_slice": 4,
+        "end": 834446,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "east",
+        "source_slice": 36,
+        "start": 834403,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 2,
+        "destination_bank": 0,
+        "destination_row": 480,
+        "destination_side": "west",
+        "destination_slice": 4,
+        "end": 834525,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 6912,
+        "source_side": "east",
+        "source_slice": 36,
+        "start": 834478,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 24,
+        "end": 838697,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 32,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 838653,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 24,
+        "end": 838769,
+        "local_tap": false,
+        "phase": "swa.heads0.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 32,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 838729,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "east",
+        "destination_slice": 24,
+        "end": 860652,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 64,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 860608,
+        "vectors": 32
+      },
+      {
+        "byte_planes": 4,
+        "destination_bank": 0,
+        "destination_row": 0,
+        "destination_side": "west",
+        "destination_slice": 24,
+        "end": 860724,
+        "local_tap": false,
+        "phase": "swa.heads32.tiles",
+        "reason": "consumer_layout_conversion",
+        "route": "passive_sr",
+        "source_bank": 1,
+        "source_row": 64,
+        "source_side": "west",
+        "source_slice": 4,
+        "start": 860684,
+        "vectors": 32
+      }
+    ],
+    "native_output_archive_copies": 0,
+    "activation_qdq_nodes": 0,
+    "projection_inputs_alias_norm_output": true,
+    "projection_input_placement": {
+      "bank": 1,
+      "bank_tile_rows": 0,
+      "base_row": 0,
+      "hemisphere": "both",
+      "kind": "fp16_pair_planar",
+      "rows": 5120,
+      "slices": [
+        32,
+        33
+      ]
+    }
+  },
+  "signatures": {
+    "kernel": "e5a4890cac0bb6f5f36f7c8ead4dfa98a1585dcf170094ea043b20e1b3779a02",
+    "program": "6ee88ec14fcf1c888dc42d8fb1bd316f0552d3b9197aaa615b6eec91ab50c9da",
+    "target": "ff2093ad2cc9547b101632a7af22d76ff781f42a446f266ab285e245725d88ec",
+    "compiler": "0ee0e077ac71ac28a4f181c8a05629474c443446f55d85780959fa47907e18be",
+    "runner": "b60b6a193ca9431dd4678aef12556c892a75c738a793d2c6c1946e0d5b057ce8",
+    "exporter": "56d8e4254967e266dfa044efaee11f316705f65e0ea3c953482643069836c040"
+  },
+  "icu_export_validation": {
+    "status": "passed",
+    "opcode_domains": {
+      "MEM_WRITE_TAP_MACRO": 148,
+      "MEM_WRITE_MACRO": 2024,
+      "MEM_READ_MACRO": 13880,
+      "MXM_LOAD_MACRO": 51008,
+      "MXM_COMPUTE_MACRO": 51008,
+      "MXM_DEQUANT_MACRO": 49920,
+      "SXM_TRANSPOSE_MACRO": 432
+    },
+    "physical_images": {
+      "mem_E_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 96,
+        "physical_words": 8,
+        "decoded_domains": 6
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 120
+      },
+      "mem_E_slice00_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 96,
+        "physical_words": 8,
+        "decoded_domains": 6
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 444,
+        "physical_words": 37,
+        "decoded_domains": 120
+      },
+      "mem_E_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 360,
+        "physical_words": 30,
+        "decoded_domains": 99
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice02_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 360,
+        "physical_words": 30,
+        "decoded_domains": 99
+      },
+      "mem_E_slice04_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 35
+      },
+      "mem_E_slice04_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 600,
+        "physical_words": 50,
+        "decoded_domains": 104
+      },
+      "mem_E_slice04_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice05_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 35
+      },
+      "mem_E_slice05_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 600,
+        "physical_words": 50,
+        "decoded_domains": 104
+      },
+      "mem_E_slice05_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice06_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice06_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice07_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice07_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice08_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 48
+      },
+      "mem_E_slice08_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_E_slice09_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 48
+      },
+      "mem_E_slice09_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_E_slice10_bank1.icu.csv.imem.bin": {
+        "bytes": 1020,
+        "physical_words": 85,
+        "decoded_domains": 2050
+      },
+      "mem_E_slice11_bank1.icu.csv.imem.bin": {
+        "bytes": 1020,
+        "physical_words": 85,
+        "decoded_domains": 2050
+      },
+      "mem_E_slice12_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_E_slice12_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 80
+      },
+      "mem_E_slice13_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_E_slice13_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 80
+      },
+      "mem_E_slice14_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_E_slice14_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_E_slice15_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_E_slice15_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_E_slice16_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_E_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_E_slice17_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_E_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_E_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_E_slice18_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_E_slice19_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_E_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_E_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_E_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_E_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_E_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_E_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_E_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_E_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_E_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_E_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_E_slice34_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 272
+      },
+      "mem_E_slice35_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 272
+      },
+      "mem_E_slice36_bank1.icu.csv.imem.bin": {
+        "bytes": 744,
+        "physical_words": 62,
+        "decoded_domains": 258
+      },
+      "mem_E_slice37_bank1.icu.csv.imem.bin": {
+        "bytes": 744,
+        "physical_words": 62,
+        "decoded_domains": 258
+      },
+      "mem_E_slice38_bank1.icu.csv.imem.bin": {
+        "bytes": 540,
+        "physical_words": 45,
+        "decoded_domains": 90
+      },
+      "mem_E_slice39_bank1.icu.csv.imem.bin": {
+        "bytes": 540,
+        "physical_words": 45,
+        "decoded_domains": 90
+      },
+      "mem_W_slice00_bank0.icu.csv.imem.bin": {
+        "bytes": 96,
+        "physical_words": 8,
+        "decoded_domains": 6
+      },
+      "mem_W_slice00_bank1.icu.csv.imem.bin": {
+        "bytes": 384,
+        "physical_words": 32,
+        "decoded_domains": 120
+      },
+      "mem_W_slice00_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice00_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice01_bank0.icu.csv.imem.bin": {
+        "bytes": 96,
+        "physical_words": 8,
+        "decoded_domains": 6
+      },
+      "mem_W_slice01_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice01_bank1.icu.csv.imem.bin": {
+        "bytes": 384,
+        "physical_words": 32,
+        "decoded_domains": 120
+      },
+      "mem_W_slice01_bank1.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice02_bank1.icu.csv.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 99
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice02_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 6
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 99
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice03_bank1.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice04_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 35
+      },
+      "mem_W_slice04_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice04_bank1.icu.csv.imem.bin": {
+        "bytes": 636,
+        "physical_words": 53,
+        "decoded_domains": 108
+      },
+      "mem_W_slice04_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice05_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 35
+      },
+      "mem_W_slice05_bank1.icu.csv.imem.bin": {
+        "bytes": 636,
+        "physical_words": 53,
+        "decoded_domains": 108
+      },
+      "mem_W_slice05_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice05_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice06_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice06_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice06_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 4
+      },
+      "mem_W_slice07_bank1.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice07_bank1.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice07_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 4
+      },
+      "mem_W_slice08_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_W_slice08_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_W_slice09_bank0.icu.csv.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 48
+      },
+      "mem_W_slice09_bank1.icu.csv.imem.bin": {
+        "bytes": 588,
+        "physical_words": 49,
+        "decoded_domains": 80
+      },
+      "mem_W_slice10_bank1.icu.csv.imem.bin": {
+        "bytes": 1020,
+        "physical_words": 85,
+        "decoded_domains": 2050
+      },
+      "mem_W_slice11_bank1.icu.csv.imem.bin": {
+        "bytes": 1020,
+        "physical_words": 85,
+        "decoded_domains": 2050
+      },
+      "mem_W_slice12_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_W_slice12_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 80
+      },
+      "mem_W_slice13_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_W_slice13_bank1.icu.csv.imem.bin": {
+        "bytes": 564,
+        "physical_words": 47,
+        "decoded_domains": 80
+      },
+      "mem_W_slice14_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_W_slice14_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_W_slice15_bank0.icu.csv.imem.bin": {
+        "bytes": 420,
+        "physical_words": 35,
+        "decoded_domains": 64
+      },
+      "mem_W_slice15_bank1.icu.csv.imem.bin": {
+        "bytes": 216,
+        "physical_words": 18,
+        "decoded_domains": 24
+      },
+      "mem_W_slice16_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_W_slice16_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice16_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_W_slice17_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_W_slice17_bank1.icu.csv.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 1
+      },
+      "mem_W_slice17_bank1.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "mem_W_slice18_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_W_slice19_bank0.icu.csv.imem.bin": {
+        "bytes": 456,
+        "physical_words": 38,
+        "decoded_domains": 128
+      },
+      "mem_W_slice20_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice20_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice20_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice20_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice21_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice21_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice21_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice22_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice22_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice22_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice22_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank0.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 14
+      },
+      "mem_W_slice23_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice23_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice24_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_W_slice24_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice24_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice25_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_W_slice25_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice25_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice25_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_W_slice26_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice26_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice27_bank0.icu.csv.imem.bin": {
+        "bytes": 228,
+        "physical_words": 19,
+        "decoded_domains": 80
+      },
+      "mem_W_slice27_bank0.icu.csv.transport.imem.bin": {
+        "bytes": 336,
+        "physical_words": 28,
+        "decoded_domains": 0
+      },
+      "mem_W_slice27_bank1.icu.csv.imem.bin": {
+        "bytes": 120,
+        "physical_words": 10,
+        "decoded_domains": 13
+      },
+      "mem_W_slice27_bank1.icu.csv.transport.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "mem_W_slice32_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_W_slice33_bank1.icu.csv.imem.bin": {
+        "bytes": 480,
+        "physical_words": 40,
+        "decoded_domains": 112
+      },
+      "mem_W_slice34_bank1.icu.csv.imem.bin": {
+        "bytes": 516,
+        "physical_words": 43,
+        "decoded_domains": 272
+      },
+      "mem_W_slice35_bank1.icu.csv.imem.bin": {
+        "bytes": 516,
+        "physical_words": 43,
+        "decoded_domains": 272
+      },
+      "mem_W_slice36_bank1.icu.csv.imem.bin": {
+        "bytes": 792,
+        "physical_words": 66,
+        "decoded_domains": 258
+      },
+      "mem_W_slice37_bank1.icu.csv.imem.bin": {
+        "bytes": 792,
+        "physical_words": 66,
+        "decoded_domains": 258
+      },
+      "mem_W_slice38_bank1.icu.csv.imem.bin": {
+        "bytes": 540,
+        "physical_words": 45,
+        "decoded_domains": 90
+      },
+      "mem_W_slice39_bank1.icu.csv.imem.bin": {
+        "bytes": 540,
+        "physical_words": 45,
+        "decoded_domains": 90
+      },
+      "mxm_load_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 165904,
+        "physical_words": 10369,
+        "decoded_domains": 25504
+      },
+      "mxm_load_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 165904,
+        "physical_words": 10369,
+        "decoded_domains": 25504
+      },
+      "mxm_compute_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 271104,
+        "physical_words": 16944,
+        "decoded_domains": 25504
+      },
+      "mxm_compute_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 271104,
+        "physical_words": 16944,
+        "decoded_domains": 25504
+      },
+      "mxm_dequant_E_mxm0.icu.csv.imem.bin": {
+        "bytes": 31104,
+        "physical_words": 1944,
+        "decoded_domains": 24960
+      },
+      "mxm_dequant_W_mxm0.icu.csv.imem.bin": {
+        "bytes": 29648,
+        "physical_words": 1853,
+        "decoded_domains": 24960
+      },
+      "vxm_alu0.icu.csv.execution_segment_3.imem.bin": {
+        "bytes": 14592,
+        "physical_words": 1216,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_2.imem.bin": {
+        "bytes": 14952,
+        "physical_words": 1246,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_0.imem.bin": {
+        "bytes": 6312,
+        "physical_words": 526,
+        "decoded_domains": 0
+      },
+      "vxm_alu0.icu.csv.execution_segment_1.imem.bin": {
+        "bytes": 312,
+        "physical_words": 26,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_3.imem.bin": {
+        "bytes": 2688,
+        "physical_words": 224,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_0.imem.bin": {
+        "bytes": 18504,
+        "physical_words": 1542,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_1.imem.bin": {
+        "bytes": 18600,
+        "physical_words": 1550,
+        "decoded_domains": 0
+      },
+      "vxm_alu1.icu.csv.execution_segment_2.imem.bin": {
+        "bytes": 22092,
+        "physical_words": 1841,
+        "decoded_domains": 0
+      },
+      "vxm_alu2.icu.csv.imem.bin": {
+        "bytes": 9924,
+        "physical_words": 827,
+        "decoded_domains": 0
+      },
+      "vxm_alu3.icu.csv.imem.bin": {
+        "bytes": 10764,
+        "physical_words": 897,
+        "decoded_domains": 0
+      },
+      "vxm_alu4.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu5.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu6.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "vxm_alu7.icu.csv.imem.bin": {
+        "bytes": 1536,
+        "physical_words": 128,
+        "decoded_domains": 0
+      },
+      "sxm_transpose_E.icu.csv.imem.bin": {
+        "bytes": 648,
+        "physical_words": 54,
+        "decoded_domains": 216
+      },
+      "sxm_transpose_W.icu.csv.imem.bin": {
+        "bytes": 648,
+        "physical_words": 54,
+        "decoded_domains": 216
+      },
+      "c2c_dma_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.imem.bin": {
+        "bytes": 8100,
+        "physical_words": 675,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.imem.bin": {
+        "bytes": 8100,
+        "physical_words": 675,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 108,
+        "physical_words": 9,
+        "decoded_domains": 0
+      },
+      "c2c_dma_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 60,
+        "physical_words": 5,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.imem.bin": {
+        "bytes": 2916,
+        "physical_words": 243,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_0.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_1.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_E.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_3.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_5.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_7.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_8.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_6.imem.bin": {
+        "bytes": 48,
+        "physical_words": 4,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_4.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.imem.bin": {
+        "bytes": 2916,
+        "physical_words": 243,
+        "decoded_domains": 0
+      },
+      "c2c_rx_W.icu.csv.pre_execution_2.imem.bin": {
+        "bytes": 24,
+        "physical_words": 2,
+        "decoded_domains": 0
+      }
+    }
+  },
+  "metrics": {
+    "attention_rmsnorm": {
+      "relative_l2": 0.0011902051287230183,
+      "cosine": 0.9999992956331077,
+      "finite": true,
+      "max_absolute_error": 0.00048828125
+    },
+    "q_a": {
+      "relative_l2": 0.00206281957555812,
+      "cosine": 0.9999978789174547,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "kv_raw": {
+      "relative_l2": 0.002121384656785269,
+      "cosine": 0.9999977577322302,
+      "finite": true,
+      "max_absolute_error": 0.00048828125,
+      "projection_local_bf16_bit_mismatches": 0,
+      "projection_local_relative_l2": 0.0
+    },
+    "q_norm": {
+      "relative_l2": 0.002600851773255814,
+      "cosine": 0.9999966183214625,
+      "finite": true,
+      "max_absolute_error": 0.03125,
+      "norm_local": {
+        "relative_l2": 0.001323098988476075,
+        "cosine": 0.999999124966732,
+        "finite": true,
+        "max_absolute_error": 0.03125
+      }
+    },
+    "kv_norm": {
+      "relative_l2": 0.002528991190378709,
+      "cosine": 0.9999968055889297,
+      "finite": true,
+      "max_absolute_error": 0.0078125,
+      "norm_local": {
+        "relative_l2": 0.0009623103704954606,
+        "cosine": 0.999999538694598,
+        "finite": true,
+        "max_absolute_error": 0.00390625
+      }
+    },
+    "q_b": {
+      "relative_l2": 0.003010956041159767,
+      "cosine": 0.9999954680047543,
+      "finite": true,
+      "max_absolute_error": 0.0625,
+      "projection_local_bf16_bit_mismatches": 0
+    },
+    "q_rope_out": {
+      "relative_l2": 0.0030438849472790956,
+      "cosine": 0.9999953682674869,
+      "finite": true,
+      "max_absolute_error": 0.0625,
+      "rope_local": {
+        "full": {
+          "relative_l2": 3.7484610882761e-06,
+          "cosine": 0.9999999999929745,
+          "finite": true,
+          "max_absolute_error": 0.00390625
+        },
+        "rotary_tail": {
+          "relative_l2": 9.61036306236023e-06,
+          "cosine": 0.9999999999538205,
+          "finite": true,
+          "max_absolute_error": 0.00390625
+        },
+        "prefix_bit_mismatches": 0,
+        "token0_bit_mismatches": 0
+      }
+    },
+    "kv_rope_out": {
+      "relative_l2": 0.002538236808853421,
+      "cosine": 0.9999967824803833,
+      "finite": true,
+      "max_absolute_error": 0.0078125,
+      "rope_local": {
+        "full": {
+          "relative_l2": 0.0,
+          "cosine": 1.0000000000000002,
+          "finite": true,
+          "max_absolute_error": 0.0
+        },
+        "rotary_tail": {
+          "relative_l2": 0.0,
+          "cosine": 1.0,
+          "finite": true,
+          "max_absolute_error": 0.0
+        },
+        "prefix_bit_mismatches": 0,
+        "token0_bit_mismatches": 0
+      }
+    },
+    "swa_context": {
+      "relative_l2": 0.0036859346254018007,
+      "cosine": 0.9999932312002863,
+      "finite": true,
+      "max_absolute_error": 0.009877018729349651,
+      "swa_local": {
+        "relative_l2": 0.0024036897914377817,
+        "cosine": 0.9999971114618207,
+        "finite": true,
+        "max_absolute_error": 0.004967754848790862
+      }
+    }
+  },
+  "runtime": {
+    "cycles": 882804,
+    "outputs": 9,
+    "execution_epochs": 28,
+    "weight_page_prefetches": 27,
+    "weight_page_prefetch_bytes": 51118080,
+    "weight_page_runtime_wait_cycles": 25117,
+    "imem_reload_cycles": 7273,
+    "imem_reload_count": 3,
+    "synchronized_writes": 1597440,
+    "host_operations": 0,
+    "table_input_rows": 0,
+    "table_input_cycles": 0,
+    "table_input_physical_bytes": 0,
+    "table_address_plan_us": 0
+  },
+  "timing": {
+    "trace_end_exclusive": 1269549,
+    "invocation_cycles": 915194,
+    "cold_cycles_through_compute": 952566,
+    "initial_ingress_cycles": 37372,
+    "diagnostic_readback_cycles": 316983,
+    "weight_page_wait_cycles": 25117,
+    "imem_reload_cycles": 7273,
+    "compute_cycles": 882804,
+    "invocation_excluding_weight_page_wait_cycles": 890077
+  },
+  "runtime_pipeline": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_swa\\runtime.pipeline.csv",
+  "runtime_icu_index": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\mem_parameterization\\mem40\\deepseek_swa\\runtime_icu_programs\\index.csv"
+}

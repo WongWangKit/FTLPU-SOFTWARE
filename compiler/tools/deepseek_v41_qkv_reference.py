@@ -158,10 +158,10 @@ def norm(x, gamma, eps):
     return bf16((x * inv_rms) * gamma)
 
 
-def rope(x, dim, theta, inverse=False):
+def rope(x, dim, theta, inverse=False, position=0):
     tail = x[..., -dim:]
     freqs = 1 / np.power(np.float32(theta), np.arange(0, dim, 2, dtype=np.float32) / dim)
-    angles = np.outer(np.arange(len(x), dtype=np.float32), freqs)
+    angles = np.outer(np.arange(len(x), dtype=np.float32) + position, freqs)
     shape = (len(x),) + (1,) * (x.ndim - 2) + (dim // 2,)
     c, s = np.cos(angles).reshape(shape), np.sin(angles).reshape(shape)
     if inverse:

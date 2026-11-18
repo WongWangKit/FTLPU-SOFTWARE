@@ -903,6 +903,11 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
 
                 if (!block.final_reduction) continue;
 
+                // A ragged token tile only produces its live rows. Writing a
+                // full hardware tile would exceed the allocated wave stride
+                // (m), corrupting adjacent retained graph values in decode.
+                const int64_t liveRows = std::min(tile, m - mTile * tile);
+
                 for (int64_t byte = 0;
                      byte < throughput.mxm_result_streams; ++byte) {
                     const int64_t streamBase = byte < 2
@@ -915,7 +920,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                     if (!latency) return mlir::failure();
                     auto placement = schedule_placement(rewriter,
                         {slice}, resultBaseRow + outputWave * m + mTile * tile,
-                        tile, 1, context.hemisphereName(hemisphere),
+                        liveRows, 1, context.hemisphereName(hemisphere),
                         "fp16_pair_planar", resultBank);
                     mlir::NamedAttrList attributes(placement);
                     llvm::SmallVector<mlir::Attribute> allSlices;
@@ -1000,10 +1005,11 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                 && write.address == first.address + wave * addressStride;
         }
         const auto emitWrite = [&](const PendingResultWrite& write) {
+            const int64_t liveRows = std::min(tile, m - write.mTile * tile);
             return rewriter.create<MemWriteOp>(ffn.getLoc(), write.source,
-                write.cycle, tile, write.stream, 1, 0,
+                write.cycle, liveRows, write.stream, 1, 0,
                 rewriter.getStringAttr("west"), ffn.getResultAddress(),
-                write.placement, tile * tile);
+                write.placement, liveRows * tile);
         };
         if (closedDomain) {
             auto write = emitWrite(first);

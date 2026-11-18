@@ -18,16 +18,43 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
-    'Q25-P': 'qwen25_prefill', 'Q25-D': 'qwen25_decode',
+    'Q25-P': 'qwen25_prefill', 'Q25-P-PLANAR': 'qwen25_planar_prefill', 'Q25-D': 'qwen25_decode',
     'Q35-L': 'qwen35_linear', 'Q35-F': 'qwen35_full_attention',
+    'Q35-F-PLANAR': 'qwen35_planar_full_attention',
     'DS-MHC': 'deepseek_mhc', 'DS-NORM': 'deepseek_norm',
     'DS-SWA': 'deepseek_swa', 'GLM-QKV': 'glm_prefill/projections',
-    'GLM-CORE': 'glm_prefill',
+    'GLM-CORE': 'glm_prefill', 'GLM-FLASH': 'glm_prefill', 'GLM-P-PLANAR': 'glm_planar_prefill',
+    'Q35-L-D': 'qwen35_linear_decode', 'Q35-F-D': 'qwen35_full_attention_decode',
+    'GLM-D': 'glm_decode', 'DS-MHC-D': 'deepseek_mhc_decode',
+    'DS-NORM-D': 'deepseek_norm_decode', 'DS-SWA-D': 'deepseek_swa_decode',
 }
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def acquire_case_lock(path):
+    """Hold an OS lock for the complete compile/execute/export transaction."""
+    path.parent.mkdir(parents=True,exist_ok=True)
+    handle=path.open('a+b')
+    if path.stat().st_size==0:handle.write(b'\0');handle.flush()
+    waited=False;deadline=time.monotonic()+86400
+    while True:
+        try:
+            handle.seek(0)
+            if os.name=='nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return handle,waited
+        except OSError:
+            waited=True
+            if time.monotonic()>deadline:
+                handle.close();raise TimeoutError('Case result directory remains locked: '+str(path))
+            time.sleep(2)
 
 
 def main():
@@ -37,6 +64,9 @@ def main():
     p.add_argument('--target-config', type=Path)
     p.add_argument('--case', choices=CASES, required=True)
     p.add_argument('--output-root', type=Path)
+    p.add_argument('--projection-fixture', type=Path,
+                   help='Existing hash-verified GLM QKV fixture for a core-only run')
+    p.add_argument('--allow-cross-target-fixture', action='store_true')
     a = p.parse_args()
     toolchain = a.toolchain.resolve()
     target = (a.target_config or ROOT.parent / f'FTLPU-CMODEL/config/ftlpu-lpu32-mem{a.slices}.json').resolve()
@@ -45,7 +75,34 @@ def main():
         raise ValueError('--slices and target configuration disagree')
     result_root = (a.output_root or ROOT / f'results/mem_parameterization/mem{a.slices}').resolve()
     out = result_root / CASES[a.case]
+    requested_at=time.time()
+    # Keep this handle alive until main returns (or the OS closes the process).
+    # A crash releases the lock; a leftover file is not a stale lock.
+    case_lock,waited = acquire_case_lock(out/'.case.lock')
     out.mkdir(parents=True, exist_ok=True)
+    if waited:
+        prior_path=result_root/(a.case+'.run.json')
+        prior=json.loads(prior_path.read_text()) if prior_path.exists() else {}
+        summary=json.loads((out/'summary.json').read_text()) if (out/'summary.json').exists() else {}
+        reusable=prior.get('status')=='passed' and summary.get('status')=='passed'
+        reusable &= prior_path.is_file() and prior_path.stat().st_mtime>=requested_at
+        reusable &= prior.get('toolchain')==str(toolchain) and prior.get('target_sha256')==sha(target)
+        reusable &= bool(prior.get('executables')) and all((toolchain/name).exists() and sha(toolchain/name)==value
+            for name,value in prior.get('executables',{}).items())
+        expected=summary.get('program_sha256',summary.get('compiler_binary_sha256',summary.get('signatures',{}).get('program')))
+        program=out/('decoder_layer.ftlpu' if a.case=='Q35-L' else 'program.ftlpu')
+        reusable &= bool(expected) and program.is_file() and sha(program)==expected
+        reusable &= (out/'runtime.pipeline.csv').is_file() and (out/'runtime_icu_programs/index.csv').is_file()
+        if summary.get('state_source'):
+            reusable &= all((Path(summary['state_source'])/name).is_file() and sha(Path(summary['state_source'])/name)==value
+                for name,value in summary.get('state_sha256',{}).items())
+        state=summary.get('persistent_state',{})
+        if isinstance(state,dict) and state.get('source'):
+            source=Path(state['source'])/'actual.7.bin'
+            reusable &= source.is_file() and sha(source)==state.get('sha256')
+        if reusable:
+            print(a.case+': concurrent identical invocation completed successfully; retained its receipt',flush=True)
+            return
     extension = '.exe' if os.name == 'nt' else ''
     compiler = toolchain / 'compiler' / ('ftlpu-compile' + extension)
     opt = compiler.with_name('ftlpu_opt' + extension)
@@ -79,6 +136,8 @@ def main():
             FTLPU_QWEN_C2C_LINKED_BINARY=str(out / 'linked.ftlpu'),
             FTLPU_QWEN_C2C_PRE_EXECUTION_DIR=str(out / 'pre_execution_programs'),
             FTLPU_QWEN_KV_DUMP_DIR=str(out / 'kv'), FTLPU_TRACE_QWEN_FINAL='1')
+    elif a.case == 'Q25-P-PLANAR':
+        commands = [script('qwen2_5_planar_decoder_layer_test.py', *common)]
     elif a.case == 'Q25-D':
         commands = [script('qwen2_5_1_5b_decode_cmodel_test.py', '--opt', opt,
             '--compile', compiler, '--runtime-test', qwen_runner, '--icu-export', exporter,
@@ -91,20 +150,37 @@ def main():
     elif a.case == 'Q35-F':
         commands = [script('qwen3_5_full_attention_decoder_layer_test.py', *q35,
             '--model-dir', ROOT / 'tmp/models/Qwen3.5-0.8B-layer3')]
-    elif a.case == 'DS-MHC':
+    elif a.case == 'Q35-F-PLANAR':
+        commands = [script('qwen3_5_planar_decoder_layer_test.py', *common,
+            '--model-dir', ROOT / 'tmp/models/Qwen3.5-0.8B-layer3')]
+    elif a.case in ('Q35-L-D','Q35-F-D','GLM-D'):
+        model,prefill={'Q35-L-D':('qwen35-linear','Q35-L'),
+            'Q35-F-D':('qwen35-full','Q35-F-PLANAR'),'GLM-D':('glm4','GLM-P-PLANAR')}[a.case]
+        commands = [script('stateful_decoder_step_test.py',*common,'--model',model,
+            '--prefill-dir',result_root/CASES[prefill])]
+    elif a.case in ('DS-MHC','DS-MHC-D'):
         commands = [script('deepseek_v41_mhc_test.py', *common,
-            '--weights', ROOT / 'results/deepseek_v41_flash_layer0_mhc/weights')]
-    elif a.case in ('DS-NORM', 'DS-SWA'):
-        flags = ['--with-qkv-norm'] if a.case == 'DS-NORM' else ['--with-swa-core',
+            '--weights', ROOT / 'results/deepseek_v41_flash_layer0_mhc/weights',
+            *(['--tokens','1'] if a.case.endswith('-D') else []))]
+    elif a.case in ('DS-NORM', 'DS-SWA','DS-NORM-D','DS-SWA-D'):
+        flags = ['--with-qkv-norm'] if a.case.startswith('DS-NORM') else ['--with-swa-core',
             '--swa-package', ROOT / 'results/deepseek_v41_flash_layer0_swa_prefill', '--rope-tile-overlap']
+        if a.case.endswith('-D'):flags += ['--tokens','1']
+        if a.case=='DS-SWA-D':flags += ['--prefill-dir',result_root/CASES['DS-SWA']]
         commands = [script('deepseek_v41_attention_input_test.py', *common, *ds, *flags)]
+    elif a.case == 'GLM-P-PLANAR':
+        commands = [script('glm4_planar_decoder_layer_test.py', *common,
+            '--checkpoint', ROOT / 'models/official_dense/glm4_9b',
+            '--imported', ROOT / 'tmp/model_tests/glm4_9b/golden')]
     elif a.case == 'GLM-QKV':
         commands = [script('glm4_prefill_fixture.py', *common,
             '--checkpoint', ROOT / 'models/official_dense/glm4_9b',
             '--imported', ROOT / 'tmp/model_tests/glm4_9b/golden')]
     else:
         commands = [script('glm4_prefill_attention_test.py', *common,
-            '--fixture', out / 'projections/fixture.npz')]
+            '--fixture', a.projection_fixture or out / 'projections/fixture.npz',
+            '--strategy', 'flash' if a.case == 'GLM-FLASH' else 'all',
+            *(['--allow-cross-target-fixture'] if a.allow_cross_target_fixture else []))]
     # Compare generated physical headers before any numerical test. The formal
     # model entries also keep their normal ABI and hardware validation checks.
     doctor = [py, str(ROOT / 'tools/run_model_tests.py'), 'doctor', '--model', 'qwen2_5_1_5b',
@@ -128,11 +204,11 @@ def main():
         record['phases'].append(dict(command=command, returncode=result.returncode,
             seconds=time.monotonic()-started, log=str(log_path)))
         if result.returncode:
-            record['status']='failed'; save()
+            record.update(status='failed',completed_at=datetime.datetime.now(datetime.timezone.utc).isoformat()); save()
             print(log_path.read_text(encoding='utf-8', errors='replace')[-6000:])
             raise SystemExit(result.returncode)
         save()
-    record['status']='passed'; save()
+    record.update(status='passed',completed_at=datetime.datetime.now(datetime.timezone.utc).isoformat()); save()
     print(f'{a.case}: passed, {receipt}', flush=True)
 
 
