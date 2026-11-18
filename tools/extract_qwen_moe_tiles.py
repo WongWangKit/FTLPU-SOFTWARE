@@ -13,9 +13,9 @@ REV = "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39"
 ROOT = f"https://huggingface.co/{REPO}/resolve/{REV}/"
 
 
-def fetch(file, first=None, count=None):
+def fetch(file, first=None, count=None, *, root=ROOT):
     headers = {"Accept-Encoding": "identity"}
-    url = ROOT + file
+    url = root + file
     if first is not None:
         last = first + count - 1
         url += f"?range={first}-{last}"
@@ -38,11 +38,11 @@ def fetch(file, first=None, count=None):
             time.sleep(attempt + 1)
 
 
-def get_header(file):
-    length = struct.unpack("<Q", fetch(file, 0, 8))[0]
+def get_header(file, *, root=ROOT):
+    length = struct.unpack("<Q", fetch(file, 0, 8, root=root))[0]
     if not 0 < length < 16 * 1024 * 1024:
         raise ValueError("unexpected Safetensors header size")
-    return 8 + length, json.loads(fetch(file, 8, length))
+    return 8 + length, json.loads(fetch(file, 8, length, root=root))
 
 
 def main():
