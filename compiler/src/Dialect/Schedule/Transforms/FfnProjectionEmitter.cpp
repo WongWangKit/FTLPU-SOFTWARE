@@ -1124,9 +1124,9 @@ mlir::FailureOr<FfnProjectionEmission> emitFfnProjection(
                                         domain);
                                     // The 16-column SR SwiGLU reads Gate
                                     // twice: once at C0 and again at C4.
-                                    // Both Tail and Fused schedules need the
-                                    // second physical copy on separate slices.
-                                    if (projection == 0
+                                    // Keep the legacy tap for the native schedule.
+                                    // Triton-selected Swish retains Gate in the chain.
+                                    if (projection == 0 && !context.triton_swiglu_pairs
                                         && throughput.vxm_alus == 16
                                         && tempGroup == 0
                                         && gateTempSlices.size() >= 4) {

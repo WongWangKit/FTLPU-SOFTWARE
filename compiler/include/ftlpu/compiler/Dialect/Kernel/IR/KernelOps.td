@@ -208,3 +208,15 @@ def SwigluOp : FTLPU_Kernel_Op<"swiglu", [Pure]> {
   let assemblyFormat = "$input `,` $gate_weight `,` $up_weight attr-dict `:` functional-type(operands, results)";
   let hasVerifier = 1;
 }
+
+def MoeOp : FTLPU_Kernel_Op<"moe", [Pure]> {
+  let summary = "Inference routing, expert dispatch, and token-major merge";
+  let arguments = (ins AnyRankedTensor:$hidden, AnyRankedTensor:$router,
+      AnyRankedTensor:$gate_up, AnyRankedTensor:$down,
+      Variadic<AnyRankedTensor>:$routing_parameters,
+      I64Attr:$k, StrAttr:$score_function, StrAttr:$group_reduce,
+      I64Attr:$groups, I64Attr:$top_groups, BoolAttr:$choice_bias,
+      BoolAttr:$normalize, F32Attr:$routed_scale, StrAttr:$shared_expert);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}

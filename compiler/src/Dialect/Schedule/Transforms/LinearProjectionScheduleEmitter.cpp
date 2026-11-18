@@ -5,10 +5,13 @@
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 
 namespace ftlpu::compiler::schedule {
 using namespace attention_detail;
@@ -200,6 +203,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const int64_t tokenBlocks = (m + tile - 1) / tile;
     const int64_t reductionBlocks = k / tile;
     const int64_t outputGroups = n / (2 * tile);
+    const auto grouped = op.getConfig().getAs<mlir::IntegerAttr>("output_groups_per_tile");
+    const int64_t groupsPerTile = grouped ? grouped.getInt() : 1;
+    const int64_t accumulatorRows =
+        target.throughput().mxm_accumulator_blocks * tile;
+    if (grouped && (groupsPerTile <= 0 || outputGroups % groupsPerTile
+        || groupsPerTile > accumulatorRows / m
+        || (groupsPerTile != 1 && (replicated || tokenPartition)))) {
+        op.emitError("invalid projection output tile for this placement");
+        return mlir::failure();
+    }
     const auto pagedAttr = weightPlacement.getAs<mlir::BoolAttr>("paged_weight");
     const int64_t weightPage = pagedAttr && pagedAttr.getValue() ? 0 : -1;
     int64_t stagingEnd = 0;
@@ -212,16 +225,225 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         }
     }
     const int64_t localMxm = 0;
-    const int64_t accumulatorAddress =
-        target.throughput().mxm_accumulator_blocks
-            * target.throughput().mxm_rows
-        - m;
+    const int64_t accumulatorBase = accumulatorRows - groupsPerTile * m;
     const int64_t accumulatorLatency =
         target.throughput().mxm0_accumulator_latency;
     const float scale =
         static_cast<float>(scaleAttr.getValueAsDouble());
 
-    if (localDequant && tokenBlocks == 1) {
+    if (const auto tiling = op.getConfig().getAs<mlir::DictionaryAttr>("linear_tiling")) {
+        const auto bm = tiling.getAs<mlir::IntegerAttr>("block_m");
+        const auto bn = tiling.getAs<mlir::IntegerAttr>("block_n");
+        const auto bk = tiling.getAs<mlir::IntegerAttr>("block_k");
+        const auto orderAttr = tiling.getAs<mlir::StringAttr>("loop_order");
+        const auto reuse = tiling.getAs<mlir::BoolAttr>("reuse_weights");
+        const auto &throughput = target.throughput();
+        const auto &memory = target.memory();
+        if (!bm || !bn || !bk || !orderAttr || !reuse
+            || !is_triton_loop_order(orderAttr.getValue()) || !localDequant
+            || memory.hemispheres != 2 || throughput.mxms_per_hemisphere != 1
+            || throughput.mxm_weight_buffers != 2 || !target.supports_mxm_weight_activation_overlap()
+            || target.streams().streams_per_direction < 12 || replicated || tokenPartition
+            || weightPage >= 0 || inputBinding < 0 || tile != 32 || throughput.mxm_columns != tile
+            || bm.getInt() <= 0 || bm.getInt() % tile || m % bm.getInt()
+            || bn.getInt() <= 0 || bn.getInt() % (2 * tile) || n % bn.getInt()
+            || bk.getInt() <= 0 || bk.getInt() % tile || k % bk.getInt()) {
+            op.emitError("invalid tiled W8A16 projection or unsupported double-buffered target");
+            return mlir::failure();
+        }
+        const int64_t inputBank = inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
+        const int64_t weightBank = weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
+        if (llvm::any_of(weightSlices, [&](int64_t slice) {
+                return llvm::is_contained(inputSlices, slice)
+                    || (resultBank == weightBank && llvm::is_contained(resultSlices, slice));
+            }) || (resultBank == inputBank && llvm::any_of(inputSlices, [&](int64_t slice) {
+                return llvm::is_contained(resultSlices, slice);
+            }))) {
+            op.emitError("tiled W8A16 double buffering requires independent operand and result queues");
+            return mlir::failure();
+        }
+        const auto order = orderAttr.getValue();
+        const int64_t mTiles = bm.getInt() / tile, nTiles = bn.getInt() / (2 * tile);
+        const int64_t kTiles = bk.getInt() / tile;
+        const int64_t liveRows = triton_linear_accumulator_rows(order, bm.getInt(), bn.getInt());
+        if (liveRows > accumulatorRows) {
+            op.emitError("tiled W8A16 projection exceeds live accumulator capacity");
+            return mlir::failure();
+        }
+        const auto axis = [](char dim) -> std::size_t { return dim == 'm' ? 0 : dim == 'n' ? 1 : 2; };
+        const auto outer = axis(order[0]), middle = axis(order[1]), inner = axis(order[2]);
+        const std::array<int64_t, 3> extents{mTiles, nTiles, reductionBlocks};
+        const std::array<int64_t, 3> inputStrides{tile, 0, m};
+        const std::array<int64_t, 3> weightStrides{0, reductionBlocks * 4, 4};
+        const std::array<int64_t, 3> outputStrides{tile, m, 0};
+        const bool keepM = order.find('m') > order.find('k');
+        const bool keepN = order.find('n') > order.find('k');
+        const std::array<int64_t, 3> accumulatorStrides{
+            keepM ? tile : 0, keepN ? (keepM ? mTiles : 1) * tile : 0, 0};
+
+        std::array<int64_t, 2> inputLatency{}, resultLatency{};
+        const int64_t lead = throughput.mxm_local_load_to_compute_latency;
+        for (std::size_t byte = 0; byte < inputSlices.size(); ++byte) {
+            const auto input = target.transport_latency(target::StreamEndpoint::Mem,
+                target::StreamEndpoint::MxmActivation, target::StreamDirection::East, inputSlices[byte]);
+            const auto result = target.transport_latency(target::StreamEndpoint::MxmResult,
+                target::StreamEndpoint::Mem, target::StreamDirection::West, resultSlices[byte]);
+            if (!input || !result) {
+                op.emitError("tiled W8A16 projection is missing an operand or result route");
+                return mlir::failure();
+            }
+            inputLatency[byte] = *input;
+            resultLatency[byte] = *result + target.mxm_first_result_latency();
+            maxWeightLatency = std::max(maxWeightLatency, *input - lead);
+        }
+        const int64_t period = std::max({tile, int64_t{4}, lead,
+            (target.mxm_result_window_cycles(tile) + lead + 1) / 2});
+        const int64_t firstLoad = stagingEnd + maxWeightLatency;
+        int64_t computeCycle = firstLoad + lead, installed = 0, lastWrite = 0;
+        const auto loc = op.getLoc();
+
+        // Explicit co-tenant traffic used by the contention experiment. Reserve
+        // a periodic window on the east weight bank and emit its actual reads
+        // so the SRAM port is also occupied when the binary runs on CModel.
+        const auto reservation = op->getParentOfType<mlir::ModuleOp>()
+            ->getAttrOfType<mlir::DictionaryAttr>("ftlpu.linear_weight_bank_reservation");
+        int64_t busyStart = 0, busyLength = 0, busyPeriod = 0, busyCount = 0;
+        const int64_t reservedLatency = weightReadLatency(weightSlices.front());
+        if (reservation) {
+            const auto start = reservation.getAs<mlir::IntegerAttr>("start");
+            const auto length = reservation.getAs<mlir::IntegerAttr>("length");
+            const auto interval = reservation.getAs<mlir::IntegerAttr>("period");
+            const auto count = reservation.getAs<mlir::IntegerAttr>("count");
+            const auto weightRows = weightPlacement.getAs<mlir::IntegerAttr>("instruction_count").getInt();
+            if (!start || !length || !interval || !count || start.getInt() < 0
+                || length.getInt() <= 0 || interval.getInt() <= length.getInt()
+                || interval.getInt() - length.getInt() < 4
+                || count.getInt() <= 0 || count.getInt() > memory.sram_depth_rows
+                || start.getInt() > std::numeric_limits<int64_t>::max() - length.getInt()
+                || count.getInt() - 1 > (std::numeric_limits<int64_t>::max()
+                    - start.getInt() - length.getInt()) / interval.getInt()
+                || weightBase + weightRows > memory.sram_depth_rows - length.getInt()) {
+                op.emitError("weight SRAM reservation needs a four-cycle free slot between bursts and a disjoint scratch range");
+                return mlir::failure();
+            }
+            busyStart = start.getInt();
+            busyLength = length.getInt();
+            busyPeriod = interval.getInt();
+            busyCount = count.getInt();
+            for (int64_t burst = 0; burst < busyCount; ++burst) {
+                emitMem3D(rewriter, loc, busyStart + burst * busyPeriod, weightSlices.front(), "read",
+                    memory.sram_depth_rows - busyLength, target.streams().streams_per_direction - 1,
+                    busyLength, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, weightBank);
+            }
+        }
+
+        // Emit runs along the innermost axis. K-outer orders keep this panel's
+        // partial sums resident until all K slabs have finished.
+        for (int64_t panelM = 0; panelM < tokenBlocks; panelM += mTiles) {
+            for (int64_t panelN = 0; panelN < outputGroups; panelN += nTiles) {
+                std::array<int64_t, 3> position{};
+                for (position[outer] = 0; position[outer] < extents[outer]; ++position[outer]) {
+                    for (position[middle] = 0; position[middle] < extents[middle]; ++position[middle]) {
+                        const bool retainWeight = reuse.getValue() && inner == 0;
+                        // A recurring reservation can delay individual weight
+                        // installs. An entire resident-weight run still needs one install.
+                        const int64_t runSize = reservation && !retainWeight ? 1
+                            : inner == 2 ? kTiles : extents[inner];
+                        for (position[inner] = 0; position[inner] < extents[inner]; position[inner] += runSize) {
+                            const auto [row, group, reduction] = position;
+                            const int64_t rowStart = (panelM + row) * tile;
+                            const int64_t outputGroup = panelN + group;
+                            const int64_t accumulator = row * accumulatorStrides[0]
+                                + group * accumulatorStrides[1];
+                            const bool finishes = reduction + (inner == 2 ? runSize : 1) == reductionBlocks;
+                            const int64_t loads = retainWeight ? 1 : runSize;
+                            const int64_t buffer = installed % 2;
+                            if (reservation) {
+                                const int64_t read = computeCycle - lead - reservedLatency;
+                                if (read + 4 > busyStart) {
+                                    const int64_t burst = (read + 3 - busyStart) / busyPeriod;
+                                    if (burst < busyCount) {
+                                        const int64_t end = busyStart + burst * busyPeriod + busyLength;
+                                        computeCycle += std::max(int64_t{0}, end - read);
+                                    }
+                                }
+                            }
+                            MxmDomain3D load;
+                            load.repeat_count = 4;
+                            load.repeat_weight_column_stride = -1;
+                            load.wave_count = loads;
+                            load.wave_interval = period;
+                            load.weight_buffer_mode = loads > 1 ? "toggle_dim1" : "fixed";
+                            auto compute = load;
+                            compute.repeat_count = tile;
+                            compute.repeat_weight_column_stride = 0;
+                            compute.wave_count = runSize;
+                            compute.wave_accumulator_address_stride = accumulatorStrides[inner];
+                            if (finishes && inner == 2) {
+                                compute.terminal_dimension = 1;
+                                compute.terminal_accumulator_destination = "stream";
+                                compute.terminal_accumulator_clear = true;
+                                compute.terminal_accumulator_output_format = dataFormat;
+                            }
+                            const bool allFinish = finishes && inner != 2;
+                            for (int64_t hemi = 0; hemi < memory.hemispheres; ++hemi) {
+                                const int64_t base = hemi * memory.slices_per_hemisphere;
+                                const int64_t activationStream = 8 + hemi * 2;
+                                const int64_t loadCycle = computeCycle - lead;
+                                for (int64_t stream = 0; stream < 8; ++stream) {
+                                    const auto slice = weightSlices[stream];
+                                    emitMem3D(rewriter, loc, loadCycle - weightReadLatency(slice), base + slice,
+                                        "read", weightBase + (outputGroup * reductionBlocks + reduction) * 4,
+                                        stream, 4, 1, 1, "sram", weightBinding,
+                                        loads, period, weightStrides[inner], 1, 1, 0, weightBank);
+                                }
+                                emitMxmDequant3D(rewriter, loc, loadCycle, hemi, scale, 4, 1,
+                                    loads, period, 1, 1, weightBinding);
+                                emitMxm3D(rewriter, loc, loadCycle, hemi, "iw", buffer, 3,
+                                    0, 0, 0, 1, "sram", true, "supercell", 0, dataFormat,
+                                    "int8_dequant_bf16", {}, load);
+                                emitMxm3D(rewriter, loc, computeCycle, hemi, "compute", buffer, 0,
+                                    activationStream, 0, accumulator, 1, allFinish ? "stream" : "sram",
+                                    allFinish, "supercell", 0, dataFormat, {},
+                                    allFinish ? dataFormat : llvm::StringRef{}, compute);
+                                for (std::size_t byte = 0; byte < inputSlices.size(); ++byte) {
+                                    emitMem3D(rewriter, loc, computeCycle - inputLatency[byte],
+                                        base + inputSlices[byte], "read", inputBase + reduction * m + rowStart,
+                                        activationStream + byte, tile, 1, 1, "sram", inputBinding,
+                                        runSize, period, inputStrides[inner], 1, 1, 0, inputBank);
+                                    if (!finishes) continue;
+                                    const int64_t write = computeCycle + resultLatency[byte]
+                                        + (inner == 2 ? (runSize - 1) * period : 0);
+                                    const int64_t writeCount = inner == 2 ? 1 : runSize;
+                                    emitMem3D(rewriter, loc, write, base + resultSlices[byte], "write",
+                                        resultBase + outputGroup * m + rowStart,
+                                        target.streams().streams_per_direction + byte, tile, 1, 1, "sram", -1,
+                                        writeCount, period, outputStrides[inner], 1, 1, 0, resultBank);
+                                    lastWrite = std::max(lastWrite, write + (writeCount - 1) * period + tile);
+                                }
+                            }
+                            installed += loads;
+                            computeCycle += runSize * period;
+                        }
+                    }
+                }
+            }
+        }
+        mlir::OperationState timeline(loc, TimelineOp::getOperationName());
+        timeline.addAttributes({
+            rewriter.getNamedAttr("name", rewriter.getStringAttr("linear_projection")),
+            rewriter.getNamedAttr("start", rewriter.getI64IntegerAttr(0)),
+            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(busyCount == 0 ? lastWrite
+                : std::max(lastWrite, busyStart + (busyCount - 1) * busyPeriod + busyLength))),
+            rewriter.getNamedAttr("ftlpu.accumulator_rows_per_mxm", rewriter.getI64IntegerAttr(liveRows))});
+        rewriter.create(timeline);
+        return createBinding(rewriter, loc, {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
+    }
+
+    const auto overlap = op.getConfig().getAs<mlir::BoolAttr>("overlap_weights");
+    if (localDequant && tokenBlocks == 1 && groupsPerTile == 1
+        && (!overlap || !overlap.getValue())) {
+        const int64_t accumulatorAddress = accumulatorBase;
         // Emit the projection's loop nest directly. Final-K compute exports
         // BF16 and clears its accumulator, so no accumulator-read command
         // has to interrupt the COMPUTE_3D instruction between output groups.
@@ -335,11 +557,127 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         return createBinding(rewriter, op.getLoc(), {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
     }
 
+    if (overlap && overlap.getValue()) {
+        const auto &throughput = target.throughput();
+        if (!localDequant || tokenBlocks != 1 || replicated || tokenPartition
+            || throughput.mxm_weight_buffers != 2
+            || !throughput.mxm_weight_activation_overlap_enabled
+            || target.streams().streams_per_direction < 8 + 2 * target.memory().hemispheres
+            || weightPage >= 0
+            || llvm::any_of(weightSlices, [&](int64_t slice) {
+                return llvm::is_contained(inputSlices, slice)
+                    || (resultBank == weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt()
+                        && llvm::is_contained(resultSlices, slice));
+            })
+            || (resultBank == inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt()
+                && llvm::any_of(inputSlices, [&](int64_t slice) {
+                    return llvm::is_contained(resultSlices, slice);
+                }))) {
+            op.emitError("overlapped projection requires one token tile, two MXM "
+                         "weight buffers and disjoint weight/input/output slices");
+            return mlir::failure();
+        }
+        for (const auto slice : inputSlices)
+            if (const auto latency = target.transport_latency(
+                    target::StreamEndpoint::Mem, target::StreamEndpoint::MxmActivation,
+                    target::StreamDirection::East, slice))
+                maxWeightLatency = std::max(maxWeightLatency, *latency -
+                    throughput.mxm_local_load_to_compute_latency);
+        const int64_t loadLead = throughput.mxm_local_load_to_compute_latency;
+        const int64_t bufferWindow = target.mxm_result_window_cycles(m);
+        const int64_t stepPeriod = std::max({
+            m, int64_t{4}, loadLead, (bufferWindow + loadLead + 1) / 2});
+        int64_t nextLoad = stagingEnd + maxWeightLatency;
+        int64_t lastWrite = 0;
+        for (int64_t first = 0; first < outputGroups; first += groupsPerTile) {
+            const int64_t reductionPeriod = groupsPerTile * stepPeriod;
+            const int64_t computeCycle = nextLoad + loadLead;
+            const int64_t buffer = first * reductionBlocks % 2;
+            const auto toggle = groupsPerTile == 1 ? "toggle_dim2" : "toggle_dim1";
+            for (int64_t hemi = 0; hemi < target.memory().hemispheres; ++hemi) {
+                const int64_t base = hemi * target.memory().slices_per_hemisphere;
+                const int64_t unit = hemi * throughput.mxms_per_hemisphere;
+                // Give activations their own eastbound streams while the
+                // next weight block uses the low eight streams.
+                const int64_t activationStream = 8 + hemi * 2;
+                for (int64_t stream = 0; stream < 8; ++stream) {
+                    const auto slice = weightSlices[stream];
+                    emitMem3D(rewriter, op.getLoc(), nextLoad - weightReadLatency(slice),
+                        base + slice, "read", weightBase + first * reductionBlocks * 4,
+                        stream, 4, 1, 1, "sram", weightBinding,
+                        groupsPerTile, stepPeriod, reductionBlocks * 4,
+                        reductionBlocks, reductionPeriod, 4,
+                        weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
+                }
+                emitMxmDequant3D(rewriter, op.getLoc(), nextLoad, unit, scale, 4, 1,
+                    groupsPerTile, stepPeriod, reductionBlocks, reductionPeriod, weightBinding);
+                MxmDomain3D load;
+                load.repeat_count = 4;
+                load.repeat_weight_column_stride = -1;
+                load.wave_count = groupsPerTile;
+                load.wave_interval = stepPeriod;
+                load.group_count = reductionBlocks;
+                load.group_interval = reductionPeriod;
+                load.weight_buffer_mode = toggle;
+                emitMxm3D(rewriter, op.getLoc(), nextLoad, unit, "iw", buffer,
+                    3, 0, 0, 0, 1, "sram", true, "supercell", 0, dataFormat,
+                    execution->weight_input_mode(), {}, load);
+                auto compute = load;
+                compute.repeat_count = m;
+                compute.repeat_weight_column_stride = 0;
+                compute.wave_accumulator_address_stride = m;
+                compute.terminal_dimension = 2;
+                compute.terminal_accumulator_destination = "stream";
+                compute.terminal_accumulator_clear = true;
+                compute.terminal_accumulator_output_format = dataFormat;
+                emitMxm3D(rewriter, op.getLoc(), computeCycle, unit, "compute", buffer,
+                    0, activationStream, 0, accumulatorBase, 1, "sram", false, "supercell", 0,
+                    dataFormat, {}, {}, compute);
+                for (int64_t byte = 0; byte < 2; ++byte) {
+                    const auto inputSlice = inputSlices[byte];
+                    const auto resultSlice = resultSlices[byte];
+                    const auto inputLatency = target.transport_latency(
+                        target::StreamEndpoint::Mem, target::StreamEndpoint::MxmActivation,
+                        target::StreamDirection::East, inputSlice);
+                    const auto resultLatency = target.transport_latency(
+                        target::StreamEndpoint::MxmResult, target::StreamEndpoint::Mem,
+                        target::StreamDirection::West, resultSlice);
+                    if (!inputLatency || !resultLatency) return mlir::failure();
+                    emitMem3D(rewriter, op.getLoc(), computeCycle - *inputLatency,
+                        base + inputSlice, "read", inputBase, activationStream + byte,
+                        m, 1, 1, "sram", inputBinding, groupsPerTile, stepPeriod, 0,
+                        reductionBlocks, reductionPeriod, m,
+                        inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
+                    const auto write = computeCycle + (reductionBlocks - 1) * reductionPeriod
+                        + target.mxm_first_result_latency() + *resultLatency;
+                    emitMem3D(rewriter, op.getLoc(), write, base + resultSlice, "write",
+                        resultBase + first * m, target.streams().streams_per_direction + byte,
+                        m, 1, 1, "sram", -1, groupsPerTile, stepPeriod, m, 1, 1, 0, resultBank);
+                    lastWrite = std::max(lastWrite, write + (groupsPerTile - 1) * stepPeriod + m);
+                }
+            }
+            nextLoad += reductionBlocks * reductionPeriod;
+        }
+        mlir::OperationState timeline(op.getLoc(), TimelineOp::getOperationName());
+        timeline.addAttributes({
+            rewriter.getNamedAttr("name", rewriter.getStringAttr("linear_projection")),
+            rewriter.getNamedAttr("start", rewriter.getI64IntegerAttr(0)),
+            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(lastWrite))});
+        rewriter.create(timeline);
+        return createBinding(rewriter, op.getLoc(), {}, outputIndex, "output", "result",
+            resultType, resultPlacement).getValue();
+    }
+
     int64_t phaseStart = 0;
-    for (int64_t outputGroup = 0;
-         outputGroup < outputGroups; ++outputGroup) {
-        for (int64_t reduction = 0;
-             reduction < reductionBlocks; ++reduction) {
+    const int64_t stepsPerTile = reductionBlocks * groupsPerTile;
+    for (int64_t tileStart = 0; tileStart < outputGroups; tileStart += groupsPerTile) {
+        for (int64_t step = 0; step < stepsPerTile; ++step) {
+            // Advance every group's reduction in order while the tile's
+            // partial sums occupy separate accumulator ranges.
+            const int64_t groupInTile = step % groupsPerTile;
+            const int64_t outputGroup = tileStart + groupInTile;
+            const int64_t reduction = step / groupsPerTile;
+            const int64_t accumulatorAddress = accumulatorBase + groupInTile * m;
             const int64_t dequantStart =
                 phaseStart + maxWeightLatency;
             const int64_t firstCompute = localDequant
@@ -348,7 +686,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                           .mxm_local_load_to_compute_latency
                 : dequantStart + vectorWeightLoadLead;
             const int64_t weightBuffer =
-                (outputGroup * reductionBlocks + reduction)
+                (tileStart * reductionBlocks + step)
                 % target.throughput().mxm_weight_buffers;
             for (int64_t hemisphere = 0;
                  hemisphere < target.memory().hemispheres;

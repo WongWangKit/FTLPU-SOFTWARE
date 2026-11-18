@@ -51,6 +51,9 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
           params.values[2] = target.weight_base;
           params.values[4] = t.workspace_base;
           params.values[5] = t.scale_bf16;
+          // Validate the first task, where every Gate weight load must issue.
+          params.values[static_cast<unsigned>(MacroTaskParameter::GateLoadCount)] =
+              kMoeGateWeightLoadCount;
           const auto assignment =
               t.output.rows >= rows ? t.output.rows - rows : 0;
           params.values[6] = assignment;
@@ -81,24 +84,35 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
           icu->visit_program_queue(
               static_cast<IcuMacroQueueKind>(target.kind), target.index, false,
               [&](auto &q) {
-              const auto records=q.raw_macro_mode()?((q.read_raw_imem(0).lanes[0]>>4)&0x00ffffffu):q.imem_occupancy();
-              for(const auto &b:target.bindings)if(b.record>=records)throw std::invalid_argument("expert binding record out of range");
-              q.reserve_task_queue();
-                q.begin_task(params, target.bindings);
-                for (std::size_t n = 0; !q.task_ready(); ++n) {
-                  if (n > 20000)
-                    throw StaticScheduleError(
-                        "expert frontend priming bound exceeded");
-                  q.prepare_task_cycle();
+                const auto records = q.raw_macro_mode()
+                    ? ((q.read_raw_imem(0).lanes[0] >> 4) & 0x00ffffffu)
+                    : q.imem_occupancy();
+                for (const auto &b : target.bindings)
+                  if (b.record >= records)
+                    throw std::invalid_argument("expert binding record out of range");
+                q.reserve_task_queue();
+                const auto validate_launch = [&](std::uint32_t advance) {
+                  q.begin_task(params, target.bindings);
+                  for (std::size_t n = 0; !q.task_ready(); ++n) {
+                    if (n > 20000)
+                      throw StaticScheduleError(
+                          "expert frontend priming bound exceeded");
+                    q.prepare_task_cycle();
+                  }
+                  q.launch_task(advance);
+                  for (std::size_t n = 0; !q.done(); ++n) {
+                    if (n > 1000000)
+                      throw StaticScheduleError(
+                          "expert template issue bound exceeded");
+                    (void)q.dispatch_next();
+                  }
+                  q.finish_task();
+                };
+                validate_launch(0);
+                if (t.gate_hit_cycle_advance) {
+                  params.values[static_cast<unsigned>(MacroTaskParameter::GateLoadCount)] = 0;
+                  validate_launch(t.gate_hit_cycle_advance);
                 }
-                q.launch_task();
-                for (std::size_t n = 0; !q.done(); ++n) {
-                  if (n > 1000000)
-                    throw StaticScheduleError(
-                        "expert template issue bound exceeded");
-                  (void)q.dispatch_next();
-                }
-                q.finish_task();
               });
         }
       }

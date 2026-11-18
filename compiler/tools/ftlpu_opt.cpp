@@ -7,6 +7,7 @@
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
+#include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AsmState.h"
@@ -53,6 +54,7 @@ struct Args {
         ftlpu::compiler::target::IcuCompressionMode::Macro};
     bool icu_compression_specified{false};
     bool mem_slice_program{false};
+    ftlpu::compiler::TritonKernelOptions triton;
 };
 
 Args parse_args(int argc, char** argv)
@@ -67,6 +69,25 @@ Args parse_args(int argc, char** argv)
         if (arg == "--input") args.input = next();
         else if (arg == "--output") args.output = next();
         else if (arg == "--target-config") args.target_config = next();
+        else if (arg == "--triton-kernels") args.triton.manifest = next();
+        else if (arg == "--triton-tuning") args.triton.tuning_table = next();
+        else if (arg == "--triton-attention-projections") {
+            args.triton.attention_projections = next();
+            if (!ftlpu::compiler::is_triton_attention_projection_set(args.triton.attention_projections))
+                throw std::runtime_error("--triton-attention-projections expects q, k, v or qkv");
+        }
+        else if (arg == "--triton-loop-order") {
+            args.triton.loop_order = next();
+            if (!ftlpu::compiler::is_triton_loop_order(args.triton.loop_order))
+                throw std::runtime_error("--triton-loop-order expects a permutation of mnk");
+        }
+        else if (arg == "--triton-reuse-weights") args.triton.reuse_weights = true;
+        else if (arg == "--triton-block-n") {
+            const auto value = next();
+            if (value != "64" && value != "128" && value != "256")
+                throw std::runtime_error("--triton-block-n expects 64, 128 or 256");
+            args.triton.block_n = std::stoll(value);
+        }
         else if (arg == "--pipeline") args.pipeline = next();
         else if (arg == "--ffn-schedule") {
             const std::string strategy = next();
@@ -164,7 +185,10 @@ Args parse_args(int argc, char** argv)
                                  "[--mem-slice-program on|off] "
                                  "[--weight-bank 0|1] "
                                  "[--kv-cache-capacity tokens] "
-                                 "[--target-config target.json]");
+                                 "[--target-config target.json] "
+                                 "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
+                                 "[--triton-attention-projections q|k|v|qkv] "
+                                 "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
     }
     return args;
 }
@@ -178,6 +202,21 @@ try {
     const bool kernelInput = args.pipeline.starts_with("ftlpu-kernel-to-");
     if (kernelInput)
         args.pipeline.replace(6, 6, "stablehlo");
+    if (args.triton.reuse_weights && args.triton.loop_order.empty())
+        throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
+    if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
+            && args.triton.manifest.empty())
+        || (!args.triton.manifest.empty() && !args.pipeline.starts_with("ftlpu-stablehlo-to-")))
+        throw std::runtime_error("Triton selection requires a manifest and a StableHLO or Kernel input");
+    if (!args.triton.tuning_table.empty() && (args.triton.block_n || !args.triton.loop_order.empty()))
+        throw std::runtime_error("--triton-tuning selects its own configuration; omit explicit tile and loop options");
+    if (!args.triton.attention_projections.empty()
+        && (!args.triton.block_n || !args.triton.loop_order.empty()))
+        throw std::runtime_error("--triton-attention-projections requires --triton-block-n and a one-dimensional tile");
+    args.triton.target_config = args.target_config.string();
+    args.triton.weight_bank = args.weight_bank;
+    args.triton.attention_schedule =
+        args.attention_schedule == ftlpu::compiler::AttentionScheduleStrategy::Fused ? "fused" : "tail";
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect, mlir::stablehlo::StablehloDialect,
         ftlpu::compiler::kernel::KernelDialect, ftlpu::compiler::tensor::TensorDialect>();
@@ -267,18 +306,25 @@ try {
         || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
         || args.pipeline == "ftlpu-stream-to-schedule";
     auto requestedCompression = args.icu_compression;
+    bool hasCompressionMode = args.icu_compression_specified;
     if (!args.icu_compression_specified)
         if (const auto attr = (*module)->getAttrOfType<mlir::StringAttr>("ftlpu.icu_compression")) {
             const auto parsed = ftlpu::compiler::target::parse_icu_compression_mode(attr.getValue().str());
             if (!parsed) throw std::runtime_error("invalid inherited ftlpu.icu_compression");
             requestedCompression = *parsed;
+            hasCompressionMode = true;
         }
-    (*module)->setAttr("ftlpu.icu_compression",
-        mlir::StringAttr::get(&context,
-            (producesCommands || producesDirectSchedule)
-                    && requestedCompression != ftlpu::compiler::target::IcuCompressionMode::RawMacro ? "none"
-                : ftlpu::compiler::target::icu_compression_mode_name(
-                    requestedCompression)));
+    const auto effectiveCompression = ftlpu::compiler::target::effective_icu_compression_mode(
+        requestedCompression, producesCommands || producesDirectSchedule, hasCompressionMode);
+    if (hasCompressionMode || producesCommands || producesDirectSchedule
+        || args.pipeline == "ftlpu-stream-to-compressed-schedule") {
+        (*module)->setAttr("ftlpu.icu_compression", mlir::StringAttr::get(&context,
+            ftlpu::compiler::target::icu_compression_mode_name(effectiveCompression)));
+        // Keep the old attribute during the command-IR compatibility window.
+        (*module)->setAttr("ftlpu.icu_macro_schedule", mlir::BoolAttr::get(&context,
+            effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro
+                || effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::Macro));
+    }
     (*module)->setAttr("ftlpu.mem_slice_program",
         mlir::BoolAttr::get(&context,
             producesCommands || producesDirectSchedule
@@ -286,13 +332,6 @@ try {
     if (producesCommands || producesDirectSchedule)
         (*module)->setAttr("ftlpu.command_lowering",
             mlir::StringAttr::get(&context, "direct"));
-    // Keep the old attribute during the command-IR compatibility window.
-    (*module)->setAttr("ftlpu.icu_macro_schedule",
-        mlir::BoolAttr::get(&context,
-            requestedCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro
-                || (!producesCommands && !producesDirectSchedule
-                    && requestedCompression == ftlpu::compiler::target::IcuCompressionMode::Macro)));
-
     mlir::PassManager pass_manager(&context);
     const bool deferVerificationUntilCompressed =
         args.pipeline == "ftlpu-stream-to-compressed-schedule";
@@ -322,6 +361,9 @@ try {
         && args.pipeline != "ftlpu-compress-schedule")
         pass_manager.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
+    if (!args.triton.manifest.empty())
+        pass_manager.addPass(
+            ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
     if (args.pipeline == "ftlpu-stablehlo-to-schedule"
         || args.pipeline == "ftlpu-stablehlo-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(

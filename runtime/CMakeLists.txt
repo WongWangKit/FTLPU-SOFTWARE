@@ -54,12 +54,14 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/model_package.cpp
     src/runtime/model_session.cpp
     src/runtime/moe_router.cpp
+    src/runtime/moe_tile_program.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp
     src/runtime/session_memory_planner.cpp
     src/runtime/weight_page_builder.cpp
     src/runtime/weight_prefetch_plan.cpp
+    examples/moe_tile_runner.cpp
     examples/binary_inspect.cpp
     examples/binary_repack.cpp
     examples/icu_program_export.cpp
@@ -124,6 +126,7 @@ add_library(ftlpu_software
     src/runtime/model_package.cpp
     src/runtime/model_session.cpp
     src/runtime/moe_router.cpp
+    src/runtime/moe_tile_program.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp
@@ -623,3 +626,10 @@ add_test(NAME routing_runtime_test COMMAND routing_runtime_test)
 add_executable(moe_ffn_demo examples/moe_ffn_demo.cpp)
 target_link_libraries(moe_ffn_demo PRIVATE ftlpu_software)
 add_test(NAME moe_ffn_demo COMMAND moe_ffn_demo "${CMAKE_CURRENT_BINARY_DIR}/moe_ffn_demo_output")
+
+add_executable(ftlpu_moe_run examples/moe_tile_runner.cpp)
+set_target_properties(ftlpu_moe_run PROPERTIES OUTPUT_NAME "ftlpu-moe-run")
+target_link_libraries(ftlpu_moe_run PRIVATE ftlpu_software)
+if(MSVC)
+    target_compile_options(ftlpu_moe_run PRIVATE /EHsc)
+endif()

@@ -610,13 +610,16 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     const auto transient = rewriter.getArrayAttr({});
     const auto empty_config = rewriter.getDictionaryAttr({});
     const auto unit_scale = rewriter.getF32FloatAttr(1.0f);
-    const auto gate_scale = graph.gate.getRhsScaleAttr();
-    const auto up_scale = graph.up.getRhsScaleAttr();
     const auto down_scale = graph.output.getRhsScaleAttr();
     const auto zero_point = rewriter.getI64IntegerAttr(0);
-    const auto projectionConfig = [&](mlir::FloatAttr scale) {
+    const auto projectionConfig = [&](kernel::MatmulOp projection) {
         mlir::NamedAttrList attrs;
-        attrs.set("rhs_scale", scale);
+        attrs.set("rhs_scale", projection.getRhsScaleAttr());
+        if (const auto tile = projection->getAttr("ftlpu.output_tile_n")) {
+            attrs.set("output_tile_n", tile);
+            if (const auto chosen = projection->getAttr("ftlpu.triton_kernel"))
+                attrs.set("triton_kernel", chosen);
+        }
         if (tiledWeights) {
             attrs.set("weight_page_count",
                 rewriter.getI64IntegerAttr(projectionPageCount));
@@ -633,6 +636,11 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         attrs.set("rhs_scale", down_scale);
         attrs.set("output_scale", unit_scale);
         attrs.set("output_zero_point", zero_point);
+        if (const auto tile = op->getAttr("ftlpu.output_tile_n")) {
+            attrs.set("output_tile_n", tile);
+            if (const auto chosen = op->getAttr("ftlpu.triton_kernel"))
+                attrs.set("triton_kernel", chosen);
+        }
         if (tiledWeights) {
             attrs.set("weight_page_count",
                 rewriter.getI64IntegerAttr(downPageCount));
@@ -684,11 +692,11 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     auto gate_task = create_matmul_task(input_value, gate_weight,
         projection_type, m, hidden, k,
         input_allocations, gate_allocations, transient,
-        projectionConfig(gate_scale));
+        projectionConfig(graph.gate));
     auto up_task = create_matmul_task(input_value, up_weight,
         projection_type, m, hidden, k,
         input_allocations, up_allocations, transient,
-        projectionConfig(up_scale));
+        projectionConfig(graph.up));
 
     // SR SwiGLU retains Gate (two copies) and Up in fixed SRAM while the
     // projections drain their accumulators. These are graph workspaces, even
@@ -723,8 +731,15 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             attrs.set("instruction_count", rewriter.getI64IntegerAttr(residentRows));
             return attrs.getDictionary(rewriter.getContext());
         };
+        const bool chainRetainsGate =
+            gate_task.getConfig().getAs<mlir::StringAttr>("triton_kernel")
+            && memory.hemispheres == 2;
+        // Keep the second pair if the temporary spills into a second slice
+        // group. It then holds original tiles, rather than a duplicate.
+        const auto gateSlicesUsed = chainRetainsGate
+                && residentRows <= memory.sram_depth_rows ? 2 : 4;
         gate_task->setAttr("temporary_workspace", tempPlacement(
-            llvm::ArrayRef<int64_t>(gateTempSlices).take_front(4)));
+            llvm::ArrayRef<int64_t>(gateTempSlices).take_front(gateSlicesUsed)));
         up_task->setAttr("temporary_workspace", tempPlacement(
             llvm::ArrayRef<int64_t>(upTempSlices).take_front(2)));
     }

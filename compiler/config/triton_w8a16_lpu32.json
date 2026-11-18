@@ -1,0 +1,1661 @@
+{
+  "format": "ftlpu.triton-tuning.v1",
+  "schedule_revision": 1,
+  "target_abi": "0x6da0d63737d8ff23",
+  "target_config_sha256": "6a9d519cd1a2ff1180e70e1d5c97c7ad52f6193f71e511c40502a91e5377ae76",
+  "profiles": [
+    {
+      "role": "attention_k",
+      "shape_mnk": [
+        32,
+        256,
+        1536
+      ],
+      "baseline_cycles": 104703,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 425859,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 426963,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 428083,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1536,
+      "attention_context": "q12/d128/r128/bias7/norm1/bank1/fused/kernel/kv2"
+    },
+    {
+      "role": "attention_q",
+      "shape_mnk": [
+        32,
+        1536,
+        1536
+      ],
+      "baseline_cycles": 104703,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 431379,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 438003,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 444723,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1536,
+      "attention_context": "q12/d128/r128/bias7/norm1/bank1/fused/kernel/kv2"
+    },
+    {
+      "role": "attention_qkv",
+      "shape_mnk": [
+        32,
+        1536,
+        1536
+      ],
+      "baseline_cycles": 104703,
+      "candidates": [
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 576946,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 576946,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 576946,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1536,
+      "attention_context": "q12/d128/r128/bias7/norm1/bank1/fused/kernel/coalesced/macro/kv2"
+    },
+    {
+      "role": "attention_qkv",
+      "shape_mnk": [
+        32,
+        1536,
+        1536
+      ],
+      "baseline_cycles": 104703,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 431379,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 440211,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 449171,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1536,
+      "attention_context": "q12/d128/r128/bias7/norm1/bank1/fused/kernel/kv2"
+    },
+    {
+      "role": "attention_v",
+      "shape_mnk": [
+        32,
+        256,
+        1536
+      ],
+      "baseline_cycles": 104703,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 425859,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 426963,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 104703,
+          "image_bytes": 428083,
+          "mem_reads": 625492,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1536,
+      "attention_context": "q12/d128/r128/bias7/norm1/bank1/fused/kernel"
+    },
+    {
+      "role": "ffn_gate_up",
+      "shape_mnk": [
+        1,
+        768,
+        2048
+      ],
+      "baseline_cycles": 77088,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 76872,
+          "image_bytes": 63308,
+          "mem_reads": 442640,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 76944,
+          "image_bytes": 64532,
+          "mem_reads": 442640,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 77088,
+          "image_bytes": 62492,
+          "mem_reads": 442640,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 2048,
+      "ffn_schedule": "tail"
+    },
+    {
+      "role": "ffn_gate_up",
+      "shape_mnk": [
+        32,
+        768,
+        2048
+      ],
+      "baseline_cycles": 85499,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 85283,
+          "image_bytes": 65662,
+          "mem_reads": 451072,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 85355,
+          "image_bytes": 66886,
+          "mem_reads": 451072,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 85499,
+          "image_bytes": 64846,
+          "mem_reads": 451072,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 2048,
+      "ffn_schedule": "tail"
+    },
+    {
+      "role": "ffn_gate_up",
+      "shape_mnk": [
+        32,
+        3584,
+        1024
+      ],
+      "baseline_cycles": 184427,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 183419,
+          "image_bytes": 66374,
+          "mem_reads": 1055744,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 183755,
+          "image_bytes": 72086,
+          "mem_reads": 1055744,
+          "accumulator_rows": 0
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 184427,
+          "image_bytes": 61070,
+          "mem_reads": 1055744,
+          "accumulator_rows": 0
+        }
+      ],
+      "output_n": 1024,
+      "ffn_schedule": "tail"
+    },
+    {
+      "role": "linear",
+      "shape_mnk": [
+        1,
+        256,
+        128
+      ],
+      "baseline_cycles": 994,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 94,
+          "image_bytes": 3556,
+          "mem_reads": 1088,
+          "accumulator_rows": 4
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 94,
+          "image_bytes": 5292,
+          "mem_reads": 1088,
+          "accumulator_rows": 2
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 994,
+          "image_bytes": 3284,
+          "mem_reads": 1088,
+          "accumulator_rows": 1
+        }
+      ]
+    },
+    {
+      "role": "linear",
+      "shape_mnk": [
+        32,
+        128,
+        64
+      ],
+      "baseline_cycles": 257,
+      "candidates": [
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 3624,
+          "mem_reads": 768,
+          "accumulator_rows": 64
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 4612,
+          "mem_reads": 768,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 4612,
+          "mem_reads": 768,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 161,
+          "image_bytes": 4748,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 161,
+          "image_bytes": 4748,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 161,
+          "image_bytes": 4748,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 161,
+          "image_bytes": 4748,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 161,
+          "image_bytes": 7236,
+          "mem_reads": 768,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 257,
+          "image_bytes": 3352,
+          "mem_reads": 768,
+          "accumulator_rows": 32
+        }
+      ]
+    },
+    {
+      "role": "linear",
+      "shape_mnk": [
+        32,
+        256,
+        128
+      ],
+      "baseline_cycles": 1025,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 3624,
+          "mem_reads": 3072,
+          "accumulator_rows": 128
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 5428,
+          "mem_reads": 3072,
+          "accumulator_rows": 64
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 7268,
+          "mem_reads": 3072,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 7268,
+          "mem_reads": 3072,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 545,
+          "image_bytes": 7676,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 12716,
+          "mem_reads": 3072,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 12716,
+          "mem_reads": 3072,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 545,
+          "image_bytes": 12988,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 545,
+          "image_bytes": 22940,
+          "mem_reads": 3072,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 1025,
+          "image_bytes": 3352,
+          "mem_reads": 3072,
+          "accumulator_rows": 32
+        }
+      ]
+    },
+    {
+      "role": "linear",
+      "shape_mnk": [
+        64,
+        256,
+        256
+      ],
+      "baseline_cycles": 2885,
+      "candidates": [
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 23340,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 23340,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 23340,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 64,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 128,
+          "cycles": 2081,
+          "image_bytes": 24156,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 43516,
+          "mem_reads": 10240,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "knm",
+          "reuse_weights": true
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 43516,
+          "mem_reads": 10240,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": true
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 43516,
+          "mem_reads": 10240,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": true
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 43516,
+          "mem_reads": 10240,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": true
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 43516,
+          "mem_reads": 10240,
+          "accumulator_rows": 128,
+          "block_m": 64,
+          "loop_order": "knm",
+          "reuse_weights": true
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 64,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 44860,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 64,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 64,
+          "cycles": 2081,
+          "image_bytes": 45404,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nkm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 32,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mkn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "mnk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 32,
+          "block_m": 64,
+          "loop_order": "nmk",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 64,
+          "block_m": 64,
+          "loop_order": "kmn",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 256,
+          "block_k": 32,
+          "cycles": 2081,
+          "image_bytes": 85212,
+          "mem_reads": 12288,
+          "accumulator_rows": 128,
+          "block_m": 32,
+          "loop_order": "knm",
+          "reuse_weights": false
+        },
+        {
+          "block_n": 64,
+          "block_k": 32,
+          "cycles": 2885,
+          "image_bytes": 53196,
+          "mem_reads": 10240,
+          "accumulator_rows": 64
+        },
+        {
+          "block_n": 128,
+          "block_k": 32,
+          "cycles": 2885,
+          "image_bytes": 53196,
+          "mem_reads": 10240,
+          "accumulator_rows": 128
+        }
+      ]
+    }
+  ],
+  "moe_profiles": [
+    {
+      "context": "lpu32/macro/bf16/h32/f32/rows2/softmax/sigmoid",
+      "target_abi": "0x65ec0ec3c2c4da0d",
+      "shape": [5, 11, 3],
+      "baseline_cycles": 58421,
+      "cycles": 57758,
+      "gate_direct": true,
+      "reuse_gate_weight": false
+    },
+    {
+      "context": "lpu32/macro/bf16/h32/f32/rows2/softmax/sigmoid",
+      "target_abi": "0x65ec0ec3c2c4da0d",
+      "shape": [32, 11, 10],
+      "baseline_cycles": 197492,
+      "cycles": 187897,
+      "gate_direct": true,
+      "reuse_gate_weight": false
+    }
+  ],
+  "rope_profiles": [
+    {
+      "context": "macro/fused/bank1/overlap/pair-staging",
+      "shape": [
+        32,
+        1536,
+        12,
+        2,
+        128
+      ],
+      "baseline_cycles": 97839,
+      "cycles": 97588
+    }
+  ]
+}

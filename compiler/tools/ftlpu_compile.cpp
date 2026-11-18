@@ -9,8 +9,10 @@
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
+#include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/issue_inspector.hpp"
+#include "ftlpu/software/runtime/moe_tile_program.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -22,10 +24,13 @@
 #include "mlir/Pass/PassManager.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -63,6 +68,7 @@ struct Args {
     bool mem_slice_program{false};
     bool verify_icu_issues{false};
     bool direct_ffn_up_3d{false};
+    ftlpu::compiler::TritonKernelOptions triton;
 };
 
 InputStage parse_input_stage(const std::string& value)
@@ -91,6 +97,25 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--input-stage")
             args.input_stage = parse_input_stage(next());
         else if (argument == "--target-config") args.target_config = next();
+        else if (argument == "--triton-kernels") args.triton.manifest = next();
+        else if (argument == "--triton-tuning") args.triton.tuning_table = next();
+        else if (argument == "--triton-attention-projections") {
+            args.triton.attention_projections = next();
+            if (!ftlpu::compiler::is_triton_attention_projection_set(args.triton.attention_projections))
+                throw std::runtime_error("--triton-attention-projections expects q, k, v or qkv");
+        }
+        else if (argument == "--triton-loop-order") {
+            args.triton.loop_order = next();
+            if (!ftlpu::compiler::is_triton_loop_order(args.triton.loop_order))
+                throw std::runtime_error("--triton-loop-order expects a permutation of mnk");
+        }
+        else if (argument == "--triton-reuse-weights") args.triton.reuse_weights = true;
+        else if (argument == "--triton-block-n") {
+            const auto value = next();
+            if (value != "64" && value != "128" && value != "256")
+                throw std::runtime_error("--triton-block-n expects 64, 128 or 256");
+            args.triton.block_n = std::stoll(value);
+        }
         else if (argument == "--weight-bank")
             args.weight_bank = std::stoll(next());
         else if (argument == "--kv-cache-capacity")
@@ -180,7 +205,26 @@ Args parse_args(int argc, char** argv)
             "[--direct-ffn-up-3d (standalone, SRAM-preloaded)] "
             "[--ffn-schedule tail|fused] "
             "[--attention-schedule tail|fused] "
-            "[--projection-rope-overlap on|off]");
+            "[--projection-rope-overlap on|off] "
+            "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
+            "[--triton-attention-projections q|k|v|qkv] "
+            "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
+    if (args.triton.reuse_weights && args.triton.loop_order.empty())
+        throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
+    if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
+            && args.triton.manifest.empty())
+        || (!args.triton.manifest.empty() && (args.direct_ffn_up_3d
+            || (args.input_stage != InputStage::StableHlo && args.input_stage != InputStage::Kernel))))
+        throw std::runtime_error("Triton selection requires a manifest and a StableHLO or Kernel input");
+    if (!args.triton.tuning_table.empty() && (args.triton.block_n || !args.triton.loop_order.empty()))
+        throw std::runtime_error("--triton-tuning selects its own configuration; omit explicit tile and loop options");
+    if (!args.triton.attention_projections.empty()
+        && (!args.triton.block_n || !args.triton.loop_order.empty()))
+        throw std::runtime_error("--triton-attention-projections requires --triton-block-n and a one-dimensional tile");
+    args.triton.target_config = args.target_config.string();
+    args.triton.weight_bank = args.weight_bank;
+    args.triton.attention_schedule =
+        args.attention_schedule == ftlpu::compiler::AttentionScheduleStrategy::Fused ? "fused" : "tail";
     return args;
 }
 
@@ -201,6 +245,165 @@ ftlpu::compiler::target::LPUTargetModel load_target(
     if (mlir::failed(parsed))
         throw std::runtime_error("invalid target configuration: " + error);
     return *parsed;
+}
+
+llvm::json::Value read_triton_json(llvm::StringRef path, llvm::StringRef description)
+{
+    const auto file = llvm::MemoryBuffer::getFile(path);
+    if (!file)
+        throw std::runtime_error(("cannot read " + description + ": " + path).str());
+    auto json = llvm::json::parse((*file)->getBuffer());
+    if (!json)
+        throw std::runtime_error(("invalid " + description + ": " +
+                                  llvm::toString(json.takeError())).str());
+    return std::move(*json);
+}
+
+void select_moe_profile(
+    llvm::StringRef path, std::uint64_t target_abi,
+    ftlpu::software::runtime::MoeTileConfig& config)
+{
+    const auto json = read_triton_json(path, "Triton tuning table");
+    const auto* root = json.getAsObject();
+    if (!root || root->getString("format") != "ftlpu.triton-tuning.v1" ||
+        root->getInteger("schedule_revision") != 1)
+        throw std::runtime_error("invalid Triton tuning table for dynamic MoE");
+    const auto* profiles = root->getArray("moe_profiles");
+    if (!profiles) {
+        if (root->get("moe_profiles"))
+            throw std::runtime_error("invalid Triton MoE profile list");
+        llvm::errs() << "Triton MoE: no measured profiles, using native expert\n";
+        return;
+    }
+    bool matched = false;
+    for (const auto& entry : *profiles) {
+        const auto* profile = entry.getAsObject();
+        if (!profile)
+            throw std::runtime_error("invalid Triton MoE profile");
+        if (profile->getString("context") != "lpu32/macro/bf16/h32/f32/rows2/softmax/sigmoid")
+            continue;
+        const auto* shape = profile->getArray("shape");
+        const auto baseline = profile->getInteger("baseline_cycles");
+        const auto cycles = profile->getInteger("cycles");
+        const auto direct = profile->getBoolean("gate_direct");
+        const auto reuse = profile->getBoolean("reuse_gate_weight");
+        const auto abi_text = profile->getString("target_abi");
+        std::uint64_t measured_abi = 0;
+        if (!shape || shape->size() != 3 || !baseline || !cycles ||
+            *cycles <= 0 || *cycles >= *baseline || !direct || !reuse ||
+            (!*direct && !*reuse) || !abi_text || abi_text->getAsInteger(0, measured_abi))
+            throw std::runtime_error("invalid measured Triton MoE configuration");
+        if (measured_abi != target_abi || (*shape)[0].getAsInteger() != config.tokens ||
+            (*shape)[1].getAsInteger() != config.experts ||
+            (*shape)[2].getAsInteger() != config.k)
+            continue;
+        if (matched)
+            throw std::runtime_error("duplicate measured Triton MoE shape");
+        matched = true;
+        config.gate_direct = *direct;
+        config.gate_weight_reuse = *reuse;
+        llvm::errs() << "Triton MoE profile selected (" << *baseline << " -> "
+                     << *cycles << " measured cycles)\n";
+    }
+    if (!matched)
+        llvm::errs() << "Triton MoE: no matching measured shape, using native expert\n";
+}
+
+// MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot
+// expand its expert tasks without evaluating the router at compile time.
+bool lower_moe(mlir::ModuleOp module, const Args& args)
+{
+    using ftlpu::compiler::kernel::MoeOp;
+    MoeOp moe;
+    unsigned count = 0;
+    module.walk([&](MoeOp op) { moe = op; ++count; });
+    if (!count) return false;
+
+    auto function = moe->getParentOfType<mlir::func::FuncOp>();
+    auto functions = module.getOps<mlir::func::FuncOp>();
+    if (args.input_stage != InputStage::Kernel || count != 1 ||
+        !function || function.isDeclaration() || !function.getBody().hasOneBlock() ||
+        std::distance(functions.begin(), functions.end()) != 1)
+        throw std::runtime_error("MoE lowering requires a standalone Kernel function");
+    auto& block = function.getBody().front();
+    auto result = llvm::dyn_cast<mlir::func::ReturnOp>(block.getTerminator());
+    if (&block.front() != moe.getOperation() || !result ||
+        moe->getNextNode() != result.getOperation() ||
+        result.getNumOperands() != 1 || result.getOperand(0) != moe.getResult() ||
+        block.getNumArguments() != moe.getNumOperands())
+        throw std::runtime_error("MoE function must return its single MoE result");
+    for (unsigned i = 0; i < moe.getNumOperands(); ++i)
+        if (moe.getOperand(i) != block.getArgument(i))
+            throw std::runtime_error("MoE operands must follow the function ABI order");
+
+    if (moe.getScoreFunction() != "softmax" || moe.getGroupReduce() != "none" ||
+        moe.getChoiceBias() || !moe.getNormalize() ||
+        moe.getRoutedScale().convertToDouble() != 1.0 ||
+        moe.getSharedExpert() != "sigmoid")
+        throw std::runtime_error("MoE backend currently supports normalized softmax with a sigmoid-gated shared expert");
+    if (args.weight_bank >= 0 || args.icu_compression !=
+        ftlpu::compiler::target::IcuCompressionMode::Macro ||
+        args.mem_slice_program || args.verify_icu_issues || args.direct_ffn_up_3d)
+        throw std::runtime_error("MoE tile uses its own fixed packed-macro schedule and bank placement");
+
+    const auto hidden = moe.getHidden().getType();
+    const auto experts = moe.getRouter().getType().getDimSize(0);
+    const auto k = moe.getKAttr().getInt();
+    const auto sharedDown = llvm::cast<mlir::RankedTensorType>(
+        moe.getRoutingParameters()[1].getType());
+    constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
+    if (!hidden.getElementType().isBF16() || hidden.getDimSize(1) != width ||
+        moe.getDown().getType().getDimSize(2) != width ||
+        sharedDown.getDimSize(1) != width || hidden.getDimSize(0) > width ||
+        experts >= ftlpu::ExpertWeightTableDescriptor::max_segments /
+                       ftlpu::software::runtime::kMoeTileSegments)
+        throw std::runtime_error("MoE tile requires BF16 H=F=32, T<=32, and at most eleven routed experts plus one shared expert");
+
+    ftlpu::software::runtime::MoeTileConfig config{
+        static_cast<unsigned>(hidden.getDimSize(0)), static_cast<unsigned>(experts),
+        static_cast<unsigned>(k), true, true, true};
+    if (!args.triton.manifest.empty()) {
+        const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
+        const auto* root = json.getAsObject();
+        const auto* kernels = root ? root->getArray("kernels") : nullptr;
+        const auto* expert = kernels && kernels->size() == 1 ? kernels->front().getAsObject() : nullptr;
+        const auto* rows = expert ? expert->getArray("valid_rows") : nullptr;
+        const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
+        if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
+            || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
+            || expert->getInteger("h") != width || expert->getInteger("f") != width
+            || !rows || rows->size() != 2 || (*rows)[0].getAsInteger() != 1 || (*rows)[1].getAsInteger() != 2
+            || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
+            || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
+            || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
+            || !expert->getBoolean("reuse_gate_weight") || args.triton.block_n || !args.triton.loop_order.empty())
+            throw std::runtime_error("expected one verified BF16 Gate/Up expert template with Rows=1/2");
+        if (args.triton.tuning_table.empty()) {
+            config.gate_direct = *expert->getBoolean("gate_direct");
+            config.gate_weight_reuse = *expert->getBoolean("reuse_gate_weight");
+            const auto retime = expert->getBoolean("retime_gate_reuse");
+            if (!retime && expert->get("retime_gate_reuse"))
+                throw std::runtime_error("expected boolean retime_gate_reuse");
+            config.retime_gate_reuse = retime.value_or(false);
+        }
+    }
+    auto tile = ftlpu::software::runtime::build_moe_tile_program(config);
+    if (!args.triton.tuning_table.empty()) {
+        select_moe_profile(args.triton.tuning_table, tile.program.target_abi, config);
+        if (config.gate_direct || config.gate_weight_reuse)
+            tile = ftlpu::software::runtime::build_moe_tile_program(config);
+    }
+    if (!args.triton.manifest.empty()) {
+        llvm::errs() << "Triton BF16 expert Rows=1/2 gate_direct=" << config.gate_direct
+                     << " reuse_gate_weight=" << config.gate_weight_reuse;
+        if (config.retime_gate_reuse)
+            llvm::errs() << " retime_gate_reuse=1";
+        llvm::errs() << '\n';
+    }
+    if (args.output.has_parent_path())
+        std::filesystem::create_directories(args.output.parent_path());
+    ftlpu::software::runtime::write_binary_program(tile.program, args.output);
+    return true;
 }
 
 } // namespace
@@ -235,6 +438,16 @@ try {
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
     const auto target = load_target(args.target_config);
+    if (args.input_stage == InputStage::Kernel) {
+        if (!args.target_config.empty() &&
+            target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
+            bool hasMoe = false;
+            module->walk([&](ftlpu::compiler::kernel::MoeOp) { hasMoe = true; });
+            if (hasMoe)
+                throw std::runtime_error("MoE tile requires the configured LPU32 target");
+        }
+        if (lower_moe(*module, args)) return 0;
+    }
     if (args.direct_ffn_up_3d
         && args.input_stage != InputStage::Stream)
         throw std::runtime_error(
@@ -284,16 +497,16 @@ try {
         || args.input_stage != InputStage::Command
         || (existingLowering && existingLowering.getValue() == "direct");
     auto requestedCompression = args.icu_compression;
+    bool hasCompressionMode = args.icu_compression_specified;
     if (!args.icu_compression_specified)
         if (const auto attr = (*module)->getAttrOfType<mlir::StringAttr>("ftlpu.icu_compression")) {
             const auto parsed = ftlpu::compiler::target::parse_icu_compression_mode(attr.getValue().str());
             if (!parsed) throw std::runtime_error("invalid inherited ftlpu.icu_compression");
             requestedCompression = *parsed;
+            hasCompressionMode = true;
         }
-    const auto effectiveCompression = directLowering
-            && requestedCompression != ftlpu::compiler::target::IcuCompressionMode::RawMacro
-        ? ftlpu::compiler::target::IcuCompressionMode::None
-        : requestedCompression;
+    const auto effectiveCompression = ftlpu::compiler::target::effective_icu_compression_mode(
+        requestedCompression, directLowering, hasCompressionMode);
     const bool effectiveMemSliceProgram =
         directLowering ? false : args.mem_slice_program;
     (*module)->setAttr("ftlpu.icu_compression",
@@ -330,6 +543,9 @@ try {
         if (args.input_stage == InputStage::StableHlo)
             passes.addNestedPass<mlir::func::FuncOp>(
                 ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
+        if (!args.triton.manifest.empty())
+            passes.addPass(
+                ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_connected_kernel_graph_pass());
         passes.addNestedPass<mlir::func::FuncOp>(

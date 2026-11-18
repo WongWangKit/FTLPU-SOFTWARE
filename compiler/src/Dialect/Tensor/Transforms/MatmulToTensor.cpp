@@ -17,6 +17,11 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
     const bool w8a16 = is_lpu_16bit_float(lhsType.getElementType())
         && rhsType.getElementType().isInteger(8)
         && is_lpu_16bit_float(resultType.getElementType());
+    const auto outputTileAttr = op->getAttr("ftlpu.output_tile_n");
+    const auto outputTile = llvm::dyn_cast_if_present<mlir::IntegerAttr>(outputTileAttr);
+    if (outputTileAttr && (!outputTile || !outputTile.getType().isInteger(64) || !w8a16)) {
+        return op.emitError("ftlpu.output_tile_n requires an i64 on a W8A16 projection");
+    }
     if (w8a16) {
         if ((op.getM() > tile && op.getM() % tile) || op.getN() % (2 * tile)
             || op.getK() % tile) {
@@ -42,6 +47,17 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
         if (mlir::failed(strategy)) {
             op.emitError("cannot select an MXM execution strategy");
             return mlir::failure();
+        }
+        int64_t outputGroupsPerTile = 1;
+        if (outputTile) {
+            const int64_t columns = outputTile.getInt();
+            if (columns <= 0 || columns % (2 * tile) || op.getN() % columns)
+                return op.emitError("output tile must divide N and align to two MXM tiles");
+            outputGroupsPerTile = columns / (2 * tile);
+            const int64_t accumulatorRows =
+                target.throughput().mxm_accumulator_blocks * tile;
+            if (outputGroupsPerTile > accumulatorRows / lhsType.getDimSize(0))
+                return op.emitError("output tile exceeds MXM accumulator capacity");
         }
         const auto activationSlices = target.attention_activation_slices();
         const auto weightSlices =
@@ -113,7 +129,22 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
             rewriter.getNamedAttr(
                 "rhs_scale", op.getRhsScaleAttr()),
         });
+        if (const auto tiling = op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.triton_linear_tiling")) {
+            mlir::NamedAttrList flags(config);
+            flags.set("linear_tiling", tiling);
+            config = flags.getDictionary(rewriter.getContext());
+        }
+        if (outputTile) {
+            mlir::NamedAttrList flags(config);
+            flags.set("output_groups_per_tile",
+                rewriter.getI64IntegerAttr(outputGroupsPerTile));
+            if (op->hasAttr("ftlpu.triton_overlap_weights"))
+                flags.set("overlap_weights", rewriter.getBoolAttr(true));
+            config = flags.getDictionary(rewriter.getContext());
+        }
         if (replicated) {
+            if (outputGroupsPerTile != 1)
+                return op.emitError("grouped output tiles require a non-replicated result");
             mlir::NamedAttrList plan(memoryPlan);
             plan.set("source_input", sourceInput);
             mlir::NamedAttrList paged(make_placement_attr(rewriter, weight));

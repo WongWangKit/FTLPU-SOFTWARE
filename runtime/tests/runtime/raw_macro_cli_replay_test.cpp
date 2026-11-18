@@ -103,7 +103,9 @@ try {
     }
     if (tested == 0) throw std::runtime_error("production binary contains no Macro queues");
     std::cout << "production Macro frontend replay passed: queues=" << tested
-              << " issues=" << issues << " prime_cycles=" << prime << '\n';
+              << " issues=" << issues << " prime_cycles=" << prime
+              << " peak_macro_contexts="
+              << icu->frontend_statistics().peak_macro_contexts_per_queue << '\n';
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "raw_macro_cli_replay_test failed: " << error.what() << '\n';

@@ -49,6 +49,7 @@ struct FfnEmissionContext {
     bool activation_distributed16;
     bool local_weight_dequant;
     int64_t temp_bank;
+    int64_t triton_swiglu_pairs;
 
     int64_t m() const { return static_cast<int64_t>(ffn.getM()); }
     int64_t k() const { return static_cast<int64_t>(ffn.getK()); }

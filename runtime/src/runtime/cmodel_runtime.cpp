@@ -624,6 +624,12 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     for (std::size_t block = 0; block < 8; ++block)
         system_.configure_vxm_output_block_destination(block,
             block < 4 ? Hemisphere::West : Hemisphere::East);
+    for (const auto& descriptor : program.routing_descriptors) {
+        if (descriptor.opcode != RoutingOpcode::ExpertTemplate) continue;
+        for (std::size_t block = 0; block < 8; ++block)
+            if (descriptor.expert_template.vxm_output_east_mask & (1u << block))
+                system_.configure_vxm_output_block_destination(block, Hemisphere::East);
+    }
     instruction_prefill_cycles_=0;
     if(!timed) {
         load_queue_programs_into_icu(initialQueues,system_.icu(),program.hardware.mxms_per_hemisphere,nullptr,false);

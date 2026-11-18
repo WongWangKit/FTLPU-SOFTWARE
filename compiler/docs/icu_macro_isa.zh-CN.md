@@ -74,7 +74,13 @@ pipeline。它固定设置 `ftlpu.icu_compression = "none"`，关闭
 ftlpu-opt ... --icu-compression none|control|macro
 ```
 
-`macro` 是默认的旧序列化模式。`none` 会物化功能指令，但保留按时长编码的
+对于 direct lowering，显式 `--icu-compression macro` 与 `raw-macro`
+都启用硬件 Macro frontend。Schedule 仍生成 FU 专用循环域，二进制编码将支持的
+MEM 和 MXM 队列转换为 Macro 描述符。分页同步、C2C 供数和其它 FU 保留其专用路径。
+省略压缩选项时，direct lowering 仍默认输出 FU 专用包。
+
+对于旧 Command IR 的兼容路径，`macro` 是默认序列化模式。`none`
+会物化功能指令，但保留按时长编码的
 NOP 间隔；`control` 启用 Repeat 和 Repeat2D；`macro` 启用旧的带类型 Macro
 envelope。旧选项
 `--icu-macro-schedule` 继续作为 `--icu-compression macro` 的兼容别名。

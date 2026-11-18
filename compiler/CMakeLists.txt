@@ -88,6 +88,7 @@ add_library(ftlpu_compiler
       src/Dialect/Tensor/Transforms/DepthwiseConv1DToTensor.cpp
       src/Dialect/Tensor/Transforms/GatedDeltaRuleToTensor.cpp
     src/Dialect/Tensor/Transforms/FfnToTensor.cpp
+    src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp
     src/Dialect/Tensor/Transforms/KernelToTensorLowering.cpp
     src/Dialect/Tensor/Transforms/KernelToTensor.cpp
     src/Dialect/Tensor/Transforms/MatmulToTensor.cpp
@@ -295,6 +296,9 @@ target_include_directories(attention_rope_emitter_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms)
 target_link_libraries(attention_rope_emitter_test PRIVATE ftlpu_compiler)
 add_test(NAME attention_rope_emitter_test COMMAND $<TARGET_FILE:attention_rope_emitter_test>)
+add_executable(triton_rope_coeff_reuse_test tests/triton_rope_coeff_reuse_test.cpp)
+target_link_libraries(triton_rope_coeff_reuse_test PRIVATE ftlpu_cmodel_static)
+add_test(NAME triton_rope_coeff_reuse_test COMMAND $<TARGET_FILE:triton_rope_coeff_reuse_test>)
 add_executable(attention_target_layout_test tests/attention_target_layout_test.cpp)
 target_link_libraries(attention_target_layout_test PRIVATE ftlpu_compiler)
 add_test(NAME attention_target_layout_test COMMAND $<TARGET_FILE:attention_target_layout_test>)

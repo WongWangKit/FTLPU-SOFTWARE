@@ -231,8 +231,15 @@ public:
   std::uint32_t plan(RoutePlanDescriptor d, std::uint32_t completion) {
     RoutingDescriptor x;
     x.opcode = RoutingOpcode::Plan;
+    const bool extended = d.extended();
     x.plan = std::move(d);
-    return append(std::move(x), completion);
+    const auto index = append(std::move(x), completion);
+    if (extended) {
+      program_.hardware.routing_isa_version =
+          std::max(8u, program_.hardware.routing_isa_version);
+      program_.target_abi = executable_target_abi(program_.hardware);
+    }
+    return index;
   }
   std::uint32_t address(RouteAddressDescriptor d, std::uint32_t completion) {
     RoutingDescriptor x;
@@ -299,19 +306,22 @@ public:
   std::uint32_t expert_template(ExpertMacroTemplateDescriptor descriptor) {
     RoutingDescriptor d;
     d.opcode = RoutingOpcode::ExpertTemplate;
+    const auto minimum = descriptor.gate_hit_cycle_advance ? 9u
+                         : descriptor.vxm_output_east_mask ? 8u : 4u;
+    const auto capability = std::max(minimum,
+                                     program_.hardware.routing_isa_version);
     d.expert_template = std::move(descriptor);
     RoutingControlUnit::validate_descriptor(d,
                                             program_.hardware.sram_depth_rows);
     auto candidate = program_.routing_descriptors;
     candidate.push_back(d);
     validate_routing_descriptor_references(
-        candidate, std::max(4u, program_.hardware.routing_isa_version));
+        candidate, capability);
     (void)encode_routing_descriptors(candidate);
     const auto index =
         static_cast<std::uint32_t>(program_.routing_descriptors.size());
     program_.routing_descriptors.push_back(std::move(d));
-    program_.hardware.routing_isa_version =
-        std::max(4u, program_.hardware.routing_isa_version);
+    program_.hardware.routing_isa_version = capability;
     program_.target_abi = executable_target_abi(program_.hardware);
     return index;
   }

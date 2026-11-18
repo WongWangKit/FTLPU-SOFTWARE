@@ -329,6 +329,12 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
     const auto downWeightPlacement = orderDownPagesByProjectionRelease(
         rewriter, downRaw.getPlacement(), gateRaw.getPlacement(),
         upRaw.getPlacement(), projectionOrder);
+    int64_t tritonSwigluPairs = 0;
+    if (const auto block = ffn.gate.getConfig().getAs<mlir::IntegerAttr>("output_tile_n");
+        block && ffn.gate.getConfig().getAs<mlir::StringAttr>("triton_kernel")
+        && throughput.vxm_alus == 16 && memory.hemispheres == 2) {
+        tritonSwigluPairs = block.getInt() / (2 * tile);
+    }
 
     return std::make_unique<FfnEmissionContext>(FfnEmissionContext {
         rewriter,
@@ -357,6 +363,7 @@ createFfnEmissionContext(mlir::IRRewriter& rewriter,
         activationDistributed16,
         execution->uses_local_dequant(),
         tempBank,
+        tritonSwigluPairs,
     });
 }
 

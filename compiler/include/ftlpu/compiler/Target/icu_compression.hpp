@@ -33,4 +33,13 @@ inline std::string_view icu_compression_mode_name(IcuCompressionMode mode)
     return "macro";
 }
 
+inline IcuCompressionMode effective_icu_compression_mode(
+    IcuCompressionMode requested, bool direct, bool hasMode)
+{
+    if (!direct || requested == IcuCompressionMode::RawMacro
+        || (requested == IcuCompressionMode::Macro && hasMode))
+        return requested;
+    return IcuCompressionMode::None;
+}
+
 } // namespace ftlpu::compiler::target

@@ -3115,7 +3115,10 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         if (!parsed)
             throw std::runtime_error(
                 "Command IR module has an invalid ftlpu.icu_compression");
-        compressionMode = *parsed;
+        // Direct Command IR requests the hardware Macro frontend. Legacy
+        // Command IR can still carry the typed compatibility descriptors.
+        compressionMode = requiresDirectLowering && *parsed == IcuCompressionMode::Macro
+            ? IcuCompressionMode::RawMacro : *parsed;
     } else if (const auto legacyMacroAttr =
                    module->getAttrOfType<mlir::BoolAttr>(
                        "ftlpu.icu_macro_schedule")) {
@@ -3633,6 +3636,16 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     } else if (requiresDirectLowering) {
         emit_compiled_mem_write_sync(program);
         emit_compiled_mem_read_sync(program);
+    }
+    if (module->hasAttr("ftlpu.triton_rope_coefficient_reuse")) {
+        const auto physical = analyze_physical_imem(program);
+        const auto over = std::ranges::find_if(physical.queues,
+            [](const auto& queue) { return queue.deployment_overflow(); });
+        if (over != physical.queues.end())
+            throw std::runtime_error("Triton RoPE coefficient reuse exceeds target iMEM: "
+                + std::string(queue_kind_name(over->kind)) + "[" + std::to_string(over->index)
+                + "] uses " + std::to_string(over->physical_slots)
+                + " slots, depth " + std::to_string(over->depth));
     }
     return program;
 }
