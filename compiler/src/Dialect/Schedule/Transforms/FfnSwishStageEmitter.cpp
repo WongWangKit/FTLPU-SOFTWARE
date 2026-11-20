@@ -347,6 +347,13 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
     inputCycle += maxRead + 2;
     constexpr int64_t latency = 17;
     FfnSwishEmission result {};
+    const int64_t hiddenBank = ffn.getHidden0Placement().getAs<mlir::IntegerAttr>("bank").getInt();
+    const auto sharesHiddenSlice = [&](int64_t slice) {
+        return llvm::is_contained(context.hidden_slices, slice);
+    };
+    const bool overlapReadsAndWrites = context.temp_bank != hiddenBank
+        || (!llvm::any_of(gateSlices, sharesHiddenSlice)
+            && !llvm::any_of(upSlices, sharesHiddenSlice));
     for (const auto& east : projection.completed_tiles) {
         if (east.hemisphere != 0) continue;
         const auto west = llvm::find_if(projection.completed_tiles,
@@ -425,7 +432,11 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
                     "SwiGLU mirror exceeds its planned common-stop lifetime");
             inputCycle = result.last_cycle + maxRead + 2;
         } else {
-            inputCycle += rows + latency + maxWrite + maxRead + 2;
+        const bool keepPipelineFull = overlapReadsAndWrites
+            && context.triton_swiglu_pairs > 1
+            && east.m_tile + 1 == context.projection_timeline.m_tile_count
+            && (east.pair + 1) % context.triton_swiglu_pairs != 0;
+        inputCycle += rows + (keepPipelineFull ? 0 : latency + maxWrite + maxRead + 2);
         }
     }
     if (streaming) return result;

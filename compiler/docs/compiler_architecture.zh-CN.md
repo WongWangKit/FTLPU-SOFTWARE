@@ -62,6 +62,69 @@ Kernel IR 是第一层由 FTLPU 自有的编译器 IR，负责：
 
 公开的 Kernel IR 使用这些原语组成 FFN 和 Attention 图，不再把两者表示成不可拆分的大 op。融合由后续优化 pass 决定。Attention 现在以 primitive graph 直接跨过 Kernel-to-Tensor 边界：`kernel::AttentionGraph` 负责识别并校验 Q/K/V projection、RoPE、QK、softmax、PV 和 output projection 组成的 SSA 子图，Kernel-to-Tensor 直接为该图分配物理内存，不再生成 `ftlpu.kernel.attention` 兼容 op。FFN 采用相同设计：`kernel::FfnGraph` 识别 gate/up projection、Swish、multiply 和 down projection，Kernel-to-Tensor 直接 lower 该图。原有 `ftlpu-compose-kernel-plans`、`ftlpu.kernel.ffn` 和 `ftlpu.tensor.ffn` 兼容路径均已删除。
 
+#### 选择 Triton W8A16 实现
+
+`ftlpu-compile --triton-kernels manifest.json` 为 StableHLO 或 Kernel 输入启用可选实现。`ftlpu-opt` 接受同一参数，可导出 Kernel、Stream、Schedule 和 Command IR。选择 pass 在 Kernel IR 上匹配独立 Linear、FFN 和 Attention 的 Q/K/V 投影，校验静态 `M/N/K`、BF16 激活、INT8 权重、逐张量 scale、分块和目标布局。TTIR 描述每个 kernel 的计算与逻辑分块，FTLPU lowering 决定 SRAM、流路由、权重缓冲和指令时序。
+
+离线使用 Triton 3.8 生成 TTIR 和 JSON。示例中的 scale 应取自模型里对应投影。`--programs` 是 `N / BLOCK_N`，可重复使用 `--candidate TTIR PROGRAMS` 导入其他分块或投影。Gate/Up + SwiGLU 模板用 `--scale` 指定 Gate scale，再加 `--up-scale` 指定 Up scale。
+
+```powershell
+python compiler/tools/triton_w8a16_kernel.py linear.ttir --m 32 --n 256 --k 128 --block-n 256 --scale 0.00087738037109375
+python compiler/tools/import_triton_w8a16.py linear.ttir manifest.json --programs 1
+ftlpu-compile --input projection.stablehlo.mlir --output projection.ftlpu --mxm-execution vector --triton-kernels manifest.json
+```
+
+选择层按目标 ABI 和形状使用实测候选，优先选周期更低的实现，周期相同时优先选指令体积更小的实现。缺少实测候选时回退到现有调度。`--triton-block-n 64|128|256` 用于强制验证候选，形状、scale、分块或布局不符时会报错。FFN Down 通过同一接口接收 Linear 配置。分页 Down 以硬件输出波为边界，首版实测 Down 保留现有执行时序。Gate/Up 两路主结果仍经 MEM，VXM 链保留 Gate 原值，可省去额外的 Gate 临时副本。
+
+从仓库根目录执行下面的实验。`$build` 指向已构建 `ftlpu_compile`、`ftlpu_opt`、`ftlpu_graph_compile` 和 `compiled_stage_file_runner` 的 CMake 构建目录。实验用固定版本的官方 checkpoint 权重和固定随机种子的 BF16 激活，对照现有调度与独立 NumPy 参考。也可用 `--package` 直接读取现有 Qwen3.5 W8A16 decoder package。输出目录保留 `summary.json`、各阶段 IR、二进制和 CModel trace。
+
+```powershell
+$target = '../FTLPU-CMODEL/config/ftlpu-lpu32.json'
+$work = 'out/triton-kernel-v1'
+foreach ($model in 'dense', 'expert') {
+    python tools/extract_qwen_triton_ffn.py $model "$work/$model"
+    python compiler/tests/triton_qwen_ffn_experiment.py --weights "$work/$model" --build-dir $build --target-config $target --output-dir "$work/$model-ab" --block-n 256
+}
+python compiler/tests/triton_qwen_projection_experiment.py --weights "$work/expert/up.bf16" --provenance "$work/expert/provenance.json" --opt "$build/compiler/ftlpu_opt.exe" --compile "$build/compiler/ftlpu-compile.exe" --runner "$build/runtime/compiled_stage_file_runner.exe" --target-config $target --output-dir "$work/linear-ab" --block-n 64 128 256
+```
+
+##### 独立 Linear 三维分块对照
+
+`--block-m` 将模板切换为 M×N 二维网格。导入时用 `--programs N/BLOCK_N` 和 `--row-programs M/BLOCK_M` 传入网格大小，三个逻辑块分别整除 M、N、K。编译时加 `--triton-loop-order nmk`，顺序按外到内指定，接受 `mnk` 的六种排列。调度每次处理一个 M×N 面板，两个 MXM 固定切 N，物理步长为 `32×64×32`。K 在内层时，`BLOCK_K` 控制一个发射循环包含的 K 步数。K 在外层时，逻辑 K 块仍按 32 的物理步长推进。
+
+所有顺序使用交替权重缓冲和末段 K 直接写回。K 内侧的 M/N 循环需要同时保留部分和，K 外侧的循环可以在当前输出完成后复用累加器。K 在最内层时，每个 MXM 只需一组 32 行累加器。M 在最内层时，可以单独加 `--triton-reuse-weights`，让同一 `(N,K)` 权重块驻留并服务多个 M 块。
+
+```powershell
+python compiler/tools/triton_w8a16_kernel.py linear.ttir --m 64 --n 256 --k 256 --block-m 64 --block-n 128 --block-k 64 --scale 0.015625
+python compiler/tools/import_triton_w8a16.py linear.ttir manifest.json --programs 2 --row-programs 1
+ftlpu-compile --input projection.stablehlo.mlir --output projection.ftlpu --mxm-execution vector --target-config $target --triton-kernels manifest.json --triton-loop-order knm
+python compiler/tests/triton_linear_tiling_experiment.py --build-dir $build --target-config $target --output-dir out/triton-linear-tiling/small --suite small
+```
+
+实验脚本的 `boundary`、`small`、`large` 分别覆盖同策略下的 64/128/256 输出分块、六种顺序与单变量对照，以及 `128×1024×2048` 的多块矩阵乘。`large-m` 和 `large-k` 在同一大形状上分别扫描 `BLOCK_M` 和 `BLOCK_K`。`large-m` 固定 `nkm` 并开启权重驻留，`large-k` 固定 `nmk`，两组均固定 `BLOCK_N=128`。每组保留 Schedule IR、编译与运行日志、CModel trace 和 `summary.json`。读次数按调度中的激活 SRAM slice 分类。
+
+`--suite contention` 在 `64×256×256` 上固定 `BLOCK_N=128`、`BLOCK_K=64`、`nkm` 和权重驻留，仅对比 `BLOCK_M=32/64`。另跑一组并加 `--sram-pressure`，用模块属性 `ftlpu.linear_weight_bank_reservation` 向东侧第一块权重 SRAM 的同一 bank 注入周期性读，每 64 周期占 60 周期。两档都执行这批背景指令。末次 MEM 写回衡量 Linear 的完成时刻，读数按激活、权重和背景流分别记录。该属性用于构造显式争用实验。
+
+`--suite contention-order` 复用同一形状和背景流，固定 `BLOCK_M/N/K=64/128/64`，扫描六种循环顺序。分别用两个输出目录运行有无 `--sram-pressure` 的对照。两套争用实验均从 CModel trace 核对背景读窗口、权重读所在的 bank 和两个 MXM 的启动间隔。
+
+##### 离线调参与编译时选择
+
+用 `--tune-shape M N K` 枚举 LPU32 上整除且容量合法的 Linear 分块。脚本覆盖六种循环顺序、M 内层权重驻留和原有单 N 分块。K 在外层时，`BLOCK_K` 不改变物理调度，枚举只保留一档。FFN 用 `--tune` 枚举 Gate/Up + SwiGLU 的 `BLOCK_N`，基线与候选均用同一 Down 调度。通过数值和调度验证的运行写入 `tuning.json`。Linear 用末次 MEM 写回计分，FFN 用 `Session.Invocation` 的长度计分。
+
+`--triton-tuning` 与 TTIR manifest 一起使用。编译器校验目标 ABI、目标 JSON 摘要、算子形状和执行场景，对有匹配 TTIR 的候选按周期、指令镜像大小、MEM 读次数、累加器占用排序。周期须优于原 FTLPU。目标或场景不匹配、候选缺少匹配 TTIR 或周期持平时走原调度。分页 FFN 还要求 Down 输出宽度和 `tail/fused` 策略匹配。Attention 以完整子图调用周期比较单独 Q、K、V 及 QKV 联合配置，每次选择一组整体测过的投影。验证场景为 32-token prefill、串行 Projection/RoPE 和双权重缓冲。手工测量用 `--triton-block-n` 指定同一 N 分块，用 `--triton-attention-projections q|k|v|qkv` 指定投影，省略投影选项时沿用 V。权重 scale 由 manifest 和 Kernel IR 精确绑定。
+
+下面的命令以一个 Linear 和一个稠密 FFN 为例。`--manifest-output` 合并的是实验输入的 TTIR 描述。编译其它模型时传入对应实际权重 scale 的 manifest。工作区的初始热点表见 [LPU32 W8A16 配置](../config/triton_w8a16_lpu32.json)。
+
+```powershell
+$tune = 'out/triton-w8a16-tuning'
+python compiler/tests/triton_linear_tiling_experiment.py --build-dir $build --target-config $target --output-dir "$tune/linear-64x256x256" --tune-shape 64 256 256
+python compiler/tests/triton_qwen_ffn_experiment.py --weights "$work/dense" --build-dir $build --target-config $target --output-dir "$tune/dense" --tune
+$sweeps = @("$tune/linear-64x256x256/tuning.json", "$tune/dense/tuning.json")
+python compiler/tools/make_triton_tuning_table.py --target-config $target --output "$tune/table.json" --manifest-output "$tune/manifest.json" @sweeps
+ftlpu-compile --input "$tune/linear-64x256x256/projection.stablehlo.mlir" --output "$tune/linear.ftlpu" --mxm-execution vector --target-config $target --triton-kernels "$tune/manifest.json" --triton-tuning "$tune/table.json"
+python compiler/tests/triton_tuning_selection_test.py --build-dir $build --target-config $target --table "$tune/table.json" --manifest "$tune/manifest.json" --output-dir "$tune/verify" @sweeps
+```
+
 #### Kernel-to-Tensor 实现结构
 
 Kernel-to-Tensor pass 由编排层和按计算类型拆分的 lowering 模块组成：

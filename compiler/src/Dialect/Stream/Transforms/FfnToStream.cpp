@@ -295,20 +295,14 @@ mlir::LogicalResult lower_ffn(
         op.getM(), op.getHidden(), op.getK(), i64_array({0}),
         i64_array({0}), i64_array({0}),
         i64_array({result_stream_count}),
-        empty_allocations, rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "rhs_scale", op.getGateScaleAttr()),
-        }));
+        empty_allocations, op.gate.getConfig());
     auto up_task = create_matmul_task(
         mlir::ValueRange{activation_route.getOutput()},
         mlir::ValueRange{up_route.getOutput()}, projection_type,
         op.getM(), op.getHidden(), op.getK(), i64_array({1}),
         i64_array({0}), i64_array({second_result_stream}),
         i64_array({result_stream_count}),
-        empty_allocations, rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "rhs_scale", op.getUpScaleAttr()),
-        }));
+        empty_allocations, op.up.getConfig());
     if(auto workspace=op.gate->getAttr("temporary_workspace"))
         gate_task->setAttr("temporary_workspace",workspace);
     if(auto workspace=op.up->getAttr("temporary_workspace"))
@@ -375,24 +369,14 @@ mlir::LogicalResult lower_ffn(
         op.getM(), op.getN(), op.getHidden(), i64_array({0}),
         i64_array({0}), i64_array({0}),
         i64_array({result_stream_count}),
-        empty_allocations, rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "lhs_scale", op.getDownLhsScaleAttr()),
-            rewriter.getNamedAttr(
-                "rhs_scale", op.getDownRhsScaleAttr()),
-        }));
+        empty_allocations, op.down.getConfig());
     auto down1_task = create_matmul_task(
         mlir::ValueRange{hidden1_route.getOutput()},
         mlir::ValueRange{down1_route.getOutput()}, down_partial_type,
         op.getM(), op.getN(), op.getHidden(), i64_array({1}),
         i64_array({0}), i64_array({second_result_stream}),
         i64_array({result_stream_count}),
-        empty_allocations, rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "lhs_scale", op.getDownLhsScaleAttr()),
-            rewriter.getNamedAttr(
-                "rhs_scale", op.getDownRhsScaleAttr()),
-        }));
+        empty_allocations, op.down.getConfig());
 
     mlir::OperationState add_state(
         op.getLoc(), stream::ElementwiseTaskOp::getOperationName());

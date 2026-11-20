@@ -1,0 +1,102 @@
+"""Export and verify the BF16 Gate/Up and SwiGLU template for routed MoE."""
+
+import argparse
+from pathlib import Path
+import re
+
+import triton
+import triton.language as tl
+from triton._C.libtriton import ir, passes
+from triton.backends.compiler import GPUTarget
+from triton.compiler.compiler import ASTSource, make_backend
+
+from import_triton_w8a16 import evaluate, require, write_manifest
+
+
+@triton.jit
+def expert(a, gate, up, hidden, ROWS: tl.constexpr):
+    r = tl.arange(0, 16)
+    c = tl.arange(0, 32)
+    x = tl.load(a + r[:, None] * 32 + c[None, :], r[:, None] < ROWS, 0)
+    w = c[:, None] * 32 + c[None, :]
+    zero = tl.full((16, 32), 0, tl.float32)
+    g = tl.dot(x, tl.load(gate + w), zero).to(tl.bfloat16).to(tl.float32)
+    u = tl.dot(x, tl.load(up + w), zero).to(tl.bfloat16).to(tl.float32)
+    y = ((1.0 / (1.0 + tl.exp(-g))) * g) * u
+    tl.store(hidden + r[:, None] * 32 + c[None, :], y.to(tl.bfloat16), r[:, None] < ROWS)
+
+
+def export_ttir(path, rows):
+    target = GPUTarget("cuda", 80, 32)
+    backend = make_backend(target)
+    options = backend.parse_options({"enable_fp_fusion": False})
+    context = ir.context()
+    ir.load_dialects(context)
+    signature = dict.fromkeys(("a", "gate", "up", "hidden"), "*bf16")
+    signature["ROWS"] = "constexpr"
+    source = ASTSource(expert, signature, constexprs={"ROWS": rows})
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                            backend.get_module_map(), context)
+    manager = ir.pass_manager(context)
+    passes.common.add_canonicalizer(manager)
+    passes.common.add_cse(manager)
+    manager.run(module, "ftlpu_expert_canonicalize")
+    path.write_text(module.str_nodebug() + "\n", encoding="utf-8")
+
+
+def verify_ttir(path, rows):
+    context = ir.context()
+    ir.load_dialects(context)
+    module = ir.parse_mlir_module(str(path), context)
+    require(module.verify(), "invalid expert TTIR")
+    function = module.get_function(module.get_entry_func_name())
+    require(module.get_function_signature(function) == ["*bf16"] * 4, "expected BF16 buffers")
+    operations = []
+    module.walk(operations.append)
+    names = [op.get_name() for op in operations]
+    require(names.count("tt.func") == names.count("tt.return") == names.count("tt.store") == 1
+            and names.count("tt.dot") == 2 and "tt.get_program_id" not in names,
+            "expected one complete Gate/Up expert tile")
+    floats = iter(re.findall(r"arith\.constant dense<([-+0-9.eE]+)> : tensor<[^\n]+x(?:bf16|f32)>",
+                             module.str_nodebug()))
+    constants = {}
+    for op in operations:
+        if op.get_name() == "arith.constant":
+            value = op.get_constant_value()
+            constants[op.get_result(0).id()] = float(next(floats)) if value is None else value
+    observed, _ = evaluate(function, operations, constants, 0, None, 16, 32, 32, 32, 2,
+                           bf16_weights=True)
+    require(observed == rows, "rows mask did not match the expert task")
+
+
+class ExpertTile:
+    def __init__(self, gate_direct, reuse_gate_weight, retime_gate_reuse):
+        self.gate_direct = gate_direct
+        self.reuse_gate_weight = reuse_gate_weight
+        self.retime_gate_reuse = retime_gate_reuse
+
+    def descriptor(self):
+        entry = dict(kind="bf16_moe_gate_up_swiglu", h=32, f=32, valid_rows=[1, 2],
+                     bindings=["activation", "gate_weight", "up_weight", "swiglu"],
+                     gate_direct=self.gate_direct, reuse_gate_weight=self.reuse_gate_weight)
+        if self.retime_gate_reuse:
+            entry["retime_gate_reuse"] = True
+        return entry
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--gate-direct", action="store_true")
+    parser.add_argument("--reuse-gate-weight", action="store_true")
+    parser.add_argument("--retime-gate-reuse", action="store_true")
+    args = parser.parse_args()
+    if args.retime_gate_reuse and not (args.gate_direct and args.reuse_gate_weight):
+        parser.error("--retime-gate-reuse requires --gate-direct and --reuse-gate-weight")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for rows in (1, 2):
+        ttir = args.output_dir / f"expert-rows{rows}.ttir"
+        export_ttir(ttir, rows)
+        verify_ttir(ttir, rows)
+    write_manifest(args.output_dir / "triton-kernels.json",
+                   [ExpertTile(args.gate_direct, args.reuse_gate_weight, args.retime_gate_reuse)])

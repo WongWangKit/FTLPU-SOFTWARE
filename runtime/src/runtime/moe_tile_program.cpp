@@ -1,0 +1,549 @@
+#include "ftlpu/software/runtime/moe_tile_program.hpp"
+
+#include "ftlpu/software/runtime/macro_bitstream.hpp"
+#include "ftlpu/software/runtime/routing_program.hpp"
+#include "ftlpu/system/tsp_slice_system.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
+#include <type_traits>
+
+namespace ftlpu::software::runtime {
+namespace rt = ftlpu::software::runtime;
+namespace {
+
+void check(bool condition, const char *message) {
+  if (!condition)
+    throw std::logic_error(message);
+}
+
+RoutingTensorView view(RoutingElement type, unsigned rows, unsigned columns,
+                       unsigned side, unsigned slice, unsigned bank = 0,
+                       unsigned base = 0) {
+  RoutingTensorView v;
+  v.element = type;
+  v.rows = rows;
+  v.columns = columns;
+  v.feature_stride = rows;
+  for (unsigned p = 0; p < v.bytes(); ++p)
+    v.planes[p] = {side, slice + p, bank, base};
+  return v;
+}
+template <class Instruction>
+rt::QueueCommand macro(Instruction i, IcuMacroSchedule s) {
+  std::uint64_t bits;
+  rt::InstructionKind kind;
+  if constexpr (std::is_same_v<Instruction, MemInstruction>) {
+    bits = isa::encode_mem_instruction(i);
+    kind = rt::InstructionKind::Mem;
+  } else {
+    bits = isa::encode_mxm_instruction(i);
+    kind = rt::InstructionKind::Mxm;
+  }
+  return rt::encode_macro_schedule_command(
+      {static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
+       kind,
+       static_cast<std::uint16_t>(bits >> 32 ? 2 : 1),
+       {std::uint32_t(bits), std::uint32_t(bits >> 32), 0, 0}},
+      s);
+}
+IcuMacroSchedule rows(unsigned cycle, unsigned count, std::int64_t stride,
+                      IcuInductionTarget target) {
+  IcuMacroSchedule s;
+  s.start_cycle = cycle;
+  s.outer_count = count;
+  s.outer_stride = stride;
+  s.induction_target = target;
+  return s;
+}
+unsigned memq(unsigned side, unsigned slice, unsigned bank) {
+  return static_cast<unsigned>(InstructionControlUnit::mem_queue(
+      static_cast<Hemisphere>(side), slice, bank));
+}
+struct TileEmitter {
+  BinaryProgram program;
+  unsigned T, E, K;
+  RoutingTensorView input, scores, packed, expert_output, output;
+  std::vector<ExpertWeightSegment> segments;
+
+  explicit TileEmitter(const MoeTileConfig &config)
+      : T(config.tokens), E(config.experts + config.shared_sigmoid_gate),
+        K(config.k),
+        input(view(RoutingElement::BF16, T, kMoeTileWidth, 0, 44)),
+        scores(view(RoutingElement::F32, T, config.experts, 1, 40, 0, 500)),
+        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, 0, 50, 0, 64)),
+        expert_output(view(RoutingElement::BF16,
+                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, 1, 0)),
+        output(view(RoutingElement::BF16, T, kMoeTileWidth, 1, 8)) {
+    for (unsigned expert = 0; expert < E; ++expert)
+      for (unsigned index = 0; index < kMoeTileSegments; ++index) {
+        const auto address = 0x200000ull + segments.size() * 0x1000ull;
+        if (index < 16)
+          segments.push_back({address, 12, 0, index, 1, 64, 30});
+        else
+          segments.push_back({address, 1, 1, index - 12, 1, 64, 30});
+      }
+    build(config);
+  }
+
+  void build(const MoeTileConfig &config) {
+    const bool use_vxm_topk = config.vxm_topk;
+    if (use_vxm_topk) build_router(config.normalize_selected_logits);
+    rt::RoutingProgramBuilder builder(program);
+    RouteSelectDescriptor select;
+    select.tokens = T;
+    select.experts = config.experts;
+    select.k = K;
+    select.choice_scores = scores;
+    if (use_vxm_topk) {
+      RouteVxmSelectSchedule schedule;
+      schedule.bundle_interval = 4;
+      for (unsigned stream = 0; stream < schedule.streams; ++stream)
+        schedule.score_planes[stream] = {1, 16 + stream, 1, 800};
+      schedule = builder.pack_vxm_scores(select, schedule, 200);
+      builder.select_vxm(select, schedule, 1);
+    } else {
+      builder.select(select, 1);
+    }
+    RoutePlanDescriptor plan;
+    plan.softmax_selected = config.normalize_selected_logits;
+    if (config.shared_sigmoid_gate) {
+      plan.shared_gate_logits = scores;
+      plan.shared_gate_logits.columns = config.experts + 1;
+    }
+    builder.plan(plan, 2);
+    RouteAddressDescriptor address;
+    address.max_rows = kMoeTileRows;
+    address.source = input;
+    address.destination = packed;
+    const auto address_id = builder.address_template(address);
+    builder.dispatch({1, address_id, kMoeTileRows}, 3);
+    std::vector<ExpertWeightEntry> entries;
+    for (unsigned e = 0; e < E; ++e)
+      entries.push_back({e * kMoeTileSegments, kMoeTileSegments});
+    builder.weight_table(1, entries, segments);
+    ExpertMacroTemplateDescriptor descriptor;
+    descriptor.output = expert_output;
+    if (config.normalize_selected_logits || config.shared_sigmoid_gate)
+      descriptor.vxm_output_east_mask = 1u << 3;
+    // A hit omits the initial Gate weight reads and IW. The first remaining
+    // issue is the Gate activation read at cycle 47 on this layout.
+    if (config.retime_gate_reuse)
+      descriptor.gate_hit_cycle_advance = 32;
+    // Append commands to one resident image per participating queue. Binding
+    // record numbers refer to logical packed-Macro records, not byte offsets.
+    const auto add = [&](rt::QueueKind kind, unsigned index, auto instruction,
+                         IcuMacroSchedule schedule, bool dynamic_rows = false,
+                         std::optional<MacroTaskParameter> base = {},
+                         unsigned relative_base = 0, bool reusable_gate_load = false) {
+      auto q = std::find_if(
+          program.queues.begin(), program.queues.end(),
+          [&](const auto &q) { return q.kind == kind && q.index == index; });
+      if (q == program.queues.end()) {
+        program.queues.push_back({kind, static_cast<std::uint16_t>(index), {}});
+        q = std::prev(program.queues.end());
+        q->requires_raw_macro = true;
+      }
+      auto spec = std::find_if(descriptor.queues.begin(),
+                               descriptor.queues.end(), [&](const auto &q) {
+                                 return q.kind == static_cast<unsigned>(kind) &&
+                                        q.index == index;
+                               });
+      if (spec == descriptor.queues.end()) {
+        descriptor.queues.push_back(
+            {static_cast<unsigned>(kind), index, {}, relative_base});
+        spec = std::prev(descriptor.queues.end());
+      }
+      const auto record = static_cast<unsigned>(q->commands.size());
+      q->commands.push_back(macro(instruction, schedule));
+      if (dynamic_rows)
+        spec->bindings.push_back({record, MacroBindingTarget::OuterCount,
+                                  MacroTaskParameter::Rows, 1, 0, false});
+      if (base)
+        spec->bindings.push_back(
+            {record, MacroBindingTarget::Operand, *base, 1, 0, true});
+      if (reusable_gate_load)
+        spec->bindings.push_back({record, MacroBindingTarget::InnerCount,
+                                  MacroTaskParameter::GateLoadCount, 1, 0, false});
+    };
+    const auto layout = make_configured_stream_layout();
+    const auto weight_latency = [&](unsigned s) {
+      return unsigned(layout.mxm_weight_input.column -
+                      layout.mem_ports.output_column(s, StreamDirection::East) +
+                      1);
+    };
+    const auto input_latency = [&](unsigned s) {
+      return unsigned(layout.mxm_activation_input.column -
+                      layout.mem_ports.output_column(s, StreamDirection::East) +
+                      1);
+    };
+    const auto vxm_latency = [&](unsigned s) {
+      return unsigned(layout.mem_ports.output_column(s, StreamDirection::West) -
+                      layout.vxm_input.column + 1);
+    };
+    const unsigned down_advance = config.gate_direct ? 32 : 0;
+    constexpr unsigned gate_read = 260, up_read = 290, row_interval = 32, mxm_to_vxm = 16;
+    const unsigned output_input = 486 - down_advance;
+    for (unsigned phase = 0; phase < 3; ++phase) {
+      const unsigned buffer = phase == 0 && config.gate_weight_reuse ? 1 : 0;
+      const bool reuse_load = phase == 0 && config.gate_weight_reuse;
+      // A single-row task may compute a second scratch row in the direct
+      // epilogue. Down and expert output retain the exact bound Rows.
+      const bool dynamic_rows = phase == 2 || !config.gate_direct;
+      const unsigned load = phase == 0   ? 30
+                            : phase == 1 ? 200
+                                         : 380 - down_advance,
+                     compute = phase == 0   ? 50
+                               : phase == 1 ? 220
+                                            : 400 - down_advance,
+                     read = phase == 0   ? 120
+                            : phase == 1 ? 290
+                                         : 470 - down_advance;
+      for (unsigned s = 0; s < 16; ++s) {
+        IcuMacroSchedule schedule;
+        schedule.start_cycle = load - weight_latency(s);
+        schedule.inner_count = kMoeGateWeightLoadCount;
+        schedule.inner_stride = 1;
+        schedule.induction_target = IcuInductionTarget::MemAddress;
+        add(rt::QueueKind::Mem, memq(0, s, 1),
+            MemInstruction::Read(phase * 4, StreamId::East(s)), schedule, false,
+            MacroTaskParameter::WeightBase, 64, reuse_load);
+      }
+      IcuMacroSchedule load_schedule;
+      load_schedule.start_cycle = load;
+      load_schedule.inner_count = kMoeGateWeightLoadCount;
+      load_schedule.inner_stride = 1;
+      load_schedule.induction_target = IcuInductionTarget::MxmWeightColumn;
+      add(rt::QueueKind::MxmLoad, 0, MxmControlInstruction::IWDirect16(buffer, 0),
+          load_schedule, false, std::nullopt, 0, reuse_load);
+      for (unsigned p = 0; p < 2; ++p) {
+        const auto s = phase < 2 ? 50 + p : 48 + p;
+        add(rt::QueueKind::Mem, memq(0, s, 0),
+            MemInstruction::Read(phase < 2 ? 0 : 220, StreamId::East(p)),
+            rows(compute - input_latency(s), kMoeTileRows, 1,
+                 IcuInductionTarget::MemAddress),
+            dynamic_rows,
+            phase < 2 ? std::optional(MacroTaskParameter::InputBase)
+                      : std::nullopt);
+      }
+      add(rt::QueueKind::MxmCompute, 0,
+          MxmControlInstruction::Compute(buffer, 0, 0,
+                                         config.gate_direct && phase == 1 ? 2 : 0, 1,
+                                         MxmAccumulatorDestination::Sram,
+                                         MxmDataFormat::BFloat16),
+          rows(compute, kMoeTileRows, 0, IcuInductionTarget::None), dynamic_rows);
+      if (config.gate_direct && phase < 2) {
+        if (phase == 1)
+          for (unsigned row = 0; row < kMoeTileRows; ++row) {
+            add(rt::QueueKind::MxmCompute, 0,
+                MxmControlInstruction::AccumulatorRead(row, 0, true,
+                    MxmAccumulatorOutputFormat::BFloat16), rows(gate_read + row * row_interval, 1, 0,
+                    IcuInductionTarget::MxmAccumulatorAddress));
+            add(rt::QueueKind::MxmCompute, 0,
+                MxmControlInstruction::AccumulatorRead(2 + row, 0, true,
+                    MxmAccumulatorOutputFormat::BFloat16), rows(up_read + row * row_interval, 1, 0,
+                    IcuInductionTarget::MxmAccumulatorAddress));
+          }
+        continue;
+      }
+      add(rt::QueueKind::MxmCompute, 0,
+          MxmControlInstruction::AccumulatorRead(
+              0, phase == 1 ? 2 : 0, true,
+              MxmAccumulatorOutputFormat::BFloat16),
+          rows(read, kMoeTileRows, 1, IcuInductionTarget::MxmAccumulatorAddress),
+          true);
+    }
+    // The native path stages Gate and streams Up.
+    for (unsigned p = 0; p < 2; ++p) {
+      if (!config.gate_direct) {
+        const auto s = 40 + p;
+        const auto arrival = 121 + unsigned(layout.mxm_result_output.column -
+                            layout.mem_ports.input_column(s, StreamDirection::West));
+        add(rt::QueueKind::Mem, memq(0, s, 0),
+            MemInstruction::Write(200, StreamId::West(p)),
+            rows(arrival, kMoeTileRows, 1, IcuInductionTarget::MemAddress), true);
+        add(rt::QueueKind::Mem, memq(0, s, 0),
+            MemInstruction::Read(200, StreamId::West(p)),
+            rows(306 - vxm_latency(s), kMoeTileRows, 1, IcuInductionTarget::MemAddress),
+            true);
+      }
+      const auto hidden_write = (config.gate_direct ? up_read + mxm_to_vxm + 9 : 306 + 18) +
+                                unsigned(layout.mem_ports.input_column(
+                                             48 + p, StreamDirection::East) -
+                                         layout.vxm_output.column);
+      // Keep logical Macro records in issue order for the packed delta chain.
+      auto q = std::find_if(program.queues.begin(), program.queues.end(),
+                            [&](const auto &q) {
+                              return q.kind == rt::QueueKind::Mem &&
+                                     q.index == memq(0, 48 + p, 0);
+                            });
+      check(q != program.queues.end(), "missing hidden input reader");
+      auto spec =
+          std::find_if(descriptor.queues.begin(), descriptor.queues.end(),
+                       [&](const auto &x) {
+                         return x.kind == 0 && x.index == memq(0, 48 + p, 0);
+                       });
+      auto hidden_schedule = rows(hidden_write, kMoeTileRows, 1, IcuInductionTarget::MemAddress);
+      if (config.gate_direct)
+        hidden_schedule.outer_interval = row_interval;
+      q->commands.insert(
+          q->commands.begin(),
+          macro(MemInstruction::Write(220, StreamId::East(6 + p)),
+                hidden_schedule));
+      for (auto &binding : spec->bindings)
+        ++binding.record;
+      if (!config.gate_direct)
+        spec->bindings.push_back({0, MacroBindingTarget::OuterCount,
+                                  MacroTaskParameter::Rows, 1, 0, false});
+      add(rt::QueueKind::Mem, memq(1, p, 0),
+          MemInstruction::Write(0, StreamId::East(p)),
+          rows(output_input + 2 +
+                   unsigned(
+                       layout.mem_ports.input_column(p, StreamDirection::East) -
+                       layout.vxm_output.column),
+               kMoeTileRows, 1, IcuInductionTarget::MemAddress),
+          true, MacroTaskParameter::OutputBase);
+    }
+    for (unsigned p = 0; p < 4; ++p) {
+      if (config.gate_direct && p < 2) {
+        // A C0 stream operand also feeds the mirrored superlane group.
+        for (unsigned row = 0; row < kMoeTileRows; ++row)
+          for (unsigned issue : {gate_read, up_read})
+            add(rt::QueueKind::Mem, memq(1, 4 + p, 1),
+                MemInstruction::Read(0, StreamId::West(16 + p)),
+                rows(issue + mxm_to_vxm + row * row_interval - vxm_latency(4 + p),
+                     1, 0, IcuInductionTarget::MemAddress),
+                false, MacroTaskParameter::WeightBase, 64);
+      } else if (!config.gate_direct) {
+        add(rt::QueueKind::Mem, memq(1, 4 + p, 1),
+          MemInstruction::Read(0, StreamId::West(16 + p)),
+          rows(306 - vxm_latency(4 + p), kMoeTileRows, 0,
+               IcuInductionTarget::MemAddress),
+          true, MacroTaskParameter::WeightBase, 64);
+      }
+      if (p < 2)
+        add(rt::QueueKind::Mem, memq(1, 4 + p, 1),
+            MemInstruction::Read(0, StreamId::West(16 + p)),
+            rows(output_input - vxm_latency(4 + p), kMoeTileRows, 0,
+                 IcuInductionTarget::MemAddress),
+            true, MacroTaskParameter::WeightBase, 64);
+    }
+    rt::IcuProgram vxm;
+    const auto emit_silu = [&](unsigned input, bool capture) {
+      for (unsigned stage = 0; stage < 8; ++stage) {
+        VxmLaneAluInstruction op;
+        op.precision = VxmAluPrecision::Float32;
+        op.output_type = VxmCastTarget::BFloat16;
+        op.repeat_count = capture ? 1 : kMoeTileRows;
+        op.lhs = stage == 0 ? VxmLaneOperand::StreamBFloat16()
+                            : VxmLaneOperand::Previous();
+        if (stage == 0) {
+          op.operation = VxmAluOpcode::Negate;
+          if (!capture)
+            op.rhs = VxmLaneOperand::StreamBFloat16();
+        }
+        if (stage == 1)
+          op.operation = VxmSpecialAluOpcode::Exp;
+        if (stage == 2) {
+          op.operation = VxmAluOpcode::Add;
+          op.rhs = VxmLaneOperand::Imm(1.f);
+        }
+        if (stage == 3)
+          op.operation = VxmSpecialAluOpcode::Reciprocal;
+        if (stage == 4) {
+          op.operation = VxmAluOpcode::Multiply;
+          op.rhs = VxmLaneOperand::Original();
+        }
+        if (stage == 5 && !capture) {
+          op.operation = VxmAluOpcode::Multiply;
+          op.rhs = VxmLaneOperand::Aux();
+        }
+        if (stage == 7) {
+          if (capture)
+            op.local_scalar_write = true;
+          else
+            op.output_stream = 6;
+        }
+        vxm.emit_vxm(input - 1, stage, VxmChainDepth::Eight, op);
+      }
+    };
+    if (config.gate_direct) {
+      for (unsigned row = 0; row < kMoeTileRows; ++row) {
+        emit_silu(gate_read + mxm_to_vxm + row * row_interval, true);
+        for (unsigned stage = 0; stage < 8; ++stage) {
+          VxmLaneAluInstruction op;
+          op.precision = VxmAluPrecision::Float32;
+          op.output_type = VxmCastTarget::BFloat16;
+          if (stage == 0) op.lhs = VxmLaneOperand::StreamBFloat16();
+          if (stage == 7) {
+            op.operation = VxmAluOpcode::Multiply;
+            op.rhs = VxmLaneOperand::Acc();
+            op.output_stream = 6;
+          }
+          vxm.emit_vxm(up_read + mxm_to_vxm + row * row_interval - 1, stage,
+                       VxmChainDepth::Eight, op);
+        }
+      }
+    } else {
+      emit_silu(306, false);
+    }
+    for (unsigned stage = 0; stage < 2; ++stage) {
+      VxmLaneAluInstruction op;
+      op.precision = VxmAluPrecision::Float32;
+      op.output_type = VxmCastTarget::BFloat16;
+      op.repeat_count = kMoeTileRows;
+      op.lhs = stage == 0 ? VxmLaneOperand::StreamBFloat16()
+                          : VxmLaneOperand::Previous();
+      if (stage == 1)
+        op.output_stream = 0;
+      vxm.emit_vxm(output_input - 1, stage, VxmChainDepth::Two, op);
+    }
+    for (auto q : vxm.encode_queues())
+      if (q.kind == rt::QueueKind::Vxm && !q.commands.empty()) {
+        ExpertTemplateQueue spec{4, static_cast<unsigned>(q.index), {}, 0};
+        unsigned pc = 0, packet = 0;
+        for (const auto &c : q.commands) {
+          if (c.instruction_kind == rt::InstructionKind::Vxm) {
+            if (!config.gate_direct || packet == 2 * kMoeTileRows)
+              spec.bindings.push_back({pc, MacroBindingTarget::NativeRepeatCount,
+                                       MacroTaskParameter::Rows, 1, 0, false});
+            ++packet;
+            ++pc;
+          } else
+            ++pc;
+        }
+        descriptor.queues.push_back(std::move(spec));
+        program.queues.push_back(std::move(q));
+      }
+    builder.expert_template(descriptor);
+    builder.combine({1, expert_output, output}, 4);
+    builder.completion_event(77, {4});
+    builder.wait_for(rt::QueueKind::Mem,
+                     static_cast<std::uint16_t>(memq(1, 30, 0)), 77);
+    if (!use_vxm_topk) {
+      build_router(config.normalize_selected_logits);
+      for (auto &q : program.queues)
+        if (q.kind == rt::QueueKind::Routing)
+          q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(200)});
+    }
+    program.max_cycle = std::max<std::size_t>(program.max_cycle, 600);
+  }
+  void build_router(bool bf16_logits) {
+    // A separate physical West MXM computes router logits once, before SELECT.
+    // Its queues are not owned by the dynamically restarted expert template.
+    const auto layout = make_configured_stream_layout();
+    const auto latency = [&](unsigned slice, std::size_t endpoint) {
+      return unsigned(endpoint - layout.mem_ports.output_column(slice, StreamDirection::East) + 1);
+    };
+    const auto global = [&](rt::QueueKind kind, unsigned index,
+                            auto instruction, IcuMacroSchedule schedule) {
+      auto q = std::find_if(
+          program.queues.begin(), program.queues.end(),
+          [&](const auto &q) { return q.kind == kind && q.index == index; });
+      if (q == program.queues.end()) {
+        program.queues.push_back({kind, static_cast<std::uint16_t>(index), {}});
+        q = std::prev(program.queues.end());
+        q->requires_raw_macro = true;
+      }
+      q->commands.push_back(macro(instruction, schedule));
+    };
+    for (unsigned s = 0; s < 16; ++s) {
+      IcuMacroSchedule schedule;
+      schedule.start_cycle = 30 - latency(s, layout.mxm_weight_input.column);
+      schedule.inner_count = 4;
+      schedule.inner_stride = 1;
+      schedule.induction_target = IcuInductionTarget::MemAddress;
+      global(rt::QueueKind::Mem, memq(1, s, s >= 4 && s < 8 ? 0 : 1),
+             MemInstruction::Read(128, StreamId::East(s)), schedule);
+    }
+    const unsigned west_mxm = program.hardware.mxms_per_hemisphere;
+    IcuMacroSchedule load;
+    load.start_cycle = 30;
+    load.inner_count = 4;
+    load.inner_stride = 1;
+    load.induction_target = IcuInductionTarget::MxmWeightColumn;
+    global(rt::QueueKind::MxmLoad, west_mxm,
+           MxmControlInstruction::IWDirect16(0, 0), load);
+    for (unsigned p = 0; p < 2; ++p)
+      global(rt::QueueKind::Mem, memq(1, 50 + p, 0),
+             MemInstruction::Read(300, StreamId::East(p)),
+             rows(50 - latency(50 + p, layout.mxm_activation_input.column), T, 1,
+                  IcuInductionTarget::MemAddress));
+    global(rt::QueueKind::MxmCompute, west_mxm,
+           MxmControlInstruction::Compute(0, 0, 0, 0, 1,
+                                          MxmAccumulatorDestination::Sram,
+                                          MxmDataFormat::BFloat16),
+           rows(50, T, 0, IcuInductionTarget::None));
+    global(rt::QueueKind::MxmCompute, west_mxm,
+           MxmControlInstruction::AccumulatorRead(
+               0, 0, true, bf16_logits ? MxmAccumulatorOutputFormat::BFloat16
+                                        : MxmAccumulatorOutputFormat::Float32),
+           rows(120, T, 1, IcuInductionTarget::MxmAccumulatorAddress));
+    // BF16 logits occupy the high two planes of the FP32 score view.
+    const unsigned first_plane = bf16_logits ? 2 : 0;
+    for (unsigned p = first_plane; p < 4; ++p) {
+      const auto arrival = 120 +
+                           unsigned(layout.mxm_result_output.column -
+                                    layout.mem_ports.input_column(
+                                        40 + p, StreamDirection::West)) +
+                           1;
+      global(rt::QueueKind::Mem, memq(1, 40 + p, 0),
+             MemInstruction::Write(500, StreamId::West(p - first_plane)),
+             rows(arrival, T, 1, IcuInductionTarget::MemAddress));
+    }
+  }
+};
+
+BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,
+                      std::uint32_t index, const char *role) {
+  BinaryBinding result;
+  result.access = access;
+  result.index = index;
+  result.role = role;
+  result.name = role;
+  result.element_type = BindingElementType::BF16;
+  result.layout = BindingLayout::Fp16PairPlanar;
+  result.byte_size = std::uint64_t(view.rows) * view.columns * 2;
+  result.shape = {view.rows, view.columns};
+  result.base_row = view.planes[0].base_row;
+  result.instruction_count = view.rows;
+  result.address_stride = 1;
+  result.bank = static_cast<std::uint16_t>(view.planes[0].bank);
+  result.hemisphere_mask = static_cast<std::uint16_t>(1u << view.planes[0].hemisphere);
+  result.slices = {static_cast<std::uint16_t>(view.planes[0].slice),
+                   static_cast<std::uint16_t>(view.planes[1].slice)};
+  return result;
+}
+} // namespace
+
+MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
+  const auto total_experts = std::uint64_t(config.experts) + config.shared_sigmoid_gate;
+  if (!config.tokens || config.tokens > kMoeTileWidth || !config.experts ||
+      !config.k || config.k > config.experts ||
+      total_experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments)
+    throw std::invalid_argument("MoE tile exceeds token, Top-K or DMA segment capacity");
+  if ((config.gate_direct || config.gate_weight_reuse) &&
+      (!config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate))
+    throw std::invalid_argument("Triton expert schedule requires normalized VXM TopK and a sigmoid shared expert");
+  if (config.retime_gate_reuse && !(config.gate_direct && config.gate_weight_reuse))
+    throw std::invalid_argument("Gate reuse retiming requires both Gate direct and weight reuse");
+  TileEmitter emitter(config);
+  if (config.normalize_selected_logits) {
+    const auto router_input = view(RoutingElement::BF16, config.tokens, kMoeTileWidth,
+                                   1, 50, 0, 300);
+    emitter.program.bindings = {
+        binding(emitter.input, BindingAccess::Input, 0, "moe_hidden"),
+        binding(router_input, BindingAccess::Input, 1, "moe_router_hidden"),
+        binding(emitter.output, BindingAccess::Output, 0, "moe_output")};
+    auto zero_scores = binding(emitter.scores, BindingAccess::Internal, 0, "moe_router_scores");
+    zero_scores.element_type = BindingElementType::F32;
+    zero_scores.layout = BindingLayout::Fp32QuadPlanar;
+    zero_scores.byte_size = std::uint64_t(config.tokens) * config.experts * 4;
+    zero_scores.slices = {40, 41, 42, 43};
+    zero_scores.initializer = BindingInitializer::Zero;
+    emitter.program.bindings.push_back(std::move(zero_scores));
+  }
+  return {std::move(emitter.program), std::move(emitter.segments)};
+}
+} // namespace ftlpu::software::runtime

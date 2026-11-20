@@ -114,6 +114,15 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
             ? commonBarrierDrainCycles(target) : 0);
     if (mlir::failed(timeline)) return mlir::failure();
     const bool serializedSlots = timeline->serialized_slots;
+    const auto tritonTile = ffn.down0.getConfig().getAs<mlir::IntegerAttr>("output_tile_n");
+    if (tritonTile && (tritonTile.getInt() < timeline->columns_per_wave
+        || tritonTile.getInt() % timeline->columns_per_wave
+        || context.n() % tritonTile.getInt())) {
+        ffn.down0.emitError("Triton Down BLOCK_N must contain complete physical output waves");
+        return mlir::failure();
+    }
+    const int64_t wavesPerTile = tritonTile
+        ? tritonTile.getInt() / timeline->columns_per_wave : timeline->wave_count;
     int64_t downEnd = timeline->phase_start;
     struct PendingResultWrite {
         mlir::Value source;
@@ -1012,12 +1021,16 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                 write.placement, liveRows * tile);
         };
         if (closedDomain) {
-            auto write = emitWrite(first);
             FfnLoopDomain3D domain;
-            domain.wave_count = waveCount;
             domain.wave_interval = cycleStride;
             domain.wave_address_stride = addressStride;
-            setFfnLoopDomain3D(write.getOperation(), rewriter, domain);
+            // A paged placement is already split by wave. For resident
+            // weights, keep each write domain inside its selected tile.
+            for (int64_t firstWave = 0; firstWave < waveCount; firstWave += wavesPerTile) {
+                auto write = emitWrite(writes[firstWave]);
+                domain.wave_count = std::min(wavesPerTile, waveCount - firstWave);
+                setFfnLoopDomain3D(write.getOperation(), rewriter, domain);
+            }
         } else {
             for (const auto& write : writes)
                 emitWrite(write);

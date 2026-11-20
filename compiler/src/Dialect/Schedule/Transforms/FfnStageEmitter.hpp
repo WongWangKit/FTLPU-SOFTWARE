@@ -54,6 +54,7 @@ struct FfnEmissionContext {
     int64_t gate_temp_base_row;
     int64_t up_temp_base_row;
     int64_t temp_group_rows;
+    int64_t triton_swiglu_pairs;
 
     int64_t m() const { return static_cast<int64_t>(ffn.getM()); }
     int64_t k() const { return static_cast<int64_t>(ffn.getK()); }

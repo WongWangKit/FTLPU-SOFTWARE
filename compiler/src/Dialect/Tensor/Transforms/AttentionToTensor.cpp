@@ -235,11 +235,20 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     const int64_t rope_frequency_blocks = head_dim / (2 * tile);
     const int64_t rope_table_tokens = decode_past_len + seq_len;
     const int64_t rope_rows = rope_table_tokens * rope_frequency_blocks;
-    // The overlapped schedule only retains one four-block projection wave.
+    const bool pair_staging = projection_rope_overlap
+        && graph.query_rope->hasAttr("ftlpu.triton_rope_pair_pipeline")
+        && graph.key_rope->hasAttr("ftlpu.triton_rope_pair_pipeline");
+    int64_t staging_blocks = pair_staging ? 2 : 4;
+    for (auto rope : {graph.query_rope, graph.key_rope})
+        if (rope->hasAttr("ftlpu.triton_rope_coefficient_reuse"))
+            staging_blocks = std::max<int64_t>(staging_blocks,
+                rope->hasAttr("ftlpu.triton_rope_pair_pipeline") ? 4 : 8);
+    // A pair pipeline reuses the raw rows once the preceding pair has drained.
+    // The native overlapped schedule retains one four-block projection wave.
     // Serial projection finishes every Q head before RoPE consumes any of
     // them, so each output block needs a distinct staging address.
     int64_t rope_staging_rows =
-        (projection_rope_overlap ? 4
+        (projection_rope_overlap ? staging_blocks
                                  : std::max(query_heads, kv_heads) * head_blocks)
         * seq_len;
     const int64_t qk_norm_matrix_rows =
@@ -681,6 +690,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
     }
     const int64_t projection_bias_bank = scratch_bank;
     const int64_t input_staging_bank = scratch_bank;
+    int64_t planar_staging_base = input_staging_base;
     const auto input_staging_values = target.uses_dedicated_slice_roles()
         ? target.activation_storage_slices() : planar_activation_slices;
     llvm::SmallVector<int64_t, 16> input_staging_slices;
@@ -698,9 +708,38 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         input_staging_slices.assign(
             input_staging_begin, input_staging_begin + 2);
     }
-    if (!direct_projection_input && !planar_projection_input
-        && mlir::failed(physical_allocator.reserve({"input_staging",
-            input_staging_slices, input_staging_base,
+    if (has_qk_norm && !direct_projection_input && !projection_rope_overlap &&
+        distributedInputAvailable &&
+        (graph_weight_pages || mlir::succeeded(inheritedInputPlacement))) {
+        auto distributed = target.mxm_distributed_activation_slices();
+        int64_t source_bank = scratch_bank;
+        if (mlir::succeeded(inheritedInputPlacement)) {
+            source_bank = inheritedInputPlacement->getAs<mlir::IntegerAttr>("bank").getInt();
+            distributed.clear();
+            for (auto slice : inheritedInputPlacement->getAs<mlir::ArrayAttr>("slices"))
+                distributed.push_back(llvm::cast<mlir::IntegerAttr>(slice).getInt());
+        }
+        if (source_bank == input_staging_bank &&
+            llvm::any_of(input_staging_slices, [&](int64_t slice) {
+                return llvm::is_contained(distributed, slice);
+            })) {
+            // The distributed read macros stay live throughout the layout
+            // copy. Use a disjoint MEM pair below the reserved Q/K gammas.
+            const llvm::SmallVector<int64_t, 1> bank{input_staging_bank};
+            auto staging = physical_allocator.allocate({"input_staging", 2,
+                qk_norm_gamma_base - input_staging_rows, input_staging_rows, 0, 2,
+                input_staging_values, true, bank, distributed});
+            if (mlir::failed(staging)) {
+                op.emitError("no disjoint MEM ICU pair for the attention input layout copy");
+                return mlir::failure();
+            }
+            input_staging_slices = staging->slices;
+            planar_staging_base = staging->base_row;
+        }
+    }
+    if (!direct_projection_input && !planar_projection_input && planar_staging_base == input_staging_base &&
+        mlir::failed(physical_allocator.reserve({"input_staging",
+            input_staging_slices, planar_staging_base,
             input_staging_rows, 0, 2, true, input_staging_bank}))) {
         op.emitError("failed to reserve the attention input staging buffer");
         return mlir::failure();
@@ -1690,7 +1729,7 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
             direct_projection_input || planar_projection_input
                 ? inputPlacement : make_attention_placement(rewriter,
                 "fp16_pair_planar", input_staging_slices,
-                input_staging_base, input_staging_rows, "both",
+                planar_staging_base, input_staging_rows, "both",
                 input_staging_bank)),
         rewriter.getNamedAttr("query_weight", weight_placement(
             native4 ? "w8a16_is_weight"
@@ -2090,6 +2129,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         graph.value.getLhs(), graph.value.getRhs(), value_bias,
         "value", matrixType(seq_len, kv_width),
         subplan({"value_weight", "value", "value_bias"}));
+    const auto projectionSources = {graph.query, graph.key, graph.value};
+    const auto projectionTasks = {query, key, value};
+    for (const auto [source, task] : llvm::zip_equal(projectionSources, projectionTasks))
+        if (auto tileN = source->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_projection_tile_n"))
+            task->setAttr("ftlpu.attention_projection_tile_n", tileN);
+    if (auto tileN = graph.value->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_v_tile_n"))
+        value->setAttr("ftlpu.attention_v_tile_n", tileN);
     const mlir::Value rotatedQuery = createRope(
         query.getResult(), query_norm_weight, "query",
         query.getResult().getType(),
@@ -2100,6 +2146,13 @@ mlir::LogicalResult lower_attention(kernel::AttentionGraph& graph,
         key.getResult().getType(),
         subplan({"key_norm_weight",
             "key_norm_input", "key_norm_output", "key_norm_replay"}));
+    const auto ropeSources = {graph.query_rope, graph.key_rope};
+    const auto ropeTasks = {rotatedQuery, rotatedKey};
+    for (const auto [source, result] : llvm::zip_equal(ropeSources, ropeTasks))
+        for (const char* name : {"ftlpu.triton_rope_head_group", "ftlpu.triton_rope_pair_pipeline",
+                                 "ftlpu.triton_rope_coefficient_reuse"})
+            if (auto attr = source->getAttr(name))
+                result.getDefiningOp()->setAttr(name, attr);
     auto qk = createBatchMatmul(
         rotatedQuery, rotatedKey, "qk", scoreType,
         subplan({"score", "score_mxm1"}));

@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string_view>
 
 using namespace ftlpu;
 void store(TspSliceSystem& s,std::size_t pair,std::size_t index,float v){
@@ -32,9 +33,15 @@ void dump(TspSliceSystem& s,const std::filesystem::path& p,std::size_t pair,std:
     }
 }
 int main(int argc,char** argv) try {
-    if(argc!=3 && argc!=4)throw std::runtime_error("usage: gdn_native_chunkwise_test inputs_dir output_dir [tokens]");
-    const std::size_t tokens=argc==4?std::stoul(argv[3]):64;
-    if(!tokens || tokens%32 || tokens>1024)throw std::runtime_error("invalid chunk32 token count");
+    const bool product=(argc==6 || argc==7) && std::string_view(argv[3])=="--product";
+    if(!product && (argc<3 || argc>5 || (argc==5 && std::string_view(argv[4])!="--no-trace")))
+        throw std::runtime_error("usage: gdn_native_chunkwise_test inputs_dir output_dir [tokens [--no-trace] | --product inner columns [rows]]");
+    const std::size_t tokens=!product && argc>=4?std::stoul(argv[3]):64;
+    const bool capture_trace=!product && argc!=5;
+    if(!product && (!tokens || tokens%32 || tokens>1024))throw std::runtime_error("invalid chunk32 token count");
+    const std::size_t inner=product?std::stoul(argv[4]):0;
+    const std::size_t columns=product?std::stoul(argv[5]):0;
+    const std::size_t rows=product && argc==7?std::stoul(argv[6]):32;
     const std::filesystem::path in=argv[1],out=argv[2];std::filesystem::create_directories(out);
     auto system=std::make_unique<TspSliceSystem>();
     for(std::size_t h=0;h<2;++h){
@@ -42,18 +49,29 @@ int main(int argc,char** argv) try {
         system->vxm_unit().configure_input_group_source(h*8+1,static_cast<Hemisphere>(h));
         system->vxm_unit().configure_output_block_destination(h*4,static_cast<Hemisphere>(h));
     }
-    for(auto [name,pair,count]:std::vector<std::tuple<const char*,std::size_t,std::size_t>>{
-        {"q",10,tokens*128},{"k",12,tokens*128},{"v",14,tokens*128},{"state",16,16384},{"alpha",20,tokens},{"beta",22,tokens}}){
+    using Input=std::tuple<const char*,std::size_t,std::size_t>;
+    const auto epochs=product?compiler::GdnNativeLowering{}.lower_product(inner,columns,rows)
+                             :compiler::GdnNativeLowering{}.lower(tokens);
+    const std::vector<Input> operands=product
+        ?std::vector<Input>{{"lhs",10,rows*inner},{"rhs",12,inner*columns}}
+        :std::vector<Input>{{"q",10,tokens*128},{"k",12,tokens*128},{"v",14,tokens*128},
+                            {"state",16,16384},{"alpha",20,tokens},{"beta",22,tokens}};
+    for(auto [name,pair,count]:operands){
         const auto values=load(in/(std::string(name)+".bin"),count);
         for(std::size_t i=0;i<count;++i)store(*system,pair,i,values[i]);
     }
     // Scratch is deliberately nonzero: all constants and K transpose must
     // be initialized by the emitted program, as in a reused whole-layer arena.
-    for(std::size_t i=0;i<33*32;++i)store(*system,6,i,-7.f);
-    for(std::size_t i=32*32;i<33*32;++i)store(*system,26,i,-7.f);
-    const auto epochs=compiler::GdnNativeLowering{}.lower(tokens);
-    std::ofstream spans(out/"epochs.csv"),trace(out/"runtime.pipeline.csv");
-    spans<<"epoch,start,end,name\n";trace<<"start,end,resource,detail\n";
+    if(!product) {
+        for(std::size_t i=0;i<33*32;++i)store(*system,6,i,-7.f);
+        for(std::size_t i=32*32;i<33*32;++i)store(*system,26,i,-7.f);
+    }
+    std::ofstream spans(out/"epochs.csv"),trace;
+    spans<<"epoch,start,end,name\n";
+    if(capture_trace) {
+        trace.open(out/"runtime.pipeline.csv");
+        trace<<"start,end,resource,detail\n";
+    }
     std::size_t global=0,number=0;
     for(const auto& epoch:epochs){
         if(!system->vxm_unit().idle())throw std::runtime_error("VXM not drained at epoch boundary");
@@ -75,8 +93,9 @@ int main(int argc,char** argv) try {
         spans<<number<<','<<global<<','<<global+epoch.program.end_cycle<<','<<epoch.name<<'\n';
         std::size_t sxm_issued[2][2]{};
         for(std::size_t cycle=0;cycle<epoch.program.end_cycle;++cycle){
-            TspSliceSystem::LogSinks sinks;sinks.capture_mem_trace=true;
+            TspSliceSystem::LogSinks sinks;sinks.capture_mem_trace=capture_trace;
             try{system->tick(sinks);}catch(const std::exception& e){throw std::runtime_error(epoch.name+" cycle="+std::to_string(cycle)+": "+e.what());}
+            if(!capture_trace)continue;
             for(std::size_t h=0;h<2;++h)for(const auto& tr:system->mem_array(static_cast<Hemisphere>(h)).executed_transfers()){
                 if(tr.tile)continue;
                 trace<<global+cycle<<','<<global+cycle+1<<",MEM."<<(h?"W":"E")<<".S"<<tr.mem_slice<<".T0,"
@@ -100,9 +119,15 @@ int main(int argc,char** argv) try {
         global+=epoch.program.end_cycle;++number;
         if(number%20==0)std::cout<<number<<"/"<<epochs.size()<<" epochs; "<<epoch.name<<std::endl;
     }
-    dump(*system,out/"output.bin",40,tokens*128);dump(*system,out/"state.bin",16,16384);
+    dump(*system,out/"output.bin",40,product?rows*columns:tokens*128);
+    if(!product)dump(*system,out/"state.bin",16,16384);
     std::ofstream summary(out/"execution.json");
     summary<<"{\"backend\":\"native MEM/ICU/SXM/VXM\",\"cycles\":"<<global<<",\"epochs\":"<<number
-        <<",\"host_intermediate_transfers\":0,\"host_key_transpose\":false,\"native_constant_initialization\":true,\"matmul_backend\":\"VXM FP32 accumulation\",\"storage\":\"BF16\"}\n";
+        <<",\"host_intermediate_transfers\":0,\"matmul_backend\":\"VXM FP32 accumulation\",\"storage\":\"BF16\"";
+    if(product)
+        summary<<",\"operation\":\"matrix_product\"";
+    else
+        summary<<",\"host_key_transpose\":false,\"native_constant_initialization\":true";
+    summary<<"}\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

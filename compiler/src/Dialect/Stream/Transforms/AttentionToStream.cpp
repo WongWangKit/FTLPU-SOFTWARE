@@ -201,6 +201,13 @@ mlir::LogicalResult lower_attention(
         routesForPhaseAndRoles("qkv", {"value_weight",
             "value_weight_dequant", "value_activation",
             "value_to_vxm", "value_bias", "value_result"}));
+    const auto projectionSources = {op.query, op.key, op.value};
+    const auto projectionTasks = {query, key, value};
+    for (const auto [source, task] : llvm::zip_equal(projectionSources, projectionTasks))
+        if (auto tileN = source->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_projection_tile_n"))
+            task->setAttr("ftlpu.attention_projection_tile_n", tileN);
+    if (auto tileN = op.value->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_v_tile_n"))
+        value->setAttr("ftlpu.attention_v_tile_n", tileN);
     const mlir::Value rotatedQuery = createRope(
         query.getResult(), op.getQueryNormWeight(),
         "query", query.getResult().getType(),
@@ -209,6 +216,13 @@ mlir::LogicalResult lower_attention(
         key.getResult(), op.getKeyNormWeight(),
         "key", key.getResult().getType(),
         rewriter.getArrayAttr({}));
+    const auto ropeSources = {op.query_rope, op.key_rope};
+    const auto ropeTasks = {rotatedQuery, rotatedKey};
+    for (const auto [source, result] : llvm::zip_equal(ropeSources, ropeTasks))
+        for (const char* name : {"ftlpu.triton_rope_head_group", "ftlpu.triton_rope_pair_pipeline",
+                                 "ftlpu.triton_rope_coefficient_reuse"})
+            if (auto attr = source->getAttr(name))
+                result.getDefiningOp()->setAttr(name, attr);
     auto qk = createBatchMatmul(
         rotatedQuery, rotatedKey, "qk", scoreType,
         routesForPhase("qk"));

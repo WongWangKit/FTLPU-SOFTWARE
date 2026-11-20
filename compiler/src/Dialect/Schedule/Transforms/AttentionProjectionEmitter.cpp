@@ -243,6 +243,50 @@ int64_t AttentionScheduleEmitter::emitProjections() {
   };
   const int64_t hiddenBlocks = op_.getHidden() / tile;
   const int64_t projectionHeadBlocks = op_.getHeadDim() / tile;
+  const auto rotaryDim = op_.query.getConfig().getAs<mlir::IntegerAttr>("rotary_dim");
+  const auto rotaryTasks = {op_.query_rope, op_.key_rope};
+  const bool compactPairStaging = projection_rope_overlap_enabled_ &&
+      op_.query_rope->hasAttr("ftlpu.triton_rope_pair_pipeline") &&
+      op_.key_rope->hasAttr("ftlpu.triton_rope_pair_pipeline");
+  for (const auto [index, task] : llvm::enumerate(rotaryTasks)) {
+    const auto group = task->getAttrOfType<mlir::IntegerAttr>("ftlpu.triton_rope_head_group");
+    if (!group && !task->hasAttr("ftlpu.triton_rope_pair_pipeline")
+        && !task->hasAttr("ftlpu.triton_rope_coefficient_reuse"))
+      continue;
+    const int64_t heads = index == 0 ? op_.getQueryHeads() : op_.getKvHeads();
+    if (!group || group.getInt() != 2 || heads % group.getInt() || op_.getSeqLen() != 32
+        || currentTokens != 32 || op_.getHeadDim() != 128 || !rotaryDim || rotaryDim.getInt() != 128
+        || op_.getPositionOffset() != 0 || op_.getKvSeqLen() != op_.getSeqLen()
+        || op_.hasQkNorm() || !(index == 0 ? op_.getQueryBias() : op_.getKeyBias())
+        || target_.memory().hemispheres != 2 || target_.throughput().mxms_per_hemisphere != 1) {
+      task->emitError("unsupported Triton RoPE placement or runtime shape");
+      return -1;
+    }
+  }
+  int64_t tritonTiles[3] = {};
+  const auto projectionTasks = {op_.query, op_.key, op_.value};
+  for (const auto [projection, task] : llvm::enumerate(projectionTasks)) {
+    auto tileN = task->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_projection_tile_n");
+    if (!tileN && projection == 2)
+      tileN = task->getAttrOfType<mlir::IntegerAttr>("ftlpu.attention_v_tile_n");
+    if (!tileN)
+      continue;
+    const int64_t blockN = tileN.getInt();
+    const int64_t heads = projection == 0 ? op_.getQueryHeads() : op_.getKvHeads();
+    if (projection_rope_overlap_enabled_ || op_.getSeqLen() != 32 || currentTokens != 32
+        || op_.getPositionOffset() || op_.getKvSeqLen() != op_.getSeqLen() || tile != 32
+        || target_.throughput().mxms_per_hemisphere != 1 || target_.memory().hemispheres != 2
+        || target_.throughput().mxm_weight_buffers != 2
+        || target_.throughput().mxm_accumulator_blocks < 2
+        || (target_.memory().words_per_bank <= 1024 && (projection != 2 || op_.getValueBias()))
+        || !target_.supports_mxm_local_dequant()
+        || (blockN != 64 && blockN != 128 && blockN != 256)
+        || (heads * op_.getHeadDim()) % std::max<int64_t>(128, blockN)) {
+      task->emitError("unsupported Triton Attention projection tile or execution layout");
+      return -1;
+    }
+    tritonTiles[projection] = blockN;
+  }
   if (!projection_rope_overlap_enabled_ &&
       target_.throughput().mxms_per_hemisphere == 1) {
     const auto staging =
@@ -705,6 +749,23 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           !serialEntireProjection && !hasSerialQueryGroups && projectionRopeOverlap &&
           (kind == AttentionProjectionKind::Query ||
            secondaryActivationOverlap);
+      const bool pairPipeline = projection < 2 &&
+          rotaryTasks.begin()[projection]->hasAttr("ftlpu.triton_rope_pair_pipeline");
+      const bool reuseCoefficients = projection < 2 &&
+          rotaryTasks.begin()[projection]->hasAttr("ftlpu.triton_rope_coefficient_reuse");
+      if ((pairPipeline || reuseCoefficients) && !projectionCanOverlap) {
+        op_.emitError("Triton RoPE requires the bounded projection/RoPE staging placement");
+        return -1;
+      }
+      if (reuseCoefficients && (layout.ropeProductSlices().size() != 4 ||
+          tritonTiles[projection] || projectionGroups % 2 ||
+          layout.ropeProductKeySlices().size() != 4)) {
+        op_.emitError("Triton coefficient reuse needs a pair of complete heads, compact products, and the native projection cadence");
+        return -1;
+      }
+      if (reuseCoefficients)
+        op_.query->getParentOfType<mlir::ModuleOp>()->setAttr(
+            "ftlpu.triton_rope_coefficient_reuse", rewriter_.getUnitAttr());
       const bool commonProjectionPage =
           requestsRawMacroBarriers(op_.output.getOperation(), target_)
           && layout.weightPage(kind, 0) >= 0;
@@ -743,6 +804,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
       // and use blocked-outer addressing for [group][half] physical layout.
       bool mergeProjectionWeightReads =
           !hasSerialQueryGroups &&
+          !reuseCoefficients &&
           (projectionCanOverlap || !projection_rope_overlap_enabled_) &&
           tokenBlocks == 1 &&
           selectedWeightBuffers == 2 &&
@@ -759,66 +821,83 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           target_.memory().words_per_bank <= 1024;
       if (serialValueBiasGroups)
         mergeProjectionWeightReads = false;
-      if (mergeProjectionWeightReads) {
-        for (int64_t hemisphere = 0;
-             hemisphere < target_.memory().hemispheres; ++hemisphere) {
-          const auto firstSlices = layout.weightSlices(kind, hemisphere * 2);
-          for (int64_t stream = 0; stream < 8; ++stream) {
-            const int64_t baseAddress = layout.weightAddress(
-                kind, hemisphere * 2, 0, 0, 0);
-            const int64_t halfStride =
-                layout.weightAddress(kind, hemisphere * 2 + 1, 0, 1, 0) -
-                baseAddress;
-            const int64_t groupStride =
-                layout.weightAddress(kind, hemisphere * 2 + 4, 0, 0, 0) -
-                baseAddress;
-            for (int64_t group = 0; group < projectionGroups; ++group) {
-              for (int64_t half = 0; half < 2; ++half) {
-                const int64_t outputBlock =
-                    group * 4 + hemisphere * 2 + half;
-                const auto slices = layout.weightSlices(kind, outputBlock);
-                if (slices[stream] != firstSlices[stream] ||
-                    layout.weightPage(kind, outputBlock) !=
-                        layout.weightPage(kind, hemisphere * 2) ||
-                    layout.weightBank(kind, outputBlock) !=
-                        layout.weightBank(kind, hemisphere * 2) ||
-                    layout.weightAddress(kind, outputBlock, 0, half, 0) !=
-                        baseAddress + group * groupStride +
-                            half * halfStride)
-                  mergeProjectionWeightReads = false;
-              }
+      // A half covers one 32-column result from each MXM. Form affine
+      // weight-read domains only within a page, preserving its ready SYNC.
+      const int64_t halfInterval = hiddenBlocks * projectionReductionInterval;
+      const int64_t tritonTile = tritonTiles[projection];
+      const auto weightBlockForHalf = [](int64_t index, int64_t hemisphere) {
+        return index / 2 * 4 + hemisphere * 2 + index % 2;
+      };
+      const auto weightAddress = [&](int64_t index, int64_t hemisphere) {
+        return layout.weightAddress(kind, weightBlockForHalf(index, hemisphere),
+                                    0, index % 2, 0);
+      };
+      const auto weightPanelLength = [&](int64_t first, int64_t count) {
+        for (int64_t hemisphere = 0; hemisphere < target_.memory().hemispheres;
+             ++hemisphere) {
+          const int64_t block = weightBlockForHalf(first, hemisphere);
+          const auto slices = layout.weightSlices(kind, block);
+          const int64_t bank = layout.weightBank(kind, block);
+          const int64_t page = layout.weightPage(kind, block);
+          const int64_t base = weightAddress(first, hemisphere);
+          const int64_t halfStride = count > 1 ? weightAddress(first + 1, hemisphere) - base : 0;
+          const int64_t groupStride = count > 2 ? weightAddress(first + 2, hemisphere) - base : 0;
+          for (int64_t offset = 1; offset < count; ++offset) {
+            const int64_t index = first + offset;
+            const int64_t member = weightBlockForHalf(index, hemisphere);
+            if (layout.weightSlices(kind, member) != slices
+                || layout.weightBank(kind, member) != bank
+                || layout.weightPage(kind, member) != page
+                || weightAddress(index, hemisphere)
+                    != base + offset / 2 * groupStride + offset % 2 * halfStride) {
+              count = offset;
+              break;
             }
           }
         }
-      }
-      if (mergeProjectionWeightReads) {
-        for (int64_t hemisphere = 0;
-             hemisphere < target_.memory().hemispheres; ++hemisphere) {
-          const auto slices = layout.weightSlices(kind, hemisphere * 2);
-          const int64_t baseAddress =
-              layout.weightAddress(kind, hemisphere * 2, 0, 0, 0);
-          const int64_t halfStride =
-              layout.weightAddress(kind, hemisphere * 2 + 1, 0, 1, 0) -
-              baseAddress;
-          const int64_t groupStride =
-              layout.weightAddress(kind, hemisphere * 2 + 4, 0, 0, 0) -
-              baseAddress;
+        return count;
+      };
+      const auto emitWeightPanel = [&](int64_t first, int64_t count) {
+        for (int64_t hemisphere = 0; hemisphere < target_.memory().hemispheres;
+             ++hemisphere) {
+          const int64_t block = weightBlockForHalf(first, hemisphere);
+          const auto slices = layout.weightSlices(kind, block);
+          const int64_t bank = layout.weightBank(kind, block);
+          const int64_t page = layout.weightPage(kind, block);
+          const int64_t base = weightAddress(first, hemisphere);
+          const int64_t halfStride = count > 1 ? weightAddress(first + 1, hemisphere) - base : 0;
+          const int64_t groupStride = count > 2 ? weightAddress(first + 2, hemisphere) - base : 0;
           for (int64_t stream = 0; stream < 8; ++stream) {
             const int64_t slice = slices[stream];
-            emitMem3D(
-                rewriter_, op_.getLoc(),
-                phaseStart - weightReadLatency(slice) + (columnLoad ? stream : 0),
+            emitMem3D(rewriter_, op_.getLoc(),
+                phaseStart + first * halfInterval - weightReadLatency(slice) + (columnLoad ? stream : 0),
                 hemisphere * target_.memory().slices_per_hemisphere + slice,
-                "read", baseAddress + (columnLoad ? weightReadRows - 1 : 0), weightStreamBase + (columnLoad ? 0 : stream), weightReadRows, columnLoad ? 8 : 1, columnLoad ? -1 : 1,
-                "sram", functionArgumentIndex(projectionValues[projection]),
-                hiddenBlocks, projectionReductionInterval,
-                projectionWeightReductionRows,
-                projectionGroups * 2,
-                hiddenBlocks * projectionReductionInterval, 0,
-                layout.weightBank(kind), layout.weightPage(kind), -1,
-                2, halfStride, groupStride);
+                "read", base + (columnLoad ? weightReadRows - 1 : 0),
+                weightStreamBase + (columnLoad ? 0 : stream), weightReadRows,
+                columnLoad ? 8 : 1, columnLoad ? -1 : 1, "sram",
+                functionArgumentIndex(projectionValues[projection]), hiddenBlocks,
+                projectionReductionInterval, projectionWeightReductionRows,
+                count, halfInterval, 0,
+                tritonTile ? bank : layout.weightBank(kind),
+                tritonTile ? page : layout.weightPage(kind), -1,
+                count > 1 ? 2 : 1, halfStride, groupStride);
           }
         }
+      };
+      const int64_t halfCount = projectionGroups * 2;
+      mergeProjectionWeightReads = mergeProjectionWeightReads
+          && weightPanelLength(0, halfCount) == halfCount;
+      // TTIR tiles describe logical output columns. The serial projection
+      // issues every half at the same cadence, including across tile edges.
+      // Encode its longest affine runs with the same physical placement.
+      if (tritonTile) {
+        for (int64_t first = 0; first < halfCount;) {
+          const int64_t count = weightPanelLength(first, halfCount - first);
+          emitWeightPanel(first, count);
+          first += count;
+        }
+      } else if (mergeProjectionWeightReads) {
+        emitWeightPanel(0, halfCount);
       }
       // In the serial policy all projection halves run before postprocessing.
       // Their activation reads revisit the same staging rows every
@@ -868,7 +947,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
       llvm::SmallVector<int64_t> deferredRawWriteEnds(
           static_cast<std::size_t>(deferPostprocess ? projectionGroups : 0));
       const int64_t scheduleGroups =
-          (deferPostprocess ? (serialQueryProductsFirst ? 3 : 2) : 1) *
+          (deferPostprocess ? (serialQueryProductsFirst ? 3 : 2) : pairPipeline ? 2 : 1) *
           projectionGroups;
       struct PendingQueryIwWrite {
         int64_t cycle;
@@ -934,7 +1013,20 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         const bool emitQueryCombine =
             !serialQueryProductsFirst ||
             scheduleGroup >= 2 * projectionGroups;
-        const int64_t outputGroup = scheduleGroup % projectionGroups;
+        // With both options enabled, project the same rotary block from two
+        // adjacent heads before advancing to the other frequency block.
+        const int64_t outputGroup = reuseCoefficients && pairPipeline
+            ? scheduleGroup / 4 * 2 + scheduleGroup % 2
+            : pairPipeline ? scheduleGroup / 2 : scheduleGroup % projectionGroups;
+        const int64_t firstHalf = !pairPipeline ? 0 : reuseCoefficients
+            ? (scheduleGroup / 2) % 2 : scheduleGroup % 2;
+        const int64_t lastHalf = pairPipeline ? firstHalf + 1 : 2;
+        const auto stagingRow = [&](int64_t head, int64_t headBlock) {
+          if (reuseCoefficients && pairPipeline)
+            return layout.ropeStagingAddress(kind, 0, (head % 2) * 2 + headBlock / 2, 0, 0);
+          const int64_t physicalBlock = compactPairStaging && pairPipeline ? headBlock / 2 : headBlock;
+          return layout.ropeStagingAddress(kind, head, physicalBlock, 0, 0);
+        };
         const bool serialWeightBuffer=serialEntireProjection
             || (hasSerialQueryGroups && outputGroup<compactSerialQueryGroups);
         const int64_t selectedWeightBuffers=serialWeightBuffer
@@ -975,7 +1067,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         // the same four SRAM rows with different issue rates. Keep their
         // common address domain until both times are known, then emit one
         // hardware read/write domain pair descriptor for each physical bank queue.
-        const bool qWriteRead2D = projectionCanOverlap &&
+        const bool useQStagingMirror = projectionCanOverlap &&
             kind == AttentionProjectionKind::Query && !deferPostprocess &&
             !op_.hasQkNorm() && tokenBlocks == 1 && currentTokens == tile &&
             target_.memory().banks_per_slice > 1 &&
@@ -985,9 +1077,10 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 (stagingBank + 1) % target_.memory().banks_per_slice &&
             projectionHeadBlocks == 4 &&
             outputGroup * 4 + 3 < projectionOutputBlocks;
+        const bool qWriteRead2D = useQStagingMirror && !pairPipeline && !reuseCoefficients;
         // The remote copy cannot use the raw bank while its single ICU
         // WRITE_READ context spans the two MXM halves and copy reads.
-        const int64_t replicatedStagingBank = qWriteRead2D
+        const int64_t replicatedStagingBank = useQStagingMirror
             ? (stagingBank + 1) % target_.memory().banks_per_slice
             : stagingBank;
         const bool splitSerialQueryStaging =
@@ -1018,9 +1111,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         // final Q/V boundary, V activation takes 16/17 and no next Q group
         // needs 0..7, so switch only that group's mirror to 0..15.
         const int64_t replicateStreamBase =
-            qWriteRead2D && outputGroup + 1 < projectionGroups ? 8 : 0;
+            useQStagingMirror && scheduleGroup + 1 < scheduleGroups ? 8 : 0;
         const auto mirroredStagingSlice = [&](int64_t sourceSlice) {
-          if (!qWriteRead2D)
+          if (!useQStagingMirror)
             return sourceSlice;
           const auto stagingSlices = layout.ropeStagingSlices();
           const auto it = std::find(stagingSlices.begin(),
@@ -1029,7 +1122,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               std::distance(stagingSlices.begin(), it)];
         };
         const auto mirroredStagingAddress = [&](int64_t address) {
-          return qWriteRead2D
+          return useQStagingMirror
               ? address + ropeStagingMirrorBase - ropeStagingBase
               : address;
         };
@@ -1038,7 +1131,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           if (splitSerialQueryStaging)
             return sourceBlock >= projectionHeadBlocks / 2
                 ? alternateStagingBank : stagingBank;
-          return qWriteRead2D && hemisphere != sourceBlock / 2
+          return useQStagingMirror && hemisphere != sourceBlock / 2
                      ? replicatedStagingBank
                      : stagingBank;
         };
@@ -1132,7 +1225,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         const bool rawHalvesShareQueues =
             serialQueryProductsFirst || projectionRows >= 8;
         const bool rawQkHalfDomain =
-            !directRopeCapable &&
+            !directRopeCapable && !pairPipeline &&
             kind != AttentionProjectionKind::Value &&
             projectionHeadBlocks == 4 &&
             outputGroup * 4 + 3 < projectionOutputBlocks &&
@@ -1146,7 +1239,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           firstRawWriteAddress[hemisphere].assign(
               target_.memory().slices_per_hemisphere, -1);
         }
-        for (int64_t half = 0; half < 2; ++half) {
+        for (int64_t half = firstHalf; half < lastHalf; ++half) {
           if (reuseAccumulatorWindow && half != 0)
             phaseStart = std::max(phaseStart, rawWriteEnd + target_.throughput().tile_rows);
           int64_t nextWeightDomain = 0;
@@ -1229,7 +1322,8 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       functionArgumentIndex(projectionValues[projection]),
                       layout.weightBank(kind, outputBlock),
                       layout.weightPage(kind, outputBlock)};
-                  if (!mergeProjectionWeightReads) {
+                  const bool weightReadsEmitted = tritonTile || mergeProjectionWeightReads;
+                  if (!weightReadsEmitted) {
                     auto &pending = pendingWeightReads[static_cast<std::size_t>(
                         hemisphere * 8 + stream)];
                     const bool completeReductionDomain =
@@ -1765,8 +1859,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       if (tokenBlock == 0 && row == 0) {
                         const int64_t cycle = resultCycle + latency;
                         const int64_t address = stagingAddressFor(
-                            headBlock, layout.ropeStagingAddress(
-                                kind, head, headBlock, 0, 0));
+                            headBlock, stagingRow(head, headBlock));
                         if (qWriteRead2D) {
                           auto &pending = pendingQWriteRead[hemisphere][slice];
                           pending.writeCycle[half] = cycle;
@@ -1790,9 +1883,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                           const int64_t nextGroupAddress =
                               mergeWholeProjection
                                   ? stagingAddressFor(headBlock - 1,
-                                        layout.ropeStagingAddress(
-                                            kind, head + 1, headBlock - 1,
-                                            0, 0))
+                                        stagingRow(head + 1, headBlock - 1))
                                   : domainAddress;
                           if (!mergeWholeProjection || outputGroup == 0) {
                             // The two output halves form dimension 1; all
@@ -2041,6 +2132,8 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             phaseStart = std::max(phaseStart, rawWriteEnd + 1);
           continue;
         }
+        if (reuseCoefficients && outputGroup % 2 == 0)
+          continue;
 
         const auto &memory = target_.memory();
         const int64_t blockRows = target_.throughput().mxm_block_rows;
@@ -2074,9 +2167,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         for (int64_t slice : alternateStagingSlices)
           maxStagingReadLatency =
               std::max(maxStagingReadLatency, readLatency(slice));
-        int64_t firstOutputBlock = outputGroup * 4;
+        int64_t firstOutputBlock = (outputGroup - static_cast<int64_t>(reuseCoefficients)) * 4;
         const int64_t lastOutputBlock =
-            std::min<int64_t>(projectionOutputBlocks, firstOutputBlock + 4);
+            std::min<int64_t>(projectionOutputBlocks, (outputGroup + 1) * 4);
 
         if (kind == AttentionProjectionKind::Value) {
           int64_t copyCycle =
@@ -2233,6 +2326,8 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         for (int64_t outputBlock = firstOutputBlock;
              outputBlock < lastOutputBlock && !directSplitRope;
              ++outputBlock) {
+          if (pairPipeline && outputBlock % 2 != firstHalf)
+            continue;
           const int64_t head = outputBlock / projectionHeadBlocks;
           const int64_t headBlock = outputBlock % projectionHeadBlocks;
           // Raw Q/K is written directly by MXM; bias is applied later in
@@ -2272,10 +2367,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             const int64_t slice = stagingSliceFor(headBlock,
                 layout.ropeStagingSlices()[sourceChannel]);
             const int64_t replicateStream = replicateStreamBase +
-                (qWriteRead2D ? sourceChannel : stream);
+                (useQStagingMirror ? sourceChannel : stream);
             const int64_t address = stagingAddressFor(headBlock,
-                layout.ropeStagingAddress(
-                    kind, head, headBlock, 0, 0));
+                stagingRow(head, headBlock));
             const int64_t copyReadCycle =
                 replicateCycle - vxmInputReadLatency(slice);
             if (qWriteRead2D) {
@@ -2577,6 +2671,104 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         maxProductWriteLatency += target_.throughput().vxm_alus + 2;
         if (directSplitRope)
           maxProductWriteLatency += target_.throughput().vxm_alus - 2;
+        if (reuseCoefficients) {
+          // MEM presents a token's frequency vector once to each hemisphere.
+          // C3/C7 capture it, then use their local scalar operands for both
+          // heads. Bias uses Auxiliary, leaving the native FP32 add and BF16
+          // product rounding unchanged. The stage below still performs the
+          // native Combine and writes the existing QK/KV layout.
+          const auto configure = [&](int64_t input, bool capture) {
+            for (int64_t column : {int64_t{0}, int64_t{4}}) {
+              const auto emit = [&](int64_t stage, llvm::StringRef opcode,
+                                    llvm::StringRef lhs, int64_t lhsIndex,
+                                    llvm::StringRef rhs, int64_t rhsIndex,
+                                    llvm::StringRef cast, int64_t out) {
+                return emitVxmConfigured(rewriter_, op_.getLoc(), projectionValues[projection],
+                    input - 1, column + stage, opcode, lhs, lhsIndex, 0.0f,
+                    rhs, rhsIndex, 0.0f, cast, out, "east", "west", -1, 4, 1, 1);
+              };
+              emit(0, "pass", streamKind, 32 + column * 2,
+                   capture ? "immediate" : streamKind, capture ? 0 : 34 + column * 2, "fp32", -1);
+              emit(1, capture ? "pass" : "add", "previous", 0,
+                   capture ? "immediate" : "auxiliary", 0, "fp32", -1);
+              emit(2, "pass", "previous", 0, "immediate", 0, "fp32", -1);
+              auto tail = emit(3, capture ? "pass" : "multiply", "previous", 0,
+                   capture ? "immediate" : "accumulator", 0,
+                   capture ? llvm::StringRef("fp32") : dataFormat, capture ? -1 : column + 2);
+              if (capture)
+                tail->setAttr("local_scalar_write", rewriter_.getBoolAttr(true));
+            }
+          };
+          const auto read = [&](int64_t input, int64_t hemisphere, int64_t slice, int64_t bank,
+                                int64_t address, int64_t stream, int64_t binding) {
+            emitMem3D(rewriter_, op_.getLoc(), input - vxmInputReadLatency(slice),
+                hemisphere * memory.slices_per_hemisphere + slice, "read", address, stream,
+                1, 1, 0, "sram", binding, 1, 1, 0, 1, 1, 0, bank);
+          };
+          const int64_t firstPair = pairPipeline ? firstHalf : 0;
+          const int64_t lastPair = pairPipeline ? lastHalf : projectionHeadBlocks / 2;
+          constexpr int64_t headGap = 12;
+          // Leave time for the last BF16 vector to clear the MEM write port
+          // before the table/capture for the next position.
+          const int64_t positionCycles =
+              3 * headGap + productPipelineLatency + maxProductWriteLatency + maxStagingReadLatency;
+          int64_t positionStart = ropeEnd + maxStagingReadLatency + 1;
+          for (int64_t pair = firstPair; pair < lastPair; ++pair) {
+            for (int64_t phase = 0; phase < 2; ++phase) {
+              const auto tableSlices = phase == 0 ? layout.ropeSlices() : layout.ropeMirrorSlices();
+              const int64_t tableBank = phase == 0 ? ropeBank : ropeMirrorBank;
+              for (int64_t token = 0; token < op_.getSeqLen(); ++token) {
+                const int64_t lane = token % blockRows;
+                const int64_t row = token / blockRows;
+                configure(positionStart, true);
+                for (int64_t hemisphere = 0; hemisphere < memory.hemispheres; ++hemisphere)
+                  for (int64_t byte = 0; byte < 4; ++byte) {
+                    const int64_t position = op_.getPositionOffset() + token;
+                    const int64_t address = phase == 0 ? layout.ropeAddress(position, pair)
+                        : layout.ropeMirrorAddress(position, pair);
+                    read(positionStart, hemisphere, tableSlices[byte], tableBank, address,
+                         32 + 8 * (byte / 2) + byte % 2 + hemisphere * 16, -1);
+                  }
+                for (int64_t head = firstHead; head <= lastHead; ++head) {
+                  const int64_t input = positionStart + (head - firstHead + 1) * headGap;
+                  configure(input, false);
+                  for (int64_t slot = 0; slot < 2; ++slot) {
+                    const int64_t block = pair + (slot ^ phase) * (projectionHeadBlocks / 2);
+                    const int64_t biasBlock = head * projectionHeadBlocks + block;
+                    const int64_t biasPair = (biasBlock / 2) % biasPairs;
+                    const int64_t product = 2 * phase + slot;
+                    for (int64_t byte = 0; byte < 2; ++byte) {
+                      const int64_t rawSlice = stagingSliceFor(block, layout.ropeStagingSlices()[
+                          (2 * lane + byte + 2 * block) % 16]);
+                      const int64_t productSlice = layout.ropeProductSlice(kind, product, token, byte);
+                      const int64_t latency = target_.transport_latency(
+                          target::StreamEndpoint::VxmResult, target::StreamEndpoint::Mem,
+                          target::StreamDirection::East, productSlice).value_or(readLatency(productSlice));
+                      for (int64_t hemisphere = 0; hemisphere < memory.hemispheres; ++hemisphere) {
+                        const bool mirror = useQStagingMirror && hemisphere != block / 2;
+                        const int64_t address = mirror ? mirroredStagingAddress(stagingRow(head, block))
+                            : stagingAddressFor(block, stagingRow(head, block));
+                        const int64_t stream = 32 + 8 * slot + byte + 16 * hemisphere;
+                        read(input, hemisphere, mirror ? mirroredStagingSlice(rawSlice) : rawSlice,
+                             stagingBankFor(block, hemisphere), address + row, stream, -1);
+                        read(input, hemisphere, biasSlices[2 * biasPair + byte], biasBank,
+                             biasAddress(biasBlock), stream + 2, functionArgumentIndex(projectionBias));
+                        emitMem3D(rewriter_, op_.getLoc(), input + productPipelineLatency + latency,
+                            hemisphere * memory.slices_per_hemisphere + productSlice,
+                            "write", layout.ropeProductAddress(kind, head, pair, product, token),
+                            (1 - hemisphere) * 8 + 2 + slot * 4 + byte,
+                            1, 1, 0, "sram", -1, 1, 1, 0, 1, 1, 0,
+                            layout.ropeProductBank(kind, productBank, product));
+                      }
+                    }
+                  }
+                }
+                positionStart += positionCycles;
+              }
+            }
+          }
+          ropeEnd = positionStart + maxProductReadLatency;
+        }
         const int64_t serialQueryProductSlotCycles = std::max<int64_t>(
             5 * projectionCycleSpan,
             2 * projectionCycleSpan + 2 * productPipelineLatency +
@@ -2604,7 +2796,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           // can use one non-preemptible 3D descriptor across both pairs even
           // though product and Query-IW queues cannot.
           const bool keyPairDomains =
-              kind == AttentionProjectionKind::Key && tokenBlocks == 1 &&
+              kind == AttentionProjectionKind::Key && !pairPipeline && tokenBlocks == 1 &&
               projectionHeadBlocks == 4 && !op_.hasQkNorm() &&
               layout.ropeMirrorSlices().size() == 4 &&
               biasSlices.size() == 4;
@@ -2698,7 +2890,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 }
                 pendingSourceReads.clear();
               };
-          for (int64_t pairBlock = 0; pairBlock < projectionHeadBlocks / 2;
+          const int64_t firstPair = pairPipeline ? firstHalf : 0;
+          const int64_t lastPair = pairPipeline ? lastHalf : projectionHeadBlocks / 2;
+          for (int64_t pairBlock = firstPair; pairBlock < lastPair;
                ++pairBlock) {
             const int64_t blocks[] = {pairBlock,
                                       pairBlock + projectionHeadBlocks / 2};
@@ -2779,7 +2973,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                                    : 2 * sourceBlock)) %
                                              16]);
                                 const int64_t slice =
-                                    qWriteRead2D &&
+                                    useQStagingMirror &&
                                             hemisphere != sourceBlock / 2
                                         ? mirroredStagingSlice(stagingSlice)
                                         : stagingSlice;
@@ -2981,7 +3175,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                        : 2 * sourceBlock)) %
                                  16]);
                     const int64_t slice =
-                        qWriteRead2D && hemisphere != sourceBlock / 2
+                        useQStagingMirror && hemisphere != sourceBlock / 2
                             ? mirroredStagingSlice(stagingSlice)
                             : stagingSlice;
                     const int64_t cycle =
@@ -2991,13 +3185,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     const int64_t queue =
                         hemisphere * memory.slices_per_hemisphere + slice;
                     const int64_t address =
-                        qWriteRead2D && hemisphere != sourceBlock / 2
-                            ? mirroredStagingAddress(
-                                  layout.ropeStagingAddress(
-                                      kind, head, sourceBlock, 0, 0))
-                            : stagingAddressFor(sourceBlock,
-                                  layout.ropeStagingAddress(
-                                      kind, head, sourceBlock, 0, 0));
+                        useQStagingMirror && hemisphere != sourceBlock / 2
+                            ? mirroredStagingAddress(stagingRow(head, sourceBlock))
+                            : stagingAddressFor(sourceBlock, stagingRow(head, sourceBlock));
                     const int64_t packedStream =
                         stream + hemisphere * 16 + byte;
                     const int64_t bank =
@@ -3249,7 +3439,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 (productPipelineLatency - 1) +
                 maxProductWriteLatency + maxStagingReadLatency + 1;
             const int64_t productBInput = productBConfig + 1;
-            if (emitQueryProducts) {
+            if (emitQueryProducts && !reuseCoefficients) {
               emitRopeProducts(productAConfig, inputHemisphere,
                                outputHemisphere, false);
               emitRopeTableDomain(productAInput, false);
@@ -3305,6 +3495,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               headEnd = scheduled;
             }
             const int64_t combineConfig =
+                reuseCoefficients ? headEnd :
                 serialQueryProductsFirst
                     ? headEnd
                     : productBInput + projectionCycleSpan +
@@ -3901,7 +4092,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         postprocessReady =
             ropeEnd + target_.streams().system_register_columns;
         previousRopeMemUses = std::move(currentRopeMemUses);
-        if (!projectionCanOverlap) {
+        if (!projectionCanOverlap || reuseCoefficients) {
           phaseStart = std::max(phaseStart, postprocessReady);
         }
       }

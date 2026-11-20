@@ -5,6 +5,7 @@
 #include "mlir/IR/Diagnostics.h"
 
 #include <cmath>
+#include <limits>
 
 using namespace mlir;
 
@@ -740,6 +741,77 @@ LogicalResult SwigluOp::verify()
         || !std::isfinite(getOutputScale().convertToFloat())
         || getOutputScale().convertToFloat() <= 0.0f)
         return emitOpError("requires finite scales and a positive output scale");
+    return success();
+}
+
+LogicalResult MoeOp::verify()
+{
+    const auto hidden = getHidden().getType();
+    const auto router = getRouter().getType();
+    const auto gateUp = getGateUp().getType();
+    const auto down = getDown().getType();
+    const auto tensor = [](RankedTensorType type, ArrayRef<int64_t> shape, Type element) {
+        return type.hasStaticShape() && type.getShape() == shape &&
+               type.getElementType() == element;
+    };
+    if (!hidden.hasStaticShape() || hidden.getRank() != 2 ||
+        hidden.getDimSize(0) <= 0 || hidden.getDimSize(1) <= 0 ||
+        getResult().getType() != hidden)
+        return emitOpError("requires matching nonempty static [T,H] hidden and result tensors");
+    if (!router.hasStaticShape() || router.getRank() != 2 ||
+        !down.hasStaticShape() || down.getRank() != 3)
+        return emitOpError("requires static router [E,H] and expert down [E,H,F]");
+    const auto experts = router.getDimSize(0);
+    const auto width = hidden.getDimSize(1);
+    const auto intermediate = down.getDimSize(2);
+    const auto element = hidden.getElementType();
+    if (experts <= 0 || intermediate <= 0 ||
+        intermediate > std::numeric_limits<int64_t>::max() / 2 ||
+        !tensor(router, {experts, width}, element) ||
+        !tensor(gateUp, {experts, 2 * intermediate, width}, element) ||
+        !tensor(down, {experts, width, intermediate}, element))
+        return emitOpError("requires compatible router and SwiGLU expert weights");
+    if ((getScoreFunction() != "softmax" && getScoreFunction() != "sigmoid") ||
+        (getGroupReduce() != "none" && getGroupReduce() != "max" &&
+         getGroupReduce() != "top2_sum") ||
+        !std::isfinite(getRoutedScale().convertToDouble()) ||
+        getRoutedScale().convertToDouble() <= 0)
+        return emitOpError("invalid router score, group reduction, or scale");
+    const auto groups = getGroupsAttr().getInt();
+    const auto topGroups = getTopGroupsAttr().getInt();
+    const auto k = getKAttr().getInt();
+    if (groups <= 0 || experts % groups || topGroups <= 0 || topGroups > groups ||
+        k <= 0 || k > experts / groups * topGroups ||
+        (getGroupReduce() == "none" && (groups != 1 || topGroups != 1)) ||
+        (getGroupReduce() == "top2_sum" && experts / groups < 2))
+        return emitOpError("invalid expert Top-K or group configuration");
+
+    // Extra operands are ordered as choice bias, shared gate/up, shared down,
+    // and optional shared sigmoid gate.
+    const auto params = getRoutingParameters();
+    const auto shared = getSharedExpert();
+    const bool gated = shared == "sigmoid";
+    if (shared != "none" && shared != "add" && !gated)
+        return emitOpError("invalid shared expert mode");
+    const unsigned bias = getChoiceBias() ? 1 : 0;
+    const unsigned sharedOperands = shared == "none" ? 0 : (gated ? 3 : 2);
+    if (params.size() != bias + sharedOperands)
+        return emitOpError("invalid number of choice bias or shared expert tensors");
+    if (bias && !tensor(cast<RankedTensorType>(params[0].getType()),
+                        {experts}, Float32Type::get(getContext())))
+        return emitOpError("requires FP32 choice bias [E]");
+    if (sharedOperands) {
+        const auto sharedDown = cast<RankedTensorType>(params[bias + 1].getType());
+        if (!sharedDown.hasStaticShape() || sharedDown.getRank() != 2 ||
+            sharedDown.getDimSize(0) != width || sharedDown.getDimSize(1) <= 0 ||
+            sharedDown.getDimSize(1) > std::numeric_limits<int64_t>::max() / 2 ||
+            !tensor(sharedDown, {width, sharedDown.getDimSize(1)}, element) ||
+            !tensor(cast<RankedTensorType>(params[bias].getType()),
+                    {2 * sharedDown.getDimSize(1), width}, element) ||
+            (gated && !tensor(cast<RankedTensorType>(params[bias + 2].getType()),
+                              {1, width}, element)))
+            return emitOpError("invalid shared expert or gate weights");
+    }
     return success();
 }
 
