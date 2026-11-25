@@ -1,0 +1,91 @@
+{
+  "status": "passed",
+  "branch": "text",
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "weight_sha256": "7a441b3a738c4e7ff2dc513bc04e5c2be6c528ed9536114be21be6de265bdeac",
+  "seed": 42,
+  "grid": [
+    3,
+    5,
+    8
+  ],
+  "output_shape": [
+    512,
+    3072
+  ],
+  "output_dtype": "bf16",
+  "persistent_state": [],
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 231411,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 3338,
+    "weight_page_prefetches": 29,
+    "weight_page_prefetch_bytes": 83968000,
+    "execution_epochs": 30,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 43426,
+    "invocation_cycles": 234749,
+    "output_ready_cycle": 278175,
+    "diagnostic_readback_cycles": 27904,
+    "total_cycles_including_readback": 306079
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "fp32": {
+    "relative_l2": 0.03553714230656624,
+    "max_abs": 0.45456695556640625,
+    "outside_tolerance": 1352623,
+    "first_mismatches": [
+      {
+        "index": 0,
+        "actual": -0.30078125,
+        "reference": -0.3230776786804199
+      },
+      {
+        "index": 1,
+        "actual": 0.275390625,
+        "reference": 0.2294464260339737
+      },
+      {
+        "index": 2,
+        "actual": -0.7421875,
+        "reference": -0.7903292179107666
+      },
+      {
+        "index": 3,
+        "actual": -0.8828125,
+        "reference": -0.7035070657730103
+      },
+      {
+        "index": 4,
+        "actual": -1.1015625,
+        "reference": -1.0841277837753296
+      },
+      {
+        "index": 6,
+        "actual": -1.28125,
+        "reference": -1.308145523071289
+      },
+      {
+        "index": 7,
+        "actual": -0.3359375,
+        "reference": -0.36418861150741577
+      },
+      {
+        "index": 8,
+        "actual": -1.3828125,
+        "reference": -1.3689643144607544
+      }
+    ]
+  }
+}

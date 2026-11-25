@@ -26,6 +26,26 @@ struct PackedWeightImage {
     std::vector<PackedWeightSegment> segments{};
 };
 
+struct StripedWeightPosition {
+    std::size_t hemisphere, stripe, row, lane;
+};
+
+// Eight SRAM slices store successive output columns. Each MXM consumes
+// their physical rows in reverse order, one complete K tile at a time.
+inline StripedWeightPosition striped_weight_position(std::size_t k,
+    std::size_t n, std::size_t tile, std::size_t k_tiles, bool wave)
+{
+    const auto stripes = std::size_t{8};
+    const auto slot_rows = tile / stripes;
+    const auto slots = wave ? 2u : 1u;
+    const auto block = n / tile;
+    const auto group = block / (2 * slots);
+    const auto pulse = slot_rows - 1 - (n % tile) / stripes;
+    return {block / slots % 2, n % stripes,
+        ((group * k_tiles + k / tile) * slots + block % slots) * slot_rows + pulse,
+        k % tile};
+}
+
 // Converts a logical runtime tensor to/from its exact bank-local SRAM image.
 // The image is transport-neutral: ModelSession moves it only through the C2C
 // DMA path, while offline weight-page construction stores the same image in a

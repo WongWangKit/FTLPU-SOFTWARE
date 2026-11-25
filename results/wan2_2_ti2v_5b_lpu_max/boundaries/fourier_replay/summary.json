@@ -1,0 +1,61 @@
+{
+  "status": "passed",
+  "executable_sha256": "48bd504b60644e099cea32866f138a95d911a527f652f67fdc01fcb554893313",
+  "changed_binding": 2,
+  "changed_output_elements": 30720,
+  "runtime": {
+    "cycles": 13736,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 1303,
+    "invocation_cycles": 13736,
+    "output_ready_cycle": 15039,
+    "diagnostic_readback_cycles": 3424,
+    "total_cycles_including_readback": 18463
+  },
+  "hardware_order": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "official": {
+    "relative_l2": 5.7756224123295397e-05,
+    "max_abs": 0.00017523765563964844,
+    "outside_tolerance": 5,
+    "first_mismatches": [
+      {
+        "index": 136,
+        "actual": 0.003811074420809746,
+        "reference": 0.003759793471544981
+      },
+      {
+        "index": 17803,
+        "actual": 0.0026645811740309,
+        "reference": 0.002719068666920066
+      },
+      {
+        "index": 22916,
+        "actual": 0.0009897410636767745,
+        "reference": 0.0010186595609411597
+      },
+      {
+        "index": 27398,
+        "actual": 0.0017980068223550916,
+        "reference": 0.00184978439938277
+      },
+      {
+        "index": 30219,
+        "actual": -0.001829998567700386,
+        "reference": -0.0018712508026510477
+      }
+    ]
+  }
+}

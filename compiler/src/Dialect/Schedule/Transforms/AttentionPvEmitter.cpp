@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp"
 
 #include "AttentionEmitterUtils.hpp"
@@ -202,7 +203,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
             const auto route = target_.transport_latency(target::StreamEndpoint::SxmResult,
                 target::StreamEndpoint::MxmWeight, target::StreamDirection::East, 0);
             if (!route) return int64_t{-1};
-            const int64_t load = capture + tile + tileRows - 1 + *route;
+            const int64_t load = capture + ftlpu::sxm_fifo::output_offset + *route;
             MxmDomain3D domain;
             domain.repeat_count = tile;
             domain.repeat_weight_column_stride = 1;
@@ -292,7 +293,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                     != probabilityBank
                 && disjointFromContext(layout.valuePackSlices(headBlock));
         const int64_t firstIwOffset = wideSxm
-            ? memToSxm + tile + tileRows - 1
+            ? memToSxm + ftlpu::sxm_fifo::output_offset
                 + *target_.transport_latency(target::StreamEndpoint::SxmResult,
                     target::StreamEndpoint::MxmWeight, target::StreamDirection::East, 0)
             : memToSxm + 2;

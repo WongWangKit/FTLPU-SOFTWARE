@@ -112,6 +112,24 @@ def BiasAddOp : FTLPU_Kernel_Op<"bias_add", [Pure]> {
   let hasVerifier = 1;
 }
 
+def LayerNormOp : FTLPU_Kernel_Op<"layer_norm", [Pure]> {
+  let summary = "FP32 last-axis layer normalization with channel scale and shift";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$gain,
+      AnyRankedTensor:$shift, F32Attr:$epsilon);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $gain `,` $shift attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def GridRotaryRmsNormOp : FTLPU_Kernel_Op<"grid_rotary_rms_norm", [Pure]> {
+  let summary = "Full-width RMSNorm followed by per-head adjacent-pair T/H/W rotation";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$gamma,
+      I64Attr:$head_dim, DenseI64ArrayAttr:$grid, F32Attr:$epsilon, F32Attr:$theta);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $gamma attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def HcMixesOp : FTLPU_Kernel_Op<"hc_mixes", [Pure]> {
   let summary = "Hyper-connection coefficients from a BF16 residual stream";
   let description = [{
@@ -128,6 +146,68 @@ def HcMixesOp : FTLPU_Kernel_Op<"hc_mixes", [Pure]> {
       I64Attr:$iterations, F32Attr:$epsilon, F32Attr:$norm_epsilon);
   let results = (outs AnyRankedTensor:$pre, AnyRankedTensor:$post,
       AnyRankedTensor:$comb, AnyRankedTensor:$projection);
+  let hasVerifier = 1;
+}
+
+def EngramGateOp : FTLPU_Kernel_Op<"engram_gate", [Pure]> {
+  let summary = "Context-normalized Engram gate and four-stream residual update";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$key,
+      AnyRankedTensor:$value, AnyRankedTensor:$q_weight, AnyRankedTensor:$k_weight,
+      F32Attr:$epsilon, F32Attr:$clamp_min);
+  let results = (outs AnyRankedTensor:$result, AnyRankedTensor:$gate);
+  let hasVerifier = 1;
+}
+
+def CsaCompressorOp : FTLPU_Kernel_Op<"csa_compressor", [Pure]> {
+  let summary = "Ratio-two learned CSA pooling with explicit FP32 pending state";
+  let description = [{
+    BF16 X[T,D] and BF16 Wkv/Wgate[H,D] project to FP32. Each adjacent
+    token pair is pooled with a per-channel softmax of Wgate scores.
+    Pooling remains FP32, then rounds to BF16 before ordinary RMSNorm.
+    start_pos mod 2 describes whether pending_kv/score[1,H] are valid.
+    Output pending state is valid iff (start_pos+T) mod 2 is one; its
+    payload is unspecified otherwise. Outputs precede RoPE and cache QDQ.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$kv_weight,
+      AnyRankedTensor:$gate_weight, AnyRankedTensor:$norm_weight,
+      AnyRankedTensor:$pending_kv, AnyRankedTensor:$pending_score,
+      I64Attr:$start_pos, F32Attr:$epsilon);
+  let results = (outs AnyRankedTensor:$result, AnyRankedTensor:$next_kv,
+      AnyRankedTensor:$next_score, AnyRankedTensor:$projected_kv,
+      AnyRankedTensor:$projected_score, AnyRankedTensor:$pooled);
+  let hasVerifier = 1;
+}
+
+def IndexerScoresOp : FTLPU_Kernel_Op<"indexer_scores", [Pure]> {
+  let summary = "BF16 multi-head rectified index scores with learned head weights";
+  let arguments = (ins AnyRankedTensor:$query, AnyRankedTensor:$key,
+      AnyRankedTensor:$head_weights);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
+def PositionTopKOp : FTLPU_Kernel_Op<"position_topk", [Pure]> {
+  let summary = "Causal top-k scores, returning position-sorted exact FP32 indices";
+  let description = [{
+    Scores[T,C] are finite BF16 or FP32, strictly greater than -FLT_MAX
+    (reserved for masked entries). Query t sees positions strictly
+    below min(C,(query_position+t+1)/compress_ratio). Select min(k,C)
+    entries, sort selected positions numerically, and replace unreachable
+    entries by -1; reachable indices have offset added. Tied scores may
+    select either position. FP32 indices are exact within the verified
+    index domain; they are not yet an integer dynamic-gather address ABI.
+  }];
+  let arguments = (ins AnyRankedTensor:$scores, I64Attr:$k,
+      I64Attr:$query_position, I64Attr:$compress_ratio, I64Attr:$offset);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
+def CandidateBlockMaskOp : FTLPU_Kernel_Op<"candidate_block_mask", [Pure]> {
+  let summary = "Causal per-block maximum ranking, with the newest block pinned";
+  let arguments = (ins AnyRankedTensor:$scores, I64Attr:$block_size,
+      I64Attr:$keep_blocks, I64Attr:$query_position);
+  let results = (outs AnyRankedTensor:$result);
   let hasVerifier = 1;
 }
 
@@ -159,12 +239,40 @@ def ReshapeOp : FTLPU_Kernel_Op<"reshape", [Pure]> {
   let hasVerifier = 1;
 }
 
+def UpdateRowsOp : FTLPU_Kernel_Op<"update_rows", [Pure]> {
+  let summary = "Functional replacement of a statically positioned tensor row range";
+  let description = [{
+    Replace input[offset:offset+update.rows,:] with update and preserve all
+    other rows. BF16/FP32 matrices have a channel width divisible by 32.
+    This expresses a logical cache/state update, not an in-place
+    alias guarantee. The compiler selects storage and transport; consumers
+    may read the original producer addresses without an archive copy.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$update,
+      I64Attr:$offset);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 def IndexedViewOp : FTLPU_Kernel_Op<"indexed_view", [Pure]> {
   let summary = "Logical gather/concatenation view, with no physical storage";
   let arguments = (ins Variadic<AnyRankedTensor>:$inputs,
       DenseI64ArrayAttr:$sources, DenseI64ArrayAttr:$indices);
   let results = (outs AnyRankedTensor:$result);
   let hasVerifier = 1;
+}
+
+def VideoPatchesOp : FTLPU_Kernel_Op<"video_patches", [Pure]> {
+  let summary = "Pack CTHW convolution patches or unpack pixel-major prediction patches";
+  let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$grid,
+      DenseI64ArrayAttr:$patch, BoolAttr:$unpack);
+  let results = (outs AnyRankedTensor:$result);
+}
+
+def TimeFourierOp : FTLPU_Kernel_Op<"time_fourier", [Pure]> {
+  let summary = "FP32 Fourier features of dynamic diffusion timesteps in [0,1000]";
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
 }
 
 def TransposeOp : FTLPU_Kernel_Op<"transpose", [Pure]> {

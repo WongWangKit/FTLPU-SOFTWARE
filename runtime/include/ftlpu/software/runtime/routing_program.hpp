@@ -108,7 +108,7 @@ public:
             }
             cycle += hw::kTileRows;
             for (std::size_t src_tile = 0; src_tile < hw::kTileRows; ++src_tile) {
-              auto map = Permute320::identity_map();
+              auto map = SxmInstruction::identity_map();
               for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
                 std::swap(map[tile * hw::kLanesPerTile + lane],
                           map[src_tile * hw::kLanesPerTile + lane]);

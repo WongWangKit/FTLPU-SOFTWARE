@@ -102,8 +102,8 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--target-config") args.target_config = next();
         else if (argument == "--sxm-architecture") {
             args.sxm_architecture = next();
-            if (args.sxm_architecture != "wide" && args.sxm_architecture != "local")
-                throw std::runtime_error("SXM architecture must be wide or local");
+            if (args.sxm_architecture != "fifo" && args.sxm_architecture != "wide")
+                throw std::runtime_error("SXM architecture must be fifo");
         }
         else if (argument == "--triton-kernels") args.triton.manifest = next();
         else if (argument == "--triton-tuning") args.triton.tuning_table = next();
@@ -201,7 +201,7 @@ Args parse_args(int argc, char** argv)
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
             "[--target-config target.json] [--weight-bank 0|1] "
-            "[--sxm-architecture wide|local] "
+            "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
             "[--mxm-execution auto|ws|is] "
             "[--icu-compression raw-macro] "
@@ -430,9 +430,8 @@ try {
     auto module = mlir::parseSourceFile<mlir::ModuleOp>(
         args.input.string(), &context);
     if (!module) return 1;
-    if (!args.sxm_architecture.empty())
-        (*module)->setAttr("ftlpu.sxm_wide",
-            mlir::BoolAttr::get(&context, args.sxm_architecture == "wide"));
+    (*module)->setAttr("ftlpu.sxm_wide",
+            mlir::BoolAttr::get(&context, true));
     const auto inheritedProjectionRopeOverlap =
         (*module)->getAttrOfType<mlir::BoolAttr>(
             "ftlpu.projection_rope_overlap");

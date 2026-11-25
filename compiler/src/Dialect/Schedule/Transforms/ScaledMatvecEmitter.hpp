@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 // Included in VectorAluScheduleEmitter's private namespace. This primitive
 // retains a scaled matrix while streaming BF16 values into MXM IW;
 // the contraction never reloads the scaled matrix from MEM.
@@ -249,7 +250,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                 const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(factorInput,b+inputHigh));
                 const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(factorTable,b+inputHigh));
                 mem(factorInput,b+inputHigh,side,factorCycle-rd,"read",0,16+inputBytes*factor+b,32,0);
-                mem(factorTable,b+inputHigh,side,factorCycle+35+wr,"write",0,32+side*16+b,scaleHeads);
+                mem(factorTable,b+inputHigh,side,factorCycle+ftlpu::sxm_fifo::output_offset+wr,"write",0,32+side*16+b,scaleHeads);
             }
         }
         }
@@ -424,7 +425,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                         auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(correction,b+inputHigh));
                         auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(expanded,b));
                         mem(correction,b+inputHigh,side,t-rd,"read",vb*heads+h,16+b,32,0);
-                        mem(expanded,b,side,t+35+wr,"write",vb*32,32+side*16+(full?8:4)+b,32);
+                        mem(expanded,b,side,t+ftlpu::sxm_fifo::output_offset+wr,"write",vb*32,32+side*16+(full?8:4)+b,32);
                     }
                 }
                 }

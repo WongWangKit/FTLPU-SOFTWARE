@@ -1,8 +1,10 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 
 #include "ftlpu/c2c/icu_instruction.hpp"
+#include "ftlpu/routing/instruction.hpp"
 #include "ftlpu/system/icu.hpp"
 
 #include <algorithm>
@@ -258,8 +260,10 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
             } else if(queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute) {
                 const auto instruction=ftlpu::software::runtime::decode_sxm_command(command);
                 row.opcode=queue.kind==QueueKind::SxmTranspose?"SXM_TRANSPOSE_MACRO":"SXM_PERMUTE_MACRO";
-                row.details+=" source_stream_base="+std::to_string(instruction.src_streams[0].stream)
-                    +" destination_stream_base="+std::to_string(instruction.dst_streams[0].stream);
+                row.details += " architecture=fifo exchange=fixed output_offset="
+                    + std::to_string(ftlpu::sxm_fifo::output_offset)
+                    + " source_stream_base=" + std::to_string(instruction.src_streams[0].stream)
+                    + " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
             } else if(queue.kind==QueueKind::MxmDequant) {
                 row.opcode="MXM_DEQUANT_MACRO";
                 row.details+=" scale_bf16="+std::to_string(command.words[0]&0xffffU);
@@ -376,6 +380,13 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
             }
             row.details = c2c.str();
         }
+        if (queue.kind == QueueKind::Routing && command.instruction_kind == InstructionKind::Routing) {
+            const auto instruction = ftlpu::decode_routing_instruction(
+                {{command.words[0], command.words[1], command.words[2]}});
+            row.opcode = ftlpu::routing_opcode_name(instruction.opcode);
+            row.details = "descriptor=" + std::to_string(instruction.descriptor)
+                + " instance=" + std::to_string(instruction.completion);
+        }
         row.raw = raw_words(queue, pc, 1);
         if (queue.kind == QueueKind::Vxm
             && opcode == ftlpu::isa::IcuCommandOpcode::Instruction) {
@@ -474,6 +485,9 @@ std::vector<IcuSpec> physical_icus(
                 "hemisphere=" + side});
         }
     }
+    if (!program.routing_descriptors.empty() || std::ranges::any_of(program.queues,
+            [](const QueueProgram& queue) { return queue.kind == QueueKind::Routing; }))
+        result.push_back({QueueKind::Routing, 0, "rcu.icu.csv", "routing_unit=0"});
     return result;
 }
 

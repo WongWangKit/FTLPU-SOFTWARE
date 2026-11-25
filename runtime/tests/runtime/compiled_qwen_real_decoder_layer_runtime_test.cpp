@@ -967,16 +967,8 @@ int main(int argc, char **argv) try {
                       std::move(state_refs),
                       0});
 
-  const char *sxm_choice = std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE");
-  if (sxm_choice && std::string_view(sxm_choice) != "wide"
-      && std::string_view(sxm_choice) != "local")
-    throw std::invalid_argument("FTLPU_QWEN_SXM_ARCHITECTURE must be wide or local");
-  const auto sxm_architecture = sxm_choice && std::string_view(sxm_choice) == "wide"
-      ? ftlpu::SxmTransposeArchitecture::WideStreaming
-      : ftlpu::SxmTransposeArchitecture::LocalBlocks;
-  std::cout << "sxm_architecture="
-            << (sxm_architecture == ftlpu::SxmTransposeArchitecture::WideStreaming
-                    ? "wide" : "local") << '\n';
+  const auto sxm_architecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE"));
+    std::cout << "sxm_architecture=fifo\n";
   ftlpu::C2cDmaSystem system(ftlpu::Ddr4Config{},
       ftlpu::hw::config::kDmaFifoDepthVectors,
       ftlpu::SystemHardwareConfiguration{}, sxm_architecture);

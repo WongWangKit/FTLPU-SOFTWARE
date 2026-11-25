@@ -89,13 +89,8 @@ int main(int argc, char** argv) try {
         }
         package.invocations.push_back(std::move(invocation));
     }
-    const char* sxmChoice = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
-    if (sxmChoice && std::string(sxmChoice) != "wide" && std::string(sxmChoice) != "local")
-        throw std::runtime_error("SXM architecture must be wide or local");
-    const auto sxmArchitecture = sxmChoice && std::string(sxmChoice) == "wide"
-        ? ftlpu::SxmTransposeArchitecture::WideStreaming
-        : ftlpu::SxmTransposeArchitecture::LocalBlocks;
-    std::cout << "sxm_architecture=" << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::WideStreaming ? "wide" : "local") << '\n';
+    const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
+    std::cout << "sxm_architecture=fifo\n";
     auto dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
         ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{}, sxmArchitecture);
     ModelSession session(*dma);

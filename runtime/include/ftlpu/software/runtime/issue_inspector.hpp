@@ -79,6 +79,7 @@ struct LogicalIssueComparison {
     bool same_target{false};
     bool same_horizon{false};
     std::optional<LogicalIssueMismatch> first_mismatch{};
+    std::size_t left_functional_issues{};
 };
 
 LogicalIssueComparison compare_logical_issues(

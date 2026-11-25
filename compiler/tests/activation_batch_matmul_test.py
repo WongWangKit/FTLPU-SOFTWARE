@@ -31,7 +31,7 @@ def run(command, log, env):
         raise RuntimeError(log.read_text(errors='replace')[-8000:])
 
 
-def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, module_attrs=(), automatic_vector_policy=False):
+def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, module_attrs=(), automatic_vector_policy=False, sxm_architecture='fifo'):
     folder.mkdir(parents=True, exist_ok=True)
     ext = '.exe' if sys.platform == 'win32' else ''
     exe = lambda area, name: build / area / (name + ext)
@@ -40,7 +40,7 @@ def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, m
         if key.startswith('FTLPU_'):
             env.pop(key)
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_SESSION_PROGRESS='1',
-               FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide', FTLPU_GRAPH_PROGRESS='1')
+               FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture, FTLPU_GRAPH_PROGRESS='1')
     logical = graph.write(folder / 'logical', outputs)
     kernel, binary = folder / 'kernel.mlir', folder / 'program.ftlpu'
     run([exe('compiler', 'ftlpu-graph-compile'), '--input', logical,
@@ -49,11 +49,11 @@ def compile_graph(graph, outputs, folder, build, target, *, fp32_spills=False, m
         'ftlpu.vector_fp32_ingress = true, ftlpu.vector_bf16_spill = true, '
         'ftlpu.vector_bf16_rne_spill = '+str(not fp32_spills).lower()+', ')
     kernel.write_text(kernel.read_text().replace('module {', 'module attributes {'
-        'ftlpu.sxm_wide = true, '+vector_policy+
+        'ftlpu.sxm_wide = '+str(sxm_architecture in ('fifo','wide')).lower()+', '+vector_policy+
         'ftlpu.common_barrier_protocol = true' + ''.join(', ' + attr for attr in module_attrs) + '} {', 1))
     run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel',
          '--output', binary, '--target-config', target, '--icu-compression', 'raw-macro',
-         '--mxm-execution', 'ws'], folder / 'compile.log', env)
+         '--mxm-execution', 'ws', '--sxm-architecture', sxm_architecture], folder / 'compile.log', env)
     return exe, env, binary
 
 

@@ -1,0 +1,50 @@
+{
+  "status": "passed",
+  "branch": "fourier",
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "weight_sha256": "7a441b3a738c4e7ff2dc513bc04e5c2be6c528ed9536114be21be6de265bdeac",
+  "seed": 42,
+  "grid": [
+    3,
+    5,
+    8
+  ],
+  "output_shape": [
+    120,
+    256
+  ],
+  "output_dtype": "f32",
+  "persistent_state": [],
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 15148,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 1303,
+    "invocation_cycles": 15148,
+    "output_ready_cycle": 16451,
+    "diagnostic_readback_cycles": 1712,
+    "total_cycles_including_readback": 18163
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "fp32": {
+    "relative_l2": 5.470337418955751e-05,
+    "max_abs": 0.0001430511474609375,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  }
+}

@@ -8,18 +8,16 @@ internal transpose-buffer names. VXM operands/results are decoded from its
 explicit-SR control word, including byte widths and accumulator emit gating.
 """
 import argparse
-import csv
 import hashlib
 import json
 import re
 from pathlib import Path
 
 import numpy as np
-
-
-def read_csv(path):
-    with path.open(encoding='utf-8-sig', newline='') as f:
-        yield from csv.DictReader(line for line in f if not line.startswith('#'))
+if __package__:
+    from .analyze_runtime_pipeline import read_csv, windows
+else:
+    from analyze_runtime_pipeline import read_csv, windows
 
 
 def attrs(text):
@@ -29,16 +27,6 @@ def attrs(text):
 def span(base, width):
     assert 0 <= base < 64 and base % 32 + width <= 32, (base, width)
     return ((1 << width) - 1) << base
-
-
-def windows(row):
-    start, end = int(row['start']), int(row['end'])
-    for j in range(int(row['outer_count'])):
-        for i in range(int(row['inner_count'])):
-            if i == j == 0 and int(row['skip_first']):
-                continue
-            offset = j * int(row['outer_interval']) + i * int(row['inner_interval'])
-            yield start + offset, end + offset
 
 
 def names(mask):

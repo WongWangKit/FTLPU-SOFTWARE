@@ -1,0 +1,26 @@
+{
+  "case": "finite-bf16",
+  "shape": [
+    204,
+    320
+  ],
+  "elements": 65280,
+  "mismatches": 0,
+  "runtime": {
+    "cycles": 2237,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 1649,
+    "invocation_cycles": 2237,
+    "output_ready_cycle": 3886,
+    "diagnostic_readback_cycles": 2402,
+    "total_cycles_including_readback": 6288
+  }
+}

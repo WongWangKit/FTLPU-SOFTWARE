@@ -1,0 +1,40 @@
+{
+  "shape_mkn": [
+    360,
+    3072,
+    3072
+  ],
+  "weight": "blocks.0.self_attn.q.weight",
+  "scale": 0.0030086505131458672,
+  "precision": "W8A16",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "limit_relative_l2": 0.001,
+  "elementwise_rtol": 0.008,
+  "elementwise_atol": 2e-05,
+  "runtime": {
+    "cycles": 53944,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 164410,
+    "weight_page_prefetches": 3,
+    "weight_page_prefetch_bytes": 10240000,
+    "execution_epochs": 4,
+    "input_cycles": 105990,
+    "invocation_cycles": 218354,
+    "diagnostic_readback_cycles": 77608,
+    "total_cycles_including_readback": 401952
+  },
+  "tiling": {
+    "column_pages": 3,
+    "estimated_activation_staging_cycles": 14400,
+    "estimated_weight_cycles_saved": 200100,
+    "node": "self_attn_q_gemm",
+    "row_tiles": 2,
+    "selected": "weight_page_first"
+  },
+  "relative_l2_w8": 2.4171944460249506e-05,
+  "relative_l2_fp32": 0.03938966616988182,
+  "bit_matches": 1105713,
+  "elements": 1105920,
+  "max_abs_w8": 0.015625,
+  "status": "passed"
+}

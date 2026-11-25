@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 // Chunk32 polynomial inverse and head-wise matmul. All dynamic arithmetic is
 // emitted as real MXM/VXM instructions; the second inverse operand is immutable I.
 mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
@@ -100,8 +101,8 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(b,byte+2));
                 auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(tile,byte));
                 mem(b,byte+2,side,capture-rd,"read",externalB?address(b,pair,side,block):0,16+byte);
-                mem(tile,byte,side,capture+35+wr,"write",0,56+byte);
-                transposed=std::max(transposed,capture+35+wr+32);
+                mem(tile,byte,side,capture+ftlpu::sxm_fifo::output_offset+wr,"write",0,56+byte);
+                transposed=std::max(transposed,capture+ftlpu::sxm_fifo::output_offset+wr+32);
             }
         }
         const int64_t load=transposed+32,compute=newWeights?load+32:cursor;
@@ -196,18 +197,31 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
         if(!sxmToWeight)return op.emitError("native K contraction requires SXM-to-MXM routing");
         const int64_t period=std::max<int64_t>(32,target.throughput().mxm0_accumulator_latency);
-        const int64_t capture=96,load=capture+35+*sxmToWeight,compute=load+32;
+        const auto iwColumns=rhs.get("mxm_iw_columns")?analysis::decodePlanarRead(rhs):std::nullopt;
+        const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32;
         const auto returning=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)
             +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
         const int64_t arrival=compute+(tiles-1)*period+target.mxm_first_result_latency()+returning;
         for(int side=0;side<2;++side) {
             const int logicalSide=selectPrior?(inputEastFirst?side:1-side):side;
-            attention_detail::emitSxm(r,loc,capture,side,"transpose",{16,17},{18,19},map,"wide_matrix",-1,-1,-1,tiles,period);
+            const auto columnView=iwColumns?analysis::slicePlanarRows(*iwColumns,logicalSide*32,32):std::nullopt;
+            if(iwColumns && !columnView)return op.emitError("invalid MXM column word view");
+            const auto activation=analysis::decodePlanarRead(lhs);
+            const auto activationView=activation?analysis::slicePlanarRows(*activation,logicalSide*32,32):std::nullopt;
+            if(activation && !activationView)return op.emitError("invalid MXM activation word view");
+            if(!iwColumns)
+                attention_detail::emitSxm(r,loc,capture,side,"transpose",{16,17},{18,19},map,"wide_matrix",-1,-1,-1,tiles,period);
             for(int byte=0;byte<2;++byte) {
                 const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(rhs,byte));
                 const auto ar=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,target::StreamDirection::East,id(lhs,byte));
                 // RHS is [head,K,N32]; LHS is [head*M32,K] in planar words.
-                  if(auto segments=rhs.getAs<mlir::ArrayAttr>("mxm_rhs_segments")) {
+                  if(iwColumns) {
+                      const auto delay=target.transport_latency(target::StreamEndpoint::Mem,
+                          target::StreamEndpoint::MxmWeight,target::StreamDirection::East,id(rhs,byte));
+                      if(!delay)return op.emitError("column words require a MEM-to-MXM weight route");
+                      emitPlanarReadDomain(r,loc,target,load-*delay,side*target.memory().slices_per_hemisphere+id(rhs,byte),
+                          field(rhs,"base_row"),18+byte,field(rhs,"bank"),*columnView,tiles,period);
+                  } else if(auto segments=rhs.getAs<mlir::ArrayAttr>("mxm_rhs_segments")) {
                       for(auto attribute:segments) {
                           const auto source=llvm::cast<mlir::DictionaryAttr>(attribute);
                           const int64_t begin=field(source,"logical_begin"),count=field(source,"word_count");
@@ -225,19 +239,14 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                           field(rhs,"base_row")+(partition(rhs)?0:logicalSide*k),16+byte,
                           32,1,1,tiles,period,32,1,1,0,-1,field(rhs,"bank"));
                   }
-                int64_t base=field(lhs,"base_row")+(partition(lhs)?0:logicalSide*32);
-                int64_t rowStride=1,kStride=partition(lhs)?32:64;
-                if(auto access=analysis::decodePlanarRead(lhs)) {
-                    base=field(lhs,"base_row")+access->address(logicalSide*32,0);
-                    rowStride=access->address(logicalSide*32+1,0)-access->address(logicalSide*32,0);
-                    kStride=access->address(logicalSide*32,1)-access->address(logicalSide*32,0);
-                    for(int64_t c=0;c<tiles;++c)for(int64_t row=0;row<32;++row)
-                        if(field(lhs,"base_row")+access->address(logicalSide*32+row,c)!=base+row*rowStride+c*kStride)
-                            return op.emitError("native K contraction requires affine planar LHS access");
-                }
-                direct_domain_detail::emitMem3D(r,loc,target,compute-ar,
-                    side*target.memory().slices_per_hemisphere+id(lhs,byte),"read",base,4+byte,
-                    32,1,rowStride,tiles,period,kStride,1,1,0,-1,field(lhs,"bank"));
+                const int64_t physicalSlice=side*target.memory().slices_per_hemisphere+id(lhs,byte);
+                if(activationView)
+                    emitPlanarReadDomain(r,loc,target,compute-ar,physicalSlice,field(lhs,"base_row"),
+                        4+byte,field(lhs,"bank"),*activationView,tiles,period);
+                else
+                    direct_domain_detail::emitMem3D(r,loc,target,compute-ar,physicalSlice,"read",
+                        field(lhs,"base_row")+(partition(lhs)?0:logicalSide*32),4+byte,
+                        32,1,1,tiles,period,partition(lhs)?32:64,1,1,0,-1,field(lhs,"bank"));
             }
             attention_detail::MxmDomain3D iw;
             iw.repeat_count=32;iw.repeat_weight_column_stride=1;
@@ -295,7 +304,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         const auto sxmToWeight=target.transport_latency(target::StreamEndpoint::SxmResult,
             target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
         if(!sxmToWeight)return op.emitError("head_matmul requires SXM-to-MXM weight routing");
-        const int64_t capture=96,load=capture+35+*sxmToWeight,compute=load+32,jobs=half*blocks;
+        const int64_t capture=96,load=capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32,jobs=half*blocks;
         const auto domainMem=[&](mlir::DictionaryAttr p,int byte,int side,int64_t at,
                                 llvm::StringRef opcode,int stream,int64_t blockStride,int logicalSide=-1) {
             if(opcode=="read")if(auto source=analysis::decodePlanarRead(p)) {

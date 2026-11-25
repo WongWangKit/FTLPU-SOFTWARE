@@ -15,9 +15,15 @@ Tensor mhcTokenBlock(const std::string &name, Tensor input, I token, I column, I
   if(cache)mhcInputBlocks.emplace(key,result);
   return result;
 }
-Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
-              bool immediate=false,float value=0.f,const std::string &dtype="f32",bool reduce=false,
-              const std::vector<std::pair<std::string,float>> &tail={}) {
+enum class ChainRhs { Immediate, Original };
+struct PointwiseStep {
+  std::string kind;
+  float value = 0.f;
+  ChainRhs rhs = ChainRhs::Immediate;
+};
+Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::string &kind,
+                      bool immediate,float value,const std::string &dtype,bool reduce,
+                      const std::vector<PointwiseStep> &tail) {
   // Keep a coefficient row compact: the native READ3D repeats its address.
   // Expanding [1,T32] here would materialize an entire hidden-width table.
   const bool rowBroadcast=b.shape==V{1,a.shape[1]};
@@ -26,8 +32,9 @@ Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
   // Narrow LHS + FP32 RHS has disjoint fixed ports. The reverse orientation
   // aliases the RHS bytes, so commute finite elementwise operations instead
   // of inserting a stored cast or relaxing the hardware port contract.
-  if(!immediate && a.dtype=="f32" && b.dtype=="bf16" &&
-     (kind=="add" || kind=="multiply" || kind=="max"))std::swap(a,b);
+  const bool swapInputs=!immediate && a.dtype=="f32" && b.dtype=="bf16" &&
+      (kind=="add" || kind=="multiply" || kind=="max");
+  if(swapInputs)std::swap(a,b);
   const bool same=!a.external() && !b.external() && a.shape==b.shape && a.dtype==b.dtype &&
       a.refs.size()==b.refs.size() && std::equal(a.refs.begin(),a.refs.end(),b.refs.begin(),
           [](const Ref &x,const Ref &y){return x.node==y.node && x.output==y.output && x.index==y.index;});
@@ -52,14 +59,15 @@ Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
     op.addAttribute("reduction_axis",builder.getI64IntegerAttr(0));
     op.addAttribute("reduction_kind",builder.getStringAttr("add"));
   }
-  auto current=builder.create(op)->getResult(0);
+  mlir::Value current=builder.create(op)->getResult(0);
   for(size_t i=0;i<tail.size();++i) {
     mlir::OperationState next(loc,fc::kernel::VectorAluOp::getOperationName());
-    next.addOperands({current,current});
+    const auto &step=tail[i];
+    next.addOperands({current,step.rhs==ChainRhs::Original ? fn.getArgument(swapInputs?1:0) : current});
     next.addTypes(type(&context,i+1==tail.size()?result:intermediate));
-    next.addAttribute("kind",builder.getStringAttr(tail[i].first));
-    next.addAttribute("use_immediate",builder.getBoolAttr(true));
-    next.addAttribute("immediate",builder.getF32FloatAttr(tail[i].second));
+    next.addAttribute("kind",builder.getStringAttr(step.kind));
+    next.addAttribute("use_immediate",builder.getBoolAttr(step.rhs==ChainRhs::Immediate));
+    next.addAttribute("immediate",builder.getF32FloatAttr(step.value));
     next.addAttribute("reduce",builder.getBoolAttr(false));
     next.addAttribute("ftlpu.vector_require_fp32",builder.getUnitAttr());
     current=builder.create(next)->getResult(0);
@@ -67,6 +75,13 @@ Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
   builder.create<mlir::func::ReturnOp>(loc,current);
   std::string source;llvm::raw_string_ostream os(source);module->print(os);
   return add(name,source,single?std::vector<Tensor>{a}:std::vector<Tensor>{a,b},{result})[0];
+}
+Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
+              bool immediate=false,float value=0.f,const std::string &dtype="f32",bool reduce=false,
+              const std::vector<std::pair<std::string,float>> &tail={}) {
+  std::vector<PointwiseStep> steps;
+  for (const auto &[opcode, number] : tail) steps.push_back({opcode,number});
+  return pointwiseChain(name,std::move(a),std::move(b),kind,immediate,value,dtype,reduce,steps);
 }
 Tensor mhcUnary(const std::string &name,const Tensor &a,const std::string &kind,float value=0.f,
                 const std::string &dtype="f32") {
@@ -208,7 +223,13 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
     }
     auto matrix=concat(logits);
     auto maximum=mhcMatrixReduce(prefix+".rowmax",matrix,h,true,"max");
-    auto exponential=mhcAlu(prefix+".exp",matrix,mhcMatrixBroadcast(maximum,h,true),"subtract",false,0.f,"f32",false,{{"exp",0.f}});
+    // The special ALU flushes FP16 subnormal exp results. A small value can
+    // dominate a sparse column after Sinkhorn normalization. Compute the
+    // half exponent in the LUT, then restore exp(x) in the FP32 multiplier.
+    auto halfShift=mhcAlu(prefix+".half_shift",matrix,mhcMatrixBroadcast(maximum,h,true),
+                          "subtract",false,0.f,"f32",false,{{"multiply",.5f}});
+    auto halfExp=mhcUnary(prefix+".half_exp",halfShift,"exp",0.f);
+    auto exponential=mhcAlu(prefix+".exp",halfExp,halfExp,"multiply");
     auto reciprocal=mhcMatrixReduce(prefix+".softmax_inverse",exponential,h,true,"add",{{"reciprocal",0.f}});
     matrix=mhcAlu(prefix+".softmax",exponential,mhcMatrixBroadcast(reciprocal,h,true),"multiply",false,0.f,"f32",false,{{"add",epsilon}});
     matrix=mhcNormalize(prefix+".sinkhorn0.column",matrix,h,false,epsilon,iterations==1?"bf16":"f32");

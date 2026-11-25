@@ -15,14 +15,14 @@ from deepseek_v41_swa_core_test import reference as attention_reference
 from import_hf_decoder_layer import bf16, bf16_bits, read_bf16
 
 
-def check_native_projections(folder,stage,precision_policy):
+def check_native_projections(folder,stage,precision_policy,logical_tokens=32):
     plan=json.loads((folder/'graph_plan.json').read_text())
     expected={'q_a':(5120,1280),'q_b':(1280,32768),'kv_raw':(5120,512)}
     if stage=='full':expected.update(o_a=(4096,8192),o_b=(8192,5120))
     roles={}
     for name,(k,n) in expected.items():
         tasks=[p for node in plan['nodes'] if node['name'].startswith(name+'.') for p in node.get('native_projections',[])]
-        valid=bool(tasks) and sum(p['n'] for p in tasks)==n and all(
+        valid=bool(tasks) and sum(p['n'] for p in tasks)==n*((logical_tokens+31)//32) and all(
             p['kind']=='linear' and p['m']==32 and p['k']==k and p['n']%64==0
             and p['rhs_scale_block_count']==p['n']//32*(k//32) for p in tasks)
         roles[name]=dict(passed=valid,full_k=k,output_columns=n,page_count=len(tasks))

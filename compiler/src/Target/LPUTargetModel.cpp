@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -239,6 +240,13 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
         model.streams_.c2c_bytes_per_stream_per_cycle =
             std::min<int64_t>(32, model.memory_.bytes_per_word);
         if (const auto* c2c = root->getObject("c2c")) {
+            if (c2c->get("streams_per_direction") &&
+                (!read_required(c2c, "c2c", "streams_per_direction", model.streams_.c2c_streams_per_direction)
+                 || model.streams_.c2c_streams_per_direction <= 0
+                 || model.streams_.c2c_streams_per_direction > registers_per_lane / 2)) {
+                error = "c2c.streams_per_direction must fit the physical stream range";
+                return mlir::failure();
+            }
             if (!read_required(c2c, "c2c", "beat_bytes",
                     model.streams_.c2c_bytes_per_stream_per_cycle))
                 return mlir::failure();
@@ -247,6 +255,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             return mlir::failure();
         }
         model.icu_memory_.macro_encoding_version =
+            model.throughput_.lanes_per_tile > 8 ? 3 :
             model.memory_.bytes_per_word > 32
                 || model.throughput_.mxm_accumulator_blocks * model.memory_.bytes_per_word > 8192 ? 2 : 1;
         const auto* streamBindings = streamTopology->getObject("bindings");
@@ -428,6 +437,21 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
     READ_EXTERNAL(ddr_request_queue_depth);
     READ_EXTERNAL(ddr_latency_random_seed);
 #undef READ_EXTERNAL
+
+    // Workbook profiles already apply scheduling efficiency to this byte rate.
+    // Normalize once into the executable's existing decimal MB/s field.
+    constexpr llvm::StringLiteral effectivePeak = "ddr_effective_peak_bytes_per_second";
+    if (externalMemory && externalMemory->get(effectivePeak)) {
+        constexpr int64_t bytesPerMB = 1'000'000;
+        const auto bytes = externalMemory->getInteger(effectivePeak);
+        if (!bytes || *bytes <= 0 || *bytes % bytesPerMB != 0) {
+            error = "external_memory.ddr_effective_peak_bytes_per_second must be a positive "
+                    "whole number of decimal MB/s representable in the executable";
+            return mlir::failure();
+        }
+        model.external_memory_.ddr_peak_bandwidth_mbytes_per_second = *bytes / bytesPerMB;
+        model.external_memory_.ddr_scheduling_efficiency_percent = 100;
+    }
 
 #define READ_ICU_MEMORY(field) \
     read_json_integer(icuMemory, #field, &IcuMemoryGeometry::field, \
@@ -940,6 +964,8 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
         return fail("external-memory jitter and seed must be non-negative");
     if (external_memory_.ddr_scheduling_efficiency_percent > 100)
         return fail("DDR scheduling efficiency must be in [1, 100]");
+    if (external_memory_.ddr_peak_bandwidth_mbytes_per_second > std::numeric_limits<uint32_t>::max())
+        return fail("DDR bandwidth exceeds the executable's 32-bit MB/s field");
     if ((throughput_.mxm_local_dequant_enabled != 0
             && throughput_.mxm_local_dequant_enabled != 1)
         || (throughput_.mxm_block_compute_enabled != 0

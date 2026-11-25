@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/imem_capacity.hpp"
+#include "ftlpu/software/runtime/raw_macro_layout.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -211,12 +212,11 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
         PhysicalImemQueue physical;
         static_cast<CmodelAbstractImemQueue&>(physical) = abstract.queues[i];
         physical.peak_macro_contexts = peak_macro_contexts(queue);
-        const bool rawMem = is_all_macro_mem(queue)
-            && physical.slot_bits == kMemIcuImemWordBits
-            && program.hardware.icu_macro_encoding_version == kMemMacroBitstreamVersion;
-        const bool rawMxm = is_all_macro_mxm(queue)
-            && physical.slot_bits == ((queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute)?96:kMxmIcuImemWordBits)
-            && program.hardware.icu_macro_encoding_version == kMxmMacroBitstreamVersion;
+        const bool rawLayout = supports_raw_macro_layout(program.hardware.icu_macro_encoding_version);
+        const bool rawMem = rawLayout && is_all_macro_mem(queue)
+            && physical.slot_bits == kMemIcuImemWordBits;
+        const bool rawMxm = rawLayout && is_all_macro_mxm(queue)
+            && physical.slot_bits == ((queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute)?96:kMxmIcuImemWordBits);
 
         physical.macro_context_capacity = macro_context_capacity_for(
             queue.kind, program.hardware);
@@ -225,10 +225,6 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
         if (physical.slot_bits == 0)
             throw std::invalid_argument("target i-MEM slot width must be non-zero");
         if (rawMem) {
-            if (program.hardware.icu_macro_encoding_version !=
-                kMemMacroBitstreamVersion)
-                throw std::invalid_argument(
-                    "target does not support MEM Macro bitstream v1");
             const auto image = encode_mem_macro_bitstream(queue);
             const auto packed = pack_mem_macro_imem(image);
             physical.mem_delta_rle = true;
@@ -237,10 +233,6 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
             physical.physical_slots = packed.word_count();
             ++report.mem_delta_rle_queues;
         } else if (rawMxm) {
-            if (program.hardware.icu_macro_encoding_version !=
-                kMxmMacroBitstreamVersion)
-                throw std::invalid_argument(
-                    "target does not support MXM Macro bitstream v1");
             const auto image = encode_mxm_macro_bitstream(queue);
             const auto packed = pack_mxm_macro_imem(image);
             physical.mxm_delta_rle = true;
@@ -329,7 +321,10 @@ std::vector<BinaryProgram> split_resident_program_at_drains(const BinaryProgram&
             const auto end=last+1;
             const auto part=std::upper_bound(ends.begin(),ends.end(),first)-ends.begin();
             if(part>=ends.size() || end>ends[part])
-                throw std::invalid_argument("Macro crosses compiler-declared iMEM drain");
+                throw std::invalid_argument("Macro crosses compiler-declared iMEM drain: queue="+
+                    std::string(queue_kind_name(queue.kind))+"["+std::to_string(queue.index)+"] pc="+
+                    std::to_string(pc)+" first="+std::to_string(first)+" end="+std::to_string(end)+
+                    " drain="+(part<ends.size()?std::to_string(ends[part]):"out_of_range"));
             const auto begin=part?ends[part-1]:0;
             if(first<begin+local[part])throw std::invalid_argument("interleaved Macro at iMEM drain");
             auto relocated=command;

@@ -2,6 +2,7 @@
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "table_input_fixture.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -19,13 +20,8 @@
 int main(int argc, char** argv)
 try {
     using namespace ftlpu::software::runtime;
-    const char* sxmChoice = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
-    if (sxmChoice && std::string(sxmChoice) != "wide" && std::string(sxmChoice) != "local")
-        throw std::runtime_error("SXM architecture must be wide or local");
-    const auto sxmArchitecture = sxmChoice && std::string(sxmChoice) == "wide"
-        ? ftlpu::SxmTransposeArchitecture::WideStreaming
-        : ftlpu::SxmTransposeArchitecture::LocalBlocks;
-    std::cout << "sxm_architecture=" << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::WideStreaming ? "wide" : "local") << '\n';
+    const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
+    std::cout << "sxm_architecture=fifo\n";
     if (argc != 4 && argc != 5) throw std::runtime_error("usage: compiled_stage_file_runner program.ftlpu inputs.txt output-prefix [runtime-pipeline.csv]");
 #ifdef FTLPU_FILE_RUNNER_LINK_CHECK
 #ifdef _WIN32
@@ -53,6 +49,7 @@ try {
         ModelInvocation invocation;
         invocation.name = "layer";
         std::vector<std::pair<std::string,std::vector<std::uint8_t>>> initialInputs;
+        std::vector<std::pair<std::string,TableInputFixture>> tableInputs;
         std::ifstream listing(argv[2]);
         if (!listing) throw std::runtime_error("cannot read input list");
         std::string path;
@@ -73,6 +70,14 @@ try {
             const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(),
                 [&](const auto& b) { return b.access == BindingAccess::Input && b.index == index; });
             if (binding == program.bindings.end()) throw std::runtime_error("missing input binding");
+            if(path.starts_with("@table:")) {
+                if(binding->paged_weight || scale)throw std::runtime_error("row table is an unquantized activation input");
+                const auto name="input"+std::to_string(index);
+                tableInputs.emplace_back(name,TableInputFixture::load(path.substr(7)));
+                package.values.push_back({name,binding->element_type,binding->shape,true,false});
+                invocation.inputs.push_back({index++,name});
+                continue;
+            }
             std::ifstream file(path, std::ios::binary);
             if (!file) throw std::runtime_error("cannot read input: " + path);
             std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
@@ -108,6 +113,10 @@ try {
         if (argc == 5) session.enable_execution_trace();
         session.load(std::move(package));
         for (const auto& [name,bytes] : initialInputs) session.set_input(name,bytes);
+        for(const auto& [name,fixture]:tableInputs) {
+            fixture.initialize(*dma);
+            session.set_table_input(name,fixture.table);
+        }
         const auto dumpDiagnosticSram = [&] {
             if (std::getenv("FTLPU_FILE_RUNNER_DEBUG_SRAM") == nullptr) return;
             std::ofstream dump(std::string(argv[3]) + ".sram.bin",
@@ -202,6 +211,9 @@ try {
             file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
         const auto& stats = session.stats();
+        const auto& ddr = dma->ddr4().config();
+        std::cout << "ddr_peak_bytes_per_second=" << ddr.peak_bandwidth_bytes_per_second
+                  << " lpu_clock_hz=" << ddr.lpu_clock_hz << '\n';
         std::cout << "cycles=" << program.max_cycle + 128
                   << " outputs=" << invocation.outputs.size()
                   << " execution_epochs=" << stats.execution_epochs
@@ -211,7 +223,11 @@ try {
                   << " imem_reload_cycles=" << stats.imem_reload_cycles
                   << " imem_reload_count=" << stats.imem_reload_count
                   << " synchronized_writes=" << stats.weight_page_synchronized_writes
-                  << " host_operations=" << stats.host_operations << '\n';
+                  << " host_operations=" << stats.host_operations
+                  << " table_input_rows=" << stats.table_input_rows
+                  << " table_input_cycles=" << stats.table_input_cycles
+                  << " table_input_physical_bytes=" << stats.table_input_physical_bytes
+                  << " table_address_plan_us=" << stats.table_address_plan_us << '\n';
         return 0;
     }
     auto system = std::make_unique<ftlpu::TspSliceSystem>(

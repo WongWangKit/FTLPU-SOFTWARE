@@ -1513,24 +1513,16 @@ void CModelRuntime::upload_binding_impl(
             || binding.layout == BindingLayout::W8A16MxmWeightWaveStriped)
         && binding.element_type == BindingElementType::I8
         && binding.slices.size() == 8) {
+        const auto tile = hardware_.mxm_rows;
+        if (!tile || tile != hardware_.bytes_per_word || tile % 8 || rows % tile)
+            throw std::invalid_argument("invalid striped MXM K geometry");
+        const bool wave = binding.layout == BindingLayout::W8A16MxmWeightWaveStriped;
         for (std::size_t k = 0; k < rows; ++k) {
             for (std::size_t n = 0; n < columns; ++n) {
-                const std::size_t local = n % 32;
-                const std::size_t pulse = 3 - local / 8;
-                const std::size_t stream = local % 8;
-                std::size_t address = static_cast<std::size_t>(binding.base_row);
-                Hemisphere hemisphere = Hemisphere::East;
-                if (binding.layout == BindingLayout::W8A16MxmWeightWaveStriped) {
-                    hemisphere = static_cast<Hemisphere>((n / 64) % 2);
-                    address += ((n / 128) * (rows / 32) + k / 32) * 8
-                        + ((n % 64) / 32) * 4 + pulse;
-                } else {
-                    hemisphere = ((n / 32) % 2) == 0
-                        ? Hemisphere::East : Hemisphere::West;
-                    address += ((n / 64) * (rows / 32) + k / 32) * 4 + pulse;
-                }
-                write_binding_sram_byte(system_, binding, hemisphere, binding.slices[stream], address,
-                    k % 32, data[k * columns + n]);
+                const auto pos = striped_weight_position(k, n, tile, rows / tile, wave);
+                write_binding_sram_byte(system_, binding, static_cast<Hemisphere>(pos.hemisphere),
+                    binding.slices[pos.stripe], binding.base_row + pos.row * row_stride,
+                    pos.lane, data[k * columns + n]);
             }
         }
         return;

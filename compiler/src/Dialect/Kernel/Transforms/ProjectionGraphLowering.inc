@@ -53,16 +53,42 @@ Tensor lowerBlockQuantizedActivation(const std::string &name,const Tensor &input
 Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
     const Tensor &weight,const Tensor &output) {
   const I m=input.shape[0],k=input.shape[1],n=weight.shape[1];
-  if(input.dtype!="bf16" || weight.dtype!="bf16" || k%32 || n%32 || m<1 || m>32)
-    throw std::runtime_error("native BF16 projection requires M1..32, K32/N32");
+  if(input.dtype!="bf16" || weight.dtype!="bf16" || k%32 || n<1 || (n!=1 && n%32) || m<1)
+    throw std::runtime_error("native BF16 projection requires positive M, K32, and scalar or N32 output");
+  if(m>32) {
+    std::vector<Tensor> rows;
+    for(I first=0;first<m;first+=32) {
+      const I count=std::min<I>(32,m-first);
+      auto part=output;part.shape[0]=count;
+      rows.push_back(lowerNativeBf16Projection(name+".row"+std::to_string(first),
+                                              sliceRows(input,first,count),weight,part));
+    }
+    return concat(rows);
+  }
   const I perSide=((n+63)/64)*32;V wi,xi;
   for(I side=0;side<2;++side)for(I row=0;row<perSide;++row)for(I d=0;d<k;++d)
     wi.push_back(d*n+std::min<I>(side*perSide+row,n-1));
+  // MXM consumes a complete 32-row activation tile. Repeating the last live
+  // token row is not a 32x32 block transpose, so a produced activation cannot
+  // be read straight from its home when M is short: the wide SXM recognizer
+  // rejects the repeated row and the passive copy cannot change lanes.
+  // Establish the full 32 rows as a real matrix first. Repeating whole rows
+  // moves every word verbatim, which the passive transport does support.
+  Tensor activation=input;
+  if(m<32 && !input.external()) {
+    V rows;
+    for(I t=0;t<32;++t)for(I d=0;d<k;++d)rows.push_back(std::min<I>(t,m-1)*k+d);
+    activation=join(view(input,rows,{32,k}),name+".token_pad");
+  }
+  const bool paddedTokens=activation.size()!=input.size();
   for(I side=0;side<2;++side)for(I d=0;d<k;++d)for(I t=0;t<32;++t)
-    xi.push_back(std::min(t,m-1)*k+d);
+    xi.push_back(paddedTokens?t*k+d:std::min<I>(t,m-1)*k+d);
   Tensor out;out.shape={2,perSide,32};out.dtype=output.dtype;
   auto result=lowerActivationBatchMatmul(name,view(weight,wi,{2,perSide,k}),
-      view(input,xi,{2,k,32}),out,false,nullptr,nullptr,true,true,true);
+      view(activation,xi,{2,k,32}),out,false,nullptr,nullptr,true,true,true);
+  // One output feature already contains every token in lane order.
+  // Return the live lanes of the first physical column directly.
+  if(n==1)return view(result,range(m),output.shape);
   if(m<32) {
     // Consumers may pad/repeat a short token prefix. Establish complete
     // feature rows before that view so SXM sees whole transpose tiles;
@@ -83,18 +109,57 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
     return lowerNativeBf16Projection(name,input,weight,output);
   const bool fp8 = weight.dtype == "f8E4M3FN";
-  // A decode token occupies a partial M tile. Keep block-FP8 scale and K
-  // accumulation semantics identical to prefill; discard inactive output rows.
-  if (fp8 && tile == 32 && m > 0 && m < tile) {
+  if (!fp8 && weight.dtype == "i8" && input.dtype == "bf16" && k > 0 && k % tile) {
+    if (!weight.external()) throw std::runtime_error("K-tail projection requires immutable weights");
+    const I paddedK = ((k + tile - 1) / tile) * tile;
+    auto w = weight;
+    w.shape[0] = paddedK;
+    w.data.resize(paddedK * n, 0);
+    w.sourceContiguous = false;
+    Tensor x;
+    if (input.external()) x = sliceColumns(input, 0, paddedK, true);
+    else if (tile==target.memory().bytes_per_word && tile>32) {
+      // Zero weight columns still consume full, defined input words. Retain
+      // the aligned prefix and extend just the last word in the transpose FIFO.
+      const I tail=k%tile, first=k-tail;
+      mlir::NamedAttrList attrs(policies);
+      attrs.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+      policies=attrs.getDictionary(&context);
+      std::vector<Tensor> rows;
+      for (I t=0; t<m; t+=tile) {
+        const I live=std::min(tile,m-t);
+        auto p=name+".pad_k"+std::to_string(t);
+        auto features=transposeRectangle(p+".features",input,t,live,first,tail);
+        V order;
+        for (I r=0; r<live; ++r)
+          for (I c=0; c<tile; ++c) order.push_back(std::min(c,tail-1)*live+r);
+        auto padded=join(view(features,order,{live,tile}),p+".word",true);
+        if (first) padded=concat({sliceColumns(sliceRows(input,t,live),0,first),padded},1);
+        rows.push_back(padded);
+      }
+      x=concat(rows);
+    } else {
+      // The added reduction weights are zero. Reuse an existing feature
+      // of this token so the view never reads an unallocated SRAM lane.
+      V order;
+      for (I row=0; row<m; ++row)
+        for (I c=0; c<paddedK; ++c) order.push_back(row*k + std::min(c,k-1));
+      x = view(input,order,{m,paddedK});
+    }
+    return lowerProjection(name,x,w,output,attributes,quantizeActivation);
+  }
+  // Round the last M tile up with an address view. Scaling and accumulation
+  // operate independently per row, so the extra lanes can be discarded.
+  if (fp8 && tile == 32 && m > 0 && m % tile) {
+    const I paddedRows=((m-1)/tile+1)*tile;
     V order;
-    for (I row=0;row<tile;++row)
+    for (I row=0;row<paddedRows;++row)
       for (I col=0;col<k;++col) order.push_back(std::min(row,m-1)*k+col);
-    auto padded=view(input,order,{tile,k});
-    auto result=output;result.shape[0]=tile;
+    auto padded=view(input,order,{paddedRows,k});
+    auto result=output;result.shape[0]=paddedRows;
     return sliceRows(lowerProjection(name,padded,weight,result,attributes,quantizeActivation),0,m);
   }
-  if (tile != 32 || m <= 0 || n <= 0 || k <= 0 || k % tile
-      || (m > tile && m % tile)
+  if ((fp8 && tile != 32) || m <= 0 || n <= 0 || k <= 0 || k % tile
       || (fp8 && (m % tile || n % (2 * tile))))
     throw std::runtime_error("shared projection requires supported aligned dimensions");
   const auto paging = fc::target::GraphWeightPaging::resolve(target, policies);
@@ -103,36 +168,97 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   const I columnsPerItem = target.memory().hemispheres * tile;
   const fc::target::weight_pages::Geometry geometry{
       paging.rows, target.memory().banks_per_slice, 1};
-  const fc::target::weight_pages::ItemLayout layout{
-      (k / tile) * target.throughput().tile_rows};
+  const I stripes = target.attention_output_weight_slices().size();
+  if (!stripes || tile % stripes)
+    throw std::runtime_error("projection weight stripe count must divide the MXM width");
+  const fc::target::weight_pages::ItemLayout layout{(k / tile) * (tile / stripes)};
   const I columnsPerPage = columnsPerItem *
       fc::target::weight_pages::itemsPerGroup(geometry, layout);
+  if (!columnsPerPage && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
+      output.dtype=="f32" && weight.external() && !quantizeActivation) {
+    const I groupK=(paging.rows/(tile/stripes))*tile;
+    if (groupK<=0) throw std::runtime_error("one MXM K tile exceeds weight page capacity");
+    // Keep full-precision page partials. Narrow only after all K groups
+    // have been reduced and the caller has applied its bias.
+    Tensor sum;
+    for (I first=0;first<k;first+=groupK) {
+      const I count=std::min(groupK,k-first);
+      const auto label=name+".kpage"+std::to_string(first);
+      auto partial=lowerProjection(label,sliceColumns(input,first,count),
+                                   sliceRows(weight,first,count),output,attributes);
+      if (!first) {sum=partial; continue;}
+      std::vector<Tensor> cols;
+      for (I col=0;col<n;col+=tile) {
+        const I width=std::min(tile,n-col);
+        cols.push_back(mhcAlu(label+".sum"+std::to_string(col),sliceColumns(sum,col,width),
+                              sliceColumns(partial,col,width),"add"));
+      }
+      sum=concat(cols,1);
+    }
+    return sum;
+  }
   if (!columnsPerPage)
-    throw std::runtime_error("one full-K projection tile exceeds weight page capacity");
+    throw std::runtime_error("one projection reduction item exceeds weight page capacity");
   const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
   if (blockScales && blockScales.size() != (n / tile) * (k / tile))
     throw std::runtime_error("projection block scale shape mismatch");
   auto resident = quantizeActivation && input.external() ? join(input, name + ".input") : input;
   // Preserve the existing INT8 multi-token-tile schedule and weight reuse.
   // FP8's currently validated native ingress uses one M32 tile.
-  const I rowCapacity = fp8 ? tile
-      : target.throughput().mxm_accumulator_blocks * tile;
-  std::vector<Tensor> rows;
-  for (I first = 0; first < m; first += rowCapacity) {
-    const I rowCount = std::min(rowCapacity, m - first);
-    auto x = sliceRows(resident, first, rowCount);
-    if (quantizeActivation) {
-      x=lowerBlockQuantizedActivation(name+".row"+std::to_string(first),x);
-    }
-    std::vector<Tensor> columns;
-    const I pageFamily = nodes.size();
-    const auto headPolicy = policies.getAs<mlir::BoolAttr>("ftlpu.l2_head_partition");
-    for (I column = 0; column < n; column += columnsPerPage) {
+  const I fullCapacity = target.throughput().mxm_accumulator_blocks * tile;
+  const bool singleTile = tile != 32 || output.dtype == "f32" || (m > tile && m % tile);
+  const I rowCapacity = fp8 ? tile : singleTile
+      ? std::min(tile, target.memory().words_per_bank / (k/tile)) : fullCapacity;
+  if (rowCapacity == 0) throw std::runtime_error("one projection input row exceeds activation bank capacity");
+  const I rowTiles = (m + rowCapacity - 1) / rowCapacity;
+  const I pages = (n + columnsPerPage - 1) / columnsPerPage;
+  const auto enabled = [&](llvm::StringRef key) {
+    auto flag = policies.getAs<mlir::BoolAttr>(key);
+    return flag && flag.getValue();
+  };
+  const auto headPolicy = policies.getAs<mlir::BoolAttr>("ftlpu.l2_head_partition");
+  // Both orders issue the same GEMMs and produce the same number of output
+  // words. Row-first may retain the activation staging layout between pages.
+  // Charge page-first for reading and writing that layout again, against
+  // the external cycles saved by retaining the weights across row tiles.
+  const I physicalN = ((n + columnsPerItem - 1) / columnsPerItem) * columnsPerItem;
+  const I savedWeightCycles = (rowTiles-1) * target.external_read_transfer_cycles(k*physicalN);
+  const I extraActivationCycles = (pages-1) * 2 * m * (k / tile);
+  const auto loopOrder = attributes.getAs<mlir::StringAttr>("projection_loop_order");
+  if (loopOrder && loopOrder.getValue() != "auto" && loopOrder.getValue() != "token_rows_first")
+    throw std::runtime_error("projection_loop_order must be auto or token_rows_first");
+  const bool pageFirst = allowPageFirst && (!loopOrder || loopOrder.getValue() == "auto") &&
+      rowTiles > 1 && paging.overlap && resident.external() &&
+      weight.external() && weight.dtype == "i8" && !quantizeActivation &&
+      !enabled("ftlpu.l2_head_partition") && !enabled("ftlpu.projection_consumer_overlap") &&
+      !enabled("ftlpu.projection_vector_overlap") && !enabled("ftlpu.projection_conv_overlap") &&
+      !enabled("ftlpu.projection_solve_overlap") && savedWeightCycles > extraActivationCycles;
+  if (rowTiles > 1 && weight.dtype == "i8")
+    strategySelections.push_back(J{{"node",name},{"selected",pageFirst ? "weight_page_first" : "token_rows_first"},
+        {"row_tiles",rowTiles},{"column_pages",pages},{"estimated_weight_cycles_saved",savedWeightCycles},
+        {"estimated_activation_staging_cycles",extraActivationCycles}});
+  std::vector<Tensor> rowInputs(rowTiles);
+  std::vector<std::vector<Tensor>> rowOutputs(rowTiles);
+  V families(rowTiles), weightGroups(pages);
+  for (I outer = 0; outer < (pageFirst ? pages : rowTiles); ++outer) {
+    for (I inner = 0; inner < (pageFirst ? rowTiles : pages); ++inner) {
+      const I r = pageFirst ? inner : outer, page = pageFirst ? outer : inner;
+      const I first = r * rowCapacity, rowCount = std::min(rowCapacity, m - first);
+      const I column = page * columnsPerPage;
+      auto &x = rowInputs[r];
+      if (page == 0) {
+        x = sliceRows(resident, first, rowCount);
+        if (quantizeActivation)
+          x=lowerBlockQuantizedActivation(name+".row"+std::to_string(first),x);
+        families[r] = nodes.size();
+      }
+      if (pageFirst && r == 0) weightGroups[page] = nodes.size();
       const I width = std::min(columnsPerPage,
           ((n - column + columnsPerItem - 1) / columnsPerItem) * columnsPerItem);
       auto w = sliceColumns(weight, column, width, true);
-      const bool partitionHeads = distributedConvOutput && headPolicy && headPolicy.getValue()
-          && n % 256 == 0 && width % 256 == 0;
+      const I headWidth = pairedHeadWidth(n);
+      const bool partitionHeads = headWidth && headPolicy && headPolicy.getValue()
+          && headWidth % tile == 0 && n % (2*headWidth) == 0 && width % (2*headWidth) == 0;
       const bool decodeHeads = headPolicy && headPolicy.getValue() && decodeHeadWidth > 0
           && rowCount == 1 && n % (2 * decodeHeadWidth) == 0
           && width % (2 * decodeHeadWidth) == 0;
@@ -143,8 +269,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           return (c / tile % 2) * (width / 2) + (c / (2 * tile)) * tile + c % tile;
         if (partitionHeads) {
           const I word = c / tile, localWord = word / 2;
-          return ((localWord / 4) * 2 + word % 2) * 128
-              + (localWord % 4) * tile + c % tile;
+          return ((localWord / (headWidth/tile)) * 2 + word % 2) * headWidth
+              + (localWord % (headWidth/tile)) * tile + c % tile;
         }
         return c;
       };
@@ -183,7 +309,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       const auto rowName = m <= rowCapacity ? name : name + ".row" + std::to_string(first);
       auto value = add(rowName + ".page" + std::to_string(column / columnsPerPage),
           source, {x, w}, {result})[0];
-      nodes.back().projectionPageFamily = pageFamily;
+      nodes.back().projectionPageFamily = families[r];
+      if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
       // Existing INT8 projection barriers and overlap policy are unchanged.
       if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());
       if (decodeHeads || partitionHeads) {
@@ -194,16 +321,18 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               order.push_back(row * width + (c % (width / 2) / tile) * (2 * tile)
                   + (c / (width / 2)) * tile + c % tile);
             else {
-              const I head = c / 128, within = c % 128;
-              order.push_back(row * width + (((head / 2) * 4 + within / tile) * 2
+              const I head = c / headWidth, within = c % headWidth;
+              order.push_back(row * width + (((head / 2) * (headWidth/tile) + within / tile) * 2
                   + head % 2) * tile + within % tile);
             }
           }
         value = view(value, order, value.shape);
       }
-      columns.push_back(sliceColumns(value, 0, std::min(width, n - column)));
+      rowOutputs[r].push_back(sliceColumns(value, 0, std::min(width, n - column)));
+      if (page + 1 == pages) x = {};
     }
-    rows.push_back(concat(columns, 1));
   }
+  std::vector<Tensor> rows;
+  for (const auto &columns : rowOutputs) rows.push_back(concat(columns, 1));
   return concat(rows);
 }

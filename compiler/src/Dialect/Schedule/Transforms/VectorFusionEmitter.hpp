@@ -126,7 +126,8 @@ mlir::LogicalResult emitPointwiseFold(mlir::IRRewriter &r,
     if(rhs=="stream_f32")v->setAttr("rhs_stream_source",r.getStringAttr("local"));
   };
   int64_t cursor=96;
-  for(int64_t word=0;word<ty.getDimSize(1)/32;++word)for(int64_t row=0;row<ty.getDimSize(0);++row) {
+  const int64_t lanes=target.memory().bytes_per_word;
+  for(int64_t word=0;word<(ty.getDimSize(1)+lanes-1)/lanes;++word)for(int64_t row=0;row<ty.getDimSize(0);++row) {
     for(size_t input=2;input<plan.inputs.size();++input) {
       read(input,row,word,cursor,0);
       for(int col=0;col<8;++col)emit(cursor,col,"bypass",col?"previous":"stream_f32","immediate",0.f,col==(input==2?1:3));
@@ -166,7 +167,8 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
   const bool reduction=squareSum || productSum;
   const bool addScale=matchAddScale(head,tail);
   auto x=head.getLhs().getType(),out=tail.getResult().getType();
-  const int64_t rows=x.getDimSize(0),words=x.getDimSize(1)/32;
+  const int64_t lanes=target.memory().bytes_per_word;
+  const int64_t rows=x.getDimSize(0),words=(x.getDimSize(1)+lanes-1)/lanes;
   if(!words)return head.emitError("planar arithmetic fusion requires full vector words");
   const auto home=[](kernel::VectorAluOp op,llvm::StringRef attr){return op->getAttrOfType<mlir::DictionaryAttr>(attr);};
   const auto xp=home(head,"ftlpu.vector_lhs_placement"),cp=home(addScale?tail:head,"ftlpu.vector_rhs_placement"),
@@ -192,7 +194,7 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
     r.create(binding);
   }
   const auto read=[&](Storage st,mlir::RankedTensorType ty,int64_t word,int64_t at,int64_t port,int64_t count) {
-    analysis::PlanarReadPlan access=st.access.value_or(analysis::PlanarReadPlan{ty.getDimSize(0),ty.getDimSize(1)/32,0,ty.getDimSize(0),1,0,ty.getDimSize(0)});
+    analysis::PlanarReadPlan access=st.access.value_or(analysis::PlanarReadPlan{ty.getDimSize(0),(ty.getDimSize(1)+lanes-1)/lanes,0,ty.getDimSize(0),1,0,ty.getDimSize(0)});
     access.offset+=word*access.columnStride;access.columns=1;
     if(ty.getDimSize(0)==1) {access.rows=count;access.rowChunk=count;access.rowStride=access.groupStride=0;}
     for(int side=0;side<2;++side)for(int byte=0;byte<(ty.getElementType().isF32()?4:2);++byte) {

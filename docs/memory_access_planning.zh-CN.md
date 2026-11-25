@@ -1,5 +1,17 @@
 # MEM 访问区间与有限重排
 
+## 连接图的静态排程
+
+连接图完成地址规划和原生算子 lowering 后，C++ 链接器根据实际的 ICU 指令域安排各段起始周期。输入就绪时间沿生产者和消费者传播，地址视图继承其输入的就绪时间。完整被动搬运可以独立移动。一段内的指令一起平移，保持 MEM 发射、SR 传播、FU 计算和写回的相对时间。
+
+调度器记录每个 MEM bank 的 ICU、slice 端口、SR 字节流和计算单元的占用区间。静态可解析的 SRAM 访问按物理行范围检查读后写、写后读和写后写。输入输出已经落在 SRAM 的完整任务可以尝试插入已有空档。同一队列上已有 Macro 从首拍到末拍占用的全部时间都受到保护。动态分页、iMEM 排空、显式融合组和未建模的指令保留原有同步边界。
+
+通过 MLIR 模块属性 `ftlpu.graph_schedule_overlap = false` 可以关闭这层调度并生成同条件对照。省略该属性时默认开启。`graph_plan.json` 的 `physical_schedule.regions` 给出每段所属节点、提前的周期数，以及限制它继续提前的资源或同步边界。`overlapping_regions` 统计排入此前执行区间的段数。MXM 和 VXM 同拍计算的周期应从实际 `runtime.pipeline.csv` 的发射区间交集读取。
+
+相邻独立算子复用同一段 SRAM 时，规划器可尝试在原 bank 和 slice 上为输出另选行地址。静态排程或整图容量检查失败时，编译器会用原选址策略重试。若完整的 MEM→SXM FIFO 转置输入占用了就绪 VXM 算子的固定端口，编译器还会检查该字节对的每次读出和捕获，尝试同时变更 MEM 与 SXM 两端的可编程 SR 编号。可在 `private_stream_allocations` 查看原编号、新编号及受益节点。
+
+在已配置的构建目录运行 `ctest -R "^graph_schedule_overlap_test$" --output-on-failure` 可复现公共排程回归。测试比较开启、关闭和修改算子名后的默认策略，检查输出、设备执行时间和实际 ICU 发射轨迹。独立的矩阵乘与 axis 0 求和用例还要求开启后出现真正的 MXM/VXM 同拍算术发射。
+
 本轮在公共 `MemoryResourcePlanner` 上增加访问区间和失败后的有限重排。模型导入、精度、物理容量、MEM 端口、SR 路由和 ICU 指令语义不变；不引入 distributed16 布局，不用预测 DDR 完成时间的 NOP。
 
 ## 驻留与访问分开

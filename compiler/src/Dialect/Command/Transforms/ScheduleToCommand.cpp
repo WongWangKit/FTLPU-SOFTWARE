@@ -335,13 +335,15 @@ mlir::LogicalResult create_sxm_command(mlir::OpBuilder& builder,
         instruction.dst_streams.push_back(SxmStreamId {
             static_cast<std::size_t>(
                 llvm::cast<mlir::IntegerAttr>(stream).getInt())});
-    for (std::size_t lane = 0;
-         lane < instruction.permute_map.size(); ++lane) {
-        const auto value = llvm::cast<mlir::IntegerAttr>(
-            op.getPermuteMap()[lane]).getInt();
-        instruction.permute_map[lane] = value < 0
-            ? SxmInstruction::kZeroFill
-            : static_cast<std::size_t>(value);
+    if (instruction.opcode == SxmOpcode::Permute) {
+        for (std::size_t lane = 0;
+             lane < instruction.permute_map.size(); ++lane) {
+            const auto value = llvm::cast<mlir::IntegerAttr>(
+                op.getPermuteMap()[lane]).getInt();
+            instruction.permute_map[lane] = value < 0
+                ? SxmInstruction::kZeroFill
+                : static_cast<std::size_t>(value);
+        }
     }
     const auto run = SxmLaunchDomain::Launch(
         static_cast<std::size_t>(op.getCycle()),
@@ -502,7 +504,7 @@ void create_mxm_issue_command(mlir::OpBuilder& builder, schedule::MxmIssueOp op)
                 op.getWeightInputMode().value_or("direct16")));
         if (columnLoad) {
             instruction.opcode = MxmLoadDomainOperation::LoadColumn;
-            instruction.weight_column_base = instruction.weight_column_base * 8
+            instruction.weight_column_base = instruction.weight_column_base * hw::kLanesPerTile
                 + op.getWeightInnerColumn().value_or(0);
         }
         require_materialized(command::materializeMxmLoadMacroCommand(builder,

@@ -11,7 +11,7 @@ namespace ftlpu::compiler::analysis {
 // and hemisphere ownership belong to the allocation, not to this view.
 struct PlanarReadPlan {
   int64_t rows = 0;
-  int64_t columns = 0; // 32-lane words, or one scalar-broadcast column
+  int64_t columns = 0; // Physical vector words, or scalar-broadcast columns
   int64_t offset = 0;
   int64_t rowChunk = 1;
   int64_t rowStride = 0;

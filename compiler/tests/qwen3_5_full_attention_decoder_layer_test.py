@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a real Qwen3.5 full-attention decoder layer through one ICU program."""
+import csv
 import argparse
 import hashlib
 import json
@@ -63,7 +64,7 @@ def main():
     p.add_argument('--graph-compile',type=Path,help=argparse.SUPPRESS)
     p.add_argument('--layer',type=int,default=3)
     p.add_argument('--seq-len',type=int,default=32)
-    p.add_argument('--sxm-architecture',choices=('wide','local'),default='wide')
+    p.add_argument('--sxm-architecture',choices=('fifo','wide'),default='fifo')
     p.add_argument('--compile-only',action='store_true')
     p.add_argument('--validate-only',action='store_true')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -106,7 +107,7 @@ def main():
             ffn_schedule='fused',attention_schedule='tail',projection_rope_overlap=False),indent=2)+'\n')
         subprocess.run([str(opt),'--input',str(out/'decoder_layer.stream.mlir'),'--output',str(out/'decoder_layer.schedule.mlir'),
             '--pipeline','ftlpu-stream-to-schedule',*common],check=True)
-        if a.sxm_architecture=='wide':
+        if a.sxm_architecture in ('fifo','wide'):
             validate_head_norm_bindings((out/'decoder_layer.schedule.mlir').read_text(),
                 config['num_attention_heads']+config['num_key_value_heads'])
         subprocess.run([str(a.compile.resolve()),'--input',str(out/'decoder_layer.schedule.mlir'),'--input-stage','verified-schedule',
@@ -143,6 +144,18 @@ def main():
     subprocess.run(cmd,check=True)
     log=(out/'execution.log').read_text();lines=[line for line in log.splitlines() if line.startswith('cycles=')]
     stats={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',lines[-1])} if lines else {}
+    fifo_issues=0
+    with (out/'runtime.pipeline.csv').open(newline='') as trace:
+        for row in csv.DictReader(trace):
+            if not row['resource'].startswith('SXM.'):
+                continue
+            if 'source=runtime' not in row['detail']:
+                continue
+            if not row['resource'].endswith('.Transpose') or 'architecture=fifo' not in row['detail']:
+                raise AssertionError(f"unexpected SXM execution: {row}")
+            fifo_issues+=int(re.search(r'issues=(\d+)',row['detail'])[1])
+    if fifo_issues==0:
+        raise AssertionError('full attention issued no FIFO transposes')
     summary=dict(status='passed',model='Qwen/Qwen3.5-0.8B',layer_index=a.layer,layer_type='full_attention',seq_len=len(x),
         sxm_architecture=a.sxm_architecture,
         hidden_size=config['hidden_size'],intermediate_size=config['intermediate_size'],query_heads=config['num_attention_heads'],
@@ -151,7 +164,7 @@ def main():
         host_intermediate_transfers=0,arithmetic_backend='CModel ICU/FU',hardware_lowering='shared dense KernelToTensor + primitive FFN + attention schedule',
         input_source='official embedding rows 0..seq_len-1, isolated layer stimulus',checkpoint_provenance=provenance,
         compiler_binary_bytes=binary.stat().st_size,runtime_binary_bytes=runtime_binary.stat().st_size,
-        execution_stats=stats,numerical_comparisons=comparisons,
+        execution_stats=stats,runtime_fifo_transpose_issues=fifo_issues,numerical_comparisons=comparisons,
         pass_limits=dict(reference='same_w8a16_weights',nrmse=.05,cosine=.999),
         original_bf16_comparison='reported separately; includes measured per-tensor INT8 quantization error')
     (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')

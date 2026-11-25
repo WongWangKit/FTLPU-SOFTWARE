@@ -1,0 +1,32 @@
+{
+  "shape_mkn": [
+    120,
+    3072,
+    3072
+  ],
+  "weight": "blocks.0.self_attn.q.weight",
+  "scale": 0.0030086505131458672,
+  "precision": "W8A16",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "limit_relative_l2": 0.001,
+  "elementwise_rtol": 0.008,
+  "elementwise_atol": 2e-05,
+  "runtime": {
+    "cycles": 23896,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 188243,
+    "weight_page_prefetches": 3,
+    "weight_page_prefetch_bytes": 10240000,
+    "execution_epochs": 4,
+    "input_cycles": 35584,
+    "invocation_cycles": 212139,
+    "diagnostic_readback_cycles": 26908,
+    "total_cycles_including_readback": 274631
+  },
+  "relative_l2_w8": 1.5785561117809266e-05,
+  "relative_l2_fp32": 0.0404699444770813,
+  "bit_matches": 368581,
+  "elements": 368640,
+  "max_abs_w8": 0.015625,
+  "status": "passed"
+}

@@ -1,0 +1,25 @@
+{
+  "status": "failed",
+  "scope": "official DiT block prefix from hidden, projected text and timestep to FFN input",
+  "shape": [
+    1,
+    120,
+    3072
+  ],
+  "text_shape": [
+    1,
+    512,
+    3072
+  ],
+  "model": "Wan-AI/Wan2.2-TI2V-5B",
+  "layer": 0,
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "persistent_state": [],
+  "attention_precision": "BF16 Q/K/P/V, FP32 scores, softmax and accumulation",
+  "endpoint": "ffn_input",
+  "rtol": 0.008,
+  "atol": 2E-05,
+  "limit_relative_l2": 0.001,
+  "error": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\build-ftlpu-vs2026/runtime/compiled_stage_file_runner.exe exited 1. See compiled_stage_file_runner.log"
+}

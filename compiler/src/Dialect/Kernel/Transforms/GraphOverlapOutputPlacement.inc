@@ -1,0 +1,99 @@
+// Before lowering fixes the routes, avoid a false SRAM dependency between
+// consecutive, independently ready kernels. Keep the selected SR route and
+// reuse the normal allocator for all lifetime, queue and capacity checks.
+std::optional<fc::analysis::MemoryResourceRegion>
+allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
+                        const fc::analysis::MemoryResourceRequest &request,
+                        Key key, mlir::DictionaryAttr prototype) {
+  const I index=key.first,output=key.second;
+  if(index>=0 && index<I(planner.nodes.size()) && output>=0) {
+    const auto &current=planner.nodes[index];
+    std::set<I> occupied;
+    const auto reserve=[&](mlir::DictionaryAttr placement) {
+      if(placement)for(auto slice:slices(placement))occupied.insert(slice);
+    };
+    if(current.opensActivationWindow) {
+      // The already-materialized inputs to the concurrent activation include
+      // both the first polynomial input and its final numerator operand.
+      for(I j=index+1;j<I(planner.nodes.size()) && planner.nodes[j].activationWindow==index;++j)
+        for(const auto &a:planner.nodes[j].inputs)for(const auto &source:a.refs.producers())
+          if(source.first<index)if(auto h=cache.find(source);h!=cache.end())reserve(h->second);
+    } else if(current.activationWindow>=0) {
+      const auto &page=planner.nodes[current.activationWindow];
+      for(auto p:page.in)reserve(p);
+      for(auto p:page.out)reserve(p);
+      occupied.insert(weightSlotSlices.begin(),weightSlotSlices.end());
+    }
+    if(!occupied.empty()) {
+      auto trial=request;
+      std::erase_if(trial.candidates,[&](const auto &candidate) {
+        return llvm::any_of(candidate.slices,[&](I s){return occupied.count(s);});
+      });
+      if(!trial.candidates.empty())
+        if(auto selected=resources.allocate(trial))return selected;
+    }
+  }
+  auto baseline=resources.allocate(request);
+  if(!tryIndependentOutputRows || !baseline || index<=0 || output<0 || !prototype || tightFitMemory ||
+     weightPingPong || index>=I(planner.nodes.size()))
+    return baseline;
+  auto &node=planner.nodes[index];
+  if(output>=I(node.out.size()) || prototype!=node.out[output])return baseline;
+  auto policy=planner.policies.getAs<mlir::BoolAttr>("ftlpu.graph_schedule_overlap");
+  if(policy && !policy.getValue())return baseline;
+
+  const auto ordinary=[](const Node &n) {
+    return n.module && !n.recurrent && !n.nativeChunkwiseState && n.parallel<0 &&
+        n.projectionSolvePeer<0 && n.projectionConvGroup<0 && n.pointwiseGroup<0 &&
+        !n.residentProjectionInput && !n.streamedTransposeJoin;
+  };
+  if(!ordinary(node))return baseline;
+  I peerIndex=index-1;
+  while(peerIndex>=0 && !planner.nodes[peerIndex].module)--peerIndex;
+  if(peerIndex<0)return baseline;
+  const auto &peer=planner.nodes[peerIndex];
+  if(!ordinary(peer))return baseline;
+  // A view at or after the peer can transitively reference its output.
+  for(const auto &input:node.inputs)
+    for(auto source:input.refs.producers())
+      if(source.first>=peerIndex)return baseline;
+
+  const auto limits=fc::analysis::memoryResourceLimits(s.target);
+  fc::analysis::MemoryResourcePlanner peerRows(limits);
+  for(const auto *placements:{&peer.in,&peer.workspaces,&peer.out})
+    for(auto p:*placements)
+      if(!fc::analysis::addMemoryPlacementConstraint(peerRows,s.target,p,
+            "independent.kernel.rows",request.live_start,request.live_end))
+        return baseline;
+  const auto sharesRoute=[&](const fc::analysis::MemoryResourceRegion &r) {
+    return (r.hemispheres&baseline->hemispheres) &&
+        llvm::any_of(r.banks,[&](I bank){return contains(baseline->banks,bank);}) &&
+        llvm::any_of(r.slices,[&](I slice){return contains(baseline->slices,slice);});
+  };
+  const bool clashes=llvm::any_of(peerRows.regions(),[&](const auto &r) {
+    return sharesRoute(r) && r.base_row<baseline->base_row+baseline->rows &&
+        baseline->base_row<r.base_row+r.rows;
+  });
+  if(!clashes)return baseline;
+
+  // allocate() appends its selected region after the constraints. Reuse
+  // those constraints, but replace the one tentative output placement.
+  fc::analysis::MemoryResourcePlanner alternative(limits);
+  const auto &original=resources.regions();
+  for(size_t i=0;i+1<original.size();++i)
+    if(!alternative.addConstraint(original[i]))return baseline;
+  for(const auto &r:peerRows.regions())
+    if(sharesRoute(r) && !alternative.addConstraint(r))return baseline;
+  auto trial=request;
+  std::erase_if(trial.candidates,[&](const auto &c) {
+    return c.slices!=baseline->slices || c.banks!=baseline->banks ||
+        c.hemispheres!=baseline->hemispheres;
+  });
+  auto selected=alternative.allocate(trial);
+  if(!selected || selected->base_row==baseline->base_row)return baseline;
+  placedIndependentOutputRows=true;
+  node.accessPlans.push_back(J{{"decision","independent_output_rows"},{"output",output},
+      {"peer",peerIndex},{"original_base_row",baseline->base_row},{"base_row",selected->base_row}});
+  resources=std::move(alternative);
+  return selected;
+}

@@ -1,0 +1,33 @@
+{
+  "profile": "ftlpu-max",
+  "shape": [
+    320,
+    320
+  ],
+  "scope": "planar MEM -> SXM FIFO -> planar MEM",
+  "input_planes": 2,
+  "status": "passed",
+  "matched_bytes": 204800,
+  "trace_records": 105,
+  "fifo_event": {
+    "start": "4926",
+    "end": "5624",
+    "resource": "SXM.E.Transpose",
+    "detail": "sxm_transpose architecture=fifo exchange=odd_even_adjacent exchange_stages=20 output_offset=359 initiation_interval=320 pc=0 source=runtime issues=1",
+    "pattern": "single",
+    "inner_count": "1",
+    "inner_interval": "0",
+    "inner_stride": "0",
+    "outer_count": "1",
+    "outer_interval": "0",
+    "outer_stride": "0",
+    "skip_first": "0",
+    "induction": "none",
+    "base_delta": "0"
+  },
+  "sxm_imem_words": 2,
+  "host_input_cycles": 4860,
+  "invocation_cycles": 884,
+  "readback_cycles": 9214,
+  "trace_end_exclusive": 14958
+}

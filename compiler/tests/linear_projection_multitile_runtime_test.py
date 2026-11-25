@@ -1,7 +1,7 @@
 """Multi-token-tile int8/BF16 projection through real raw-macro execution.
 
-Checks distinct token/ACC blocks, continuous MXM issue for even K tiles, and
-the unchanged odd-K fallback. Python provides only graph, data and references.
+Checks distinct token/ACC blocks, continuous MXM issue on full tiles, and
+weight-buffer reuse on partial token tiles with even and odd K.
 """
 import argparse
 import csv
@@ -118,8 +118,9 @@ def execute(args, shape, compiler, label, *, expected_continuous=None,
     assert stats.get('host_operations') == 0, stats
     metrics = pipeline_metrics(out / 'runtime.pipeline.csv')
     assert len(metrics['compute_spans']) == 2, metrics
-    continuous = ((k // 32) % 2 == 0 if expected_continuous is None
-                  else expected_continuous)
+    continuous = expected_continuous
+    if continuous is None:
+        continuous = m % 32 == 0 and (k // 32) % 2 == 0
     if label == 'current' and continuous:
         active_cycles = m * (k // 32) * (n // 64)
         for resource, intervals in metrics['compute_spans'].items():
@@ -130,6 +131,8 @@ def execute(args, shape, compiler, label, *, expected_continuous=None,
         assert len(metrics['weight_load_spans']) == 2, metrics
         assert all(cycles == 0 for cycles in metrics['weight_load_compute_overlap_cycles'].values()), metrics
         assert all(len(intervals) > 1 for intervals in metrics['compute_spans'].values()), metrics
+    elif label == 'current' and 1 < m < 32 and k > 32:
+        assert all(cycles > 0 for cycles in metrics['weight_load_compute_overlap_cycles'].values()), metrics
     run([exe('runtime', 'ftlpu_icu_program_export'), out / 'actual.runtime.ftlpu',
          out / 'runtime_icu_programs', '--pre-execution-dir', out / 'actual.pre_execution'],
         out / 'export.log')
@@ -149,10 +152,10 @@ def main():
     parser.add_argument('--compiler-executable', type=Path)
     parser.add_argument('--baseline-compiler', type=Path,
         help='Optional pre-change compiler; require byte-identical results and unchanged fallback timing.')
-    parser.add_argument('--shapes', default='32x128x128,64x128x128,96x192x128,128x128x128,64x128x96,64x128x32',
+    parser.add_argument('--shapes', default='32x128x128,64x128x128,96x192x128,128x128x128,64x128x96,64x128x32,17x128x96,17x128x128',
         help='Comma-separated MxNxK shapes, within the supplied target ACC capacity.')
     parser.add_argument('--only-overlap-disabled', action='store_true',
-        help='Run only M64/N128/K128 with the target weight/activation overlap capability disabled.')
+        help='Check a full and a partial tile with target weight/activation overlap disabled.')
     args = parser.parse_args()
     args.output_dir.resolve().mkdir(parents=True, exist_ok=True)
     summary_file = args.output_dir.resolve() / 'summary.json'
@@ -173,7 +176,8 @@ def main():
             completed.append((before, baseline))
             assert (before / 'actual.0.bin').read_bytes() == (out / 'actual.0.bin').read_bytes(), shape
             assert baseline['runtime']['weight_page_prefetch_bytes'] == report['runtime']['weight_page_prefetch_bytes']
-            if shape[0] > 32 and report['expected_continuous_compute']:
+            improved_partial = 1 < shape[0] < 32 and shape[2] > 32
+            if improved_partial or (shape[0] > 32 and report['expected_continuous_compute']):
                 assert report['cold_cycles_through_compute'] < baseline['cold_cycles_through_compute'], shape
             else:
                 assert report['runtime']['cycles'] == baseline['runtime']['cycles'], shape
@@ -189,17 +193,21 @@ def main():
     disabled_args = argparse.Namespace(**vars(args))
     disabled_args.target_config = disabled_config
     disabled_args.output_dir = args.output_dir.resolve() / 'overlap_disabled'
-    disabled_out, disabled = execute(disabled_args, (64, 128, 128), compiler,
-        'current', expected_continuous=False, overlap_disabled=True)
-    completed.append((disabled_out, disabled))
-    enabled_output = args.output_dir.resolve() / 'm64_n128_k128' / 'current' / 'actual.0.bin'
-    disabled_check = dict(target_weight_activation_overlap_enabled=False, current=disabled)
-    if not args.only_overlap_disabled and '64x128x128' in args.shapes.split(','):
-        assert enabled_output.read_bytes() == (disabled_out / 'actual.0.bin').read_bytes()
-        disabled_check['output_bit_identical_to_continuous'] = True
-    checks.append(disabled_check)
-    print(json.dumps(dict(shape=(64, 128, 128), overlap_disabled=True,
-        nrmse=disabled['nrmse'], runtime_cycles=disabled['runtime']['cycles'])))
+    for m, n, k in [(64, 128, 128), (17, 128, 96)]:
+        shape = (m, n, k)
+        disabled_out, disabled = execute(disabled_args, shape, compiler,
+            'current', expected_continuous=False, overlap_disabled=True)
+        completed.append((disabled_out, disabled))
+        disabled_check = dict(target_weight_activation_overlap_enabled=False, current=disabled)
+        if not args.only_overlap_disabled and f'{m}x{n}x{k}' in args.shapes.split(','):
+            enabled_output = args.output_dir.resolve() / f'm{m}_n{n}_k{k}' / 'current' / 'actual.0.bin'
+            assert enabled_output.read_bytes() == (disabled_out / 'actual.0.bin').read_bytes()
+            disabled_check['output_bit_identical_to_enabled'] = True
+            if m >= 32:
+                disabled_check['output_bit_identical_to_continuous'] = True
+        checks.append(disabled_check)
+        print(json.dumps(dict(shape=shape, overlap_disabled=True,
+            nrmse=disabled['nrmse'], runtime_cycles=disabled['runtime']['cycles'])))
     for directory, report in completed:
         report['status'] = 'passed'
         (directory / 'summary.json').write_text(json.dumps(report, indent=2))

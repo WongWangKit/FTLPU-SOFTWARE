@@ -2,6 +2,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
+#include "ftlpu/compiler/Target/vector_permute_verifier.hpp"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
@@ -1013,7 +1014,7 @@ LogicalResult MxmIssueOp::verify()
         static_cast<int64_t>(getRepeatCount()), waveCount, groupCount};
     const bool columnLoad = getWeightLoadMode().value_or("block") == "vector";
     const auto weightColumnBounds = affine_3d_bounds(
-        columnLoad ? getWeightColumn() * 8 + getWeightInnerColumn().value_or(0)
+        columnLoad ? getWeightColumn() * target.throughput().lanes_per_tile + getWeightInnerColumn().value_or(0)
                    : getWeightColumn(), counts,
         {repeatColumnStride, waveColumnStride, groupColumnStride});
     if (!weightColumnBounds || weightColumnBounds->first < 0
@@ -1204,11 +1205,12 @@ LogicalResult SxmOp::verify()
         return emitOpError("opcode must be transpose or permute");
     if (getOutputRow()
         && (*getOutputRow() < 0
-            || *getOutputRow() > 15))
+            || *getOutputRow() == target.throughput().lanes_per_tile
+            || *getOutputRow() >= 2 * target.throughput().lanes_per_tile))
         return emitOpError("output_row must be in the physical lane range");
-      if (getInputRow()
+      if (!getSourceStreams().empty() && getInputRow()
           && (*getInputRow() < 0
-              || (*getInputRow() >= target.throughput().lanes_per_tile && *getInputRow() != 9)))
+              || (*getInputRow() >= target.throughput().lanes_per_tile && *getInputRow() != target.throughput().lanes_per_tile + 1)))
           return emitOpError("input_row must be in the physical lane range");
       if (getOutputTile()
           && (*getOutputTile() < 0
@@ -1219,6 +1221,13 @@ LogicalResult SxmOp::verify()
     const bool wideTranspose = getOpcode() == "transpose"
         && !getInputRow() && !getOutputRow() && !getOutputTile()
         && getSourceStreams().size() == 2 && getDestinationStreams().size() == 2;
+    if (getOpcode() == "permute" && getSourceStreams().size() <= 1 && getDestinationStreams().size() == 1) {
+        if (getWaveCount().value_or(1) > 1 &&
+            getWaveInterval().value_or(1) - repeatSpan < target.throughput().tile_rows)
+            return emitOpError("vector permute waves overlap the capture stage");
+        return verifyVectorPermute(*this, target.throughput().tile_rows * target.throughput().lanes_per_tile,
+            target.throughput().tile_rows, target.streams().encoded_streams);
+    }
     const int64_t destinationWidth = wideTranspose ? 2 : physicalWidth;
     const int64_t sourceWidth = (wideTranspose || getInputRow()) ? 2 : physicalWidth;
     const int64_t mapWidth = target.throughput().tile_rows

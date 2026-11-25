@@ -44,7 +44,7 @@ try {
 
     auto permute = SxmInstruction::Permute(
         streamRange(16, 16), streamRange(32, 16),
-        Permute320::identity_map());
+        SxmInstruction::identity_map());
     permute.output_row = 5;
     permute.output_tile = 2;
     icu_program.emit_sxm_permute(12, Hemisphere::East, permute);

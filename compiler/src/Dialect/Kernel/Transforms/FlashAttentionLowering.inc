@@ -50,6 +50,7 @@ Tensor flashTimeOp(const std::string &name, const Tensor &x, const std::string &
       (rhs?", ftlpu.vector_independent_ports = true":"")+"} { %r = ftlpu.kernel.vector_alu %x, "+
       (rhs?"%y":"%x")+" {kind = \""+kind+"\", use_immediate = "+(rhs?"false":"true")+
       ", immediate = "+literal+", reduce = "+(reduction?"true":"false")+reduceAttrs+
+      (reduction && x.dtype=="f32"?", ftlpu.vector_require_fp32":"")+
       "} : ("+xt+", "+rt+") -> "+ot+" return %r : "+ot+" } }";
   return add(name,source,rhs?std::vector<Tensor>{x,*rhs}:std::vector<Tensor>{x},{out})[0];
 }
@@ -101,6 +102,23 @@ Tensor flashRowCoefficients(const std::string &name, Tensor x, I live, I tile,
 Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     const Tensor &k, const Tensor &v, const Tensor &out,
     float scale, bool causal, I position, mlir::DenseF32ArrayAttr sinks={}) {
+  // Keep the public row-major tensor interface at ingress. Otherwise repeated
+  // MXM operand views turn one external Q/KV tensor into many pre-transposed
+  // fixture bindings, which cannot be filled by runtime-selected DDR rows.
+  // All slicing/transposes below are then ordinary compiler-owned transports.
+  if(q.external() || k.external() || v.external()) {
+    const auto retain=[&](Tensor x,const std::string& role) {
+      if(!x.external())return x;
+      const auto shape=x.shape;
+      x.shape={shape[0]*shape[1],shape[2]*shape[3]};
+      x=join(x,name+role);x.shape=shape;return x;
+    };
+    auto query=retain(q,".query_ingress"),key=retain(k,".key_ingress");
+    const bool same=k.external() && v.external() && k.constant==v.constant &&
+        k.sourceOffset==v.sourceOffset && k.shape==v.shape && k.dtype==v.dtype && k.data==v.data;
+    auto value=same?key:retain(v,".value_ingress");
+    return lowerFlashAttention(name,query,key,value,out,scale,causal,position,sinks);
+  }
   if(nativeFlashTileEligible(q,k,v,position))
     return lowerNativeFlashTile(name,q,k,v,out,scale,causal,position,sinks);
   const I firstNode=nodes.size();
@@ -109,6 +127,11 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
   const I tile=target.throughput().mxm_rows;
   if(tile!=32) throw std::runtime_error("flash attention currently requires a 32-lane MXM target");
   const I groups=batch*kh, queryRows=qt*group;
+  // A shared cache tile serves as the activation for KQ and the weight
+  // operand for PV. Prove identity from tensor references, including order.
+  const bool sameKv=kd>tile && kd==vd && k.shape==v.shape && !k.refs.empty() &&
+      k.refs.size()==v.refs.size() && std::equal(k.refs.begin(),k.refs.end(),v.refs.begin(),
+          [](const Ref &a,const Ref &b){return a.node==b.node && a.output==b.output && a.index==b.index;});
   std::vector<std::vector<Tensor>> grouped(groups);
   for(I pair=0;pair<groups;pair+=2) {
     // Query blocks revisit the same K/V tile. Retain its prepared planar
@@ -117,6 +140,14 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     const bool retainKv=2*((kt+tile-1)/tile)*tile*(kd+vd)/tile <= target.memory().sram_depth_rows;
     std::map<I,ActivationLhsTiles> sharedKeys;
     std::map<I,ActivationRhsTiles> sharedValues;
+    std::map<I,Tensor> sharedKvRows;
+    // The first accumulator is scaled once before adding the second PV.
+    // The fixed VXM writes that scale to the opposite hemisphere. Give the
+    // initial PV the reverse ownership so both addends meet there. Later
+    // scale/add pairs have two crossings and preserve this alignment.
+    // Keep the decision per group pair so shared V tiles have one physical
+    // orientation across all query blocks, including causal prefix blocks.
+    const bool reverseInitialPv=pair+1<groups && kt>tile && (!causal || position+qt>tile);
     for(I qr=0;qr<queryRows;qr+=tile) {
       const I live=std::min<I>(tile,queryRows-qr);
       V qi;
@@ -159,7 +190,19 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         // K Q^T has the same dot products and reduction order as Q K^T.
         // Each packed word is already one key across 32 query rows.
         Tensor scoreType;scoreType.shape={2,tile,tile};scoreType.dtype="bf16";
-        auto dots=lowerActivationBatchMatmul(prefix+".kqt",view(k,ki,{2,tile,kd}),
+        auto keyTile=view(k,ki,{2,tile,kd});
+        auto valueTile=view(v,vi,{2,tile,vd});
+        if(sameKv && retainKv && keys>1) {
+          auto it=sharedKvRows.find(first);
+          if(it==sharedKvRows.end()) {
+            keyTile.shape={2*tile,kd};
+            auto physical=join(keyTile,prefix+".kv_rows",true);
+            physical.shape={2,tile,kd};
+            it=sharedKvRows.emplace(first,std::move(physical)).first;
+          }
+          keyTile=valueTile=it->second;
+        }
+        auto dots=lowerActivationBatchMatmul(prefix+".kqt",keyTile,
             query,scoreType,true,retainKv?&sharedKeys[first]:nullptr,&sharedQuery,true);
         V timeOrder;
         for(I t=0;t<keys;++t)for(I side=0;side<2;++side)for(I r=0;r<tile;++r) {
@@ -216,7 +259,8 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
             pt.push_back(key*2*tile+s*tile+row);
           Tensor productType;productType.shape={2,live,vd};productType.dtype="f32";
           product=lowerTimeMajorProbabilityValue(prefix+".pv",view(packed,pt,{2,tile,tile}),
-              view(v,vi,{2,tile,vd}),live,productType,retainKv?&sharedValues[first]:nullptr);
+              valueTile,live,productType,retainKv?&sharedValues[first]:nullptr,
+              reverseInitialPv && first==0);
           product.shape={2*live,vd};
         }
         if(first) {

@@ -1006,12 +1006,46 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       hw::kPhysicalVectorBytes;
   const std::size_t lanesPerHemisphere =
       effectiveBandwidth < vectorDemand ? 1 : laneCount;
+  // An issued MEM read cannot stall its SR vector. Reserve enough receive
+  // space for the whole diagnostic burst, including at high DDR rates where
+  // several TX lanes compete for write credits. Each batch drains before
+  // the next one is submitted.
+  if (compiledReads.empty()) {
+    std::vector<PackedWeightSegment> bursts;
+    for (const auto &segment : image.segments) {
+      for (std::uint32_t offset = 0; offset < segment.vector_count;) {
+        auto burst = segment;
+        burst.base_row += offset;
+        burst.byte_offset += std::uint64_t(offset) * hw::kPhysicalVectorBytes;
+        burst.vector_count = std::min<std::uint32_t>(
+            segment.vector_count - offset,
+            c2c_system_->dma(static_cast<Hemisphere>(segment.hemisphere)).fifo_depth_vectors());
+        bursts.push_back(burst);
+        offset += burst.vector_count;
+      }
+    }
+    image.segments = std::move(bursts);
+  }
   std::array<std::vector<std::size_t>, hw::kHemispheres> byHemisphere;
+  std::vector<std::size_t> queueRound(image.segments.size());
+  std::unordered_map<std::size_t, std::size_t> nextRound;
   for (std::size_t index = 0; index < image.segments.size(); ++index) {
-    const auto side = static_cast<std::size_t>(image.segments[index].hemisphere);
+    const auto& segment = image.segments[index];
+    const auto side = static_cast<std::size_t>(segment.hemisphere);
     if (side >= hardware.hemispheres)
       throw std::logic_error("packed C2C output has an invalid hemisphere");
     byHemisphere[side].push_back(index);
+    const auto queue = InstructionControlUnit::mem_queue(
+        static_cast<Hemisphere>(side), segment.slice, segmentBank(segment));
+    queueRound[index] = nextRound[queue]++;
+  }
+  if (compiledReads.empty() && lanesPerHemisphere > 1) {
+    // Interleave independent bank queues while preserving the order of
+    // each queue. byte_offset retains the logical unpacking order.
+    for (auto& indices : byHemisphere)
+      std::stable_sort(indices.begin(), indices.end(), [&](auto a, auto b) {
+        return queueRound[a] < queueRound[b];
+      });
   }
   std::array<std::size_t, hw::kHemispheres> cursor{};
   std::size_t transferredVectors = 0;
@@ -1036,6 +1070,11 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
            ++lane, ++cursor[side]) {
         const std::size_t imageIndex = byHemisphere[side][cursor[side]];
         const PackedWeightSegment &segment = image.segments[imageIndex];
+        // A MEM ICU can service only one synchronized read at a time.
+        // A TX lane must not send its notifications ahead of that read.
+        if (lane && queueRound[imageIndex] != queueRound[batch.back().image_index]
+            && compiledReads.empty())
+          break;
         const std::uint64_t ddrAddress = executable_ddr4_address_;
         executable_ddr4_address_ +=
             static_cast<std::uint64_t>(segment.vector_count) *
@@ -1218,7 +1257,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
 }
 
 std::size_t ModelSession::wait_for_standalone_weight_page(
-    std::size_t maxCycles) {
+    std::size_t maxCycles, bool traceIndices) {
   if (!execution_trace_enabled_ && !mem_execution_trace_enabled_) {
     const std::size_t beginCycle = c2c_system_->cycle();
     weight_pager_->wait(maxCycles);
@@ -1230,11 +1269,26 @@ std::size_t ModelSession::wait_for_standalone_weight_page(
       execution_trace_has_segment_);
   execution_trace_has_segment_ = true;
   std::size_t elapsed = 0;
+  const bool observe=traceIndices && execution_trace_enabled_;
+  for(auto side:{Hemisphere::East,Hemisphere::West})
+    if(observe)c2c_system_->dma(side).enable_cycle_trace();
   while (elapsed < maxCycles && !weight_pager_->ready()) {
     weight_pager_->tick();
     runtime_.sample_external_execution_trace_cycle(elapsed);
+    if(observe)for(auto side:{Hemisphere::East,Hemisphere::West})
+      for(const auto& event:c2c_system_->dma(side).last_cycle_trace()) {
+        if(!event.instruction.row_index.row_limit)continue;
+        const std::string_view stage(event.stage);
+        if(stage!="row_index_resolved" && stage!="ddr_read_request")continue;
+        runtime_.record_execution_trace_interval(elapsed,elapsed+1,
+            stage=="row_index_resolved" ? "C2C.IndexResolved" : "C2C.IndexedKVRead",
+            "index_ddr="+std::to_string(event.instruction.row_index.address)+
+            " address="+std::to_string(event.address));
+      }
     ++elapsed;
   }
+  for(auto side:{Hemisphere::East,Hemisphere::West})
+    if(observe)c2c_system_->dma(side).enable_cycle_trace(false);
   if (!weight_pager_->ready())
     throw std::runtime_error("C2C weight-page prefetch timed out");
   execution_trace_cycle_cursor_ += static_cast<std::int64_t>(elapsed);
@@ -2177,6 +2231,7 @@ void ModelSession::load(ModelPackage package) {
   package_ = std::move(package);
   values_.clear();
   host_input_overrides_.clear();
+  table_inputs_.clear();
   device_values_.clear();
   state_backing_.clear();
   prefetched_inputs_.clear();
@@ -2325,6 +2380,7 @@ void ModelSession::set_input(std::string name,
     throw std::invalid_argument(
         "FTLPU model input is not declared as external");
   host_input_overrides_.insert(name);
+  table_inputs_.erase(name);
   prefetched_inputs_.erase(name);
   values_[std::move(name)] =
       std::vector<std::uint8_t>(data.begin(), data.end());
@@ -2407,6 +2463,10 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
         throw std::logic_error("prefetched input does not match its consumer placement: " + input.value);
       prefetched_inputs_.erase(ready);
       ++stats_.prefetched_input_hits;
+      continue;
+    }
+    if (const auto table = table_inputs_.find(input.value); table != table_inputs_.end()) {
+      upload_table_input(destinationBinding, table->second, program.hardware);
       continue;
     }
     if (input.transfer == SessionTransferKind::Resident ||

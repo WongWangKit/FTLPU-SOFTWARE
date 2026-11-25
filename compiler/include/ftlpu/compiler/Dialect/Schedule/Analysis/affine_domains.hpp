@@ -761,7 +761,7 @@ inline void validate_mxm_load_domain(
             throw std::out_of_range(
                 "MXM load domain weight column underflows");
         MxmControlInstruction::check_column(static_cast<std::size_t>(column)
-            / (instruction.opcode == MxmLoadDomainOperation::LoadColumn ? 8 : 1));
+            / (instruction.opcode == MxmLoadDomainOperation::LoadColumn ? hw::kLanesPerTile : 1));
         static_cast<void>(mxm_domain_buffer(
             instruction.weight_buffer_base,
             instruction.weight_buffer_mode,
@@ -769,8 +769,8 @@ inline void validate_mxm_load_domain(
     }
     if (instruction.opcode == MxmLoadDomainOperation::LoadColumn) {
         static_cast<void>(MxmControlInstruction::IWColumn(
-            instruction.weight_buffer_base, instruction.weight_column_base / 8,
-            instruction.weight_column_base % 8, instruction.weight_input_mode,
+            instruction.weight_buffer_base, instruction.weight_column_base / hw::kLanesPerTile,
+            instruction.weight_column_base % hw::kLanesPerTile, instruction.weight_input_mode,
             instruction.weight_stream_base));
         return;
     }
@@ -807,8 +807,8 @@ inline MxmControlInstruction mxm_load_domain_instruction(
         return MxmControlInstruction::IWColumn(
             mxm_domain_buffer(instruction.weight_buffer_base,
                 instruction.weight_buffer_mode, coordinate),
-            static_cast<std::size_t>(column) / 8,
-            static_cast<std::size_t>(column) % 8,
+            static_cast<std::size_t>(column) / hw::kLanesPerTile,
+            static_cast<std::size_t>(column) % hw::kLanesPerTile,
             instruction.weight_input_mode, instruction.weight_stream_base);
     return MxmControlInstruction::IW(
         mxm_domain_buffer(instruction.weight_buffer_base,

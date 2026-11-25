@@ -5,6 +5,7 @@
 #include "ftlpu/software/runtime/model_package.hpp"
 #include "ftlpu/software/runtime/session_memory_planner.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
+#include "ftlpu/software/runtime/row_table_input.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,8 @@
 namespace ftlpu::software::runtime {
 
 struct ModelSessionStats {
+    std::size_t table_input_rows{0}, table_input_cycles{0}, table_input_physical_bytes{0};
+    std::size_t table_address_plan_us{0};
     std::size_t resident_uploads{0};
     std::size_t resident_upload_bytes{0};
     std::size_t state_initializations{0};
@@ -71,6 +74,9 @@ public:
     void load(ModelPackage package);
     void load_file(const std::filesystem::path& path);
     void set_input(std::string name, std::span<const std::uint8_t> data);
+    // Execute a linked MEM_READ_SYNC/TX/DMA store and wait for committed DDR writes.
+    std::size_t run_ddr_store(const BinaryProgram& program);
+    void set_table_input(std::string name, RowTableInput table);
     void run(std::size_t drain_cycles = 64);
     void run_invocation(std::size_t index, std::size_t drain_cycles = 64);
     void enable_execution_trace(bool enabled = true) noexcept;
@@ -143,7 +149,7 @@ private:
     void release_due_executable_weight_pages();
     void observe_executable_weight_page_tick();
     void record_weight_page_trace(ExecutableWeightTransfer& transfer);
-    std::size_t wait_for_standalone_weight_page(std::size_t max_cycles);
+    std::size_t wait_for_standalone_weight_page(std::size_t max_cycles, bool trace_indices=false);
     std::vector<ExecutableWeightTransfer> build_executable_weight_pages(
         const BinaryProgram& program, const ModelInvocation& invocation);
     void prepare_executable_weight_pages(
@@ -162,6 +168,8 @@ private:
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,
         std::string trace_resource, std::string trace_detail);
+    void upload_table_input(const BinaryBinding&, const RowTableInput&,
+                            const ExecutableHardwareConfig&);
     std::vector<std::uint8_t> download_binding_through_c2c(
         const BinaryBinding& binding,
         const ExecutableHardwareConfig& hardware,
@@ -201,6 +209,7 @@ private:
     bool completed_invocation_{false};
     std::unordered_map<std::string, std::vector<std::uint8_t>> values_{};
     std::unordered_set<std::string> host_input_overrides_{};
+    std::unordered_map<std::string, RowTableInput> table_inputs_{};
     std::unordered_map<std::string, DeviceValue> device_values_{};
     std::unordered_map<std::string, DeviceValue> prefetched_inputs_{};
     std::optional<std::size_t> prefetched_input_consumer_{};

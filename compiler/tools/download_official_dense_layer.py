@@ -20,7 +20,10 @@ OFFICIAL_REPOS = {
 }
 # Kept separate so the dense acceptance suite does not accidentally include
 # the different Gated DeltaNet execution backend.
-EXTRA_OFFICIAL_REPOS = {'qwen3_5_0_8b': 'Qwen/Qwen3.5-0.8B'}
+EXTRA_OFFICIAL_REPOS = {
+    'qwen3_5_0_8b': 'Qwen/Qwen3.5-0.8B',
+    'wan2_2_ti2v_5b': 'Wan-AI/Wan2.2-TI2V-5B',
+}
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -29,7 +32,7 @@ def sha256(path):
             digest.update(block)
     return digest.hexdigest()
 
-def download(model, output, revision='main', layer=0, embedding_rows=32, headers_only=False):
+def download(model, output, revision='main', layer=0, embedding_rows=32, headers_only=False, wan_boundaries=False):
     import requests
     repo = (OFFICIAL_REPOS | EXTRA_OFFICIAL_REPOS)[model]
     session = requests.Session()
@@ -42,7 +45,13 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
     session.headers['Accept-Encoding'] = 'identity'
     def get(url, **kwargs):
         for attempt in range(3):
-            response = session.get(url, timeout=(20, 180), **kwargs)
+            try:
+                response = session.get(url, timeout=(20, 60), **kwargs)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 2:
+                    raise
+                time.sleep(1 + attempt)
+                continue
             if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(1 + attempt)
                 continue
@@ -64,6 +73,12 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
     if config.get('model_type') == 'chatglm':
         prefix = f'transformer.encoder.layers.{layer}'
         embedding = 'transformer.embedding.word_embeddings.weight'
+    is_wan = model == 'wan2_2_ti2v_5b'
+    if is_wan:
+        if config.get('model_type') != 'ti2v' or not 0 <= layer < config['num_layers']:
+            raise ValueError('expected a valid Wan TI2V block')
+        prefix = f'blocks.{layer}'
+        embedding = None
     files = {f['rfilename'] for f in info['siblings']}
     output.mkdir(parents=True, exist_ok=True)
     (output / 'config.json').write_bytes(config_bytes)
@@ -82,8 +97,9 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
                 raise ValueError('unexpected safetensors header length')
             layouts[filename] = (size + 8, json.loads(read_range(filename, 8, size + 7)))
         return layouts[filename]
-    if 'model.safetensors.index.json' in files:
-        index_bytes = get(root + 'model.safetensors.index.json').content
+    index_name = 'diffusion_pytorch_model.safetensors.index.json' if is_wan else 'model.safetensors.index.json'
+    if index_name in files:
+        index_bytes = get(root + index_name).content
         (output / 'upstream.index.json').write_bytes(index_bytes)
         weight_map = json.loads(index_bytes)['weight_map']
     elif 'model.safetensors' in files:
@@ -92,13 +108,24 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
     else:
         raise ValueError(f'{repo}: no supported original HF safetensors file')
     names = sorted(n for n in weight_map if n.startswith(prefix + '.') or n == embedding)
-    if embedding not in names or len(names) < 2:
+    if wan_boundaries:
+        if not is_wan:
+            raise ValueError('--wan-boundaries requires Wan TI2V')
+        names = ['head.modulation'] + [module + '.' + param
+            for module in ('head.head', 'patch_embedding', 'text_embedding.0', 'text_embedding.2',
+                           'time_embedding.0', 'time_embedding.2', 'time_projection.1')
+            for param in ('bias', 'weight')]
+    if (embedding and embedding not in names) or len(names) < 2:
         raise ValueError(f'{repo}: missing requested layer or embedding')
     provenance = dict(repo=repo, revision=revision, layer=layer, layer_prefix=prefix,
         source='official_publisher_huggingface_repository',
         config_sha256=hashlib.sha256(config_bytes).hexdigest(),
-        embedding_token_ids=list(range(embedding_rows)), tensors={})
+        embedding_token_ids=list(range(embedding_rows)) if embedding else [], tensors={})
     cache = output / '.tensor_cache'
+    if wan_boundaries:
+        provenance.pop('layer')
+        provenance.pop('layer_prefix')
+        provenance['scope'] = 'DiT input embeddings and output head'
     cache.mkdir(exist_ok=True)
     payloads = []
     subset = {}
@@ -159,8 +186,9 @@ def main():
     p.add_argument('--layer', type=int, default=0)
     p.add_argument('--embedding-rows', type=int, default=32)
     p.add_argument('--headers-only', action='store_true')
+    p.add_argument('--wan-boundaries', action='store_true')
     a = p.parse_args()
-    download(a.model, a.output_dir, a.revision, a.layer, a.embedding_rows, a.headers_only)
+    download(a.model, a.output_dir, a.revision, a.layer, a.embedding_rows, a.headers_only, a.wan_boundaries)
 
 if __name__ == '__main__':
     main()

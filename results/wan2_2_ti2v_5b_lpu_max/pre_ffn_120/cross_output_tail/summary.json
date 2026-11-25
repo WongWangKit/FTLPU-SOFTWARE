@@ -1,0 +1,76 @@
+{
+  "scope": "supplied attention context, residual and channel modulation -> output projection, residual, LayerNorm",
+  "attention": "cross",
+  "endpoint": "ffn_input",
+  "shape": [
+    120,
+    3072
+  ],
+  "persistent_state": [],
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "status": "passed",
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 66267,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 5086,
+    "weight_page_prefetches": 3,
+    "weight_page_prefetch_bytes": 10240000,
+    "execution_epochs": 4,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "input_cycles": 19670,
+    "invocation_cycles": 71353,
+    "diagnostic_readback_cycles": 37036,
+    "total_cycles_including_readback": 128059
+  },
+  "checks": {
+    "cross_attn": {
+      "hardware_order_w8": {
+        "relative_l2": 0.0,
+        "max_abs": 0.0,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 2.283538196934387e-05,
+        "max_abs": 0.00390625,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "fp32_relative_l2": 0.04823996126651764
+    },
+    "cross_residual": {
+      "hardware_order_w8": {
+        "relative_l2": 0.0,
+        "max_abs": 0.0,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 3.2936482057266403e-06,
+        "max_abs": 0.00390625,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "fp32_relative_l2": 0.020643148571252823
+    },
+    "ffn_input": {
+      "hardware_order_w8": {
+        "relative_l2": 1.9341077006629348e-07,
+        "max_abs": 1.52587890625e-05,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 3.565065071597928e-06,
+        "max_abs": 0.0029975175857543945,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "fp32_relative_l2": 0.01624355837702751
+    }
+  }
+}

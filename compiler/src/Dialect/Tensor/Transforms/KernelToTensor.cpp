@@ -453,6 +453,16 @@ public:
                     attention_operations.contains(use.getOwner());
             }
             if (fixed_w8a16_operand) continue;
+            // A native W8A16 projection supplies its own planar input and
+            // striped weight bindings. A generic single-slice reservation
+            // here rejects operands that fit their actual placement.
+            if (llvm::all_of(argument.getUses(), [](mlir::OpOperand &use) {
+                    auto matmul = llvm::dyn_cast<kernel::MatmulOp>(use.getOwner());
+                    return matmul && matmul.getLhs().getType().getElementType().isBF16()
+                        && matmul.getRhs().getType().getElementType().isInteger(8)
+                        && (matmul.getResult().getType().getElementType().isBF16()
+                            || matmul.getResult().getType().getElementType().isF32());
+                })) continue;
             // VectorAlu operands are assigned by planVectorAluMemory. The
             // generic activation allocator would reserve their scalar-sized
             // storage before the packed vector layout is even selected.

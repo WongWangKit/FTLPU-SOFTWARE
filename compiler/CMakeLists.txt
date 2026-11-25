@@ -225,6 +225,12 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/BlockFp8ActivationLowering.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/MhcGraphLowering.inc")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/CsaCompressorGraphLowering.inc")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/IndexerGraphLowering.inc")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashTileLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryPlanarSchedule.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryTilePipeline.inc")
 set_property(SOURCE src/Dialect/Schedule/Analysis/AttentionMemoryLayout.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Analysis/FlashTileMemory.inc")
@@ -236,6 +242,10 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SiluMultiplyEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScaledMatvecEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerSolveEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerMxmEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/WeightedGramEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/HeadWeightedProductEmitter.hpp")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarAccessPlanning.inc")
+set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarAccessEmitter.hpp")
 file(GLOB_RECURSE FTLPU_CMODEL_COMPILER_HEADERS CONFIGURE_DEPENDS
     "${FTLPU_CMODEL_DIR}/include/ftlpu/*.hpp")
 set(FTLPU_CMODEL_COMPILER_CONSUMER_SOURCES
@@ -279,6 +289,8 @@ add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
+add_executable(ftlpu_link_attention_ingress tools/ftlpu_link_attention_ingress.cpp)
+target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
 add_executable(ftlpu_graph_compile tools/ftlpu_graph_compile.cpp)
@@ -681,6 +693,9 @@ if(Python3_Interpreter_FOUND)
             --tool $<TARGET_FILE:ftlpu_opt>
             --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/generic_w8a16_bf16_ffn_32x64x128x64)
+    add_test(NAME lpu_target_bandwidth_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/target_bandwidth_test.py
+                $<TARGET_FILE:ftlpu_opt>)
     add_test(
         NAME lpu_target_configuration_lowering_test
         COMMAND
@@ -1194,6 +1209,7 @@ if(Python3_Interpreter_FOUND)
         set_tests_properties(packed_scalar_broadcast_runtime_test PROPERTIES TIMEOUT 300)
         foreach(decode_test
             activation_batch_matmul_test
+            graph_schedule_overlap_test
             activation_state_matmul_test
             distributed_state_matmul_test
             linear_projection_multitile_runtime_test

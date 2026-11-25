@@ -1,7 +1,9 @@
 """Real raw-macro online-softmax attention with tail tiles and GQA isolation."""
 import argparse
 import json
+from itertools import islice
 from pathlib import Path
+import sys
 import numpy as np
 from activation_batch_matmul_test import LogicalGraph, bf16, compile_graph, run
 from attention_graph import flash_attention
@@ -87,6 +89,24 @@ def main():
         assert np.array_equal(actual,np.broadcast_to(values,actual.shape))
     record=dict(status='passed',case=a.case,relative_l2=relative,shape=dict(batch=batch,q=qt,kv=kt,qh=qh,kh=kh,d=dim,dv=dv),
         precision='BF16 Q/K/V, QK score, scaled score and P; FP32 matmul accumulation and online m/l/U',icu_encoding='raw-macro')
+    if a.case=='wide_reduction':
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
+        from analyze_runtime_pipeline import trace_series
+        plan=json.loads((folder/'graph_plan.json').read_text())
+        scores=[node for node in plan['nodes'] if '.kqt.batch' in node['name'] and 'access_plans' in node]
+        assert scores and all(any(x['decision']=='direct_mxm_weight_columns' for x in node['access_plans'])
+                              for node in scores), 'Q tiles must supply IW directly'
+        # The first GEMM is KQ. Check the executed K32 waves on both sides,
+        # including holes hidden inside a compressed viewer record.
+        tracks=trace_series(folder/'runtime.pipeline.csv')
+        target=json.loads(a.target_config.read_text())
+        period=max(32,target.get('throughput',{}).get('mxm0_accumulator_latency',32))
+        for side in ('E','W'):
+            spans=tracks[f'MXM.{side}0.Compute']
+            cycles=list(islice((c for lo,hi in spans for c in range(lo,hi)),dim))
+            expected_cycles=[spans[0][0]+i//32*period+i%32 for i in range(dim)]
+            assert cycles==expected_cycles, f'{side} has gaps between K32 waves'
+        record['score_k32_launch_interval']=period
     if a.case=='prefill_streaming':
         plan=json.loads((folder/'graph_plan.json').read_text())
         def count_fused(value):

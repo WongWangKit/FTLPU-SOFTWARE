@@ -1,0 +1,36 @@
+{
+  "status": "passed",
+  "scope": "isolated FP32 LayerNorm with supplied channel gain and shift",
+  "input": "cross_residual",
+  "endpoint": "ffn_input",
+  "shape": [
+    120,
+    3072
+  ],
+  "persistent_state": [],
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "relative_l2_limit": 0.001,
+  "runtime": {
+    "cycles": 32009,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "input_cycles": 23367,
+    "invocation_cycles": 32009,
+    "diagnostic_readback_cycles": 20100,
+    "total_cycles_including_readback": 75476
+  },
+  "same_precision": {
+    "relative_l2": 1.935544560183189e-07,
+    "max_abs": 1.52587890625e-05,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "fp32_relative_l2": 0.01624356210231781
+}

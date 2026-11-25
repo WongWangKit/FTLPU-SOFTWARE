@@ -117,7 +117,7 @@ void planProjectionConvOverlap(Planner &planner, std::vector<Tensor> &finals) {
   V remap(count);
   for(I i=0;i<count;++i)remap[order[i]]=i;
   auto remapTensor=[&](Tensor &tensor) {
-    for(auto &ref:tensor.refs)ref.node=remap.at(ref.node);
+    tensor.refs.remapNodes([&](I node){return remap.at(node);});
   };
   std::vector<Node> reordered;
   reordered.reserve(count);

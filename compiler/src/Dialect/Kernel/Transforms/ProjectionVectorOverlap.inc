@@ -1,3 +1,61 @@
+// Move only closed, page-local activations. Keep their ordinary lowering,
+// SRAM liveness and weight rendezvous; physical placement proves the overlap.
+void orderProjectionActivations(Planner &planner,std::vector<Tensor> &finals) {
+  auto &nodes=planner.nodes;
+  const I count=nodes.size();
+  std::map<I,V> after,before;
+  std::set<I> moved;
+  for(I bias=0;bias<count;++bias) {
+    const auto &b=nodes[bias];
+    if(!b.projectionBias || b.inputs[0].refs.empty())continue;
+    const auto &refs=b.inputs[0].refs;
+    const I page=refs.front().node,next=page+1;
+    if(next>=bias || nodes[page].projectionPageFamily<0 ||
+       nodes[next].projectionPageFamily!=nodes[page].projectionPageFamily ||
+       !llvm::all_of(refs,[&](const Ref &r){return r.node==page;}))continue;
+    V joins,consumers;
+    for(I i=bias+1;i<count;++i)if(nodes[i].activationBias==bias)
+      (nodes[i].module?consumers:joins).push_back(i);
+    if(consumers.empty())continue;
+    const I table=b.inputs[1].refs.front().node;
+    if(nodes[table].module || nodes[table].inputs.size()!=1 || !nodes[table].inputs[0].external())continue;
+    if(table>page && moved.insert(table).second)before[page].push_back(table);
+    after[page].push_back(bias);moved.insert(bias);
+    for(I j:joins){after[page].push_back(j);moved.insert(j);}
+    auto &work=after[next];
+    work.insert(work.begin(),consumers.begin(),consumers.end());
+    for(I j:consumers){moved.insert(j);nodes[j].activationWindow=next;}
+    nodes[next].opensActivationWindow=true;
+    auto task=*nodes[next].function.getOps<fc::tensor::ProjectionTaskOp>().begin();
+    mlir::NamedAttrList config(task.getConfig());
+    config.set("activation_page_overlap",mlir::BoolAttr::get(&planner.context,true));
+    task->setAttr("config",config.getDictionary(&planner.context));
+  }
+  if(moved.empty())return;
+  V order,remap(count);
+  for(I i=0;i<count;++i)if(!moved.count(i)){
+    for(I j:before[i])order.push_back(j);
+    order.push_back(i);
+    for(I j:after[i])order.push_back(j);
+  }
+  for(I i=0;i<count;++i)remap.at(order.at(i))=i;
+  const auto fix=[&](Tensor &t){t.refs.remapNodes([&](I i){return remap.at(i);});};
+  std::vector<Node> sorted;sorted.reserve(count);
+  for(I i:order){
+    auto &n=nodes[i];
+    for(auto &t:n.inputs){fix(t);for(const auto &r:t.refs)
+      if(r.node>=remap[i])throw std::runtime_error("projection activation order violates SSA");}
+    for(auto &t:n.outputs)fix(t);
+    if(n.materializedView)fix(*n.materializedView);
+    for(I *id:{&n.activationBias,&n.activationWindow,&n.parallel,&n.pointwiseGroup,
+               &n.projectionPageFamily,&n.projectionSolvePeer,&n.projectionConvGroup})
+      if(*id>=0)*id=remap.at(*id);
+    sorted.push_back(std::move(n));
+  }
+  for(auto &t:finals)fix(t);
+  nodes=std::move(sorted);
+}
+
 // Consume completed projection page i while page i+1 executes. A statistics
 // node owns the complete page's preparation and reductions, so its K staging
 // is shared and no partial consumer is launched before its producer finishes.
@@ -52,7 +110,7 @@ bool planProjectionPageConsumerOverlap(Planner &planner,std::vector<Tensor> &fin
     }
     nodes[consumers.back()].function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&planner.context));
   }
-  const auto remapTensor=[&](Tensor &t){for(auto &r:t.refs)r.node=remap.at(r.node);};
+  const auto remapTensor=[&](Tensor &t){t.refs.remapNodes([&](I node){return remap.at(node);});};
   std::vector<Node> reordered;reordered.reserve(count);
   for(I old:order) {
     auto &n=nodes[old];for(auto &a:n.inputs)remapTensor(a);for(auto &a:n.outputs)remapTensor(a);
@@ -123,7 +181,7 @@ bool planExternalProjectionVectorOverlap(Planner &planner,std::vector<Tensor> &f
     nodes[projection].function->removeAttr("ftlpu.imem_drain_after");
     nodes[moved.back()].function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&planner.context));
   }
-  const auto remapTensor=[&](Tensor &t){for(auto &r:t.refs)r.node=remap.at(r.node);};
+  const auto remapTensor=[&](Tensor &t){t.refs.remapNodes([&](I node){return remap.at(node);});};
   std::vector<Node> reordered;reordered.reserve(count);
   for(I old:order) {
     auto &n=nodes[old];for(auto &a:n.inputs)remapTensor(a);for(auto &a:n.outputs)remapTensor(a);
@@ -144,6 +202,8 @@ void planProjectionVectorOverlap(Planner &planner, std::vector<Tensor> &finals) 
   const bool vectors=enabled && enabled.getValue(),consumers=consumer && consumer.getValue();
   if(!vectors && !consumers)return;
   const auto &target=planner.target;
+  if(consumers && target.streams().streams_per_direction==32 && target.throughput().mxm_rows>32)
+    orderProjectionActivations(planner,finals);
   const auto &hw=target.throughput();
   if(target.memory().hemispheres!=2 || hw.mxms_per_hemisphere!=1 || hw.mxm_rows!=32 ||
      hw.mxm_prefill_weight_streams!=1 || hw.mxm_weight_buffers!=2 ||
@@ -216,7 +276,7 @@ void planProjectionVectorOverlap(Planner &planner, std::vector<Tensor> &finals) 
   config.set("projection_vector_overlap",mlir::BoolAttr::get(&planner.context,true));
   op->setAttr("config",config.getDictionary(&planner.context));
   auto remapTensor=[&](Tensor &tensor) {
-    for(auto &ref:tensor.refs)ref.node=remap.at(ref.node);
+    tensor.refs.remapNodes([&](I node){return remap.at(node);});
   };
   std::vector<Node> reordered;
   reordered.reserve(count);

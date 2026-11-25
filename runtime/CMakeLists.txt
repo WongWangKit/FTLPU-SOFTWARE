@@ -1,3 +1,10 @@
+# Host-side Engram indexing is deliberately independent of CModel arithmetic.
+add_executable(ftlpu_engram_hash examples/engram_hash.cpp)
+target_include_directories(ftlpu_engram_hash PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_executable(engram_hash_test tests/runtime/engram_hash_test.cpp)
+target_include_directories(engram_hash_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME engram_hash_test COMMAND engram_hash_test)
+
 # Isolated native-FU mapping test: intentionally does not depend on the legacy
 # runtime codec while the compiler/runtime VXM ABI is being migrated.
 add_executable(gdn_vector32_solve_test tests/runtime/gdn_vector32_solve_test.cpp)
@@ -53,6 +60,8 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/macro_bitstream.cpp
     src/runtime/model_package.cpp
     src/runtime/model_session.cpp
+    src/runtime/model_session_table_input.cpp
+    src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
     src/runtime/performance.cpp
@@ -125,6 +134,8 @@ add_library(ftlpu_software
     src/runtime/macro_bitstream.cpp
     src/runtime/model_package.cpp
     src/runtime/model_session.cpp
+    src/runtime/model_session_table_input.cpp
+    src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
     src/runtime/performance.cpp
@@ -367,6 +378,8 @@ target_link_libraries(model_session_c2c_io_test PRIVATE ftlpu_software)
 add_test(
     NAME model_session_c2c_io_test
     COMMAND $<TARGET_FILE:model_session_c2c_io_test>)
+add_test(NAME model_session_c2c_high_bandwidth_readback_test
+    COMMAND $<TARGET_FILE:model_session_c2c_io_test> --high-bandwidth)
 
 add_executable(model_session_host_override_test
     tests/runtime/model_session_host_override_test.cpp)
@@ -604,9 +617,19 @@ target_link_libraries(hf_decoder_stack_checkpoint_test
     PRIVATE ftlpu_software)
 
 add_executable(compiled_stage_file_runner tests/runtime/compiled_stage_file_runner.cpp)
+add_executable(model_session_row_table_test tests/runtime/model_session_row_table_test.cpp)
+target_link_libraries(model_session_row_table_test PRIVATE ftlpu_software)
+add_test(NAME model_session_row_table_test COMMAND model_session_row_table_test)
+add_executable(row_table_compiled_binding_test tests/runtime/row_table_compiled_binding_test.cpp)
+target_link_libraries(row_table_compiled_binding_test PRIVATE ftlpu_software)
 target_link_libraries(compiled_stage_file_runner PRIVATE ftlpu_software)
 add_executable(compiled_batch_file_runner tests/runtime/compiled_batch_file_runner.cpp)
 target_link_libraries(compiled_batch_file_runner PRIVATE ftlpu_software)
+add_executable(indexed_attention_file_runner tests/runtime/indexed_attention_file_runner.cpp)
+target_link_libraries(indexed_attention_file_runner PRIVATE ftlpu_software)
+add_executable(indexed_row_addresses_test tests/runtime/indexed_row_addresses_test.cpp)
+target_link_libraries(indexed_row_addresses_test PRIVATE ftlpu_software)
+add_test(NAME indexed_row_addresses_test COMMAND indexed_row_addresses_test)
 add_executable(compiled_program_link_check tests/runtime/compiled_stage_file_runner.cpp)
 target_link_libraries(compiled_program_link_check PRIVATE ftlpu_software)
 target_compile_definitions(compiled_program_link_check PRIVATE FTLPU_FILE_RUNNER_LINK_CHECK=1)
@@ -616,6 +639,8 @@ target_link_libraries(binary_queue_control_test PRIVATE ftlpu_software)
 add_test(NAME binary_queue_control_test COMMAND $<TARGET_FILE:binary_queue_control_test>)
 
 add_executable(routing_runtime_test tests/runtime/routing_runtime_test.cpp)
+add_executable(routing_select_file_runner tests/runtime/routing_select_file_runner.cpp)
+target_link_libraries(routing_select_file_runner PRIVATE ftlpu_software)
 target_link_libraries(routing_runtime_test PRIVATE ftlpu_software)
 add_test(NAME routing_runtime_test COMMAND routing_runtime_test)
 add_executable(moe_ffn_demo examples/moe_ffn_demo.cpp)
@@ -628,3 +653,5 @@ target_link_libraries(ftlpu_moe_run PRIVATE ftlpu_software)
 if(MSVC)
     target_compile_options(ftlpu_moe_run PRIVATE /EHsc)
 endif()
+add_executable(expert_row_io_test tests/runtime/expert_row_io_test.cpp)
+target_link_libraries(expert_row_io_test PRIVATE ftlpu_software)

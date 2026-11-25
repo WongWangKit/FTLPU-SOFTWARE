@@ -11,12 +11,11 @@ from pathlib import Path
 import subprocess
 
 
-def write_graph(directory, width):
+def write_graph(directory, width, tokens=32, stages=3):
     directory.mkdir(parents=True, exist_ok=True)
-    tokens = 32
     count = tokens * width
     constants = []
-    for index in range(4):
+    for index in range(stages + 1):
         path = directory / f"input{index}.bin"
         path.write_bytes(bytes(count * 2) if index == 0 else bytes([index]) * width**2)
         constants.append(dict(shape=[tokens, width] if index == 0 else [width, width],
@@ -29,7 +28,7 @@ def write_graph(directory, width):
     nodes = []
     activation = f"tensor<{tokens}x{width}xbf16>"
     weight = f"tensor<{width}x{width}xi8>"
-    for index in range(3):
+    for index in range(stages):
         source = f'''module {{ func.func @stage(%x: {activation}, %w: {weight}) -> {activation} {{
   %y = "ftlpu.kernel.matmul"(%x, %w) {{m = {tokens} : i64, n = {width} : i64,
     k = {width} : i64, unit = "MXM", rhs_scale = 1.000000e-02 : f32}}
@@ -46,7 +45,7 @@ def write_graph(directory, width):
     # Keep all three outputs live, so placement checks exercise retained values
     # as well as the immediate producer/consumer pair.
     path.write_text(json.dumps(dict(format="ftlpu.logical-kernel-graph.v1",
-        constants=constants, nodes=nodes, outputs=[result(i) for i in range(3)])), encoding="utf-8")
+        constants=constants, nodes=nodes, outputs=[result(i) for i in range(stages)])), encoding="utf-8")
     return path
 
 
@@ -148,7 +147,7 @@ def validate_plan(plan, depth, bank_count, ping_pong, expected_pages=3):
         assert placement["release_before_node"] <= placement["consumer_node"], placement
         if ping_pong and placement["bank"] in prior_by_bank:
             assert placement["release_before_node"] > prior_by_bank[placement["bank"]], placement
-        prior_by_bank[placement["bank"]] = placement["consumer_node"]
+        prior_by_bank[placement["bank"]] = placement["last_consumer_node"]
     if ping_pong:
         assert 0 < plan["weight_slot_rows"] <= depth // 2, plan
         assert 0 <= plan["weight_slot_base_row"] <= depth - plan["weight_slot_rows"], plan
@@ -196,6 +195,8 @@ def main():
         ("smaller_sram", "", 128, depth // 2, True, 3),
         ("larger_pages", "", 256, depth, True, 3),
         ("bounded_slot", "ftlpu.weight_page_rows = 64 : i64, ", 256, depth, True, 6),
+        ("row_tiles_share_pages", "ftlpu.weight_page_rows = 192 : i64, ", 512, depth, True, 3),
+        ("fast_ddr_keeps_row_order", "ftlpu.weight_page_rows = 192 : i64, ", 512, depth, True, 9),
         ("no_weights", "ftlpu.vector_bf16_spill = true, ", 128, depth, False, 0),
         ("resident_conv", "ftlpu.vector_bf16_spill = true, ftlpu.sxm_wide = true, ",
          128, depth, False, 0),
@@ -217,8 +218,14 @@ def main():
             continue
         directory = out / name
         graph_writer = {"no_weights": write_vector_graph, "resident_conv": write_conv_graph}.get(name, write_graph)
-        logical = graph_writer(directory / "logical", width)
+        if name in ("row_tiles_share_pages", "fast_ddr_keeps_row_order"):
+            logical = write_graph(directory / "logical", width, tokens=65, stages=1)
+        else:
+            logical = graph_writer(directory / "logical", width)
         target = copy.deepcopy(config)
+        if name == "fast_ddr_keeps_row_order":
+            target["external_memory"].pop("ddr_effective_peak_bytes_per_second", None)
+            target["external_memory"]["ddr_peak_bandwidth_mbytes_per_second"] = 204800
         target["mem"]["rows_per_bank"] = rows
         target["memory"]["attention_mask_base_row"] = rows - 256
         target_path = directory / "target.json"
@@ -240,6 +247,11 @@ def main():
             continue
         plan = json.loads((directory / "graph_plan.json").read_text(encoding="utf-8"))
         record = validate_plan(plan, rows, bank_count, enabled, expected_pages)
+        if name == "row_tiles_share_pages":
+            assert [(p["consumer_node"], p["last_consumer_node"]) for p in record["placements"]] == [
+                (0, 2), (3, 5), (6, 8)]
+        if name == "fast_ddr_keeps_row_order":
+            assert all(p["consumer_node"] == p["last_consumer_node"] for p in record["placements"])
         records.append(dict(case=name, width=width, sram_rows=rows, **record))
         print(f"{name}: banks={record['banks']} SRAM rows={rows}", flush=True)
     assert records, "No regression cases selected"

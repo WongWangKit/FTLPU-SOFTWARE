@@ -1,0 +1,93 @@
+{
+  "status": "passed",
+  "branch": "head",
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "weight_sha256": "7a441b3a738c4e7ff2dc513bc04e5c2be6c528ed9536114be21be6de265bdeac",
+  "seed": 42,
+  "grid": [
+    3,
+    5,
+    8
+  ],
+  "output_shape": [
+    48,
+    3,
+    10,
+    16
+  ],
+  "output_dtype": "f32",
+  "persistent_state": [],
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 65200,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 1,
+    "weight_page_prefetch_bytes": 2048000,
+    "execution_epochs": 2,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 33286,
+    "invocation_cycles": 65200,
+    "output_ready_cycle": 98486,
+    "diagnostic_readback_cycles": 1320,
+    "total_cycles_including_readback": 99806
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "fp32": {
+    "relative_l2": 0.026567308232188225,
+    "max_abs": 0.24341419339179993,
+    "outside_tolerance": 18813,
+    "first_mismatches": [
+      {
+        "index": 0,
+        "actual": 0.5862652659416199,
+        "reference": 0.7390468120574951
+      },
+      {
+        "index": 1,
+        "actual": 0.12388625741004944,
+        "reference": 0.006280243396759033
+      },
+      {
+        "index": 2,
+        "actual": 3.381169080734253,
+        "reference": 3.4820311069488525
+      },
+      {
+        "index": 3,
+        "actual": 1.9758683443069458,
+        "reference": 1.945458173751831
+      },
+      {
+        "index": 4,
+        "actual": 1.6472182273864746,
+        "reference": 1.5960139036178589
+      },
+      {
+        "index": 6,
+        "actual": -1.006813406944275,
+        "reference": -0.9492384195327759
+      },
+      {
+        "index": 9,
+        "actual": -2.471959352493286,
+        "reference": -2.4333748817443848
+      },
+      {
+        "index": 10,
+        "actual": 0.3190796375274658,
+        "reference": 0.3227861523628235
+      }
+    ]
+  }
+}

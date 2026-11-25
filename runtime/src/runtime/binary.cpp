@@ -1,5 +1,6 @@
 // Keep serialization rebuilt when BinaryProgram or BinaryBinding ABI evolves.
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/raw_macro_layout.hpp"
 #include "ftlpu/routing/control_unit.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 #include "ftlpu/software/runtime/expert_template_validation.hpp"
@@ -270,7 +271,11 @@ std::uint8_t compact_queue_record_flags(const QueueCommand& command,
 void write_compact_queue_command(
     std::ostream& os, const QueueCommand& command)
 {
-    const bool macro = is_macro_schedule_command(command);
+    // The timing-only shortcut omits all FU extension words. SXM also needs
+    // its stream lists and lane map when QLNK is re-read for final placement.
+    // Use the existing full-extension record, preserving the macro marker.
+    const bool macro = is_macro_schedule_command(command)
+        && command.instruction_kind != InstructionKind::Sxm;
     write_scalar<std::uint8_t>(
         os, compact_queue_record_flags(command, macro));
     if (!macro) write_scalar<std::uint32_t>(os, command.command);
@@ -2139,7 +2144,7 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
         write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(queue.index));
         const auto wordBits = queue.kind == QueueKind::Mem
             ? program.hardware.icu_mem_instruction_bits : program.hardware.icu_mxm_instruction_bits;
-        const bool rawSupported = program.hardware.icu_macro_encoding_version == 1
+        const bool rawSupported = supports_raw_macro_layout(program.hardware.icu_macro_encoding_version)
             && wordBits == (queue.kind == QueueKind::Mem ? kMemIcuImemWordBits : kMxmIcuImemWordBits);
         const auto mode = queue_encoding_mode(queue, rawSupported);
         write_scalar<std::uint8_t>(os, static_cast<std::uint8_t>(mode));

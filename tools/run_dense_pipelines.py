@@ -39,8 +39,10 @@ def embedded_viewer(viewer: Path, trace: Path, output: Path, name: str):
 })().catch(error => { dom.interactionState.textContent = error.message; });
 '''.replace('PAYLOAD', json.dumps(payload)).replace('TRACE_NAME', json.dumps(name + ' / runtime.pipeline.csv'))
     source = source.replace('<link rel="stylesheet" href="style.css">', '<style>' + css + '</style>')
-    source = source.replace('<script src="app.js"></script>',
-                            '<script>' + (js + loader).replace('</script', '<\\/script') + '</script>')
+    script = '<script>' + (js + loader).replace('</script', '<\\/script') + '</script>'
+    source, count = re.subn(r'<script src="app\.js(?:\?[^"]*)?"></script>', lambda _: script, source)
+    if count != 1:
+        raise ValueError('pipeline viewer must contain one app.js entry point')
     source = source.replace('<title>FTLPU Pipeline Viewer</title>',
                             '<title>' + html.escape(name) + ' · 实际运行流水</title>')
     source = source.replace('<h1>FTLPU Pipeline Viewer</h1>',

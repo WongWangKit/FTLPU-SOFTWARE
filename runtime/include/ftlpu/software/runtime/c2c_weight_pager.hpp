@@ -29,6 +29,11 @@ struct C2cWeightSegment {
     std::uint16_t stream{0};
     std::uint64_t ddr4_address{0};
     std::uint32_t vector_count{0};
+    // Existing native DMA/MEM_WRITE_SYNC strides. Standalone input ingress
+    // may use these; overlapped executable paging remains contiguous only.
+    std::uint32_t mem_row_stride{1};
+    std::uint32_t ddr_vector_stride{hw::kPhysicalVectorBytes};
+    C2cRowIndex row_index{};
 };
 
 struct C2cWeightPage {

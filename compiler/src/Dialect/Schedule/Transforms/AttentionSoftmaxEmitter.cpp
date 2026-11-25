@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp"
 
 #include "AttentionEmitterUtils.hpp"
@@ -527,7 +528,7 @@ int64_t AttentionScheduleEmitter::emitSoftmax(
             for (int64_t pair = 0; pair < lanes; ++pair) {
                 for (int64_t byte = 0; byte < 2; ++byte) {
                     const int64_t slice = diagonalSlices[2 * pair + byte];
-                    const int64_t at = capture + tile + tileRows - 1 + pair
+                    const int64_t at = capture + ftlpu::sxm_fifo::output_offset + pair
                         + *target_.transport_latency(target::StreamEndpoint::SxmResult,
                             target::StreamEndpoint::Mem, target::StreamDirection::West, slice);
                     normalizeTransfers.push_back({at,
@@ -698,7 +699,7 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
                             "read", layout.probabilityPackAddress(work->query_head, work->query_block, 0),
                             16 + byte, tileRows, lanes, 1, tokenBlocks, tile, tileRows,
                             1, 1, 0, -1, packBank);
-                        const int64_t writeStart = start + tile + tileRows - 1 + pair + *wr;
+                        const int64_t writeStart = start + ftlpu::sxm_fifo::output_offset + pair + *wr;
                         direct_domain_detail::emitMem3D(rewriter_, op_.getLoc(), target_,
                             writeStart, h * target_.memory().slices_per_hemisphere + destination,
                             "write", layout.probabilityDiagonalAddress(work->query_head, work->query_block, 0, 0),

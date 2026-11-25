@@ -387,26 +387,17 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                             std::string("queue=") + queueName
                                 + " index=" + std::to_string(ref.index)))
                         return;
-                    if (last_issued(queue) == nullptr) return;
-                    if (ref.kind == QueueKind::SxmTranspose
-                        && system.sxm_unit(side).transpose_architecture()
-                            == SxmTransposeArchitecture::WideStreaming) {
-                        // Wide transpose has fixed timing (missing input is an
-                        // error, not a stall). Anchor its full FU span to this
-                        // actual runtime issue, including both SL-skew tails.
-                        // Preserve overlapping jobs and their 32-cycle II.
+                    const auto* issued = last_issued(queue);
+                    if (issued == nullptr) return;
+                    if (ref.kind == QueueKind::SxmTranspose) {
                         std::ostringstream detail;
-                        detail << queueName << " architecture=wide"
-                               << " timing=fixed_fu_span issue=start"
-                               << " input=[+0,+" << SxmWideTranspose::input_cycles
-                               << ") output=[+" << SxmWideTranspose::output_offset
-                               << ",+" << SxmWideTranspose::execution_cycles
-                               << ") initiation_interval=" << SxmWideTranspose::N;
-                        record_interval(physicalCycle,
-                            physicalCycle + SxmWideTranspose::execution_cycles,
-                            std::string("SXM.")
-                                + (side == Hemisphere::East ? "E." : "W.")
-                                + unitName,
+                        detail << queueName << " architecture=fifo exchange="
+                               << (sxm_fifo::binary_exchange ? "binary" : "odd_even_adjacent")
+                               << " exchange_stages=" << sxm_fifo::exchange_stages
+                               << " output_offset=" << sxm_fifo::output_offset
+                               << " initiation_interval=" << sxm_fifo::width;
+                        record_interval(physicalCycle, physicalCycle + sxm_fifo::execution_cycles,
+                            std::string("SXM.") + (side == Hemisphere::East ? "E." : "W.") + unitName,
                             with_issue_pc(detail.str(), queue), 1, false);
                         return;
                     }
@@ -452,6 +443,9 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             detail << "stream=" << instruction->stream_index
                    << " vectors=" << instruction->vector_count
                    << " ddr4=" << instruction->ddr4_address;
+            if (instruction->row_index.row_limit)
+                detail << " index_ddr=" << instruction->row_index.address
+                       << " row_bytes=512 rows=" << instruction->row_index.row_limit;
             record(std::string("C2C.") + sideName + ".DMA",
                 with_issue_pc(detail.str(), dmaQueue));
         }

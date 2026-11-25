@@ -30,9 +30,17 @@ def paging_epoch_offsets(rows, log):
     """Map logical issue cycles to physical time using consumer release events."""
     consumers = [row for row in rows if row['resource'] == 'Paging.Consumer']
     if consumers:
-        return sorted((int(re.search(r'logical_cycle=(\d+)', row['detail'])[1]),
-            int(row['start']) - int(re.search(r'logical_cycle=(\d+)', row['detail'])[1]))
-            for row in consumers)
+        offsets = []
+        for row in sorted((r for r in rows if r['resource'] in ('Paging.Consumer', 'ICU.ImemLoadWait')),
+                          key=lambda r: int(r['start'])):
+            start, end = int(row['start']), int(row['end'])
+            if row['resource'] == 'Paging.Consumer':
+                logical = int(re.search(r'logical_cycle=(\d+)', row['detail'])[1])
+                offsets.append((logical, start-logical))
+            elif offsets:
+                logical = start-offsets[-1][1]
+                offsets.append((logical, end-logical))
+        return sorted(offsets)
     # Legacy traces did not expose consumer release. Retain their original
     # completion-event fallback; current traces always prefer actual consumers.
     return sorted((int(consumer), int(ready) - 1 - int(consumer)) for consumer, ready in
@@ -54,7 +62,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('package', 'build-dir', 'target-config', 'output-dir'):
         parser.add_argument('--' + name, required=True, type=Path)
-    parser.add_argument('--sxm-architecture', choices=('wide', 'local'), default='wide')
+    parser.add_argument('--sxm-architecture', choices=('fifo', 'wide'), default='fifo',
+                        help='FIFO full-matrix SXM (wide is a compatibility alias)')
     parser.add_argument('--projection-solve-overlap', choices=('on', 'off'), default='off',
                         help='Allow C++ to overlap independent projection and FP32 forward solve')
     parser.add_argument('--projection-conv-overlap', choices=('on', 'off'), default='off',
@@ -90,6 +99,7 @@ def main():
     parser.add_argument('--fp32-ingress', action=argparse.BooleanOptionalAction, default=None,
                         help='Read complete FP32 streams; enabled by default for --with-l')
     args = parser.parse_args()
+    args.sxm_architecture = 'fifo'
     args.with_output_norm |= args.with_output_projection
     args.with_outgoing_state |= args.with_output_norm
     fused_output_state=args.with_outgoing_state and args.fuse_output_state and args.o_mxm_precision=='bf16'
@@ -113,7 +123,9 @@ def main():
         parser.error('--export-qkv is not supported with --with-qk-norm')
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    summary = dict(status='pending', scope='QKV projection + causal Conv1D/SiLU only',
+    pending_scope = ('complete chunkwise GDN attention through output projection'
+                     if args.with_output_projection else 'GDN prefill frontend')
+    summary = dict(status='pending', scope=pending_scope,
                    sxm_architecture=args.sxm_architecture, icu_compression='raw-macro',
                    projection_solve_overlap=args.projection_solve_overlap,
                    projection_conv_overlap=args.projection_conv_overlap)
@@ -261,14 +273,14 @@ def main():
             + f'ftlpu.projection_solve_overlap = {str(args.projection_solve_overlap == "on").lower()}, '
             + f'ftlpu.projection_conv_overlap = {str(args.projection_conv_overlap == "on").lower()}, '
             + f'ftlpu.vector_fp32_ingress = {str(args.fp32_ingress).lower()}, '
-            + f'ftlpu.vector_bf16_token_halves = {str(args.with_gates).lower()}, ftlpu.vector_log_softplus = {str(args.with_gates).lower()}, ftlpu.l2_head_partition = {str(args.with_qk_norm and args.sxm_architecture == "wide").lower()}, ftlpu.sxm_wide = {str(args.sxm_architecture == "wide").lower()}' + '} {', 1))
+            + f'ftlpu.vector_bf16_token_halves = {str(args.with_gates).lower()}, ftlpu.vector_log_softplus = {str(args.with_gates).lower()}, ftlpu.l2_head_partition = {str(args.with_qk_norm).lower()}, ftlpu.sxm_wide = true' + '} {', 1))
         run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel',
              '--output', binary, '--target-config', args.target_config.resolve(),
              '--icu-compression', 'raw-macro', '--mxm-execution', 'ws'], out / 'compile.log')
         plan = json.loads((out / 'graph_plan.json').read_text())
         assert not any(n['name'].startswith('conv_layout_group') for n in plan['nodes']), \
             'Conv groups must retain native producer views instead of joining through MEM'
-        if args.with_a:
+        if args.with_a and plan['distributed_conv_output']:
             gram=next(n for n in plan['nodes'] if n['name']=='chunk_weighted_gram')
             assert gram['nominal_end']-gram['nominal_start']<(2600 if args.with_h else 1500), 'Continuous KKT schedule was not emitted; check compiler build'
         os.environ['FTLPU_FILE_RUNNER_MODEL_SESSION'] = '1'
@@ -478,20 +490,37 @@ def main():
     with (out / 'runtime.pipeline.csv').open() as f:
         rows = list(csv.DictReader(f))
     plan=json.loads((out/'graph_plan.json').read_text())
+    planar = not plan['distributed_conv_output']
+    layout_transports = plan.get('linker_mem_transports', [])
+    planar_phases = {'query_l2', 'key_l2', 'delta_gates', 'chunk_weighted_gram',
+                     'chunk_output_cross_gram', 'chunk_output_state', 'chunk_output_matmul'}
+    # These edges change the planar partition. Require passive physical copies
+    # on those edges and retain the no-transport audit on the other core stages.
+    planar_copies = [t for t in layout_transports if planar and t['phase'].split('.')[0] in planar_phases]
+    assert all(t['reason']=='consumer_layout_conversion' and
+               t['route'] in ('passive_sr','passive_sr_multicast') for t in planar_copies)
+    summary['layout_transports_by_phase'] = {phase: sum(t['phase']==phase for t in layout_transports)
+                                             for phase in sorted({t['phase'] for t in layout_transports})}
     core_transports=[t for t in plan.get('linker_mem_transports',[])
-        if not (args.with_output_norm and t['phase'].startswith(('in_proj_z','delta_output_','out_proj','validation_export.')))]
+        if t not in planar_copies and not (args.with_output_norm and t['phase'].startswith(('in_proj_z','delta_output_','out_proj','validation_export.')))]
     sxm = [r for r in rows if any('SXM' in v.upper() for v in r.values())]
     if not args.with_qk_norm:
         assert not sxm, 'Direct projection/Conv layout should not need SXM operations'
     else:
         assert sxm, 'L2 normalization must execute its transpose path'
-        if args.sxm_architecture == 'wide':
+        if args.sxm_architecture == 'fifo':
             schedule = (out / 'decoder_layer.schedule.mlir').read_text()
             assert 'l2norm.prepare_sxm_pair' not in schedule
             assert 'l2norm.replicate_feedback_tile' not in schedule
             for name in ('query_l2', 'key_l2'):
-                assert schedule.count(f'name = "{name}.l2norm.sxm_vxm_streaming"') == 8
-                assert schedule.count(f'name = "{name}.l2norm.vxm_sxm_direct"') == 8
+                if planar:
+                    chunks = [f'{name}.rows{row}' for row in range(0, 32 * config.num_key_heads, 32)]
+                    for chunk in chunks:
+                        for phase in ('direct_planar_ingress', 'sxm_vxm_streaming', 'vxm_sxm_direct', 'direct_planar_output'):
+                            assert schedule.count(f'name = "{chunk}.l2norm.{phase}"') == 1, (chunk, phase)
+                else:
+                    assert schedule.count(f'name = "{name}.l2norm.sxm_vxm_streaming"') == 8
+                    assert schedule.count(f'name = "{name}.l2norm.vxm_sxm_direct"') == 8
             assert 'l2norm.restore_layout' not in schedule
             direct_windows=[]
             memory=[]
@@ -513,9 +542,12 @@ def main():
             summary['sxm_tile_initiation_interval'] = 32
             if not args.with_ks:
                 assert 'l2norm.output_binding_mirror' not in schedule
-            assert 'mem_materialize.conv1d_silu' not in schedule
+            if planar:
+                assert not any(t['phase'].startswith('conv1d_silu') for t in layout_transports)
+            else:
+                assert 'mem_materialize.conv1d_silu' not in schedule
             summary['output_contract'] = ('Q native partition; V native head groups in outputs 2/8; K mirrored for KS consumer' if args.with_ks
-                else 'native partitioned distributed16; no Q/K mirror or V archive')
+                else 'FIFO planar Q/K output' if planar else 'native partitioned distributed16; no Q/K mirror or V archive')
             plan = json.loads((out / 'graph_plan.json').read_text())
             if not args.with_state_decay:
                 assert not core_transports, 'Frontend must use native input/output homes'
@@ -595,6 +627,8 @@ def main():
         assert 'weighted_gram.r_head_transpose' not in schedule and 'weighted_gram.mxm_to_vxm' in schedule
         assert ('causal_exp_difference.scaled_strict_vxm_sxm' if fused_coefficient else 'causal_exp_difference.vxm_sxm_direct') in schedule
         r_code=schedule.split('name = "chunk_causal_decay.operand"',1)[1].split('name = "chunk_weighted_gram.operand"',1)[0]
+        r_phase='scaled_strict_vxm_sxm' if fused_coefficient else 'vxm_sxm_direct'
+        r_code=r_code.split(f'name = "chunk_causal_decay.causal_exp_difference.{r_phase}"',1)[0]
         r_writes=[line for line in r_code.splitlines() if 'ftlpu.schedule.mem_transfer' in line and 'opcode = "write"' in line]
         assert r_writes and all(int(re.search(r'packed_stream = (\d+)',line).group(1)) in (36,37) for line in r_writes), 'R must only write SXM results, never raw VXM output'
         assert 'l2norm.output_binding_mirror' not in schedule, 'K must not be mirrored for Gram'
@@ -611,8 +645,11 @@ def main():
             # Bound the Gram audit to its first 32 physical compute tiles/side.
             compute=[r for unit in sorted({r['resource'] for r in compute}) for r in sorted([e for e in compute if e['resource']==unit],key=lambda e:int(e['start']))[:32]]
         assert compute, 'Weighted Gram must execute on MXM'
-        key_node=next(n for n in plan['nodes'] if n['name']=='key_l2')
-        assert key_node['direct_output_layouts'][0]['bank_tile_rows']==4, 'K producer must stripe D32 tiles across banks'
+        key_node=next(n for n in plan['nodes'] if n['name']==('key_l2.rows0' if planar else 'key_l2'))
+        if planar:
+            assert key_node['direct_output_layouts'][0]['kind']=='fp16_pair_planar'
+        else:
+            assert key_node['direct_output_layouts'][0]['bank_tile_rows']==4, 'K producer must stripe D32 tiles across banks'
         utilization={}
         for unit in sorted({r['resource'] for r in compute}):
             intervals=[]
@@ -624,13 +661,16 @@ def main():
                         intervals.append((int(event['start'])+delta,int(event['end'])+delta))
             intervals.sort()
             assert len(intervals)==32 and all(b-a==32 for a,b in intervals), intervals
-            assert all(intervals[i][1]==intervals[i+1][0] for i in range(len(intervals)-1)), 'KKT compute has inter-tile or inter-head bubbles'
-            utilization[unit]=dict(start=intervals[0][0],end=intervals[-1][1],active_cycles=1024,idle_cycles=0)
+            assert all(a[1]<=b[0] for a,b in zip(intervals,intervals[1:])), intervals
+            if not planar:
+                assert all(a[1]==b[0] for a,b in zip(intervals,intervals[1:])), 'KKT compute has inter-tile or inter-head bubbles'
+            utilization[unit]=dict(start=intervals[0][0],end=intervals[-1][1],active_cycles=1024,idle_cycles=intervals[-1][1]-intervals[0][0]-1024)
         summary['chunkwise_a']['mxm_compute_utilization']=utilization
 
         summary['chunkwise_a'].update(nominal_cycles=a_node['nominal_end']-a_node['nominal_start'],
             runtime_mxm_range=[min(int(r['start']) for r in compute),max(int(r['end']) for r in compute)],
-            linker_mem_transport_domains=0,gram_spill_audit_passed=True,r_ingress='native BF16 [i,head,j]',r_retranspose=False)
+            linker_mem_transport_domains=sum(t['phase']==a_node['name'] for t in layout_transports),
+            gram_spill_audit_passed=True,r_ingress='native BF16 [i,head,j]',r_retranspose=False)
     if args.with_state_decay:
         schedule = (out / 'decoder_layer.schedule.mlir').read_text()
         assert 'gated_delta_rule' not in schedule, 'Test must stop before State update'
@@ -656,7 +696,7 @@ def main():
                  + (int(r['outer_count'])-1)*int(r['outer_interval']) for r in rows)
     exporter = exe('runtime', 'ftlpu_icu_program_export')
     run([exporter, out / 'actual.runtime.ftlpu', out / 'runtime_icu_programs',
-         '--pre-execution-dir', out / 'actual.pre_execution'], out / 'export.log')
+         '--pre-execution-dir', out / 'actual.pre_execution', '--compute-imem-segments'], out / 'export.log')
     summary['paging_image']=json.loads((out/'runtime_icu_programs'/'program.json').read_text())
     passed = all(e['nrmse'] < .03 and e['cosine'] > .999 for e in errors.values())
     if args.with_solve:
@@ -740,9 +780,9 @@ def main():
             events=[r for r in rows if r['resource'].startswith('MXM.') and r['resource'].endswith('.Compute') and int(r['start'])>=solve_start and (solve_end is None or int(r['start'])<solve_end)]
             active={}
             for unit in sorted({r['resource'] for r in events}):
-                cycles=sum((int(r['end'])-int(r['start']))*int(r['inner_count'])*int(r['outer_count']) for r in events if r['resource']==unit)
-                assert cycles==(h//2)*(8+d//32)*6*32,(unit,cycles)
-                active[unit]=cycles
+                active_cycles=sum((int(r['end'])-int(r['start']))*int(r['inner_count'])*int(r['outer_count']) for r in events if r['resource']==unit)
+                assert active_cycles==(h//2)*(8+d//32)*6*32,(unit,active_cycles)
+                active[unit]=active_cycles
             assert len(active)==2,active
             summary['chunkwise_solve'].update(mxm_active_cycles=active,bf16_partial_products_per_32x32_tile=6,
                 weight_component_loads_per_32x32_tile=3,partial_products_stay_in_mxm_acc=True,
@@ -788,8 +828,10 @@ def main():
                         spans.append((int(event['start'])+delta,int(event['end'])+delta))
             spans.sort()
             assert len(spans)==32 and all(b-a==32 for a,b in spans),spans
-            assert all(spans[i][1]==spans[i+1][0] for i in range(len(spans)-1)),spans
-            util[unit]=dict(start=spans[0][0],end=spans[-1][1],active_cycles=1024,idle_cycles=0)
+            assert all(a[1]<=b[0] for a,b in zip(spans,spans[1:])), spans
+            if not planar:
+                assert all(a[1]==b[0] for a,b in zip(spans,spans[1:])), spans
+            util[unit]=dict(start=spans[0][0],end=spans[-1][1],active_cycles=1024,idle_cycles=spans[-1][1]-spans[0][0]-1024)
         assert not core_transports
         assert not any(n['name']=='chunk_output_decay' for n in plan['nodes'])
         assert len([n for n in plan['nodes'] if n['name']=='chunk_causal_decay'])==1
@@ -864,7 +906,8 @@ def main():
             runtime_range=interval,nominal_cycles=node['nominal_end']-node['nominal_start'],mxm_active_cycles=active,
             runtime_scope='fused O and State' if fused_output_state else 'O only',shared_d_tile=fused_output_state,
             vxm_event_rows=len(vxm_events),
-            source_layout_copies=0,component_scratch=not direct_bf16,weight_tile_transpose=True,
+            source_layout_copies=sum(t['phase']==node['name'] for t in layout_transports),
+            component_scratch=not direct_bf16,weight_tile_transpose=True,
             transpose_mem_spill=not direct_bf16,sxm_to_mxm_direct=direct_bf16,streaming=streaming_audit,
             partial_products_stay_in_mxm_acc=True,
             outgoing_state_computed=fused_output_state,post_attention_gated_norm=False)
@@ -896,7 +939,8 @@ def main():
             per_head_hardware_reference=errors_hw,per_head_given_actual_inputs=errors_local,
             per_head_end_to_end=errors_model,chunk_vs_recurrent_reference_nrmse=algebra,
             runtime_range=interval,nominal_cycles=node['nominal_end']-node['nominal_start'],
-            r_reused_from_output=7,r_generation_count=1,source_layout_copies=0,
+            r_reused_from_output=7,r_generation_count=1,
+            source_layout_copies=sum(t['phase']==node['name'] for t in layout_transports),
             runtime=audit_weighted_product(out/'runtime.pipeline.csv',h,dim,d,interval,with_output=fused_output_state),
             runtime_scope='fused O and State' if fused_output_state else 'State only',shared_d_tile=fused_output_state,
             nonzero_incoming_state_supported=False,output_norm_projection_included=False)
@@ -910,7 +954,11 @@ def main():
         # The direct output ABI exports physical token partitions: even
         # heads for all tokens, then odd heads. Consumers use planner row
         # descriptors; unpack here only for the independent host comparison.
-        gated_actual=read(tail_index+2,config.value_width).reshape(2,32,h//2,d).transpose(1,2,0,3).reshape(32,h,d)
+        gate_node=next(n for n in plan['nodes'] if n['name']=='delta_output_gate')
+        gate_planar=gate_node['direct_output_layouts'][0]['kind']=='fp16_pair_planar'
+        packed_gate=read(tail_index+2,config.value_width)
+        gated_actual=(packed_gate.reshape(32,h,d) if gate_planar else
+                      packed_gate.reshape(2,32,h//2,d).transpose(1,2,0,3).reshape(32,h,d))
         yin=trunc_bf16(actual_o).transpose(1,0,2)
         normalize=lambda y:y/np.sqrt(np.mean(y*y,axis=-1,keepdims=True)+config.rms_norm_eps)*bf16(weights.delta_norm)
         norm_ref=normalize(yin)
@@ -925,9 +973,14 @@ def main():
             for label,a,b in [('rmsnorm',norm_actual[:,head],norm_ref[:,head]),('gate',gated_actual[:,head],gate_ref[:,head])]:
                 err=compare(a,b)
                 assert err['nrmse']<.03 and err['cosine']>.999,(label,head,err)
-        assert 'delta_output_gate.silu_multiply.native_chain' in schedule
+        if not gate_planar:
+            assert 'delta_output_gate.silu_multiply.native_chain' in schedule
         assert 'rmsnorm.direct_planar_ingress' in schedule
-        assert not any(t['phase'].startswith('delta_output_gate') for t in plan.get('linker_mem_transports',[]))
+        gate_copies=[t for t in layout_transports if t['phase'].startswith('delta_output_gate')]
+        if gate_planar:
+            assert all(t['route']=='passive_sr' for t in gate_copies)
+        else:
+            assert not gate_copies
         if args.with_output_projection:
             attention_actual=read(tail_index+3,config.hidden_size)
             tail_errors['output_projection_given_actual_input']=compare(attention_actual,gated_actual.reshape(32,-1)@weights.out_proj.T)
@@ -971,19 +1024,29 @@ def main():
         gate_events=[r for r in rows if r['resource'].startswith('VXM.') and
             gate_stage['runtime_start']<=int(r['start'])<gate_stage['runtime_end']]
         assert {r['resource'] for r in gate_events}=={f'VXM.C{i}' for i in range(8)}
-        assert len(gate_events)==8 and all(r['pattern']=='single' and int(r['end'])-int(r['start'])==1024 for r in gate_events)
+        gate_issue_width=32*h*d//32 if gate_planar else 1024
+        assert all(r['pattern']=='single' and int(r['end'])-int(r['start'])==gate_issue_width for r in gate_events)
+        if gate_planar:
+            assert [r['detail'].split()[0] for r in gate_events if r['resource']=='VXM.C0'].count('mul')==2
+            assert any(r['detail'].startswith('exp_lut') for r in gate_events)
+        else:
+            assert len(gate_events)==8
         norm_nodes=[n for n in plan['nodes'] if n['name'].startswith('delta_output_norm.rows')]
         norm_transports=[t for t in plan.get('linker_mem_transports',[]) if t['phase'].startswith('delta_output_norm.rows')]
         assert len(norm_nodes)==16 and not norm_nodes[0]['norm_weight_reused']
-        assert all(n['norm_weight_reused'] and n['norm_tight_start'] for n in norm_nodes[1:])
-        assert len(norm_transports)==8 and all(t['phase']==norm_nodes[0]['name'] for t in norm_transports),norm_transports
+        norm_reuses=sum(n['norm_weight_reused'] for n in norm_nodes)
+        if gate_planar:
+            assert all(n['direct_output_layouts'][0]['kind']=='fp16_pair_planar' for n in norm_nodes)
+        else:
+            assert all(n['norm_weight_reused'] and n['norm_tight_start'] for n in norm_nodes[1:])
+            assert len(norm_transports)==8 and all(t['phase']==norm_nodes[0]['name'] for t in norm_transports),norm_transports
         summary['attention_tail']=dict(status='passed',errors=tail_errors,
             formula='Z=X W_z; Y=RMSNorm_per_head(O)*SiLU(Z); attention=Y W_o',
             norm_weight='delta_norm, no 1+weight offset',precision='truncated BF16 O ingress; BF16 norm/gate storage; FP32 VXM arithmetic',
-            gated_output_export_order='[head_parity, token, head_pair, value_feature]',
+            gated_output_export_order='[token, head, value_feature]' if gate_planar else '[head_parity, token, head_pair, value_feature]',
             initial_state='zero',input_rmsnorm=False,ffn=False,
-            stages=tail_stages,gate_continuous_issue_cycles_per_queue=1024,gate_shared_icu_queues=8,
-            norm_weight_materializations=1,norm_weight_reuses=15,norm_weight_transport_domains=len(norm_transports),
+            stages=tail_stages,gate_issue_cycles_per_event=gate_issue_width,gate_shared_icu_queues=8,
+            norm_weight_materializations=len(norm_nodes)-norm_reuses,norm_weight_reuses=norm_reuses,norm_weight_transport_domains=len(norm_transports),
             norm_compute_span=norm_nodes[-1]['nominal_end']-norm_nodes[0]['nominal_start'],
             norm_span_including_weight_prepare=norm_nodes[-1]['nominal_end']-min(t['start'] for t in norm_transports),
             body_mem_transports=[t for t in plan.get('linker_mem_transports',[]) if not t['phase'].startswith('validation_export.')],

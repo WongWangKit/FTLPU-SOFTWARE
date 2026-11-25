@@ -1,6 +1,7 @@
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
 #include "ftlpu/compiler/Target/command_binary.hpp"
+#include "ftlpu/software/runtime/raw_macro_layout.hpp"
 
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Command/Transforms/macro_command_materializer.hpp"
@@ -1114,10 +1115,12 @@ void collect_sxm(command::SxmOp op, QueueMap& queues)
     for (mlir::Attribute stream : op.getDestinationStreams())
         instruction.dst_streams.push_back(SxmStreamId {static_cast<std::size_t>(
             llvm::cast<mlir::IntegerAttr>(stream).getInt())});
-    for (std::size_t lane = 0; lane < instruction.permute_map.size(); ++lane) {
-        const auto value = llvm::cast<mlir::IntegerAttr>(op.getPermuteMap()[lane]).getInt();
-        instruction.permute_map[lane] = value < 0 ? SxmInstruction::kZeroFill
-            : static_cast<std::size_t>(value);
+    if (instruction.opcode == SxmOpcode::Permute) {
+        for (std::size_t lane = 0; lane < instruction.permute_map.size(); ++lane) {
+            const auto value = llvm::cast<mlir::IntegerAttr>(op.getPermuteMap()[lane]).getInt();
+            instruction.permute_map[lane] = value < 0 ? SxmInstruction::kZeroFill
+                : static_cast<std::size_t>(value);
+        }
     }
     const auto kind = instruction.opcode == SxmOpcode::Transpose
         ? QueueKind::SxmTranspose : QueueKind::SxmPermute;
@@ -1808,7 +1811,7 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
 #undef COPY_ICU_MEMORY
     if (compressionMode == IcuCompressionMode::RawMacro
         && (hardware.icu_mem_instruction_bits != 96 || hardware.icu_mxm_instruction_bits != 128
-            || hardware.icu_macro_encoding_version != 1))
+            || !ftlpu::software::runtime::supports_raw_macro_layout(hardware.icu_macro_encoding_version)))
         throw std::runtime_error("raw-macro requires the 96-bit MEM / 128-bit MXM target");
 
     if(progress)llvm::errs()<<"encode: planning memory floors\n";

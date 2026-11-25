@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 
 #include "AttentionEmitterUtils.hpp"
@@ -476,7 +477,7 @@ int64_t emitDistributedMatrixTranspose(mlir::IRRewriter& rewriter,
                 emitMem3D(rewriter,location,target,captureStart+pair-readLatency(src),
                     h*target.memory().slices_per_hemisphere+src,"read",baseRow(inputPlacement),
                     sourceBase+byte,tileRows,lanes,1,blockCount,tile,tileRows,1,1,0,-1,bank(inputPlacement));
-                emitMem3D(rewriter,location,target,captureStart+tile+tileRows-1+pair+writeLatency(dst),
+                emitMem3D(rewriter,location,target,captureStart+ftlpu::sxm_fifo::output_offset+pair+writeLatency(dst),
                     h*target.memory().slices_per_hemisphere+dst,"write",baseRow(outputPlacement),
                     outputBase+byte,tileRows,lanes,1,blockCount,tile,tileRows,1,1,0,-1,bank(outputPlacement));
             }
@@ -484,7 +485,7 @@ int64_t emitDistributedMatrixTranspose(mlir::IRRewriter& rewriter,
                 {sourceBase,sourceBase+1},{outputBase,outputBase+1},
                 attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,blockCount,tile);
         }
-        return captureStart+blockCount*tile+tile+tileRows-1+maxWriteLatency+tileRows;
+        return captureStart+blockCount*tile+ftlpu::sxm_fifo::output_offset+maxWriteLatency+tileRows;
     }
     for (int64_t hemisphere = 0;
          hemisphere < target.memory().hemispheres; ++hemisphere) {
@@ -1812,10 +1813,10 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
             for(int64_t pair=0;pair<8;++pair) for(int64_t byte=0;byte<2;++byte) {
                 const int64_t dst=feedbackSlices[2*pair+byte];
                 const int64_t latency=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                emitMem3D(rewriter,op->getLoc(),target,capture+35+pair+latency,
+                emitMem3D(rewriter,op->getLoc(),target,capture+ftlpu::sxm_fifo::output_offset+pair+latency,
                     side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput)+block*4,32+side*16+byte,
                     4,8,1,1,1,0,1,1,0,-1,bank(feedbackInput));
-                transposeEnd=std::max(transposeEnd,capture+35+pair+latency+28);
+                transposeEnd=std::max(transposeEnd,capture+ftlpu::sxm_fifo::output_offset+pair+latency+28);
             }
         }
     }
@@ -1823,7 +1824,7 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
     const int64_t routeLatency=*target.transport_latency(target::StreamEndpoint::SxmResult,
         target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
     for(int64_t block=0;block<blocks;++block)
-        arrivals.push_back(firstCapture+block*32+35+routeLatency);
+        arrivals.push_back(firstCapture+block*32+ftlpu::sxm_fifo::output_offset+routeLatency);
     createTimeline(rewriter,op->getLoc(),prefix+".direct_planar_ingress",0,transposeEnd);
     int64_t normalizedStreamStart=0;
     int64_t cycle=emitVxmFeedbackImpl(rewriter,op->getLoc(),inputValue,weight,inputType,
@@ -1847,10 +1848,10 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
     for(int64_t byte=0;byte<2;++byte) {
         const auto dst=outputSlices[byte];
         const int64_t latency=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-        emitMem3D(rewriter,op->getLoc(),target,capture+35+latency,
+        emitMem3D(rewriter,op->getLoc(),target,capture+ftlpu::sxm_fifo::output_offset+latency,
             side*target.memory().slices_per_hemisphere+dst,"write",baseRow(result),32+byte,
             blocks*32,1,1,1,1,0,1,1,0,-1,bank(result));
-        restored=std::max(restored,capture+35+latency+blocks*32+4);
+        restored=std::max(restored,capture+ftlpu::sxm_fifo::output_offset+latency+blocks*32+4);
     }
     }
     createTimeline(rewriter,op->getLoc(),prefix+".vxm_sxm_direct",normalizedStreamStart,restored);
@@ -1896,7 +1897,7 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
                 side*target.memory().slices_per_hemisphere+inputIds[byte],
                 "read",baseRow(input),16+byte,hidden,1,1,1,1,0,1,1,0,
                 inputBindingIndex(inputValue),bank(input));
-            const int64_t tap=firstCapture+35+latency(E::SxmResult,E::Mem,D::West,replayIds[byte]);
+            const int64_t tap=firstCapture+ftlpu::sxm_fifo::output_offset+latency(E::SxmResult,E::Mem,D::West,replayIds[byte]);
             emitMem3D(rewriter,location,target,tap,
                 side*target.memory().slices_per_hemisphere+replayIds[byte],
                 "write_tap",baseRow(replay),32+side*16+byte,
@@ -1906,7 +1907,7 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
     }
     llvm::SmallVector<int64_t> arrivals;
     for(int64_t block=0;block<blocks;++block)
-        arrivals.push_back(firstCapture+block*32+35+latency(E::SxmResult,E::VxmInput,D::West));
+        arrivals.push_back(firstCapture+block*32+ftlpu::sxm_fifo::output_offset+latency(E::SxmResult,E::VxmInput,D::West));
     int64_t normalized=0;
     const auto feedbackEnd=emitVxmFeedbackImpl(rewriter,location,inputValue,weightValue,
         type,epsilon,target,replay,weight,result,replayEnd,
@@ -1918,7 +1919,7 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
         emitSxm(rewriter,location,capture,side,"transpose",{source,source+1},{32,33},
             attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t byte=0;byte<2;++byte) {
-            const auto write=capture+35+latency(E::SxmResult,E::Mem,D::West,resultIds[byte]);
+            const auto write=capture+ftlpu::sxm_fifo::output_offset+latency(E::SxmResult,E::Mem,D::West,resultIds[byte]);
             emitMem3D(rewriter,location,target,write,
                 side*target.memory().slices_per_hemisphere+resultIds[byte],
                 "write",baseRow(result),32+byte,hidden,1,1,1,1,0,1,1,0,-1,bank(result));
@@ -2226,17 +2227,17 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                 const auto dst = saved[2*pair+byte];
                                 const auto wlat = *target.transport_latency(target::StreamEndpoint::SxmResult,
                                     target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                                emitMem3D(rewriter,op.getLoc(),target,firstCapture+35+pair+wlat,
+                                emitMem3D(rewriter,op.getLoc(),target,firstCapture+ftlpu::sxm_fifo::output_offset+pair+wlat,
                                     side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput),32+side*16+byte,
                                     4,8,1,hidden/32,32,4,1,1,0,-1,bank(feedbackInput));
-                                allWrites = std::max(allWrites, firstCapture+35+pair+wlat+hidden-4);
+                                allWrites = std::max(allWrites, firstCapture+ftlpu::sxm_fifo::output_offset+pair+wlat+hidden-4);
                             }
                             emitSxm(rewriter,op.getLoc(),firstCapture,side,"transpose",{16,17},{32+side*16,33+side*16},
                                 attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,hidden/32,32);
                         }
                         llvm::SmallVector<int64_t> arrivals;
                         for (int64_t c = 0; c < hidden / 32; ++c)
-                            arrivals.push_back(firstCapture+c*32+35+target.streams().system_register_columns-1);
+                            arrivals.push_back(firstCapture+c*32+ftlpu::sxm_fifo::output_offset+target.streams().system_register_columns-1);
                         const auto begin = cycle;
                         int64_t normalizedStreamStart = 0;
                         cycle = emitVxmFeedbackImpl(rewriter,op.getLoc(),op.getInput(),op.getInput(),tileType,
@@ -2268,15 +2269,15 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                     if(!nativePartition || stripe.getInt()!=4 || hidden!=128)
                                         return op.emitError("bank-striped L2 requires native paired D128 heads");
                                     for(int64_t parity=0;parity<2;++parity)
-                                        emitMem3D(rewriter,op.getLoc(),target,capture+35+pair+latency+parity*32,
+                                        emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::sxm_fifo::output_offset+pair+latency+parity*32,
                                             side*target.memory().slices_per_hemisphere+slice,"write",baseRow(destination)+parity*4,32+byte,
                                             4,8,1,hidden/64,64,8,1,1,0,-1,bank(destination)^parity);
                                 } else {
-                                emitMem3D(rewriter,op.getLoc(),target,capture+35+pair+latency,
+                                emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::sxm_fifo::output_offset+pair+latency,
                                     side*target.memory().slices_per_hemisphere+slice,"write",baseRow(destination),32+byte,
                                     4,8,1,hidden/32,32,4,1,1,0,-1,bank(destination));
                                 }
-                                restoreEnd=std::max(restoreEnd,capture+35+pair+latency+hidden-8+1);
+                                restoreEnd=std::max(restoreEnd,capture+ftlpu::sxm_fifo::output_offset+pair+latency+hidden-8+1);
                             }
                         }
                         cycle = restoreEnd;
@@ -2346,7 +2347,7 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                             // A full tile finishes writing before a reused MEM
                             // bank queue reads the following source tile.
                             const int64_t capture=launch+target.throughput().mem_to_sxm_latency;
-                            int64_t drain=capture+67;
+                            int64_t drain=capture+ftlpu::sxm_fifo::output_offset+32;
                             for(int64_t side=0;side<2;++side) {
                                 const auto source=side==sources[c].side?sources[c].p:offset(feedbackOutput,c*4);
                                 const auto src=slices(source);
@@ -2357,15 +2358,15 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                         4,8,1,1,1,0,1,1,0,-1,bank(source));
                                     const auto dst=saved[2*pair+byte];
                                     const auto wlat=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                                    emitMem3D(rewriter,op.getLoc(),target,capture+35+pair+wlat,
+                                    emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::sxm_fifo::output_offset+pair+wlat,
                                         side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput)+c*4,32+side*16+byte,
                                         4,8,1,1,1,0,1,1,0,-1,bank(feedbackInput));
-                                    drain=std::max(drain,capture+35+pair+wlat+28);
+                                    drain=std::max(drain,capture+ftlpu::sxm_fifo::output_offset+pair+wlat+28);
                                 }
                                 emitSxm(rewriter,op.getLoc(),capture,side,"transpose",{16,17},{32+side*16,33+side*16},
                                     attention_detail::identityMap(target),"wide_matrix");
                             }
-                            arrivals.push_back(capture+35+target.streams().system_register_columns-1);
+                            arrivals.push_back(capture+ftlpu::sxm_fifo::output_offset+target.streams().system_register_columns-1);
                             allWrites=std::max(allWrites,drain);launch=drain;
                         }
                         const auto begin=arrivals.front();

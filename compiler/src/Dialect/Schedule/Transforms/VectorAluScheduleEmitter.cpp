@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
 #include "ftlpu/compiler/Analysis/planar_graph_scratch.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
@@ -278,7 +279,8 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
     const auto function=head->getParentOfType<mlir::func::FuncOp>();
     const bool fixed = function->hasAttr("ftlpu.vector_bf16_spill") || function->hasAttr("ftlpu.vector_fixed_ports");
     const auto tokenPolicy=head->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_token_halves");
-    const bool originalChain=fixed && tokenPolicy && tokenPolicy.getValue();
+    const bool fixedPointwise=fixed && head->hasAttr("ftlpu.vector_require_fp32") && !head.getReduce();
+    const bool originalChain=fixed && ((tokenPolicy && tokenPolicy.getValue()) || fixedPointwise);
     const auto fp32Policy=head->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_fp32_ingress");
     const bool fixedPorts=fixed || (fp32Policy && fp32Policy.getValue()) ||
         head->hasAttr("ftlpu.vector_require_fp32");
@@ -502,7 +504,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                         {stream,stream+1},{36,37},map,"wide_matrix",-1,-1,-1,tokens,pitch);
                     for(int64_t byte=0;byte<2;++byte) {
                         const auto slice=outStorage.slice+byte;
-                        const int64_t at=capture+35+*target.transport_latency(
+                        const int64_t at=capture+ftlpu::sxm_fifo::output_offset+*target.transport_latency(
                             target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,
                             target::StreamDirection::West,slice);
                         direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
@@ -846,6 +848,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         const bool exported = returned && op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_native_partition_outputs");
         const bool directTranspose=tail->hasAttr("ftlpu.vector_result_tile_transpose");
         if(directTranspose) {
+            const bool reverseGroups=tail->hasAttr("ftlpu.vector_reverse_transpose_groups");
             const auto wide=op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
             const int64_t tile=target.throughput().mxm_rows;
             if(!wide || !wide.getValue() || partition || update || tile!=32 ||
@@ -869,12 +872,14 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                     -1,-1,-1,packedColumns,tile);
                 for(int64_t byte=0;byte<2;++byte) {
                     const int64_t slice=outStorage.slice+byte;
-                    const int64_t at=capture+tile+target.throughput().tile_rows-1+
+                    const int64_t at=capture+ftlpu::sxm_fifo::output_offset+
                         *target.transport_latency(target::StreamEndpoint::SxmResult,
                             target::StreamEndpoint::Mem,target::StreamDirection::West,slice);
+                    // SXM emits each complete transposed group in producer
+                    // order. The write addresses can place either group first.
                     direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
-                        side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base,
-                        36+byte,tile,1,1,packedColumns,tile,tile,1,1,0,-1,outStorage.bank);
+                        side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+(reverseGroups?tile:0),
+                        36+byte,tile,1,1,packedColumns,tile,reverseGroups?-tile:tile,1,1,0,-1,outStorage.bank);
                     end=std::max(end,at+packedColumns*tile);
                 }
             }
@@ -1027,7 +1032,7 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     // instruction sequence. Every generated value is executed by VXM.
     llvm::SmallVector<kernel::VectorAluOp> semantic;
     function.walk([&](kernel::VectorAluOp op) {
-        if (op.getKind() == "sigmoid" || op.getKind() == "softplus")
+        if (op.getKind() == "sigmoid" || op.getKind() == "softplus" || op.getKind() == "sqrtsoftplus")
             semantic.push_back(op);
     });
     mlir::IRRewriter expansion(function.getContext());
@@ -1050,7 +1055,38 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         };
         auto x = op.getLhs();
         mlir::Value result;
-        if (op.getKind() == "sigmoid") {
+        if (op.getKind() == "sqrtsoftplus") {
+            // Evaluate exp(-|x|) with FP32 multiplies. Range reduction keeps
+            // the Taylor argument in [-1/2,0]; below exp(-64) even its square
+            // root is < 1.3e-14. This avoids FP16 LUT rounding near Top-K ties.
+            const auto unary = [&](llvm::StringRef kind, mlir::Value a, float imm=0.f) {
+                return alu(kind,a,{},imm);
+            };
+            auto negAbs = unary("negate",alu("max",x,unary("negate",x)));
+            auto z = unary("multiply",unary("max",negAbs,-64.f),1.f/128);
+            auto exponential = unary("add",unary("multiply",z,1.f/40320),1.f/5040);
+            for (float c : {1.f/720,1.f/120,1.f/24,1.f/6,0.5f,1.f,1.f})
+                exponential = unary("add",alu("multiply",exponential,z),c);
+            for (int i=0;i<6;++i) exponential=alu("multiply",exponential,exponential);
+            auto halfExp=exponential;
+            exponential=alu("multiply",exponential,exponential);
+            auto denominator=unary("add",exponential,2.f);
+            auto inv=unary("reciprocal",denominator);
+            inv=alu("multiply",inv,unary("add",unary("negate",alu("multiply",denominator,inv)),2.f));
+            auto t=alu("multiply",exponential,inv);
+            auto square=alu("multiply",t,t);
+            auto p=unary("add",unary("multiply",square,1.f/11),1.f/9);
+            for (float c : {1.f/7,1.f/5,1.f/3,1.f}) p=unary("add",alu("multiply",p,square),c);
+            auto s=alu("add",unary("max",x),unary("multiply",alu("multiply",t,p),2.f));
+            // For small s, sqrt(log1p(t)) differs from sqrt(t) by O(t^1.5).
+            // Use that tail below the FP16 normal range of the rsqrt seed.
+            constexpr float floor=1.f/16384;
+            auto seed=unary("rsqrt",unary("max",s,floor));
+            auto root=alu("multiply",s,seed);
+            result=alu("multiply",root,unary("add",unary("multiply",alu("multiply",root,seed),-0.5f),1.5f));
+            auto tail=unary("negate",unary("max",unary("negate",halfExp),-1.f/128));
+            result=alu("max",result,tail);
+        } else if (op.getKind() == "sigmoid") {
             auto neg = alu("negate", x);
             auto exponential = alu("exp", neg);
             result = alu("reciprocal", alu("add", exponential, {}, 1.0f));
@@ -1453,8 +1489,8 @@ mlir::LogicalResult lowerVectorAluSchedules(mlir::IRRewriter& r,
 {
     if (mlir::failed(planVectorAluMemory(function, target))) return mlir::failure();
     if (mlir::failed(lowerScaledMatvecSchedules(r,function,target))) return mlir::failure();
-    if(function->hasAttr("native_row_scale_words"))
-        return emitNativePackedRowScale(r,function,target);
+    if(function->hasAttr("native_packed_update_lhs"))
+        return emitNativePackedUpdate(r,function,target);
     if(function->hasAttr("native_pointwise_words_0"))
         if(auto match=matchSiluMultiply(function))
             return emitNativeSiluMultiply(r,function,target,*match);

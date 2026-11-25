@@ -17,7 +17,7 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
     const auto resultType = op.getResult().getType();
     const int64_t tile = target.throughput().mxm_rows;
     const bool fp8 = llvm::isa<mlir::Float8E4M3FNType>(rhsType.getElementType());
-    const bool fp32Partial = fp8 && resultType.getElementType().isF32();
+    const bool fp32Partial = resultType.getElementType().isF32();
     const auto blockScales = op->getAttrOfType<mlir::DenseF32ArrayAttr>("rhs_block_scales");
     if (fp8 && (!lhsType.getElementType().isBF16() || tile != 32
         || (!resultType.getElementType().isBF16() && !fp32Partial)
@@ -101,7 +101,7 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
             "fp16_pair_planar", "both");
         auto weight = fixed_allocation(PlacementKind::Weight,
             weightSlices, 0,
-            (op.getN() / (2 * tile)) * (op.getK() / tile) * 4,
+            (op.getN() / (2 * tile)) * (op.getK() / tile) * (tile / weightSlices.size()),
             rhsBytes, "w8a16_mxm_weight_striped", "both");
         auto result = fixed_allocation(PlacementKind::FinalResult,
             llvm::ArrayRef<int64_t>(resultSlices).take_front(fp32Partial ? 4 : 2), 0,

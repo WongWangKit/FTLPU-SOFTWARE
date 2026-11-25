@@ -211,7 +211,8 @@ def main():
         runtime=stats,runtime_trace_cycles=end,diagnostic_host_readback_cycles=host,errors=errors,chunk_boundary=boundary,
         scope='Complete GDN attention; no input RMSNorm, residual or FFN')
     (out/'summary.json').write_text(json.dumps(summary,indent=2));print(json.dumps(summary,indent=2))
-    run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs','--pre-execution-dir',out/'actual.pre_execution'],out/'export.log')
+    run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs',
+         '--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log')
     assert passed,errors
 
 

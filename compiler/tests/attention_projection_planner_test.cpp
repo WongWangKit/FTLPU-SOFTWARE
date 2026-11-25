@@ -7,7 +7,8 @@ int main()
 {
     using namespace ftlpu::compiler;
     const target::LPUTargetModel target;
-    const schedule::AttentionProjectionPlanner planner({128, 576, 9, 3, 64}, target);
+    const auto tile = target.throughput().mxm_rows;
+    const schedule::AttentionProjectionPlanner planner({4 * tile, 18 * tile, 9, 3, 2 * tile}, target);
     int64_t query = 0;
     int64_t key = 0;
     int64_t value = 0;

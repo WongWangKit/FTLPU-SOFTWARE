@@ -1,0 +1,77 @@
+{
+  "status": "passed",
+  "endpoint": "attention_inputs",
+  "precision": "W8A16",
+  "shape": [
+    1,
+    360,
+    24,
+    128
+  ],
+  "grid": [
+    9,
+    5,
+    8
+  ],
+  "model": "Wan-AI/Wan2.2-TI2V-5B",
+  "layer": 0,
+  "input": "post-modulation self-attention activation [S,D], rounded to BF16",
+  "output_order": "token, head, channel",
+  "persistent_state": [],
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "outputs": [
+    {
+      "name": "q",
+      "dtype": "f32",
+      "scale": 0.0030086505131458672,
+      "relative_l2_w8": 2.4710030288588314e-07,
+      "max_abs_w8": 5.7220458984375e-06,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 1.817806696635671e-05,
+      "relative_l2_fp32": 0.03839821368455887
+    },
+    {
+      "name": "k",
+      "dtype": "f32",
+      "scale": 0.005025460025456946,
+      "relative_l2_w8": 2.2292655899036617e-07,
+      "max_abs_w8": 4.291534423828125e-06,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 1.599254392203875e-05,
+      "relative_l2_fp32": 0.06030542403459549
+    },
+    {
+      "name": "v",
+      "dtype": "bf16",
+      "scale": 0.0014380201345353615,
+      "relative_l2_w8": 0.0,
+      "max_abs_w8": 0.0,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 2.479856993886642e-05,
+      "relative_l2_fp32": 0.019455311819911003
+    }
+  ],
+  "limit_relative_l2": 0.001,
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "acceptance_reference": "hardware_order_w8",
+  "runtime": {
+    "cycles": 393991,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 5086,
+    "weight_page_prefetches": 18,
+    "weight_page_prefetch_bytes": 61440000,
+    "execution_epochs": 19,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "input_cycles": 27637,
+    "invocation_cycles": 399077,
+    "diagnostic_readback_cycles": 57858,
+    "total_cycles_including_readback": 484572
+  },
+  "reference_verdicts": {
+    "hardware_order_w8": true,
+    "pytorch_w8": false
+  }
+}

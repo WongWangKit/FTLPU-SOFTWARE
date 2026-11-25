@@ -1,0 +1,138 @@
+{
+  "status": "passed",
+  "scope": "standalone up projection, tanh GELU, down projection with bias",
+  "model": "Wan-AI/Wan2.2-TI2V-5B",
+  "layer": 0,
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "shape": [
+    1,
+    360,
+    3072
+  ],
+  "endpoint": "ffn.2.bias",
+  "input_file": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\wan2_2_ti2v_5b_lpu_max\\pre_ffn_360\\integrated_pv_prefetch\\actual.0.bin",
+  "input_sha256": "00afeffff0f91310494c26757a1315f210ac29494c622c4f5392d31330d33c1b",
+  "output_dtype": "bf16",
+  "persistent_state": [],
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 944692,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 5981,
+    "weight_page_prefetches": 69,
+    "weight_page_prefetch_bytes": 304128000,
+    "execution_epochs": 70,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 23949,
+    "invocation_cycles": 950673,
+    "output_ready_cycle": 974622,
+    "diagnostic_readback_cycles": 23222,
+    "total_cycles_including_readback": 997844
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "pytorch_w8": {
+    "relative_l2": 0.0007328082574531436,
+    "max_abs": 0.125,
+    "outside_tolerance": 13205,
+    "first_mismatches": [
+      {
+        "index": 115,
+        "actual": -0.04443359375,
+        "reference": -0.04541015625
+      },
+      {
+        "index": 119,
+        "actual": 0.019287109375,
+        "reference": 0.019775390625
+      },
+      {
+        "index": 203,
+        "actual": 0.037841796875,
+        "reference": 0.037109375
+      },
+      {
+        "index": 295,
+        "actual": -0.054931640625,
+        "reference": -0.05419921875
+      },
+      {
+        "index": 386,
+        "actual": -0.015869140625,
+        "reference": -0.016845703125
+      },
+      {
+        "index": 554,
+        "actual": 0.0003643035888671875,
+        "reference": 0.000278472900390625
+      },
+      {
+        "index": 670,
+        "actual": -0.111328125,
+        "reference": -0.11279296875
+      },
+      {
+        "index": 681,
+        "actual": -0.044921875,
+        "reference": -0.045654296875
+      }
+    ]
+  },
+  "fp32": {
+    "relative_l2": 0.022880008444190025,
+    "max_abs": 0.6771125793457031,
+    "outside_tolerance": 881263,
+    "first_mismatches": [
+      {
+        "index": 0,
+        "actual": 0.140625,
+        "reference": 0.17499294877052307
+      },
+      {
+        "index": 1,
+        "actual": 1.2734375,
+        "reference": 1.1550793647766113
+      },
+      {
+        "index": 2,
+        "actual": -1.953125,
+        "reference": -2.091801881790161
+      },
+      {
+        "index": 3,
+        "actual": 1.828125,
+        "reference": 1.753771185874939
+      },
+      {
+        "index": 5,
+        "actual": 5.5625,
+        "reference": 5.670967102050781
+      },
+      {
+        "index": 6,
+        "actual": 0.244140625,
+        "reference": 0.19107556343078613
+      },
+      {
+        "index": 8,
+        "actual": -3.5,
+        "reference": -3.597525119781494
+      },
+      {
+        "index": 9,
+        "actual": 0.640625,
+        "reference": 0.6487194299697876
+      }
+    ]
+  }
+}

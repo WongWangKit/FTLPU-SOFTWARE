@@ -75,8 +75,11 @@ def main():
     plan = json.loads((after_dir/'graph_plan.json').read_text())
     normalizers = [n for n in plan['nodes'] if n['name'].endswith('.normalize')]
     schedule = (after_dir/'decoder_layer.schedule.mlir').read_text()
-    windows = re.findall(r'ftlpu.schedule.timeline \{end = (\d+) : i64, name = "([^"\n]*vector\.native_row_scale)", start = (\d+) : i64\}', schedule)
-    assert len(windows) == len(normalizers) == after['native_row_scale_count']
+    scale_owners = re.findall(r'ftlpu.schedule.timeline \{end = \d+ : i64, name = "([^"\n]+)\.vector\.native_row_scale", start = \d+ : i64\}', schedule)
+    assert len(scale_owners) == after['native_row_scale_count']
+    normalizer_names = {node['name'] for node in normalizers}
+    normalized = collections.Counter(name for name in scale_owners if name in normalizer_names)
+    assert normalized == collections.Counter(node['name'] for node in normalizers)
     assert len(fused_edges(plan)) == 16  # GLM seq32, two KV groups, 16 query blocks.
     for n in normalizers:
         assert n['tight_serial_schedule']
@@ -113,7 +116,8 @@ def main():
         mem_issues_before=old_mem, mem_issues_after=new_mem,
         runtime_coverage={r:dict(before=coverage(before_dir, r), after=coverage(after_dir, r))
                           for r in ('VXM.C0', 'MXM.E0.Compute', 'MXM.W0.Compute')},
-        native_row_scale_windows=len(windows), probability_streaming_windows=len(fused_edges(plan)),
+        native_row_scale_windows=len(scale_owners), native_normalization_windows=sum(normalized.values()),
+        probability_streaming_windows=len(fused_edges(plan)),
         physical_capacity='passed; one active FU 3D context per ICU queue',
         audits=audit_summaries,
         notes=['Core QK/causal online softmax/PV only; excludes O projection, residual and FFN.',

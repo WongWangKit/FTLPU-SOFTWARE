@@ -1,0 +1,21 @@
+{
+  "status": "running",
+  "scope": "standalone up projection, tanh GELU, down projection with bias",
+  "model": "Wan-AI/Wan2.2-TI2V-5B",
+  "layer": 0,
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "shape": [
+    1,
+    120,
+    3072
+  ],
+  "endpoint": "ffn.2.bias",
+  "input_file": "E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE\\results\\wan2_2_ti2v_5b_lpu_max\\pre_ffn_120\\integrated_pv_prefetch\\actual.0.bin",
+  "input_sha256": "3cafadf3772970e49f70d1efd08af0a584def6395b589e3ceb63eaea4440a837",
+  "output_dtype": "bf16",
+  "persistent_state": [],
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001
+}

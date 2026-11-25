@@ -80,6 +80,18 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
      !std::isfinite(factor) || factor<=0 || !std::isfinite(betaFast) || betaFast<=0 ||
      !std::isfinite(betaSlow) || betaSlow<=0 || rotaryOffset<0 || rotaryOffset+rotaryDim>width)
     throw std::runtime_error("standalone interleaved RoPE requires aligned tokens/rotary dimension and a valid rotary region");
+  // Split a ragged sequence before padding: only the last tile needs new
+  // storage. Absolute positions and the producer's planar views survive.
+  if(tokens>32 && (tokens%32 || (tokens>128 && !input.external()))) {
+    std::vector<Tensor> tiles;
+    for(I first=0;first<tokens;first+=32) {
+      const I count=std::min<I>(32,tokens-first);
+      auto result=lowerInterleavedRotary(name+".tokens"+std::to_string(first),sliceRows(input,first,count),
+          rotaryDim,rotaryOffset,theta,inverse,position+first*positionStride,positionStride,originalLength,factor,betaFast,betaSlow);
+      result.shape={count,heads*width};tiles.push_back(result);
+    }
+    auto result=concat(tiles);result.shape=input.shape;return result;
+  }
   if(tokens%32) {
     // A sliced producer may already own a complete mirrored planar token
     // tile (for example a padded normalization result). Reuse its actual
@@ -138,18 +150,6 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     auto result=lowerInterleavedRotary(name,tile,
         rotaryDim,rotaryOffset,theta,inverse,position,positionStride,originalLength,factor,betaFast,betaSlow);
     return sliceRows(result,0,tokens);
-  }
-  if(tokens>128 && !input.external()) {
-    // Keep long-sequence producer tiles independently consumable. This is a
-    // view/scheduling split, with original absolute RoPE positions preserved.
-    std::vector<Tensor> tiles;
-    for(I first=0;first<tokens;first+=32) {
-      auto chunk=view(input,range(32*heads*width,first*heads*width),{32,heads,width});
-      auto result=lowerInterleavedRotary(name+".tokens"+std::to_string(first),chunk,
-          rotaryDim,rotaryOffset,theta,inverse,position+first*positionStride,positionStride,originalLength,factor,betaFast,betaSlow);
-      result.shape={32,heads*width};tiles.push_back(result);
-    }
-    auto result=concat(tiles);result.shape=input.shape;return result;
   }
   auto resident=input;
   const auto wide=policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");

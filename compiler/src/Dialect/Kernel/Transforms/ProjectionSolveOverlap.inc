@@ -48,10 +48,10 @@ void planProjectionSolveOverlap(Planner& planner, std::vector<Tensor>& finals) {
     std::rotate(planner.nodes.begin()+solveIndex,planner.nodes.begin()+candidate,
                 planner.nodes.begin()+candidate+1);
     const auto remap=[&](Tensor& tensor) {
-      for(auto& ref:tensor.refs) {
-        if(ref.node==candidate)ref.node=solveIndex;
-        else if(ref.node>=solveIndex && ref.node<candidate)++ref.node;
-      }
+      tensor.refs.remapNodes([&](I node) {
+        if (node==candidate) return solveIndex;
+        return node>=solveIndex && node<candidate ? node+1 : node;
+      });
     };
     for(auto& node:planner.nodes) {
       for(auto& input:node.inputs)remap(input);

@@ -3,15 +3,17 @@
 Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
     const Tensor &key, const Tensor &value, const Tensor &output,
     float scale, bool causal, I position,
-    mlir::DenseF32ArrayAttr sinks = {}, I window = 0) {
+    mlir::DenseF32ArrayAttr sinks = {}, I window = 0, I liveQueries = 0) {
   const I batches=query.shape[0], tokens=query.shape[1], heads=query.shape[2];
   const I width=query.shape[3], kvTokens=key.shape[1], kvHeads=key.shape[2];
   if(std::getenv("FTLPU_GRAPH_PROGRESS")) llvm::errs()<<"native dense attention: D="<<width<<" heads="<<heads<<" sinks="<<(sinks?sinks.size():0)<<"\n";
   const I tile=target.throughput().mxm_rows;
-  if(tile!=32 || (tokens!=1 && tokens%tile) || position%tile ||
+  const bool partialWindowTile = tile == 32 && causal && window > 0 &&
+      tokens > 1 && tokens % tile != 0;
+  if(tile!=32 || (tokens!=1 && tokens%tile && !partialWindowTile) || position%tile ||
       (width!=32 && width!=64 && width!=128 && width!=256 && width!=512))
     throw std::runtime_error("native dense attention supports Tq=1 or 32-aligned Tq, aligned positions, head width 32/64/128/256/512");
-  if(window && position+tokens>window) {
+  if(window && (position+tokens>window || partialWindowTile)) {
     // Exact bounded-window fallback using the existing attention core.
     // Each query sees only its causal KV interval, so no extra mask ISA or
     // host-side attention computation is required. RoPE positions remain
@@ -31,20 +33,32 @@ Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
     // Before the first eviction, the ordinary causal core already expresses
     // the exact window. Preserve its aligned batched work instead of issuing
     // one core invocation per query throughout the whole prefill.
-    const I prefix=std::min(tokens,std::max<I>(0,window-position))/tile*tile;
+    const I beforeEviction=std::min(tokens,std::max<I>(0,window-position));
+    const I prefix=causal?beforeEviction:beforeEviction/tile*tile;
     for(I batch=0;batch<batches;++batch) {
       for(I first=0;first<prefix;first+=tile) {
         // Each M tile has its own result lifetime. A later window query must
         // not pin the entire pre-eviction context while output projection
         // waits for all tokens of its input.
-        auto q=view(residentQ,range(tile*heads*width,(batch*tokens+first)*heads*width),{1,tile,heads,width});
-        const I end=std::min<I>(kvTokens,position+first+tile);
+        const I count=std::min<I>(tile,prefix-first);
+        const I rowWidth=heads*width;
+        auto qRows=range(count*rowWidth,(batch*tokens+first)*rowWidth);
+        if(count<tile) {
+          // Fill inactive query lanes with an address view of the last real row.
+          // Valid query lanes are independent; never insert dummy keys into softmax.
+          const auto last=range(rowWidth,(batch*tokens+first+count-1)*rowWidth);
+          for(I row=count;row<tile;++row)qRows.insert(qRows.end(),last.begin(),last.end());
+        }
+        auto q=view(residentQ,qRows,{1,tile,heads,width});
+        const I end=std::min<I>(kvTokens,position+first+count);
         auto k=view(residentK,range(end*kvHeads*width,batch*kvTokens*kvHeads*width),{1,end,kvHeads,width});
         auto v=view(residentV,range(end*kvHeads*width,batch*kvTokens*kvHeads*width),k.shape);
         auto o=output;o.shape=q.shape;
         auto result=lowerDenseAttention(name+".prefix"+std::to_string(batch)+"_"+std::to_string(first),q,k,v,o,
-            scale,causal,position+first,sinks,0);
-        result.shape={tile,heads*width};rows.push_back(result);
+            scale,causal,position+first,sinks,0,count);
+        result.shape={tile,rowWidth};
+        if(count<tile)result=view(result,range(count*rowWidth),{count,rowWidth});
+        rows.push_back(result);
       }
       for(I token=prefix;token<tokens;++token) {
         const I absolute=position+token;
@@ -88,7 +102,7 @@ Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
       auto k=view(key,ki,{batches,kvTokens,1,width});
       auto v=view(value,ki,k.shape); auto o=output;o.shape=q.shape;
       const auto subSinks=sinks?mlir::DenseF32ArrayAttr::get(&context,sinks.asArrayRef().slice(h,count)):mlir::DenseF32ArrayAttr{};
-      parts.push_back(lowerDenseAttention(name+".heads"+std::to_string(h),q,k,v,o,scale,causal,position,subSinks,window));
+      parts.push_back(lowerDenseAttention(name+".heads"+std::to_string(h),q,k,v,o,scale,causal,position,subSinks,window,liveQueries));
       parts.back().shape={batches*tokens,count*width}; h+=count;
     }
     auto result=concat(parts,1);result.shape=output.shape;return result;
@@ -118,7 +132,7 @@ Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
     stream<<">";sinkConfig=stream.str();
   }
   const auto config="{seq_len = "+std::to_string(tokens)+" : i64, kv_seq_len = "+std::to_string(paddedKv)+
-      " : i64, actual_kv_len = "+std::to_string(kvTokens)+" : i64, current_len = "+std::to_string(tokens)+
+      " : i64, actual_kv_len = "+std::to_string(kvTokens)+" : i64, current_len = "+std::to_string(liveQueries?liveQueries:tokens)+
       " : i64, position_offset = "+std::to_string(position)+" : i64, hidden = "+std::to_string(heads*width)+
       " : i64, query_heads = "+std::to_string(heads)+" : i64, kv_heads = "+std::to_string(kvHeads)+
       " : i64, head_dim = "+std::to_string(width)+" : i64, kv_cache_resident_tokens = "+std::to_string(paddedKv)+

@@ -1,0 +1,70 @@
+{
+  "status": "passed",
+  "endpoint": "accumulator",
+  "precision": "W8A16",
+  "shape": [
+    1,
+    120,
+    24,
+    128
+  ],
+  "grid": [
+    3,
+    5,
+    8
+  ],
+  "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "outputs": [
+    {
+      "name": "q",
+      "dtype": "f32",
+      "scale": 0.0030086505131458672,
+      "relative_l2_w8": 0.0,
+      "relative_l2_fp32": 0.0404355488717556,
+      "max_abs_w8": 0.0,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 1.470779125156696e-07
+    },
+    {
+      "name": "k",
+      "dtype": "f32",
+      "scale": 0.005025460025456946,
+      "relative_l2_w8": 0.0,
+      "relative_l2_fp32": 0.061002183705568314,
+      "max_abs_w8": 0.0,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 1.3298497947289434e-07
+    },
+    {
+      "name": "v",
+      "dtype": "f32",
+      "scale": 0.0014380201345353615,
+      "relative_l2_w8": 0.0,
+      "relative_l2_fp32": 0.019317012280225754,
+      "max_abs_w8": 0.0,
+      "outside_tolerance": 0,
+      "relative_l2_pytorch_w8": 1.363662960329748e-07
+    }
+  ],
+  "limit_relative_l2": 0.001,
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "runtime": {
+    "cycles": 72210,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 554921,
+    "weight_page_prefetches": 9,
+    "weight_page_prefetch_bytes": 30720000,
+    "execution_epochs": 10,
+    "input_cycles": 35584,
+    "invocation_cycles": 627131,
+    "diagnostic_readback_cycles": 155974,
+    "total_cycles_including_readback": 818689
+  },
+  "acceptance_reference": "hardware_order_w8",
+  "reference_verdicts": {
+    "hardware_order_w8": true,
+    "pytorch_w8": true
+  }
+}

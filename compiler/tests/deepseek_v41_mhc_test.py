@@ -81,8 +81,12 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('build-dir','target-config','weights','output-dir'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--hidden',type=int,default=5120);p.add_argument('--tokens',type=int,default=32)
-    p.add_argument('--stage',choices=('all','mixes','pre','post'),default='all')
+    p.add_argument('--stage',choices=('all','entry','mixes','pre','post'),default='all',
+                   help='entry computes mixes and collapses four input streams; no sublayer or post expansion')
     p.add_argument('--fixture',choices=('unequal-streams','layer0-entry'),default='unequal-streams')
+    p.add_argument('--weight-branch',choices=('attn','ffn'),help='Select mHC parameters from a full-layer weight manifest')
+    p.add_argument('--residual',type=Path,help='Logical BF16-valued [tokens,4,hidden] input (.npy)')
+    p.add_argument('--incoming-pre',type=Path,help='Paired BF16 pre_mix [tokens,4] from the residual producer')
     p.add_argument('--baseline',type=Path,help='Compare a saved passing run with identical logical inputs, runtime and hardware')
     p.add_argument('--prepare-only',action='store_true');p.add_argument('--reuse-prepared',action='store_true')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -92,7 +96,15 @@ def main():
     manifest=json.loads((a.weights/'provenance.json').read_text())
     if manifest['revision']!=REVISION:raise ValueError('checkpoint revision mismatch')
     params={};original={}
-    for role,entry in manifest['tensors'].items():
+    if a.weight_branch:
+        branch=a.weight_branch
+        entries={role:manifest['tensors'][f'hc_{branch}_{role}'] for role in ('fn','scale','base')}
+        for role,entry in entries.items():
+            assert entry['name']==f"layers.{manifest['layer']}.hc_{branch}_{role}"
+    else:
+        branch=manifest['branch']
+        entries=manifest['tensors']
+    for role,entry in entries.items():
         path=a.weights/entry['file'];raw=path.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=entry['sha256']:raise ValueError('BF16 weight checksum')
         params[role]=read_bf16(path,entry['shape'])
@@ -105,27 +117,38 @@ def main():
     y=bf16(rng.normal(size=(a.tokens,a.hidden)).astype('f4')*.25)
     incoming=rng.uniform(.1,1.,size=(a.tokens,4)).astype('f4');incoming=bf16(incoming/incoming.sum(axis=-1,keepdims=True))
     if a.fixture=='layer0-entry':
+        if a.residual:p.error('--residual requires a four-stream entry fixture')
         x=np.repeat(x[:,:1,:],4,axis=1)
         incoming=np.zeros((a.tokens,4),dtype='f4');incoming[:,0]=1
+    if a.residual:
+        x=np.load(a.residual,allow_pickle=False)
+        if x.shape!=(a.tokens,4,a.hidden) or not np.isfinite(x).all() or not np.array_equal(x,bf16(x)):
+            raise ValueError('Expected finite BF16 residual in [tokens,4,hidden] order')
+    if a.incoming_pre:
+        if not a.residual or a.stage not in ('entry','all','pre'):
+            p.error('--incoming-pre requires a matching --residual and an mHC collapse')
+        incoming=np.load(a.incoming_pre,allow_pickle=False)
+        if incoming.shape!=(a.tokens,4) or not np.isfinite(incoming).all() or not np.array_equal(incoming,bf16(incoming)):
+            raise ValueError('Expected finite BF16 incoming pre_mix in [tokens,4] order')
     gold=reference(x,params['fn'],params['scale'],params['base'])
     legacy=reference(x,original['fn'],original['scale'],original['base'],narrow=False)
     all_gold=gold+[collapse(x,incoming),expand(y,x,gold[1],gold[2])]
     model=Model(out,quantize_activation=False);model.input('x',x)
-    if a.stage in ('all','mixes'):
+    if a.stage in ('all','entry','mixes'):
         for role in ('fn','scale','base'):model.input(role,params[role])
         names=['pre','post','comb','projection'];shapes=[(a.tokens,4),(a.tokens,4),(a.tokens,4,4),(a.tokens,24)]
         for name,shape in zip(names,shapes):model.types[name]=model.ty(shape)
         model.ops.append('%pre, %post, %comb, %projection = "ftlpu.kernel.hc_mixes"(%x, %fn, %scale, %base) '
             '{iterations=20:i64,epsilon=1.000000e-06:f32,norm_epsilon=1.000000e-20:f32,ftlpu.logical_name="hc_mixes"} : ('+
             ','.join(model.types[n] for n in ['x','fn','scale','base'])+') -> ('+','.join(model.types[n] for n in names)+')')
-    if a.stage in ('all','pre'):
+    if a.stage in ('all','entry','pre'):
         model.input('incoming_pre',incoming)
         model.op('collapsed','hc_pre',['x','incoming_pre'],(a.tokens,a.hidden),generic=True)
     if a.stage in ('all','post'):
         model.input('y',y)
         if a.stage=='post':model.input('post',gold[1]);model.input('comb',gold[2])
         model.op('expanded','hc_post',['y','x','post','comb'],x.shape,generic=True)
-    indices={'all':list(range(6)),'mixes':list(range(4)),'pre':[4],'post':[5]}[a.stage]
+    indices={'all':list(range(6)),'entry':list(range(5)),'mixes':list(range(4)),'pre':[4],'post':[5]}[a.stage]
     names=['pre','post','comb','projection','collapsed','expanded'];outputs=[names[i] for i in indices]
     # Diagnostic output views retain token columns. This changes only the
     # test's readback order; hc_pre/post still consume the semantic [T,H,...]
@@ -143,7 +166,7 @@ def main():
         'module attributes {ftlpu.native_output_pieces=true,',1))
     for i in indices:np.save(out/(names[i]+'.expected.npy'),all_gold[i])
     record=dict(status='preparing',scope='independent mHC '+a.stage,model='DeepSeek-V4.1-Flash-1017',
-        revision=REVISION,layer=manifest['layer'],branch=manifest['branch'],tokens=a.tokens,streams=4,hidden=a.hidden,
+        revision=REVISION,layer=manifest['layer'],branch=branch,tokens=a.tokens,streams=4,hidden=a.hidden,
         real_full_shape=a.hidden==5120,raw_macro=True,persistent_state=None,fixture=a.fixture,
         projection_mapping='BF16 MXM W*X^T, K partitioned across hemispheres; bounded continuous K32 domains retain FP32 ACC, FP32 partial-page sums and normalization before BF16 output',
         external_memory=json.loads(config_bytes)['external_memory'],
@@ -153,6 +176,15 @@ def main():
         sinkhorn_iterations=20,limits=dict(relative_l2=.01,cosine=.9999,row_column_sum_error_vs_reference=.01),
         outputs=outputs,diagnostic_output_view='[flattened feature,token]; transposed back for comparison only',command=[sys.executable,*sys.argv],
         cpu_bf16_policy_difference_from_original_fp32={names[i]:metric(gold[i],legacy[i]) for i in range(4)})
+    if a.stage=='entry':
+        record['entry_contract']=dict(
+            inputs=dict(x=[a.tokens,4,a.hidden],incoming_pre=[a.tokens,4]),
+            outputs=dict(collapsed=[a.tokens,a.hidden],pre=[a.tokens,4],post=[a.tokens,4],comb=[a.tokens,4,4]),
+            incoming_pre_source=str(a.incoming_pre.resolve()) if a.incoming_pre else 'independent BF16 entry fixture',
+            generated_pre_consumer='next sublayer (current layer FFN for the attention branch)',
+            post_and_comb_consumer='current sublayer output expansion, outside this entry test',
+            excludes=['attention input RMSNorm','attention','mHC post expansion','FFN'],
+            residual_preserved='input X remains the logical residual; no persistent KV state')
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
                FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
@@ -191,10 +223,10 @@ def main():
                     compute[row['resource']]=compute.get(row['resource'],0)+count
         # Each trace block spans a K32 matrix operation, not one FU issue.
         record['mxm_compute_blocks']=compute
-        if a.stage in ('all','mixes'):
+        if a.stage in ('all','entry','mixes'):
             assert any(k.startswith('MXM.E') and v>0 for k,v in compute.items()),'mHC projection must execute east MXM'
             assert any(k.startswith('MXM.W') and v>0 for k,v in compute.items()),'mHC projection must execute west MXM'
-        if a.stage in ('all','mixes'):
+        if a.stage in ('all','entry','mixes'):
             comb=actual[2].astype('f4')
             record['sinkhorn_checks']=dict(row_sum_max_abs=float(abs(comb.sum(-1)-1).max()),
                 column_sum_max_abs=float(abs(comb.sum(-2)-1).max()),nonnegative=bool((comb>=0).all()),
@@ -221,8 +253,8 @@ def main():
             for field in ('target','runner'):
                 assert previous['signatures'][field]==sig[field],f'baseline executable/config differs: {field}'
             logical_inputs=['x.bin']
-            if a.stage in ('all','mixes'):logical_inputs+=['fn.bin','scale.bin','base.bin']
-            if a.stage in ('all','pre'):logical_inputs+=['incoming_pre.bin']
+            if a.stage in ('all','entry','mixes'):logical_inputs+=['fn.bin','scale.bin','base.bin']
+            if a.stage in ('all','entry','pre'):logical_inputs+=['incoming_pre.bin']
             if a.stage in ('all','post'):logical_inputs+=['y.bin']
             if a.stage=='post':logical_inputs+=['post.bin','comb.bin']
             for file in logical_inputs:

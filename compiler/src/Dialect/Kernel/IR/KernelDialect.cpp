@@ -101,10 +101,10 @@ LogicalResult BlockFp8ProjectionOp::verify()
         || !isa<Float8E4M3FNType>(w.getElementType()) || !isa<Float8E8M0FNUType>(s.getElementType()))
         return emitOpError("requires BF16 activation/output, E4M3FN weights and UE8M0 scales");
     const auto m = x.getDimSize(0), k = x.getDimSize(1), n = w.getDimSize(0);
-    if (m <= 0 || (m > 32 && m % 32) || k <= 0 || k % (32*groups) || n <= 0 || n % (64*groups)
+    if (m <= 0 || k <= 0 || k % (32*groups) || n <= 0 || n % (64*groups)
         || w.getDimSize(1) != k/groups || s.getDimSize(0) != n / 32 || s.getDimSize(1) != k/groups / 32
         || y.getDimSize(0) != m || y.getDimSize(1) != n)
-        return emitOpError("requires M1..32 or aligned M, K32, N64 and matching scale/output shapes");
+        return emitOpError("requires positive M, K32, N64 and matching scale/output shapes");
     return success();
 }
 
@@ -145,6 +145,86 @@ LogicalResult HcMixesOp::verify() {
         return emitOpError("requires 1..64 Sinkhorn iterations and finite positive epsilons");
     return success();
 }
+LogicalResult EngramGateOp::verify() {
+    const auto x=getInput().getType();
+    if(!hcStreamType(x))return emitOpError("requires BF16 [T,H,D], T/D aligned to 32");
+    const int64_t t=x.getDimSize(0),h=x.getDimSize(1),d=x.getDimSize(2);
+    if(getKey().getType()!=x || getResult().getType()!=x ||
+       !hcTensorType(getValue().getType(),{t,d}) ||
+       !hcTensorType(getQWeight().getType(),{h,d}) ||
+       !hcTensorType(getKWeight().getType(),{h,d}))
+        return emitOpError("mismatched Engram stream/key/value/normalization weights");
+    const auto g=getGate().getType();
+    if(g.getShape()!=ArrayRef<int64_t>({t,h}) || !g.getElementType().isF32())
+        return emitOpError("requires FP32 gate[T,H]");
+    if(!std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat()<=0 ||
+       !std::isfinite(getClampMin().convertToFloat()) || getClampMin().convertToFloat()<1e-6f)
+        return emitOpError("requires positive epsilon and clamp_min >= 1e-6");
+    return success();
+}
+LogicalResult CsaCompressorOp::verify() {
+    auto x=getInput().getType(),w=getKvWeight().getType();
+    if(!x.hasStaticShape() || x.getRank()!=2 || !x.getElementType().isBF16() ||
+       !w.hasStaticShape() || w.getRank()!=2 || !w.getElementType().isBF16())
+        return emitOpError("requires static BF16 X[T,D] and Wkv[H,D]");
+    const int64_t t=x.getDimSize(0),d=x.getDimSize(1),h=w.getDimSize(0);
+    if(t<1 || d<32 || d%32 || h<32 || h%32 || w.getDimSize(1)!=d ||
+       getGateWeight().getType()!=w || !hcTensorType(getNormWeight().getType(),{h}))
+        return emitOpError("requires positive T, D/H multiples of 32, matching weights");
+    if(getStartPos()<0 || !std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat()<=0)
+        return emitOpError("requires nonnegative start_pos and positive finite epsilon");
+    const int64_t groups=(getStartPos()%2+t)/2;
+    const auto fp32=[](RankedTensorType ty,ArrayRef<int64_t> shape) {
+        return ty.hasStaticShape() && ty.getShape()==shape && ty.getElementType().isF32();
+    };
+    if(!hcTensorType(getResult().getType(),{groups,h}) ||
+       !fp32(getPendingKv().getType(),{1,h}) || !fp32(getPendingScore().getType(),{1,h}) ||
+       !fp32(getNextKv().getType(),{1,h}) || !fp32(getNextScore().getType(),{1,h}) ||
+       !fp32(getProjectedKv().getType(),{t,h}) || !fp32(getProjectedScore().getType(),{t,h}) ||
+       !fp32(getPooled().getType(),{groups,h}))
+        return emitOpError("mismatched compressor outputs or FP32 pending state");
+    return success();
+}
+LogicalResult IndexerScoresOp::verify() {
+    auto q=getQuery().getType(),k=getKey().getType();
+    if(!q.hasStaticShape() || q.getRank()!=3 || !q.getElementType().isBF16() ||
+       !k.hasStaticShape() || k.getRank()!=2 || !k.getElementType().isBF16())
+        return emitOpError("requires BF16 Q[T,H,D] and K[C,D]");
+    const int64_t t=q.getDimSize(0),h=q.getDimSize(1),d=q.getDimSize(2),c=k.getDimSize(0);
+    if(t<1 || h<1 || h%2 || d<32 || d%32 || c<1 || k.getDimSize(1)!=d ||
+       !hcTensorType(getHeadWeights().getType(),{t,h}) || !hcTensorType(getResult().getType(),{t,c}))
+        return emitOpError("requires positive T, even H, D32, compatible head weights/output");
+    return success();
+}
+LogicalResult PositionTopKOp::verify() {
+    auto s=getScores().getType(),o=getResult().getType();
+    if(!s.hasStaticShape() || s.getRank()!=2 ||
+       (!s.getElementType().isF32() && !s.getElementType().isBF16()))
+        return emitOpError("requires finite BF16/FP32 scores[T,C]");
+    const int64_t t=s.getDimSize(0),c=s.getDimSize(1);
+    const auto slots=std::min<int64_t>(getK(),c);
+    const bool packed=(*this)->hasAttr("ftlpu.dma_index_bytes");
+    SmallVector<int64_t,2> shape=packed ? SmallVector<int64_t,2>{((t+7)/8)*slots,32} : SmallVector<int64_t,2>{t,slots};
+    if((packed && getOffset()!=0) || t<1 || c<1 || c>1024 || getK()<1 || getK()>1024 ||
+       getQueryPosition()<0 || getQueryPosition()>16777215-t || getCompressRatio()<1 ||
+       getOffset()<0 || getOffset()>16777215-c ||
+       !o.getElementType().isF32() || o.getShape()!=ArrayRef<int64_t>(shape))
+        return emitOpError("requires positive T, C/K1..1024, nonnegative positions, exact FP32 index range");
+    return success();
+}
+LogicalResult CandidateBlockMaskOp::verify() {
+    auto s=getScores().getType(),o=getResult().getType();
+    if(!s.hasStaticShape() || s.getRank()!=2 || !s.getElementType().isF32())
+        return emitOpError("requires finite FP32 scores[T,C]");
+    const int64_t t=s.getDimSize(0),c=s.getDimSize(1),w=getBlockSize(),k=getKeepBlocks();
+    if(t<1 || t>32 || c<1 || c>16777216 || w<1 || k<1 || k>16777215 ||
+       getQueryPosition()<0 || getQueryPosition()>16777216-t)
+        return emitOpError("invalid causal block selection geometry");
+    const int64_t blocks=1+(c-1)/w;
+    if(!o.getElementType().isF32() || o.getShape()!=ArrayRef<int64_t>({t,blocks}))
+        return emitOpError("requires one FP32 indicator per query and block");
+    return success();
+}
 LogicalResult HcPreOp::verify() {
     auto x=getInput().getType();
     if(!hcStreamType(x,true) || !hcTensorType(getPre().getType(),{x.getDimSize(0),x.getDimSize(1)})
@@ -178,14 +258,49 @@ LogicalResult BiasAddOp::verify()
     const auto bias = getBias().getType();
     const auto result = getResult().getType();
     if (!input.hasStaticShape() || !bias.hasStaticShape()
-        || input.getRank() != 2 || bias.getRank() != 1 || result != input)
+        || input.getRank() != 2 || bias.getRank() != 1 || result.getShape() != input.getShape())
         return emitOpError(
             "requires a static rank-2 input/result and rank-1 bias");
+    const bool roundSum = input.getElementType().isF32()
+        && bias.getElementType().isBF16() && result.getElementType().isBF16();
     if (bias.getDimSize(0) != input.getDimSize(1)
-        || bias.getElementType() != input.getElementType())
+        || (!roundSum && (bias.getElementType() != input.getElementType() || result != input)))
         return emitOpError(
             "requires a bias matching the final input dimension");
     return success();
+}
+
+LogicalResult LayerNormOp::verify()
+{
+    auto x = getInput().getType();
+    if (!x.hasStaticShape() || x.getRank() != 2 || x.getDimSize(0) <= 0 ||
+        x.getDimSize(1) <= 0 || !x.getElementType().isF32() || getResult().getType().getShape()!=x.getShape() ||
+        !(getResult().getType().getElementType().isF32() || getResult().getType().getElementType().isBF16()) ||
+        !std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat() <= 0)
+        return emitOpError("requires FP32 [tokens,channels] and finite positive epsilon");
+    for (auto p : {getGain().getType(), getShift().getType()})
+        if (p.getRank() != 1 || p.getDimSize(0) != x.getDimSize(1) || !p.getElementType().isF32())
+            return emitOpError("requires FP32 gain and shift with one value per channel");
+    return success();
+}
+
+LogicalResult GridRotaryRmsNormOp::verify()
+{
+    const auto x=getInput().getType(), gamma=getGamma().getType(), out=getResult().getType();
+    if (!x.hasStaticShape() || x.getRank()!=2 || x.getDimSize(0)<=0 || x.getDimSize(1)<=0 ||
+        !x.getElementType().isBF16() || gamma.getRank()!=1 || gamma.getDimSize(0)!=x.getDimSize(1) ||
+        !gamma.getElementType().isF32() || out.getShape()!=x.getShape() || !out.getElementType().isF32())
+        return emitOpError("requires BF16 X[S,D], FP32 gamma[D], and FP32 output[S,D]");
+    if (getHeadDim()<6 || getHeadDim()%2 || x.getDimSize(1)%getHeadDim() || getGrid().size()!=3 ||
+        !std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat()<=0 ||
+        !std::isfinite(getTheta().convertToFloat()) || getTheta().convertToFloat()<=0)
+        return emitOpError("invalid grid rotation parameters");
+    int64_t remaining=x.getDimSize(0);
+    for (auto extent:getGrid()) {
+        if (extent<1 || remaining%extent) return emitOpError("grid must cover all token positions");
+        remaining/=extent;
+    }
+    return success(remaining==1);
 }
 
 LogicalResult ReshapeOp::verify()
@@ -197,6 +312,22 @@ LogicalResult ReshapeOp::verify()
     if (input.getNumElements() != result.getNumElements()
         || input.getElementType() != result.getElementType())
         return emitOpError("must preserve element count and element type");
+    return success();
+}
+
+LogicalResult UpdateRowsOp::verify()
+{
+    const auto input=getInput().getType(),update=getUpdate().getType();
+    if(!input.hasStaticShape() || !update.hasStaticShape() ||
+       input.getRank()!=2 || update.getRank()!=2 ||
+       input.getDimSize(0)<1 || input.getDimSize(1)<1 || input.getDimSize(1)%32 ||
+       input.getDimSize(1)!=update.getDimSize(1) ||
+       input.getElementType()!=update.getElementType() ||
+       (!input.getElementType().isBF16() && !input.getElementType().isF32()) ||
+       getResult().getType()!=input || getOffset()<0 ||
+       getOffset()>input.getDimSize(0) ||
+       update.getDimSize(0)>input.getDimSize(0)-getOffset())
+        return emitOpError("requires matching static BF16/FP32 matrices with D32 and an in-bounds row update");
     return success();
 }
 
@@ -301,10 +432,16 @@ LogicalResult FlashAttentionOp::verify()
 {
     const auto q=getQuery().getType(), k=getKey().getType(), v=getValue().getType();
     const auto o=getResult().getType();
+    auto precision=(*this)->getAttrOfType<StringAttr>("operand_precision");
+    if (precision && precision.getValue()!="bf16_qkp") return emitOpError("unknown operand_precision");
+    if (precision && (getCausal() || getQueryPosition()!=0))
+        return emitOpError("bf16_qkp lowering currently supports non-causal full attention");
     for(auto t : {q,k,v,o})
-        if(!t.hasStaticShape() || t.getRank()!=4 || !t.getElementType().isBF16()
+        if(!t.hasStaticShape() || t.getRank()!=4 ||
+            !(t.getElementType().isBF16() || (precision && t.getElementType().isF32()))
             || llvm::any_of(t.getShape(), [](int64_t d){return d<=0;}))
-            return emitOpError("requires positive static BF16 [batch,tokens,heads,width] tensors");
+            return emitOpError("invalid precision or shape for [batch,tokens,heads,width]");
+    if (precision && !v.getElementType().isBF16()) return emitOpError("bf16_qkp requires BF16 V");
     if(q.getDimSize(0)!=k.getDimSize(0) || k.getDimSize(0)!=v.getDimSize(0)
         || k.getDimSize(1)!=v.getDimSize(1) || k.getDimSize(2)!=v.getDimSize(2)
         || q.getDimSize(2)%k.getDimSize(2) || q.getDimSize(3)!=k.getDimSize(3)
@@ -359,6 +496,8 @@ LogicalResult AttentionCoreOp::verify()
         if(sinks.size()!=hq || llvm::any_of(sinks.asArrayRef(),[](float x){return !std::isfinite(x);}))
             return emitOpError("attention_sinks requires one finite FP32 value per query head");
     const auto n=integer("seq_len"), kv=integer("kv_seq_len"), pos=integer("position_offset");
+    const auto currentAttr=cfg.getAs<IntegerAttr>("current_len");
+    const auto live=currentAttr?currentAttr.getInt():n;
     if (auto sink=getSinkValues()) {
         auto t=llvm::cast<RankedTensorType>(sink.getType());
         auto strategy=cfg.getAs<StringAttr>("attention_strategy");
@@ -367,8 +506,13 @@ LogicalResult AttentionCoreOp::verify()
             || t.getDimSize(0)!=n*hq/32 || t.getDimSize(1)!=32)
             return emitOpError("sink_values requires planar flash tile FP32 [query_tiles,32]");
     }
+    const auto validKeys=integer("actual_kv_len");
+    if (live<=0 || live>n || pos<0 || pos%32 || validKeys>kv ||
+        live>validKeys || pos>validKeys-live)
+        return emitOpError("invalid live query range: start=") << pos << ", rows=" << live
+            << ", query tile rows=" << n << ", valid keys=" << validKeys << ", key storage rows=" << kv;
     if(hq<=0 || hkv<=0 || hq%hkv || d<=0 || d%32 || n<=0 || kv<=0 || kv%32
-        || pos<0 || pos%32 || pos+n>integer("actual_kv_len") || kv!=k.getDimSize(0) || integer("actual_kv_len")>kv
+        || kv!=k.getDimSize(0)
         || q.getDimSize(0)!=n || q.getDimSize(1)!=hq*d || k.getDimSize(1)!=hkv*d
         || k!=v || q!=getResult().getType())
         return emitOpError("config and tensor shapes do not describe compatible padded GQA attention");
@@ -411,15 +555,18 @@ LogicalResult RmsNormOp::verify()
     const auto input = getInput().getType();
     const auto weight = getWeight().getType();
     const auto result = getResult().getType();
+    const bool promote = input.getElementType().isBF16() && result.getElementType().isF32() &&
+        weight.getElementType().isF32();
     if (!input.hasStaticShape() || !weight.hasStaticShape()
-        || input.getRank() != 2 || weight.getRank() != 1 || result != input)
+        || input.getRank() != 2 || weight.getRank() != 1 || result.getShape() != input.getShape()
+        || (!promote && result != input))
         return emitOpError(
             "requires a static rank-2 input/result and rank-1 scale");
     const int64_t axis = getAxisAttr().getInt();
     const int64_t normalizedAxis = axis < 0 ? axis + input.getRank() : axis;
     if (normalizedAxis != input.getRank() - 1
         || weight.getDimSize(0) != input.getDimSize(normalizedAxis)
-        || weight.getElementType() != input.getElementType())
+        || (!promote && weight.getElementType() != input.getElementType()))
         return emitOpError(
             "requires a scale matching the final input dimension");
     if (!std::isfinite(getEpsilon().convertToFloat())
@@ -623,13 +770,15 @@ LogicalResult VectorAluOp::verify()
         && getKind() != "negate" && getKind() != "cast"
         && getKind() != "exp" && getKind() != "reciprocal"
         && getKind() != "rsqrt" && getKind() != "log" && getKind() != "sigmoid"
-        && getKind() != "softplus" && getKind() != "cumsum_rows")
+        && getKind() != "gelu_tanh" && getKind() != "silu" && getKind() != "softplus" && getKind() != "sqrtsoftplus" && getKind() != "cumsum_rows")
         return emitOpError("unsupported generic vector ALU operation");
+    if ((getKind()=="gelu_tanh" || getKind()=="silu") && (!getUseImmediate() || getReduce()))
+        return emitOpError("activation requires one non-reducing input");
     if (getKind() == "cumsum_rows" &&
         (!getUseImmediate() || getReduce() || !result.getElementType().isF32()
          || lhs.getDimSize(1)>32 || !(lhs.getElementType().isF32() || lhs.getElementType().isBF16())))
         return emitOpError("cumsum_rows requires unary BF16/FP32 input, FP32 output, and at most 32 columns; inclusive scan along rows");
-    if ((getKind() == "sigmoid" || getKind() == "softplus") &&
+    if ((getKind() == "sigmoid" || getKind() == "softplus" || getKind() == "sqrtsoftplus") &&
         (!getUseImmediate() || getReduce() || !result.getElementType().isF32()))
         return emitOpError("semantic sigmoid/softplus require unary non-reducing FP32 output");
     const auto reduction=(*this)->getAttrOfType<StringAttr>("reduction_kind");

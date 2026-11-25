@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 // Generic per-head weighted transpose/contraction. The weight is the last
 // row of an existing head matrix; no model arithmetic is delegated to CModel.
 mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAluOp scale,
@@ -30,6 +31,7 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
     };
     llvm::SmallVector<int64_t> map;for(int i=0;i<32;++i)map.push_back(i);
     const auto sxmToVxm=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
+    const auto sxmToWeight=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
     const auto vxmToMxm=*target.transport_latency(target::StreamEndpoint::VxmResult,target::StreamEndpoint::Mem,target::StreamDirection::East,0)
         +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,target::StreamDirection::East,0);
     int64_t cursor=96,end=96;
@@ -57,13 +59,13 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
     // load into buffer 0 while O1 still consumes buffer 1; no MEM tile cache.
     const int64_t capacity=target.throughput().mxm_weight_buffers>=2 &&
         target.supports_mxm_weight_activation_overlap()?2:1;
-    const int64_t jobs=half*(vd/32),sxmDrain=70;
+    const int64_t jobs=half*(vd/32),sxmDrain=ftlpu::sxm_fifo::execution_cycles;
     for(int64_t first=0;first<jobs;first+=capacity) {
         const int64_t batch=std::min(capacity,jobs-first);
         const int64_t firstK=cursor+(batch-1)*32+sxmDrain;
         for(int64_t lane=0;lane<batch;++lane) {
             const int64_t job=first+lane,pair=job/(vd/32),vb=job%(vd/32);
-            const int64_t captureD=cursor+lane*32,load=captureD+36;
+            const int64_t captureD=cursor+lane*32,load=captureD+ftlpu::sxm_fifo::output_offset+sxmToWeight;
             for(int side=0;side<2;++side) {
                 attention_detail::emitSxm(r,loc,captureD,side,"transpose",{16,17},{18,19},map,"wide_matrix",-1,-1,-1,1,32);
                 for(int b=0;b<2;++b) {
@@ -76,7 +78,7 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
         }
         for(int64_t lane=0;lane<batch;++lane) {
             const int64_t job=first+lane,pair=job/(vd/32),vb=job%(vd/32);
-            const int64_t captureK=firstK+lane*kd,start=captureK+35+sxmToVxm;
+            const int64_t captureK=firstK+lane*kd,start=captureK+ftlpu::sxm_fifo::output_offset+sxmToVxm;
             const int64_t compute=start+2+vxmToMxm;
             if(lane==0)emitOutput(pair,vb,lane,compute-32);
             for(int side=0;side<2;++side) {

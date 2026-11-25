@@ -80,6 +80,7 @@ def main():
             for slow in (False, True):
                 config = json.loads(args.target_config.read_text(encoding='utf-8'))
                 if slow:
+                    config['external_memory'].pop('ddr_effective_peak_bytes_per_second', None)
                     config['external_memory'].update(lpu_clock_mhz=1000,
                         ddr_peak_bandwidth_mbytes_per_second=6400,
                         ddr_read_latency_cycles=2500,

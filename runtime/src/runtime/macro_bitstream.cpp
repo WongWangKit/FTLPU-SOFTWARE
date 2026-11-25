@@ -413,12 +413,12 @@ unsigned mxm_instruction_bits(QueueKind kind, std::uint64_t native)
     switch (kind) {
     case QueueKind::MxmLoad: {
         const auto opcode = static_cast<MxmControlOpcode>(native & 0x3u);
-        return opcode == MxmControlOpcode::IS ? 29 : 16;
+        return opcode == MxmControlOpcode::IS ? isa::MxmEncodingLayout::kIsTemplateBits : isa::MxmEncodingLayout::kWsTemplateBits;
     }
     case QueueKind::MxmDequant:
         return 16;
     case QueueKind::MxmCompute:
-        return 49;
+        return isa::MxmEncodingLayout::kComputeTemplateBits;
     default:
         throw std::invalid_argument(
             "MXM Macro bitstream requires an MXM queue");
@@ -438,9 +438,9 @@ unsigned mxm_operand_bits(QueueKind kind)
 {
     switch (kind) {
     case QueueKind::MxmLoad:
-        return 2;
+        return isa::MxmEncodingLayout::kLoadOperandBits;
     case QueueKind::MxmCompute:
-        return 13;
+        return isa::MxmEncodingLayout::kComputeOperandBits;
     case QueueKind::MxmDequant:
         return 0;
     default:

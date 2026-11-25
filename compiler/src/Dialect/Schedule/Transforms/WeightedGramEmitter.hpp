@@ -1,3 +1,4 @@
+#include "ftlpu/sxm/fifo_timing.hpp"
 // Generic per-head Gram matrix with a pointwise weight epilogue.
 // Included in VectorAluScheduleEmitter's private namespace.
 mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
@@ -58,7 +59,7 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
             const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(weights,b+2));
             const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(table,b));
             mem(weights,b+2,side,capture-rd,"read",0,16+b,1024);
-            mem(table,b,side,capture+35+wr,"write",0,32+side*16+4+b,1024);
+            mem(table,b,side,capture+ftlpu::sxm_fifo::output_offset+wr,"write",0,32+side*16+4+b,1024);
         }
     }
     int64_t cursor=nativeR?32:capture+1024+96;
@@ -86,8 +87,8 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(beta,plane));
                 const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(headsTable,plane));
                 mem(beta,plane,side,at-rd,"read",0,16+b,32);
-                mem(headsTable,plane,side,at+35+wr,"write",0,56+b,heads);
-                ready=std::max(ready,at+35+wr+heads+4);
+                mem(headsTable,plane,side,at+ftlpu::sxm_fifo::output_offset+wr,"write",0,56+b,heads);
+                ready=std::max(ready,at+ftlpu::sxm_fifo::output_offset+wr+heads+4);
             }
         }
         const int64_t broadcast=ready+32;
@@ -99,8 +100,8 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(headsTable,plane));
                 const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(betaTable,plane));
                 mem(headsTable,plane,side,at-rd,"read",h,16+b,32,0);
-                mem(betaTable,plane,side,at+35+wr,"write",pair*32,56+b,32);
-                cursor=std::max(cursor,at+35+wr+32+32);
+                mem(betaTable,plane,side,at+ftlpu::sxm_fifo::output_offset+wr,"write",pair*32,56+b,32);
+                cursor=std::max(cursor,at+ftlpu::sxm_fifo::output_offset+wr+32+32);
             }
         }
         timeline("weighted_gram.beta_broadcast",first,cursor);

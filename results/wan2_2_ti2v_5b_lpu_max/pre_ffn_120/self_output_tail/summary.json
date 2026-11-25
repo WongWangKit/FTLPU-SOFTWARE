@@ -1,0 +1,108 @@
+{
+  "scope": "supplied attention context, residual and channel modulation -> output projection, residual, LayerNorm",
+  "attention": "self",
+  "endpoint": "cross_input",
+  "shape": [
+    120,
+    3072
+  ],
+  "persistent_state": [],
+  "checkpoint_sha256": "5c92b092711deb802c8b3ebe71d10c0f5cbe6bab01878ba93647332c1815b9d4",
+  "status": "passed",
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 68069,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 5086,
+    "weight_page_prefetches": 3,
+    "weight_page_prefetch_bytes": 10240000,
+    "execution_epochs": 4,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "input_cycles": 21030,
+    "invocation_cycles": 73155,
+    "diagnostic_readback_cycles": 39620,
+    "total_cycles_including_readback": 133805
+  },
+  "checks": {
+    "self_attn": {
+      "hardware_order_w8": {
+        "relative_l2": 0.0,
+        "max_abs": 0.0,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 3.4105316444765776e-05,
+        "max_abs": 0.03125,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "fp32_relative_l2": 0.021282238885760307
+    },
+    "self_residual": {
+      "hardware_order_w8": {
+        "relative_l2": 0.0,
+        "max_abs": 0.0,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 3.142645437037572e-05,
+        "max_abs": 0.04283332824707031,
+        "outside_tolerance": 3,
+        "first_mismatches": [
+          {
+            "index": 23355,
+            "actual": -4.966617584228516,
+            "reference": -5.009450912475586
+          },
+          {
+            "index": 34902,
+            "actual": -0.02258571982383728,
+            "reference": -0.020463645458221436
+          },
+          {
+            "index": 304609,
+            "actual": -0.6628631353378296,
+            "reference": -0.6740864515304565
+          }
+        ]
+      },
+      "fp32_relative_l2": 0.019528601318597794
+    },
+    "cross_input": {
+      "hardware_order_w8": {
+        "relative_l2": 2.034527994965174e-07,
+        "max_abs": 1.1444091796875e-05,
+        "outside_tolerance": 0,
+        "first_mismatches": []
+      },
+      "pytorch_w8": {
+        "relative_l2": 2.7229822080698796e-05,
+        "max_abs": 0.01195836067199707,
+        "outside_tolerance": 3,
+        "first_mismatches": [
+          {
+            "index": 23355,
+            "actual": -1.3745975494384766,
+            "reference": -1.3865559101104736
+          },
+          {
+            "index": 34902,
+            "actual": 0.002718169242143631,
+            "reference": 0.0034427233040332794
+          },
+          {
+            "index": 304609,
+            "actual": -0.17668534815311432,
+            "reference": -0.18035888671875
+          }
+        ]
+      },
+      "fp32_relative_l2": 0.019127052277326584
+    }
+  }
+}

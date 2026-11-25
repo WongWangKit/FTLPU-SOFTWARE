@@ -50,27 +50,70 @@ std::optional<fc::analysis::PlanarReadPlan> analyzePlanarView(
     return fail("byte_plane_or_precision_change");
   if(producer.shape.size()!=2 || home.get("storage_shape") || home.get("storage_offset"))
     return fail("physical_shape_view_requires_legalization");
-  const I lanes=scalarWords?1:32;
-  if(value.shape[1]%lanes || producer.shape[1]%lanes)return fail("partial_word_or_lane_change");
+  const I lanes=scalarWords?1:s.target.memory().bytes_per_word;
   const auto sourceView=fc::analysis::decodePlanarRead(home);
   V offsets;
-  const I rows=value.shape[0],columns=value.shape[1]/lanes;
+  const I rows=value.shape[0],columns=(value.shape[1]+lanes-1)/lanes;
   for(I c=0;c<columns;++c)for(I r=0;r<rows;++r) {
     const auto base=value.refs[r*value.shape[1]+c*lanes];
+    const I liveLanes=std::min(lanes,value.shape[1]-c*lanes);
     if(base.node!=source.first || base.output!=source.second)return fail("multiple_allocations");
-    if(base.index<0 || base.index+lanes>producer.size() || base.index%producer.shape[1]%lanes)
+    if(base.index<0 || base.index+liveLanes>producer.size() ||
+       base.index%producer.shape[1]+liveLanes>producer.shape[1] || base.index%producer.shape[1]%lanes)
       return fail("partial_word_or_lane_change");
-    for(I lane=0;lane<lanes;++lane) {
+    for(I lane=0;lane<liveLanes;++lane) {
       const auto ref=value.refs[r*value.shape[1]+c*lanes+lane];
       if(ref.node!=base.node || ref.output!=base.output || ref.index!=base.index+lane)
         return fail("lane_permutation");
     }
     const I sr=base.index/producer.shape[1],sc=base.index%producer.shape[1]/lanes;
-    offsets.push_back(sourceView?sourceView->address(sr,sc):sc*producer.shape[0]+sr);
+    const I address=sourceView?sourceView->address(sr,sc):sc*producer.shape[0]+sr;
+    if(address<0 || address>=field(home,"instruction_count"))return fail("view_exceeds_allocation");
+    offsets.push_back(address);
   }
   auto access=fc::analysis::planPlanarRead(rows,columns,offsets);
   if(!access)return fail("not_one_affine_3d_domain");
   return access;
+}
+
+// IW loads a column per cycle. A view of an already transposed matrix
+// can supply those words directly, including a K slice of a wider matrix.
+bool planMxmWeightColumns(I ni,I operand) {
+  auto &node=planner.nodes[ni];
+  if(operand!=1 || node.inputSlots[operand].size()!=1)return false;
+  auto op=llvm::dyn_cast<fc::kernel::VectorAluOp>(node.inputSlots[operand][0].op);
+  if(!op || op.getKind()!="head_matmul")return false;
+  const I k=op.getLhs().getType().getDimSize(1);
+  const auto &rhs=node.inputs[operand];
+  if(k<=32 || k%32 || op.getLhs().getType().getDimSize(0)!=64 ||
+     rhs.dtype!="bf16" || rhs.shape!=V{2*k,32} || I(rhs.refs.size())!=rhs.size())return false;
+  const auto first=rhs.refs.front();
+  const auto home=cache.at({first.node,first.output});
+  if(text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both")return false;
+  for(I slice:slices(home))
+    if(!s.target.transport_latency(fc::target::StreamEndpoint::Mem,fc::target::StreamEndpoint::MxmWeight,
+                                   fc::target::StreamDirection::East,slice))return false;
+  for(I other=0;other<I(node.in.size());++other)
+    if(other!=operand && overlap(home,node.in[other]))return false;
+  for(auto p:node.out)if(overlap(home,p))return false;
+  for(auto p:node.workspaces)if(overlap(home,p))return false;
+  V indices;
+  indices.reserve(rhs.size());
+  for(I side=0;side<2;++side)for(I column=0;column<32;++column)for(I i=0;i<k;++i)
+    indices.push_back((side*k+i)*32+column);
+  std::string reason;
+  auto columns=analyzePlanarView(view(rhs,indices,{64,k}),home,reason);
+  if(!columns)return false;
+  for(I side=0;side<2;++side)
+    if(!fc::analysis::slicePlanarRows(*columns,side*32,32))return false;
+  mlir::NamedAttrList attrs(withPlanarRead(home,*columns));
+  attrs.set("mxm_iw_columns",s.b.getUnitAttr());
+  node.in[operand]=attrs.getDictionary(&s.context);
+  node.inputSlots[operand][0].set(node.in[operand]);
+  node.stagedInputs[operand]=true;
+  node.accessPlans.push_back(J{{"input",operand},{"decision","direct_mxm_weight_columns"},
+                                {"source_node",first.node},{"k_tiles",k/32}});
+  return true;
 }
 
 bool planSegmentedMxmRhs(I ni,I operand) {

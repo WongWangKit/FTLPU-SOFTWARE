@@ -513,6 +513,7 @@ LogicalIssueComparison compare_logical_issues(
     const auto leftIssues = inspect_logical_issues(left);
     const auto rightIssues = inspect_logical_issues(right);
     LogicalIssueComparison result;
+    result.left_functional_issues = leftIssues.functional_issues;
     result.same_target = left.target_name == right.target_name
         && left.target_abi == right.target_abi;
     result.same_horizon = left.max_cycle == right.max_cycle;

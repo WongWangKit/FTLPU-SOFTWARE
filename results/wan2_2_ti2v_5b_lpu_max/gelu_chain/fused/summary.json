@@ -1,0 +1,26 @@
+{
+  "case": "tail",
+  "shape": [
+    3,
+    321
+  ],
+  "elements": 963,
+  "mismatches": 0,
+  "runtime": {
+    "cycles": 1098,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 545,
+    "invocation_cycles": 1098,
+    "output_ready_cycle": 1643,
+    "diagnostic_readback_cycles": 146,
+    "total_cycles_including_readback": 1789
+  }
+}

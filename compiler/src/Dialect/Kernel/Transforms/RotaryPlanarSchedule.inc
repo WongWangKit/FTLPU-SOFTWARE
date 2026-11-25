@@ -109,7 +109,7 @@ void emitPlanarRotary(I ni) {
         for(I r=0;r<32;++r)if(words[block*rows+token+r].p!=src.p || words[block*rows+token+r].address!=src.address+r)
           throw std::runtime_error("non-affine native rotary token tile");
         s.mem(capture-rdLatency(slices(src.p)[byte]),src.p,byte,"read",src.address,16+byte,{32,1,1},{1,0,0});
-        const I write=capture+35+wrLatency(slices(x)[byte]);
+        const I write=capture+ftlpu::sxm_fifo::output_offset+wrLatency(slices(x)[byte]);
         s.mem(write,x,byte,"write",field(x,"base_row")+slot*32,32+byte,{32,1,1},{1,0,0});
         end=std::max(end,write+36);
       }
@@ -159,7 +159,7 @@ void emitPlanarRotary(I ni) {
       transpose(capture,destSide);
       for(I byte=0;byte<2;++byte) {
         s.mem(capture-rdLatency(slices(y)[byte]),y,byte,"read",field(y,"base_row")+slot*32,16+byte,{32,1,1},{1,0,0});
-        const I write=capture+35+wrLatency(slices(out)[byte]);
+        const I write=capture+ftlpu::sxm_fifo::output_offset+wrLatency(slices(out)[byte]);
         s.mem(write,out,byte,"write",field(out,"base_row")+token,32+byte,{32,1,1},{1,0,0});
         end=std::max(end,write+36);
       }

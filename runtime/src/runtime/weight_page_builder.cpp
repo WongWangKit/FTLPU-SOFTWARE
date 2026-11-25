@@ -797,26 +797,15 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
             || binding.layout == BindingLayout::W8A16MxmWeightWaveStriped)
         && binding.element_type == BindingElementType::I8
         && binding.slices.size() == 8) {
+        const auto tile = hardware.mxm_rows;
+        if (!tile || tile != hardware.bytes_per_word || tile % 8 || rows % tile)
+            throw std::invalid_argument("invalid striped MXM K geometry");
+        const bool wave = binding.layout == BindingLayout::W8A16MxmWeightWaveStriped;
         for (std::size_t k = 0; k < rows; ++k)
             for (std::size_t n = 0; n < columns; ++n) {
-                const std::size_t local = n % 32;
-                const std::size_t pulse = 3 - local / 8;
-                const std::size_t stream = local % 8;
-                std::uint16_t hemisphere = 0;
-                std::uint32_t address = base;
-                if (binding.layout
-                    == BindingLayout::W8A16MxmWeightWaveStriped) {
-                    hemisphere = static_cast<std::uint16_t>((n / 64) % 2);
-                    address += static_cast<std::uint32_t>(
-                        ((n / 128) * (rows / 32) + k / 32) * 8
-                        + ((n % 64) / 32) * 4 + pulse) * stride;
-                } else {
-                    hemisphere = static_cast<std::uint16_t>((n / 32) % 2);
-                    address += static_cast<std::uint32_t>(
-                        ((n / 64) * (rows / 32) + k / 32) * 4
-                        + pulse) * stride;
-                }
-                write_i8(k, n, hemisphere, stream, address);
+                const auto pos = striped_weight_position(k, n, tile, rows / tile, wave);
+                image.write(pos.hemisphere, binding.slices[pos.stripe], base + pos.row * stride,
+                    pos.lane, data[k * columns + n]);
             }
         return image.finish();
     }
@@ -969,8 +958,9 @@ std::vector<std::uint8_t> unpack_binding_image(
         return unpack_binding_image(physical,image,hardware);
     }
 
+    const bool singleVector = binding.layout == BindingLayout::Vector && binding.shape.size() == 1;
     if (binding.base_row < 0
-        || (binding.shape.size() != 2 && binding.shape.size() != 3)
+        || (!singleVector && binding.shape.size() != 2 && binding.shape.size() != 3)
         || binding.slices.empty()
         || hardware.bytes_per_word != hw::kPhysicalVectorBytes)
         throw std::invalid_argument(
@@ -999,8 +989,22 @@ std::vector<std::uint8_t> unpack_binding_image(
             "binding image does not contain a required SRAM row");
     };
 
-    const std::size_t rows = checked_dimension(binding, 0);
-    const std::size_t columns = checked_dimension(binding, 1);
+    const std::size_t rows = singleVector ? 1 : checked_dimension(binding, 0);
+    const std::size_t columns = checked_dimension(binding, singleVector ? 0 : 1);
+    if (binding.layout == BindingLayout::Vector) {
+        if (binding.element_type != BindingElementType::I8 || binding.shape.size() > 2
+            || binding.slices.size() != 1 || !columns || columns > hardware.bytes_per_word
+            || !(binding.hemisphere_mask & 3) || rows != binding.byte_size / columns
+            || binding.byte_size % columns)
+            throw std::invalid_argument("invalid byte-vector C2C output binding");
+        const std::uint16_t side = binding.hemisphere_mask & 1 ? 0 : 1;
+        std::vector<std::uint8_t> result(binding.byte_size);
+        for (std::size_t row = 0; row < rows; ++row)
+            for (std::size_t lane = 0; lane < columns; ++lane)
+                result[row * columns + lane] = read(side, binding.slices[0],
+                    binding.base_row + row * binding.address_stride, lane);
+        return result;
+    }
     if (binding.layout == BindingLayout::Fp16HemispherePairPlanar
         || binding.layout == BindingLayout::Fp32HemispherePairPlanar) {
         std::vector<std::uint8_t> result(binding.byte_size);
@@ -1408,8 +1412,9 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     const bool attention = binding.layout
         == BindingLayout::W8A16AttentionWeightStriped;
     const std::size_t reductionWidth = hardware.mxm_rows;
-    if ((reductionWidth != 16 && reductionWidth != 32
-            && reductionWidth != 64)
+    const bool denseStriped = binding.layout == BindingLayout::W8A16MxmWeightStriped;
+    if ((!denseStriped && reductionWidth != 16 && reductionWidth != 32 && reductionWidth != 64)
+        || !reductionWidth || reductionWidth % 8
         || hardware.bytes_per_word != reductionWidth
         || binding.page_rows > hardware.sram_depth_rows)
         throw std::invalid_argument(
@@ -1539,8 +1544,8 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
 
     if (!ffnWave) {
         const std::size_t slotRows = reductionWidth / 8;
-        const std::size_t rowsPerItem = attention
-            ? 2 * slotRows : rowsPerLoad;
+        const std::size_t rowsPerItem = attention ? 2 * slotRows
+            : denseStriped ? slotRows : rowsPerLoad;
         for (std::size_t k = 0; k < rows; ++k) {
             const std::size_t reduction = k / reductionWidth;
             for (std::size_t n = 0; n < columns; ++n) {

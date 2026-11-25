@@ -1,0 +1,38 @@
+{
+  "scope": "single head FP32 softmax from supplied unscaled QK scores",
+  "head": 0,
+  "attention": "self",
+  "shape": [
+    120,
+    120
+  ],
+  "status": "passed",
+  "rtol": 0.008,
+  "atol": 2e-05,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 15734,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 0,
+    "weight_page_prefetch_bytes": 0,
+    "execution_epochs": 1,
+    "ddr_peak_bytes_per_second": 51200000000,
+    "lpu_clock_hz": 500000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 2657,
+    "invocation_cycles": 15734,
+    "output_ready_cycle": 18391,
+    "diagnostic_readback_cycles": 5047,
+    "total_cycles_including_readback": 23438
+  },
+  "same_precision": {
+    "relative_l2": 0.0005677089793607593,
+    "max_abs": 4.9076974391937256e-05,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "fp32_relative_l2": 0.05199158564209938,
+  "max_row_sum_error": 5.364418029785156e-07
+}

@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -57,7 +58,8 @@ std::vector<std::uint8_t> make_input()
 void test_planar_output(BindingElementType type, BindingLayout layout,
                        std::vector<std::uint64_t> shape,
                        std::vector<std::uint16_t> slices,
-                       std::uint16_t hemisphereMask, std::int64_t baseRow)
+                       std::uint16_t hemisphereMask, std::int64_t baseRow,
+                       const ExecutableHardwareConfig& hardware = {}, std::uint32_t stride = 1)
 {
     auto inputBinding = make_binding(BindingAccess::Input);
     inputBinding.element_type = type;
@@ -67,7 +69,8 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     inputBinding.hemisphere_mask = hemisphereMask;
     inputBinding.bank = 1;
     inputBinding.base_row = baseRow;
-    inputBinding.instruction_count = shape[0] * (shape[1] / 32);
+    inputBinding.address_stride = stride;
+    inputBinding.instruction_count = shape[0] * (shape[1] / hw::kPhysicalVectorBytes);
     const auto bytesPerElement = type == BindingElementType::F32 ? 4u : 2u;
     inputBinding.byte_size = shape[0] * shape[1] * bytesPerElement;
     auto outputBinding = inputBinding;
@@ -75,7 +78,8 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     outputBinding.name = "output";
     outputBinding.role = "result";
     BinaryProgram program;
-    program.hardware.ddr_peak_bandwidth_mbytes_per_second = 51200;
+    program.hardware = hardware;
+    program.target_abi = executable_target_abi(program.hardware);
     program.bindings = {inputBinding, outputBinding};
     ModelPackage package;
     package.model_name = "planar-output-roundtrip";
@@ -195,8 +199,21 @@ void test_coalesced_output_piece_readback()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 try {
+    if (argc == 2 && std::string_view(argv[1]) == "--high-bandwidth") {
+        // Long bursts and non-contiguous rows on the same ICU exercise TX
+        // backpressure and batching separately. Every byte traverses DDR.
+        ExecutableHardwareConfig hardware;
+        hardware.lpu_clock_mhz = 1000;
+        hardware.ddr_peak_bandwidth_mbytes_per_second = 1200000;
+        hardware.ddr_scheduling_efficiency_percent = 100;
+        hardware.ddr_write_latency_cycles = 100;
+        for (const auto stride : {1u, 2u})
+            test_planar_output(BindingElementType::F32, BindingLayout::Fp32QuadPlanar,
+                {64, hw::kPhysicalVectorBytes}, {0,1,2,3}, 2, 0, hardware, stride);
+        return 0;
+    }
     BinaryProgram program;
     program.hardware.ddr_peak_bandwidth_mbytes_per_second = 51200;
     program.bindings = {
@@ -215,11 +232,11 @@ try {
     package.invocations.push_back(
         {"identity", 0, {{0, "input"}}, {{0, "output"}}, {}});
 
-    C2cDmaSystem system;
-    ModelSession session(system);
+    auto system = std::make_unique<C2cDmaSystem>();
+    ModelSession session(*system);
     session.set_ddr_peak_bandwidth_mbytes_per_second(25600);
     session.load(std::move(package));
-    if (system.ddr4().config().peak_bandwidth_bytes_per_second
+    if (system->ddr4().config().peak_bandwidth_bytes_per_second
         != 25'600'000'000ULL)
         throw std::runtime_error(
             "ModelSession did not apply the runtime DDR bandwidth");

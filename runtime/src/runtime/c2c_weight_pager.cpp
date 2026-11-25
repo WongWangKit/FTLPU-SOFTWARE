@@ -95,11 +95,12 @@ void validate_weight_page(
         if (segment.bank != page.bank
             || segment.bank >= hw::kMemBanksPerSlice
             || segment.slice >= hw::kMemSliceColumns
-            || segment.vector_count == 0)
+            || segment.vector_count == 0 || segment.mem_row_stride == 0
+            || segment.ddr_vector_stride == 0)
             throw std::invalid_argument(
                 "invalid executable C2C weight-page segment");
         if (segment.base_row >= hardware.sram_depth_rows
-            || static_cast<std::uint64_t>(segment.vector_count - 1)
+            || static_cast<std::uint64_t>(segment.vector_count - 1) * segment.mem_row_stride
                 > static_cast<std::uint64_t>(hardware.sram_depth_rows - 1)
                     - segment.base_row)
             throw std::out_of_range(
@@ -486,14 +487,14 @@ C2cWeightPageIcuProgram lower_c2c_weight_page_to_icu(
                     segment.slice, segment.bank)));
         const auto memWrite = InstructionControlUnit::MemIcu::
             encode_synchronized_raw_packet(segment.vector_count, syncTag,
-                transportNops, 1,
+                transportNops, segment.mem_row_stride,
                 MemInstruction::Write(segment.base_row,
                     StreamId::West(fabricStream)),
                 packetReservation);
-        const auto dma = C2cIcuPacketCodec::encode(
-            C2cDmaIcuInstruction::Load(segment.hemisphere, lane,
-                segment.ddr4_address, segment.vector_count,
-                hw::kPhysicalVectorBytes, syncTag));
+        auto load = C2cDmaIcuInstruction::Load(segment.hemisphere, lane,
+            segment.ddr4_address, segment.vector_count, segment.ddr_vector_stride, syncTag);
+        load.row_index = segment.row_index;
+        const auto dma = C2cIcuPacketCodec::encode(load);
         program.segments.push_back(C2cWeightSegmentIcuProgram {
             segment.hemisphere,
             static_cast<std::uint16_t>(lane),
@@ -639,6 +640,9 @@ C2cWeightPageFence C2cWeightPager::schedule(
     if (!schedule_open_)
         throw std::logic_error(
             "begin_schedule must precede executable C2C page linking");
+    for (const auto& segment : page.segments)
+        if (segment.mem_row_stride != 1 || segment.ddr_vector_stride != hw::kPhysicalVectorBytes)
+            throw std::invalid_argument("strided table ingress must run before executable overlap scheduling");
     if (transferEndCycle <= startCycle)
         throw std::invalid_argument(
             "executable C2C page has an empty transfer window");

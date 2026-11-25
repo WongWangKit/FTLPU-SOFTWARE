@@ -128,8 +128,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         op.emitError("FP8 block scales require positive finite [N/32,K/32] entries");
         return mlir::failure();
     }
-    const bool fp32Partial = llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType())
-        && resultType.getElementType().isF32();
+    const bool fp32Partial = resultType.getElementType().isF32();
     auto executionPolicy =
         target::mxm_execution_policy_from_operation(op.getOperation());
     if (mlir::failed(executionPolicy)) {
@@ -262,14 +261,24 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     // 10/11 (packed 42/43), outside VXM reverse operand ports 0..7/16..23.
     const auto consumerAttr=op.getConfig().getAs<mlir::BoolAttr>("projection_consumer_overlap");
     const bool consumerOverlap=vectorOverlap && consumerAttr && consumerAttr.getValue();
-    const int64_t resultStream = vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
+    const auto pageFlag=op.getConfig().getAs<mlir::BoolAttr>("activation_page_overlap");
+    const bool pageActivation=pageFlag && pageFlag.getValue();
+    const int64_t resultStream = pageActivation ? 10 : vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
     const auto activationStreamFor = [&](int64_t hemisphere) {
-        return consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
+        return pageActivation ? 10 : consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
     };
+    const bool narrowPageLoad=pageActivation && target.throughput().mxm_prefill_weight_streams
+        < target.throughput().mxm_int8_load_streams_per_cycle;
     const int64_t weightStreamBase = target.streams().streams_per_direction
-        - ((vectorOverlap || solveOverlap) ? 1 : target.throughput().mxm_int8_load_streams_per_cycle);
+        - ((narrowPageLoad || vectorOverlap || solveOverlap) ? 1 : target.throughput().mxm_int8_load_streams_per_cycle);
     const auto grouped = op.getConfig().getAs<mlir::IntegerAttr>("output_groups_per_tile");
     const int64_t groupsPerTile = grouped ? grouped.getInt() : 1;
+    if (fp32Partial && (!localDequant || tokenBlocks != 1 || groupsPerTile != 1
+        || replicated || tokenPartition || solveOverlap || vectorOverlap
+        || op.getConfig().get("linear_tiling")
+        || (op.getConfig().getAs<mlir::BoolAttr>("overlap_weights") &&
+            op.getConfig().getAs<mlir::BoolAttr>("overlap_weights").getValue())))
+        return op.emitOpError("FP32 accumulator export requires a local-dequant single token tile with four planar result streams");
     const int64_t accumulatorRows =
         target.throughput().mxm_accumulator_blocks * tile;
     if (grouped && (groupsPerTile <= 0 || outputGroups % groupsPerTile
@@ -564,16 +573,29 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         // has to interrupt the compute domain instruction between output groups.
         // MEM transport is a startup lead, not a per-K bubble. With two
         // weight buffers the next K tile loads while the current tile computes.
-        // Keep the short-row/decode policy unchanged until validated separately.
-        const bool columnLoad = target.throughput().mxm_prefill_weight_streams == 1;
-        const int64_t loadLead = columnLoad ? 32 : target.throughput().mxm_local_load_to_compute_latency;
-        const int64_t period = m == tile && reductionBlocks % 2 == 0
-            && target.throughput().mxm_weight_buffers == 2
-            ? std::max({m, accumulatorLatency, int64_t{4}, (loadLead + m + 1) / 2})
+        // Block IW needs a complete supercell column on parallel streams.
+        // When the configured budget is smaller, schedule native column IW.
+        const int64_t stripes = weightSlices.size();
+        const int64_t rowsPerLoad = tile / stripes;
+        const bool columnLoad = target.throughput().mxm_prefill_weight_streams
+            < target.throughput().mxm_int8_load_streams_per_cycle;
+        const int64_t loadIssues = columnLoad ? tile : rowsPerLoad;
+        const int64_t loadLead = std::max(loadIssues,
+            int64_t(target.throughput().mxm_local_load_to_compute_latency));
+        const bool pingPong = m > 1 && target.supports_mxm_weight_activation_overlap()
+            && target.throughput().mxm_weight_buffers == 2;
+        // At each MXM row the weight and activation waves have the same
+        // skew. Reusing a bank after two launches must cover the load lead
+        // and every live activation. Each issue queue must also fit its
+        // entire burst, including column IW on a partially filled token tile.
+        const int64_t bankLifetime = loadLead + m;
+        const int64_t period = pingPong
+            ? std::max({loadIssues, m, accumulatorLatency, int64_t{4}, (bankLifetime + 1) / 2})
             : std::max<int64_t>(64, maxWeightLatency + loadLead + m);
-        // toggle_dim1 restarts at buffer 0 in each group. Odd K counts retain
-        // the conservative cadence to finish consuming that buffer first.
-        const int64_t groupPeriod = reductionBlocks * period;
+        // toggle_dim1 restarts at bank zero. For odd K only the transition
+        // between output groups reuses the bank from the preceding launch.
+        const int64_t groupPeriod = (reductionBlocks - 1) * period
+            + (pingPong && reductionBlocks % 2 ? std::max(period, bankLifetime) : period);
         const int64_t weightCycle = stagingEnd + maxWeightLatency;
         const int64_t computeCycle = weightCycle + loadLead;
         // The concurrent FP32 forward solve owns West 0..7 and returns
@@ -582,12 +604,14 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         for (int64_t hemisphere = 0; hemisphere < target.memory().hemispheres; ++hemisphere) {
             const int64_t unit = hemisphere * target.throughput().mxms_per_hemisphere;
             const int64_t activationStream = activationStreamFor(hemisphere);
-            for (int64_t stream = 0; stream < 8; ++stream) {
+            for (int64_t stream = 0; stream < stripes; ++stream) {
                 const int64_t slice = weightSlices[stream];
                 emitMem3D(rewriter, op.getLoc(), weightCycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
                     hemisphere * target.memory().slices_per_hemisphere + slice,
-                    "read", weightBase + (columnLoad ? 3 : 0), weightStreamBase + (columnLoad ? 0 : stream), 4, columnLoad ? 8 : 1, columnLoad ? -1 : 1, "sram", weightBinding,
-                    reductionBlocks, period, 4, outputGroups, groupPeriod, reductionBlocks * 4,
+                    "read", weightBase + (columnLoad ? rowsPerLoad - 1 : 0),
+                    weightStreamBase + (columnLoad ? 0 : stream), rowsPerLoad,
+                    columnLoad ? stripes : 1, columnLoad ? -1 : 1, "sram", weightBinding,
+                    reductionBlocks, period, rowsPerLoad, outputGroups, groupPeriod, reductionBlocks * rowsPerLoad,
                     weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt(), weightPage);
             }
             if (blockScales) {
@@ -601,17 +625,17 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         emitMxmDequant3D(rewriter, op.getLoc(),
                             weightCycle + group * groupPeriod + reduction * period,
                             unit, blockScaleFor(hemisphere, group, reduction),
-                            columnLoad ? 32 : 4, 1, 1, 1, 1, 1, -1);
+                            loadIssues, 1, 1, 1, 1, 1, -1);
             } else {
                 emitMxmDequant3D(rewriter, op.getLoc(), weightCycle, unit, scaleFor(hemisphere),
-                    columnLoad ? 32 : 4, 1, reductionBlocks, period, outputGroups, groupPeriod, scaleBinding);
+                    loadIssues, 1, reductionBlocks, period, outputGroups, groupPeriod, scaleBinding);
             }
             const projection_detail::ProjectionGemmSchedule gemm{
                 m, reductionBlocks, outputGroups, period, groupPeriod};
             const projection_detail::ProjectionGemmSchedule::Binding gemmBinding{
                 unit, 0, activationStream, resultStream, accumulatorAddress, dataFormat};
             gemm.emitLoad(rewriter, op.getLoc(), weightCycle, gemmBinding,
-                columnLoad ? 32 : 4, columnLoad, weightInputMode, weightStreamBase, "sram");
+                loadIssues, columnLoad, weightInputMode, weightStreamBase, "sram");
             if(nativeInputs)emitNativeInput(hemisphere,computeCycle,period,groupPeriod,activationStream);
             else for (int64_t byte = 0; byte < 2; ++byte) {
                 const auto slice = inputSlices[byte];

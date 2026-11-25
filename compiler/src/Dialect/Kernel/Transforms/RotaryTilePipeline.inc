@@ -47,7 +47,7 @@ void emitPipelinedPlanarRotary(I ni) {
         transpose(capture,destSide);
         for(I byte=0;byte<2;++byte) {
           s.mem(capture-rd(slices(src)[byte]),src,byte,"read",field(src,"base_row"),16+byte,{32,1,1},{1,0,0});
-          const I write=capture+35+wr(slices(dest)[byte]);
+          const I write=capture+ftlpu::sxm_fifo::output_offset+wr(slices(dest)[byte]);
           s.mem(write,dest,byte,"write",field(dest,"base_row")+token,sxmStream(destSide)+byte,{32,1,1},{1,0,0});
           ready[slot]=std::max(ready[slot],write+32+drain);
         }
@@ -60,13 +60,13 @@ void emitPipelinedPlanarRotary(I ni) {
       if(slot>=2)for(I plane=0;plane<2;++plane) {
         const I slice=slices(x)[plane];
         const I lastRead=compute[slot-2]+31*pitch-slice/s.group;
-        capture=std::max(capture,lastRead+drain-35-wr(slice));
+        capture=std::max(capture,lastRead+drain-ftlpu::sxm_fifo::output_offset-wr(slice));
       }
       input[slot]=capture;nextSxm=capture+32;
       I start=slot?compute[slot-1]+tileCompute:s.cursor;
       for(I plane=0;plane<2;++plane) {
         const I slice=slices(x)[plane];
-        const I lastWrite=capture+35+wr(slice)+31;
+        const I lastWrite=capture+ftlpu::sxm_fifo::output_offset+wr(slice)+31;
         start=std::max(start,lastWrite+drain+1+slice/s.group);
         if(slot>=2) {
           const I ys=slices(y)[plane];
@@ -82,7 +82,7 @@ void emitPipelinedPlanarRotary(I ni) {
           throw std::runtime_error("non-affine pipelined rotary token tile");
         for(I byte=0;byte<2;++byte) {
           s.mem(capture-rd(slices(src.p)[byte]),src.p,byte,"read",src.address,16+byte,{32,1,1},{1,0,0});
-          s.mem(capture+35+wr(slices(dest)[byte]),dest,byte,"write",field(dest,"base_row"),sxmStream(side)+byte,
+          s.mem(capture+ftlpu::sxm_fifo::output_offset+wr(slices(dest)[byte]),dest,byte,"write",field(dest,"base_row"),sxmStream(side)+byte,
               {32,1,1},{1,0,0});
         }
       }
