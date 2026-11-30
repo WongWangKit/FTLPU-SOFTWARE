@@ -275,6 +275,8 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       const I tail=units.mxm_pipeline_rows+std::max({units.mxm0_accumulator_latency,
           units.mxm1_accumulator_latency,units.accumulator_read_to_vxm_latency,
           units.qk_iw_to_compute_latency});
+      if(auto scaleStream=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
+        streamRange(scaleStream.getInt(),2,start,end);
       fc::schedule::MxmAccumulateOp accumulator;
       if(auto compute=llvm::dyn_cast<fc::schedule::MxmComputeOp>(op)) {
         // The command takes missing group fields and destination from its

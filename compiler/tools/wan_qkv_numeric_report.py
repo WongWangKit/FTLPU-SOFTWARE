@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from import_hf_decoder_layer import SafeTensorFile, quantize_linear
+from wan_weight_quantization import quantize, dequantized_nk
 from wan_ti2v_block_reference import rope
 
 
@@ -27,6 +29,30 @@ def ordered_gemm(x, weights, reduction_tile):
                 np.add(partial, term, out=partial)
             np.add(result, partial, out=result)
     return output
+
+
+def projection_k_page_width(plan, name):
+    """Read the reduction boundaries only. The CPU computes every partial independently."""
+    for choice in plan.get("strategy_selections", []):
+        if choice.get("selected") == "projection_k_pages" and choice.get("node") == name:
+            return choice["reduction_page_width"]
+    # Older recorded plans carry the same boundaries in the page node names.
+    page = re.compile(re.escape(name) + r"\.kpage(\d+)\.page\d+$")
+    cuts = {int(m[1]) for n in plan["nodes"] if (m := page.fullmatch(n["name"]))}
+    return min((c for c in cuts if c > 0), default=None)
+
+
+def ordered_projection(x, weights, tile, page_width=None):
+    if page_width is None or page_width >= x.shape[1]:
+        return ordered_gemm(x, weights, tile)
+    if page_width <= 0 or page_width % tile:
+        raise ValueError("unaligned W8 reduction page")
+    total = None
+    for first in range(0, x.shape[1], page_width):
+        page = slice(first, first+page_width)
+        partial = ordered_gemm(x[:,page], weights[page], tile)
+        total = partial if total is None else total+partial
+    return total
 
 
 def compare(y, ref, rtol, atol):
@@ -59,6 +85,8 @@ def assess(directory, weights_dir, target):
     def bf16(path):
         return (np.fromfile(path, "<u2").astype("u4") << 16).view("f4")
     x = bf16(directory / "activations.bf16").reshape(rows, dim)
+    plan_file = directory / "graph_plan.json"
+    plan = json.loads(plan_file.read_bytes()) if plan_file.is_file() else {"nodes": []}
     report = dict(endpoint=meta["endpoint"], shape=meta["shape"], reduction_tile=tile,
                   checkpoint_sha256=meta["checkpoint_sha256"], rtol=meta["rtol"], atol=meta["atol"],
                   relative_l2_limit=meta["limit_relative_l2"], outputs={})
@@ -66,11 +94,13 @@ def assess(directory, weights_dir, target):
         name = projected["name"]
         attention = meta.get("attention", "self_attn")
         prefix = f'blocks.{prov["layer"]}.{attention}.'
-        q, scale = quantize_linear(store.read(prefix + name + ".weight"))
-        if scale != projected["scale"] or not np.array_equal(q.ravel(), np.fromfile(directory / (name+".i8"), "i1")):
+        block = meta.get("weight_scale_block",0)
+        q, scale = quantize(store.read(prefix + name + ".weight"),block)
+        if not np.array_equal(scale,projected["scale"]) or not np.array_equal(q.ravel(), np.fromfile(directory / (name+".i8"), "i1")):
             raise ValueError("imported weight differs from recorded input: " + name)
-        w = (torch.from_numpy(q).float()*torch.tensor(scale).bfloat16().float()).bfloat16().float().numpy()
-        ordered = torch.from_numpy(ordered_gemm(x, w, tile))
+        w = dequantized_nk(q,scale,block).T.numpy()
+        page_width = projection_k_page_width(plan, attention + "." + name)
+        ordered = torch.from_numpy(ordered_projection(x, w, tile, page_width))
         if meta["endpoint"] != "accumulator":
             bias = torch.from_numpy(store.read(prefix + name + ".bias")).bfloat16().float()
             ordered = (ordered + bias).bfloat16().float()

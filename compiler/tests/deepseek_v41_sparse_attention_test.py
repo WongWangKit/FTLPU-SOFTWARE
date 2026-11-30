@@ -94,7 +94,7 @@ def main():
         owner=max(i for i in config['kv_source_layer_ids'] if i<=layer)
         index_owner=max(i for i in config['index_source_layer_ids'] if i<=layer)
         if a.fixture=='csa-owner':assert owner==index_owner==layer
-        else:assert owner<layer and index_owner<layer
+        else:assert owner<layer and index_owner<=layer
         position=0;ratio=config['compress_ratios'][layer];keep=config['index_topk'];window_size=config['sliding_window'] if 'sliding_window' in config else config['window_size']
         assert ratio>0 and config['compress_ratios'][owner]==ratio
         h=config['num_attention_heads'];d=config['head_dim']
@@ -124,6 +124,8 @@ def main():
             assert iq.get('position',0)==qp.get('position',0)==position
             if a.fixture=='csa-owner':
                 assert sha(a.qkv_run/'x.bin')==sha(a.global_kv/'x.bin')==sha(a.indexer/'x.bin')
+            elif index_owner==layer:
+                assert sha(a.qkv_run/'x.bin')==sha(a.indexer/'x.bin')
             assert qp['weight_manifest']==sha(a.consumer_weights/'provenance.json')
             q=np.load(a.qkv_run/'actual.q.npy').reshape(tokens,h,d);window=np.load(a.qkv_run/window_file)
             scores=np.load(a.indexer/'actual.scores.npy')

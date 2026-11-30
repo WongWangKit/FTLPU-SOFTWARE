@@ -526,6 +526,8 @@ void write_binding(std::ostream& os, const BinaryBinding& binding)
     write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(binding.access));
     write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(binding.element_type));
     write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(binding.layout));
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar)
+        write_scalar<std::uint16_t>(os, binding.word_lane_rotation);
     write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(binding.shape.size()));
     write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(binding.slices.size()));
     write_scalar<std::uint16_t>(os, binding.hemisphere_mask);
@@ -604,6 +606,8 @@ BinaryBinding read_binding(std::istream& is, std::uint32_t version, bool child =
     binding.access = static_cast<BindingAccess>(read_scalar<std::uint16_t>(is));
     binding.element_type = static_cast<BindingElementType>(read_scalar<std::uint16_t>(is));
     binding.layout = static_cast<BindingLayout>(read_scalar<std::uint16_t>(is));
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar)
+        binding.word_lane_rotation = read_scalar<std::uint16_t>(is);
     const auto rank = read_scalar<std::uint16_t>(is);
     const auto slice_count = read_scalar<std::uint16_t>(is);
     const auto hemisphere_mask = read_scalar<std::uint16_t>(is);
@@ -1226,6 +1230,8 @@ BinaryBinding read_binding(ByteReader& reader, std::uint32_t version, bool child
         static_cast<BindingElementType>(reader.read<std::uint16_t>());
     binding.layout =
         static_cast<BindingLayout>(reader.read<std::uint16_t>());
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar)
+        binding.word_lane_rotation = reader.read<std::uint16_t>();
     const auto rank = reader.read<std::uint16_t>();
     const auto slice_count = reader.read<std::uint16_t>();
     const auto hemisphere_mask = reader.read<std::uint16_t>();

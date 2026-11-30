@@ -141,7 +141,7 @@ try {
                                 dump.put(static_cast<char>(value));
                             }
         };
-        try { session.run(128); }
+        try { session.run_invocation_to_completion(0); }
         catch (...) {
             // Explicit debug snapshots also work after STOP_CYCLE, where the
             // ordinary output C2C path correctly refuses an undrained program.
@@ -214,7 +214,7 @@ try {
         const auto& ddr = dma->ddr4().config();
         std::cout << "ddr_peak_bytes_per_second=" << ddr.peak_bandwidth_bytes_per_second
                   << " lpu_clock_hz=" << ddr.lpu_clock_hz << '\n';
-        std::cout << "cycles=" << program.max_cycle + 128
+        std::cout << "cycles=" << stats.main_physical_cycles
                   << " outputs=" << invocation.outputs.size()
                   << " execution_epochs=" << stats.execution_epochs
                   << " weight_page_prefetches=" << stats.weight_page_prefetches

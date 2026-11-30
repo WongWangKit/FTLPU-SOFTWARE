@@ -1,0 +1,183 @@
+{
+  "status": "passed",
+  "boundary": "output",
+  "model": "MiniMaxAI/MiniMax-H3",
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "weight_sha256": "0b9af67d33d8cf6c2c6421354c68056e069ef7ca4174012aa4e257c395c627ec",
+  "target_sha256": "602f5f4fdb0c2751a2b9f6744e459e01d6d35e8b198297e9883b76c4996a7fd7",
+  "seed": 20261130,
+  "grid": [
+    2,
+    2,
+    3
+  ],
+  "patch": [
+    4,
+    16,
+    16
+  ],
+  "input_shape": [
+    17,
+    2048
+  ],
+  "output_shape": [
+    3,
+    8,
+    32,
+    48
+  ],
+  "persistent_state": [],
+  "weight_scale_block": 320,
+  "input_dtype": "bf16",
+  "output_dtype": "bf16",
+  "accumulation_dtype": "f32",
+  "weight_dtype": "symmetric int8 per tile",
+  "batch_size": 1,
+  "atol": 2e-05,
+  "rtol": 0.008,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 195784,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 2,
+    "weight_page_prefetch_bytes": 7168000,
+    "execution_epochs": 3,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 3999,
+    "invocation_cycles": 195784,
+    "output_ready_cycle": 199783,
+    "diagnostic_readback_cycles": 2038,
+    "total_cycles_including_readback": 201821
+  },
+  "compute_utilization": {
+    "period_cycles": 199783,
+    "active": {
+      "MXM.E0.Compute": 252,
+      "MXM.E1.Compute": 168,
+      "MXM.W0.Compute": 252,
+      "MXM.W1.Compute": 168,
+      "VXM.C0": 4185,
+      "VXM.C1": 6235,
+      "VXM.C2": 91,
+      "VXM.C3": 6,
+      "VXM.C4": 6,
+      "VXM.C5": 0,
+      "VXM.C6": 0,
+      "VXM.C7": 0
+    },
+    "vxm_issue_runs": {
+      "VXM.C0": {
+        "count": 48,
+        "longest_cycles": 320,
+        "longest_internal_gap_cycles": 10859
+      },
+      "VXM.C1": {
+        "count": 35,
+        "longest_cycles": 320,
+        "longest_internal_gap_cycles": 1479
+      },
+      "VXM.C2": {
+        "count": 14,
+        "longest_cycles": 12,
+        "longest_internal_gap_cycles": 1479
+      },
+      "VXM.C3": {
+        "count": 6,
+        "longest_cycles": 1,
+        "longest_internal_gap_cycles": 112
+      },
+      "VXM.C4": {
+        "count": 6,
+        "longest_cycles": 1,
+        "longest_internal_gap_cycles": 112
+      }
+    },
+    "compute_window": {
+      "cycles": 195784,
+      "invocation_cycles": 195784,
+      "idle_page_wait_cycles": 0,
+      "outside_invocation_cycles": 3999,
+      "mxm": 0.0010726106321251993,
+      "vxm": 0.006718501001103256
+    },
+    "all_mxms_compute_cycles": 144,
+    "mxm": 0.0010511404874288604,
+    "vxm": 0.006584018660246368,
+    "source": "runtime.pipeline.csv",
+    "window": "first_input_to_output_ready",
+    "mxms_per_hemisphere": 2,
+    "mxm_count": 4,
+    "vxm_control_slots": 8,
+    "macs_per_mxm_cycle": 102400,
+    "logical_macs_by_op": {
+      "decoder.proj_out": 75497472
+    },
+    "logical_macs": 75497472,
+    "available_peak_macs": 81831116800,
+    "issued_peak_macs": 86016000,
+    "mxm_useful_fraction_when_issued": 0.8777142857142857,
+    "mxm_useful_mac_utilization": 0.0009226010221089882
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "max_abs_by_section": {
+    "channel_0": 0.0,
+    "channel_1": 0.0,
+    "channel_2": 0.0
+  },
+  "checkpoint_fp32": {
+    "relative_l2": 0.011725975200533867,
+    "max_abs": 0.03405576944351196,
+    "outside_tolerance": 22762,
+    "first_mismatches": [
+      {
+        "index": 2,
+        "actual": -0.08447265625,
+        "reference": -0.07683931291103363
+      },
+      {
+        "index": 5,
+        "actual": 0.322265625,
+        "reference": 0.32615184783935547
+      },
+      {
+        "index": 6,
+        "actual": 0.86328125,
+        "reference": 0.8709110021591187
+      },
+      {
+        "index": 8,
+        "actual": 0.4296875,
+        "reference": 0.4419442117214203
+      },
+      {
+        "index": 11,
+        "actual": 0.95703125,
+        "reference": 0.9681330323219299
+      },
+      {
+        "index": 12,
+        "actual": 0.482421875,
+        "reference": 0.4718666672706604
+      },
+      {
+        "index": 14,
+        "actual": 0.291015625,
+        "reference": 0.2845671474933624
+      },
+      {
+        "index": 16,
+        "actual": -1.2109375,
+        "reference": -1.2208631038665771
+      }
+    ]
+  }
+}

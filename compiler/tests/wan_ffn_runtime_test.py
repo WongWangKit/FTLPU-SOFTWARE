@@ -8,9 +8,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from wan_pre_ffn_test import Graph, hardware_gelu, hardware_linear
+from wan_pre_ffn_test import Graph, hardware_gelu, hardware_linear, projection_k_page_width
 from wan_qkv_runtime_test import ROOT, SafeTensorFile, bf16_bits, execute_graph, quantize_linear
 from wan_qkv_numeric_report import compare
+from wan_weight_quantization import quantize, dequantized_nk
 
 
 def run(args):
@@ -40,10 +41,10 @@ def run(args):
         key = f'blocks.{prefix["layer"]}.{name}'
         weight = store.read(key + ".weight")
         bias = store.read(key + ".bias")
-        q, scale = quantize_linear(weight)
+        q, scale = quantize(weight,args.weight_scale_block)
         parameters[name] = q, scale, bias
         fp32 = F.linear(fp32, torch.from_numpy(weight), torch.from_numpy(bias))
-        w8 = (torch.from_numpy(q.T).float() * torch.tensor(scale).bfloat16().float()).bfloat16().float()
+        w8 = dequantized_nk(q,scale,args.weight_scale_block)
         pytorch_w8 = F.linear(pytorch_w8.bfloat16().float(), w8, torch.from_numpy(bias).bfloat16().float()).bfloat16().float()
         if name == "ffn.0":
             fp32 = F.gelu(fp32, approximate="tanh")
@@ -57,6 +58,7 @@ def run(args):
                    input_file=str(input_file.resolve()), input_sha256=hashlib.sha256(input_file.read_bytes()).hexdigest(),
                    output_dtype="bf16", persistent_state=[], rtol=.008, atol=2e-5, limit_relative_l2=.001)
     summary_file = out / "summary.json"
+    summary["weight_scale_block"]=args.weight_scale_block
     summary_file.write_text(json.dumps(summary, indent=2))
     try:
         summary["runtime"] = execute_graph(args.build, args.target, out, f"Wan FFN only, {tokens} tokens", progress=True)
@@ -64,8 +66,10 @@ def run(args):
         tile = topology["tiles_per_slice"] * topology["lanes_per_tile"]
         plan = json.loads((out / "graph_plan.json").read_text())
         capacity = plan["weight_slot_rows"] // (tile // len(plan["weight_slot_slices"])) * tile
-        up = hardware_linear(x, parameters["ffn.0"], tile, capacity)
-        expected = hardware_linear(hardware_gelu(up), parameters["ffn.2"], tile, capacity)
+        units=json.loads(args.target.read_text(encoding="utf-8-sig"))["throughput"]["mxms_per_hemisphere"]
+        up = hardware_linear(x, parameters["ffn.0"], tile, capacity, units, projection_k_page_width(plan,"ffn.0"))
+        expected = hardware_linear(hardware_gelu(up), parameters["ffn.2"], tile, capacity, units,
+                                   projection_k_page_width(plan,"ffn.2"))
         data = np.fromfile(out / "actual.0.bin", "<u2")
         actual = (data.astype("<u4") << 16).view("<f4")
         for key, reference in (("hardware_order_w8", expected), ("pytorch_w8", pytorch_w8), ("fp32", fp32)):
@@ -86,6 +90,7 @@ if __name__ == "__main__":
     cli.add_argument("--prefix", type=Path, required=True, help="Verified pre-FFN CModel result directory")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--projection-consumer-overlap", action="store_true")
+    cli.add_argument("--weight-scale-block",type=int,choices=(0,320),default=320)
     cli.add_argument("--weights", type=Path, default=ROOT.parent / "outputs/wan2_2_ti2v_5b/block0")
     cli.add_argument("--build", type=Path, default=ROOT / "build-max")
     cli.add_argument("--target", type=Path, default=ROOT.parent / "FTLPU-CMODEL/config/ftlpu-max.json")

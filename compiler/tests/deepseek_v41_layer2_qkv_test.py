@@ -17,6 +17,7 @@ def main():
     p.add_argument('--tokens',type=int,help='Length of a cold prompt within the local window')
     p.add_argument('--export-window-cache',action='store_true',help='Return the physical ring state also for the cold prompt')
     p.add_argument('--previous-qkv',type=Path,help='Append one decode token to the window from an accepted run')
+    p.add_argument('--batch-position',type=int,help='Project one token for each of 32 requests at this absolute position; the core updates their rings')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     meta=json.loads((a.weights/'provenance.json').read_text());m=Model(out,False)
     layer=meta['layer']
@@ -39,6 +40,13 @@ def main():
             old_window=bf16(np.random.default_rng(41201).normal(0,.2,(capacity,512)).astype('f4'))
             old_window[:position]=np.load(a.previous_qkv/'actual.window_kv.npy')
         assert old_window.shape==(capacity,512)
+    batch=a.batch_position is not None
+    if batch:
+        if a.previous_qkv or a.tokens or a.reference or a.export_window_cache or not a.normalized_input:
+            p.error('B32 projections take the local RMSNorm output and return current KV rows')
+        position=a.batch_position
+        assert position>=0 and t==32
+    positions=position+(np.zeros(t,dtype=int) if batch else np.arange(t))
     if a.normalized_input is not None:
         if a.input_run or a.reference:
             p.error('Choose one normalized activation source')
@@ -72,7 +80,7 @@ def main():
     attrs=f'theta={opt["theta"]:.9e}:f32,yarn_original_length={opt["original"]}:i64,yarn_factor={opt["factor"]:.9e}:f32,yarn_beta_fast={opt["beta_fast"]:.9e}:f32,yarn_beta_slow={opt["beta_slow"]:.9e}:f32'
     for name,value,heads in [('q',qb,64),('window_kv',kn,1)]:
         shaped=m.reshape(name+'_heads',value,(t,heads,512))
-        rotated=m.op(name+'_rope','rope',[shaped],(t,heads,512),f'heads={heads}:i64,head_dim=512:i64,rotary_dim=64:i64,rotary_offset=448:i64,interleaved=true,position_offset={position}:i64,'+attrs)
+        rotated=m.op(name+'_rope','rope',[shaped],(t,heads,512),f'heads={heads}:i64,head_dim=512:i64,rotary_dim=64:i64,rotary_offset=448:i64,interleaved=true,position_offset={position}:i64,position_stride={int(not batch)}:i64,'+attrs)
         m.reshape(name,rotated,(t,heads*512))
     if a.reference:
         gold=dict(q=np.load(a.reference/'q_reference.npy').reshape(32,32768),window_kv=np.load(a.reference/'window_kv_reference.npy'))
@@ -80,10 +88,10 @@ def main():
         def project(value,role):
             return project_bf16_activation(value,weights[role],weights[role+'_scale'])
         qr=norm(project(x,'wq_a'),weights['q_norm'],config['rms_norm_eps'])
-        q=rotary(project(qr,'wq_b').reshape(t,64,512),position+np.arange(t),**opt)
-        window=rotary(norm(project(x,'wkv'),weights['kv_norm'],config['rms_norm_eps']),position+np.arange(t),**opt)
+        q=rotary(project(qr,'wq_b').reshape(t,64,512),positions,**opt)
+        window=rotary(norm(project(x,'wkv'),weights['kv_norm'],config['rms_norm_eps']),positions,**opt)
         gold=dict(q=q.reshape(t,32768),window_kv=window)
-    if position or a.export_window_cache:
+    if (position and not batch) or a.export_window_cache:
         slot=position%capacity
         if not position:old_window=np.zeros((capacity,512),'f4')
         m.input('previous_window',old_window)
@@ -92,6 +100,7 @@ def main():
     record=None
     try:
         metadata=dict(layer=layer,tokens=t,position=position,weight_manifest=weight_sha,
+            batch=t if batch else 1,sequence=1 if batch else t,
             input_source=str(a.normalized_input or a.input_run) if (a.normalized_input or a.input_run) else 'independent seeded post-attention-norm input',
             precision='BF16 activation and window cache; official FP8/E8M0 projection weights decoded to BF16; FP32 accumulation',
             limits={'relative_l2':.01,'cosine':.9999})
@@ -99,7 +108,7 @@ def main():
             f'layer{layer} real FP8 weights/BF16 activation Q and layer-local Window KV',metadata,export_columns=False)
         record['projection_structure']=check_native_projections(out,'qkv','bf16-activation',t)
         for name,value in record['metrics'].items():assert value['finite'] and value['relative_l2']<.01 and value['cosine']>.9999,(name,value)
-        if position or a.export_window_cache:
+        if (position and not batch) or a.export_window_cache:
             unchanged=(np.arange(capacity)<slot)|(np.arange(capacity)>=slot+t)
             np.testing.assert_array_equal(actual['window_cache'][unchanged].view('u4'),old_window[unchanged].view('u4'))
             np.testing.assert_array_equal(actual['window_cache'][slot:slot+t].view('u4'),actual['window_kv'].view('u4'))

@@ -60,7 +60,7 @@ void ModelSession::set_table_input(std::string name, RowTableInput table) {
     const auto* metadata=find_value_metadata(name);
     if(!metadata || !metadata->external_input || metadata->element_type!=BindingElementType::BF16)
         throw std::invalid_argument("table input must name an external BF16 value");
-    host_input_overrides_.erase(name);values_.erase(name);prefetched_inputs_.erase(name);
+    host_input_overrides_.erase(name);values_.erase(name);prefetched_inputs_.erase(name);indexed_weights_.erase(name);
     table_inputs_[std::move(name)]=std::move(table);
 }
 

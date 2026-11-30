@@ -22,12 +22,15 @@ def main():
     parser.add_argument('--verify-ffn',action='store_true',help='Verify the saved FFN execution instead of replaying it')
     parser.add_argument('--layer',type=int,choices=(0,1),default=0)
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--weights',type=Path,help='Imported expert checkpoint directory')
     parser.add_argument('--build',type=Path,help='Compiler, runners and exporter for a new hardware run')
     args=parser.parse_args()
     prefix=f'deepseek_v41_flash_layer{args.layer}'
     build=args.build.resolve() if args.build else None
     out=(args.output or RESULTS/(prefix+'_multirow_expert_prefill')).resolve()
-    expert=json.loads((out/'weights/provenance.json').read_text())['expert']
+    out.mkdir(parents=True,exist_ok=True)
+    weights=(args.weights or out/'weights').resolve()
+    expert=json.loads((weights/'provenance.json').read_text())['expert']
     runtime=build/'runtime' if build else out/'row_io_toolchain'
     io=runtime/'expert_row_io_test.exe'
     baseline=build or RESULTS/'deepseek_v41_flash_layer0_routed_expert_prefill/toolchain'
@@ -45,7 +48,7 @@ def main():
                 issued=[r['detail'].split()[0] for r in csv.DictReader(src) if r['resource']=='RCU.Command']
             assert exported==issued==['ROUTE_IMPORT_TOPK','ROUTE_PLAN','ROUTE_ADDR'],(exported,issued)
         ffn=[sys.executable,ROOT/'compiler/tests/deepseek_v41_routed_expert_test.py','--output',out,'--build',baseline,'--layer',str(args.layer)]
-        subprocess.run(ffn+(['--verify-execution'] if args.verify_ffn else []),check=True)
+        subprocess.run(ffn+['--weights',weights]+(['--verify-execution'] if args.verify_ffn else []),check=True)
         subprocess.run([io,RESULTS,out,'scatter'],check=True)
         scatter=out/'scatter'
         subprocess.run([runtime/'ftlpu_icu_program_export.exe',scatter/'program.ftlpu',

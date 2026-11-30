@@ -70,13 +70,92 @@ Tensor lowerHalfSplitRotary(const std::string &name,const Tensor &input,
   auto result=concat(results,1);result.shape=input.shape;return result;
 }
 
+std::map<V,std::pair<Tensor,Tensor>> multiAxisRopeTables;
+
+// Hold token/head rows in lanes and features in consecutive MEM words, so
+// half-split partners can be addressed even when the split is inside a word.
+Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &positions,
+                            I frequencies, float theta) {
+  if (!positions.external())
+    throw std::runtime_error("multi-axis RoPE requires immutable position coordinates");
+  const auto shape=x.shape;
+  const I heads=shape[1], width=shape[2], axes=positions.shape[1], half=axes*frequencies;
+  const I word=target.memory().bytes_per_word, rows=shape[0]*heads;
+  mlir::NamedAttrList policy(policies);
+  policy.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+  policies=policy.getDictionary(&context);
+  std::vector<float> coord(positions.size()),inv(frequencies);
+  std::memcpy(coord.data(),positions.data.data(),positions.data.size());
+  if (llvm::any_of(coord,[](float p){return !std::isfinite(p);}))
+    throw std::runtime_error("multi-axis RoPE position must be finite");
+  for (I d=0;d<frequencies;++d) inv[d]=1.f/std::pow(theta,float(d)/frequencies);
+  x.shape={rows,width};
+  std::vector<Tensor> tiles;
+  for (I start=0;start<rows;start+=word) {
+    const I live=std::min(word,rows-start);
+    const auto prefix=name+".row"+std::to_string(start);
+    auto source=join(sliceRows(x,start,live),prefix+".rows",true);
+    auto features=paddedWordTranspose(prefix+".features",source,false);
+    if (features.dtype=="f32")
+      features=mhcUnary(prefix+".norm_bf16",features,"multiply",1.f,"bf16");
+    auto low=sliceRows(features,0,half), high=sliceRows(features,half,half);
+    auto table=[&]() {
+      Tensor t;t.constant=deltaConstantId++;t.dtype="bf16";t.shape={2*half,word};
+      t.data.resize(t.size()*2);return t;
+    };
+    uint32_t thetaBits;std::memcpy(&thetaBits,&theta,sizeof(thetaBits));
+    const V tableKey{positions.constant,positions.sourceOffset,shape[0],heads,axes,frequencies,thetaBits,start,live,word};
+    const bool cacheable=positions.sourceContiguous && positions.sourceView.empty();
+    Tensor cosine,sine;
+    auto prev=multiAxisRopeTables.find(tableKey);
+    if (cacheable && prev!=multiAxisRopeTables.end()) {
+      std::tie(cosine,sine)=prev->second;
+    } else {
+      auto cosines=table(),sines=table();
+      auto put=[](Tensor &t,I index,uint16_t value) {std::memcpy(t.data.data()+2*index,&value,2);};
+      for (I f=0;f<half;++f) for (I lane=0;lane<word;++lane) {
+        const I token=(start+std::min(lane,live-1))/heads;
+        const float angle=coord[token*axes+f/frequencies]*inv[f%frequencies];
+        const I i=f*word+lane, paired=i+half*word;
+        const auto c=ftlpu::Bf16::from_float(std::cos(angle)).bits();
+        const auto s=ftlpu::Bf16::from_float(std::sin(angle)).bits();
+        put(cosines,i,c);put(cosines,paired,c);
+        put(sines,i,s^0x8000u);put(sines,paired,s);
+      }
+      cosine=join(std::move(cosines),prefix+".cos",true);
+      sine=join(std::move(sines),prefix+".sin",true);
+      if (cacheable) multiAxisRopeTables.emplace(tableKey,std::make_pair(cosine,sine));
+    }
+    auto op=[&](const char *label,const Tensor &a,const Tensor &b,const char *kind) {
+      return mhcAlu(prefix+label,a,b,kind,false,0.f,"bf16");
+    };
+    // The two halves have the same ALU program after folding the sign
+    // into the constant sine. Both products still round to BF16 before add.
+    auto direct=op(".cos_product",sliceRows(features,0,2*half),cosine,"multiply");
+    auto crossed=op(".sin_product",concat({high,low}),sine,"multiply");
+    std::vector<Tensor> chunks{op(".rotate",direct,crossed,"add")};
+    if (width>2*half) chunks.push_back(sliceRows(features,2*half,width-2*half));
+    auto packed=join(concat(chunks),prefix+".assembled",true);
+    if (width<word && heads>1) {
+      // Produce a complete BF16 reduction word at the existing exit transpose.
+      // The logical result exposes D channels. A WS dot product can reuse
+      // the zero-filled suffix without transposing this head twice more.
+      auto words=paddedWordTranspose(prefix+".token_major",packed,true);
+      tiles.push_back(sliceColumns(sliceRows(words,0,live),0,width));
+    } else {
+      tiles.push_back(transposeRectangle(prefix+".token_major",packed,0,width,0,live));
+    }
+  }
+  auto result=concat(tiles);result.shape=shape;return result;
+}
+
 // Standalone adjacent-pair RoPE. Constants encode only positional mathematics;
 // all input-dependent permutation and arithmetic execute on the common units.
 Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     I rotaryDim, I rotaryOffset, float theta, bool inverse, I position,I positionStride=1,
     I originalLength=0,float factor=1.f,float betaFast=32.f,float betaSlow=1.f) {
   const I tokens=input.shape[0],heads=input.shape[1],width=input.shape[2];
-  if(rotaryDim%32 || tokens<1 || positionStride<1 || originalLength<0 ||
+  if(rotaryDim%32 || tokens<1 || positionStride<0 || originalLength<0 ||
      !std::isfinite(factor) || factor<=0 || !std::isfinite(betaFast) || betaFast<=0 ||
      !std::isfinite(betaSlow) || betaSlow<=0 || rotaryOffset<0 || rotaryOffset+rotaryDim>width)
     throw std::runtime_error("standalone interleaved RoPE requires aligned tokens/rotary dimension and a valid rotary region");
@@ -130,13 +209,20 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
           view(input,indices,{tokens,heads,rotaryDim}),rotaryDim,0,theta,inverse,
           position,positionStride,originalLength,factor,betaFast,betaSlow);
       std::vector<Tensor> columns;
+      auto original=input;original.shape={tokens,heads*width};
+      const auto appendUnrotated = [&](I first,I count) {
+        auto part=sliceColumns(original,first,count);
+        // concat references resident producer elements. An external input
+        // slice has a DDR binding but has no producer element references yet.
+        if(part.external())part=join(part,name+".input"+std::to_string(first),true);
+        columns.push_back(std::move(part));
+      };
       for(I h=0;h<heads;++h) {
-        auto original=input;original.shape={tokens,heads*width};
         auto changed=rotated;changed.shape={tokens,heads*rotaryDim};
-        if(rotaryOffset)columns.push_back(sliceColumns(original,h*width,rotaryOffset));
+        if(rotaryOffset)appendUnrotated(h*width,rotaryOffset);
         columns.push_back(sliceColumns(changed,h*rotaryDim,rotaryDim));
         if(rotaryOffset+rotaryDim<width)
-          columns.push_back(sliceColumns(original,h*width+rotaryOffset+rotaryDim,width-rotaryOffset-rotaryDim));
+          appendUnrotated(h*width+rotaryOffset+rotaryDim,width-rotaryOffset-rotaryDim);
       }
       auto result=concat(columns,1);result.shape=input.shape;return result;
     }
@@ -216,7 +302,21 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
         tails.push_back(sliceColumns(rows.back(),rotaryOffset,rotaryDim));
       }
       Node n;n.name=name+".paired_heads"+std::to_string(h0);n.planarRotaryDim=rotaryDim;
-      n.inputs={concat(tails,1),table};
+      auto rotaryInput=concat(tails,1);
+      // SXM captures 32 request rows from a single planar source per channel
+      // word. Decode contexts can come from separate attention groups. Gather
+      // only the rotary coordinates when a word crosses producer allocations.
+      bool splitRows=false;
+      const I columns=rotaryInput.shape[1];
+      for(I col=0;col<columns && !splitRows;col+=32) {
+        const auto first=rotaryInput.refs[col];
+        for(I row=1;row<tokens;++row) {
+          const auto ref=rotaryInput.refs[row*columns+col];
+          if(ref.node!=first.node || ref.output!=first.output) {splitRows=true;break;}
+        }
+      }
+      if(splitRows)rotaryInput=join(std::move(rotaryInput),n.name+".row_gather",true);
+      n.inputs={rotaryInput,table};
       for(I block=0;block<count*rotaryDim/32;++block)n.outputs.push_back(output(nodes.size(),block,{tokens,32},"bf16"));
       auto results=n.outputs;nodes.push_back(std::move(n));
       for(I h=0;h<count;++h) {

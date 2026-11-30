@@ -170,7 +170,9 @@ bool planSegmentedMxmRhs(I ni,I operand) {
   return true;
 }
 
-bool planPlanarInput(I ni,I operand) {
+// A handled operand either adopted a view or must keep its native input
+// role for materialization. Only unhandled operands may try an identity alias.
+bool handlePlanarInput(I ni,I operand) {
   auto &node=planner.nodes[ni];
   if(!acceptsPlanarRead(node,operand))return false;
   const auto &value=node.inputs[operand];
@@ -192,8 +194,12 @@ bool planPlanarInput(I ni,I operand) {
     const auto args=node.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_capture_arguments");
     return args && llvm::any_of(args,[&](auto a){return llvm::cast<mlir::IntegerAttr>(a).getInt()==arg;});
   };
-  for(I other=0;other<I(node.in.size());++other)
-    if(other!=operand && !captured(operand) && !captured(other) && overlap(home,node.in[other]))return fail("mem_icu_queue_conflict");
+  for(I other=0;other<I(node.in.size());++other) {
+    if(other!=operand && !captured(operand) && !captured(other) && overlap(home,node.in[other])) {
+      fail("mem_icu_queue_conflict");
+      return true;
+    }
+  }
   auto placement=withPlanarRead(home,*access);
   node.in[operand]=placement;
   for(auto &slot:node.inputSlots[operand])slot.set(placement);

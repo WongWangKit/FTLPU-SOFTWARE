@@ -11,57 +11,13 @@ import numpy as np
 
 from deepseek_v41_swa_test import Model
 from deepseek_v41_qkv_norm_test import run, trace_times
-from deepseek_v41_qkv_reference import E4M3FN, REVISION, scales
+from deepseek_v41_qkv_reference import REVISION
+from deepseek_v41_expert_scale_check import lossless_fp8, unpack
 from import_hf_decoder_layer import bf16, read_bf16
 
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / 'results'
-FP4_VALUES = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
-
-
-def unpack(folder, manifest, name, n, k):
-    def read(field):
-        record = manifest['tensors'][name + '.' + field]
-        payload = (folder / record['file']).read_bytes()
-        if hashlib.sha256(payload).hexdigest() != record['sha256']:
-            raise ValueError(f'{name}.{field} checksum mismatch')
-        return np.frombuffer(payload, dtype='u1'), record
-    packed, weight = read('weight')
-    scale, scale_record = read('scale')
-    if (weight['dtype'], weight['shape']) != ('I8', [n, k//2]):
-        raise ValueError(f'Unexpected packed E2M1 storage {weight}')
-    if (scale_record['dtype'], scale_record['shape']) != ('F8_E8M0', [n, k//32]):
-        raise ValueError(f'Unexpected scale format {scale_record}')
-    if packed.size != n*k//2 or scale.size != n*k//32:
-        raise ValueError(f'Unexpected physical sizes for {weight["name"]}')
-    if np.any(scale == 255):
-        raise ValueError('Nonfinite E8M0 scale')
-    codes = np.empty((n,k), dtype='u1')
-    packed = packed.reshape(n,k//2)
-    codes[:,::2] = packed & 15
-    codes[:,1::2] = packed >> 4
-    signed = np.copysign(FP4_VALUES[codes & 7], np.where(codes & 8, -1, 1).astype('f4'))
-    scale = scale.reshape(n,k//32)
-    values = signed.reshape(n,k//32,32) * scales(scale)[:,:,None]
-    return values.reshape(n,k), scale
-
-
-def lossless_fp8(values, row_scale):
-    """Weight import only. Require bit-exact decoding, including signed zero."""
-    n,k = values.shape
-    # E2M1 tops out at 6, so even the largest row can be shifted up by six bits.
-    exponent = row_scale.reshape(n//32,32,k//32).max(axis=1).astype('i2') - 6
-    block_scale = np.maximum(exponent, 0).astype('u1')
-    factor = scales(block_scale)[:,None,:,None]
-    blocks = values.reshape(n//32,32,k//32,32)
-    magnitude = np.abs(blocks) / factor
-    codes = np.searchsorted(E4M3FN[:127], magnitude).astype('u1')
-    codes |= np.signbit(blocks).astype('u1') << 7
-    decoded = E4M3FN[codes] * factor
-    if not np.array_equal(decoded.view('u4'), blocks.view('u4')):
-        raise ValueError('FP8 transport would change a checkpoint weight')
-    return codes.reshape(n,k), block_scale
 
 
 def reference_projection(x, values):
@@ -110,6 +66,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--layer', type=int, choices=(0,1), default=0)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--weights', type=Path, help='Imported expert checkpoint directory')
     parser.add_argument('--build', type=Path, default=ROOT/'build-ftlpu-vs2026-direct')
     parser.add_argument('--compiler', type=Path)
     parser.add_argument('--exporter', type=Path, help='ICU exporter built for the executed instruction encoding')
@@ -119,7 +76,7 @@ def main():
     prefix = f'deepseek_v41_flash_layer{args.layer}'
     out = (args.output or RESULTS/(prefix+'_routed_expert_prefill')).resolve()
     previous_graph = (out/'kernel.mlir').read_bytes() if args.verify_execution else None
-    directory = out/'weights'
+    directory = (args.weights or out/'weights').resolve()
     manifest = json.loads((directory/'provenance.json').read_text())
     router = RESULTS/(prefix+'_router_prefill')
     router_result = json.loads((router/'summary.json').read_text())
@@ -136,7 +93,7 @@ def main():
     rows = len(token)
     routing = np.fromfile(router/'normalize/actual.0.bin','<f4').reshape(6,32)[slot,token]
     x = read_bf16(RESULTS/(prefix+'_pre_moe_prefill')/'actual.0.bin',(5120,32)).T[token].copy()
-    if rows > 1:
+    if rows > 1 or (out/'gather/assignments.bin').is_file():
         assigned = np.fromfile(out/'gather/assignments.bin','<u4').reshape(rows,3)
         np.testing.assert_array_equal(assigned[:,:2],positions)
         np.testing.assert_array_equal(assigned[:,2],routing.view('<u4'))
@@ -182,7 +139,7 @@ def main():
     target = (RESULTS/(prefix+'_pre_moe_prefill')/'target_config.json' if args.layer else
               RESULTS/'deepseek_v41_flash_layer0_attention_mhc_prefill/target_config.json')
     env = {k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_SESSION_PROGRESS='1')
     try:
         if not args.verify_execution:
             record['status']='compiling'

@@ -146,6 +146,19 @@ Tensor lowerCandidateBlockMask(const std::string &name,const Tensor &input,I wid
   for(I t=0;t<tokens;++t)for(I b=0;b<blocks;++b)result.push_back(b*32+t);
   return view(mask,result,{tokens,blocks});
 }
+// Reduce candidate rows independently in each query lane. Carry an odd row
+// forward as a view so the tournament never needs a padding sentinel.
+Tensor indexerMaxRows(const std::string &name,Tensor values) {
+  for(I size=values.shape[0];size>1;size=values.shape[0]) {
+    const I pairs=size/2;
+    auto result=mhcAlu(name+".max"+std::to_string(size),sliceRows(values,0,pairs),
+                       sliceRows(values,pairs,pairs),"max");
+    mhcDrain();
+    values=size%2 ? concat({result,sliceRows(values,size-1,1)}) : result;
+  }
+  return values;
+}
+
 Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested,I position,I ratio,I offset,
                          bool dmaBytes=false,I group=0) {
   const I tokens=input.shape[0],count=input.shape[1],keep=std::min(requested,count);
@@ -189,11 +202,11 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
   };
   // With no score-dependent pruning, selection is exactly known from shape
   // and causality. This specialization is not counted as a nontrivial TopK test.
-  if(keep==count) {
+  if(std::min(count,(position+query(31)+1)/ratio)<=keep) {
     std::vector<float> indices;
-    for(I c=0;c<count;++c)for(I t=0;t<32;++t)
+    for(I c=0;c<keep;++c)for(I t=0;t<32;++t)
       indices.push_back(c<(position+query(t)+1)/ratio?float(c+offset):-1.f);
-    return finish(join(deltaConstant({count,32},indices),name+".all_visible"));
+    return finish(join(deltaConstant({keep,32},indices),name+".all_visible"));
   }
   I n=1;while(n<count)n*=2;
   auto resident=input;
@@ -205,6 +218,34 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
     resident=view(input,order,{count,32});
   }
   if(resident.dtype!="f32") {resident=mhcUnary(name+".fp32",resident,"multiply",1.f);mhcDrain();}
+  if(count==keep+1) {
+    // Only overflowing queries use the loser; for these every row is visible.
+    auto negated=mhcUnary(name+".neg_scores",resident,"negate",0.f);mhcDrain();
+    auto maxNeg=indexerMaxRows(name+".minimum",negated);
+    auto minimum=mhcUnary(name+".min_score",maxNeg,"negate",0.f);mhcDrain();
+    auto above=indexerGreater(name+".above_min",resident,minimum);
+    std::vector<float> ids,base;
+    for(I i=0;i<count;++i)ids.insert(ids.end(),32,float(i));
+    auto allIds=join(deltaConstant({count,32},ids),name+".positions");
+    // A nonminimum gets a negative ID. A tied minimum with the largest
+    // position is dropped, keeping the earlier positions at the cutoff.
+    auto penalty=mhcUnary(name+".penalty",above,"multiply",float(count));mhcDrain();
+    auto eligible=mhcAlu(name+".min_ids",allIds,penalty,"subtract");mhcDrain();
+    auto loser=indexerMaxRows(name+".last_min",eligible);
+    auto slots=sliceRows(allIds,0,keep);
+    // Clamp slot - loser + 1 to [0,1]: every slot at/after the loser skips it.
+    auto skip=mhcAlu(name+".skip",slots,loser,"subtract",false,0.f,"f32",false,
+        {{"add",1.f},{"max",0.f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
+    if((position+query(0)+1)/ratio<=keep) {
+      std::vector<float> overflow;
+      for(I lane=0;lane<32;++lane)overflow.push_back((position+query(lane)+1)/ratio>keep ? 1.f : 0.f);
+      skip=mhcAlu(name+".overflow_only",skip,deltaConstant({1,32},overflow),"multiply");mhcDrain();
+    }
+    for(I i=0;i<keep;++i)for(I lane=0;lane<32;++lane)
+      base.push_back(i<(position+query(lane)+1)/ratio ? float(i+offset) : -1.f);
+    auto result=mhcAlu(name+".compact",skip,deltaConstant({keep,32},base),"add");mhcDrain();
+    return finish(result);
+  }
   // Replace unreachable cells by a finite minimum before subtraction. This
   // avoids inf-inf at padded comparators, while preserving finite score order.
   std::vector<Tensor> scoreRows{resident};

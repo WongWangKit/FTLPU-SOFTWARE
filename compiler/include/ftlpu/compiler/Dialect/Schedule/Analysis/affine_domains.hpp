@@ -79,6 +79,7 @@ enum class MemDomainOperation : std::uint8_t {
     Read = 0,
     Write = 1,
     WriteTap = 2,
+    Gather = 3,
 };
 
 struct MemAddressDomain {
@@ -86,6 +87,7 @@ struct MemAddressDomain {
     AffineLoopDomain loop{};
     MemAddressPattern address{};
     std::size_t stream{0};
+    std::size_t map_stream{0};
 
     static MemAddressDomain Read(
         AffineLoopDomain loop,
@@ -531,6 +533,13 @@ inline void validate_mem_domain(
     case MemDomainOperation::Write:
     case MemDomainOperation::WriteTap:
         break;
+    case MemDomainOperation::Gather:
+        static_cast<void>(StreamId::from_packed(instruction.map_stream));
+        if (instruction.address.base_address || instruction.address.inner_stride ||
+            instruction.address.middle_stride || instruction.address.outer_inner_stride ||
+            instruction.address.outer_group_stride)
+            throw std::invalid_argument("MEM Gather takes all row addresses from its map stream");
+        break;
     default:
         throw std::invalid_argument("MEM ICU 3-D opcode is invalid");
     }
@@ -713,6 +722,8 @@ inline MemInstruction mem_domain_instruction(
         return MemInstruction::Write(address, instruction.stream);
     case MemDomainOperation::WriteTap:
         return MemInstruction::WriteTap(address, instruction.stream);
+    case MemDomainOperation::Gather:
+        return MemInstruction::Gather(instruction.stream, instruction.map_stream);
     }
     throw std::logic_error("MEM ICU 3-D opcode is invalid");
 }

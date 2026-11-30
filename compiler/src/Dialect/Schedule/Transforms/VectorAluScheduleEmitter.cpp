@@ -13,6 +13,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APFloat.h"
 #include <algorithm>
+#include <array>
 #include <set>
 
 namespace ftlpu::compiler::schedule {
@@ -725,9 +726,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         return op.emitError("first-element reduction currently requires fixed scalar FP32 ingress");
     if (update || op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_bf16_spill") ||
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.vector_fixed_ports")) {
-        if (!packed || op.getReduce() || !lhsStorage.both || !outStorage.both
+        if (!packed || op.getReduce() || !lhsStorage.both
             || (!op.getUseImmediate() && !rhsStorage.both))
-            return op.emitError("fixed-chain BF16 spill requires packed mirrored storage and no reduction")
+            return op.emitError("fixed-chain ALU requires packed mirrored operands and no reduction")
                 << "; lhs=" << op->getAttr("ftlpu.vector_lhs_placement")
                 << "; rhs=" << op->getAttr("ftlpu.vector_rhs_placement")
                 << "; output=" << tail->getAttr("ftlpu.vector_result_placement");
@@ -736,6 +737,10 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         const auto partitionPolicy = op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_token_halves");
         const bool partition = !update && partitionPolicy && partitionPolicy.getValue()
             && lhsType.getDimSize(0) == 32 && packedColumns == 1;
+        if (!outStorage.both && (partition || lhsStorage.tokenPartition ||
+            (!op.getUseImmediate() && rhsStorage.tokenPartition) || update ||
+            tail->hasAttr("ftlpu.vector_result_tile_transpose")))
+            return op.emitError("partitioned, updated and transposed fixed-chain outputs require both hemispheres");
         const int64_t half = lhsType.getDimSize(0) / 2;
         const auto phaseOf = [](mlir::Value value) -> int64_t {
             auto *owner = value.getDefiningOp();
@@ -784,10 +789,19 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         if(fullLhs && !op.getUseImmediate() && op.getLhs()!=op.getRhs() && !fullRhs)
             return op.emitError("mixed FP32 lhs and narrow rhs share fixed input bytes; legalize operands to the same input format");
         const int64_t rhsPort=fullRhs?4:2;
-        const auto readFixed=[&](mlir::RankedTensorType type,Storage st,int64_t port,bool broadcast) {
+        const auto readFixed=[&](mlir::RankedTensorType type,Storage staging,int64_t port,bool broadcast) {
             const bool full=fp32Ingress && type.getElementType().isF32();
             const int64_t offset=type.getElementType().isF32() && !full?2:0;
+            const auto plan=op->getAttrOfType<mlir::DictionaryAttr>(
+                port==0?"ftlpu.vector_lhs_placement":"ftlpu.vector_rhs_placement");
+            auto homes=std::array<Storage,2>{staging,staging};
+            const auto native=plan?plan.getAs<mlir::DictionaryAttr>("native_read_home"):mlir::DictionaryAttr{};
+            if (native) {
+                auto resident=storageOf(native);
+                homes[resident.west]=resident;
+            }
             for(int64_t side=0;side<2;++side)for(int64_t byte=0;byte<(full?4:2);++byte) {
+                const auto &st=homes[side];
                 const auto slice=st.slice+offset+byte;
                 if(st.access) {
                     if(partition)llvm::report_fatal_error("planar read ownership requires mirrored packed update");
@@ -889,7 +903,11 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             timeline.addAttribute("end",r.getI64IntegerAttr(end));
             r.create(timeline);
         } else {
-        for(int64_t side=0;side<2;++side)
+        // With mirrored operands each side produces the complete result.
+        // Only issue writes to storage actually reserved by the allocator.
+        const int64_t firstSide=outStorage.both ? 0 : int64_t(outStorage.west);
+        const int64_t endSide=outStorage.both ? 2 : firstSide+1;
+        for(int64_t side=firstSide;side<endSide;++side)
             for(int64_t byte=0;byte<(outType.getElementType().isF32()?4:2);++byte) {
                 const auto slice=outStorage.slice+byte;
                 direct_domain_detail::emitMem3D(r,op.getLoc(),target,start+latency+slice/4,

@@ -1,6 +1,22 @@
 // Reusable hyper-connection equations. A vector lane owns one token; the
 // stream/head axes are addressed as vector rows, never cross-lane arithmetic.
 std::map<V,Tensor> mhcInputBlocks;
+bool hasTokenWords(const Tensor &tensor) const {
+  if (tensor.external()) return true;
+  if (I(tensor.refs.size())!=tensor.size()) return false;
+  const I columns=tensor.shape[1];
+  for (I token=0; token<tensor.shape[0]; token+=32)
+    for (I column=0; column<columns; ++column) {
+      const auto first=tensor.refs[token*columns+column];
+      if (first.index%32!=0) return false;
+      for (I lane=1; lane<32; ++lane) {
+        const auto ref=tensor.refs[(token+lane)*columns+column];
+        if (ref.node!=first.node || ref.output!=first.output || ref.index!=first.index+lane)
+          return false;
+      }
+    }
+  return true;
+}
 Tensor mhcTokenBlock(const std::string &name, Tensor input, I token, I column, I width) {
   input.shape={input.shape[0],input.size()/input.shape[0]};
   const V key{input.constant,input.sourceOffset,input.shape[0],input.shape[1],token,column,width};
@@ -242,6 +258,38 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
   }
   auto comb=concat(combTiles);comb.shape={tokens,h,h};
   return {concat(preTiles),concat(postTiles),comb,concat(projectionTiles)};
+}
+// With one token, lanes can own adjacent hidden features. The four scalar
+// coefficients are broadcast within a vector instead of replicating the
+// entire activation 32 times to fill a token-lane tile.
+Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &args, bool post) {
+  const auto &residual=args[post?1:0];
+  const I streams=residual.shape[1], hidden=residual.shape[2], word=target.memory().bytes_per_word;
+  const V featureShape{hidden/word,word};
+  auto features=[&](const Tensor &tensor,I stream) {
+    return view(tensor,range(hidden,stream*hidden),featureShape);
+  };
+  auto coefficient=[&](const Tensor &tensor,I field) {
+    return view(tensor,V(word,field),{1,word});
+  };
+  std::vector<Tensor> outputs;
+  for(I dst=0;dst<(post?streams:1);++dst) {
+    const auto stem=name+".stream"+std::to_string(dst);
+    Tensor sum;
+    for(I src=0;src<streams;++src) {
+      auto x=features(residual,src);
+      auto c=coefficient(args[post?3:1],post?src*streams+dst:src);
+      const std::string dtype=(!post && src+1==streams)?"bf16":"f32";
+      sum=src==0?mhcAlu(stem+".product",x,c,"multiply",false,0.f,dtype):
+                 mhcScaleAdd(stem+".add"+std::to_string(src),x,c,sum,dtype);
+    }
+    if(post)sum=mhcScaleAdd(stem+".post",features(args[0],0),coefficient(args[2],dst),sum,"bf16");
+    outputs.push_back(sum);
+    mhcDrain();
+  }
+  auto out=concat(outputs);
+  out.shape=post?residual.shape:V{1,hidden};
+  return out;
 }
 Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre) {
   const I tokens=input.shape[0],h=input.shape[1],d=input.shape[2];

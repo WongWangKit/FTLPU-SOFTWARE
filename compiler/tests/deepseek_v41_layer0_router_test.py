@@ -16,25 +16,33 @@ repo = Path(__file__).resolve().parents[2]
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--layer',type=int,default=0)
 parser.add_argument('--input-run',type=Path,help='Accepted pre-MoE run supplying the actual 32-token result')
+parser.add_argument('--output-dir',type=Path,help='Result directory for a separate decode run')
+parser.add_argument('--model-config',type=Path,help='Locally staged pinned checkpoint config')
 parser.add_argument('--target-config',type=Path)
+parser.add_argument('--routing-build',type=Path,help='Build containing the matching native RCU runner and exporter')
 parser.add_argument('--build-dir',type=Path,default=repo/'build-ftlpu-vs2026-direct')
 args=parser.parse_args()
-out = repo / f'results/deepseek_v41_flash_layer{args.layer}_router_prefill'
+baseline = repo / f'results/deepseek_v41_flash_layer{args.layer}_router_prefill'
+weight_dir=baseline/'weights'
+out=args.output_dir.resolve() if args.output_dir else baseline
+out.mkdir(parents=True,exist_ok=True)
 upstream = args.input_run.resolve() if args.input_run else repo / f'results/deepseek_v41_flash_layer{args.layer}_pre_moe_prefill'
 build = args.build_dir.resolve()
-config = json.loads(pinned_config())['text_config']
-manifest = json.loads((out/'weights/provenance.json').read_text())
+config = json.loads(args.model_config.read_text() if args.model_config else pinned_config())['text_config']
+manifest = json.loads((weight_dir/'provenance.json').read_text())
 assert manifest['revision'] == REVISION and manifest['layer'] == args.layer
 assert (config['scoring_func'], config['num_experts_per_tok'], config['norm_topk_prob'],
         config.get('gate_temp', 1.)) == ('sqrtsoftplus', 6, True, 1.)
 for role,entry in manifest['tensors'].items():
     assert entry['name']==f'layers.{args.layer}.ffn.gate.{role}'
-    assert hashlib.sha256((out/'weights'/entry['file']).read_bytes()).hexdigest() == entry['sha256']
+    assert hashlib.sha256((weight_dir/entry['file']).read_bytes()).hexdigest() == entry['sha256']
 previous = json.loads((upstream/'summary.json').read_text())
 assert previous.get('layer',0)==args.layer and previous['status'] == 'passed' and next(iter(previous['outputs'])) == 'moe_input'
+if previous.get('batch',1)>1 and args.output_dir is None:
+    parser.error('supply --output-dir for decode to preserve the prefill evidence')
 x = read_bf16(upstream/'actual.0.bin', (5120,32)).T.copy()
-w = read_bf16(out/'weights/weight.bin', (384,5120))
-bias = np.fromfile(out/'weights/bias.bin', '<f4')
+w = read_bf16(weight_dir/'weight.bin', (384,5120))
+bias = np.fromfile(weight_dir/'bias.bin', '<f4')
 logits = x.astype('f8') @ w.astype('f8').T
 raw = np.sqrt(np.logaddexp(0, logits))
 choice = raw + bias
@@ -78,8 +86,11 @@ for i, reference in enumerate((logits,raw,choice)):
     score_errors[['logits','raw','choice'][i]] = float(np.max(np.abs(observed-reference)))
 
 select = out/'select'
-run([build/'runtime/routing_select_file_runner.exe','32','384','6',out/'actual.2.bin',out/'actual.1.bin',select],out/'select.log',env)
-run([build/'runtime/ftlpu_icu_program_export.exe',select/'program.ftlpu',select/'runtime_icu_programs'],
+routing_build = (args.routing_build or build).resolve()
+selector = routing_build/'runtime/routing_select_file_runner.exe'
+rcu_exporter = routing_build/'runtime/ftlpu_icu_program_export.exe'
+run([selector,'32','384','6',out/'actual.2.bin',out/'actual.1.bin',select],out/'select.log',env)
+run([rcu_exporter,select/'program.ftlpu',select/'runtime_icu_programs'],
     select/'export.log',env)
 actual_ids = np.fromfile(select/'ids.u32','<u4').reshape(32,6)
 np.testing.assert_array_equal(actual_ids,ids)
@@ -139,8 +150,9 @@ with (combined/'runtime.pipeline.csv').open('w',newline='') as dest:
         assert end>offset
         intervals[stage]=[offset,end]
         offset=end
-(out/'summary.json').write_text(json.dumps(dict(status='passed',revision=REVISION,sequence=32,layer=args.layer,
+(out/'summary.json').write_text(json.dumps(dict(status='passed',revision=REVISION,sequence=previous.get('sequence',32),batch=previous.get('batch',1),layer=args.layer,
     encoding='raw-macro scoring and normalization; native RCU ROUTE_SELECT',combined_stage_intervals=intervals,
+    rcu_tools={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in (selector,rcu_exporter)},
     device_stats={stage:runtime_stats(directory) for stage,directory in [('scoring',out),('normalization',norm)]},
     precision='BF16 activation and official BF16 router weight; FP32 logits, bias and routing weights',
     weight_error=dict(relative_l2=float(np.linalg.norm(actual_weights-weights)/np.linalg.norm(weights)),

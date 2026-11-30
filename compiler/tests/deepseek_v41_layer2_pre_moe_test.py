@@ -1,33 +1,10 @@
-"""Layer2 pre-MoE output side: sparse context -> mHC post -> FFN mHC -> MoE input.
+"""Test the sparse decoder output path from device context to MoE input.
 
-This is the tail of layer 2 that no accepted test covers yet. The accepted layer2
-programs stop at the sparse attention core, so the inverse output RoPE, the grouped
-O_A/O_B projections, the attention mHC post and the FFN mHC plus FFN norm have never
-run together for this layer.
-
-Inputs for this stage:
-  * `context` is the sparse core's actual device output
-    (results/deepseek_v41_flash_layer2_sparse_attention_prefill/core/actual.context.npy).
-  * `residual_in` is a BF16-valued four-stream tensor. For a connected layer test
-    pass the same residual used to generate the context.
-The attention mHC mixes are recomputed here from `residual_in` so the program is
-self-contained; `attn_pre` then folds the FFN input exactly as DecoderLayer.forward
-does.
-
-`context` is 32 x 64 x 512, i.e. 32768 planar rows, while one memory region is one
-bank of one slice and holds at most 16384 rows. The inverse rotation is per head, so
-the graph tiles the head axis into eight groups of eight heads: 4096 rows per tile,
-and eight heads per tile is exactly one group of the `o_groups=8` O_A projection. The
-eight tiles are byte-identical to the single upstream tensor when concatenated along
-the head axis; only the external layout and the rotation granularity change.
-
-Layer 2 uses YaRN RoPE (`theta=160000`, `factor=16`, original length 65536) with a
-64-wide rotary tail at offset 448, so the inverse rotation must use the same schedule
-as the forward one.
-
-Python only builds logical tensors, the logical graph and independent references.
-Layout, paging, fusion and scheduling stay in the C++ compiler; the CModel executes
-real raw macros and no host operator produces an intermediate result.
+Take the sparse core's [T,64,512] context and the layer's original four
+residual streams. Inverse YaRN RoPE uses the core's absolute position.
+Eight groups of eight heads feed grouped O_A, followed by O_B, attention
+mHC post, FFN mHC and FFN input normalization. Each input group fits a
+single planar binding for both the S32 prefill and T1 decode fixtures.
 """
 import argparse
 import hashlib
@@ -46,7 +23,7 @@ from deepseek_v41_qkv_reference import (REVISION, project_bf16_activation,
 from deepseek_v41_indexer_test import rotary
 from import_hf_decoder_layer import bf16, read_bf16
 
-TOKENS = 32
+tokens = 32
 HIDDEN = 5120
 WIDTH = 512
 HEADS = 64
@@ -86,22 +63,27 @@ def inverse_rotary(x, positions, rd=64, theta=10000., original=0, factor=1.,
     return out
 
 
-def check_structure(out, graph):
+def check_structure(out, graph, tokens, reused_attention=False):
     expected = {'o_a': (4096, 8192), 'o_b': (8192, 5120)}
+    tile_rows = ((tokens + 31) // 32) * 32
     roles = {}
     for name, (k, n) in expected.items():
         tasks = [p for node in graph['nodes'] if node['name'].startswith(name + '.')
                  for p in node.get('native_projections', [])]
         valid = bool(tasks) and sum(p['n'] for p in tasks) == n and all(
-            p['kind'] == 'linear' and p['m'] == TOKENS and p['k'] == k and p['n'] % 64 == 0
+            p['kind'] == 'linear' and p['m'] == tile_rows and p['k'] == k and p['n'] % 64 == 0
             and p['rhs_scale_block_count'] == p['n'] // 32 * (k // 32) for p in tasks)
         roles[name] = dict(passed=valid, page_count=len(tasks), full_k=k, output_columns=n)
     overlap = graph.get('projection_vector_overlap') or []
+    has_attention_mixes = any(n['name'].startswith('attn_hc_mixes.') for n in graph['nodes'])
+    has_ffn_mixes = any(n['name'].startswith('ffn_hc_mixes.') for n in graph['nodes'])
     result = dict(passed=all(r['passed'] for r in roles.values())
+                  and has_ffn_mixes and (has_attention_mixes != reused_attention)
                   and all(g['status'] == 'enabled' for g in overlap)
                   and not any('.qdq' in n['name'] for n in graph['nodes'])
                   and graph['native_output_archive_copies'] == 0,
                   projections=roles, overlap_groups=len(overlap), nodes=len(graph['nodes']),
+                  recomputes_entry_mixes=has_attention_mixes,
                   native_output_archive_copies=graph['native_output_archive_copies'])
     (out / 'structure.json').write_text(json.dumps(result, indent=2) + '\n')
     assert result['passed'], result
@@ -115,6 +97,8 @@ def main():
                    help='accepted sparse-core result directory holding actual.context.npy')
     p.add_argument('--residual', type=Path, required=True,
                    help='logical four-stream input residual for this layer')
+    p.add_argument('--entry-run', type=Path,
+                   help='consume the accepted attention mHC coefficients from the same residual')
     p.add_argument('--prepare-only', action='store_true')
     p.add_argument('--reuse-program', action='store_true')
     p.add_argument('--verify-only', action='store_true')
@@ -145,12 +129,17 @@ def main():
     assert upstream['status'] == 'passed'
     assert upstream.get('layer', 2) == layer
     context = np.load(context_path)
-    assert context.shape == (TOKENS, HEADS, WIDTH), context.shape
+    tokens = upstream['tokens']
+    position = upstream['position']
+    assert tokens in (1, 32) and position >= 0
+    batch = upstream.get('batch',1)
+    positions = position + (np.zeros(tokens,dtype=int) if batch>1 else np.arange(tokens))
+    assert context.shape == (tokens, HEADS, WIDTH), context.shape
 
     model = Model(out, quantize_activation=False)
     gold, values = {}, {}
 
-    def parameter(role):
+    def parameter(role, bind=True):
         if role in values:
             return values[role]
         entry = meta['tensors'][role]
@@ -161,8 +150,9 @@ def main():
         else:
             value = np.fromfile(path, '<f4' if entry['dtype'] == 'F32' else 'u1') \
                 .reshape(entry['shape'])
-        model.input(role, value, {'BF16': 'bf16', 'F32': 'f32',
-                                  'F8_E4M3': 'f8E4M3FN', 'F8_E8M0': 'f8E8M0FNU'}[entry['dtype']])
+        if bind:
+            model.input(role, value, {'BF16': 'bf16', 'F32': 'f32',
+                                      'F8_E4M3': 'f8E4M3FN', 'F8_E8M0': 'f8E8M0FNU'}[entry['dtype']])
         values[role] = value
         return value
 
@@ -178,7 +168,7 @@ def main():
         roles = ['hc_' + branch + '_' + r for r in ('fn', 'scale', 'base')]
         params = [parameter(r) for r in roles]
         names = [branch + '_' + r for r in ('pre', 'post', 'comb', 'mix_projection')]
-        multiple(names, [(TOKENS, 4), (TOKENS, 4), (TOKENS, 4, 4), (TOKENS, 24)],
+        multiple(names, [(tokens, 4), (tokens, 4), (tokens, 4, 4), (tokens, 24)],
                  ['bf16'] * 4, 'hc_mixes', [source] + roles,
                  'iterations=20:i64,epsilon=1.0e-6:f32,norm_epsilon=1.0e-20:f32,'
                  'ftlpu.logical_name="' + branch + '_hc_mixes"')
@@ -188,14 +178,14 @@ def main():
 
     def project(name, source, reference, role, grouped=1):
         w, s = parameter(role), parameter(role + '_scale')
-        model.projection(name, source, role, role + '_scale', TOKENS, w.shape[0],
+        model.projection(name, source, role, role + '_scale', tokens, w.shape[0],
                          groups=grouped)
         gold[name] = (project_grouped_bf16_activation(reference, w, s, grouped)
                       if grouped > 1 else project_bf16_activation(reference, w, s))
         return gold[name]
 
     x = bf16(np.load(a.residual).astype('f4'))
-    assert x.shape == (TOKENS, 4, HIDDEN) and np.isfinite(x).all()
+    assert x.shape == (tokens, 4, HIDDEN) and np.isfinite(x).all()
     # The sparse core's context arrives as one [32, 64, 512] device tensor. Declare
     # it as eight head-group tiles instead: the byte content is unchanged, only the
     # external layout says the producer delivers 32768 rows in eight 4096-row
@@ -207,7 +197,34 @@ def main():
         model.input(f'context{g}', head)
     model.input('residual_in', x)
 
-    ar = mixes('attn', 'residual_in', x)
+    entry_coefficients = {}
+    entry_sources = {}
+    if a.entry_run:
+        e = json.loads((a.entry_run / 'summary.json').read_text())
+        assert e['status'] == 'passed' and e['raw_macro'] and e['branch'] == 'attn'
+        assert (e['layer'], e['revision'], e['tokens'], e['hidden']) == (layer, REVISION, tokens, HIDDEN)
+        assert np.array_equal(read_bf16(a.entry_run / 'x.bin', x.shape), x)
+        params = []
+        for role in ('fn', 'scale', 'base'):
+            param = 'hc_attn_' + role
+            assert digest(a.entry_run / (role + '.bin')) == meta['tensors'][param]['sha256']
+            params.append(parameter(param, bind=False))
+        ar = mixes_reference(x, *params)
+        for role, reference in zip(('pre', 'post', 'comb'), ar):
+            name = 'attn_' + role
+            path = a.entry_run / f"actual.{e['outputs'].index(role)}.bin"
+            width = int(np.prod(reference.shape[1:]))
+            columns = read_bf16(path, (width, tokens))
+            model.input(name + '_input_columns', columns)
+            flat = name if reference.ndim == 2 else name + '_input_flat'
+            model.op(flat, 'transpose', [name + '_input_columns'], (tokens, width),
+                     'permutation=array<i64:1,0>', generic=True)
+            if reference.ndim > 2:
+                model.reshape(name, flat, reference.shape)
+            entry_coefficients[name] = columns.T.reshape(reference.shape)
+            entry_sources[name] = dict(path=str(path.resolve()), sha256=digest(path))
+    else:
+        ar = mixes('attn', 'residual_in', x)
     rope_attributes = (f'head_dim={WIDTH}:i64,rotary_dim=64:i64,'
                        'rotary_offset=448:i64,interleaved=true,inverse=true,'
                        f'theta={float(rope_options["theta"]):.9e}:f32,'
@@ -215,38 +232,43 @@ def main():
                        f'yarn_factor={float(rope_options["factor"]):.9e}:f32,'
                        f'yarn_beta_fast={float(rope_options["beta_fast"]):.9e}:f32,'
                        f'yarn_beta_slow={float(rope_options["beta_slow"]):.9e}:f32')
+    if position:
+        rope_attributes += f',position_offset={position}:i64'
+    if batch>1:
+        assert tokens==batch and upstream['sequence']==1
+        rope_attributes += ',position_stride=0:i64'
     tiles = [model.op(f'context{g}_inverse_rope', 'rope', [f'context{g}'],
-                      (TOKENS, HEADS_PER_TILE, WIDTH),
+                      (tokens, HEADS_PER_TILE, WIDTH),
                       f'heads={HEADS_PER_TILE}:i64,' + rope_attributes)
              for g in range(GROUPS)]
     # Flattening [32, 64, 512] interleaves the eight tiles along the column axis, so
     # the gather is explicit. It is a logical view: the planner remaps element refs
     # onto the eight rope results and never allocates a 32768-row binding for it.
     sources, indices = [], []
-    for t in range(TOKENS):
+    for t in range(tokens):
         for g in range(GROUPS):
             sources.extend([g] * TILE_WIDTH)
             indices.extend(range(t * TILE_WIDTH, (t + 1) * TILE_WIDTH))
-    model.op('context_flat', 'indexed_view', tiles, (TOKENS, HEADS * WIDTH),
+    model.op('context_flat', 'indexed_view', tiles, (tokens, HEADS * WIDTH),
              'sources=array<i64:' + ','.join(map(str, sources)) +
              '>,indices=array<i64:' + ','.join(map(str, indices)) + '>',
              generic=True)
-    gold['context_flat'] = inverse_rotary(context, np.arange(TOKENS),
-                                          **rope_options).reshape(TOKENS, HEADS * WIDTH)
+    gold['context_flat'] = inverse_rotary(context, positions,
+                                          **rope_options).reshape(tokens, HEADS * WIDTH)
 
     oa = project('o_a', 'context_flat', gold['context_flat'], 'attn_wo_a', GROUPS)
     ob = project('o_b', 'o_a', oa, 'attn_wo_b')
     model.op('attention_residual', 'hc_post', ['o_b', 'residual_in', 'attn_post', 'attn_comb'],
-             (TOKENS, 4, HIDDEN), generic=True)
+             (tokens, 4, HIDDEN), generic=True)
     residual = expand(ob, x, ar[1], ar[2])
     gold['attention_residual'] = residual
 
     mixes('ffn', 'attention_residual', residual)
     model.op('ffn_input', 'hc_pre', ['attention_residual', 'attn_pre'],
-             (TOKENS, HIDDEN), generic=True)
+             (tokens, HIDDEN), generic=True)
     folded = collapse(residual, ar[0])
     gamma = parameter('ffn_norm')
-    model.op('moe_input', 'rms_norm', ['ffn_input', 'ffn_norm'], (TOKENS, HIDDEN),
+    model.op('moe_input', 'rms_norm', ['ffn_input', 'ffn_norm'], (tokens, HIDDEN),
              f'axis=1:i64,epsilon={eps:.9e}:f32')
     v = folded.astype('f8')
     gold['moe_input'] = bf16((v / np.sqrt(np.mean(v * v, axis=-1, keepdims=True) + eps)
@@ -256,21 +278,25 @@ def main():
     # beside o_a. Its value is proven instead by the bit-exact o_a check below, which
     # feeds the reference inverse rotation into the same grouped projection.
     names = ['moe_input', 'attention_residual', 'o_a', 'o_b',
-             'ffn_pre', 'ffn_post', 'ffn_comb', 'attn_pre', 'attn_post', 'attn_comb']
+             'ffn_pre', 'ffn_post', 'ffn_comb']
+    if not a.entry_run:
+        names.extend(['attn_pre', 'attn_post', 'attn_comb'])
     column = {'moe_input', 'attention_residual', 'ffn_pre', 'ffn_post', 'ffn_comb',
               'attn_pre', 'attn_post', 'attn_comb'}
+    if tokens == 1:
+        column.clear()
     outputs = []
     for name in names:
         np.save(out / (name + '.expected.npy'), gold[name])
         value = name
         shape = [int(v) for v in model.types[name].split('<')[1].split('x')[:-1]]
         if len(shape) > 2:
-            value = model.reshape(name + '_flat', name, (TOKENS, int(np.prod(shape[1:]))))
+            value = model.reshape(name + '_flat', name, (tokens, int(np.prod(shape[1:]))))
         if name not in column:
             outputs.append(value)
             continue
         width = int(np.prod(gold[name].shape[1:]))
-        outputs.append(model.op(name + '_columns', 'transpose', [value], (width, TOKENS),
+        outputs.append(model.op(name + '_columns', 'transpose', [value], (width, tokens),
                                 'permutation=array<i64:1,0>', generic=True))
     model.write(outputs, rope_tile_overlap=True)
     kernel = out / 'kernel.mlir'
@@ -281,11 +307,12 @@ def main():
                   scope=f'Layer{layer} output side: inverse YaRN RoPE, grouped O_A, O_B, attention '
                         'mHC post, FFN mHC mixes and FFN RMSNorm to the MoE input; excludes '
                         'MoE routing, experts and the post-MoE update',
-                  layer=layer, sequence=TOKENS, input_shape=list(x.shape),
+                  layer=layer, sequence=1 if batch>1 else tokens, batch=batch, position=position, input_shape=list(x.shape),
                   fixture="sparse core's actual device context, delivered as eight head-group "
                           "tiles, plus the four-stream tensor recorded under residual_source; "
-                          'attention mixes recomputed from residual_in so the program is '
-                          'self-contained',
+                          + ('accepted mHC coefficients from the entry program' if a.entry_run
+                             else 'attention mixes recomputed from residual_in'),
+                  entry_coefficients=entry_sources,
                   precision='BF16 activation/mHC parameters and mix boundaries; official FP8 '
                             'projection weights dequantized to BF16; FP32 accumulation',
                   rope=rope_options, outputs={n: list(gold[n].shape) for n in names},
@@ -336,7 +363,7 @@ def main():
             manifest.write_text(json.dumps(
                 dict(signatures=sig, program=digest(out / 'program.ftlpu')), indent=2))
         graph = json.loads((out / 'graph_plan.json').read_text())
-        check_structure(out, graph)
+        check_structure(out, graph, tokens, reused_attention=bool(a.entry_run))
         layouts = json.dumps(graph) + (out / 'decoder_layer.schedule.mlir').read_text()
         assert 'distributed16' not in layouts and 'distributed_16' not in layouts
         record['status'] = 'compiled_only'
@@ -348,14 +375,14 @@ def main():
             run([exe('runtime', 'compiled_stage_file_runner'), out / 'program.ftlpu',
                  out / 'inputs.txt', out / 'actual', out / 'runtime.pipeline.csv'],
                 out / 'execution.log', env)
-        errors, actuals = {}, {}
+        errors, actuals = {}, dict(entry_coefficients)
         for i, name in enumerate(names):
             shape = gold[name].shape
             width = int(np.prod(shape[1:]))
             if name not in column:
                 actual = read_bf16(out / f'actual.{i}.bin', shape)
             else:
-                actual = read_bf16(out / f'actual.{i}.bin', (width, TOKENS)).T.reshape(shape)
+                actual = read_bf16(out / f'actual.{i}.bin', (width, tokens)).T.reshape(shape)
             errors[name] = metric(actual, gold[name])
             actuals[name] = actual
         record['metrics'] = errors
@@ -376,8 +403,8 @@ def main():
         assert np.array_equal(actuals['o_b'].view('u4'), o_b_reference.view('u4')), \
             local['o_b']
         # The inverse rotation must invert the forward schedule, not just any rotation.
-        round_trip = rotary(inverse_rotary(context, np.arange(TOKENS), **rope_options),
-                            np.arange(TOKENS), **rope_options)
+        round_trip = rotary(inverse_rotary(context, positions, **rope_options),
+                            positions, **rope_options)
         local['context_round_trip'] = metric(round_trip, context)
         assert local['context_round_trip']['relative_l2'] < 1e-3, local['context_round_trip']
         post_reference = expand(actuals['o_b'], x, actuals['attn_post'], actuals['attn_comb'])

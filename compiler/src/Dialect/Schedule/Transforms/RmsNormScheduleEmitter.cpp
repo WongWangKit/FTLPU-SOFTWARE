@@ -1730,6 +1730,10 @@ int64_t emitRowParallelVxmFeedback(mlir::IRRewriter& rewriter,
     return cycle;
 }
 
+// The transpose outputs use W0/W1 and W16/W17. The passive bridge may
+// forward those same indices eastbound while later input tiles are in flight.
+constexpr int64_t kPlanarNormSxmInputStream = 24;
+
 // Shared planar ingress/egress for RMSNorm and L2Norm. The arithmetic remains
 // distinct in emitVxmFeedbackImpl (mean+epsilon+gamma versus sum+epsilon).
 mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
@@ -1792,7 +1796,8 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
     const int64_t firstCapture=gatherEnd+32;
     int64_t transposeEnd=firstCapture;
     for(int64_t side=0;side<2;++side) {
-        emitSxm(rewriter,op->getLoc(),firstCapture,side,"transpose",{16,17},{32+side*16,33+side*16},
+        emitSxm(rewriter,op->getLoc(),firstCapture,side,"transpose",
+            {kPlanarNormSxmInputStream,kPlanarNormSxmInputStream+1},{32+side*16,33+side*16},
             attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t block=0;block<blocks;++block) {
             const auto &sources=tileSources[side][block];
@@ -1805,7 +1810,7 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
                 for(int64_t byte=0;byte<2;++byte) {
                     const int64_t latency=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,ids[byte]);
                     emitMem3D(rewriter,op->getLoc(),target,capture+row-latency,
-                        side*target.memory().slices_per_hemisphere+ids[byte],"read",w.address,16+byte,
+                        side*target.memory().slices_per_hemisphere+ids[byte],"read",w.address,kPlanarNormSxmInputStream+byte,
                         count,1,stride,1,1,0,1,1,0,-1,bank(w.p));
                 }
                 row+=count;
@@ -1888,14 +1893,15 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
     for(auto id:inputIds) firstCapture=std::max(firstCapture,start+latency(E::Mem,E::SxmInput,D::East,id)+32);
     int64_t replayEnd=0;
     for(int64_t side=0;side<2;++side) {
-        emitSxm(rewriter,location,firstCapture,side,"transpose",{16,17},
+        emitSxm(rewriter,location,firstCapture,side,"transpose",
+            {kPlanarNormSxmInputStream,kPlanarNormSxmInputStream+1},
             {32+side*16,33+side*16},attention_detail::identityMap(target),
             "wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t byte=0;byte<2;++byte) {
             emitMem3D(rewriter,location,target,
                 firstCapture-latency(E::Mem,E::SxmInput,D::East,inputIds[byte]),
                 side*target.memory().slices_per_hemisphere+inputIds[byte],
-                "read",baseRow(input),16+byte,hidden,1,1,1,1,0,1,1,0,
+                "read",baseRow(input),kPlanarNormSxmInputStream+byte,hidden,1,1,1,1,0,1,1,0,
                 inputBindingIndex(inputValue),bank(input));
             const int64_t tap=firstCapture+ftlpu::sxm_fifo::output_offset+latency(E::SxmResult,E::Mem,D::West,replayIds[byte]);
             emitMem3D(rewriter,location,target,tap,

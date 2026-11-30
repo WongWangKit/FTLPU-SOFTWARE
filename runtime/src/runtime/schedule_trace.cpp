@@ -215,7 +215,12 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
         const auto side =
             queue.index < perHemisphere ? "E" : "W";
         std::ostringstream detail;
-        detail << "scale=" << instruction.scale();
+        if (instruction.loads_scale())
+            detail << "load_scale stream=" << instruction.scale_bf16-MxmDequantInstruction::kLoadScaleBase;
+        else if (instruction.scale_bf16 == MxmDequantInstruction::kUseScale)
+            detail << "scale_source=register";
+        else
+            detail << "scale=" << instruction.scale();
         return {std::string("MXM.") + side
                 + std::to_string(queue.index % perHemisphere)
                 + ".Dequant",

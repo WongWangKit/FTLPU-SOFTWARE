@@ -8,6 +8,7 @@
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "ftlpu/compiler/Target/packed_fp4_page.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
@@ -415,7 +416,7 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
 int main(int argc, char** argv)
 try {
     llvm::InitLLVM initLLVM(argc, argv);
-    const Args args = parse_args(argc, argv);
+    Args args = parse_args(argc, argv);
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect,
         mlir::stablehlo::StablehloDialect,
@@ -445,6 +446,35 @@ try {
 
     const auto target = load_target(args.target_config);
     if (args.input_stage == InputStage::Kernel) {
+        using ftlpu::compiler::kernel::PackedFp4ProjectionOp;
+        PackedFp4ProjectionOp packed;
+        module->walk([&](PackedFp4ProjectionOp op) { packed=op; });
+        if (packed) {
+            auto fn=packed->getParentOfType<mlir::func::FuncOp>();
+            const auto functions=module->getOps<mlir::func::FuncOp>();
+            auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(fn.front().getTerminator());
+            if (std::distance(functions.begin(),functions.end())!=1 || !fn.getBody().hasOneBlock() ||
+                fn.front().getOperations().size()!=2 || fn.getNumArguments()!=3 ||
+                !ret || ret.getNumOperands()!=1 || ret.getOperand(0)!=packed.getResult() ||
+                packed.getInput()!=fn.getArgument(0) || packed.getWeights()!=fn.getArgument(1) ||
+                packed.getScales()!=fn.getArgument(2))
+                throw std::runtime_error("packed FP4 currently requires a standalone projection page with ABI (x, w, scales)");
+            if (target.to_attribute(&context)!=load_target({}).to_attribute(&context) ||
+                target.memory().bytes_per_word!=32 || packed.getInput().getType().getDimSize(0)!=1 ||
+                packed.getWeights().getType().getDimSize(0)!=32 ||
+                args.weight_bank>=0 || args.direct_ffn_up_3d ||
+                args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
+                throw std::runtime_error("packed FP4 page requires the configured LPU32 WS target and M1/N32");
+            std::ostringstream body;
+            ftlpu::compiler::target::emitPackedFp4Page(body,packed.getInput().getType().getDimSize(1)/32,
+                true,true,packed.getResult().getType().getElementType().isBF16());
+            auto lowered=mlir::parseSourceString<mlir::ModuleOp>(body.str(),&context);
+            if (!lowered) throw std::runtime_error("invalid packed FP4 page Command IR");
+            module=std::move(lowered);
+            (*module)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+            (*module)->setAttr("ftlpu.command_lowering",mlir::StringAttr::get(&context,"direct"));
+            args.input_stage=InputStage::Command;
+        }
         if (!args.target_config.empty() &&
             target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
             bool hasMoe = false;

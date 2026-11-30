@@ -3,7 +3,8 @@
 std::vector<Tensor> lowerCsaCompressor(const std::string &name,
     const std::vector<Tensor> &a,I start,float epsilon) {
   const I tokens=a[0].shape[0],hidden=a[0].shape[1],width=a[1].shape[0];
-  const I pending=start%2,groups=(pending+tokens)/2;
+  const I batch=a[4].shape[0],pending=start%2, pairsPerRequest=(pending+tokens/batch)/2;
+  const I groups=pairsPerRequest*batch;
   Tensor weights;
   if(a[1].external() && a[2].external()) {
     weights=a[1];weights.constant=deltaConstantId++;weights.sourceOffset=0;
@@ -33,17 +34,17 @@ std::vector<Tensor> lowerCsaCompressor(const std::string &name,
     }
   }
   auto kv=concat(kvTiles),score=concat(scoreTiles);
-  // Only one pending row is live in ratio-two pooling. Keep its full FP32
-  // value and score; no BF16 round trip is inserted at a call boundary.
-  auto nextKv=sliceRows(kv,tokens-1,1),nextScore=sliceRows(score,tokens-1,1);
+  // Keep the final time step's FP32 value and score for each request so the
+  // following decode step can complete a pair across the call boundary.
+  auto nextKv=sliceRows(kv,tokens-batch,batch),nextScore=sliceRows(score,tokens-batch,batch);
   Tensor result;result.shape={0,width};result.dtype="bf16";
   Tensor pooled;pooled.shape={0,width};pooled.dtype="f32";
   if(groups) {
     const auto pairs=[&](Tensor current,const Tensor &prior,I parity,const std::string &label) {
       std::vector<Tensor> rows;
-      for(I g=0;g<groups;++g) {
+      for(I g=0;g<pairsPerRequest;++g) {
         const I index=2*g+parity-pending;
-        rows.push_back(index<0?join(prior,label+".pending"):sliceRows(current,index,1));
+        rows.push_back(index<0?join(prior,label+".pending"):sliceRows(current,index*batch,batch));
       }
       auto tensor=concat(rows);tensor.shape={groups*width/32,32};return tensor;
     };

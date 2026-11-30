@@ -27,7 +27,7 @@ try {
     const auto& queue = program.queues.front();
     require(queue.kind == QueueKind::MxmLoad && queue.index == 1,
         "serialized MXM load queue identity is incorrect");
-    require(queue.commands.size() == 1, "expected one MXM load command");
+    require(queue.commands.size() == 3, "expected Direct16, FP4 parameters and FP4 weights");
 
     const auto& command = queue.commands.front();
     require(command.instruction_kind == InstructionKind::Mxm,
@@ -48,6 +48,18 @@ try {
             == MxmWeightInputMode::Direct16,
         "legacy compiler weight path must explicitly encode Direct16");
 
+    for (std::size_t i = 1; i < queue.commands.size(); ++i) {
+        const auto& cmd = queue.commands[i];
+        const auto word = std::uint64_t(cmd.words[0]) | (std::uint64_t(cmd.words[1]) << 32);
+        const auto iw = isa::decode_mxm_instruction(word);
+        require(iw.opcode == MxmControlOpcode::IW &&
+                iw.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0,
+                "FP4 input mode did not survive command lowering");
+        const bool param = i == 1;
+        require(iw.weight_load_mode == (param ? MxmWeightLoadMode::Block : MxmWeightLoadMode::Vector)
+                && iw.weight_stream_base == (param ? 1u : 0u),
+                "FP4 parameter and packed data ports were exchanged");
+    }
     std::cout << "command_mxm_column_binary_test passed\n";
     return 0;
 } catch (const std::exception& ex) {

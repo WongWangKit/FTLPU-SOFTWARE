@@ -65,11 +65,12 @@ class Model:
         return self.op(name,'block_fp8_projection',[x,w,s],(m,n),
             f'groups={groups}:i64,quantize_activation={str(self.quantize_activation).lower()}')
 
-    def rotary(self,name,x,heads,inverse=False,position=0):
+    def rotary(self,name,x,heads,inverse=False,position=0,position_stride=1):
         tokens=int(self.types[x].split('<')[1].split('x')[0])
         return self.op(name,'rope',[x],(tokens,heads,512),f'heads={heads}:i64,head_dim=512:i64,theta=1.000000e+04:f32,'
             f'rotary_dim=64:i64,rotary_offset=448:i64,interleaved=true,inverse={str(inverse).lower()}'
-            +(f',position_offset={position}:i64' if position else ''))
+            +(f',position_offset={position}:i64' if position else '')
+            +(f',position_stride={position_stride}:i64' if position_stride!=1 else ''))
 
     def write(self,outputs,rope_tile_overlap=False):
         outtypes=','.join(self.types[n] for n in outputs)

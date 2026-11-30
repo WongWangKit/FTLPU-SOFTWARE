@@ -130,8 +130,16 @@ void test_mixed_bank_output_pieces()
     output.byte_size = 256;
     output.name = "output";
     output.role = "result";
-    output.pieces = {left,right};
-    for (auto& piece : output.pieces) piece.access = BindingAccess::Output;
+    for (int row = 0; row < 2; ++row) {
+        for (auto piece : {left, right}) {
+            piece.access = BindingAccess::Output;
+            piece.shape = {1,32};
+            piece.byte_size = 64;
+            piece.instruction_count = 1;
+            piece.base_row += row;
+            output.pieces.push_back(std::move(piece));
+        }
+    }
     BinaryProgram program;
     program.hardware.ddr_peak_bandwidth_mbytes_per_second = 51200;
     program.bindings = {left,right,output};
@@ -150,8 +158,15 @@ void test_mixed_bank_output_pieces()
                       {"output",BindingElementType::BF16,{4,32},false,true}};
     package.executables.push_back({"identity",program,{}});
     package.invocations.push_back({"identity",0,{{0,"left"},{1,"right"}},{{0,"output"}},{}});
-    std::vector<std::uint8_t> a(128,0x3f),b(128,0x40),expected=a;
-    expected.insert(expected.end(),b.begin(),b.end());
+    std::vector<std::uint8_t> a(128),b(128),expected;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        a[i] = static_cast<std::uint8_t>(i);
+        b[i] = static_cast<std::uint8_t>(255 - i);
+    }
+    for (std::size_t offset : {0u,64u}) {
+        expected.insert(expected.end(),a.begin()+offset,a.begin()+offset+64);
+        expected.insert(expected.end(),b.begin()+offset,b.begin()+offset+64);
+    }
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
     session.load(std::move(package));

@@ -541,14 +541,12 @@ StreamReleaseSummary stream_release_cycles(
         if (afterWeightIngress(op)) return;
         const int64_t end = sequenceEnd(op, command_cycle(op));
         if (op.getOpcode() == "iw") {
-            const bool int8 = op.getWeightInputMode().value_or("direct16")
-                != "direct16";
+            const auto mode = op.getWeightInputMode().value_or("direct16");
+            const int64_t width = mode == "packed_fp4_ue8m0" ? 1
+                : mode == "direct16" ? target.throughput().mxm_load_streams_per_cycle
+                                     : target.throughput().mxm_int8_load_streams_per_cycle;
             // CModel MXM weight ingress always consumes the East SR file.
-            markRange(op.getWeightStreamBase().value_or(0),
-                int8
-                    ? target.throughput().mxm_int8_load_streams_per_cycle
-                    : target.throughput().mxm_load_streams_per_cycle,
-                end);
+            markRange(op.getWeightStreamBase().value_or(0), width, end);
             return;
         }
         if (op.getOpcode() == "compute") {
@@ -608,8 +606,10 @@ StreamReleaseSummary stream_release_cycles(
         else if(kind==QueueKind::MxmLoad || kind==QueueKind::MxmCompute) {
             const auto ins=isa::decode_mxm_instruction(bits);
             if(kind==QueueKind::MxmLoad) {
-                const auto width=ins.weight_input_mode==MxmWeightInputMode::Direct16
-                    ?target.throughput().mxm_load_streams_per_cycle:target.throughput().mxm_int8_load_streams_per_cycle;
+                const bool direct = ins.weight_input_mode == MxmWeightInputMode::Direct16;
+                const auto width = ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0 ? 1
+                    : direct ? target.throughput().mxm_load_streams_per_cycle
+                             : target.throughput().mxm_int8_load_streams_per_cycle;
                 markRange(ins.weight_stream_base,width,end);
             } else {
                 if(ins.opcode==MxmControlOpcode::Compute || ins.opcode==MxmControlOpcode::IS)
@@ -629,6 +629,8 @@ StreamReleaseSummary stream_release_cycles(
 BindingLayout parse_layout(llvm::StringRef value)
 {
     if (value == "vector") return BindingLayout::Vector;
+    if (value == "packed_e2m1_sxm_columns") return BindingLayout::PackedE2m1SxmColumns;
+    if (value == "ue8m0_sxm_columns") return BindingLayout::Ue8m0SxmColumns;
     if (value == "mxm_weight_striped") return BindingLayout::MxmWeightStriped;
     if (value == "int32_byte_planar") return BindingLayout::Int32BytePlanar;
     if (value == "fp16_byte_planar") return BindingLayout::Fp16BytePlanar;
@@ -645,6 +647,7 @@ BindingLayout parse_layout(llvm::StringRef value)
     if (value == "w8a16_is_weight")
         return BindingLayout::W8A16Native4Weight;
     if (value == "fp16_pair_planar") return BindingLayout::Fp16PairPlanar;
+    if (value == "fp16_rotated_word_planar") return BindingLayout::Fp16RotatedWordPlanar;
     if (value == "fp16_hemisphere_pair_planar") return BindingLayout::Fp16HemispherePairPlanar;
     if (value == "fp32_hemisphere_pair_planar") return BindingLayout::Fp32HemispherePairPlanar;
     if (value == "token_partition_east_first_planar") return BindingLayout::TokenPartitionEastFirstPlanar;
@@ -713,6 +716,8 @@ BinaryBinding translate_binding(command::BindingOp op)
         : BindingElementType::I32;
     binding.byte_size = static_cast<std::uint64_t>(op.getBytes());
     binding.layout = parse_layout(op.getPlacement().getAs<mlir::StringAttr>("kind").getValue());
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar)
+        binding.word_lane_rotation = op.getPlacement().getAs<mlir::IntegerAttr>("word_lane_rotation").getInt();
     if(auto stripe=op.getPlacement().getAs<mlir::IntegerAttr>("bank_tile_rows")) {
         if(stripe.getInt()!=4 || (binding.layout!=BindingLayout::Fp16MxmBlock4PartitionDistributed16 && binding.layout!=BindingLayout::Fp16MxmDistributed16))
             throw std::runtime_error("unsupported bank-striped binding geometry");
@@ -806,6 +811,8 @@ BinaryBinding translate_binding(command::BindingOp op)
             auto p = llvm::cast<mlir::DictionaryAttr>(attribute);
             BinaryBinding piece = prototype;
             piece.layout = parse_layout(p.getAs<mlir::StringAttr>("kind").getValue());
+            if (piece.layout == BindingLayout::Fp16RotatedWordPlanar)
+                piece.word_lane_rotation = p.getAs<mlir::IntegerAttr>("word_lane_rotation").getInt();
             const auto hemisphere=p.getAs<mlir::StringAttr>("hemisphere").getValue();
             piece.hemisphere_mask = hemisphere == "both" ? 3 : hemisphere == "west" ? 2 : 1;
             piece.base_row = p.getAs<mlir::IntegerAttr>("base_row").getInt();
@@ -904,7 +911,9 @@ void collect_mxm(command::MxmOp op, QueueMap& queues)
     const bool is_accumulator_read = op.getOpcode() == "accumulator_read";
     const auto destination = op.getAccumulatorDestination() == "stream"
         ? MxmAccumulatorDestination::Stream : MxmAccumulatorDestination::Sram;
-    const auto inputMode = op.getWeightInputMode().value_or("direct16") == "fp8_dequant_bf16"
+    const auto weightMode = op.getWeightInputMode().value_or("direct16");
+    const auto inputMode = weightMode == "packed_fp4_ue8m0" ? MxmWeightInputMode::PackedFp4Ue8m0
+        : weightMode == "fp8_dequant_bf16"
         ? MxmWeightInputMode::Fp8DequantBf16
         : op.getWeightInputMode().value_or("direct16")
             == "int8_dequant_bf16"

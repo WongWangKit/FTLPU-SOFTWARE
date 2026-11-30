@@ -373,7 +373,10 @@ LogicalResult MxmLoadOp::verify()
     if (bufferMode != "fixed" && bufferMode != "toggle_dim0"
         && bufferMode != "toggle_dim1" && bufferMode != "toggle_dim2")
         return emitOpError("contains an invalid MXM weight buffer mode");
-    const int64_t expectedStreams = loadMode == "vector"
+    const bool packedFp4 = inputMode == "packed_fp4_ue8m0";
+    if (packedFp4 && getStreamBase() != (loadMode == "vector" ? 0 : 1))
+        return emitOpError("packed FP4 IW reads weights on SR0 and parameters on SR1");
+    const int64_t expectedStreams = packedFp4 ? 1 : loadMode == "vector"
         ? (inputMode != "direct16" ? 1 : 2)
         : inputMode != "direct16"
             ? target.throughput().mxm_int8_load_streams_per_cycle
@@ -392,9 +395,9 @@ LogicalResult MxmLoadOp::verify()
     if (!target.is_valid_weight_buffer(getWeightBuffer()))
         return emitOpError("weight_buffer must select buffer 0 or 1");
     if (inputMode != "direct16"
-        && inputMode != "int8_dequant_bf16" && inputMode != "fp8_dequant_bf16")
+        && inputMode != "int8_dequant_bf16" && inputMode != "fp8_dequant_bf16" && inputMode != "packed_fp4_ue8m0")
         return emitOpError(
-            "weight_input_mode must be direct16, int8_dequant_bf16 or fp8_dequant_bf16");
+            "unsupported MXM weight input mode");
     return success();
 }
 
@@ -865,10 +868,18 @@ LogicalResult MemTransferOp::verify()
             static_cast<int64_t>(getAddressStride()), waveAddressStride,
             groupAddressStride, memoryRows, "MEM transfer")))
         return failure();
-    if (getOpcode() != "read" && getOpcode() != "write"
+    const auto map = (*this)->getAttrOfType<IntegerAttr>("map_stream");
+    if (getOpcode() == "gather") {
+        if (!map || map.getInt() < 0 || map.getInt() >= 2 * target.streams().streams_per_direction ||
+            getAddress() || getAddressStride() || waveAddressStride || groupAddressStride ||
+            getAddressBinding() || getWeightPage() || getOuterInnerStride().value_or(0) ||
+            getOuterGroupStride().value_or(0))
+            return emitOpError("gather requires a valid map_stream and no direct address or relocation");
+    } else if (map) return emitOpError("map_stream requires a gather opcode");
+    else if (getOpcode() != "read" && getOpcode() != "write"
         && getOpcode() != "write_tap")
         return emitOpError(
-            "opcode must be read, write, or write_tap");
+            "opcode must be read, write, write_tap, or gather");
     if (getAddressBindingAccess()
         && !getAddressBinding())
         return emitOpError(
@@ -1118,15 +1129,19 @@ LogicalResult MxmIssueOp::verify()
     const llvm::StringRef inputMode =
         getWeightInputMode().value_or("direct16");
     if (inputMode != "direct16"
-        && inputMode != "int8_dequant_bf16" && inputMode != "fp8_dequant_bf16")
+        && inputMode != "int8_dequant_bf16" && inputMode != "fp8_dequant_bf16" && inputMode != "packed_fp4_ue8m0")
         return emitOpError(
-            "weight_input_mode must be direct16, int8_dequant_bf16 or fp8_dequant_bf16");
-    const int64_t weightStreams = loadMode == "vector"
+            "unsupported MXM weight input mode");
+    const bool packedFp4 = inputMode == "packed_fp4_ue8m0";
+    const int64_t weightStreams = packedFp4 ? 1 : loadMode == "vector"
         ? inputMode != "direct16" ? 1 : 2
         : inputMode != "direct16"
         ? target.throughput().mxm_int8_load_streams_per_cycle
         : target.throughput().mxm_load_streams_per_cycle;
     const int64_t weightStreamBase = getWeightStreamBase().value_or(0);
+    if (packedFp4 && (getOpcode() != "iw" ||
+                      weightStreamBase != (loadMode == "vector" ? 0 : 1)))
+        return emitOpError("packed FP4 IW reads weights on SR0 and parameters on SR1");
     if (weightStreamBase < 0
         || weightStreamBase + weightStreams
             > target.streams().streams_per_direction)

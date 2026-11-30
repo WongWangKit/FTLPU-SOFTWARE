@@ -71,7 +71,7 @@ def main():
             raise RuntimeError(f"expected one FIFO transpose event, found {len(fifo)}")
         detail = fifo[0]["detail"].split()
         if not {"exchange=odd_even_adjacent", "exchange_stages=20",
-                "output_offset=359", "initiation_interval=320"}.issubset(detail):
+                "output_offset=321", "initiation_interval=320"}.issubset(detail):
             raise RuntimeError(f"unexpected runtime FIFO geometry: {detail}")
         with (out / "runtime_icu_programs/index.csv").open(newline="") as stream:
             sxm = [row for row in csv.DictReader(stream)

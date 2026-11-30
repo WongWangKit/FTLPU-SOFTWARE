@@ -29,7 +29,7 @@ def recorded_index_layer(run,summary):
     return provenance['layer']
 
 
-def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True):
+def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,column_outputs=()):
     out=model.folder;diagnostic=[];column_exports={}
     (out/'fu_utilization.json').unlink(missing_ok=True)
     # Semantic output views only; C++ determines whether transport is needed.
@@ -38,7 +38,7 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True):
         if len(shape)>2:value=model.op(n+'_flat','reshape',[value],(shape[0],int(np.prod(shape[1:]))),dtype=dtypes[n])
         # A ragged token count is exported in its semantic row order. Do not
         # request an additional short-lane transpose solely for diagnostics.
-        column_exports[n]=export_columns and shape[0]%32==0
+        column_exports[n]=(export_columns or n in column_outputs) and shape[0]%32==0
         diagnostic.append(model.op(n+'_columns','transpose',[value],(int(np.prod(shape[1:])),shape[0]),
             'permutation=array<i64:1,0>',dtype=dtypes[n],generic=True) if column_exports[n] else value)
     model.write(diagnostic)
@@ -157,9 +157,12 @@ def main():
     p.add_argument('--stage',choices=('full','scores','topk'),default='full')
     p.add_argument('--weights',type=Path);p.add_argument('--compressor',type=Path)
     p.add_argument('--shared-indexer',type=Path,help='Prior device run that owns the index K cache for a reindex layer')
+    p.add_argument('--normalized-input',type=Path,help='Local attention RMSNorm output for a reindex layer')
     p.add_argument('--previous-indexer',type=Path,help='Passed owner prefill K cache for a following owner decode step')
     p.add_argument('--tokens',type=int,default=32);p.add_argument('--candidates',type=int,default=17)
     p.add_argument('--topk',type=int,default=8);p.add_argument('--position',type=int,default=0)
+    p.add_argument('--topk-cutoff-ties',action='store_true',
+                   help='Test the first overflow with tied minima and mixed causal visibility')
     p.add_argument('--topk-ratio',choices=(1,2),type=int,default=2,
         help='Token-to-global-position ratio of the standalone TopK input')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -171,11 +174,21 @@ def main():
             t,c=a.tokens,a.candidates;scores=rng.normal(size=(t,c)).astype('f4')
             scores[:,::5]=0
             if c>4:scores[:,1]=np.nextafter(np.float32(0),np.float32(1));scores[:,2]=-scores[:,1]
+            if a.topk_cutoff_ties:
+                assert c==a.topk+1 and t>=4 and c>=4
+                scores.fill(0.)
+                tiny=np.nextafter(np.float32(0),np.float32(1))
+                for row in range(t):
+                    tied={0:(0,c-1),1:(0,1),2:(c//2,c//2+1),3:(c-1,c-1)}[row%4]
+                    scores[row,list(tied)]=-tiny
             model.input('scores',scores,'f32');topk_op(model,'indices','scores',t,c,a.topk,a.position,a.topk_ratio,offset=128)
             gold={'indices':topk_reference(scores,a.topk,a.position,a.topk_ratio,128)}
             record,actual=execute(a,model,['indices'],gold,{'indices':'f32'},'finite-score causal position TopK kernel',
                 dict(tokens=t,candidates=c,k=a.topk,position=a.position,compress_ratio=a.topk_ratio,score_dependent_selection=c>a.topk))
             record['selection']=check_topk(actual['indices'],scores,a.topk,a.position,a.topk_ratio,128)
+            if a.topk_cutoff_ties:
+                np.testing.assert_array_equal(actual['indices'],gold['indices'])
+                record['cutoff_ties_match_position_order']=True
         elif a.stage=='scores':
             t,c=a.tokens,a.candidates
             q=bf16(rng.normal(size=(t,32,128)).astype('f4')*.2)
@@ -227,7 +240,12 @@ def main():
             else:
                 assert prev.get('compress_ratio',config['compress_ratios'][source_layer])==ratio
                 assert (c+config['candidate_block_size']-1)//config['candidate_block_size']<=config['candidate_topk_blocks']
-                x=bf16(np.random.default_rng(41200+layer).normal(0,.2,(position+t,5120)).astype('f4'))[position:]
+                if a.normalized_input:
+                    x=np.load(a.normalized_input,allow_pickle=False)
+                    assert x.shape==(t,5120) and x.dtype==np.float32 and np.isfinite(x).all()
+                    np.testing.assert_array_equal(x.view('u4'),bf16(x).view('u4'))
+                else:
+                    x=bf16(np.random.default_rng(41200+layer).normal(0,.2,(position+t,5120)).astype('f4'))[position:]
                 key_input=source/'actual.k.npy';k_ref=np.load(key_input)
                 assert k_ref.shape==(c,128)
             rope_options=dict(theta=config['compress_rope_theta'],original=yarn['original_max_position_embeddings'],

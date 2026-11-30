@@ -10,6 +10,11 @@ def measure(folder):
     summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
     if summary["status"] != "passed":
         raise ValueError(f"No accepted execution in {folder}")
+    if "compute_utilization" in summary:
+        previous = summary["compute_utilization"]
+        return measure_model_compute(folder, summary["runtime"]["output_ready_cycle"],
+                                     previous["mxms_per_hemisphere"], previous["macs_per_mxm_cycle"],
+                                     previous["logical_macs_by_op"])
     if "hash_columns" in summary and "steps" in summary:
         stages = []
         for stage in summary["steps"]:
@@ -68,7 +73,7 @@ def aggregate(stages, trace_end):
                 timeline_with_all_readbacks=trace_end, stages=stages)
 
 
-def measure_trace(folder,limit):
+def measure_trace(folder,limit,*,mxms_per_hemisphere=1):
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
         # Keep it in the wall-clock interval, cut at the last invocation end.
@@ -76,8 +81,8 @@ def measure_trace(folder,limit):
             limit = max(int(r["end"]) + (int(r["outer_count"])-1)*int(r["outer_interval"])
                         + (int(r["inner_count"])-1)*int(r["inner_interval"])
                         for r in csv.DictReader(stream) if r["resource"]=="Session.Invocation")
-    units = {name: bytearray(limit) for name in
-             ["MXM.E0.Compute", "MXM.W0.Compute", *(f"VXM.C{i}" for i in range(8))]}
+    mxms = [f"MXM.{side}{index}.Compute" for side in ("E","W") for index in range(mxms_per_hemisphere)]
+    units = {name: bytearray(limit) for name in [*mxms, *(f"VXM.C{i}" for i in range(8))]}
     invocation = bytearray(limit)
     page_wait = bytearray(limit)
     masks = {**units, "Session.Invocation":invocation, "ICU.PageReadyWait":page_wait}
@@ -86,7 +91,7 @@ def measure_trace(folder,limit):
             name = row["resource"]
             if name not in masks:
                 if re.fullmatch(r"MXM\.[EW]\d+\.Compute|VXM\.C\d+", name):
-                    raise ValueError(f"Unsupported LPU32 topology: {name}")
+                    raise ValueError(f"Compute resource outside configured topology: {name}")
                 continue
             start, end = int(row["start"]), int(row["end"])
             if start >= limit:
@@ -117,6 +122,21 @@ def measure_trace(folder,limit):
                         b = min(limit, a+width)
                         masks[name][a:b] = b"\x01"*(b-a)
     active = {key: data.count(1) for key,data in units.items()}
+    # Consecutive useful issues, measured after all runtime stalls. Exclude
+    # bypass and the idle intervals before the first and after the last issue.
+    vxm_runs = {}
+    for name, mask in units.items():
+        if not name.startswith("VXM.") or not active[name]:
+            continue
+        count = longest = largest_gap = 0
+        previous_end = None
+        for run in re.finditer(b"\x01+", mask):
+            count += 1
+            longest = max(longest, run.end() - run.start())
+            if previous_end is not None:
+                largest_gap = max(largest_gap, run.start() - previous_end)
+            previous_end = run.end()
+        vxm_runs[name] = dict(count=count, longest_cycles=longest, longest_internal_gap_cycles=largest_gap)
     issue_bits={k:int.from_bytes(v,"little") for k,v in units.items()}
     any_fu=0
     for bits in issue_bits.values():
@@ -132,12 +152,41 @@ def measure_trace(folder,limit):
     compute_window=dict(cycles=duration,invocation_cycles=in_session.bit_count(),
                         idle_page_wait_cycles=idle_page_wait.bit_count(),
                         outside_invocation_cycles=limit-in_session.bit_count())
-    for key,capacity in (("MXM",2),("VXM",8)):
+    for key,capacity in (("MXM",len(mxms)),("VXM",8)):
         count=sum((bits & live).bit_count() for name,bits in issue_bits.items() if name.startswith(key))
         compute_window[key.lower()]=count/(capacity*duration)
-    return dict(period_cycles=limit, active=active, compute_window=compute_window,
-                mxm=sum(v for k,v in active.items() if k.startswith("MXM"))/(2*limit),
+    simultaneous = issue_bits[mxms[0]]
+    for name in mxms[1:]:
+        simultaneous &= issue_bits[name]
+    return dict(period_cycles=limit, active=active, vxm_issue_runs=vxm_runs, compute_window=compute_window,
+                all_mxms_compute_cycles=simultaneous.bit_count(),
+                mxm=sum(v for k,v in active.items() if k.startswith("MXM"))/(len(mxms)*limit),
                 vxm=sum(v for k,v in active.items() if k.startswith("VXM"))/(8*limit))
+
+
+def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_per_mxm_cycle,
+                          logical_macs_by_op):
+    """Record runtime slot occupancy and logical model MACs per available peak MAC."""
+    if macs_per_mxm_cycle < 1 or mxms_per_hemisphere < 1 or any(v < 0 for v in logical_macs_by_op.values()):
+        raise ValueError("invalid MXM capacity or logical MAC count")
+    usage = measure_trace(folder, output_ready_cycle, mxms_per_hemisphere=mxms_per_hemisphere)
+    active = usage["active"]
+    mxm_count = sum(key.startswith("MXM.") for key in active)
+    useful_macs = sum(logical_macs_by_op.values())
+    available_macs = mxm_count * macs_per_mxm_cycle * output_ready_cycle
+    issued_compute = sum(n for key, n in active.items() if key.startswith("MXM."))
+    issued_macs = issued_compute * macs_per_mxm_cycle
+    if useful_macs > issued_macs:
+        raise ValueError(f"Logical MAC count exceeds issued MXM capacity in {folder}")
+    usage.update(source="runtime.pipeline.csv", window="first_input_to_output_ready",
+                 mxms_per_hemisphere=mxms_per_hemisphere, mxm_count=mxm_count,
+                 vxm_control_slots=sum(key.startswith("VXM.") for key in active),
+                 macs_per_mxm_cycle=macs_per_mxm_cycle, logical_macs_by_op=logical_macs_by_op,
+                 logical_macs=useful_macs, available_peak_macs=available_macs,
+                 issued_peak_macs=issued_macs,
+                 mxm_useful_fraction_when_issued=useful_macs/issued_macs if issued_macs else None,
+                 mxm_useful_mac_utilization=useful_macs/available_macs)
+    return usage
 
 
 if __name__ == "__main__":

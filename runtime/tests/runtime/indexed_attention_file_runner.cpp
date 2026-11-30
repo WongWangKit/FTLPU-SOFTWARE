@@ -162,7 +162,7 @@ int main(int argc,char** argv) try {
         return cycles;
     };
     if(produceGlobal) {
-        session.run_invocation(computeIndex++,128);save(exportIndex++);
+        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
         std::ifstream pages(root/"global_store.list");
         std::string file;
         const auto archive=root/"executed_global_stores";
@@ -179,14 +179,14 @@ int main(int argc,char** argv) try {
         if(!pages.eof() || !globalStoreCycles)throw std::runtime_error("incomplete Global KV store list");
     }
     if(indirect) {
-        session.run_invocation(computeIndex++,128);save(exportIndex++);
+        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
         std::ifstream pages(root/"index_store.list");
         std::string file;
         while(pages>>file)indexStoreCycles+=storeToDdr(file);
         if(!pages.eof() || !indexStoreCycles)throw std::runtime_error("incomplete index store list");
     }
     if (readbackControl) {
-        session.run_invocation(computeIndex++,128);save(exportIndex++);
+        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
         const auto& columns=session.value("indices.out0");
         if(columns.size()!=tokens*slots*4)throw std::runtime_error("device index shape mismatch");
         indices.resize(columns.size());
@@ -214,7 +214,7 @@ int main(int argc,char** argv) try {
         for(std::size_t s=0;s<table.indices.size() && (!indirect || table.indices[s]<windowRows);++s)
             addresses<<t<<','<<s<<','<<table.indices[s]<<','<<table.ddr_base+table.indices[s]*table.row_stride_bytes<<'\n';
         session.set_table_input(tableNames[t],table);
-        session.run_invocation(computeIndex++,128);save(exportIndex++);
+        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
         write(root/("actual.context"+std::to_string(t)+".bin"),session.value("query"+std::to_string(t)+".out0"));
         std::cout<<"completed_query="<<t<<std::endl;
     }

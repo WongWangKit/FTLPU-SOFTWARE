@@ -78,6 +78,15 @@ def BlockFp8ProjectionOp : FTLPU_Kernel_Op<"block_fp8_projection", [Pure]> {
   let hasVerifier = 1;
 }
 
+def PackedFp4ProjectionOp : FTLPU_Kernel_Op<"packed_fp4_projection", [Pure]> {
+  let summary = "BF16 projection with two E2M1 codes per byte and one UE8M0 scale per output row and K32";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$weights,
+                       AnyRankedTensor:$scales);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $weights `,` $scales attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def BlockFp8ScaleOp : FTLPU_Kernel_Op<"block_fp8_scale", [Pure]> {
   let summary = "Compute the decoded E8M0 scale for each group of 32 finite BF16 values";
   let description = [{
@@ -161,10 +170,10 @@ def EngramGateOp : FTLPU_Kernel_Op<"engram_gate", [Pure]> {
 def CsaCompressorOp : FTLPU_Kernel_Op<"csa_compressor", [Pure]> {
   let summary = "Ratio-two learned CSA pooling with explicit FP32 pending state";
   let description = [{
-    BF16 X[T,D] and BF16 Wkv/Wgate[H,D] project to FP32. Each adjacent
-    token pair is pooled with a per-channel softmax of Wgate scores.
+    BF16 time-major X[T*B,D] and BF16 Wkv/Wgate[H,D] project to FP32.
+    Adjacent tokens of each request are pooled with a per-channel softmax.
     Pooling remains FP32, then rounds to BF16 before ordinary RMSNorm.
-    start_pos mod 2 describes whether pending_kv/score[1,H] are valid.
+    start_pos mod 2 describes whether pending_kv/score[B,H] are valid.
     Output pending state is valid iff (start_pos+T) mod 2 is one; its
     payload is unspecified otherwise. Outputs precede RoPE and cache QDQ.
   }];
@@ -239,6 +248,12 @@ def ReshapeOp : FTLPU_Kernel_Op<"reshape", [Pure]> {
   let hasVerifier = 1;
 }
 
+def SliceRowsOp : FTLPU_Kernel_Op<"slice_rows", [Pure]> {
+  let summary = "Contiguous row interval of a matrix";
+  let arguments = (ins AnyRankedTensor:$input, I64Attr:$offset);
+  let results = (outs AnyRankedTensor:$result);
+}
+
 def UpdateRowsOp : FTLPU_Kernel_Op<"update_rows", [Pure]> {
   let summary = "Functional replacement of a statically positioned tensor row range";
   let description = [{
@@ -275,6 +290,13 @@ def TimeFourierOp : FTLPU_Kernel_Op<"time_fourier", [Pure]> {
   let results = (outs AnyRankedTensor:$result);
 }
 
+def CausalVideoWindowsOp : FTLPU_Kernel_Op<"causal_video_windows", [Pure]> {
+  let summary = "Stride-one causal THWC windows and trailing time history";
+  let arguments = (ins AnyRankedTensor:$history, AnyRankedTensor:$frames,
+      DenseI64ArrayAttr:$kernel);
+  let results = (outs AnyRankedTensor:$windows, AnyRankedTensor:$next_history);
+}
+
 def TransposeOp : FTLPU_Kernel_Op<"transpose", [Pure]> {
   let summary = "Logical tensor permutation preserved for layout planning";
   let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$permutation);
@@ -289,6 +311,15 @@ def RopeOp : FTLPU_Kernel_Op<"rope", [Pure]> {
       I64Attr:$head_dim, F32Attr:$theta);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$input attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def MultiAxisRopeOp : FTLPU_Kernel_Op<"multi_axis_rope", [Pure]> {
+  let summary = "Half-split BF16 rotation with packed per-token axis coordinates";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$positions,
+      I64Attr:$frequencies_per_axis, F32Attr:$theta);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $positions attr-dict `:` functional-type(operands, results)";
   let hasVerifier = 1;
 }
 

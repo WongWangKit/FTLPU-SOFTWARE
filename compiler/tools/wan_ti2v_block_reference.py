@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from import_hf_decoder_layer import SafeTensorFile, quantize_linear
+from wan_weight_quantization import quantize, dequantized_nk
 
 
 def rope(x, grid):
@@ -25,7 +26,7 @@ def rope(x, grid):
 
 
 def reference(weights, cfg, x, text, time_embedding, grid, quantized, *, stop_before_ffn=False,
-              attention_precision="fp32"):
+              attention_precision="fp32", weight_scale_block=0):
     d, heads, eps = cfg["dim"], cfg["num_heads"], cfg["eps"]
     outputs = {}
 
@@ -33,9 +34,8 @@ def reference(weights, cfg, x, text, time_embedding, grid, quantized, *, stop_be
         w = weights[name + ".weight"]
         b = weights[name + ".bias"]
         if quantized:
-            q, scale = quantize_linear(w.numpy())
-            scale = torch.tensor(scale).bfloat16().float()
-            w = (torch.from_numpy(q.T).float() * scale).bfloat16().float()
+            q, scale = quantize(w.numpy(),weight_scale_block)
+            w = dequantized_nk(q,scale,weight_scale_block)
             value, b = value.bfloat16().float(), b.bfloat16().float()
         y = F.linear(value, w, b)
         return y.bfloat16().float() if quantized else y
@@ -88,6 +88,7 @@ def main():
     p.add_argument("--weights", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--frames", type=int, choices=(9, 33), default=9)
+    p.add_argument("--weight-scale-block",type=int,choices=(0,320),default=320)
     p.add_argument("--stop-before-ffn", action="store_true")
     p.add_argument("--attention-precision",choices=("fp32","bf16_qkp"),default="fp32")
     a = p.parse_args()
@@ -119,7 +120,8 @@ def main():
                   endpoint="ffn_input" if a.stop_before_ffn else "output", attention_precision=a.attention_precision, outputs={})
     gold = reference(weights, cfg, x, text, e, grid, False, stop_before_ffn=a.stop_before_ffn)
     w8 = reference(weights, cfg, x, text, e, grid, True, stop_before_ffn=a.stop_before_ffn,
-                   attention_precision=a.attention_precision)
+                   attention_precision=a.attention_precision,weight_scale_block=a.weight_scale_block)
+    report["weight_scale_block"]=a.weight_scale_block
     for name, tensor in gold.items():
         tensor.contiguous().numpy().tofile(a.out / (name + ".fp32.f32"))
         w8[name].contiguous().numpy().tofile(a.out / (name + ".w8.f32"))

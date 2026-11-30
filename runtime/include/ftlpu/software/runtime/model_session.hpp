@@ -19,6 +19,13 @@
 
 namespace ftlpu::software::runtime {
 
+// Each 512-byte stripe is laid out as [table row][512 bytes] in DDR.
+struct IndexedWeightSource {
+    std::uint64_t index_address{};
+    std::uint32_t table_rows{};
+    std::vector<std::uint64_t> page_bases;
+};
+
 struct ModelSessionStats {
     std::size_t table_input_rows{0}, table_input_cycles{0}, table_input_physical_bytes{0};
     std::size_t table_address_plan_us{0};
@@ -70,15 +77,22 @@ class ModelSession {
 public:
     explicit ModelSession(TspSliceSystem& system);
     explicit ModelSession(C2cDmaSystem& system);
+    std::vector<std::uint8_t> read_resident_binding(const BinaryBinding& binding,
+        const ExecutableHardwareConfig& hardware) {
+        return download_binding_through_c2c(binding,hardware);
+    }
 
     void load(ModelPackage package);
     void load_file(const std::filesystem::path& path);
     void set_input(std::string name, std::span<const std::uint8_t> data);
     // Execute a linked MEM_READ_SYNC/TX/DMA store and wait for committed DDR writes.
     std::size_t run_ddr_store(const BinaryProgram& program);
+    void set_indexed_weight(std::string name, IndexedWeightSource source);
     void set_table_input(std::string name, RowTableInput table);
     void run(std::size_t drain_cycles = 64);
     void run_invocation(std::size_t index, std::size_t drain_cycles = 64);
+    // Return outputs once the ICU, functional units, and transport are drained.
+    void run_invocation_to_completion(std::size_t index);
     void enable_execution_trace(bool enabled = true) noexcept;
     void write_execution_trace_csv(const std::filesystem::path& path) const;
     void enable_mem_execution_trace(bool enabled = true) noexcept;
@@ -104,6 +118,7 @@ public:
         const std::filesystem::path& directory) const;
 
 private:
+    void execute_invocation(std::size_t index, std::size_t drain_cycles, bool await_quiescence);
     struct DeviceValue {
         BinaryBinding binding{};
         std::uint64_t target_abi{0};
@@ -149,11 +164,12 @@ private:
     void release_due_executable_weight_pages();
     void observe_executable_weight_page_tick();
     void record_weight_page_trace(ExecutableWeightTransfer& transfer);
-    std::size_t wait_for_standalone_weight_page(std::size_t max_cycles, bool trace_indices=false);
+    std::size_t wait_for_standalone_weight_page(std::size_t max_cycles, bool trace_indices=false,
+        const char* read_resource="C2C.IndexedKVRead");
     std::vector<ExecutableWeightTransfer> build_executable_weight_pages(
         const BinaryProgram& program, const ModelInvocation& invocation);
     void prepare_executable_weight_pages(
-        const BinaryProgram& program, const ModelInvocation& invocation,
+        BinaryProgram& program, const ModelInvocation& invocation,
         std::size_t invocation_index);
     void execute_executable_weight_preloads(const BinaryProgram& program);
     void prepare_executable_weight_lookahead(
@@ -209,6 +225,7 @@ private:
     bool completed_invocation_{false};
     std::unordered_map<std::string, std::vector<std::uint8_t>> values_{};
     std::unordered_set<std::string> host_input_overrides_{};
+    std::unordered_map<std::string, IndexedWeightSource> indexed_weights_;
     std::unordered_map<std::string, RowTableInput> table_inputs_{};
     std::unordered_map<std::string, DeviceValue> device_values_{};
     std::unordered_map<std::string, DeviceValue> prefetched_inputs_{};

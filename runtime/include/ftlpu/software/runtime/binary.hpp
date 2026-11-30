@@ -95,6 +95,9 @@ enum class BindingLayout : std::uint16_t {
     // on East/West, four byte planes per hemisphere. This is binding metadata
     // only; existing binary layout values and hardware instructions are unchanged.
     Fp32HemispherePairPlanar = 41,
+    PackedE2m1SxmColumns = 42,
+    Ue8m0SxmColumns = 43,
+    Fp16RotatedWordPlanar = 44,
 };
 
 enum class BindingInitializer : std::uint16_t {
@@ -109,6 +112,7 @@ struct BinaryBinding {
     BindingAccess access{BindingAccess::Input};
     BindingElementType element_type{BindingElementType::I8};
     BindingLayout layout{BindingLayout::Vector};
+    std::uint16_t word_lane_rotation{0};
     std::uint64_t byte_size{0};
     std::int64_t base_row{0};
     std::int64_t instruction_count{0};

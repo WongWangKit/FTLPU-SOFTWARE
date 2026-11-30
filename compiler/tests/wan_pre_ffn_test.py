@@ -8,8 +8,9 @@ import numpy as np
 import torch
 
 from wan_qkv_runtime_test import ROOT, SafeTensorFile, bf16_bits, execute_graph, quantize_linear, recorded_metrics
-from wan_qkv_numeric_report import compare, ordered_gemm
+from wan_qkv_numeric_report import compare, ordered_gemm, ordered_projection, projection_k_page_width
 from wan_hardware_reference import grid_rope, normalized, probabilities, lookup
+from wan_weight_quantization import quantize, dequantized_nk, scale_attributes
 
 
 class Graph:
@@ -57,13 +58,19 @@ class Graph:
 
     def linear(self,name,x,parameters):
         q,scale,bias=parameters
+        weight=self.constant(name+".weight",q,"i8")
+        offset=self.constant(name+".bias",bf16_bits(bias),"bf16")
+        return self.linear_with_bindings(name,x,weight,scale,offset)
+
+    def linear_with_bindings(self,name,x,weight,scale,bias):
         rows,k=x["shape"]
-        n=bias.size
-        if q.shape!=(k,n):
+        n=int(np.prod(bias["shape"]))
+        if weight["shape"]!=[k,n]:
             raise ValueError("incompatible linear weight for "+name)
-        m=self.op(name,"matmul",[x,self.constant(name+".weight",q,"i8")],
-                  f'm={rows}:i64,k={k}:i64,n={n}:i64,unit="MXM",rhs_scale={scale:.9e}:f32',[rows,n],"f32")
-        return self.op(name+".bias","bias_add",[m,self.constant(name+".bias",bf16_bits(bias),"bf16")],"",[rows,n],"bf16")
+        attr = scale_attributes(scale)
+        m=self.op(name,"matmul",[x,weight],
+                  f'm={rows}:i64,k={k}:i64,n={n}:i64,unit="MXM",{attr}',[rows,n],"f32")
+        return self.op(name+".bias","bias_add",[m,bias],"",[rows,n],"bf16")
 
     def ffn(self,x,linear):
         up=linear("ffn.0",x)
@@ -84,15 +91,14 @@ class Graph:
             path.write_text(json.dumps(graph,indent=2))
 
 
-def hardware_linear(x,parameters,tile,k_capacity):
+def hardware_linear(x,parameters,tile,k_capacity,local_units=1,page_width=None):
     q,scale,bias=parameters
-    weights=(torch.from_numpy(q).float()*torch.tensor(scale).bfloat16().float()).bfloat16().float().numpy()
+    if np.ndim(scale) and q.shape[0]>k_capacity:
+        active=min(local_units,(q.shape[1]+2*tile-1)//(2*tile),k_capacity//tile)
+        k_capacity=(k_capacity//tile//active)*tile
+    weights=dequantized_nk(q,scale,tile).T.numpy()
     inputs=x.bfloat16().float().numpy()
-    sums=None
-    for first in range(0,weights.shape[0],k_capacity):
-        group=slice(first,first+k_capacity)
-        partial=ordered_gemm(inputs[:,group],weights[group],tile)
-        sums=partial if sums is None else sums+partial
+    sums=ordered_projection(inputs,weights,tile,page_width or k_capacity)
     return (torch.from_numpy(sums)+torch.from_numpy(bias).bfloat16().float()).bfloat16().float()
 
 
@@ -154,7 +160,7 @@ def run(args):
     x_norm=norm("norm1.modulate",hidden,channel(1),channel(0),"bf16")
     linear_weights={}
     def linear(name,x):
-        q,scale=quantize_linear(weight(name+".weight"))
+        q,scale=quantize(weight(name+".weight"),meta.get("weight_scale_block",0))
         bias=weight(name+".bias")
         linear_weights[name]=(q,scale,bias)
         return graph.linear(name,x,linear_weights[name])
@@ -198,12 +204,14 @@ def run(args):
         if args.full_block:
             summary["scope"]="complete official DiT block from hidden, projected text and timestep to final residual"
         summary["runtime"]=recorded_metrics(args.target,out,title) if args.verify_existing else execute_graph(args.build,args.target,out,title,progress=True)
-        target=json.loads(args.target.read_text(encoding="utf-8-sig"))["topology"]
+        target_config=json.loads(args.target.read_text(encoding="utf-8-sig"))
+        target=target_config["topology"]
         tile=target["tiles_per_slice"]*target["lanes_per_tile"]
         plan=json.loads((out/"graph_plan.json").read_text())
         k_capacity=(plan["weight_slot_rows"]//(tile//len(plan["weight_slot_slices"])))*tile
         def cpu_linear(name,x):
-            return hardware_linear(x,linear_weights[name],tile,k_capacity)
+            return hardware_linear(x,linear_weights[name],tile,k_capacity,target_config["throughput"]["mxms_per_hemisphere"],
+                                   projection_k_page_width(plan,name))
         def cpu_attention(prefix,x,ctx,rotate):
             qkv=[]
             for tag,z in (("q",x),("k",ctx),("v",ctx)):

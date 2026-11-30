@@ -76,6 +76,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     examples/icu_program_export.cpp
     examples/pack_model_weights.cpp
     tests/runtime/command_mxm_column_binary_test.cpp
+    tests/runtime/packed_fp4_weight_file_runner.cpp
     tests/runtime/command_vxm_binary_runtime_test.cpp
     tests/runtime/sxm_binary_roundtrip_test.cpp
     tests/runtime/vxm_sequential_binary_test.cpp
@@ -85,6 +86,8 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     tests/runtime/compiled_sxm_command_runtime_test.cpp
     tests/runtime/compiled_queue_program_runtime_test.cpp
     tests/runtime/compiled_stage_file_runner.cpp
+    tests/runtime/indexed_weight_file_runner.cpp
+    tests/runtime/expert_row_io_test.cpp
 
     tests/runtime/program_load_runtime_test.cpp
     tests/runtime/compiled_smollm2_135m_ffn_runtime_test.cpp
@@ -253,6 +256,9 @@ target_link_libraries(command_vxm_binary_runtime_test PRIVATE ftlpu_software)
 
 add_executable(command_mxm_column_binary_test
     tests/runtime/command_mxm_column_binary_test.cpp)
+add_executable(packed_fp4_weight_file_runner tests/runtime/packed_fp4_weight_file_runner.cpp)
+target_link_libraries(packed_fp4_weight_file_runner PRIVATE ftlpu_software)
+target_include_directories(packed_fp4_weight_file_runner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../compiler/include)
 
 target_link_libraries(command_mxm_column_binary_test PRIVATE ftlpu_software)
 
@@ -625,6 +631,8 @@ target_link_libraries(row_table_compiled_binding_test PRIVATE ftlpu_software)
 target_link_libraries(compiled_stage_file_runner PRIVATE ftlpu_software)
 add_executable(compiled_batch_file_runner tests/runtime/compiled_batch_file_runner.cpp)
 target_link_libraries(compiled_batch_file_runner PRIVATE ftlpu_software)
+add_executable(indexed_weight_file_runner tests/runtime/indexed_weight_file_runner.cpp)
+target_link_libraries(indexed_weight_file_runner PRIVATE ftlpu_software)
 add_executable(indexed_attention_file_runner tests/runtime/indexed_attention_file_runner.cpp)
 target_link_libraries(indexed_attention_file_runner PRIVATE ftlpu_software)
 add_executable(indexed_row_addresses_test tests/runtime/indexed_row_addresses_test.cpp)

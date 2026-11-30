@@ -19,7 +19,8 @@ void useVideoFifo() {
 }
 
 Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
-                    llvm::ArrayRef<int64_t> grid,llvm::ArrayRef<int64_t> patch,bool unpack) {
+                    llvm::ArrayRef<int64_t> grid,llvm::ArrayRef<int64_t> patch,bool unpack,
+                    bool channelFirstPatch=false) {
   if (grid.size()!=3 || patch.size()!=3 || llvm::any_of(grid,[](I v){return v<=0;})
       || llvm::any_of(patch,[](I v){return v<=0;}))
     throw std::runtime_error("video patches require positive three-dimensional grid and patch sizes");
@@ -43,6 +44,7 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
     x.shape={channels,pixels};
     auto input=join(x,name+".latent",true);
     auto byPixel=videoTranspose(name+".pixels",input);
+    if (volume==1) return byPixel;
     std::vector<Tensor> planes;
     for(I p=0;p<volume;++p) {
       std::vector<Tensor> rows;
@@ -54,6 +56,40 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
     for(I c=0;c<channels;++c)for(auto &plane:planes)features.push_back(sliceRows(plane,c,1));
     return videoTranspose(name+".tokens",join(concat(features),name+".kernel_order",true));
   }
+  if (channelFirstPatch) {
+    // [token,channel,dt,dy,dx] to densely packed CTHW. Open each source
+    // word once. FIFO capture in raster order packs scalars from different
+    // patch tokens into one destination word, including the last partial word.
+    if (x.dtype!="bf16") throw std::runtime_error("channel-first video unpack requires BF16");
+    const I word=target.memory().bytes_per_word, cols=matrix.shape[1];
+    std::map<std::pair<I,I>,Tensor> stripes;
+    std::vector<Tensor> words;
+    for (I start=0; start<out.size(); start+=word) {
+      const I n=std::min(word,out.size()-start);
+      std::vector<Tensor> scalars;
+      for (I j=start;j<start+n;++j) {
+        const I c=j/pixels, f=j/latent.shape[3]/latent.shape[2]%latent.shape[1];
+        const I h=j/latent.shape[3]%latent.shape[2], w=j%latent.shape[3];
+        const I token=(f/patch[0]*grid[1]+h/patch[1])*grid[2]+w/patch[2];
+        const I col=((c*patch[0]+f%patch[0])*patch[1]+h%patch[1])*patch[2]+w%patch[2];
+        const I first=col/word*word;
+        const auto key=std::make_pair(token,first);
+        auto it=stripes.find(key);
+        if (it==stripes.end()) {
+          auto source=sliceColumns(sliceRows(x,token,1),first,std::min(word,cols-first));
+          const auto label=name+".open"+std::to_string(token)+"_"+std::to_string(first);
+          if (source.external()) source=join(std::move(source),label+".source");
+          auto stripe=planarGatherTranspose(label,std::move(source),1,false);
+          it=stripes.emplace(key,std::move(stripe)).first;
+        }
+        scalars.push_back(sliceRows(it->second,col-first,1));
+      }
+      words.push_back(planarGatherTranspose(name+".raster"+std::to_string(start),concat(scalars),n,false));
+    }
+    auto result=concat(words,1);
+    result.shape=out.shape;
+    return result;
+  }
   auto features=videoTranspose(name+".features",x);
   std::vector<Tensor> ordered(pixels);
   for(I p=0;p<volume;++p) {
@@ -64,6 +100,232 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
   result=join(result,name+".latent",true);
   result.shape=out.shape;
   return result;
+}
+
+// A FIFO capture streams a sequence of existing planar words. Reuse the
+// transpose when later temporal windows refer to exactly the same rows.
+std::map<V,Tensor> causalTapTransposes;
+std::map<I,Tensor> causalSpatialPadding;
+Tensor planarGatherTranspose(const std::string &name,Tensor rows,I width,bool mirrored,
+                            I localSpan=0,I featureOffset=0) {
+  Node n; n.name=name; n.gatheredFifo=true; n.mirroredJoin=mirrored;
+  const I channels=rows.shape[1];
+  n.inputs.push_back(std::move(rows));
+  for (I first=0;first<channels;) {
+    I live=channels-first;
+    if (localSpan) {
+      const I feature=first+featureOffset;
+      live=std::min(live,localSpan-feature%localSpan);
+      n.fifoOutputLocalMxm.push_back(feature/localSpan%target.throughput().mxms_per_hemisphere);
+    }
+    n.outputs.push_back(output(nodes.size(),n.outputs.size(),{live,width},"bf16"));
+    first+=live;
+  }
+  auto result=n.outputs.size()==1?n.outputs.front():concat(n.outputs);
+  nodes.push_back(std::move(n));
+  return result;
+}
+Tensor causalTranspose(const std::string &name,Tensor rows,I width,bool tap) {
+  const I count=rows.shape[0], channels=rows.shape[1];
+  bool reuse=tap;
+  V key;
+  if (reuse) {
+    key={count,channels,width};
+    for (I i=0;i<count;++i) {
+      const auto first=rows.refs[i*channels];
+      key.insert(key.end(),{first.node,first.output,first.index});
+      for (I c=1;c<channels;++c) {
+        const auto r=rows.refs[i*channels+c];
+        if (r.node!=first.node || r.output!=first.output || r.index!=first.index+c) {
+          reuse=false;break;
+        }
+      }
+      if (!reuse) break;
+    }
+    if (reuse) {
+      auto it=causalTapTransposes.find(key);
+      if (it!=causalTapTransposes.end()) return it->second;
+    }
+  }
+  auto result=planarGatherTranspose(name,std::move(rows),width,!tap);
+  if (reuse) causalTapTransposes.emplace(std::move(key),result);
+  return result;
+}
+
+std::vector<Tensor> causalVideoWindows(const std::string &name,Tensor history,Tensor frames,
+                                       const std::vector<Tensor> &out,llvm::ArrayRef<int64_t> kernel,
+                                       const std::function<Tensor(const Tensor&,I)> &consume={},
+                                       bool padReduction=false) {
+  if(frames.shape.size()!=4 || kernel.size()!=3 || kernel[0]<2 ||
+      kernel[1]<=0 || kernel[2]<=0 || !(kernel[1]%2) || !(kernel[2]%2))
+    throw std::runtime_error("causal video windows require THWC frames and odd spatial kernels");
+  const I t=frames.shape[0],h=frames.shape[1],w=frames.shape[2],c=frames.shape[3];
+  const I past=kernel[0]-1, pixels=t*h*w, features=kernel[0]*kernel[1]*kernel[2]*c;
+  if (t<1 || h<1 || w<1 || c<1 || frames.dtype!="bf16" || history.dtype!=frames.dtype ||
+      history.shape!=V{past,h,w,c} || out[0].shape!=V{pixels,features} ||
+      out[1].shape!=history.shape || out[0].dtype!=frames.dtype || out[1].dtype!=frames.dtype)
+    throw std::runtime_error("incompatible causal video window or history tensor");
+  const auto stateShape=history.shape;
+  frames.shape={pixels,c}; history.shape={past*h*w,c};
+  const I word=target.memory().bytes_per_word;
+  if (c%word) useVideoFifo();
+  const I stripe=std::min<I>(word,target.memory().words_per_bank/
+                                ((c+word-1)/word));
+  if (stripe<1) throw std::runtime_error("one causal video input pixel exceeds a planar bank");
+  // The temporal history is an ordered view over existing rows. Keep its
+  // producers alive, and materialize incoming frames in bank-sized stripes.
+  auto inputRows=[&](const Tensor &x,const std::string &label) {
+    if (!x.external()) return x;
+    std::vector<Tensor> parts;
+    for (I first=0;first<x.shape[0];first+=stripe)
+      parts.push_back(join(sliceRows(x,first,std::min(stripe,x.shape[0]-first)),
+                           label+std::to_string(first),true));
+    return concat(parts);
+  };
+  auto stream=concat({inputRows(history,name+".past"),inputRows(frames,name+".frames")});
+  // Spatial padding is a graph constant for all chunks of the same channel
+  // width. Sharing its reference also preserves tap identity on image edges.
+  auto pad=causalSpatialPadding.find(c);
+  if (pad==causalSpatialPadding.end()) {
+    Tensor zero; zero.constant=deltaConstantId++; zero.shape={1,c}; zero.dtype=frames.dtype;
+    zero.data.resize(c*zero.bytes());
+    pad=causalSpatialPadding.emplace(c,join(zero,name+".spatial_pad",true)).first;
+  }
+  const auto &zero=pad->second;
+  std::vector<Tensor> tiles;
+  for(I start=0;start<pixels;start+=word) {
+    const I live=std::min(word,pixels-start);
+    std::vector<Tensor> taps;
+    for(I dt=0;dt<kernel[0];++dt)for(I dy=0;dy<kernel[1];++dy)for(I dx=0;dx<kernel[2];++dx) {
+      std::vector<Tensor> rows;
+      for(I p=start;p<start+live;++p) {
+        I y=p/w%h+dy-kernel[1]/2, x=p%w+dx-kernel[2]/2;
+        rows.push_back(y<0||y>=h||x<0||x>=w ? zero :
+                       sliceRows(stream,((p/(h*w)+dt)*h+y)*w+x,1));
+      }
+      auto input=concat(rows);
+      if (c%word==0) {
+        taps.push_back(std::move(input));
+      } else {
+        for (I col=0;col<c;col+=word) {
+          auto part=sliceColumns(input,col,std::min(word,c-col));
+          auto tag=name+".p"+std::to_string(start)+".tap"+std::to_string(taps.size());
+          taps.push_back(causalTranspose(tag,std::move(part),live,true));
+        }
+      }
+    }
+    Tensor patch;
+    if (c%word==0) {
+      patch=concat(taps,1);
+    } else {
+      // Feed the second FIFO directly from the tap rows. The unused clocks
+      // of the final K word already carry defined data for zero-weight lanes.
+      auto byFeature=concat(taps);
+      std::vector<Tensor> blocks;
+      for (I k=0;k<features;k+=word) {
+        const I count=std::min(word,features-k);
+        auto tag=name+".windows"+std::to_string(start)+".k"+std::to_string(k);
+        blocks.push_back(causalTranspose(tag,sliceRows(byFeature,k,count),
+                                         padReduction?word:count,false));
+      }
+      patch=concat(blocks,1);
+    }
+    tiles.push_back(consume ? consume(patch,start) : patch);
+  }
+  auto state=sliceRows(stream,pixels,past*h*w);
+  mlir::NamedAttrList attrs(policies);
+  attrs.set("ftlpu.native_output_pieces",mlir::BoolAttr::get(&context,true));
+  policies=attrs.getDictionary(&context);
+  state.shape=stateShape;
+  return {concat(tiles),state};
+}
+
+// Retile the existing MXM/BiasAdd operations with all original quantization
+// attributes. Their common lowering owns weight paging, placement and issue.
+Tensor lowerVideoTileOp(const std::string &name,mlir::Operation *op,
+                        std::vector<Tensor> inputs,Tensor result) {
+  mlir::OpBuilder builder(&context);
+  auto loc=op->getLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> part=mlir::ModuleOp::create(loc);
+  llvm::SmallVector<mlir::Type> types;
+  for (const auto &x:inputs) types.push_back(type(&context,x));
+  auto fn=mlir::func::FuncOp::create(loc,"video_tile",
+      builder.getFunctionType(types,{type(&context,result)}));
+  part->push_back(fn);
+  builder.setInsertionPointToStart(fn.addEntryBlock());
+  mlir::OperationState state(loc,op->getName());
+  state.addOperands(fn.getArguments());
+  state.addTypes(type(&context,result));
+  mlir::NamedAttrList attrs(op->getAttrs());
+  if (llvm::isa<fc::kernel::MatmulOp>(op)) {
+    attrs.set("m",builder.getI64IntegerAttr(result.shape[0]));
+    attrs.set("k",builder.getI64IntegerAttr(inputs[0].shape[1]));
+  }
+  state.addAttributes(attrs.getAttrs());
+  auto tile=builder.create(state)->getResult(0);
+  builder.create<mlir::func::ReturnOp>(loc,tile);
+  std::string ir;
+  llvm::raw_string_ostream stream(ir);
+  part->print(stream);
+  return lower(J{{"name",name},{"kernel",ir}},std::move(inputs),{result}).front();
+}
+
+#include "VideoGatherProjection.inc"
+
+std::optional<std::vector<Tensor>> causalVideoProjection(
+    const std::string &name,mlir::func::FuncOp fn,const std::vector<Tensor> &args) {
+  auto &block=fn.front();
+  if (block.getOperations().size()!=4) return std::nullopt;
+  auto windows=llvm::dyn_cast<fc::kernel::CausalVideoWindowsOp>(block.front());
+  if (!windows) return std::nullopt;
+  auto mm=llvm::dyn_cast<fc::kernel::MatmulOp>(windows->getNextNode());
+  if (!mm || mm.getLhs()!=windows.getWindows() ||
+      !mm.getRhs().getType().getElementType().isInteger(8) ||
+      !mm.getResult().getType().getElementType().isF32()) return std::nullopt;
+  auto bias=llvm::dyn_cast<fc::kernel::BiasAddOp>(mm->getNextNode());
+  if (!bias || bias.getInput()!=mm.getResult() || !bias.getResult().getType().getElementType().isBF16() ||
+      !llvm::isa<mlir::BlockArgument>(mm.getRhs()) || !llvm::isa<mlir::BlockArgument>(bias.getBias()))
+    return std::nullopt;
+  for (auto value:block.getTerminator()->getOperands())
+    if (value!=windows.getNextHistory() && value!=bias.getResult()) return std::nullopt;
+  auto argument=[&](mlir::Value v)->const Tensor& {
+    return args.at(llvm::cast<mlir::BlockArgument>(v).getArgNumber());
+  };
+  const auto &history=argument(windows.getHistory()),&weight=argument(mm.getRhs());
+  const auto &offset=argument(bias.getBias());
+  if (windows->hasAttr("ftlpu.gather_windows")) {
+    auto [values,state] = causalGatherProjection(name,history,argument(windows.getFrames()),weight,offset,windows,mm,bias);
+    std::vector<Tensor> ordered;
+    for (auto v:block.getTerminator()->getOperands()) ordered.push_back(v==windows.getNextHistory()?state:values);
+    return ordered;
+  }
+  Tensor windowType;
+  windowType.shape={I(mm.getM()),I(mm.getK())};
+  windowType.dtype="bf16";
+  const I word=target.memory().bytes_per_word;
+  const bool pad=I(mm.getK())%word && weight.external() &&
+      word==target.throughput().mxm_rows && !mm->hasAttr("rhs_block_scales");
+  auto weights=weight;
+  if (pad) {
+    weights.shape[0]=((weights.shape[0]+word-1)/word)*word;
+    weights.data.resize(weights.size(),0);
+    weights.sourceContiguous=false;
+    weights.sourceView+="/causal_k_pad"+std::to_string(weights.shape[0]);
+  }
+  const auto firstNode=nodes.size();
+  auto output=causalVideoWindows(name,history,argument(windows.getFrames()),{windowType,history},
+      windows.getKernel(),[&](const Tensor &patch,I start) {
+        auto tag=name+".pixels"+std::to_string(start);
+        Tensor y; y.shape={patch.shape[0],I(mm.getN())}; y.dtype="f32";
+        auto sum=lowerVideoTileOp(tag+".projection",mm,{patch,weights},y);
+        y.dtype="bf16";
+        return lowerVideoTileOp(tag+".bias",bias,{sum,offset},y);
+      },pad);
+  for (size_t i=firstNode;i<nodes.size();++i) nodes[i].causalWindowProjection=true;
+  std::vector<Tensor> ordered;
+  for (auto value:block.getTerminator()->getOperands())
+    ordered.push_back(output[value==windows.getNextHistory()?1:0]);
+  return ordered;
 }
 
 Tensor timeFourier(const std::string &name,Tensor time,const Tensor &out) {

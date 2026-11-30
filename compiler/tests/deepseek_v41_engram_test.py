@@ -33,21 +33,36 @@ def main():
     p.add_argument('--gate-fixture',type=Path,help='Isolate the gate using prepared full-size reference K/V and real q/k weights')
     p.add_argument('--lookup-source',type=Path,help='Independent BF16 lookup reference for a new token fixture')
     p.add_argument('--table-manifest',type=Path,help='Use actual C2C row-table ingress instead of uploading gathered lookup data')
+    p.add_argument('--decode-lookup-step', type=Path,
+                   help='Use a verified B32 × T1 hash/lookup step for the independent Engram projection and gate')
     p.add_argument('--projection-vector-overlap',action='store_true',help='Enable compiler-proven MXM/independent VXM overlap')
     p.add_argument('--projection-page-statistics',action='store_true',help='Lower gate reductions on actual projection page domains')
     p.add_argument('--projection-consumer-overlap',action='store_true',help='Pipeline completed-page statistics with the next projection page')
     p.add_argument('--hidden',type=int,default=5120)
     p.add_argument('--tokens',type=int,default=32)
+    p.add_argument('--seed',type=int,default=411117,help='Seed for the synthetic residual input')
     p.add_argument('--prepare-only',action='store_true')
     p.add_argument('--reuse-program',action='store_true',help='Reuse the compiled program only when kernel and target hashes match')
     p.add_argument('--verify-only',action='store_true',help='Validate existing runtime output; requires --reuse-program')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
+    decode_step = None
+    if a.decode_lookup_step:
+        if a.lookup_source or a.table_manifest or a.gate_only or a.tokens!=32:
+            p.error('--decode-lookup-step requires the full B32 compute path and supplies both lookup inputs')
+        step_dir=a.decode_lookup_step.resolve()
+        report=json.loads((step_dir.parent/'summary.json').read_text())
+        decode_step=next((v for v in report['steps'] if step_dir.name==f"step{v['step']}"), None)
+        if (report.get('status')!='passed' or report.get('batch')!=32 or report.get('q_len')!=1
+                or not decode_step or decode_step['lookup_rows']!=32*24 or decode_step['matched_bytes']!=32*6144*2):
+            p.error('Decode lookup step has not passed B32 × T1 indexed ingress verification')
+        a.lookup_source=step_dir/'expected.bin'
+        a.table_manifest=step_dir/'table.txt'
     if a.verify_only and not a.reuse_program:p.error('--verify-only requires --reuse-program')
     if a.gate_fixture and not a.gate_only:p.error('--gate-fixture requires --gate-only')
     if a.table_manifest and (not a.lookup_source or a.gate_only):p.error('--table-manifest requires full compute and --lookup-source')
     d,t=a.hidden,a.tokens
     assert d%32==0 and t%32==0 and d>0 and t>0
-    rng=np.random.default_rng(411117)
+    rng=np.random.default_rng(a.seed)
     x=bf16(rng.normal(0,.3,(t,4,d)).astype('f4'))
     if a.gate_fixture:x=read_bf16(a.gate_fixture/'x.bin',(t,4,d))
     model=Model(out,quantize_activation=False);model.input('x',x)
@@ -124,6 +139,12 @@ def main():
         record.update(scope='Host hash + C2C BF16 row lookup + device Engram projection/gate/residual; synthetic residual X',
             device_lookup=True,table_format='offline FP8-to-BF16 byte-planar table',host_hash=True,
             table_manifest=str(a.table_manifest.resolve()))
+    if decode_step:
+        record.update(batch=t,q_len=1,decode_step=decode_step['step'],initial_positions=report['initial_positions'],
+                      scope='B32 single-token Engram: indexed C2C BF16 embeddings, FP8 Wkv, four gates and residuals',
+                      lookup_evidence=str(step_dir.parent/'summary.json'),
+                      persistent_state='The per-request hash histories are validated in the lookup fixture',
+                      synthetic_input='32 independent BF16 four-stream residuals')
     np.save(out/'expected.npy',gold);np.save(out/'gate.expected.npy',gg)
     if projection is not None:np.save(out/'projection.expected.npy',projection)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
@@ -166,6 +187,10 @@ def main():
         record['metrics']=metrics
         assert metrics['updated']['finite'] and metrics['updated']['relative_l2']<.01 and metrics['updated']['cosine']>.9999,metrics
         assert metrics['gate']['finite'] and metrics['gate']['max_abs']<.002,metrics
+        if decode_step:
+            requests=[metric(row,ref) for row,ref in zip(actual,gold)]
+            assert all(m['finite'] and m['relative_l2']<.01 and m['cosine']>.9999 for m in requests)
+            record['request_residual']=requests
         if projection is not None:
             got=read_bf16(out/'actual.2.bin',projection.shape);metrics['projection']=metric(got,projection)
             assert np.array_equal(got,projection),metrics['projection']

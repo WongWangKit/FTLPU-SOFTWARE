@@ -14,6 +14,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "compiler/tools"))
 from import_hf_decoder_layer import SafeTensorFile, bf16_bits, quantize_linear
+from wan_weight_quantization import quantize, dequantized_nk, scale_attributes
 from wan_qkv_numeric_report import apply_acceptance, assess
 from wan_q_projection_runtime_test import runtime_metrics
 
@@ -83,9 +84,9 @@ def prepare(weights, reference, out, endpoint, branch="self_qkv"):
     for proj in projections[branch]:
         label = attention + "." + proj
         weight = store.read(prefix + label + ".weight")
-        quantized, scale = quantize_linear(weight)
+        quantized, scale = quantize(weight,meta.get("weight_scale_block",0))
         rhs = constant(proj + ".i8", quantized, "i8")
-        matmul = node(label, ("matmul", f'm={tokens}:i64, n={dim}:i64, k={dim}:i64, unit="MXM", rhs_scale={scale:.9e}:f32'),
+        matmul = node(label, ("matmul", f'm={tokens}:i64, n={dim}:i64, k={dim}:i64, unit="MXM", {scale_attributes(scale)}'),
                       [activation, rhs], "f32")
         value = matmul
         if endpoint != "accumulator":
@@ -106,7 +107,7 @@ def prepare(weights, reference, out, endpoint, branch="self_qkv"):
                 return read(f"{label}.{precision}.f32", (1, heads, tokens, head_dim)).transpose(1, 2).reshape(tokens, dim)
             acc, fp = from_heads("w8"), from_heads("fp32")
         else:
-            scaled = torch.from_numpy(quantized.T).float() * torch.tensor(scale).bfloat16().float()
+            scaled = dequantized_nk(quantized,scale,meta.get("weight_scale_block",0))
             acc = F.linear(x.bfloat16().float(), scaled.bfloat16().float())
             fp = F.linear(x if x_fp is None else x_fp, torch.from_numpy(weight))
             if endpoint == "bias":
@@ -115,33 +116,42 @@ def prepare(weights, reference, out, endpoint, branch="self_qkv"):
         outputs.append(value)
         acc.contiguous().numpy().tofile(out / (proj + ".expected.f32"))
         fp.contiguous().numpy().tofile(out / (proj + ".fp32.f32"))
-        checks.append(dict(name=proj, dtype=value["dtype"], scale=scale))
+        checks.append(dict(name=proj, dtype=value["dtype"], scale=np.asarray(scale).tolist()))
     graph = dict(format="ftlpu.logical-kernel-graph.v1", constants=constants, nodes=nodes, outputs=outputs)
     (out / "graph.json").write_text(json.dumps(graph, indent=2))
     return dict(endpoint=endpoint, attention=attention, precision="W8A16", shape=[1,tokens,heads,head_dim], grid=grid,
                 model=meta.get("repository", "diagnostic"), layer=meta["layer"],
-                input=input_label,
+                input=input_label,weight_scale_block=meta.get("weight_scale_block",0),
                 output_order="token, head, channel", persistent_state=[],
                 revision=meta["revision"], checkpoint_sha256=meta["checkpoint_sha256"], outputs=checks,
                 limit_relative_l2=0.001, rtol=0.008, atol=0.00002)
 
 
-def execute_graph(build, target, out, title, *, progress=False):
+def execute_graph(build, target, out, title, *, progress=False, connected=False, compile_only=False):
     env = {k:v for k,v in os.environ.items() if not k.startswith("FTLPU_")}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo")
     if progress:
         env.update(FTLPU_SESSION_PROGRESS="1",FTLPU_GRAPH_PROGRESS="1")
-    def run(area, name, *argv):
+    def run(area, name, *argv, log_name=None):
         exe = build.resolve() / area / (name + (".exe" if os.name == "nt" else ""))
-        with (out / (name + ".log")).open("wb") as log:
+        with (out / ((log_name or name) + ".log")).open("wb") as log:
             subprocess.run([exe, *argv], cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    run("compiler", "ftlpu-graph-compile", "--input", "graph.json", "--output", "schedule.mlir",
-        "--target-config", target.resolve(), "--inputs-dir", out)
+    if connected:
+        run("compiler", "ftlpu-graph-compile", "--input", "graph.json", "--output", out/"kernel.mlir",
+            "--emit-kernel")
+        run("compiler", "ftlpu_opt", "--input", "kernel.mlir", "--output", "schedule.mlir",
+            "--target-config", target.resolve(), "--pipeline", "ftlpu-kernel-to-schedule",
+            "--icu-compression", "raw-macro", "--sxm-architecture", "fifo", log_name="kernel-to-schedule")
+    else:
+        run("compiler", "ftlpu-graph-compile", "--input", "graph.json", "--output", "schedule.mlir",
+            "--target-config", target.resolve(), "--inputs-dir", out)
     run("compiler", "ftlpu_opt", "--input", "schedule.mlir", "--output", "command.mlir",
         "--target-config", target.resolve(), "--pipeline", "ftlpu-schedule-to-commands",
         "--icu-compression", "raw-macro", "--sxm-architecture", "fifo")
     run("compiler", "ftlpu-translate", "--input", "command.mlir", "--output", "test.ftlpu",
         "--icu-compression", "raw-macro", "--verify-icu-issues")
+    if compile_only:
+        return
     run("runtime", "compiled_stage_file_runner", "test.ftlpu", "inputs.txt", "actual", "runtime.pipeline.csv")
     run("runtime", "ftlpu_icu_program_export", "actual.runtime.ftlpu", "runtime_icu_programs",
         "--pre-execution-dir", "actual.pre_execution", "--compute-imem-segments")

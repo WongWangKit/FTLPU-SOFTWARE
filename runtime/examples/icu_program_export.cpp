@@ -253,10 +253,19 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                 +" wait_cycle=derived_idle_gap";
             if(queue.kind==QueueKind::Mem) {
                 const auto instruction=ftlpu::isa::decode_mem_instruction(native);
-                row.opcode=instruction.opcode==ftlpu::MemOpcode::Read?"MEM_READ_MACRO"
-                    : instruction.preserve_stream?"MEM_WRITE_TAP_MACRO":"MEM_WRITE_MACRO";
-                row.details+=" address_base="+std::to_string(instruction.address)
-                    +" "+stream_description(instruction.stream_id().packed());
+                switch (instruction.opcode) {
+                case ftlpu::MemOpcode::Read: row.opcode="MEM_READ_MACRO"; break;
+                case ftlpu::MemOpcode::Write:
+                    row.opcode=instruction.preserve_stream?"MEM_WRITE_TAP_MACRO":"MEM_WRITE_MACRO";
+                    break;
+                case ftlpu::MemOpcode::Gather: row.opcode="MEM_GATHER_MACRO"; break;
+                case ftlpu::MemOpcode::Scatter: row.opcode="MEM_SCATTER_MACRO"; break;
+                }
+                if (instruction.opcode==ftlpu::MemOpcode::Gather || instruction.opcode==ftlpu::MemOpcode::Scatter)
+                    row.details+=" map_"+stream_description(instruction.map_stream_id().packed());
+                else
+                    row.details+=" address_base="+std::to_string(instruction.address);
+                row.details+=" "+stream_description(instruction.stream_id().packed());
             } else if(queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute) {
                 const auto instruction=ftlpu::software::runtime::decode_sxm_command(command);
                 row.opcode=queue.kind==QueueKind::SxmTranspose?"SXM_TRANSPOSE_MACRO":"SXM_PERMUTE_MACRO";

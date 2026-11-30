@@ -248,6 +248,7 @@ MxmAccumulatorDestination mxm_destination(llvm::StringRef value)
 MxmWeightInputMode mxm_weight_input_mode(llvm::StringRef value)
 {
     if (value == "fp8_dequant_bf16") return MxmWeightInputMode::Fp8DequantBf16;
+    if (value == "packed_fp4_ue8m0") return MxmWeightInputMode::PackedFp4Ue8m0;
     return value == "int8_dequant_bf16"
         ? MxmWeightInputMode::Int8DequantBf16
         : MxmWeightInputMode::Direct16;
@@ -381,11 +382,15 @@ void create_mem_transfer_command(mlir::OpBuilder& builder,
         static_cast<int64_t>(op.getGroupAddressStride().value_or(0)));
     const auto stream = StreamId::from_packed(
         as_size(op.getPackedStream(), "MEM stream"));
-    const auto instruction = op.getOpcode() == "read"
+    auto instruction = op.getOpcode() == "read"
         ? MemAddressDomain::Read(loop, address, stream)
         : op.getOpcode() == "write_tap"
         ? MemAddressDomain::WriteTap(loop, address, stream)
         : MemAddressDomain::Write(loop, address, stream);
+    if (op.getOpcode() == "gather") {
+        instruction.opcode = MemDomainOperation::Gather;
+        instruction.map_stream = op->getAttrOfType<mlir::IntegerAttr>("map_stream").getInt();
+    }
     std::string error;
     require_materialized(command::materializeMemMacroCommand(builder,
         op.getLoc(), as_size(mem_queue(target, op.getHemisphere(),
@@ -564,14 +569,18 @@ void create_mxm_issue_command(mlir::OpBuilder& builder, schedule::MxmIssueOp op)
 void create_mxm_dequant_command(
     mlir::OpBuilder& builder, schedule::MxmDequantOp op)
 {
+    auto fu = MxmDequantInstruction::Scale(static_cast<float>(op.getScaleAttr().getValueAsDouble()));
+    if(auto source=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
+        fu=MxmDequantInstruction::LoadScale(as_size(source.getInt(),"MXM scale stream"));
+    else if(op->hasAttr("use_scale_register"))
+        fu=MxmDequantInstruction::UseScale();
     auto instruction = MxmDequantDomain::Dequant(
         loop_3d(op.getCycle(), op.getRepeatCount(), op.getRepeatInterval(),
             op.getWaveCount().value_or(1),
             op.getWaveInterval().value_or(1),
             op.getGroupCount().value_or(1),
             op.getGroupInterval().value_or(1)),
-        MxmDequantInstruction::Scale(
-            static_cast<float>(op.getScaleAttr().getValueAsDouble())));
+        fu);
     std::string error;
     require_materialized(command::materializeMxmDequantMacroCommand(builder,
         op.getLoc(), as_size(op.getUnitId(), "MXM dequant queue"),

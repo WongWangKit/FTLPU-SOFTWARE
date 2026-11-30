@@ -1001,6 +1001,11 @@ void CModelRuntime::upload_binding(
 void CModelRuntime::upload_binding_impl(
     const BinaryBinding& binding, std::span<const std::uint8_t> data)
 {
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
+        auto physical=binding; physical.layout=BindingLayout::Fp16PairPlanar;
+        upload_binding_impl(physical, rotate_planar_binding_words(binding,data,hardware_.bytes_per_word,false));
+        return;
+    }
     if ((binding.role == "weight" || binding.role == "bias") && binding.rope_rotary_dim
         && binding.rope_rotary_dim < binding.rope_head_dim) {
         auto physical = binding;
@@ -1023,6 +1028,17 @@ void CModelRuntime::upload_binding_impl(
     if (binding.shape.size() == 3)
         columns *= static_cast<std::size_t>(binding.shape[2]);
     const std::size_t row_stride = static_cast<std::size_t>(std::abs(binding.address_stride));
+    if (binding.layout == BindingLayout::PackedE2m1SxmColumns ||
+        binding.layout == BindingLayout::Ue8m0SxmColumns) {
+        const auto image=pack_binding_image(binding,data,hardware_);
+        for (const auto& segment : image.segments)
+            for (std::size_t r=0;r<segment.vector_count;++r)
+                for (std::size_t lane=0;lane<hw::kPhysicalVectorBytes;++lane)
+                    write_binding_sram_byte(system_,binding,static_cast<Hemisphere>(segment.hemisphere),
+                        segment.slice,segment.base_row+r,lane,
+                        image.data[segment.byte_offset+r*hw::kPhysicalVectorBytes+lane]);
+        return;
+    }
     if (binding.layout == BindingLayout::TokenPartitionPlanar
         || binding.layout == BindingLayout::TokenPartitionEastFirstPlanar
         || binding.layout == BindingLayout::ColumnPartitionPlanar) {
@@ -1633,6 +1649,10 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
         }
         return result;
     }
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
+        auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
+        return rotate_planar_binding_words(binding,download_binding(physical),hardware_.bytes_per_word,true);
+    }
     require_matrix_binding(binding);
     const std::size_t rows = static_cast<std::size_t>(binding.shape[0]);
     const std::size_t columns = static_cast<std::size_t>(binding.shape[1]);
@@ -2117,12 +2137,13 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
     const auto packetLaunches = validate_common_transport_packet_links(program);
     const auto pageLoads = build_common_page_load_ranges(program);
     struct Segment {
-        std::size_t queue, address, count, target, pc;
+        std::size_t count, target, pc;
         std::uint16_t stream;
-        std::uint32_t launch;
-        bool assigned{false};
     };
-    std::vector<Segment> segments;
+    // Each physical write must cover a unique part of its logical page image.
+    // Indexed DDR can deliver one contiguous MEM range in several packets.
+    using CommitKey = std::tuple<std::uint32_t, std::size_t, std::size_t>;
+    std::multimap<CommitKey, Segment> remaining;
     for (const auto& queue : program.transport_queues) {
         std::size_t target = 0;
         for (std::size_t pc = 0; pc < queue.commands.size();) {
@@ -2137,9 +2158,14 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
             if (instruction.opcode != MemOpcode::Write)
                 throw std::invalid_argument("common page-in contains a non-write transport packet");
             const auto count = ((header[0] >> 2) & 0xffffU) + 1;
+            // Bits [50,64) encode the signed row stride of a MEM sync packet.
+            if (count > 1 && (header[1] >> 18) != 1)
+                throw std::invalid_argument("common page-in must commit contiguous MEM rows");
             target += count;
-            segments.push_back({queue.index, instruction.address, count, target, pc, static_cast<std::uint16_t>(instruction.stream),
-                packetLaunches.at({queue.index, pc})});
+            const auto launch = packetLaunches.at({queue.index, pc});
+            remaining.emplace(CommitKey{launch, queue.index, instruction.address},
+                Segment{count, target, pc,
+                        static_cast<std::uint16_t>(instruction.stream)});
             pc += InstructionControlUnit::MemIcu::synchronized_packet_word_count;
         }
     }
@@ -2166,18 +2192,20 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
                 const std::array<std::uint32_t, 1> ownerBinding {use.binding_index};
                 storageProof.validate(page.launch_cycle, queue,
                     expected.base_row, expected.vector_count, ownerBinding, use.release_cycle, pageLoads);
-                auto found = std::find_if(segments.begin(), segments.end(), [&](const auto& actual) {
-                    return !actual.assigned && actual.launch == page.launch_event
-                        && actual.queue == queue && actual.address == expected.base_row && actual.count == expected.vector_count;
-                });
-                if (found == segments.end())
-                    throw std::invalid_argument("common page dependency has no matching physical MEM commit packet");
-                found->assigned = true;
+                const std::size_t end = std::size_t(expected.base_row) + expected.vector_count;
+                for (std::size_t address = expected.base_row; address < end;) {
+                    auto found = remaining.find(CommitKey{page.launch_event, queue, address});
+                    if (found == remaining.end() || found->second.count > end - address)
+                        throw std::invalid_argument("common page dependency has no matching physical MEM commit packet");
+                    const auto& packet = found->second;
+                    leaseStreams.push_back(StreamId::from_packed(packet.stream).index());
+                    targets[queue] = std::max(targets[queue], packet.target);
+                    commits[queue] += packet.count;
+                    page.mem_descriptors.emplace_back(queue, packet.pc);
+                    address += packet.count;
+                    remaining.erase(found);
+                }
                 leaseQueues.push_back(queue);
-                leaseStreams.push_back(StreamId::from_packed(found->stream).index());
-                targets[queue] = std::max(targets[queue], found->target);
-                commits[queue] += found->count;
-                page.mem_descriptors.emplace_back(queue, found->pc);
                 page.hemisphere_mask |= static_cast<std::uint16_t>(1U << expected.hemisphere);
             }
         }
@@ -2188,7 +2216,7 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
         page.mem_issue_targets.assign(targets.begin(), targets.end());
         page.mem_commit_targets.assign(commits.begin(), commits.end());
     }
-    if (std::any_of(segments.begin(), segments.end(), [](const auto& s) { return !s.assigned; }))
+    if (!remaining.empty())
         throw std::invalid_argument("common page-in MEM packet has no linked completion instance");
     // Preserve the physical DMA/RX queue order, including same-C all-of pages.
     std::vector<std::set<std::size_t>> predecessors(common_transports_.size());

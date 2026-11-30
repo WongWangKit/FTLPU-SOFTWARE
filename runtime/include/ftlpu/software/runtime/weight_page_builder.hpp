@@ -3,6 +3,7 @@
 #include "ftlpu/software/runtime/model_package.hpp"
 
 #include <cstdint>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -50,6 +51,9 @@ inline StripedWeightPosition striped_weight_position(std::size_t k,
 // The image is transport-neutral: ModelSession moves it only through the C2C
 // DMA path, while offline weight-page construction stores the same image in a
 // model package.
+std::vector<std::uint8_t> rotate_planar_binding_words(const BinaryBinding& binding,
+    std::span<const std::uint8_t> data, std::size_t width, bool inverse);
+
 PackedWeightImage pack_binding_image(
     const BinaryBinding& binding, std::span<const std::uint8_t> logical_data,
     const ExecutableHardwareConfig& hardware);
@@ -62,6 +66,9 @@ std::vector<std::uint8_t> unpack_binding_image(
 // bank. A bank-local PackedWeightImage cannot combine different banks.
 void validate_native_output_pieces(const BinaryBinding& binding,
     const ExecutableHardwareConfig& hardware);
+// Each group preserves logical piece order within its physical MEM bank.
+std::map<std::uint16_t, BinaryBinding> validated_native_output_banks(
+    const BinaryBinding& binding, const ExecutableHardwareConfig& hardware);
 
 // Converts one logical runtime tensor into the target's exact SRAM rows
 // consumed by its executable binding. This is the offline counterpart of a
@@ -76,6 +83,10 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     std::uint32_t page_index,
     std::span<const std::uint8_t> logical_data,
     const ExecutableHardwareConfig& hardware);
+
+// Address of a byte in a 512-byte-stripe catalog of canonical packed pages.
+std::uint64_t indexed_weight_address(std::uint64_t base, std::uint64_t offset,
+    std::uint32_t rows, std::uint32_t row);
 
 struct WeightPageBuildOptions {
     std::uint16_t first_bank{0};

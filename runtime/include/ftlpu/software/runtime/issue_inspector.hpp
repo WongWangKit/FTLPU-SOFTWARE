@@ -46,18 +46,21 @@ LogicalIssueProgram inspect_logical_issues(const BinaryProgram& program,
     std::size_t max_issues = std::numeric_limits<std::size_t>::max());
 
 struct MemIssueRun {
-    std::uint32_t first, last; // Inclusive; every cycle issues exactly once.
+    std::uint32_t first, last; // Inclusive endpoints.
     std::size_t stream;
+    std::optional<std::size_t> map_stream;
+    std::uint32_t stride{1}; // Exact spacing between first and last issue.
 };
 
-// Exact occupancy for queues made solely of absolute-cycle direct MEM macros.
+// Exact occupancy for queues made solely of absolute-cycle MEM macros.
 // Other queue encodings require the ordinary logical inspector.
 std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
     const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left);
 
 struct MxmIssueRun {
-    std::uint32_t first, last; // Inclusive consecutive FU issue cycles.
+    std::uint32_t first, last; // Inclusive FU issue endpoints.
     std::optional<std::size_t> result_stream; // Address induction never changes routing.
+    std::uint32_t stride{1}; // Exact spacing between first and last issue.
 };
 
 // Exact MXM issue occupancy and result routing, without allocating one entry

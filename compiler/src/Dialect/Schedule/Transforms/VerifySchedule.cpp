@@ -195,7 +195,7 @@ private:
                 const int64_t cycle = op.getCycle()
                     + group * op.getGroupInterval().value_or(1)
                     + wave * op.getWaveInterval().value_or(1);
-                if (op.getOpcode() == "read"
+                if (op.getOpcode() == "read" || op.getOpcode() == "gather"
                     || op.getOpcode() == "read_write") {
                     auto result = reserve(operation, base + "read",
                         cycle, op.getRepeatCount(),

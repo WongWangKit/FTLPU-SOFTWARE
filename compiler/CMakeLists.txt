@@ -228,6 +228,11 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/CsaCompressorGraphLowering.inc")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/LayerNormGraphLowering.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/VideoBoundaryLowering.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarFifoTranspose.inc")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/IndexerGraphLowering.inc")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
@@ -289,6 +294,10 @@ add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
+add_executable(ftlpu_link_packed_expert tools/ftlpu_link_packed_expert.cpp)
+target_include_directories(ftlpu_link_packed_expert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ftlpu_link_packed_expert PRIVATE ftlpu_software)
+set_target_properties(ftlpu_link_packed_expert PROPERTIES OUTPUT_NAME "ftlpu-link-packed-expert")
 add_executable(ftlpu_link_attention_ingress tools/ftlpu_link_attention_ingress.cpp)
 target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")

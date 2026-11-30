@@ -14,7 +14,7 @@ from deepseek_v41_qkv_reference import project_bf16_activation, project_grouped_
 from import_hf_decoder_layer import read_bf16, bf16
 
 
-def reference(entry, weights, model_config=None, extra_weights=None, engram=None, owner_inputs=None):
+def reference(entry, weights, model_config=None, extra_weights=None, engram=None, owner_inputs=None, history=None):
     manifest=json.loads((weights/'provenance.json').read_text())
     tensors={key:(weights,item) for key,item in manifest['tensors'].items()}
     for prefix,folder in (extra_weights or {}).items():
@@ -35,9 +35,10 @@ def reference(entry, weights, model_config=None, extra_weights=None, engram=None
             return project_bf16_activation(x, w, scale)
         return project_grouped_bf16_activation(x, w, scale, groups)
 
+    tokens = json.loads((entry/'summary.json').read_text())['tokens']
     x = (np.load(engram/'expected.npy', allow_pickle=False) if engram is not None
-         else read_bf16(entry/'x.bin',(32,4,5120)))
-    incoming = read_bf16(entry/'incoming_pre.bin',(32,4))
+         else read_bf16(entry/'x.bin',(tokens,4,5120)))
+    incoming = read_bf16(entry/'incoming_pre.bin',(tokens,4))
     pre, post, comb, _ = mixes(x, *(weight('hc_attn_'+r) for r in ('fn','scale','base')))
     normalized = norm(collapse(x,incoming),weight('attn_norm'),1e-20)
     config_path=model_config or entry.parent/'deepseek_v41_flash_assessment/official_config.json'
@@ -47,27 +48,41 @@ def reference(entry, weights, model_config=None, extra_weights=None, engram=None
     yarn = config['rope_scaling']
     rope = dict(theta=config['compress_rope_theta'], original=yarn['original_max_position_embeddings'],
                 factor=yarn['factor'], beta_fast=yarn['beta_fast'], beta_slow=yarn['beta_slow'])
-    positions = np.arange(32)
+    position = json.loads((history[0]/'summary.json').read_text())['tokens'] if history else 0
+    positions = position + np.arange(tokens)
     qr = norm(linear(normalized,'wq_a'),weight('attn_q_norm'),1e-20)
-    query = rotary(linear(qr,'wq_b').reshape(32,64,512),positions,**rope)
+    query = rotary(linear(qr,'wq_b').reshape(tokens,64,512),positions,**rope)
     window = rotary(norm(linear(normalized,'wkv'),weight('attn_kv_norm'),1e-20),positions,**rope)
     if owner_inputs is not None:
         # The reuse layer consumes the owner's published state. Its reference
         # reads the independent owner golden, never the device context.
         global_kv = np.load(owner_inputs[0]/'global_kv.expected.npy',allow_pickle=False)
+        if history:
+            global_kv = np.concatenate((np.load(history[2]/'global_kv.expected.npy'), global_kv))
     elif ratio==1:
         latent=norm(bf16(normalized@weight('comp_wkv').T),weight('comp_norm'),config['rms_norm_eps'])
     else:
         latent=compress(normalized, *(weight('comp_'+r) for r in ('wkv','wgate','norm')))['latent']
     if owner_inputs is None:
         global_kv = rotary(latent,positions[::ratio],**rope)
-    # Every visible compressed row fits official K512 for a cold 32-token prompt.
+    # Below K512 every visible compressed row is selected in causal row order.
     rows=len(global_kv)
-    indices = np.broadcast_to(32+np.arange(rows),(32,rows)).copy()
+    window_rows = window
+    capacity = config['sliding_window'] if 'sliding_window' in config else config['window_size']
+    if history:
+        assert position + tokens <= capacity and rows <= config['index_topk']
+        old_x = read_bf16(history[0]/'x.bin', (position,4,5120))
+        old_pre = read_bf16(history[0]/'incoming_pre.bin', (position,4))
+        old_norm = norm(collapse(old_x,old_pre),weight('attn_norm'),1e-20)
+        old_window = rotary(norm(linear(old_norm,'wkv'),weight('attn_kv_norm'),1e-20),np.arange(position),**rope)
+        window_rows = np.zeros((capacity,window.shape[-1]), dtype='f4')
+        window_rows[:position] = old_window
+        window_rows[position:position+tokens] = window
+    indices = np.broadcast_to(len(window_rows)+np.arange(rows),(tokens,rows)).copy()
     indices[np.arange(rows)[None,:] >= ((positions+1)//ratio)[:,None]] = -1
-    context = bf16(sparse_reference(query,np.concatenate([window,global_kv]),
-                   np.concatenate([window_indices(32),indices],axis=1),weight('attn_attn_sink')).astype('f4'))
-    rotated = inverse_rotary(context,positions,**rope).reshape(32,32768)
+    context = bf16(sparse_reference(query,np.concatenate([window_rows,global_kv]),
+                   np.concatenate([window_indices(tokens,position,capacity),indices],axis=1),weight('attn_attn_sink')).astype('f4'))
+    rotated = inverse_rotary(context,positions,**rope).reshape(tokens,32768)
     residual = expand(linear(linear(rotated,'wo_a',8),'wo_b'),x,post,comb)
     final = norm(collapse(residual,pre),weight('ffn_norm'),1e-20)
     fpre,fpost,fcomb,_ = mixes(residual,*(weight('hc_ffn_'+r) for r in ('fn','scale','base')))
@@ -79,10 +94,13 @@ def reference(entry, weights, model_config=None, extra_weights=None, engram=None
                 index_key=index_key, global_kv=global_kv, window_kv=window, indices=indices, normalized=normalized)
 
 
-def accept(root, entry, weights, model_config=None, extra_weights=None, engram=None, owner_inputs=None):
-    expected = reference(entry,weights,model_config,extra_weights,engram,owner_inputs)
+def accept(root, entry, weights, model_config=None, extra_weights=None, engram=None, owner_inputs=None, history=None):
+    expected = reference(entry,weights,model_config,extra_weights,engram,owner_inputs,history)
+    tokens = len(expected['normalized'])
     indices = expected['indices']
     stages = ('norm','qkv','core','tail') if owner_inputs is not None else ('norm','global','indexer','qkv','core','tail')
+    if owner_inputs is not None and owner_inputs[1]==root/'indexer':
+        stages=('norm','indexer','qkv','core','tail')
     folders = dict(entry=entry, **{s:root/s for s in stages})
     if engram is not None:
         folders = {'engram':engram, **folders}
@@ -103,20 +121,31 @@ def accept(root, entry, weights, model_config=None, extra_weights=None, engram=N
         assert indexer.get('key_input_sha256',indexer.get('compressor_input_sha256')) == sha(global_run/'actual.latent.npy')
     else:
         core=summaries['core']
-        assert core['global_kv_owner']==core['index_owner']==2 and core['layer']==3
-        for file in (global_run/'actual.global_kv.npy',index_run/'actual.indices.npy',root/'qkv/actual.q.npy',root/'qkv/actual.window_kv.npy'):
+        config=json.loads(model_config.read_text())['text_config']
+        consumer=summaries['entry']['layer']
+        assert core['layer']==consumer
+        for field,owners in [('global_kv_owner','kv_source_layer_ids'),('index_owner','index_source_layer_ids')]:
+            assert core[field]==max(i for i in config[owners] if i<=consumer)
+        assert core['global_kv_owner']<consumer
+        if core['index_owner']==consumer:
+            assert sha(index_run/'x.bin')==sha(root/'qkv/x.bin')
+            assert summaries['indexer']['key_owner']==core['global_kv_owner']
+            assert summaries['indexer']['key_input_sha256']==sha(Path(summaries['indexer']['key_source']))
+        global_file = 'actual.cache.npy' if history else 'actual.global_kv.npy'
+        window_file = 'actual.window_cache.npy' if history else 'actual.window_kv.npy'
+        for file in (global_run/global_file,index_run/'actual.indices.npy',root/'qkv/actual.q.npy',root/'qkv'/window_file):
             assert any(Path(path).resolve()==file.resolve() and value==sha(file)
                        for path,value in core['device_fixture_sha256'].items()),file
     assert summaries['tail']['context_sha256'] == sha(root/'core/actual.context.npy')
     np.testing.assert_array_equal(read_bf16(root/'qkv/x.bin',expected['normalized'].shape),
                                   np.load(root/'norm/actual.normalized.npy'))
-    np.testing.assert_array_equal(np.load(root/'residual.npy'),read_bf16(entry/'x.bin',(32,4,5120)))
+    np.testing.assert_array_equal(np.load(root/'residual.npy'),read_bf16(entry/'x.bin',(tokens,4,5120)))
     np.testing.assert_array_equal(np.load(index_run/'actual.indices.npy'),indices)
     metrics = {}
     for name in ('moe_input','attention_residual','ffn_pre','ffn_post','ffn_comb'):
         gold = expected[name]
         i = list(summaries['tail']['outputs']).index(name)
-        observed = read_bf16(root/'tail'/f'actual.{i}.bin',(gold.size//32,32)).T.reshape(gold.shape)
+        observed = read_bf16(root/'tail'/f'actual.{i}.bin',(gold.size//tokens,tokens)).T.reshape(gold.shape)
         metrics[name] = metric(observed,gold)
     metrics['window_kv'] = metric(np.load(root/'qkv/actual.window_kv.npy'),expected['window_kv'])
     count=len(expected['global_kv'])
@@ -141,9 +170,9 @@ def accept(root, entry, weights, model_config=None, extra_weights=None, engram=N
             end = offset+summaries[stage]['timing']['trace_end_exclusive']
             intervals[stage] = [offset,end]
             offset = end
-    report = dict(status='passed',scope='Sequential raw-macro programs with external file handoffs, cold seq32',
+    report = dict(status='passed',raw_macro=True,scope='Sequential raw-macro programs with external file handoffs, '+('single-request decode after prefill' if history else 'cold seq32'),
                   input='Four BF16 residual streams and incoming_pre from the recorded entry fixture',layer=summaries['entry']['layer'],
-                  output_shape=[32,5120],stage_bounds='half-open cycles, traces placed in execution order',
+                  batch=1, sequence=tokens, output_shape=[tokens,5120],stage_bounds='half-open cycles, traces placed in execution order',
                   attention_kv_selection=core_mode,
                   indexer_scope='Independent score, index and persistent key diagnostics are included in the Indexer stage',
                   timing_scope='Includes stage ingress and diagnostic readbacks. Host address planning and file IO are outside the simulated cycles.',
@@ -152,8 +181,35 @@ def accept(root, entry, weights, model_config=None, extra_weights=None, engram=N
                   timings={s:r['timing'] for s,r in summaries.items()},
                   icu={s:str(d/'runtime_icu_programs') for s,d in folders.items()})
     if owner_inputs is not None:
-        report['indexer_scope']='L2 publishes KV and indices, checked by file digest. L3 timing includes only its consumer stages.'
+        core=summaries['core']
+        report['indexer_scope']=(f"L{core['global_kv_owner']} publishes KV and L{core['index_owner']} publishes indices. "
+            f"Checked the producer files and all selected rows. L{core['layer']} timing includes its consumer stages only.")
         report['owner_sources']=[str(f) for f in owner_inputs]
+    if history:
+        pos = summaries['core']['position']
+        assert pos == summaries['tail']['position'] == summaries['qkv']['position']
+        def same_state(actual, expected):
+            assert actual.dtype == expected.dtype == np.float32
+            np.testing.assert_array_equal(actual.view('u4'),expected.view('u4'))
+        window_cache = np.load(root/'qkv/actual.window_cache.npy')
+        same_state(window_cache[:pos],np.load(history[1]/'actual.window_kv.npy'))
+        same_state(window_cache[pos:pos+tokens],np.load(root/'qkv/actual.window_kv.npy'))
+        old_global = np.load(history[2]/'actual.cache.npy')
+        new_global = np.load(global_run/'actual.cache.npy')
+        same_state(new_global[:pos],old_global[:pos])
+        same_state(new_global[pos+tokens:],old_global[pos+tokens:])
+        same_state(new_global[pos:pos+tokens],np.load(global_run/'actual.global_kv.npy'))
+        same_state(np.load(index_run/'actual.k.npy')[:pos],np.load(history[3]/'actual.k.npy'))
+        assert summaries['qkv']['cache_update']['history_and_guard_bits_exact']
+        report.update(position=pos, history=[str(d) for d in history], unchanged_cache_rows_bit_exact=True,
+                      local_window_rows=pos+tokens, global_rows=count,
+                      requested_kv_rows=summaries['core']['address_check']['requested_rows'],
+                      command=['python','compiler/tests/deepseek_v41_layer2_chain_test.py',
+                               '--layer',str(summaries['entry']['layer']),'--decode-after-prefill'],
+                      owner_step_input='New seeded normalized BF16 token appended to the accepted L20 prefix',
+                      global_fp4_comparison=summaries['core']['global_fp4_difference'],
+                      owner_kv_fp4_comparison=json.loads((global_run/'summary.json').read_text())['bf16_vs_official_fp4_cache'],
+                      owner_indexer_fp4_comparison=json.loads((index_run/'summary.json').read_text())['fp4_comparison'])
     if engram is not None:
         report['input'] = 'Engram token fixture and four BF16 residual streams, with recorded incoming_pre for attention mHC'
         report['engram_handoff'] = 'Actual BF16 Engram residual verified bit-for-bit at mHC input; end-to-end metrics start from the independent Engram reference.'

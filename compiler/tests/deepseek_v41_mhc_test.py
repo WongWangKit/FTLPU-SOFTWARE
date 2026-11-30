@@ -84,6 +84,7 @@ def main():
     p.add_argument('--stage',choices=('all','entry','mixes','pre','post'),default='all',
                    help='entry computes mixes and collapses four input streams; no sublayer or post expansion')
     p.add_argument('--fixture',choices=('unequal-streams','layer0-entry'),default='unequal-streams')
+    p.add_argument('--seed',type=int,default=411120,help='Seed for independent logical residual and incoming mix fixtures')
     p.add_argument('--weight-branch',choices=('attn','ffn'),help='Select mHC parameters from a full-layer weight manifest')
     p.add_argument('--residual',type=Path,help='Logical BF16-valued [tokens,4,hidden] input (.npy)')
     p.add_argument('--incoming-pre',type=Path,help='Paired BF16 pre_mix [tokens,4] from the residual producer')
@@ -112,7 +113,7 @@ def main():
         if hashlib.sha256(raw).hexdigest()!=entry['original_sha256']:raise ValueError('original weight checksum')
         original[role]=np.frombuffer(raw,dtype='<f4').reshape(entry['shape'])
     for collection in (params,original):collection['fn']=collection['fn'].reshape(24,4,5120)[:,:,:a.hidden].reshape(24,4*a.hidden)
-    rng=np.random.default_rng(411120)
+    rng=np.random.default_rng(a.seed)
     x=bf16(rng.normal(size=(a.tokens,4,a.hidden)).astype('f4')*np.array([.7,1.,1.3,1.6],dtype='f4')[None,:,None])
     y=bf16(rng.normal(size=(a.tokens,a.hidden)).astype('f4')*.25)
     incoming=rng.uniform(.1,1.,size=(a.tokens,4)).astype('f4');incoming=bf16(incoming/incoming.sum(axis=-1,keepdims=True))
@@ -167,7 +168,7 @@ def main():
     for i in indices:np.save(out/(names[i]+'.expected.npy'),all_gold[i])
     record=dict(status='preparing',scope='independent mHC '+a.stage,model='DeepSeek-V4.1-Flash-1017',
         revision=REVISION,layer=manifest['layer'],branch=branch,tokens=a.tokens,streams=4,hidden=a.hidden,
-        real_full_shape=a.hidden==5120,raw_macro=True,persistent_state=None,fixture=a.fixture,
+        real_full_shape=a.hidden==5120,raw_macro=True,persistent_state=None,fixture=a.fixture,seed=a.seed,
         projection_mapping='BF16 MXM W*X^T, K partitioned across hemispheres; bounded continuous K32 domains retain FP32 ACC, FP32 partial-page sums and normalization before BF16 output',
         external_memory=json.loads(config_bytes)['external_memory'],
         timing_scope='Data ingress + simulated execution; diagnostic readback separate; instruction-image DMA loading is not timed by ModelSession.',

@@ -1,0 +1,69 @@
+{
+  "period_cycles": 199783,
+  "active": {
+    "MXM.E0.Compute": 252,
+    "MXM.E1.Compute": 168,
+    "MXM.W0.Compute": 252,
+    "MXM.W1.Compute": 168,
+    "VXM.C0": 4185,
+    "VXM.C1": 6235,
+    "VXM.C2": 91,
+    "VXM.C3": 6,
+    "VXM.C4": 6,
+    "VXM.C5": 0,
+    "VXM.C6": 0,
+    "VXM.C7": 0
+  },
+  "vxm_issue_runs": {
+    "VXM.C0": {
+      "count": 48,
+      "longest_cycles": 320,
+      "longest_internal_gap_cycles": 10859
+    },
+    "VXM.C1": {
+      "count": 35,
+      "longest_cycles": 320,
+      "longest_internal_gap_cycles": 1479
+    },
+    "VXM.C2": {
+      "count": 14,
+      "longest_cycles": 12,
+      "longest_internal_gap_cycles": 1479
+    },
+    "VXM.C3": {
+      "count": 6,
+      "longest_cycles": 1,
+      "longest_internal_gap_cycles": 112
+    },
+    "VXM.C4": {
+      "count": 6,
+      "longest_cycles": 1,
+      "longest_internal_gap_cycles": 112
+    }
+  },
+  "compute_window": {
+    "cycles": 195784,
+    "invocation_cycles": 195784,
+    "idle_page_wait_cycles": 0,
+    "outside_invocation_cycles": 3999,
+    "mxm": 0.0010726106321251993,
+    "vxm": 0.006718501001103256
+  },
+  "all_mxms_compute_cycles": 144,
+  "mxm": 0.0010511404874288604,
+  "vxm": 0.006584018660246368,
+  "source": "runtime.pipeline.csv",
+  "window": "first_input_to_output_ready",
+  "mxms_per_hemisphere": 2,
+  "mxm_count": 4,
+  "vxm_control_slots": 8,
+  "macs_per_mxm_cycle": 102400,
+  "logical_macs_by_op": {
+    "decoder.proj_out": 75497472
+  },
+  "logical_macs": 75497472,
+  "available_peak_macs": 81831116800,
+  "issued_peak_macs": 86016000,
+  "mxm_useful_fraction_when_issued": 0.8777142857142857,
+  "mxm_useful_mac_utilization": 0.0009226010221089882
+}

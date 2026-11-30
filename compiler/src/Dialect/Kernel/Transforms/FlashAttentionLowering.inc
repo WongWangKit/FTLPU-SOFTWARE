@@ -147,14 +147,21 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     // scale/add pairs have two crossings and preserve this alignment.
     // Keep the decision per group pair so shared V tiles have one physical
     // orientation across all query blocks, including causal prefix blocks.
-    const bool reverseInitialPv=pair+1<groups && kt>tile && (!causal || position+qt>tile);
-    for(I qr=0;qr<queryRows;qr+=tile) {
+    // When the last KV group has no partner, put two disjoint head tiles
+    // for the same token on its two hemispheres. They share the causal
+    // cutoff and KV data, while Q, head sinks and outputs stay independent.
+    const bool pairHeads=pair+1==groups && group%(2*tile)==0;
+    const bool reverseInitialPv=(pair+1<groups || pairHeads) && kt>tile && (!causal || position+qt>tile);
+    for(I qr=0;qr<queryRows;qr+=pairHeads?2*tile:tile) {
       const I live=std::min<I>(tile,queryRows-qr);
+      const auto queryRow=[&](I side,I r) {
+        return qr+(pairHeads?side*tile:0)+std::min(r,live-1);
+      };
       V qi;
       for(I side=0;side<2;++side) {
         const I g=std::min<I>(pair+side,groups-1), b=g/kh, h=g%kh;
         for(I r=0;r<tile;++r) {
-          const I x=qr+std::min(r,live-1);
+          const I x=queryRow(side,r);
           for(I d=0;d<kd;++d) qi.push_back(((b*qt+x/group)*qh+h*group+x%group)*kd+d);
         }
       }
@@ -169,7 +176,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         for(I side=0;side<2;++side) {
           const I h=std::min<I>(pair+side,groups-1)%kh;
           for(I r=0;r<tile;++r)
-            values.push_back(sinks.asArrayRef()[h*group+(qr+std::min(r,live-1))%group]);
+            values.push_back(sinks.asArrayRef()[h*group+queryRow(side,r)%group]);
         }
         sink=deltaConstant({1,2*tile},values);
       }
@@ -207,7 +214,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         V timeOrder;
         for(I t=0;t<keys;++t)for(I side=0;side<2;++side)for(I r=0;r<tile;++r) {
           timeOrder.push_back((side*tile+t)*tile+r);
-          const I queryToken=(qr+std::min(r,live-1))/group;
+          const I queryToken=queryRow(side,r)/group;
           mask.push_back(!causal || first+t<=position+queryToken?0.f:-1.e30f);
         }
         auto score=flashTimeOp(prefix+".scale",view(dots,timeOrder,{keys,2*tile}),"multiply","bf16",nullptr,scale);
@@ -286,8 +293,9 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
       // directly. This also applies when a single KV tile supplied U.
       auto result=flashBinary(prefix+".normalize",numerator,flashRowCoefficients(prefix+".inverse_rows",inverse,live,tile),"multiply","bf16",true);
       nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
-      for(I side=0;side<2 && pair+side<groups;++side)
-        grouped[pair+side].push_back(sliceRows(result,side*live,live));
+      const I liveSides=pairHeads?2:std::min<I>(2,groups-pair);
+      for(I side=0;side<liveSides;++side)
+        grouped[pair+(pairHeads?0:side)].push_back(sliceRows(result,side*live,live));
     }
   }
   std::vector<Tensor> matrices;for(auto &parts:grouped)matrices.push_back(concat(parts));

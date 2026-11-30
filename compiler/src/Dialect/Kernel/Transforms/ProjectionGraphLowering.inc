@@ -163,6 +163,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       || (fp8 && (m % tile || n % (2 * tile))))
     throw std::runtime_error("shared projection requires supported aligned dimensions");
   const auto paging = fc::target::GraphWeightPaging::resolve(target, policies);
+  const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+  if (blockScales && blockScales.size() != ((n+tile-1)/tile) * (k/tile))
+    throw std::runtime_error("projection block scale shape mismatch");
   // Use the same slot capacity even when prefetch overlap is disabled: the
   // storage ABI and the native page traversal remain identical in both modes.
   const I columnsPerItem = target.memory().hemispheres * tile;
@@ -174,34 +177,121 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   const fc::target::weight_pages::ItemLayout layout{(k / tile) * (tile / stripes)};
   const I columnsPerPage = columnsPerItem *
       fc::target::weight_pages::itemsPerGroup(geometry, layout);
-  if (!columnsPerPage && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
+  const I storageTiles=paging.rows/(tile/stripes);
+  const I localUnits=blockScales ? std::min<I>({I(target.throughput().mxms_per_hemisphere),
+      (n+columnsPerItem-1)/columnsPerItem,storageTiles}) : 1;
+  const I slotKTiles=localUnits ? storageTiles/localUnits : 0;
+  const auto &throughput=target.throughput();
+  const bool pairColumns=paging.overlap && target.supports_mxm_weight_activation_overlap() &&
+      localUnits>1 && localUnits<=stripes &&
+      localUnits<=throughput.mxm_prefill_weight_streams &&
+      throughput.mxm_prefill_weight_streams<throughput.mxm_int8_load_streams_per_cycle &&
+      columnsPerPage<localUnits*columnsPerItem;
+  // Fit an entire token burst in the activation bank as well as one
+  // output group per local MXM in the weight slot. Otherwise a long burst
+  // is split into rows and the same weights are fetched for each row tile.
+  const I burstRows=std::min(m,tile);
+  const bool longBurst=pairColumns && burstRows*localUnits>=tile;
+  const bool useLongBands=allowPageFirst && longBurst;
+  const I activationKTiles=std::max<I>(1,target.memory().words_per_bank/burstRows);
+  const I groupKTiles=useLongBands ? std::min(slotKTiles,activationKTiles) : slotKTiles;
+  const I groupK=groupKTiles*tile;
+  const bool splitForWave=pairColumns && (!longBurst || useLongBands) && groupK>0 && groupK<k;
+  if ((!columnsPerPage || splitForWave) && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
       output.dtype=="f32" && weight.external() && !quantizeActivation) {
-    const I groupK=(paging.rows/(tile/stripes))*tile;
     if (groupK<=0) throw std::runtime_error("one MXM K tile exceeds weight page capacity");
+    // A valid full-K page is the fallback when other live graph values
+    // prevent the FP32 band partials from being allocated.
+    if (useLongBands && columnsPerPage) usedLongProjectionBands=true;
+    strategySelections.push_back(J{{"node",name},{"selected","projection_k_pages"},
+                                   {"reduction_page_width",groupK}});
+    // Finish all reduction pages of a column band before opening the
+    // next one. Only this band's full-precision partials need be live.
+    // Across several row bursts, partial results from every burst remain
+    // live until the next K page. Bound the column width by those rows too.
+    const I weightGroups=storageTiles/groupKTiles;
+    const I resultGroups=std::max<I>(localUnits,target.memory().words_per_bank/m);
+    const I band=useLongBands ?
+        (std::min(weightGroups,resultGroups)/localUnits)*localUnits*columnsPerItem : n;
     // Keep full-precision page partials. Narrow only after all K groups
     // have been reduced and the caller has applied its bias.
-    Tensor sum;
-    for (I first=0;first<k;first+=groupK) {
-      const I count=std::min(groupK,k-first);
-      const auto label=name+".kpage"+std::to_string(first);
-      auto partial=lowerProjection(label,sliceColumns(input,first,count),
-                                   sliceRows(weight,first,count),output,attributes);
-      if (!first) {sum=partial; continue;}
-      std::vector<Tensor> cols;
-      for (I col=0;col<n;col+=tile) {
-        const I width=std::min(tile,n-col);
-        cols.push_back(mhcAlu(label+".sum"+std::to_string(col),sliceColumns(sum,col,width),
-                              sliceColumns(partial,col,width),"add"));
+    std::vector<Tensor> bands;
+    for (I column=0;column<n;column+=band) {
+      const I width=std::min(band,n-column);
+      const auto bandName=band<n ? name+".columns"+std::to_string(column) : name;
+      const I pair=2*tile;
+      // The second mirrored FP32 head reads byte streams 16..23.
+      const bool bilateral=pageSumPlacement!=PageSumPlacement::Independent && useLongBands && m<=tile && tile==target.memory().bytes_per_word &&
+          target.memory().hemispheres==2 && target.streams().streams_per_direction>=24 && width>=pair;
+      const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
+      const I storedWidth=bilateral ? paired : width;
+      std::optional<Tensor> slicedWeight;
+      if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
+      const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
+      Tensor bandOutput=output;
+      bandOutput.shape={m,storedWidth};
+      // An eight-stage VXM drains into the opposite MEM hemisphere. Pack
+      // each W8 page (and its scales) in the incoming sum's physical order.
+      // Select the first order so the final sum has the ordinary output ABI.
+      bool reversed=((k+groupK-1)/groupK-1)%2!=0;
+      Tensor sum;
+      for (I first=0;first<k;first+=groupK) {
+        const I count=std::min(groupK,k-first);
+        const auto label=bandName+".kpage"+std::to_string(first);
+        mlir::NamedAttrList pageAttrs(attributes);
+        if (bilateral && storedWidth-width>=tile) {
+          pageAttrs.set("graph_band_live_columns",mlir::IntegerAttr::get(
+              mlir::IntegerType::get(&context,64),width));
+          pageAttrs.set("graph_pair_order_reversed",mlir::BoolAttr::get(&context,reversed));
+        }
+        if(blockScales) {
+          llvm::SmallVector<float> page;
+          for(I col=0;col<storedWidth;col+=tile) {
+            const I original=column+(reversed && col<paired ? ((col/tile)^1)*tile : col);
+            if (original>=column+width) {page.append(count/tile,1.f);continue;}
+            const auto part=blockScales.asArrayRef().slice((original/tile)*(k/tile)+first/tile,count/tile);
+            page.append(part.begin(),part.end());
+          }
+          pageAttrs.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,page));
+        }
+        auto pageWeight=sliceRows(bandWeight,first,count);
+        if (paired && reversed) {
+          V order; order.reserve(pageWeight.size());
+          for (I row=0;row<count;++row) for (I col=0;col<storedWidth;++col)
+            order.push_back(row*storedWidth+((col/tile)^1)*tile+col%tile);
+          pageWeight=view(pageWeight,order,pageWeight.shape);
+        }
+        auto partial=lowerProjection(label,sliceColumns(input,first,count),
+                                     pageWeight,bandOutput,pageAttrs.getDictionary(&context));
+        if (!first) {sum=partial; continue;}
+        std::vector<Tensor> cols;
+        if (paired) {
+          Node merge;
+          merge.name=label+".paired_sum";
+          merge.pairedPageSum=true;
+          if (storedWidth-width>=tile) merge.inactiveSumSide=reversed?0:1;
+          merge.inputs={std::move(sum),std::move(partial)};
+          const I chunk=pageSumPlacement==PageSumPlacement::ColumnPairs ? pair : paired;
+          for (I c=0;c<paired;c+=chunk)
+            merge.outputs.push_back(this->output(nodes.size(),c/chunk,{m,chunk},"f32"));
+          cols=merge.outputs;
+          nodes.push_back(std::move(merge));
+          reversed=!reversed;
+        }
+        for (I col=paired;col<width;col+=tile) {
+          const I live=std::min(tile,width-col);
+          cols.push_back(mhcAlu(label+".sum"+std::to_string(col),sliceColumns(sum,col,live),
+                                sliceColumns(partial,col,live),"add"));
+          nodes.back().projectionPageSum=true;
+        }
+        sum=cols.size()==1?std::move(cols.front()):concat(cols,1);
       }
-      sum=concat(cols,1);
+      bands.push_back(storedWidth==width?std::move(sum):sliceColumns(sum,0,width));
     }
-    return sum;
+    return bands.size()==1 ? bands.front() : concat(bands,1);
   }
   if (!columnsPerPage)
     throw std::runtime_error("one projection reduction item exceeds weight page capacity");
-  const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
-  if (blockScales && blockScales.size() != (n / tile) * (k / tile))
-    throw std::runtime_error("projection block scale shape mismatch");
   auto resident = quantizeActivation && input.external() ? join(input, name + ".input") : input;
   // Preserve the existing INT8 multi-token-tile schedule and weight reuse.
   // FP8's currently validated native ingress uses one M32 tile.
@@ -291,10 +381,23 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       config.set("m", b.getI64IntegerAttr(rowCount));
       config.set("n", b.getI64IntegerAttr(width));
       config.set("k", b.getI64IntegerAttr(k));
+      // Only the cropped planar result escapes this page. A wholly padded
+      // hemisphere tile has neither a producer requirement nor a consumer.
+      if (blockScales && !partitionHeads && !decodeHeads && n-column<=width-tile)
+        config.set("graph_live_output_columns", b.getI64IntegerAttr(n-column));
+      if (auto live=attributes.getAs<mlir::IntegerAttr>("graph_band_live_columns")) {
+        // Paging uses the logical prefix before the optional E/W exchange.
+        config.erase("graph_band_live_columns");
+        config.set("graph_live_output_columns",b.getI64IntegerAttr(std::min(width,live.getInt()-column)));
+      }
       if (blockScales) {
         llvm::SmallVector<float> pageScales;
         for (I block = 0; block < width / tile; ++block) {
           const I original = (column + logicalColumn(block * tile)) / tile;
+          if (original >= (n+tile-1)/tile) {
+            pageScales.append(k/tile,1.f);
+            continue;
+          }
           const auto source = blockScales.asArrayRef().slice(original * (k / tile), k / tile);
           pageScales.append(source.begin(), source.end());
         }

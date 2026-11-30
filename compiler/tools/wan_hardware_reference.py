@@ -104,5 +104,8 @@ def probabilities(scores, scale, word):
     half_exp = lookup((z - z.max(axis=-1, keepdims=True)) * np.float32(.5), "exp")
     exp = half_exp * half_exp
     total = channel_sum(exp, word)
-    seed = lookup(total, "reciprocal")
+    lut_scale = np.float32(1)
+    while scores.shape[-1]*float(lut_scale)>16384:
+        lut_scale *= np.float32(.5)
+    seed = lookup(total*lut_scale, "reciprocal")*lut_scale
     return exp * (seed * (np.float32(2) - total*seed))

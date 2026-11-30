@@ -497,9 +497,21 @@ void verify_c2c_weight_page_residency(C2cDmaSystem &system,
   for (std::size_t segmentIndex = 0; segmentIndex < page.segments.size();
        ++segmentIndex) {
     const C2cWeightSegment &segment = page.segments[segmentIndex];
+    std::uint64_t source=segment.ddr4_address;
+    if(segment.row_index.row_limit) {
+      const auto addr=segment.row_index.address;
+      const auto vec=system.ddr4().read_vector(addr-addr%hw::kPhysicalVectorBytes);
+      std::uint32_t id=0;
+      for(unsigned p=0;p<4;++p) {
+        const auto lane=addr%hw::kPhysicalVectorBytes+p;
+        id|=std::uint32_t(vec.payload[lane/hw::kLanesPerTile][lane%hw::kLanesPerTile])<<(8*p);
+      }
+      if(id>=segment.row_index.row_limit)throw std::out_of_range("diagnostic indexed weight source");
+      source+=std::uint64_t(id)*512;
+    }
     for (std::uint32_t row = 0; row < segment.vector_count; ++row) {
       const C2cVector expected = system.ddr4().read_vector(
-          segment.ddr4_address +
+          source +
           static_cast<std::uint64_t>(row) * hw::kPhysicalVectorBytes);
       for (std::size_t tile = 0; tile < hw::kTileRows; ++tile)
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -681,6 +693,37 @@ bool linked_queue_done(InstructionControlUnit &icu,
     return icu.routing_iq().done();
   }
   throw std::logic_error("unknown linked ICU queue kind");
+}
+
+class IndexedReadTrace {
+public:
+  explicit IndexedReadTrace(C2cDmaSystem* system) : system_(system) { enable(true); }
+  ~IndexedReadTrace() { enable(false); }
+  IndexedReadTrace(const IndexedReadTrace&) = delete;
+  IndexedReadTrace& operator=(const IndexedReadTrace&) = delete;
+private:
+  void enable(bool active) {
+    if (system_) for (auto side : {Hemisphere::East, Hemisphere::West})
+      system_->dma(side).enable_cycle_trace(active);
+  }
+  C2cDmaSystem* system_;
+};
+
+void record_indexed_reads(CModelRuntime& runtime, C2cDmaSystem& system,
+                          std::size_t cycle, const char* readResource) {
+  for (auto side : {Hemisphere::East, Hemisphere::West}) {
+    for (const auto& event : system.dma(side).last_cycle_trace()) {
+      if (!event.instruction.row_index.row_limit) continue;
+      const std::string_view stage(event.stage);
+      const bool resolved = stage == "row_index_resolved";
+      if (!resolved && stage != "ddr_read_request") continue;
+      std::string detail = "index_ddr=" + std::to_string(event.instruction.row_index.address)
+          + " address=" + std::to_string(event.address);
+      if (resolved) detail += " row=" + std::to_string(event.tag);
+      runtime.record_execution_trace_interval(cycle, cycle + 1,
+          resolved ? "C2C.IndexResolved" : readResource, detail);
+    }
+  }
 }
 
 bool linked_program_done(C2cDmaSystem &system,
@@ -876,6 +919,15 @@ void ModelSession::upload_binding_through_c2c(
     executable_ddr4_address_ += bytes;
   }
 
+  if (!c2c_system_->can_load_program()) {
+    const auto& loader=c2c_system_->program_loader();
+    throw std::logic_error("input C2C program cannot start: binding="+std::to_string(binding.index)
+        +" cycle="+std::to_string(c2c_system_->cycle())+" loader_busy="+std::to_string(loader.busy())
+        +" started="+std::to_string(loader.started())+" kernel_done="+std::to_string(loader.kernel_done())
+        +" queues_done="+std::to_string(c2c_system_->chip().icu().program_queues_done())
+        +" fu_drained="+std::to_string(c2c_system_->chip().program_resources_drained())
+        +" ddr_drained="+std::to_string(c2c_system_->ddr4().drained()));
+  }
   c2c_system_->clear_completed_program();
   weight_pager_->enqueue(page);
   pre_execution_icu_programs_.push_back(
@@ -912,17 +964,35 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
         "LPU output cannot bypass C2C in this ModelSession");
   if (std::any_of(binding.pieces.begin(), binding.pieces.end(),
           [&](const auto& piece) { return piece.bank != binding.bank; })) {
-    // Each child already has its compiler-selected physical bank/address.
-    // Read those homes through ordinary C2C transfers, then concatenate bytes
-    // on the host; no on-chip archive copy or model arithmetic is involved.
     if (compilerProgram != nullptr)
       throw std::logic_error("mixed-bank pieces are diagnostic outputs, not persistent state");
-    validate_native_output_pieces(binding, hardware);
-    std::vector<std::uint8_t> result;
-    result.reserve(binding.byte_size);
-    for (const auto& piece : binding.pieces) {
-      auto data = download_binding_through_c2c(piece, hardware);
-      result.insert(result.end(), data.begin(), data.end());
+    const auto groups = validated_native_output_banks(binding, hardware);
+    const auto striped = BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16;
+    if (binding.layout == striped || std::any_of(binding.pieces.begin(), binding.pieces.end(),
+            [striped](const auto& piece) { return piece.layout == striped; })) {
+      // These pieces derive the bank for each row from their own base address.
+      std::vector<std::uint8_t> result;
+      result.reserve(binding.byte_size);
+      for (const auto& piece : binding.pieces) {
+        auto data = download_binding_through_c2c(piece, hardware);
+        result.insert(result.end(), data.begin(), data.end());
+      }
+      return result;
+    }
+    // Consecutive physical rows from different logical pieces can share a DMA
+    // burst. Keep the existing per-bank FIFO/ICU limits and scatter the returned
+    // bytes into logical order only after that bank's C2C reads have completed.
+    std::vector<std::uint8_t> result(binding.byte_size);
+    for (const auto& [bank, group] : groups) {
+      const auto bytes = download_binding_through_c2c(group, hardware);
+      std::size_t src = 0, dst = 0;
+      for (const auto& piece : binding.pieces) {
+        if (piece.bank == bank) {
+          std::copy_n(bytes.data() + src, piece.byte_size, result.data() + dst);
+          src += piece.byte_size;
+        }
+        dst += piece.byte_size;
+      }
     }
     return result;
   }
@@ -1183,6 +1253,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       }
       for (const auto queue : memQueues)
         ready = ready && c2c_system_->chip().icu().mem_iq(queue).done();
+      ready = ready && c2c_system_->can_load_program();
       if (ready) break;
     }
     if (!ready) {
@@ -1257,41 +1328,32 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
 }
 
 std::size_t ModelSession::wait_for_standalone_weight_page(
-    std::size_t maxCycles, bool traceIndices) {
-  if (!execution_trace_enabled_ && !mem_execution_trace_enabled_) {
-    const std::size_t beginCycle = c2c_system_->cycle();
-    weight_pager_->wait(maxCycles);
-    return c2c_system_->cycle() - beginCycle;
+    std::size_t maxCycles, bool traceIndices, const char* readResource) {
+  const bool tracing = execution_trace_enabled_ || mem_execution_trace_enabled_;
+  if (tracing) {
+    runtime_.begin_external_execution_trace_segment(
+        weight_pager_->last_enqueued_program(), execution_trace_cycle_cursor_,
+        execution_trace_has_segment_);
+    execution_trace_has_segment_ = true;
   }
-
-  runtime_.begin_external_execution_trace_segment(
-      weight_pager_->last_enqueued_program(), execution_trace_cycle_cursor_,
-      execution_trace_has_segment_);
-  execution_trace_has_segment_ = true;
+  const bool observe = traceIndices && execution_trace_enabled_;
+  IndexedReadTrace indexedTrace(observe ? c2c_system_ : nullptr);
   std::size_t elapsed = 0;
-  const bool observe=traceIndices && execution_trace_enabled_;
-  for(auto side:{Hemisphere::East,Hemisphere::West})
-    if(observe)c2c_system_->dma(side).enable_cycle_trace();
-  while (elapsed < maxCycles && !weight_pager_->ready()) {
+  // A final MEM commit can precede the last SR beat draining from the chip.
+  // The next standalone packet image is installed only after the loader
+  // accepts a program replacement. Charge these clocks to the same transfer.
+  while (elapsed < maxCycles && !(weight_pager_->ready() && c2c_system_->can_load_program())) {
     weight_pager_->tick();
-    runtime_.sample_external_execution_trace_cycle(elapsed);
-    if(observe)for(auto side:{Hemisphere::East,Hemisphere::West})
-      for(const auto& event:c2c_system_->dma(side).last_cycle_trace()) {
-        if(!event.instruction.row_index.row_limit)continue;
-        const std::string_view stage(event.stage);
-        if(stage!="row_index_resolved" && stage!="ddr_read_request")continue;
-        runtime_.record_execution_trace_interval(elapsed,elapsed+1,
-            stage=="row_index_resolved" ? "C2C.IndexResolved" : "C2C.IndexedKVRead",
-            "index_ddr="+std::to_string(event.instruction.row_index.address)+
-            " address="+std::to_string(event.address));
-      }
+    if (tracing) runtime_.sample_external_execution_trace_cycle(elapsed);
+    if (observe) record_indexed_reads(runtime_, *c2c_system_, elapsed, readResource);
     ++elapsed;
   }
-  for(auto side:{Hemisphere::East,Hemisphere::West})
-    if(observe)c2c_system_->dma(side).enable_cycle_trace(false);
-  if (!weight_pager_->ready())
-    throw std::runtime_error("C2C weight-page prefetch timed out");
-  execution_trace_cycle_cursor_ += static_cast<std::int64_t>(elapsed);
+  if (!weight_pager_->ready() || !c2c_system_->can_load_program())
+    throw std::runtime_error("standalone C2C transfer did not commit and drain: page_ready=" +
+        std::to_string(weight_pager_->ready()) + " queues_done=" +
+        std::to_string(c2c_system_->chip().icu().program_queues_done()) + " resources_drained=" +
+        std::to_string(c2c_system_->chip().program_resources_drained()));
+  if (tracing) execution_trace_cycle_cursor_ += static_cast<std::int64_t>(elapsed);
   return elapsed;
 }
 
@@ -1404,11 +1466,14 @@ ModelSession::build_executable_weight_pages(
           find_binding(program, BindingAccess::Input, use.binding_index);
       const ModelBindingRef &input =
           find_input_ref(invocation, use.binding_index);
+      const auto indexed=indexed_weights_.find(input.value);
       PackedWeightImage image;
       try {
-        image = pack_weight_binding_page(
-            binding, use.page_index, resolve_value(input.value),
-            program.hardware);
+        if (indexed==indexed_weights_.end())
+          image=pack_weight_binding_page(binding,use.page_index,resolve_value(input.value),program.hardware);
+        else
+          image=pack_weight_binding_page(binding,use.page_index,
+              std::vector<std::uint8_t>(binding.byte_size),program.hardware);
       } catch (const std::exception &error) {
         throw std::runtime_error(
             "failed to pack executable C2C weight binding=" +
@@ -1433,6 +1498,23 @@ ModelSession::build_executable_weight_pages(
               begin, std::min_element(begin, begin + laneCount)));
         }
         const auto lane = *targetLane;
+        if (indexed!=indexed_weights_.end()) {
+          const auto &table=indexed->second;
+          const auto base=table.page_bases.at(use.page_index);
+          for (std::uint32_t sent=0;sent<segment.vector_count;) {
+            const auto offset=segment.byte_offset+std::uint64_t(sent)*hw::kPhysicalVectorBytes;
+            const auto count=std::min<std::uint32_t>(segment.vector_count-sent,
+                (512-offset%512)/hw::kPhysicalVectorBytes);
+            if(!count)throw std::logic_error("unaligned packed weight segment");
+            transfer.page.segments.push_back({static_cast<Hemisphere>(segment.hemisphere),
+                segment.slice,use.bank,segment.base_row+sent,static_cast<std::uint16_t>(lane),
+                indexed_weight_address(base,offset,table.table_rows,0),count,1,
+                hw::kPhysicalVectorBytes,{table.index_address,table.table_rows}});
+            sent+=count;
+          }
+          streamLoads[side][lane]+=segment.vector_count;
+          continue;
+        }
         const std::uint64_t ddrAddress = nextDdrAddress;
         for (std::uint32_t vector = 0; vector < segment.vector_count;
              ++vector) {
@@ -1503,7 +1585,7 @@ ModelSession::build_executable_weight_pages(
 }
 
 void ModelSession::prepare_executable_weight_pages(
-    const BinaryProgram &program, const ModelInvocation &invocation,
+    BinaryProgram &program, const ModelInvocation &invocation,
     std::size_t invocationIndex) {
   executable_weight_transfers_.clear();
   executable_cycle_ = 0;
@@ -1527,6 +1609,58 @@ void ModelSession::prepare_executable_weight_pages(
         build_executable_weight_pages(program, invocation);
   }
 
+  // Device-indexed pages split at physical DDR row boundaries. A legal
+  // projection can therefore exceed transport iMEM only after binding its
+  // table. Move the minimum storage-safe prefix to standalone startup DMA.
+  const bool hasIndexedInput = std::ranges::any_of(invocation.inputs,
+      [&](const auto &input) { return indexed_weights_.contains(input.value); });
+  if (program.common_barrier_protocol && hasIndexedInput) {
+    std::array<std::size_t, hw::kHemispheres> residentWords{};
+    std::vector<decltype(residentWords)> pageWords;
+    std::vector<WeightPrefetchPlan> plans;
+    for (const auto &transfer : executable_weight_transfers_) {
+      decltype(residentWords) words{};
+      for (const auto &segment : transfer.page.segments) {
+        auto &sideWords = words[hemisphere_index(segment.hemisphere)];
+        if (sideWords == 0) ++sideWords; // WAIT_EVENT before the first packet
+        sideWords += C2cDmaIcuPacket::kWordCount + 1; // DMA plus completion SYNC
+      }
+      pageWords.push_back(words);
+      plans.push_back(transfer.plan);
+      if (!transfer.plan.pre_execution)
+        for (std::size_t side = 0; side < words.size(); ++side)
+          residentWords[side] += words[side];
+    }
+    const auto hardware = effective_external_transport(program.hardware);
+    for (std::size_t index = 0; index < plans.size(); ++index) {
+      if (std::ranges::max(residentWords) <= hw::kIcuC2cImemDepth) break;
+      if (plans[index].pre_execution) continue;
+      if (!plans[index].runtime_prefetch) break;
+      auto trial = plans;
+      trial[index].runtime_prefetch = false;
+      schedule_weight_prefetches(program, trial, hardware);
+      if (!trial[index].pre_execution) break;
+      for (const auto use : trial[index].use_indices)
+        program.weight_page_uses[use].runtime_prefetch = false;
+      // Removing the runtime-prefetch fence may also admit disjoint pages
+      // that the original program had already marked preloadable.
+      for (std::size_t i = index; i < trial.size() && trial[i].pre_execution; ++i)
+        if (!plans[i].pre_execution)
+          for (std::size_t side = 0; side < residentWords.size(); ++side)
+            residentWords[side] -= pageWords[i][side];
+      plans = std::move(trial);
+      if (std::getenv("FTLPU_SESSION_PROGRESS"))
+        std::clog << "C2C DMA iMEM: preload binding "
+                  << program.weight_page_uses[plans[index].use_indices.front()].binding_index
+                  << " before execution, remaining page transport words per side "
+                  << std::ranges::max(residentWords) << '/' << hw::kIcuC2cImemDepth << '\n';
+    }
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+      auto &transfer = executable_weight_transfers_[i];
+      transfer.plan = plans[i];
+      transfer.page.fabric_streams = plans[i].fabric_streams;
+    }
+  }
   if (!program.common_barrier_protocol)
     execute_executable_weight_preloads(program);
 }
@@ -1560,7 +1694,9 @@ void ModelSession::execute_executable_weight_preloads(const BinaryProgram& progr
     stats_.weight_page_prefetch_bytes +=
         vectors * hw::kPhysicalVectorBytes;
     const std::size_t waitCycles = wait_for_standalone_weight_page(
-        std::max<std::size_t>(4096, vectors * 64));
+        std::max<std::size_t>(4096, vectors * 64),
+        std::ranges::any_of(transfer.page.segments,[](const auto &s){return s.row_index.row_limit!=0;}),
+        "C2C.IndexedWeightRead");
     transfer.pre_execution_cycles = waitCycles;
     stats_.weight_page_wait_cycles += waitCycles;
     if (completed_invocation_)
@@ -1593,6 +1729,9 @@ void ModelSession::prepare_executable_weight_lookahead(
 
   const std::size_t nextIndex = invocationIndex + 1;
   const ModelInvocation &nextInvocation = package_.invocations[nextIndex];
+  // The preceding invocation may still be producing the device row index.
+  if (std::ranges::any_of(nextInvocation.inputs,[&](const auto &in){return indexed_weights_.contains(in.value);}))
+    return;
   const ModelExecutable &nextExecutable =
       package_.executables.at(nextInvocation.executable_index);
   const BinaryProgram nextProgram = parameterize_program(
@@ -1899,6 +2038,9 @@ void ModelSession::observe_executable_weight_page_tick() {
     return;
   const auto physicalCycle =
       static_cast<std::int64_t>(runtime_.physical_cycles());
+  if (execution_trace_enabled_ && !indexed_weights_.empty())
+    record_indexed_reads(runtime_, *c2c_system_, runtime_.execution_trace_local_cycle(physicalCycle),
+                         "C2C.IndexedWeightRead");
   const auto observe = [&](ExecutableWeightTransfer &transfer) {
     if (transfer.launch_event_tag == 0 || !transfer.launch_released ||
         transfer.trace_recorded)
@@ -2232,6 +2374,7 @@ void ModelSession::load(ModelPackage package) {
   values_.clear();
   host_input_overrides_.clear();
   table_inputs_.clear();
+  indexed_weights_.clear();
   device_values_.clear();
   state_backing_.clear();
   prefetched_inputs_.clear();
@@ -2371,6 +2514,28 @@ ModelSession::find_value_metadata(const std::string &name) const {
   return nullptr;
 }
 
+void ModelSession::set_indexed_weight(std::string name, IndexedWeightSource source) {
+  if (!loaded_ || !c2c_system_ || completed_invocation_ || source.page_bases.empty() ||
+      !source.table_rows || source.table_rows >= (1u<<31) || source.index_address%4 ||
+      source.index_address/4 >= (1ULL<<40))
+    throw std::invalid_argument("invalid indexed weight input or session state");
+  bool used=false;
+  for (const auto& inv:package_.invocations) for (const auto& ref:inv.inputs) {
+    if (ref.value!=name) continue;
+    const auto& exe=package_.executables.at(inv.executable_index).program;
+    const auto& binding=find_binding(exe,BindingAccess::Input,ref.binding_index);
+    if (!binding.paged_weight || binding.role!="weight" || binding.page_count!=source.page_bases.size())
+      throw std::invalid_argument("indexed source requires a paged weight at every use");
+    used=true;
+  }
+  if (!used || std::ranges::any_of(source.page_bases,[](auto base){return base%512!=0;}))
+    throw std::invalid_argument("no matching paged binding or unaligned weight table");
+  table_inputs_.erase(name);
+  prefetched_inputs_.erase(name);
+  host_input_overrides_.erase(name);
+  indexed_weights_[std::move(name)]=std::move(source);
+}
+
 void ModelSession::set_input(std::string name,
                              std::span<const std::uint8_t> data) {
   if (!loaded_)
@@ -2381,6 +2546,7 @@ void ModelSession::set_input(std::string name,
         "FTLPU model input is not declared as external");
   host_input_overrides_.insert(name);
   table_inputs_.erase(name);
+  indexed_weights_.erase(name);
   prefetched_inputs_.erase(name);
   values_[std::move(name)] =
       std::vector<std::uint8_t>(data.begin(), data.end());
@@ -2397,6 +2563,15 @@ ModelSession::resolve_value(const std::string &name) const {
 }
 
 void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
+  execute_invocation(index, drain_cycles, false);
+}
+
+void ModelSession::run_invocation_to_completion(std::size_t index) {
+  execute_invocation(index, 0, true);
+}
+
+void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycles,
+                                      bool await_quiescence) {
   if (!loaded_)
     throw std::logic_error("no FTLPU model package is loaded");
   if (index >= package_.invocations.size())
@@ -2457,6 +2632,9 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
   for (const SessionInputPlan &input : invocation_plan.inputs) {
     const auto& destinationBinding = find_binding(program, BindingAccess::Input, input.binding_index);
     if (destinationBinding.role == "prefetch.input") continue;
+    // Executable weight paging owns transport for this binding. Its catalog
+    // and device index are already in DDR; there is no host tensor to upload.
+    if (indexed_weights_.contains(input.value)) continue;
     if (const auto ready = prefetched_inputs_.find(input.value); ready != prefetched_inputs_.end()) {
       if (ready->second.target_abi != program.target_abi
           || !bindings_physically_alias(ready->second.binding, destinationBinding))
@@ -2638,6 +2816,7 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
     executionCycles =
         std::min(executionCycles, static_cast<std::size_t>(std::stoull(stop)));
   report("executing runtime program");
+  IndexedReadTrace indexedTrace(execution_trace_enabled_ && !indexed_weights_.empty() ? c2c_system_ : nullptr);
   const char *traceStartText = std::getenv("FTLPU_SESSION_TRACE_START");
   const char *traceCyclesText = std::getenv("FTLPU_SESSION_TRACE_CYCLES");
   if (traceStartText != nullptr && traceCyclesText != nullptr) {
@@ -2725,8 +2904,18 @@ void ModelSession::run_invocation(std::size_t index, std::size_t drain_cycles) {
     if (delayedCycles != 0) {
       if (!program.common_barrier_protocol)
         stats_.weight_page_runtime_wait_cycles += delayedCycles;
-      runtime_.run_cycles(drain_cycles);
+      if (!await_quiescence)
+        runtime_.run_cycles(drain_cycles);
       executionCycles += delayedCycles + drain_cycles;
+    }
+  }
+  if (await_quiescence && std::getenv("FTLPU_SESSION_STOP_CYCLE") == nullptr) {
+    constexpr std::size_t kDrainWatchdogCycles = 10'000'000;
+    for (std::size_t elapsed = 0; !runtime_.can_load_program(); ++elapsed) {
+      if (elapsed == kDrainWatchdogCycles)
+        throw std::runtime_error("invocation did not reach hardware completion and transport drain");
+      runtime_.run_cycles(1);
+      ++executionCycles;
     }
   }
   report("runtime program completed");

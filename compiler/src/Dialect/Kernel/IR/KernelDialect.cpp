@@ -108,6 +108,23 @@ LogicalResult BlockFp8ProjectionOp::verify()
     return success();
 }
 
+LogicalResult PackedFp4ProjectionOp::verify()
+{
+    const auto x=getInput().getType(), w=getWeights().getType();
+    const auto scales=getScales().getType(), y=getResult().getType();
+    if (!x.hasStaticShape() || x.getRank()!=2 || !w.hasStaticShape() || w.getRank()!=2 ||
+        !scales.hasStaticShape() || scales.getRank()!=2 || !y.hasStaticShape() || y.getRank()!=2)
+        return emitOpError("requires four static rank-two tensors");
+    const auto m=x.getDimSize(0), k=x.getDimSize(1), n=w.getDimSize(0);
+    if (m<=0 || n<=0 || k<=0 || k%32 || !x.getElementType().isBF16() ||
+        !w.getElementType().isInteger(8) || !isa<Float8E8M0FNUType>(scales.getElementType()) ||
+        !(y.getElementType().isBF16() || y.getElementType().isF32()) ||
+        w.getDimSize(1)!=k/2 || scales.getDimSize(0)!=n || scales.getDimSize(1)!=k/32 ||
+        y.getDimSize(0)!=m || y.getDimSize(1)!=n)
+        return emitOpError("requires BF16 X[M,K], packed W[N,K/2], UE8M0 S[N,K/32], and BF16 or FP32 Y[M,N]");
+    return success();
+}
+
 LogicalResult BlockFp8ScaleOp::verify()
 {
     const auto input = getInput().getType();
@@ -173,13 +190,18 @@ LogicalResult CsaCompressorOp::verify() {
         return emitOpError("requires positive T, D/H multiples of 32, matching weights");
     if(getStartPos()<0 || !std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat()<=0)
         return emitOpError("requires nonnegative start_pos and positive finite epsilon");
-    const int64_t groups=(getStartPos()%2+t)/2;
+    const auto state=getPendingKv().getType();
+    if(!state.hasStaticShape() || state.getRank()!=2 || state.getDimSize(0)<1)
+        return emitOpError("requires a positive pending-state batch dimension");
+    const int64_t batch=state.getDimSize(0);
+    if(t%batch)return emitOpError("X must contain complete time-major batches");
+    const int64_t groups=((getStartPos()%2+t/batch)/2)*batch;
     const auto fp32=[](RankedTensorType ty,ArrayRef<int64_t> shape) {
         return ty.hasStaticShape() && ty.getShape()==shape && ty.getElementType().isF32();
     };
     if(!hcTensorType(getResult().getType(),{groups,h}) ||
-       !fp32(getPendingKv().getType(),{1,h}) || !fp32(getPendingScore().getType(),{1,h}) ||
-       !fp32(getNextKv().getType(),{1,h}) || !fp32(getNextScore().getType(),{1,h}) ||
+       !fp32(state,{batch,h}) || !fp32(getPendingScore().getType(),{batch,h}) ||
+       !fp32(getNextKv().getType(),{batch,h}) || !fp32(getNextScore().getType(),{batch,h}) ||
        !fp32(getProjectedKv().getType(),{t,h}) || !fp32(getProjectedScore().getType(),{t,h}) ||
        !fp32(getPooled().getType(),{groups,h}))
         return emitOpError("mismatched compressor outputs or FP32 pending state");
@@ -274,10 +296,11 @@ LogicalResult LayerNormOp::verify()
 {
     auto x = getInput().getType();
     if (!x.hasStaticShape() || x.getRank() != 2 || x.getDimSize(0) <= 0 ||
-        x.getDimSize(1) <= 0 || !x.getElementType().isF32() || getResult().getType().getShape()!=x.getShape() ||
+        x.getDimSize(1) <= 0 || !(x.getElementType().isF32() || x.getElementType().isBF16()) ||
+        getResult().getType().getShape()!=x.getShape() ||
         !(getResult().getType().getElementType().isF32() || getResult().getType().getElementType().isBF16()) ||
         !std::isfinite(getEpsilon().convertToFloat()) || getEpsilon().convertToFloat() <= 0)
-        return emitOpError("requires FP32 [tokens,channels] and finite positive epsilon");
+        return emitOpError("requires BF16 or FP32 [tokens,channels] and finite positive epsilon");
     for (auto p : {getGain().getType(), getShift().getType()})
         if (p.getRank() != 1 || p.getDimSize(0) != x.getDimSize(1) || !p.getElementType().isF32())
             return emitOpError("requires FP32 gain and shift with one value per channel");
@@ -387,6 +410,22 @@ LogicalResult RopeOp::verify()
     if (!std::isfinite(getTheta().convertToFloat())
         || getTheta().convertToFloat() <= 1.0f)
         return emitOpError("requires a finite theta greater than one");
+    return success();
+}
+
+LogicalResult MultiAxisRopeOp::verify()
+{
+    auto x = getInput().getType(), pos = getPositions().getType(), out = getResult().getType();
+    if (!x.hasStaticShape() || !pos.hasStaticShape() || x.getRank() != 3 || pos.getRank() != 2 ||
+        out.getShape() != x.getShape() || pos.getDimSize(0) != x.getDimSize(0) ||
+        llvm::any_of(x.getShape(), [](int64_t n){ return n <= 0; }) ||
+        !(x.getElementType().isBF16() || x.getElementType().isF32()) ||
+        !pos.getElementType().isF32() || !out.getElementType().isBF16())
+        return emitOpError("expected x[S,H,D], FP32 positions[S,A] and matching BF16 output");
+    const int64_t axes = pos.getDimSize(1), frequencies = getFrequenciesPerAxis();
+    if (axes <= 0 || frequencies <= 0 || frequencies > x.getDimSize(2) / 2 / axes ||
+        !std::isfinite(getTheta().convertToFloat()) || getTheta().convertToFloat() <= 1)
+        return emitOpError("invalid frequency count, axis count or rotary base");
     return success();
 }
 

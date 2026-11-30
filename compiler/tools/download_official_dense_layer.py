@@ -21,8 +21,12 @@ OFFICIAL_REPOS = {
 # Kept separate so the dense acceptance suite does not accidentally include
 # the different Gated DeltaNet execution backend.
 EXTRA_OFFICIAL_REPOS = {
+    'minimax_h3_fl2va_qkv': 'MiniMaxAI/MiniMax-H3',
+    'minimax_h3_fl2va_out': 'MiniMaxAI/MiniMax-H3',
+    'minimax_h3_fl2va_video_vae': 'MiniMaxAI/MiniMax-H3',
     'qwen3_5_0_8b': 'Qwen/Qwen3.5-0.8B',
     'wan2_2_ti2v_5b': 'Wan-AI/Wan2.2-TI2V-5B',
+    'wan2_2_ti2v_5b_vae': 'Wan-AI/Wan2.2-TI2V-5B-Diffusers',
 }
 
 def sha256(path):
@@ -63,7 +67,11 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
     revision = info['sha']
     repo = info['id']
     root = f'https://huggingface.co/{repo}/resolve/{revision}/'
-    config_bytes = get(root + 'config.json').content
+    is_wan_vae = model == 'wan2_2_ti2v_5b_vae'
+    is_h3 = model in ('minimax_h3_fl2va_qkv', 'minimax_h3_fl2va_out')
+    h3_video = model == 'minimax_h3_fl2va_video_vae'
+    component = 'transformer/' if is_h3 else 'vae/' if h3_video else ''
+    config_bytes = get(root + ('vae/config.json' if is_wan_vae else component + 'config.json')).content
     config = json.loads(config_bytes)
     prefix = f'language_model.model.layers.{layer}' if config.get('model_type') == 'mistral3' else f'model.layers.{layer}'
     embedding = 'language_model.model.embed_tokens.weight' if config.get('model_type') == 'mistral3' else 'model.embed_tokens.weight'
@@ -79,6 +87,18 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
             raise ValueError('expected a valid Wan TI2V block')
         prefix = f'blocks.{layer}'
         embedding = None
+    if is_wan_vae:
+        if config.get('_class_name') != 'AutoencoderKLWan' or layer != 0:
+            raise ValueError('the Wan VAE subset covers decoder.conv_in only')
+        prefix, embedding = 'decoder.conv_in', None
+    if is_h3:
+        if config.get('_class_name') != 'MiniMaxH3Transformer3DModel' or not 0 <= layer < config['num_layers']:
+            raise ValueError('expected an H3 Omni Transformer block')
+        prefix, embedding = f'transformer_blocks.{layer}.attn', None
+    if h3_video:
+        if config.get('_class_name') != 'AutoencoderKLMiniMaxH3' or layer != 0:
+            raise ValueError('expected H3 visual decoder boundaries')
+        prefix, embedding = 'decoder', None
     files = {f['rfilename'] for f in info['siblings']}
     output.mkdir(parents=True, exist_ok=True)
     (output / 'config.json').write_bytes(config_bytes)
@@ -98,7 +118,15 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
             layouts[filename] = (size + 8, json.loads(read_range(filename, 8, size + 7)))
         return layouts[filename]
     index_name = 'diffusion_pytorch_model.safetensors.index.json' if is_wan else 'model.safetensors.index.json'
-    if index_name in files:
+    if is_h3 or h3_video:
+        index_bytes = get(root + component + 'diffusion_pytorch_model.safetensors.index.json').content
+        (output / 'upstream.index.json').write_bytes(index_bytes)
+        weight_map = {name: component + file for name, file in json.loads(index_bytes)['weight_map'].items()}
+    elif is_wan_vae:
+        file = 'vae/diffusion_pytorch_model.safetensors'
+        _, header = layout(file)
+        weight_map = {name: file for name in header if name != '__metadata__'}
+    elif index_name in files:
         index_bytes = get(root + index_name).content
         (output / 'upstream.index.json').write_bytes(index_bytes)
         weight_map = json.loads(index_bytes)['weight_map']
@@ -108,6 +136,11 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
     else:
         raise ValueError(f'{repo}: no supported original HF safetensors file')
     names = sorted(n for n in weight_map if n.startswith(prefix + '.') or n == embedding)
+    if is_h3:
+        modules = ('to_out.0',) if model.endswith('_out') else ('norm_q', 'norm_k', 'to_q', 'to_k', 'to_v')
+        names = [prefix + '.' + suffix + '.weight' for suffix in modules]
+        if not all(name in weight_map for name in names):
+            raise ValueError('H3 checkpoint lacks the requested attention tensors')
     if wan_boundaries:
         if not is_wan:
             raise ValueError('--wan-boundaries requires Wan TI2V')
@@ -115,17 +148,22 @@ def download(model, output, revision='main', layer=0, embedding_rows=32, headers
             for module in ('head.head', 'patch_embedding', 'text_embedding.0', 'text_embedding.2',
                            'time_embedding.0', 'time_embedding.2', 'time_projection.1')
             for param in ('bias', 'weight')]
-    if (embedding and embedding not in names) or len(names) < 2:
+    if h3_video:
+        names = [f'{module}.{param}' for module in
+                 ('post_quant_conv', 'decoder.proj_in', 'decoder.norm_out', 'decoder.proj_out')
+                 for param in ('weight', 'bias')] + ['decoder.register_tokens']
+    if (embedding and embedding not in names) or len(names) < (1 if is_h3 else 2):
         raise ValueError(f'{repo}: missing requested layer or embedding')
     provenance = dict(repo=repo, revision=revision, layer=layer, layer_prefix=prefix,
         source='official_publisher_huggingface_repository',
         config_sha256=hashlib.sha256(config_bytes).hexdigest(),
         embedding_token_ids=list(range(embedding_rows)) if embedding else [], tensors={})
     cache = output / '.tensor_cache'
-    if wan_boundaries:
+    if wan_boundaries or h3_video:
         provenance.pop('layer')
         provenance.pop('layer_prefix')
-        provenance['scope'] = 'DiT input embeddings and output head'
+        provenance['scope'] = ('visual VAE decoder input and output boundaries' if h3_video
+                               else 'DiT input embeddings and output head')
     cache.mkdir(exist_ok=True)
     payloads = []
     subset = {}

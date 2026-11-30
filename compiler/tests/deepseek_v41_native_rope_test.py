@@ -54,6 +54,7 @@ def main():
     for name in ('build-dir','target-config','reference-dir','output-dir'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--synthetic',action='store_true')
     p.add_argument('--sequence',type=int,default=32)
+    p.add_argument('--position-offset',type=int,default=0,help='Absolute position of the first live token')
     p.add_argument('--heads',type=int,default=2)
     p.add_argument('--head-dim',type=int,default=512)
     p.add_argument('--rotary-dim',type=int,default=64)
@@ -68,11 +69,12 @@ def main():
     m=Model(out);m.input('x',x)
     def rotary(name,value,inverse=False):
         return m.op(name,'rope',[value],x.shape,f'heads={a.heads}:i64,head_dim={a.head_dim}:i64,theta={a.theta:.9e}:f32,'
-            f'rotary_dim={a.rotary_dim}:i64,rotary_offset={a.rotary_offset}:i64,interleaved={str(not a.half_split).lower()},inverse={str(inverse).lower()}')
+            f'rotary_dim={a.rotary_dim}:i64,rotary_offset={a.rotary_offset}:i64,position_offset={a.position_offset}:i64,interleaved={str(not a.half_split).lower()},inverse={str(inverse).lower()}')
     y=rotary('rope','x');z=rotary('inverse',y,True)
     m.write([m.reshape('forward_output',y,(a.sequence,a.heads*a.head_dim)),m.reshape('inverse_output',z,(a.sequence,a.heads*a.head_dim))],rope_tile_overlap=a.rope_tile_overlap)
     def reference(value,sign):
-        angle=np.arange(a.sequence,dtype='f8')[:,None,None]*a.theta**(-np.arange(0,a.rotary_dim,2,dtype='f8')/a.rotary_dim)[None,None,:]
+        positions=a.position_offset+np.arange(a.sequence,dtype='f8')
+        angle=positions[:,None,None]*a.theta**(-np.arange(0,a.rotary_dim,2,dtype='f8')/a.rotary_dim)[None,None,:]
         result=value.copy();tail=value[...,a.rotary_offset:a.rotary_offset+a.rotary_dim]
         half=a.rotary_dim//2
         low,high=(tail[...,:half],tail[...,half:]) if a.half_split else (tail[...,::2],tail[...,1::2])
@@ -88,7 +90,7 @@ def main():
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1')
     record=dict(status='running',relative_l2_limit=.001,scope='forward and inverse partial RoPE',
                 synthetic=a.synthetic,shape=list(x.shape),rotary_dim=a.rotary_dim,rotary_offset=a.rotary_offset,
-                rope_tile_overlap=a.rope_tile_overlap,half_split=a.half_split,theta=a.theta)
+                position_offset=a.position_offset,rope_tile_overlap=a.rope_tile_overlap,half_split=a.half_split,theta=a.theta)
     try:
         run([exe('compiler','ftlpu-compile'),'--input',out/'kernel.mlir','--input-stage','kernel','--target-config',a.target_config.resolve(),
              '--icu-compression','raw-macro','--output',out/'program.ftlpu'],out/'compile.log',env)

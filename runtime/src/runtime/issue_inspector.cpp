@@ -351,11 +351,14 @@ const LogicalQueueTimeline* find_queue(
 struct MacroIssueSpan {
     std::uint32_t first, last;
     std::size_t command_index;
+    std::uint32_t stride{1};
 };
 
 std::optional<std::vector<MacroIssueSpan>> inspect_macro_spans(
-    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
+    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left,
+    bool compact_regular_trains = true)
 {
+    const auto original_budget = work_left;
     if (!std::ranges::all_of(queue.commands, is_macro_schedule_command))
         return std::nullopt;
 
@@ -367,8 +370,11 @@ std::optional<std::vector<MacroIssueSpan>> inspect_macro_spans(
         const auto m = decode_macro_schedule_command(command);
         if (queue.kind == QueueKind::Mem) {
             const auto mem = isa::decode_mem_instruction(words64(command));
-            if (mem.opcode != MemOpcode::Read && mem.opcode != MemOpcode::Write)
-                throw std::invalid_argument("overlap proof requires direct MEM addresses");
+            if (mem.opcode != MemOpcode::Read && mem.opcode != MemOpcode::Write &&
+                mem.opcode != MemOpcode::Gather)
+                throw std::invalid_argument("unsupported MEM opcode in overlap proof");
+            if (mem.opcode == MemOpcode::Gather && (m.inner_stride || m.outer_stride))
+                throw std::invalid_argument("Gather cannot have address induction");
         }
         if (!m.inner_count || !m.outer_count || !m.inner_interval || !m.outer_interval)
             throw std::invalid_argument("invalid Macro iteration space");
@@ -392,12 +398,23 @@ std::optional<std::vector<MacroIssueSpan>> inspect_macro_spans(
                 std::max<std::int64_t>(0, outer_delta) + std::max<std::int64_t>(0, inner_delta)})
             (void)canonical_instruction(command, m.induction_target, delta);
 
-        const auto append = [&](std::size_t first, std::size_t end) {
+        const auto append = [&](std::size_t first, std::size_t end, std::uint32_t stride = 1) {
             if (work_left == 0) throw LogicalIssueAnalysisLimit();
             --work_left;
             runs.push_back({static_cast<std::uint32_t>(first),
-                static_cast<std::uint32_t>(end), index});
+                static_cast<std::uint32_t>(end), index, stride});
         };
+        // A regular 2-D tile can have an issue every N cycles, including
+        // across its row boundaries. Keep those holes in the calendar.
+        if (compact_regular_trains && m.inner_count > 1 && m.outer_count > 1) {
+            const auto fast = std::min(m.inner_interval, m.outer_interval);
+            const auto slow = std::max(m.inner_interval, m.outer_interval);
+            const auto count = m.inner_interval < m.outer_interval ? m.inner_count : m.outer_count;
+            if (fast > 1 && slow % fast == 0 && slow / fast == count) {
+                append(m.start_cycle, last, static_cast<std::uint32_t>(fast));
+                continue;
+            }
+        }
         // Either encoded axis can be the consecutive vector train. Treat
         // axis permutations identically; keep sparse gaps as exact points.
         const bool transpose = m.outer_interval == 1 && m.inner_interval != 1;
@@ -421,7 +438,12 @@ std::optional<std::vector<MacroIssueSpan>> inspect_macro_spans(
     // port even when colliding packets select different SRs or addresses.
     std::ranges::sort(runs, {}, &MacroIssueSpan::first);
     for (std::size_t i = 1; i < runs.size(); ++i)
-        if (runs[i].first <= runs[i - 1].last)
+        if (runs[i].first <= runs[i - 1].last && (runs[i].stride > 1 || runs[i-1].stride > 1)) {
+            // Overlapping envelopes may have disjoint residue classes. Let
+            // the exact pointwise collision check decide within its budget.
+            work_left = original_budget;
+            return inspect_macro_spans(program, queue, work_left, false);
+        } else if (runs[i].first <= runs[i - 1].last)
             throw std::runtime_error("multiple functional issues on one queue cycle: queue="
                 + std::string(queue_kind_name(queue.kind)) + "[" + std::to_string(queue.index)
                 + "] cycle=" + std::to_string(runs[i].first));
@@ -440,7 +462,8 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
     runs.reserve(spans->size());
     for (const auto& span : *spans) {
         const auto mem = isa::decode_mem_instruction(words64(queue.commands[span.command_index]));
-        runs.push_back({span.first, span.last, mem.stream});
+        runs.push_back({span.first, span.last, mem.stream,
+            mem.opcode == MemOpcode::Gather ? std::optional<std::size_t>(mem.map_stream) : std::nullopt, span.stride});
     }
     return runs;
 }
@@ -466,7 +489,7 @@ std::optional<std::vector<MxmIssueRun>> inspect_mxm_macro_runs(
                     && m.accumulator_destination == MxmAccumulatorDestination::Stream))
                 result = m.stream_base;
         }
-        runs.push_back({span.first, span.last, result});
+        runs.push_back({span.first, span.last, result, span.stride});
     }
     return runs;
 }

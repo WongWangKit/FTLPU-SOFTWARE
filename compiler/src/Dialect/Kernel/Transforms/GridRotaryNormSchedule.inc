@@ -111,7 +111,7 @@ void emitGridRotaryNorm(I ni) {
       lead = std::max(lead, 1 + latency(E::Mem, E::SxmInput, D::East, slice));
     return lead;
   };
-  const I outputOffset = word + sl - 1 + ((sl & (sl - 1)) ? sl : sl - 1);
+  const I outputOffset = ftlpu::sxm_fifo::first_output_cycle(word, sl);
   auto transpose = [&](I start, mlir::DictionaryAttr src, I srcRow, I rows,
                        mlir::DictionaryAttr dest, I count, I tapCapture = -1) {
     const I side = text(src, "hemisphere") == "west";
@@ -415,6 +415,10 @@ void emitGridRotaryNorm(I ni) {
         transpose(drain, hemi(g.scaled, 1 - side), 0, n, node.out[b], live);
     markChannelDrain(".output");
   }
+  // All token rows of this tile have drained to MEM. The image planner can
+  // coalesce adjacent tiles until a physical ICU queue reaches its depth.
+  s.emit("timeline", J{{"name", "imem.drain." + node.name + ".rows"},
+                       {"start", s.cursor - 1}, {"end", s.cursor}});
   s.emit("timeline",
          J{{"name", node.name}, {"start", begin}, {"end", s.cursor}});
   nodeRanges.push_back(J{{"node", ni},

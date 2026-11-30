@@ -1,0 +1,164 @@
+{
+  "status": "passed",
+  "boundary": "input",
+  "model": "MiniMaxAI/MiniMax-H3",
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "weight_sha256": "0b9af67d33d8cf6c2c6421354c68056e069ef7ca4174012aa4e257c395c627ec",
+  "target_sha256": "602f5f4fdb0c2751a2b9f6744e459e01d6d35e8b198297e9883b76c4996a7fd7",
+  "seed": 20261130,
+  "grid": [
+    2,
+    2,
+    3
+  ],
+  "patch": [
+    4,
+    16,
+    16
+  ],
+  "input_shape": [
+    24,
+    2,
+    2,
+    3
+  ],
+  "output_shape": [
+    17,
+    2048
+  ],
+  "persistent_state": [],
+  "weight_scale_block": 320,
+  "input_dtype": "bf16",
+  "output_dtype": "bf16",
+  "accumulation_dtype": "f32",
+  "weight_dtype": "symmetric int8 per tile",
+  "batch_size": 1,
+  "atol": 2e-05,
+  "rtol": 0.008,
+  "limit_relative_l2": 0.001,
+  "runtime": {
+    "cycles": 5497,
+    "host_operations": 0,
+    "weight_page_runtime_wait_cycles": 0,
+    "weight_page_prefetches": 2,
+    "weight_page_prefetch_bytes": 1024000,
+    "execution_epochs": 3,
+    "ddr_peak_bytes_per_second": 1200000000000,
+    "lpu_clock_hz": 1000000000,
+    "imem_reload_cycles": 0,
+    "imem_reload_count": 0,
+    "input_cycles": 1951,
+    "invocation_cycles": 5497,
+    "output_ready_cycle": 7448,
+    "diagnostic_readback_cycles": 1388,
+    "total_cycles_including_readback": 8836
+  },
+  "compute_utilization": {
+    "period_cycles": 7448,
+    "active": {
+      "MXM.E0.Compute": 36,
+      "MXM.E1.Compute": 24,
+      "MXM.W0.Compute": 24,
+      "MXM.W1.Compute": 12,
+      "VXM.C0": 60,
+      "VXM.C1": 0,
+      "VXM.C2": 0,
+      "VXM.C3": 0,
+      "VXM.C4": 0,
+      "VXM.C5": 0,
+      "VXM.C6": 0,
+      "VXM.C7": 0
+    },
+    "vxm_issue_runs": {
+      "VXM.C0": {
+        "count": 5,
+        "longest_cycles": 12,
+        "longest_internal_gap_cycles": 2485
+      }
+    },
+    "compute_window": {
+      "cycles": 5497,
+      "invocation_cycles": 5497,
+      "idle_page_wait_cycles": 0,
+      "outside_invocation_cycles": 1951,
+      "mxm": 0.004366017827906131,
+      "vxm": 0.0013643805712206657
+    },
+    "all_mxms_compute_cycles": 0,
+    "mxm": 0.00322234156820623,
+    "vxm": 0.001006981740064447,
+    "source": "runtime.pipeline.csv",
+    "window": "first_input_to_output_ready",
+    "mxms_per_hemisphere": 2,
+    "mxm_count": 4,
+    "vxm_control_slots": 8,
+    "macs_per_mxm_cycle": 102400,
+    "logical_macs_by_op": {
+      "post_quant_conv": 6912,
+      "decoder.proj_in": 589824
+    },
+    "logical_macs": 596736,
+    "available_peak_macs": 3050700800,
+    "issued_peak_macs": 9830400,
+    "mxm_useful_fraction_when_issued": 0.060703125,
+    "mxm_useful_mac_utilization": 0.0001956062030075188
+  },
+  "hardware_order_w8": {
+    "relative_l2": 0.0,
+    "max_abs": 0.0,
+    "outside_tolerance": 0,
+    "first_mismatches": []
+  },
+  "max_abs_by_section": {
+    "video_tokens": 0.0,
+    "register_tokens": 0.0,
+    "cls_token": 0.0
+  },
+  "checkpoint_fp32": {
+    "relative_l2": 0.00943262130022049,
+    "max_abs": 0.0012146830558776855,
+    "outside_tolerance": 13182,
+    "first_mismatches": [
+      {
+        "index": 0,
+        "actual": -0.0030670166015625,
+        "reference": -0.0032379361800849438
+      },
+      {
+        "index": 1,
+        "actual": -0.004486083984375,
+        "reference": -0.0045845103450119495
+      },
+      {
+        "index": 2,
+        "actual": -0.005950927734375,
+        "reference": -0.006189681123942137
+      },
+      {
+        "index": 3,
+        "actual": 0.0096435546875,
+        "reference": 0.009753777645528316
+      },
+      {
+        "index": 4,
+        "actual": -0.0130615234375,
+        "reference": -0.013272798620164394
+      },
+      {
+        "index": 7,
+        "actual": -0.0084228515625,
+        "reference": -0.008644407615065575
+      },
+      {
+        "index": 9,
+        "actual": 0.01165771484375,
+        "reference": 0.011794568970799446
+      },
+      {
+        "index": 10,
+        "actual": 0.001434326171875,
+        "reference": 0.0013212445192039013
+      }
+    ]
+  }
+}

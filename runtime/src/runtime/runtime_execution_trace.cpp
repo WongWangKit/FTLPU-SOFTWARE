@@ -107,6 +107,8 @@ std::pair<std::string, std::string> describe_mem(
     detail << "slice=" << slice << " bank=" << bank
            << " operation=" << (write ? "write" : "read")
            << " stream=" << stream_name(instruction.stream_id());
+    if (instruction.opcode == MemOpcode::Gather || instruction.opcode == MemOpcode::Scatter)
+        detail << " map_stream=" << stream_name(instruction.map_stream_id());
     std::string opcode = mem_opcode_name(instruction);
     if (action == IcuQueueAction::SynchronizedIssue)
         opcode += "Sync";
@@ -128,7 +130,8 @@ std::pair<std::string, std::string> describe_mxm(std::size_t queue,
                << (instruction.weight_input_mode
                            == MxmWeightInputMode::Int8DequantBf16
                        ? "int8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::Fp8DequantBf16
-                       ? "fp8_dequant_bf16" : "direct16");
+                       ? "fp8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0
+                       ? (instruction.weight_load_mode == MxmWeightLoadMode::Block ? "param_ue8m0" : "packed_fp4_e2m1") : "direct16");
     } else if (instruction.opcode == MxmControlOpcode::Compute) {
         detail << "Compute dataflow=ws buffer=" << instruction.weight_buffer
                << " format=" << mxm_data_format_name(instruction.data_format)
@@ -347,7 +350,10 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 record(std::string("MXM.") + (east ? "E" : "W")
                         + std::to_string(ref.index % mxms_per_hemisphere_)
                         + ".Dequant",
-                    with_issue_pc("dequant", queue));
+                    with_issue_pc(instruction->loads_scale()
+                        ? "load_scale stream="+std::to_string(instruction->scale_bf16-MxmDequantInstruction::kLoadScaleBase)
+                        : instruction->scale_bf16==MxmDequantInstruction::kUseScale
+                            ? "dequant scale_source=register" : "dequant", queue));
                 break;
             }
             case QueueKind::Vxm: {

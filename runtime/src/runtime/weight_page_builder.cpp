@@ -223,6 +223,22 @@ std::vector<std::uint8_t> pack_rope_projection_data(
     return packed;
 }
 
+// The boundary tensor stays dense. All BF16 words in this binding share a
+// lane rotation chosen by the compiler (e.g. one spatial scanline).
+std::vector<std::uint8_t> rotate_planar_binding_words(const BinaryBinding& binding,
+    std::span<const std::uint8_t> data, std::size_t width, bool inverse)
+{
+    if (!width || binding.element_type != BindingElementType::BF16 ||
+        binding.word_lane_rotation >= width || data.size() != binding.byte_size ||
+        data.size() % (2 * width))
+        throw std::invalid_argument("invalid rotated planar BF16 binding");
+    std::vector<std::uint8_t> result(data.begin(), data.end());
+    const auto shift = 2 * (inverse ? binding.word_lane_rotation : (width-binding.word_lane_rotation)%width);
+    for (std::size_t first=0; first<data.size(); first+=2*width)
+        std::rotate(result.begin()+first,result.begin()+first+shift,result.begin()+first+2*width);
+    return result;
+}
+
 PackedWeightImage pack_binding_image(const BinaryBinding& binding,
     std::span<const std::uint8_t> data,
     const ExecutableHardwareConfig& hardware)
@@ -331,6 +347,28 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
     }
     const std::uint32_t stride =
         static_cast<std::uint32_t>(binding.address_stride);
+
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
+        auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
+        return pack_binding_image(physical,rotate_planar_binding_words(binding,data,hardware.bytes_per_word,false),hardware);
+    }
+    if (binding.layout == BindingLayout::PackedE2m1SxmColumns ||
+        binding.layout == BindingLayout::Ue8m0SxmColumns) {
+        const bool quant = binding.layout == BindingLayout::PackedE2m1SxmColumns;
+        const std::size_t planes = quant ? hardware.lanes_per_tile/2 : 1;
+        if (hardware.bytes_per_word != 32 || hardware.lanes_per_tile != 8 ||
+            binding.shape.size()!=2 || rows!=32 || !columns || (quant && columns%16) ||
+            binding.slices.size()!=planes || binding.element_type!=BindingElementType::I8 ||
+            binding.byte_size!=rows*columns || binding.instruction_count!=columns/planes)
+            throw std::invalid_argument("invalid compact FP4 SXM page binding");
+        for (std::size_t col=0;col<rows;++col)
+            for (std::size_t j=0;j<columns;++j)
+                for_each_hemisphere(binding,[&](std::uint16_t side) {
+                    image.write(side,binding.slices[j%planes],base+(j/planes)*stride,
+                                static_cast<std::uint32_t>(col),data[col*columns+j]);
+                });
+        return image.finish();
+    }
 
     if (binding.layout == BindingLayout::Fp16PairPlanar
         && (binding.element_type == BindingElementType::F16
@@ -899,7 +937,7 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
         "offline C2C packing does not support this binding layout");
 }
 
-void validate_native_output_pieces(const BinaryBinding& binding,
+std::map<std::uint16_t, BinaryBinding> validated_native_output_banks(const BinaryBinding& binding,
     const ExecutableHardwareConfig& hardware)
 {
     if (binding.access != BindingAccess::Output || binding.pieces.empty())
@@ -927,6 +965,13 @@ void validate_native_output_pieces(const BinaryBinding& binding,
         throw std::invalid_argument("native pieces must cover the complete output");
     for (const auto& [bank, group] : banks)
         pack_binding_image(group, std::vector<std::uint8_t>(group.byte_size), hardware);
+    return banks;
+}
+
+void validate_native_output_pieces(const BinaryBinding& binding,
+    const ExecutableHardwareConfig& hardware)
+{
+    validated_native_output_banks(binding, hardware);
 }
 
 PackedWeightImage pack_weight_binding(const BinaryBinding& binding,
@@ -952,6 +997,10 @@ std::vector<std::uint8_t> unpack_binding_image(
             result.insert(result.end(), data.begin(), data.end());
         }
         return result;
+    }
+    if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
+        auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
+        return rotate_planar_binding_words(binding,unpack_binding_image(physical,image,hardware),hardware.bytes_per_word,true);
     }
     if(binding.layout == BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16) {
         auto physical=binding;physical.layout=BindingLayout::Fp16MxmBlock4PartitionDistributed16;
@@ -1311,6 +1360,22 @@ std::vector<std::uint8_t> unpack_binding_image(
     }
     throw std::invalid_argument(
         "offline C2C unpacking does not support this binding layout");
+}
+
+std::uint64_t indexed_weight_address(std::uint64_t base, std::uint64_t offset,
+    std::uint32_t rows, std::uint32_t row)
+{
+    constexpr std::uint64_t stripe=512;
+    if (!rows || rows >= (1u<<31) || row>=rows || base%stripe)
+        throw std::invalid_argument("invalid indexed weight catalog");
+    const auto within=offset%stripe;
+    const auto room=(UINT64_MAX-base)/stripe;
+    if (room<row || offset/stripe>(room-row)/rows)
+        throw std::overflow_error("indexed weight catalog address overflow");
+    const auto start=base+(offset/stripe*rows+row)*stripe;
+    if (within>UINT64_MAX-start)
+        throw std::overflow_error("indexed weight stripe address overflow");
+    return start+within;
 }
 
 PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,

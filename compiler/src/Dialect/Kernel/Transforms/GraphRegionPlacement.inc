@@ -39,7 +39,9 @@ void beginGraphRegion(I index) {
     activeActivationPage=-1;
   if(index<=lastPrefetchConsumer && activeActivationPage<0)
     graphRegion->barrier="dynamic_prefetch";
-  else if(node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvReady)
+  else if(node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvReady ||
+          (node.planarBf16Product && (wideProductLanes.at(index).slot ||
+           (wideProductLanes.count(index+1) && wideProductLanes.at(index+1).first==index))))
     graphRegion->barrier="preplanned_parallel_group";
 }
 

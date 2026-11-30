@@ -23,12 +23,12 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
         || (!resultType.getElementType().isBF16() && !fp32Partial)
         || op.getK() % tile || op.getM() != tile || op.getN() % (2 * tile)))
         return op.emitOpError("FP8 IW projection requires BF16 X[32,K], K32-aligned, and E4M3FN W[K,N], N64-aligned");
-    if (op->hasAttr("rhs_block_scales") && (!fp8 || !blockScales
+    if (op->hasAttr("rhs_block_scales") && ((!fp8 && !rhsType.getElementType().isInteger(8)) || !blockScales
         || blockScales.size() != (op.getN() / tile) * (op.getK() / tile)
         || llvm::any_of(blockScales.asArrayRef(), [](float scale) {
             return !std::isfinite(scale) || scale <= 0.f;
         })))
-        return op.emitOpError("rhs_block_scales requires positive finite FP8 scales in [N/32,K/32] order");
+        return op.emitOpError("rhs_block_scales requires positive finite scales in output-tile, reduction-tile order");
     if (fp8 && !llvm::isa<mlir::BlockArgument>(op.getLhs()))
         return op.emitOpError("use connected graph layout planning for an intermediate FP8 projection activation");
     const bool w8a16 = is_lpu_16bit_float(lhsType.getElementType())
@@ -194,11 +194,15 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
             flags.set("replicated_result", rewriter.getBoolAttr(true));
             config = flags.getDictionary(rewriter.getContext());
         }
-        if (fp8) {
+        if (fp8 || blockScales) {
             mlir::NamedAttrList flags(config);
             if (auto west = op->getAttrOfType<mlir::FloatAttr>("rhs_scale_west"))
                 flags.set("rhs_scale_west", west);
             if (blockScales) flags.set("rhs_block_scales", blockScales);
+            if (auto live=op->getAttrOfType<mlir::IntegerAttr>("graph_live_output_columns"))
+                flags.set("graph_live_output_columns",live);
+            if (auto order=op->getAttrOfType<mlir::BoolAttr>("graph_pair_order_reversed"))
+                flags.set("graph_pair_order_reversed",order);
             config = flags.getDictionary(rewriter.getContext());
         }
         const mlir::Value oldResult = op.getResult();

@@ -14,9 +14,10 @@ import numpy as np
 from deepseek_v41_swa_test import Model
 from deepseek_v41_engram_test import reference as engram_reference
 from deepseek_v41_mhc_test import reference as mixes_reference, collapse, expand, metric
-from deepseek_v41_swa_core_test import reference as swa_reference
+from deepseek_v41_layer_swa import build_swa, check_decode_outputs, load_cache
+from deepseek_v41_engram_batch_decode_test import prepare_forked_lookup
 from deepseek_v41_qkv_norm_test import run, trace_times
-from deepseek_v41_qkv_reference import REVISION, project_bf16_activation, project_grouped_bf16_activation, rope
+from deepseek_v41_qkv_reference import REVISION, project_bf16_activation, project_grouped_bf16_activation
 from import_hf_decoder_layer import bf16, read_bf16
 
 
@@ -64,9 +65,21 @@ def main():
     p.add_argument('--reuse-program',action='store_true')
     p.add_argument('--verify-only',action='store_true')
     p.add_argument('--table-manifest', type=Path, help='Row-table ingress manifest for the real C2C input')
+    p.add_argument('--decode-batch32-from', type=Path, help='Verified layer-1 S32 or B32 device KV state')
+    p.add_argument('--hash-runtime', type=Path, help='Directory containing ftlpu_engram_hash.exe')
+    p.add_argument('--compiler', type=Path, help='Override the compiler executable')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     assert not a.verify_only or a.reuse_program
-    manifest_path = a.table_manifest or a.lookup_dir/'table_input.txt'
+    decode = a.decode_batch32_from is not None
+    position, prior = 0, None
+    lookup_dir = a.lookup_dir.resolve()
+    if decode:
+        if a.table_manifest or not a.hash_runtime:
+            p.error('B32 decode requires --hash-runtime and builds its indexed table manifest')
+        position, prior = load_cache(a.decode_batch32_from, 1)
+        lookup_dir = prepare_forked_lookup(lookup_dir, a.hash_runtime.resolve(), out / 'lookup',
+                                           position, a.decode_batch32_from)
+    manifest_path = a.table_manifest or lookup_dir/'table_input.txt'
     record_table_fixture(out,manifest_path,a.reuse_program)
     config=json.loads(a.model_config.read_text())['text_config']
     assert config['compress_ratios'][1]==0 and 1 in config['engram_layer_ids']
@@ -87,11 +100,11 @@ def main():
         value=load(root,manifest,key);dtype=manifest['tensors'][key]['dtype']
         model.input(role,value,{'BF16':'bf16','F32':'f32','F8_E4M3':'f8E4M3FN','F8_E8M0':'f8E8M0FNU'}[dtype])
         values[role]=value;return value
-    rng=np.random.default_rng(411181)
+    rng=np.random.default_rng(411181 + (position+1 if decode else 0))
     x=bf16(rng.normal(0,.3,(t,4,d)).astype('f4')*np.array([.7,1.,1.3,1.6],dtype='f4')[None,:,None])
     incoming=bf16(rng.uniform(.1,.9,(t,4)).astype('f4'))
     model.input('residual_in',x);model.input('incoming_pre',incoming)
-    lookup=read_bf16(a.lookup_dir/'lookup.expected.bf16.bin',(t,6144));model.input('lookup',lookup)
+    lookup=read_bf16(lookup_dir/'lookup.expected.bf16.bin',(t,6144));model.input('lookup',lookup)
     ew,es=parameter('eg_wkv',True),parameter('eg_wkv_scale',True)
     eq,ek=parameter('eg_q_weight',True),parameter('eg_k_weight',True)
     egp=model.projection('engram_projection','lookup','eg_wkv','eg_wkv_scale',t,5*d)
@@ -133,17 +146,7 @@ def main():
     kv=project('kv_raw','attention_rmsnorm',norm,'attn_wkv')
     qn=normalize('q_norm','q_a',qa,'attn_q_norm');kn=normalize('kv_norm','kv_raw',kv,'attn_kv_norm')
     qb=project('q_b','q_norm',qn,'attn_wq_b')
-    qr=model.rotary('q_rope',model.reshape('q_heads','q_b',(t,64,512)),64)
-    kr=model.rotary('kv_rope',model.reshape('kv_head','kv_norm',(t,1,512)),1)
-    qref=rope(qb.reshape(t,64,512),64,10000);kref=rope(kn.reshape(t,1,512),64,10000).reshape(t,512)
-    q=model.reshape('swa_query',qr,(1,t,64,512));k=model.reshape('swa_kv',kr,(1,t,1,512))
-    sinks=parameter('attn_attn_sink')
-    context=model.op('swa','dense_attention',[q,k,k],(1,t,64,512),
-        f'scale={512**-.5:.9e}:f32,causal=true,query_position=0:i64,sliding_window=128:i64,attention_sinks=array<f32:'+','.join(f'{v:.9e}' for v in sinks)+'>')
-    cref=swa_reference(qref,kref,sinks,window=128,query_position=0).reshape(t,64,512)
-    inv=model.rotary('context_inverse_rope',model.reshape('context_heads',context,(t,64,512)),64,True)
-    flat=model.reshape('context_flat',inv,(t,32768));iref=rope(cref,64,10000,inverse=True).reshape(t,32768)
-    gold['context_flat']=iref
+    flat, iref, kref = build_swa(model, qb, kn, parameter, gold, prior, position)
     oa=project('o_a',flat,iref,'attn_wo_a',8);ob=project('o_b','o_a',oa,'attn_wo_b')
     model.op('attention_residual','hc_post',['o_b','engram_out',an[1],an[2]],(t,4,d),generic=True)
     residual=expand(ob,eout,ar[1],ar[2]);gold['attention_residual']=residual
@@ -154,6 +157,8 @@ def main():
     names=['moe_input','attention_residual','ffn_pre','ffn_post','ffn_comb','kv_state','engram_out','engram_gate','attn_pre','attn_post','attn_comb']
     names+=['engram_projection','attention_rmsnorm','q_a','kv_raw','q_norm','kv_norm','q_b','context_flat','o_a','o_b']
     column_outputs=set(names[:11])
+    if decode:
+        names.append('updated_cache')
     outputs=[]
     for name in names:
         np.save(out/(name+'.expected.npy'),gold[name])
@@ -172,13 +177,21 @@ def main():
         persistent_state=dict(kv=[t,512],position=t,hash_history='host lookup fixture; last three compressed IDs'),
         outputs={n:list(gold[n].shape) for n in names},limits=dict(relative_l2=.01,cosine=.9999,engram_gate_max_abs=.002),
         raw_macro=True,command=[sys.executable,*sys.argv])
-    exe=lambda area,name:a.build_dir.resolve()/area/(name+'.exe')
+    if decode:
+        record.update(batch=t, q_len=1, sequence=1, prior_position=position, next_position=position+1,
+                      state_source=str(a.decode_batch32_from.resolve()),
+                      persistent_state=dict(kv=[min(position+1,128),t,512], position=position+1,
+                                            hash_history='forked common prefix, one independent host history per request'),
+                      fixture='32 asymmetric synthetic four-stream residual inputs and non-one-hot incoming pre mixes; common token prefix')
+    exe=lambda area,name:(a.compiler.resolve() if area=='compiler' and a.compiler else a.build_dir.resolve()/area/(name+'.exe'))
     record['execution_command']=[str(exe('runtime','compiled_stage_file_runner')),
         str(out/'program.ftlpu'),str(out/'inputs.txt'),str(out/'actual'),str(out/'runtime.pipeline.csv')]
     record['verification_only']=a.verify_only
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     try:
+        record['status']='checking_program' if a.reuse_program else 'compiling'
+        (out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')
         sig={str(q.resolve()):digest(q) for q in (kernel,a.target_config,exe('compiler','ftlpu-compile'),
             exe('runtime','compiled_stage_file_runner'),exe('runtime','ftlpu_icu_program_export'),
             a.weights/'provenance.json',a.engram_weights/'provenance.json',manifest_path)}
@@ -212,6 +225,8 @@ def main():
             errors[name]=metric(actual,gold[name])
             actuals[name]=actual
         record['metrics']=errors
+        if decode:
+            check_decode_outputs(actuals, gold, position, record)
         assert all(m['finite'] and m['relative_l2']<.01 and m['cosine']>.9999 for m in errors.values()),errors
         assert errors['engram_gate']['max_abs']<.002
         local={}
@@ -229,6 +244,8 @@ def main():
         record['local_metrics']=local
         run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs','--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
         stats=dict(re.findall(r'(\w+)=(\d+)',(out/'execution.log').read_text().splitlines()[-1]));assert stats['host_operations']=='0'
+        if decode:
+            assert int(stats['table_input_rows']) == t*24,stats
         record.update(status='passed',runtime=stats,timing=trace_times(out/'runtime.pipeline.csv'))
     except Exception as error:record.update(status='failed',error=str(error));raise
     finally:(out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')

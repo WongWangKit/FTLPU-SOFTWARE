@@ -52,13 +52,13 @@ public:
                 throw std::runtime_error("binary contains a duplicate computation ICU queue");
             if (const auto runs=inspect_mxm_macro_runs(program,q,max_issues)) {
                 for (const auto& run:*runs) {
-                    all_issues_.add(run.first,run.last);
+                    all_issues_.add(run.first,run.last,run.stride);
                     if (run.result_stream) {
                         const auto base=*run.result_stream % streams_;
                         if (h.mxm_result_streams > streams_-base)
                             throw std::invalid_argument("overlap proof MXM result SR range is invalid");
                         for (std::size_t i=0;i<h.mxm_result_streams;++i)
-                            stream_issues_[base+i].add(run.first,run.last);
+                            stream_issues_[base+i].add(run.first,run.last,run.stride);
                     }
                 }
                 return true;
@@ -67,12 +67,19 @@ public:
             const auto runs = inspect_mem_macro_runs(program, q, max_issues);
             if (!runs) return false;
             for (const auto& run : *runs) {
-                all_issues_.add(run.first, run.last);
-                mem_issues_[q.index].add(run.first, run.last);
+                all_issues_.add(run.first, run.last, run.stride);
+                mem_issues_[q.index].add(run.first, run.last, run.stride);
                 if (run.stream >= 2 * streams_)
                     throw std::invalid_argument("overlap proof packed SR is invalid");
                 if (run.stream >= streams_)
-                    stream_issues_[run.stream - streams_].add(run.first, run.last);
+                    stream_issues_[run.stream - streams_].add(run.first, run.last, run.stride);
+                // Address selection stays within this MEM queue. Reserve the
+                // map SR as well as the data route for the whole issue train.
+                if (run.map_stream) {
+                    if (*run.map_stream >= 2 * streams_)
+                        throw std::invalid_argument("overlap proof Gather map SR is invalid");
+                    stream_issues_[*run.map_stream % streams_].add(run.first,run.last,run.stride);
+                }
             }
             return true;
         });
@@ -98,8 +105,14 @@ public:
             switch (c.instruction_kind) {
             case InstructionKind::Mem: {
                 const auto m = isa::decode_mem_instruction(bits);
-                if (m.opcode != MemOpcode::Read && m.opcode != MemOpcode::Write)
-                    throw std::invalid_argument("overlap proof requires direct MEM addresses");
+                if (m.opcode != MemOpcode::Read && m.opcode != MemOpcode::Write &&
+                    m.opcode != MemOpcode::Gather)
+                    throw std::invalid_argument("unsupported MEM opcode in overlap proof");
+                if (m.opcode == MemOpcode::Gather) {
+                    if (m.map_stream >= 2 * streams_)
+                        throw std::invalid_argument("overlap proof Gather map SR is invalid");
+                    mark(m.map_stream % streams_,1);
+                }
                 mem_issues_[q.index].push_back(issue.cycle);
                 packed(m.stream);
                 break;
@@ -223,7 +236,13 @@ private:
     // tails keep their separate crossing-stop check.
     struct IssueCycles {
         std::vector<Span> runs;
-        void add(std::uint64_t first, std::uint64_t last) {
+        struct Train { std::uint64_t first, last, stride; };
+        std::vector<Train> trains;
+        void add(std::uint64_t first, std::uint64_t last, std::uint32_t stride = 1) {
+            if (stride > 1) {
+                trains.push_back({first, last, stride});
+                return;
+            }
             if (!runs.empty() && first >= runs.back().first && first <= runs.back().second + 1)
                 runs.back().second = std::max(runs.back().second, last);
             else
@@ -245,8 +264,15 @@ private:
     static std::uint64_t release(const IssueCycles& issues,
                                  std::uint32_t stop,std::uint64_t guard) {
         const auto next = std::ranges::lower_bound(issues.runs, stop, {}, &Span::first);
-        if (next == issues.runs.begin()) return 0;
-        return std::min<std::uint64_t>((next - 1)->second, stop - 1) + guard;
+        std::uint64_t until = next == issues.runs.begin() ? 0
+            : std::min<std::uint64_t>((next - 1)->second, stop - 1) + guard;
+        for (const auto& train : issues.trains) {
+            if (train.first >= stop) continue;
+            const auto limit = std::min<std::uint64_t>(train.last, stop - 1);
+            const auto previous = limit - (limit - train.first) % train.stride;
+            until = std::max(until, previous + guard);
+        }
+        return until;
     }
     std::size_t streams_,lanes_;
     std::uint64_t tile_rows_,guard_{};

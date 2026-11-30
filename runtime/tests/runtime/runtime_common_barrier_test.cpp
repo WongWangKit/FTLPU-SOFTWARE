@@ -505,13 +505,15 @@ void mem_macro_calendar_matches_pointwise()
     const auto write = mem(MemInstruction::Write(48, StreamId::East(2)));
     const IcuMacroSchedule rows {12, 8, 1, -1, 3, 80, 3, IcuInductionTarget::MemAddress};
     const IcuMacroSchedule sparse {216, 4, 3, 1, 1, 1, 0, IcuInductionTarget::MemAddress};
+    const IcuMacroSchedule regular {232, 2, 39, 1, 3, 78, 2, IcuInductionTarget::MemAddress};
     image.queues.push_back({QueueKind::Mem, macro_queue(), {
-        encode_macro_schedule_command(write, sparse), encode_macro_schedule_command(read, rows)}});
+        encode_macro_schedule_command(write, regular), encode_macro_schedule_command(write, sparse),
+        encode_macro_schedule_command(read, rows)}});
 
     // Build the independent pointwise calendar from the ordinary inspector,
     // using Native instructions/NOPs so it cannot take the interval path.
     const auto expanded = inspect_logical_issues(image);
-    require(expanded.functional_issues == 28, "unexpected pointwise MEM count");
+    require(expanded.functional_issues == 34, "unexpected pointwise MEM count");
     auto native = image;
     auto& commands = native.queues.front().commands;
     commands.clear();
@@ -522,7 +524,7 @@ void mem_macro_calendar_matches_pointwise()
         commands.push_back(issue.instruction);
         next = issue.cycle + 1;
     }
-    const CommonOverlapCalendar pointwise(native), compact(image, 7);
+    const CommonOverlapCalendar pointwise(native), compact(image, 8);
     const std::array<std::size_t, 1> queues {macro_queue()};
     const auto selection = [&](const CommonOverlapCalendar& calendar, std::uint32_t stop,
                                std::span<const std::size_t> ports) -> std::optional<CommonOverlapCalendar::Selection> {
@@ -547,14 +549,39 @@ void mem_macro_calendar_matches_pointwise()
                     "MEM row compression altered lease validation");
     }
 
+    // A Gather reads its map SR even when the destination stream or a DMA
+    // page uses a different MEM queue. Exercise both calendar inspectors.
+    const auto gather = mem(MemInstruction::Gather(StreamId::West(31),StreamId::East(8)));
+    const std::uint16_t map = 8, data = 31, idle = 2;
+    for (bool macro : {false,true}) {
+        auto indirect = image;
+        auto& program = indirect.queues.front().commands;
+        if (macro)
+            program = {encode_macro_schedule_command(gather,
+                IcuMacroSchedule{12,2,1,0,1,1,0,IcuInductionTarget::None})};
+        else
+            program = {encode_icu_control_raw_word(IcuControlInstruction::Nop(12)),gather,gather};
+        CommonOverlapCalendar calendar(indirect);
+        calendar.validate(0,512,{}, {&idle,1});
+        rejects([&]{calendar.validate(0,512,{}, {&map,1});},"Gather map SR accepted a competing lease");
+        rejects([&]{calendar.validate(0,512,{}, {&data,1});},"Gather result SR accepted a competing lease");
+        rejects([&]{calendar.validate(0,512,queues, {&idle,1});},"Gather MEM port accepted a competing lease");
+    }
     bool bounded = false;
-    try { CommonOverlapCalendar over_budget(image, 6); }
+    try { CommonOverlapCalendar over_budget(image, 7); }
     catch (const LogicalIssueAnalysisLimit&) { bounded = true; }
     require(bounded, "MEM row proof ignored its work budget");
     auto collision = image;
     collision.queues[0].commands.push_back(encode_macro_schedule_command(write,
         IcuMacroSchedule {14, 1, 1, 0, 1, 1, 0, IcuInductionTarget::None}));
     rejects([&] { CommonOverlapCalendar invalid(collision); }, "overlapping MEM rows were accepted");
+    auto interleaved = image;
+    auto shifted = regular;
+    ++shifted.start_cycle;
+    interleaved.queues[0].commands.push_back(encode_macro_schedule_command(write, shifted));
+    const CommonOverlapCalendar legal_interleave(interleaved);
+    interleaved.queues[0].commands.push_back(encode_macro_schedule_command(write, regular));
+    rejects([&]{ CommonOverlapCalendar invalid(interleaved); }, "duplicate sparse issue accepted");
     auto out_of_range = image;
     auto underflow = rows;
     underflow.inner_stride = -12;
@@ -630,7 +657,7 @@ void mixed_macro_calendar_matches_pointwise()
         {20,4,1,-32,3,64,0,IcuInductionTarget::MxmAccumulatorAddress});
     rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM accumulator underflow was accepted");
     bad=image;bad.queues[1].commands[0]=mxm(MxmControlInstruction::IWColumn(0,1,0),
-        {8,4,1,1,3,64,32,IcuInductionTarget::MxmWeightColumn});
+        {8,4,1,1,3,64,static_cast<std::int64_t>(hw::kMxmColumns),IcuInductionTarget::MxmWeightColumn});
     rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM weight-column overflow was accepted");
     bad=image;bad.max_cycle=220;
     rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM interval beyond horizon was accepted");
@@ -643,10 +670,16 @@ void mixed_macro_calendar_matches_pointwise()
     CommonOverlapCalendar large_compact(large,1);
 }
 }
-int main()
+int main(int argc,char** argv)
 try {
+    const bool calendarsOnly=argc==2 && std::string_view(argv[1])=="--calendars-only";
+    if(argc!=1 && !calendarsOnly)throw std::invalid_argument("expected [--calendars-only]");
     mem_macro_calendar_matches_pointwise();
     mixed_macro_calendar_matches_pointwise();
+    if(calendarsOnly) {
+        std::cout<<"MEM and MXM overlap calendars passed against expanded instructions\n";
+        return 0;
+    }
     BinaryProgram chainProgram;
     VxmLaneAluInstruction chain;
     chain.lhs = VxmLaneOperand::StreamBFloat16();
