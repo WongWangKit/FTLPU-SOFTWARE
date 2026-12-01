@@ -232,6 +232,27 @@ def AttentionCoreOp : FTLPU_Kernel_Op<"attention_core", [Pure]> {
   let hasVerifier = 1;
 }
 
+def IndexerScoreOp : FTLPU_Kernel_Op<"indexer_score", [Pure]> {
+  let summary = "FP32 weighted sum of rectified query/key dots";
+  let arguments = (ins AnyRankedTensor:$query, AnyRankedTensor:$keys,
+                       AnyRankedTensor:$head_weights);
+  let results = (outs AnyRankedTensor:$scores);
+  let assemblyFormat = "$query `,` $keys `,` $head_weights attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def Top512IndicesOp : FTLPU_Kernel_Op<"top512_indices", [Pure]> {
+  let summary = "Select up to 512 score positions and return them in ascending order";
+  let description = [{
+    Higher scores win, and lower original positions win ties. Inputs have no
+    NaNs. The result contains the original (nonnegative) positions as i32.
+  }];
+  let arguments = (ins AnyRankedTensor:$scores);
+  let results = (outs AnyRankedTensor:$indices);
+  let assemblyFormat = "$scores attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 def SoftmaxOp : FTLPU_Kernel_Op<"softmax", [Pure]> {
   let summary = "Row softmax with optional causal masking";
   let arguments = (ins AnyRankedTensor:$input, I64Attr:$axis,
