@@ -12,6 +12,7 @@
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/csa2_program.hpp"
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 
@@ -316,6 +317,67 @@ void select_moe_profile(
         llvm::errs() << "Triton MoE: no matching measured shape, using native expert\n";
 }
 
+// CSA2 has a runtime-dependent Radix workset, so its executable contains
+// static Indexer instruction images and a separate host-driven Radix plan.
+bool lower_csa2(mlir::ModuleOp module, const Args& args,
+               bool configured_target)
+{
+    namespace csa2 = ftlpu::software::runtime::csa2;
+    using namespace ftlpu::compiler::kernel;
+    IndexerScoreOp score;
+    Top512IndicesOp top;
+    unsigned score_count = 0, top_count = 0;
+    module.walk([&](IndexerScoreOp op) { score = op; ++score_count; });
+    module.walk([&](Top512IndicesOp op) { top = op; ++top_count; });
+    if (!score_count && !top_count) return false;
+    if (score_count > 1 || top_count > 1 || !configured_target ||
+        args.weight_bank >= 0 || args.direct_ffn_up_3d ||
+        args.verify_icu_issues || args.common_barrier ||
+        args.sxm_architecture == "wide" || !args.triton.manifest.empty())
+        throw std::runtime_error("CSA2 requires its configured LPU32 local-SXM target and placement");
+    if (mlir::failed(mlir::verify(module)))
+        throw std::runtime_error("invalid CSA2 Kernel IR");
+    auto root = score ? score.getOperation() : top.getOperation();
+    auto function = root->getParentOfType<mlir::func::FuncOp>();
+    auto functions = module.getOps<mlir::func::FuncOp>();
+    if (!function || !function.getBody().hasOneBlock() ||
+        std::distance(functions.begin(), functions.end()) != 1)
+        throw std::runtime_error("CSA2 lowering expects one standalone function");
+    auto& body = function.getBody().front();
+    auto result = llvm::dyn_cast<mlir::func::ReturnOp>(body.getTerminator());
+    const auto output = top ? mlir::Value(top.getIndices()) : mlir::Value(score.getScores());
+    if (&body.front() != root || !result || result.getNumOperands() != 1 ||
+        result.getOperand(0) != output ||
+        (top ? top->getNextNode() : score->getNextNode()) != result.getOperation() ||
+        (score && top && (score->getNextNode() != top.getOperation() ||
+                         top.getScores() != score.getScores())))
+        throw std::runtime_error("CSA2 expects a standalone kernel or the connected Indexer-to-Top512 result");
+    const auto operands = root->getOperands();
+    if (operands.size() != body.getNumArguments() ||
+        !std::equal(operands.begin(), operands.end(), body.args_begin()))
+        throw std::runtime_error("CSA2 input order is query, keys, head weights or standalone scores");
+
+    const auto scores = score ? score.getScores().getType() : top.getScores().getType();
+    const auto count = scores.getDimSize(0);
+    if (count < 512 || count > 16384 || (top && top.getIndices().getType().getDimSize(0) != 512))
+        throw std::runtime_error("CSA2 lowering requires 512..16384 candidates");
+    csa2::ExecutionPlan plan{static_cast<csa2::U>(count)};
+    if (score) {
+        const auto query = score.getQuery().getType();
+        const auto heads = query.getDimSize(0);
+        const auto dimension = query.getDimSize(1);
+        if (heads > 32 || dimension > 128)
+            throw std::runtime_error("CSA2 Indexer exceeds the Direct16 head or dimension limit");
+        plan.indexer = csa2::lower_indexer({plan.candidates,
+            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)});
+    }
+    if (top) plan.top512 = csa2::lower_top512(plan.candidates, 64);
+    if (args.output.has_parent_path())
+        std::filesystem::create_directories(args.output.parent_path());
+    csa2::write_csa2_plan(plan, args.output);
+    return true;
+}
+
 // MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot
 // expand its expert tasks without evaluating the router at compile time.
 bool lower_moe(mlir::ModuleOp module, const Args& args)
@@ -445,6 +507,13 @@ try {
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
     const auto target = load_target(args.target_config);
+    if (args.input_stage == InputStage::StableHlo)
+        for (auto function : module->getOps<mlir::func::FuncOp>())
+            ftlpu::compiler::recognize_csa2_kernels(function);
+    if ((args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) &&
+        lower_csa2(*module, args, args.target_config.empty() ||
+            target.to_attribute(&context) == load_target({}).to_attribute(&context)))
+        return 0;
     if (args.input_stage == InputStage::Kernel) {
         using ftlpu::compiler::kernel::PackedFp4ProjectionOp;
         PackedFp4ProjectionOp packed;

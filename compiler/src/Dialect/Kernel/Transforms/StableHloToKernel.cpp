@@ -4,10 +4,13 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 
+#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -593,6 +596,163 @@ std::optional<FfnMatch> match_ffn(mlir::Operation* final_convert)
     return FfnMatch {final_convert, down_dot, *swiglu};
 }
 
+namespace hlo = mlir::stablehlo;
+
+// Match the exact binary reducer/comparator body, including the order of its
+// first operand pair. Stable sort then breaks score ties by original position.
+mlir::Operation* ordered_binary_body(mlir::Region& region, llvm::StringRef name)
+{
+    auto& block = region.front();
+    if (block.getNumArguments() < 2 || block.getOperations().size() != 2)
+        return nullptr;
+    auto* operation = &block.front();
+    auto* ret = block.getTerminator();
+    if (!named(operation, name) || operation->getNumOperands() != 2 ||
+        operation->getOperand(0) != block.getArgument(0) ||
+        operation->getOperand(1) != block.getArgument(1) ||
+        !named(ret, "stablehlo.return") || ret->getNumOperands() != 1 ||
+        ret->getOperand(0) != operation->getResult(0))
+        return nullptr;
+    return operation;
+}
+
+bool compare_body(hlo::SortOp sort, hlo::ComparisonDirection direction,
+                  hlo::ComparisonType type)
+{
+    auto compare = llvm::dyn_cast_or_null<hlo::CompareOp>(
+        ordered_binary_body(sort.getComparator(), "stablehlo.compare"));
+    return compare && compare.getComparisonDirection() == direction &&
+        (!compare.getCompareType() || *compare.getCompareType() == type);
+}
+
+mlir::Value match_top512(hlo::SortOp sorted_positions)
+{
+    if (sorted_positions.getDimension() != 0 ||
+        sorted_positions->getNumOperands() != 1 ||
+        !compare_body(sorted_positions, hlo::ComparisonDirection::LT,
+                      hlo::ComparisonType::SIGNED))
+        return {};
+    auto slice = sorted_positions->getOperand(0).getDefiningOp<hlo::SliceOp>();
+    if (!slice || slice.getStartIndices() != llvm::ArrayRef<int64_t>{0} ||
+        slice.getStrides() != llvm::ArrayRef<int64_t>{1})
+        return {};
+    const auto index = llvm::dyn_cast<mlir::OpResult>(slice.getOperand());
+    auto sort = slice.getOperand().getDefiningOp<hlo::SortOp>();
+    if (!sort || !index || index.getResultNumber() != 1 ||
+        sort->getNumOperands() != 2 || sort.getDimension() != 0 ||
+        !sort.getIsStable() ||
+        !compare_body(sort, hlo::ComparisonDirection::GT,
+                      hlo::ComparisonType::FLOAT))
+        return {};
+    const auto scores = sort->getOperand(0);
+    const auto shape = llvm::dyn_cast<mlir::RankedTensorType>(scores.getType());
+    const auto ids = llvm::dyn_cast<mlir::RankedTensorType>(index.getType());
+    auto iota = sort->getOperand(1).getDefiningOp<hlo::IotaOp>();
+    if (!shape || !ids || !shape.hasStaticShape() || shape.getRank() != 1 ||
+        shape.getDimSize(0) <= 0 || !shape.getElementType().isF32() ||
+        !ids.getElementType().isInteger(32) || !iota ||
+        iota.getIotaDimension() != 0 ||
+        slice.getLimitIndices() != llvm::ArrayRef<int64_t>{
+            std::min<int64_t>(512, shape.getDimSize(0))})
+        return {};
+    return scores;
+}
+
+std::optional<std::array<mlir::Value, 3>> match_indexer(hlo::ReduceOp reduce)
+{
+    if (reduce->getNumOperands() != 2 || reduce->getNumResults() != 1 ||
+        reduce.getDimensions() != llvm::ArrayRef<int64_t>{1} ||
+        scalar_constant(reduce->getOperand(1)) != 0.0f ||
+        !ordered_binary_body(reduce.getBody(), "stablehlo.add"))
+        return std::nullopt;
+    auto* multiply = defining(reduce->getOperand(0), "stablehlo.multiply");
+    if (!multiply) return std::nullopt;
+    for (unsigned order : {0u, 1u}) {
+        auto weights = multiply->getOperand(order)
+            .getDefiningOp<hlo::BroadcastInDimOp>();
+        auto* relu = defining(multiply->getOperand(1 - order), "stablehlo.maximum");
+        if (!weights || weights.getBroadcastDimensions() != llvm::ArrayRef<int64_t>{1} ||
+            !relu)
+            continue;
+        for (unsigned data : {0u, 1u}) {
+            if (scalar_constant(relu->getOperand(1 - data)) != 0.0f) continue;
+            auto dot = relu->getOperand(data).getDefiningOp<hlo::DotGeneralOp>();
+            if (!dot || dot->getAttr("algorithm")) continue;
+            const auto lhs = llvm::dyn_cast<mlir::RankedTensorType>(dot.getLhs().getType());
+            const auto rhs = llvm::dyn_cast<mlir::RankedTensorType>(dot.getRhs().getType());
+            if (!lhs || !rhs || !lhs.getElementType().isF32() ||
+                !rhs.getElementType().isF32())
+                continue;
+            const auto dims = dot.getDotDimensionNumbers();
+            if (!dims.getLhsBatchingDimensions().empty() ||
+                !dims.getRhsBatchingDimensions().empty() ||
+                dims.getLhsContractingDimensions() != llvm::ArrayRef<int64_t>{1} ||
+                dims.getRhsContractingDimensions() != llvm::ArrayRef<int64_t>{1})
+                continue;
+            const auto keys = converted_source(dot.getLhs());
+            const auto query = converted_source(dot.getRhs());
+            const auto weight_type = llvm::dyn_cast<mlir::RankedTensorType>(
+                weights.getOperand().getType());
+            if (!keys || !query || !weight_type || !weight_type.hasStaticShape() ||
+                weight_type.getRank() != 1 ||
+                !weight_type.getElementType().isF32())
+                continue;
+            const auto key_type = llvm::dyn_cast<mlir::RankedTensorType>(keys.getType());
+            const auto query_type = llvm::dyn_cast<mlir::RankedTensorType>(query.getType());
+            const auto result = llvm::dyn_cast<mlir::RankedTensorType>(
+                reduce->getResult(0).getType());
+            if (!key_type || !query_type || !result ||
+                !key_type.hasStaticShape() || !query_type.hasStaticShape() ||
+                !result.hasStaticShape() || key_type.getRank() != 2 ||
+                query_type.getRank() != 2 || result.getRank() != 1 ||
+                !key_type.getElementType().isBF16() ||
+                !query_type.getElementType().isBF16() ||
+                !result.getElementType().isF32())
+                continue;
+            return std::array<mlir::Value, 3>{query, keys, weights.getOperand()};
+        }
+    }
+    return std::nullopt;
+}
+
+void recognize_csa2(mlir::func::FuncOp function, mlir::IRRewriter& rewriter)
+{
+    llvm::SmallVector<hlo::SortOp> sorts;
+    llvm::SmallVector<hlo::ReduceOp> reductions;
+    llvm::SmallPtrSet<mlir::Operation*, 32> replaced_inputs;
+    function.walk([&](hlo::SortOp sort) { sorts.push_back(sort); });
+    function.walk([&](hlo::ReduceOp reduce) { reductions.push_back(reduce); });
+    for (auto sort : llvm::reverse(sorts)) {
+        const auto scores = match_top512(sort);
+        if (!scores) continue;
+        collect_backward_slice(sort->getOperand(0), replaced_inputs);
+        rewriter.setInsertionPoint(sort);
+        mlir::OperationState state(sort.getLoc(), kernel::Top512IndicesOp::getOperationName());
+        state.addOperands(scores);
+        state.addTypes(sort->getResultTypes());
+        rewriter.replaceOp(sort, rewriter.create(state)->getResults());
+    }
+    for (auto reduce : reductions) {
+        const auto operands = match_indexer(reduce);
+        if (!operands) continue;
+        for (auto operand : reduce->getOperands())
+            collect_backward_slice(operand, replaced_inputs);
+        rewriter.setInsertionPoint(reduce);
+        mlir::OperationState state(reduce.getLoc(), kernel::IndexerScoreOp::getOperationName());
+        state.addOperands(*operands);
+        state.addTypes(reduce->getResultTypes());
+        rewriter.replaceOp(reduce, rewriter.create(state)->getResults());
+    }
+    for (auto& block : function.getBody()) {
+        for (auto iterator = block.rbegin(); iterator != block.rend();) {
+            auto* operation = &*iterator++;
+            if (replaced_inputs.contains(operation) && operation->use_empty() &&
+                mlir::isMemoryEffectFree(operation))
+                rewriter.eraseOp(operation);
+        }
+    }
+}
+
 class LowerStableHloToKernelPass final
     : public mlir::PassWrapper<LowerStableHloToKernelPass, mlir::OperationPass<mlir::func::FuncOp>> {
 public:
@@ -606,12 +766,13 @@ public:
 
     void runOnOperation() final
     {
+        mlir::IRRewriter rewriter(&getContext());
+        recognize_csa2(getOperation(), rewriter);
         llvm::SmallVector<mlir::Operation*> attention_roots;
         getOperation().walk([&](mlir::Operation* operation) {
             if (named(operation, "stablehlo.dot_general"))
                 attention_roots.push_back(operation);
         });
-        mlir::IRRewriter rewriter(&getContext());
         llvm::SmallPtrSet<mlir::Operation*, 32> erased_attention_operations;
         for (mlir::Operation* root : llvm::reverse(attention_roots)) {
             if (erased_attention_operations.contains(root)) continue;
@@ -1104,6 +1265,12 @@ public:
 std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass()
 {
     return std::make_unique<LowerStableHloToKernelPass>();
+}
+
+void recognize_csa2_kernels(mlir::func::FuncOp function)
+{
+    mlir::IRRewriter rewriter(function.getContext());
+    recognize_csa2(function, rewriter);
 }
 
 void register_ftlpu_passes()

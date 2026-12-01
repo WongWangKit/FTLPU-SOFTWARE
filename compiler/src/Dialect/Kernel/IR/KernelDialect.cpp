@@ -4,6 +4,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -22,6 +23,39 @@ void KernelDialect::initialize()
 #define GET_OP_LIST
 #include "ftlpu/compiler/Dialect/Kernel/IR/KernelOps.cpp.inc"
         >();
+}
+
+LogicalResult IndexerScoreOp::verify()
+{
+    const auto q = getQuery().getType();
+    const auto keys = getKeys().getType();
+    const auto weights = getHeadWeights().getType();
+    const auto scores = getScores().getType();
+    if (!q.hasStaticShape() || !keys.hasStaticShape() ||
+        !weights.hasStaticShape() || !scores.hasStaticShape() ||
+        q.getRank() != 2 || keys.getRank() != 2 || weights.getRank() != 1 ||
+        scores.getRank() != 1 || !q.getElementType().isBF16() ||
+        !keys.getElementType().isBF16() || !weights.getElementType().isF32() ||
+        !scores.getElementType().isF32() || q.getDimSize(0) <= 0 ||
+        q.getDimSize(1) <= 0 || keys.getDimSize(0) <= 0 ||
+        q.getDimSize(1) != keys.getDimSize(1) ||
+        q.getDimSize(0) != weights.getDimSize(0) ||
+        keys.getDimSize(0) != scores.getDimSize(0))
+        return emitOpError("expects BF16 query[H,D], BF16 keys[N,D], FP32 weights[H] and FP32 scores[N]");
+    return success();
+}
+
+LogicalResult Top512IndicesOp::verify()
+{
+    const auto scores = getScores().getType();
+    const auto positions = getIndices().getType();
+    if (!scores.hasStaticShape() || !positions.hasStaticShape() ||
+        scores.getRank() != 1 || positions.getRank() != 1 ||
+        !scores.getElementType().isF32() || !positions.getElementType().isInteger(32) ||
+        scores.getDimSize(0) <= 0 ||
+        positions.getDimSize(0) != std::min<int64_t>(512, scores.getDimSize(0)))
+        return emitOpError("expects FP32 scores[N] and i32 positions[min(N,512)]");
+    return success();
 }
 
 LogicalResult MatmulOp::verify()

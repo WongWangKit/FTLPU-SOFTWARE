@@ -4,6 +4,7 @@
 #include "ftlpu/system/stream_topology_builder.hpp"
 
 #include <map>
+#include <bitset>
 
 namespace ftlpu::software::runtime {
 
@@ -15,6 +16,8 @@ struct VxmTopKWorkspace {
     std::uint32_t input_batch_stride{}; // zero uses the tight block count
     std::uint32_t mask_offset{};
     std::array<RoutingPlane, 4> indices{}, values{};
+    // Reuse a vector of column values for each row batch (e.g. a cutoff).
+    std::bitset<RouteVxmSelectSchedule::streams> broadcast_batches{};
 };
 
 // Emits one TOPK and the ordinary MEM Macros that supply its packed input
@@ -74,7 +77,8 @@ inline std::uint32_t append_vxm_topk(BinaryProgram& program, VxmTopKInstruction 
         const auto group = stream / VxmLane::kStreamGroupBytes;
         if (plane.hemisphere != ((instruction.west_input_groups >> group) & 1))
             throw std::invalid_argument("VXM TOPK input plane does not match the group source");
-        read_queues[stream] = reserve(plane, std::uint64_t(workspace.mask_offset) + input_rows);
+        read_queues[stream] = reserve(plane, std::uint64_t(workspace.mask_offset)
+            + (workspace.broadcast_batches[stream] ? blocks : input_rows));
         read_latencies[stream] = distance(layout.mem_ports.output_column(plane.slice, layout.vxm_input.direction),
             layout.vxm_input.column, layout.vxm_input.direction) + 1;
         if (first_bundle_cycle < read_latencies[stream] || first_bundle_cycle == 0)
@@ -104,7 +108,8 @@ inline std::uint32_t append_vxm_topk(BinaryProgram& program, VxmTopKInstruction 
     for (std::size_t batch = 0; batch < batches; ++batch) {
         for (std::size_t rank = 0; rank < instruction.k; ++rank) {
             for (std::size_t stream = 0; stream < workspace.input.size(); ++stream) {
-                const auto row = workspace.input[stream].base_row + batch * stride;
+                const auto row = workspace.input[stream].base_row
+                    + (workspace.broadcast_batches[stream] ? 0 : batch * stride);
                 const auto issue = arrival - read_latencies[stream];
                 const auto sr = stream_id(stream, layout.vxm_input.direction);
                 IcuMacroSchedule read;

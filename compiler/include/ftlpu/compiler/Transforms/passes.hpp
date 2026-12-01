@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 
+namespace mlir::func { class FuncOp; }
+
 namespace ftlpu::compiler {
 enum class FfnScheduleStrategy {
     Tail,
@@ -17,6 +19,7 @@ enum class AttentionScheduleStrategy {
 };
 
 std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass();
+void recognize_csa2_kernels(mlir::func::FuncOp function);
 std::unique_ptr<mlir::Pass> create_lower_connected_kernel_graph_pass();
 std::unique_ptr<mlir::Pass> create_lower_kernel_to_tensor_pass(
     std::int64_t weight_bank = -1);
