@@ -2,10 +2,45 @@
 import argparse
 import hashlib
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 import numpy as np
 from activation_batch_matmul_test import LogicalGraph, bf16, compile_graph, run
+
+def check_source_relay(exe, env, out, target, binary, report, relay):
+    replay = out / 'relay_replay'
+    replay.mkdir(exist_ok=True)
+    opt = exe('compiler', 'ftlpu_opt')
+    flags = ['--target-config', target, '--mxm-execution', 'ws', '--icu-compression', 'raw-macro']
+    plan, tensor, schedule = [replay / name for name in ('plan.mlir', 'physical.tensor.mlir', 'schedule.mlir')]
+    kernel = out / 'kernel.mlir'
+    run([opt, '--pipeline', 'ftlpu-kernel-to-plan', '--input', kernel, '--output', plan, *flags], replay/'plan.log', env)
+    symbolic = plan.read_text(encoding='utf-8')
+    assert 'gather_striped_lane_selection' in symbolic
+    run([opt, '--pipeline', 'ftlpu-plan-to-tensor', '--input', plan, '--kernel-input', kernel,
+         '--output', tensor, *flags], replay/'bind.log', env)
+    emit = [opt, '--pipeline', 'ftlpu-tensor-to-schedule', '--output', schedule, *flags]
+    run([*emit, '--input', tensor], replay/'schedule.log', env)
+    program = replay / 'replayed.ftlpu'
+    run([exe('compiler', 'ftlpu-compile'), '--input-stage', 'schedule', '--input', schedule,
+         '--output', program, *flags], replay/'assemble.log', env)
+    assert program.read_bytes() == binary.read_bytes()
+    # The relay rows are beyond the projection result, but the SXM must
+    # still read from those same MEM ICU queues during the unpack.
+    producer = next(p for p in report['memory_resource_allocations'] if p['name'] == 'graph.0:0')
+    row = producer['base_row'] + producer['rows']
+    bad_slot = (f"{{bank = {producer['banks'][0]} : i64, base_row = {row} : i64, "
+                f"first_slice = {producer['slices'][0]} : i64, rows_through = {relay['rows']} : i64}}")
+    name = f"{relay['side']}_planes{len(relay['slices'])}_bank0"
+    ir, count = re.subn(r'(' + name + r'\w* = \[)\{[^}]+\}', lambda m: m[1]+bad_slot, tensor.read_text())
+    assert count
+    wrong = replay / 'conflicting_source.tensor.mlir'
+    wrong.write_text(ir)
+    proc = subprocess.run(list(map(str, [*emit, '--input', wrong])), env=env, capture_output=True)
+    (replay / 'reject.log').write_bytes(proc.stderr)
+    assert proc.returncode and b'conflicts with live MEM or ICU queue' in proc.stderr
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -15,6 +50,8 @@ def main():
         help='Also broadcast the FP32 scalar result through a planar vector consumer')
     parser.add_argument('--with-fp32-transpose',action='store_true',
         help='Also export full-bit FP32 32x32 and 32x64 tile transposes')
+    parser.add_argument('--require-source-unpack',action='store_true',
+        help='Require the projection view to exercise a source-side SXM relay')
     args=parser.parse_args()
     out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     record=dict(status='preparing',scope='W8A16 projection followed by a partial paired-planar view and FP32 sum of squares',
@@ -97,6 +134,11 @@ def main():
                 assert mismatches==0,record['fp32_transpose'][-1]
         plan=json.loads((out/'graph_plan.json').read_text())
         allocations=plan.get('transport_buffer_allocations',[])
+        assert all(item["binding"] == "physical_tensor" for item in allocations)
+        if args.require_source_unpack:
+            relay = next(item for item in allocations if item['phase'] == 'partial_view_reduce'
+                         and item['relay_role'] == 'source_sxm_unpack' and item['rows'] > 0)
+            check_source_relay(exe, env, out, args.target_config.resolve(), binary, plan, relay)
         record.update(status='passed',actual=actual.tolist(),expected=expected.tolist(),
             transport_buffer_allocations=allocations,max_absolute_error=float(np.max(np.abs(actual-expected))))
         run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs',

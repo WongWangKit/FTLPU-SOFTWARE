@@ -78,6 +78,8 @@ Top‑K 权重归一化沿行对 `[K,32]` 求和，每个 lane 保留一个 toke
 
 对于成对执行的 BF16 batch matmul，K=32 的分块在 Plan 中记录镜像操作数的读取方式，以及下一个分块从哪个半球读取 FP32 部分和。尾块补齐造成重复行时，可直接读取的行序写成相对 READ3D 域，需要整理的行显式记录搬运方式。Plan → Tensor 根据保存的决定绑定 MEM 端口，并校验累加结果的半球归属。
 
+窄 FP32 系数矩阵按行广播时，Plan 以生产者、输出端口、源行标识可共享的 wide SXM 广播表。每个消费者记录起始 head、head 步长和每个 head 的重复行数。表保留至生产者的生命周期结束。需要从多个源行取系数的操作数显式记录 gather。
+
 对本次编译生成的 Plan，可用 `ftlpu_opt --pipeline ftlpu-verify-plan --require-resolved-handoffs --input plan.mlir --kernel-input kernel.mlir --output checked.mlir` 检查迁移覆盖。该检查统计待定交接、待定输出布局，以及调用物理分配器推断端口的 tile。编译和校验使用相同的 `--target-config`。数值和周期由运行生成的 raw-macro 镜像另行验证。 两个独立阶段也接受 `--require-resolved-handoffs`。Kernel → Plan 在缺少符号端口时、调用旧分配器之前报出 tile，并在导出前检查交接和输出。Plan → Tensor 在分配地址前检查读入的 Plan。 `ftlpu-compile` 和 `ftlpu-graph-compile` 的一次性编译、导出 Plan、读盘回放均接受该选项。一次性编译因资源冲突返回规划阶段时，替代 Plan 同样要通过严格检查。
 
 Flash attention 的 Q 端口可直接读取生产者的完整通道字。K、V 分别记录 lane 方向、head 归属和可复用的前一 tile。长 K 的 BF16 分块矩阵乘保存左右输入端口、RHS 的相对读区间以及 FP32 部分和的半球归属。物理分配检查同时活动的队列、容量和复用期限。

@@ -333,6 +333,9 @@ target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME scalar_broadcast_plan_test COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_broadcast_plan_test.py
+        --opt $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG})
     add_test(NAME csa2_compiler_test COMMAND
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/csa2_compiler_test.py
         --opt $<TARGET_FILE:ftlpu_opt>

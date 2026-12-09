@@ -62,7 +62,8 @@ std::vector<rt::QueueProgram> exchange_program()
             mem(writeMapSlice, scatter - 1, MemInstruction::Read(phase * lanes, writeMap), 1, interval);
             mem(sourceSlice + plane, gather, MemInstruction::Gather(StreamId::East(16 + plane), readMap), 0, 1);
             mem(destSlice + plane, scatter, MemInstruction::Scatter(outbound, writeMap), 0, interval);
-            auto mapping = Permute320::identity_map();
+            SxmInstruction::PermuteMap mapping{};
+            std::iota(mapping.begin(), mapping.end(), std::size_t{0});
             for (size_t dest = 0; dest < width; ++dest) {
                 const auto from = (dest / lanes + groups - phase) % groups;
                 mapping[dest] = from * lanes + dest % lanes;

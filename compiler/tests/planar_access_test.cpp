@@ -46,5 +46,17 @@ int main() {
   repeated.back().output=1;
   check(!ftlpu::compiler::plan::compactMxmRows(repeated),
         "non-affine last row accepted after changing one lane's producer output");
+  std::vector<Lane> broadcast;
+  for(int row=0;row<8;++row)
+    for(int lane=0;lane<64;++lane) broadcast.push_back({2,0,17+(row/2)*2});
+  auto table=ftlpu::compiler::plan::scalarBroadcastRows(broadcast,8,64,4,16,32);
+  check(table && table->singleTable && table->sourceRow==1 && table->headBase==1 &&
+        table->repeat==2 && table->stride==2,"wide SXM scalar table geometry");
+  for(int lane=0;lane<64;++lane) broadcast[7*64+lane].index=32;
+  table=ftlpu::compiler::plan::scalarBroadcastRows(broadcast,8,64,4,16,32);
+  check(table && !table->singleTable,"cross-row broadcast must use an explicit gather");
+  broadcast.back().output=1;
+  check(!ftlpu::compiler::plan::scalarBroadcastRows(broadcast,8,64,4,16,32),
+        "a mixed producer word cannot be broadcast");
   std::cout<<"planar access contracts passed\n";
 }

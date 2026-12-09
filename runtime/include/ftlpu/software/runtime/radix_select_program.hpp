@@ -222,7 +222,7 @@ inline BinaryProgram extract_pair_page(std::span<const U> selected,
     schedule.start_cycle = issue;
     const auto tile = lane / hw::kLanesPerTile;
     // Select the source tile before selecting one row from the transpose.
-    auto map = Permute320::identity_map();
+    auto map = vxm512::identity_permutation();
     for (U i = 0; i < lanes; ++i)
       map[i] = tile * hw::kLanesPerTile + i % hw::kLanesPerTile;
     auto perm = SxmInstruction::Permute(intermediate, destination, map);
@@ -289,7 +289,7 @@ inline BinaryProgram pack_pair_page(U entries, U first_candidate, U dest_group,
       {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
       intermediate);
   auto permute = SxmInstruction::Permute(intermediate, output_streams,
-                                         Permute320::identity_map());
+                                         vxm512::identity_permutation());
   permute.output_row = tile_lanes - 1;
   BinaryProgram program;
   for (U base = 0; base < entries; base += tile_lanes) {
@@ -478,7 +478,7 @@ inline BinaryProgram transpose_counts(U source, U first_row, U row_count) {
   }
   for (U row = 0; row < tile_lanes; ++row) {
     for (U tile = 0; tile < hw::kTileRows; ++tile) {
-      auto map = Permute320::identity_map();
+      auto map = vxm512::identity_permutation();
       for (U lane = 0; lane < lanes; ++lane)
         map[lane] = tile * tile_lanes + lane % tile_lanes;
       auto perm = SxmInstruction::Permute(intermediate, output_streams, map);
@@ -693,7 +693,7 @@ inline BinaryProgram route_tile0(U source, U source_row, U rows, bool broadcast,
     const auto [column, group, row] = outputs[i];
     const bool last = i + 1 == outputs.size();
     auto permute = SxmInstruction::Permute(intermediate, streams,
-                                           Permute320::identity_map());
+                                           vxm512::identity_permutation());
     permute.output_tile = last ? SxmInstruction::kAllOutputTiles : 0;
     permute.output_row = last && column < 7
                              ? SxmInstruction::kConsumeOutputRowBase + column

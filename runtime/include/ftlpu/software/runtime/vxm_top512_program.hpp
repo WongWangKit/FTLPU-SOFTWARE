@@ -1,10 +1,15 @@
 #pragma once
 #include "ftlpu/software/runtime/vxm_topk_program.hpp"
-#include "ftlpu/sxm/permute.hpp"
+#include "ftlpu/sxm/instruction.hpp"
 #include <numeric>
 
 namespace ftlpu::software::runtime::vxm512 {
 using U = std::uint32_t;
+inline SxmInstruction::PermuteMap identity_permutation() {
+  SxmInstruction::PermuteMap map{};
+  std::iota(map.begin(), map.end(), std::size_t{0});
+  return map;
+}
 using Planes = std::array<RoutingPlane, 4>;
 constexpr U width = 32, ranks = 16;
 constexpr U index_group = 8, value_group = 9, dense_score = 10, dense_id = 11;
@@ -99,7 +104,7 @@ inline BinaryProgram pack_pair(U n, U base, RoutingPlane low, RoutingPlane high,
     tr.input_row = SxmInstruction::kBroadcastInputRows;
     s.start_cycle = first;
     emit(p, QueueKind::SxmTranspose, 1, encode_sxm_command(tr), s);
-    auto map = Permute320::identity_map();
+    auto map = identity_permutation();
     for (U l = 0; l < 32; ++l)
       map[l] = tile * 8 + l % 8;
     s.start_cycle = first + 5;
@@ -224,7 +229,7 @@ inline BinaryProgram stripe_indices(U count) {
   auto tr = SxmInstruction::Transpose(
       {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}}, inter);
   tr.input_row = SxmInstruction::kBroadcastInputRows;
-  auto perm = SxmInstruction::Permute(inter, out, Permute320::identity_map());
+  auto perm = SxmInstruction::Permute(inter, out, identity_permutation());
   for (U j = 0; j < 8; ++j) {
     const U first = 80 + j * (count / 8 * 12 + 80);
     IcuMacroSchedule s;

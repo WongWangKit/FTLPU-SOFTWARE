@@ -4236,6 +4236,7 @@ public:
   std::map<I,std::pair<I,I>> weightIngressWindows;
   // A packed producer row can serve multiple tiled consumers. Retain one
   // scalar-vector table per row, rather than expanding each consumer's view.
+  std::map<Key,mlir::DictionaryAttr> plannedScalarTables;
   using BroadcastKey = std::tuple<I,I,I>;
   std::map<BroadcastKey,mlir::DictionaryAttr> wideBroadcastHomes;
   std::map<Key,BroadcastKey> wideBroadcastOperands;
@@ -7371,22 +7372,22 @@ public:
           const auto &sourceTensor=planner.nodes[firstRef.node].outputs[firstRef.output];
           auto source=cache.at(sourceKey);
           const I heads=sourceTensor.shape.back(), width=value.shape[1];
-          const I sourceRow=firstRef.index/heads, headBase=firstRef.index%heads;
-          I repeat=0;
-          while(repeat<value.shape[0] && value.refs[repeat*width].index==firstRef.index) ++repeat;
-          const I headStride=repeat<value.shape[0]
-              ? value.refs[repeat*width].index-firstRef.index : 1;
-          bool valid=heads<=32 && sourceTensor.shape.size()==2 &&
-              text(source,"kind")=="fp32_quad_planar" && text(source,"hemisphere")=="both" &&
-              !source.get("storage_shape") && !source.get("storage_offset") &&
-              value.dtype=="f32" && repeat>0 && value.shape[0]%repeat==0 && headStride>0;
-          for(I j=0;valid && j<value.size();++j) {
-            const auto r=value.refs[j];
-            valid=r.node==firstRef.node && r.output==firstRef.output &&
-                r.index==firstRef.index+((j/width)/repeat)*headStride && r.index/heads==sourceRow;
+          std::optional<fc::plan::ScalarBroadcastRows> rows;
+          auto saved=plannedScalarTables.find({ni,idx});
+          if(saved!=plannedScalarTables.end()) {
+            auto g=saved->second;
+            rows=fc::plan::ScalarBroadcastRows{field(g,"source_row",-1),field(g,"head_base",-1),
+                field(g,"row_repeat",0),field(g,"head_stride",0),true};
+          } else if(sourceTensor.shape.size()==2 && value.dtype=="f32") {
+            rows=fc::plan::scalarBroadcastRows(value.refs,value.shape[0],width,sourceTensor.shape[0],heads,32);
           }
-          if(valid) {
-            const BroadcastKey tableKey{firstRef.node,firstRef.output,sourceRow};
+          const bool canBind=text(source,"kind")=="fp32_quad_planar" && text(source,"hemisphere")=="both" &&
+              !source.get("storage_shape") && !source.get("storage_offset");
+          if(saved!=plannedScalarTables.end() && !canBind)
+            throw GraphSramAllocationFailure("cannot bind planned wide scalar table at "+node.name);
+          if(rows && rows->singleTable && canBind) {
+            const I repeat=rows->repeat,headBase=rows->headBase,headStride=rows->stride;
+            const BroadcastKey tableKey{firstRef.node,firstRef.output,rows->sourceRow};
             if(!wideBroadcastHomes.count(tableKey)) {
               Tensor table=sourceTensor;table.shape={heads,32};
               const Key reservation{-5,I(wideBroadcastHomes.size())};last[reservation]=last[sourceKey];

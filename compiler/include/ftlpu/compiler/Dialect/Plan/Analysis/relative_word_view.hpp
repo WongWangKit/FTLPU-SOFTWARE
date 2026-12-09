@@ -86,6 +86,39 @@ std::optional<analysis::PlanarReadPlan> compactMxmRows(const Refs &refs) {
   return analysis::planPlanarRead(rows,1,offsets);
 }
 
+// A packed producer word contains one scalar per head. Wide SXM can
+// transpose one producer row into a reusable vector table. More general
+// row-wise replication still needs an explicit gather.
+struct ScalarBroadcastRows {
+  int64_t sourceRow, headBase, repeat, stride;
+  bool singleTable;
+};
+
+template<class Refs>
+std::optional<ScalarBroadcastRows> scalarBroadcastRows(const Refs &refs, int64_t rows,
+    int64_t width, int64_t sourceRows, int64_t heads, int64_t lanes) {
+  if (rows<=0 || width<=0 || lanes<=0 || width%lanes || heads<=0 || heads>lanes ||
+      sourceRows<=0 || uint64_t(rows)>refs.size()/uint64_t(width) ||
+      uint64_t(rows)*uint64_t(width)!=refs.size()) return {};
+  const auto first=refs.front();
+  if (first.index<0 || first.index/heads>=sourceRows) return {};
+  int64_t repeat=0;
+  while (repeat<rows && refs[repeat*width].index==first.index) ++repeat;
+  const int64_t stride=repeat<rows ? refs[repeat*width].index-first.index : 1;
+  bool table=rows%repeat==0 && stride>0;
+  for (int64_t row=0;row<rows;++row) {
+    const auto base=refs[row*width];
+    if (base.index<0 || base.index/heads>=sourceRows) return {};
+    table=table && base.index/heads==first.index/heads &&
+        (base.index-first.index)/stride==row/repeat && (base.index-first.index)%stride==0;
+    for (int64_t lane=0;lane<width;++lane) {
+      const auto r=refs[row*width+lane];
+      if (r.node!=first.node || r.output!=first.output || r.index!=base.index) return {};
+    }
+  }
+  return ScalarBroadcastRows{first.index/heads,first.index%heads,repeat,stride,table};
+}
+
 // The consumer can reuse the producer word only if every lane stays in place.
 template<class Refs>
 bool isAlignedChannelWord(const Refs &refs, int64_t at, int64_t lanes) {

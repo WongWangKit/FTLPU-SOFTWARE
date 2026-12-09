@@ -406,6 +406,11 @@ bool fixedNativeDrain(Key key) const {
         (layout=="fp32_quad_planar" || layout=="fp16_pair_planar" ||
          layout=="fp32_scalar_broadcast_planar" || layout=="fp16_scalar_broadcast_planar")) return true;
 
+    if (index==0 && layout=="fp32_quad_planar" && wordPlaneCount(n.out[index])==4 &&
+        !alu.getReduce() && kind=="multiply" && !n.inputs.empty() &&
+        n.outputs[index].dtype=="f32" && n.outputs[index].shape==n.inputs[0].shape &&
+        ((alu.getUseImmediate() && n.inputs.size()==1 && packedScalarPort(n,0)) ||
+         (!alu.getUseImmediate() && n.inputs.size()==2 && packedScalarPort(n,1)))) return true;
     if (packedPointwiseDrain(n,index)) return true;
 
     // A small FP32 pointwise control occupies a packed word per token.
@@ -874,6 +879,33 @@ llvm::StringRef tilePortContract(I n,I i) const {
     return "read_serial_identity";
   return "gather_serial_vector_operand";
 }
+std::optional<fc::plan::ScalarBroadcastRows> packedScalarPort(const Node &node,I i) const {
+  const auto &v=node.inputs[i];
+  if (!node.module || v.external() || v.refs.empty() || v.shape.size()!=2 || v.dtype!="f32" ||
+      node.inputSlots[i].empty() || !node.function->hasAttr("ftlpu.vector_bf16_spill") ||
+      !llvm::all_of(node.inputSlots[i],[](const auto &slot){return llvm::isa<fc::kernel::VectorAluOp>(slot.op);}))
+    return {};
+  const auto wide=(*node.module)->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
+  if (!wide || !wide.getValue()) return {};
+  const auto r=v.refs.front();
+  const Key key{r.node,r.output};
+  const auto &writer=planner.nodes[r.node];
+  const auto &shape=writer.outputs[r.output].shape;
+  if (shape.size()!=2 || shape[1]>=s.target.memory().bytes_per_word ||
+      !fixedNativeDrain(key) || fixedDrainLayout(key)!=std::make_pair(std::string("fp32_quad_planar"),std::string("both")))
+    return {};
+  return fc::plan::scalarBroadcastRows(v.refs,v.shape[0],v.shape[1],shape[0],shape[1],s.target.memory().bytes_per_word);
+}
+mlir::DictionaryAttr scalarTableGeometry(const Node &node,I i) const {
+  auto v=packedScalarPort(node,i);
+  if (!v || !v->singleTable) return {};
+  mlir::Builder b(node.function->getContext());
+  return b.getDictionaryAttr({b.getNamedAttr("lifetime",b.getStringAttr("producer_live_range")),
+      b.getNamedAttr("source_row",b.getI64IntegerAttr(v->sourceRow)),
+      b.getNamedAttr("head_base",b.getI64IntegerAttr(v->headBase)),
+      b.getNamedAttr("head_stride",b.getI64IntegerAttr(v->stride)),
+      b.getNamedAttr("row_repeat",b.getI64IntegerAttr(v->repeat))});
+}
 llvm::StringRef specializedTilePort(I n,I i) const {
   if (auto role=graphNativeReadPort(planner.nodes[n],i); !role.empty()) return role;
   if (sameStreamingFp32Source(planner.nodes[n],i)) return "gather_simultaneous_fp32_rows";
@@ -882,6 +914,8 @@ llvm::StringRef specializedTilePort(I n,I i) const {
   const auto &node=planner.nodes[n];
   const auto &v=node.inputs[i];
   if (v.external() || v.refs.empty() || !node.module || node.inputSlots[i].empty()) return {};
+  if (auto rows=packedScalarPort(node,i))
+    return rows->singleTable ? "gather_shared_scalar_table" : "gather_scalar_rows";
   if (llvm::isa<fc::kernel::GatedDeltaRuleOp,fc::tensor::GatedDeltaRuleTaskOp>(node.inputSlots[i][0].op)) {
     auto src=v.refs.front();
     const Key key{src.node,src.output};
@@ -1485,6 +1519,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
           if (!contract.empty()) {
             mlir::NamedAttrList ports;
             ports.set("contract",b.getStringAttr(contract));
+            if (contract=="gather_shared_scalar_table") ports.set("scalar_table",scalarTableGeometry(node,i));
             if (auto queues=serialVectorQueueContract(node,i,contract)) ports.set("read_queues",queues);
             if (auto geometry=serialReadGeometry(node,i,contract)) ports.set("planar_read",geometry);
             if (contract=="read_segmented_mxm_rhs") {
@@ -1796,6 +1831,9 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
           throw std::runtime_error("invalid saved tile operand at "+edge.getConsumer().str()+" input "+std::to_string(port.second));
         if (edge.getPorts().get("read_queues")!=serialVectorQueueContract(planner.nodes[port.first],port.second,contract))
           throw std::runtime_error("saved serial read queues disagree with Kernel at "+edge.getConsumer().str());
+        if (contract=="gather_shared_scalar_table" &&
+            edge.getPorts().get("scalar_table")!=scalarTableGeometry(planner.nodes[port.first],port.second))
+          throw std::runtime_error("saved scalar broadcast table disagrees with Kernel at "+edge.getConsumer().str());
         if (edge.getPorts().get("planar_read")!=serialReadGeometry(planner.nodes[port.first],port.second,contract))
           throw std::runtime_error("saved relative planar word addresses disagree with Kernel at "+edge.getConsumer().str());
         if ((contract=="gather_projection_peer_words" || contract=="read_mirrored_projection_words") &&
@@ -1888,6 +1926,7 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
   stripedProjectionPorts.clear();
   flashQueryReaders.clear();
   flashKvPreparation.clear();
+  plannedScalarTables.clear();
   serialMatrixReads.clear();
   mxmRhsReads.clear();
   mxmWholeLhsReads.clear();
@@ -1945,6 +1984,8 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
                                  edge.getPorts().getAs<mlir::DictionaryAttr>("read_queues")};
       else if (contract && contract.getValue()=="read_local_packed_update") boundPackedUpdates.insert(port.first);
       else if (contract && contract.getValue()=="read_mirrored_mxm_lhs") mxmWholeLhsReads.insert(port);
+      else if (contract && contract.getValue()=="gather_shared_scalar_table")
+        plannedScalarTables[port]=edge.getPorts().getAs<mlir::DictionaryAttr>("scalar_table");
       else if (contract && contract.getValue()=="read_partitioned_k_sum") mxmPartialReads.insert(port);
       else if (contract && contract.getValue()=="read_segmented_mxm_rhs") {
         auto runs=edge.getView().getAs<mlir::DenseI64ArrayAttr>("runs").asArrayRef();
