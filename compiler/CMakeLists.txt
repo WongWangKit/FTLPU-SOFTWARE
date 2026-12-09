@@ -332,6 +332,15 @@ add_executable(ftlpu_link_attention_ingress tools/ftlpu_link_attention_ingress.c
 target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME csa2_compiler_test COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/csa2_compiler_test.py
+        --opt $<TARGET_FILE:ftlpu_opt>
+        --compile $<TARGET_FILE:ftlpu_compile>
+        --runner $<TARGET_FILE:csa2_indexer_radix_test>
+        --output ${CMAKE_CURRENT_BINARY_DIR}/csa2_compiler_test
+        --candidates 1024 --check-standalone)
+endif()
 add_executable(ftlpu_graph_compile tools/ftlpu_graph_compile.cpp)
 set_target_properties(ftlpu_graph_compile PROPERTIES OUTPUT_NAME "ftlpu-graph-compile")
 target_link_libraries(ftlpu_graph_compile PRIVATE ftlpu_compiler)

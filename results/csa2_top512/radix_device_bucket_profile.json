@@ -1,0 +1,342 @@
+{
+  "target": "ftlpu-lpu32",
+  "method": "CModel physical cycles and MEM executed transfer events within named bucket-selection pages.",
+  "field_definitions": {
+    "cycles": "Sum of whole device pages, from the first CModel tick to drain.",
+    "read_bytes": "Executed MEM transfer bytes, including constant and mirror operand reads.",
+    "write_cycles": "Number of device ticks with at least one actual SRAM store. Already included in cycles, and may overlap computation and other transfers.",
+    "write_bytes": "Physical tile-segment bytes committed to SRAM.",
+    "first_mem_delay_cycles": "Sum of elapsed cycles from page start to its first MEM transfer.",
+    "drain_after_write_cycles": "Sum of page cycles following its last actual SRAM store.",
+    "last_vxm_output_to_store_cycles": "Sum of last-output to last-store edge differences for VXM arithmetic pages.",
+    "intermediate_stores": "All stores in selection pages before the final record page. Decision readback is 12 logical bytes per round."
+  },
+  "fixtures": {
+    "old": {
+      "matching_indices": 512,
+      "matching_round_choices": 8,
+      "top512_cycles": 165324,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 21392,
+      "phases": {
+        "extract_boundaries": {
+          "pages": 16,
+          "cycles": 5504,
+          "read_bytes": 16384,
+          "write_bytes": 16384,
+          "write_cycles": 1024,
+          "first_mem_delay_cycles": 800,
+          "drain_after_write_cycles": 432,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "pack_boundaries": {
+          "pages": 16,
+          "cycles": 3072,
+          "read_bytes": 16384,
+          "write_bytes": 512,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 960,
+          "drain_after_write_cycles": 296,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "broadcast_sign_count": {
+          "pages": 1,
+          "cycles": 104,
+          "read_bytes": 64,
+          "write_bytes": 64,
+          "write_cycles": 4,
+          "first_mem_delay_cycles": 50,
+          "drain_after_write_cycles": 22,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "prepare_rank": {
+          "pages": 8,
+          "cycles": 736,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 464,
+          "drain_after_write_cycles": 72,
+          "last_vxm_output_to_store_cycles": 56
+        },
+        "sign_boundaries": {
+          "pages": 16,
+          "cycles": 1472,
+          "read_bytes": 8192,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 960,
+          "drain_after_write_cycles": 56,
+          "last_vxm_output_to_store_cycles": 200
+        },
+        "compute_margins": {
+          "pages": 16,
+          "cycles": 1456,
+          "read_bytes": 8192,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 824,
+          "drain_after_write_cycles": 120,
+          "last_vxm_output_to_store_cycles": 136
+        },
+        "test_bucket": {
+          "pages": 8,
+          "cycles": 736,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 440,
+          "drain_after_write_cycles": 48,
+          "last_vxm_output_to_store_cycles": 80
+        },
+        "build_payload": {
+          "pages": 32,
+          "cycles": 2912,
+          "read_bytes": 16384,
+          "write_bytes": 4096,
+          "write_cycles": 128,
+          "first_mem_delay_cycles": 1728,
+          "drain_after_write_cycles": 280,
+          "last_vxm_output_to_store_cycles": 232
+        },
+        "route_payload": {
+          "pages": 8,
+          "cycles": 3104,
+          "read_bytes": 4096,
+          "write_bytes": 4096,
+          "write_cycles": 256,
+          "first_mem_delay_cycles": 440,
+          "drain_after_write_cycles": 216,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "sum_payload": {
+          "pages": 16,
+          "cycles": 1568,
+          "read_bytes": 65536,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 864,
+          "drain_after_write_cycles": 56,
+          "last_vxm_output_to_store_cycles": 200
+        },
+        "write_record": {
+          "pages": 8,
+          "cycles": 728,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 408,
+          "drain_after_write_cycles": 120,
+          "last_vxm_output_to_store_cycles": 8
+        }
+      },
+      "grouped": {
+        "sxm_alignment": {
+          "pages": 33,
+          "cycles": 8680,
+          "read_bytes": 32832,
+          "write_bytes": 16960,
+          "write_cycles": 1060,
+          "first_mem_delay_cycles": 1810,
+          "drain_after_write_cycles": 750,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "vxm_bucket_computation": {
+          "pages": 80,
+          "cycles": 7312,
+          "read_bytes": 40960,
+          "write_bytes": 10240,
+          "write_cycles": 320,
+          "first_mem_delay_cycles": 4416,
+          "drain_after_write_cycles": 576,
+          "last_vxm_output_to_store_cycles": 704
+        },
+        "record_reduction_and_writeback": {
+          "pages": 32,
+          "cycles": 5400,
+          "read_bytes": 73728,
+          "write_bytes": 7168,
+          "write_cycles": 352,
+          "first_mem_delay_cycles": 1712,
+          "drain_after_write_cycles": 392,
+          "last_vxm_output_to_store_cycles": 208
+        }
+      },
+      "bucket_select_total": {
+        "pages": 145,
+        "cycles": 21392,
+        "read_bytes": 147520,
+        "write_bytes": 34368,
+        "write_cycles": 1732,
+        "first_mem_delay_cycles": 7938,
+        "drain_after_write_cycles": 1718,
+        "last_vxm_output_to_store_cycles": 912
+      },
+      "intermediate_store_cycles": 1700,
+      "intermediate_store_bytes": 33344
+    },
+    "indexer": {
+      "matching_indices": 512,
+      "matching_round_choices": 8,
+      "top512_cycles": 603609,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 21392,
+      "phases": {
+        "extract_boundaries": {
+          "pages": 16,
+          "cycles": 5504,
+          "read_bytes": 16384,
+          "write_bytes": 16384,
+          "write_cycles": 1024,
+          "first_mem_delay_cycles": 800,
+          "drain_after_write_cycles": 432,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "pack_boundaries": {
+          "pages": 16,
+          "cycles": 3072,
+          "read_bytes": 16384,
+          "write_bytes": 512,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 960,
+          "drain_after_write_cycles": 296,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "broadcast_sign_count": {
+          "pages": 1,
+          "cycles": 104,
+          "read_bytes": 64,
+          "write_bytes": 64,
+          "write_cycles": 4,
+          "first_mem_delay_cycles": 50,
+          "drain_after_write_cycles": 22,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "prepare_rank": {
+          "pages": 8,
+          "cycles": 736,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 464,
+          "drain_after_write_cycles": 72,
+          "last_vxm_output_to_store_cycles": 56
+        },
+        "sign_boundaries": {
+          "pages": 16,
+          "cycles": 1472,
+          "read_bytes": 8192,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 960,
+          "drain_after_write_cycles": 56,
+          "last_vxm_output_to_store_cycles": 200
+        },
+        "compute_margins": {
+          "pages": 16,
+          "cycles": 1456,
+          "read_bytes": 8192,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 824,
+          "drain_after_write_cycles": 120,
+          "last_vxm_output_to_store_cycles": 136
+        },
+        "test_bucket": {
+          "pages": 8,
+          "cycles": 736,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 440,
+          "drain_after_write_cycles": 48,
+          "last_vxm_output_to_store_cycles": 80
+        },
+        "build_payload": {
+          "pages": 32,
+          "cycles": 2912,
+          "read_bytes": 16384,
+          "write_bytes": 4096,
+          "write_cycles": 128,
+          "first_mem_delay_cycles": 1728,
+          "drain_after_write_cycles": 280,
+          "last_vxm_output_to_store_cycles": 232
+        },
+        "route_payload": {
+          "pages": 8,
+          "cycles": 3104,
+          "read_bytes": 4096,
+          "write_bytes": 4096,
+          "write_cycles": 256,
+          "first_mem_delay_cycles": 440,
+          "drain_after_write_cycles": 216,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "sum_payload": {
+          "pages": 16,
+          "cycles": 1568,
+          "read_bytes": 65536,
+          "write_bytes": 2048,
+          "write_cycles": 64,
+          "first_mem_delay_cycles": 864,
+          "drain_after_write_cycles": 56,
+          "last_vxm_output_to_store_cycles": 200
+        },
+        "write_record": {
+          "pages": 8,
+          "cycles": 728,
+          "read_bytes": 4096,
+          "write_bytes": 1024,
+          "write_cycles": 32,
+          "first_mem_delay_cycles": 408,
+          "drain_after_write_cycles": 120,
+          "last_vxm_output_to_store_cycles": 8
+        }
+      },
+      "grouped": {
+        "sxm_alignment": {
+          "pages": 33,
+          "cycles": 8680,
+          "read_bytes": 32832,
+          "write_bytes": 16960,
+          "write_cycles": 1060,
+          "first_mem_delay_cycles": 1810,
+          "drain_after_write_cycles": 750,
+          "last_vxm_output_to_store_cycles": 0
+        },
+        "vxm_bucket_computation": {
+          "pages": 80,
+          "cycles": 7312,
+          "read_bytes": 40960,
+          "write_bytes": 10240,
+          "write_cycles": 320,
+          "first_mem_delay_cycles": 4416,
+          "drain_after_write_cycles": 576,
+          "last_vxm_output_to_store_cycles": 704
+        },
+        "record_reduction_and_writeback": {
+          "pages": 32,
+          "cycles": 5400,
+          "read_bytes": 73728,
+          "write_bytes": 7168,
+          "write_cycles": 352,
+          "first_mem_delay_cycles": 1712,
+          "drain_after_write_cycles": 392,
+          "last_vxm_output_to_store_cycles": 208
+        }
+      },
+      "bucket_select_total": {
+        "pages": 145,
+        "cycles": 21392,
+        "read_bytes": 147520,
+        "write_bytes": 34368,
+        "write_cycles": 1732,
+        "first_mem_delay_cycles": 7938,
+        "drain_after_write_cycles": 1718,
+        "last_vxm_output_to_store_cycles": 912
+      },
+      "intermediate_store_cycles": 1700,
+      "intermediate_store_bytes": 33344
+    }
+  }
+}

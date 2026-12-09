@@ -1,0 +1,465 @@
+{
+  "target": "ftlpu-lpu32",
+  "fixture": "Same MXM Direct16 Indexer, 16384 candidates, 32 heads, 128 dimensions, original fixed fixture seed 51219.",
+  "policy": "In the original dense layout, keep a byte-prefix mask while the newly selected bucket exceeds the initial limit. Scan the physical extent until the first packing, then use the existing compact path. Limit zero is immediate packing.",
+  "timing": "CModel device cycles. Host staging, readback transport, program load, and diagnosis are excluded. Adjacent selection uses a 12-byte control record per round.",
+  "cases": {
+    "baseline": {
+      "initial_pack_limit": 0,
+      "histogram_cycles": 23025,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 13783,
+      "deferred_mask_cycles": 0,
+      "boundary_cycles": 2524,
+      "compaction_cycles": 489888,
+      "filter_cycles": 39020,
+      "collect_cycles": 16960,
+      "extract_cycles": 331792,
+      "repack_cycles": 158096,
+      "top512_cycles": 596000,
+      "indexer_end_to_end_cycles": 709462,
+      "matching_indices": 512,
+      "verified_rounds": 8,
+      "verified_cdf_values": 120,
+      "histogram_rows_per_boundary": [
+        512,
+        249,
+        43,
+        7,
+        1,
+        1,
+        1,
+        1
+      ],
+      "round_choices": [
+        [
+          4,
+          512,
+          7950
+        ],
+        [
+          1,
+          512,
+          1362
+        ],
+        [
+          2,
+          37,
+          207
+        ],
+        [
+          12,
+          4,
+          7
+        ],
+        [
+          4,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ]
+      ],
+      "packing_rounds": [
+        {
+          "shift": 28,
+          "source_slots": 16384,
+          "candidates": 7950,
+          "extract_cycles": 276400,
+          "repack_cycles": 131328
+        },
+        {
+          "shift": 24,
+          "source_slots": 7950,
+          "candidates": 1362,
+          "extract_cycles": 47456,
+          "repack_cycles": 22672
+        },
+        {
+          "shift": 20,
+          "source_slots": 1362,
+          "candidates": 207,
+          "extract_cycles": 7328,
+          "repack_cycles": 3552
+        },
+        {
+          "shift": 16,
+          "source_slots": 207,
+          "candidates": 7,
+          "extract_cycles": 400,
+          "repack_cycles": 272
+        },
+        {
+          "shift": 12,
+          "source_slots": 7,
+          "candidates": 1,
+          "extract_cycles": 208,
+          "repack_cycles": 272
+        }
+      ],
+      "deferred_rounds": []
+    },
+    "2048": {
+      "initial_pack_limit": 2048,
+      "histogram_cycles": 26970,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 13783,
+      "deferred_mask_cycles": 1806,
+      "boundary_cycles": 1846,
+      "compaction_cycles": 82160,
+      "filter_cycles": 39020,
+      "collect_cycles": 16960,
+      "extract_cycles": 55392,
+      "repack_cycles": 26768,
+      "top512_cycles": 193345,
+      "indexer_end_to_end_cycles": 306807,
+      "matching_indices": 512,
+      "verified_rounds": 8,
+      "verified_cdf_values": 120,
+      "histogram_rows_per_boundary": [
+        512,
+        512,
+        43,
+        7,
+        1,
+        1,
+        1,
+        1
+      ],
+      "round_choices": [
+        [
+          4,
+          512,
+          7950
+        ],
+        [
+          1,
+          512,
+          1362
+        ],
+        [
+          2,
+          37,
+          207
+        ],
+        [
+          12,
+          4,
+          7
+        ],
+        [
+          4,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ]
+      ],
+      "packing_rounds": [
+        {
+          "shift": 24,
+          "source_slots": 16384,
+          "candidates": 1362,
+          "extract_cycles": 47456,
+          "repack_cycles": 22672
+        },
+        {
+          "shift": 20,
+          "source_slots": 1362,
+          "candidates": 207,
+          "extract_cycles": 7328,
+          "repack_cycles": 3552
+        },
+        {
+          "shift": 16,
+          "source_slots": 207,
+          "candidates": 7,
+          "extract_cycles": 400,
+          "repack_cycles": 272
+        },
+        {
+          "shift": 12,
+          "source_slots": 7,
+          "candidates": 1,
+          "extract_cycles": 208,
+          "repack_cycles": 272
+        }
+      ],
+      "deferred_rounds": [
+        {
+          "shift": 28,
+          "candidates": 7950,
+          "cycles": 1806
+        }
+      ]
+    },
+    "256": {
+      "initial_pack_limit": 256,
+      "histogram_cycles": 34005,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 13783,
+      "deferred_mask_cycles": 3612,
+      "boundary_cycles": 1580,
+      "compaction_cycles": 12032,
+      "filter_cycles": 39020,
+      "collect_cycles": 16960,
+      "extract_cycles": 7936,
+      "repack_cycles": 4096,
+      "top512_cycles": 131792,
+      "indexer_end_to_end_cycles": 245254,
+      "matching_indices": 512,
+      "verified_rounds": 8,
+      "verified_cdf_values": 120,
+      "histogram_rows_per_boundary": [
+        512,
+        512,
+        512,
+        7,
+        1,
+        1,
+        1,
+        1
+      ],
+      "round_choices": [
+        [
+          4,
+          512,
+          7950
+        ],
+        [
+          1,
+          512,
+          1362
+        ],
+        [
+          2,
+          37,
+          207
+        ],
+        [
+          12,
+          4,
+          7
+        ],
+        [
+          4,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ]
+      ],
+      "packing_rounds": [
+        {
+          "shift": 20,
+          "source_slots": 16384,
+          "candidates": 207,
+          "extract_cycles": 7328,
+          "repack_cycles": 3552
+        },
+        {
+          "shift": 16,
+          "source_slots": 207,
+          "candidates": 7,
+          "extract_cycles": 400,
+          "repack_cycles": 272
+        },
+        {
+          "shift": 12,
+          "source_slots": 7,
+          "candidates": 1,
+          "extract_cycles": 208,
+          "repack_cycles": 272
+        }
+      ],
+      "deferred_rounds": [
+        {
+          "shift": 28,
+          "candidates": 7950,
+          "cycles": 1806
+        },
+        {
+          "shift": 24,
+          "candidates": 1362,
+          "cycles": 1806
+        }
+      ]
+    },
+    "64": {
+      "initial_pack_limit": 64,
+      "histogram_cycles": 41580,
+      "count_reduce_cycles": 10800,
+      "bucket_select_cycles": 13783,
+      "deferred_mask_cycles": 5418,
+      "boundary_cycles": 1386,
+      "compaction_cycles": 1152,
+      "filter_cycles": 39020,
+      "collect_cycles": 16960,
+      "extract_cycles": 608,
+      "repack_cycles": 544,
+      "top512_cycles": 130099,
+      "indexer_end_to_end_cycles": 243561,
+      "matching_indices": 512,
+      "verified_rounds": 8,
+      "verified_cdf_values": 120,
+      "histogram_rows_per_boundary": [
+        512,
+        512,
+        512,
+        512,
+        1,
+        1,
+        1,
+        1
+      ],
+      "round_choices": [
+        [
+          4,
+          512,
+          7950
+        ],
+        [
+          1,
+          512,
+          1362
+        ],
+        [
+          2,
+          37,
+          207
+        ],
+        [
+          12,
+          4,
+          7
+        ],
+        [
+          4,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          1,
+          1
+        ]
+      ],
+      "packing_rounds": [
+        {
+          "shift": 16,
+          "source_slots": 16384,
+          "candidates": 7,
+          "extract_cycles": 400,
+          "repack_cycles": 272
+        },
+        {
+          "shift": 12,
+          "source_slots": 7,
+          "candidates": 1,
+          "extract_cycles": 208,
+          "repack_cycles": 272
+        }
+      ],
+      "deferred_rounds": [
+        {
+          "shift": 28,
+          "candidates": 7950,
+          "cycles": 1806
+        },
+        {
+          "shift": 24,
+          "candidates": 1362,
+          "cycles": 1806
+        },
+        {
+          "shift": 20,
+          "candidates": 207,
+          "cycles": 1806
+        }
+      ]
+    }
+  },
+  "indices": [
+    7, 51, 91, 95, 97, 133, 135, 159, 177, 187, 197, 223, 229, 299, 331, 357,
+    479, 545, 557, 633, 653, 723, 735, 759, 767, 771, 821, 841, 855, 881, 909, 919,
+    947, 967, 979, 981, 987, 999, 1065, 1101, 1221, 1237, 1243, 1277, 1297, 1311, 1345, 1361,
+    1365, 1383, 1417, 1427, 1439, 1441, 1459, 1553, 1599, 1625, 1641, 1729, 1757, 1779, 1813, 1819,
+    1873, 1931, 1937, 1957, 1961, 1969, 1975, 2039, 2073, 2117, 2145, 2151, 2155, 2233, 2239, 2243,
+    2249, 2255, 2287, 2305, 2311, 2325, 2369, 2433, 2465, 2491, 2509, 2551, 2589, 2625, 2643, 2689,
+    2717, 2753, 2757, 2817, 2867, 2931, 3093, 3147, 3191, 3241, 3345, 3461, 3469, 3533, 3605, 3611,
+    3663, 3681, 3699, 3907, 3987, 4013, 4037, 4069, 4097, 4147, 4175, 4181, 4263, 4335, 4347, 4468,
+    4509, 4591, 4609, 4619, 4625, 4643, 4721, 4761, 4773, 4777, 4801, 4825, 4839, 4843, 4867, 4897,
+    4907, 4929, 4995, 5015, 5065, 5175, 5183, 5193, 5267, 5279, 5295, 5309, 5311, 5397, 5417, 5429,
+    5495, 5509, 5517, 5547, 5559, 5593, 5609, 5627, 5629, 5703, 5813, 5851, 5853, 5865, 5933, 5949,
+    5979, 6089, 6113, 6115, 6117, 6147, 6201, 6211, 6225, 6269, 6283, 6301, 6325, 6331, 6379, 6423,
+    6433, 6461, 6463, 6511, 6513, 6537, 6657, 6685, 6701, 6711, 6737, 6773, 6793, 6801, 6831, 6859,
+    6879, 6903, 6929, 6963, 7037, 7047, 7053, 7067, 7133, 7137, 7143, 7155, 7169, 7175, 7179, 7247,
+    7263, 7369, 7373, 7419, 7423, 7465, 7467, 7473, 7571, 7607, 7619, 7675, 7715, 7725, 7807, 7815,
+    7861, 7895, 7975, 8009, 8021, 8033, 8045, 8093, 8147, 8163, 8209, 8331, 8337, 8339, 8375, 8429,
+    8451, 8491, 8503, 8505, 8653, 8667, 8701, 8709, 8755, 8787, 8793, 8845, 8933, 8955, 9173, 9229,
+    9317, 9449, 9467, 9471, 9489, 9499, 9529, 9533, 9561, 9580, 9585, 9599, 9663, 9681, 9707, 9721,
+    9731, 9813, 9833, 9839, 9843, 9875, 9893, 9987, 9995, 10001, 10047, 10061, 10093, 10103, 10124, 10125,
+    10173, 10181, 10207, 10213, 10227, 10263, 10285, 10313, 10319, 10359, 10369, 10407, 10417, 10463, 10501, 10509,
+    10513, 10529, 10579, 10625, 10635, 10655, 10677, 10679, 10701, 10707, 10727, 10853, 10871, 10915, 10925, 10967,
+    11045, 11065, 11129, 11177, 11217, 11241, 11255, 11287, 11299, 11327, 11331, 11337, 11339, 11377, 11425, 11463,
+    11507, 11555, 11567, 11571, 11585, 11643, 11651, 11655, 11675, 11693, 11699, 11717, 11725, 11739, 11753, 11771,
+    11787, 11807, 11809, 11877, 11883, 11895, 11903, 11941, 12003, 12027, 12031, 12043, 12049, 12071, 12103, 12105,
+    12111, 12319, 12343, 12421, 12423, 12425, 12427, 12521, 12621, 12625, 12627, 12657, 12817, 12825, 12833, 12851,
+    12857, 12859, 12895, 12971, 12981, 13011, 13021, 13033, 13099, 13129, 13137, 13157, 13183, 13279, 13323, 13337,
+    13347, 13391, 13455, 13479, 13493, 13505, 13521, 13565, 13603, 13639, 13641, 13679, 13681, 13697, 13705, 13713,
+    13725, 13763, 13789, 13839, 13855, 13949, 13951, 13993, 14037, 14079, 14097, 14153, 14207, 14223, 14279, 14307,
+    14309, 14327, 14343, 14357, 14365, 14465, 14491, 14559, 14645, 14655, 14701, 14765, 14779, 14785, 14799, 14861,
+    14881, 14901, 14905, 14917, 14927, 14945, 14969, 15013, 15085, 15093, 15129, 15163, 15179, 15299, 15313, 15317,
+    15429, 15461, 15465, 15467, 15555, 15601, 15619, 15661, 15669, 15693, 15705, 15715, 15751, 15763, 15773, 15807,
+    15853, 15893, 15903, 16059, 16067, 16123, 16207, 16217, 16219, 16233, 16263, 16327, 16337, 16345, 16349, 16357
+  ]
+}

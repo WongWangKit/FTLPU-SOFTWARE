@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 
+namespace mlir::func { class FuncOp; }
+
 namespace ftlpu::compiler {
 enum class FfnScheduleStrategy {
     Tail,
@@ -24,6 +26,7 @@ std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input = {}, s
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input, std::int64_t weight_bank, bool requireResolved);
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass();
 void register_plan_passes();
+void recognize_csa2_kernels(mlir::func::FuncOp function);
 std::unique_ptr<mlir::Pass> create_lower_tensor_to_stream_pass();
 std::unique_ptr<mlir::Pass> create_lower_stream_to_schedule_pass(
     FfnScheduleStrategy ffn_strategy = FfnScheduleStrategy::Tail,
