@@ -39,7 +39,8 @@ void planProjectionConvOverlap(Planner &planner, std::vector<Tensor> &finals) {
       std::set<I> history;
       for(auto *conv:{&left,&right}) {
         if(!conv->module || !conv->function->hasAttr("ftlpu.depthwise_conv_paired") ||
-           conv->function.getOps<fc::tensor::DepthwiseConv1DTaskOp>().empty() ||
+           (conv->function.getOps<fc::tensor::DepthwiseConv1DTaskOp>().empty() &&
+            conv->function.getOps<fc::kernel::DepthwiseConv1DOp>().empty()) ||
            conv->inputs.size()!=2 || !conv->inputs[1].external() ||
            conv->inputs[0].refs.empty()) {eligible=false;break;}
         const auto& window=conv->inputs[0];
@@ -62,6 +63,12 @@ void planProjectionConvOverlap(Planner &planner, std::vector<Tensor> &finals) {
       }
       if(!eligible || producer<first || producer+1>=end)continue;
       const I next=producer+1;
+      // Sub-page Conv tiles share a continuous projection's residency window.
+      // Lease one bilateral wave before physical placement. Later waves stay
+      // serial, so their coefficient queues do not all reserve the same epoch.
+      if(after.count(next) && left.inputs[0].shape[0]>=32 &&
+         left.inputs[0].shape[1]+right.inputs[0].shape[1] < nodes[producer].outputs[0].shape[1])
+        continue;
       auto &page=nodes[next];
       if(page.projectionSolvePeer>=0 || page.parallel>=0)continue;
       auto ops=page.function.getOps<fc::tensor::ProjectionTaskOp>();
@@ -70,7 +77,17 @@ void planProjectionConvOverlap(Planner &planner, std::vector<Tensor> &finals) {
       const auto &input=page.inputs[0], &weights=page.inputs[1];
       const I m=input.shape[0], k=input.shape[1], n=weights.shape[1];
       if(op.getKind()!="linear" || input.dtype!="bf16" || weights.dtype!="i8" ||
-         m<=0 || m%32 || k%64 || n%64 || !input.external() || !weights.external())continue;
+         m<=0 || m%32 || k%64 || n%64 || !weights.external())continue;
+      if(!input.external()) {
+        // A resident activation can feed every page once its producer is
+        // complete. Leave joins and indexed views to their own preparation.
+        if(input.refs.empty())continue;
+        const Ref owner=input.refs.front();
+        if(owner.node<0 || owner.node>=first)continue;
+        const auto &activation=nodes[owner.node].outputs.at(owner.output);
+        if(activation.shape!=input.shape || activation.dtype!=input.dtype ||
+           !input.refs.isWholeProducer(owner,activation.size()))continue;
+      }
       if(auto replicated=op.getConfig().getAs<mlir::BoolAttr>("replicated_result");
          replicated && replicated.getValue())continue;
       auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());

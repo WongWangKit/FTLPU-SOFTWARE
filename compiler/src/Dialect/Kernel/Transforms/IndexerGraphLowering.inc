@@ -51,7 +51,7 @@ Tensor lowerIndexerScores(const std::string &name,Tensor q,Tensor k,Tensor weigh
       const auto prefix=name+".h"+std::to_string(h+side);V wi;
       for(I token=0;token<32;++token)wi.push_back(std::min(token,t-1)*heads+h+side);
       auto headWeight=transposeWeights ? sliceRows(headWords,h+side,1) : view(weights,wi,{1,32});
-      auto coeff=mhcUnary(prefix+".weight",headWeight,"multiply",1.f/std::sqrt(float(d*heads)),"bf16");mhcDrain();
+      auto coeff=planarImmediate(prefix+".weight",headWeight,"multiply",1.f/std::sqrt(float(d*heads)),"bf16");mhcDrain();
       auto dot=view(dots,range(c*32,side*c*32),{c,32});
       auto fp=dot;fp.dtype="f32";
       const auto str=[&](const Tensor &x){std::string s;llvm::raw_string_ostream os(s);type(&context,x).print(os);return s;};
@@ -63,9 +63,9 @@ Tensor lowerIndexerScores(const std::string &name,Tensor q,Tensor k,Tensor weigh
       terms.push_back(add(prefix+".weighted_relu",source,{dot,coeff},{dot})[0]);mhcDrain();
     }
   }
-  auto sum=mhcUnary(name+".sum0",terms[0],"multiply",1.f);mhcDrain();
-  for(I h=1;h<heads;++h) {sum=mhcAlu(name+".sum"+std::to_string(h),sum,terms[h],"add");mhcDrain();}
-  sum=mhcUnary(name+".score_bf16",sum,"multiply",1.f,"bf16");mhcDrain();
+  auto sum=planarImmediate(name+".sum0",terms[0],"multiply",1.f);mhcDrain();
+  for(I h=1;h<heads;++h) {sum=planarAlu(name+".sum"+std::to_string(h),sum,terms[h],"add");mhcDrain();}
+  sum=planarImmediate(name+".score_bf16",sum,"multiply",1.f,"bf16");mhcDrain();
   V order;for(I token=0;token<t;++token)for(I pos=0;pos<c;++pos)order.push_back(pos*32+token);
   return view(sum,order,{t,c});
 }
@@ -76,9 +76,9 @@ Tensor lowerIndexerScores(const std::string &name,Tensor q,Tensor k,Tensor weigh
 // and saturates to one after the second. No approximate reciprocal, epsilon,
 // score-dependent scaling, extra hardware opcode, or host selection is used.
 Tensor indexerGreater(const std::string &name,const Tensor &a,const Tensor &b) {
-  auto part=mhcAlu(name+".coarse",a,b,"subtract",false,0.f,"f32",false,
+  auto part=planarAlu(name+".coarse",a,b,"subtract",false,0.f,"f32",false,
       {{"max",0.f},{"multiply",0x1p126f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
-  auto mask=mhcAlu(name+".fine",part,part,"multiply",true,0x1p126f,"f32",false,
+  auto mask=planarAlu(name+".fine",part,part,"multiply",true,0x1p126f,"f32",false,
       {{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();return mask;
 }
 // At the first overflow only one older block can be evicted. Keep the newest
@@ -102,7 +102,7 @@ Tensor lowerCandidateBlockMask(const std::string &name,const Tensor &input,I wid
       order.push_back(token(lane)*count+block*width+tap);
     auto values=join(view(input,order,{keep,32}),name+".tap"+std::to_string(tap));
     if(tap==0)maxima=values;
-    else {maxima=mhcAlu(name+".max"+std::to_string(tap),maxima,values,"max");mhcDrain();}
+    else {maxima=planarAlu(name+".max"+std::to_string(tap),maxima,values,"max");mhcDrain();}
   }
   std::vector<float> numbers;
   for(I b=0;b<blocks;++b)numbers.insert(numbers.end(),32,float(b));
@@ -118,13 +118,13 @@ Tensor lowerCandidateBlockMask(const std::string &name,const Tensor &input,I wid
     auto a=view(maxima,left,shape),b=view(maxima,right,shape);
     auto ia=view(ids,left,shape),ib=view(ids,right,shape);
     auto chooseRight=indexerGreater(stage+".choose",a,b);
-    auto delta=mhcAlu(stage+".delta",ib,ia,"subtract");mhcDrain();
-    auto shift=mhcAlu(stage+".shift",delta,chooseRight,"multiply");mhcDrain();
-    ids=mhcAlu(stage+".id",ia,shift,"add");mhcDrain();
+    auto delta=planarAlu(stage+".delta",ib,ia,"subtract");mhcDrain();
+    auto shift=planarAlu(stage+".shift",delta,chooseRight,"multiply");mhcDrain();
+    ids=planarAlu(stage+".id",ia,shift,"add");mhcDrain();
     if(pairs>1) {
-      auto na=mhcUnary(stage+".negA",a,"negate",0.f);mhcDrain();
-      auto nb=mhcUnary(stage+".negB",b,"negate",0.f);mhcDrain();
-      maxima=mhcAlu(stage+".value",na,nb,"max",false,0.f,"f32",false,{{"negate",0.f}});mhcDrain();
+      auto na=planarImmediate(stage+".negA",a,"negate",0.f);mhcDrain();
+      auto nb=planarImmediate(stage+".negB",b,"negate",0.f);mhcDrain();
+      maxima=planarAlu(stage+".value",na,nb,"max",false,0.f,"f32",false,{{"negate",0.f}});mhcDrain();
     }
   }
   std::vector<float> overflow,causal;
@@ -134,15 +134,15 @@ Tensor lowerCandidateBlockMask(const std::string &name,const Tensor &input,I wid
     broadcast.push_back(lane);causal.push_back(b<visible(token(lane))?1.f:0.f);
   }
   // Give queries that still fit a sentinel loser of -1.
-  auto idPlusOne=mhcUnary(name+".id_plus_one",ids,"add",1.f);mhcDrain();
-  auto dropped=mhcAlu(name+".dropped",idPlusOne,deltaConstant({1,32},overflow),
+  auto idPlusOne=planarImmediate(name+".id_plus_one",ids,"add",1.f);mhcDrain();
+  auto dropped=planarAlu(name+".dropped",idPlusOne,deltaConstant({1,32},overflow),
       "multiply",false,0.f,"f32",false,{{"add",-1.f}});mhcDrain();
   const V shape{blocks,32};
-  auto diff=mhcAlu(name+".difference",allIds,view(dropped,broadcast,shape),"subtract");mhcDrain();
-  auto neg=mhcUnary(name+".negative",diff,"negate",0.f);mhcDrain();
-  auto mask=mhcAlu(name+".retained",diff,neg,"max",false,0.f,"f32",false,
+  auto diff=planarAlu(name+".difference",allIds,view(dropped,broadcast,shape),"subtract");mhcDrain();
+  auto neg=planarImmediate(name+".negative",diff,"negate",0.f);mhcDrain();
+  auto mask=planarAlu(name+".retained",diff,neg,"max",false,0.f,"f32",false,
       {{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
-  mask=mhcAlu(name+".visible",mask,deltaConstant(shape,causal),"multiply");mhcDrain();
+  mask=planarAlu(name+".visible",mask,deltaConstant(shape,causal),"multiply");mhcDrain();
   for(I t=0;t<tokens;++t)for(I b=0;b<blocks;++b)result.push_back(b*32+t);
   return view(mask,result,{tokens,blocks});
 }
@@ -151,7 +151,7 @@ Tensor lowerCandidateBlockMask(const std::string &name,const Tensor &input,I wid
 Tensor indexerMaxRows(const std::string &name,Tensor values) {
   for(I size=values.shape[0];size>1;size=values.shape[0]) {
     const I pairs=size/2;
-    auto result=mhcAlu(name+".max"+std::to_string(size),sliceRows(values,0,pairs),
+    auto result=planarAlu(name+".max"+std::to_string(size),sliceRows(values,0,pairs),
                        sliceRows(values,pairs,pairs),"max");
     mhcDrain();
     values=size%2 ? concat({result,sliceRows(values,size-1,1)}) : result;
@@ -192,8 +192,8 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
         scales[lane]=lane%4==0 ? 1.f : lane%4==1 ? 1.f/256.f : 0.f;
         biases[lane]=lane%4==1 ? -127.5f/256.f : 0.f;
       }
-      auto scaled=mhcAlu(name+".byte_scale",rows,deltaConstant({1,32},scales),"multiply");mhcDrain();
-      auto packed=mhcAlu(name+".byte_encode",scaled,deltaConstant({1,32},biases),"add",false,0.f,"f32",false,
+      auto scaled=planarAlu(name+".byte_scale",rows,deltaConstant({1,32},scales),"multiply");mhcDrain();
+      auto packed=planarAlu(name+".byte_encode",scaled,deltaConstant({1,32},biases),"add",false,0.f,"f32",false,
           {{"add",12582912.f}});mhcDrain();
       return packed;
     }
@@ -217,33 +217,33 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
     V order;for(I c=0;c<count;++c)for(I t=0;t<32;++t)order.push_back(query(t)*count+c);
     resident=view(input,order,{count,32});
   }
-  if(resident.dtype!="f32") {resident=mhcUnary(name+".fp32",resident,"multiply",1.f);mhcDrain();}
+  if(resident.dtype!="f32") {resident=planarImmediate(name+".fp32",resident,"multiply",1.f);mhcDrain();}
   if(count==keep+1) {
     // Only overflowing queries use the loser; for these every row is visible.
-    auto negated=mhcUnary(name+".neg_scores",resident,"negate",0.f);mhcDrain();
+    auto negated=planarImmediate(name+".neg_scores",resident,"negate",0.f);mhcDrain();
     auto maxNeg=indexerMaxRows(name+".minimum",negated);
-    auto minimum=mhcUnary(name+".min_score",maxNeg,"negate",0.f);mhcDrain();
+    auto minimum=planarImmediate(name+".min_score",maxNeg,"negate",0.f);mhcDrain();
     auto above=indexerGreater(name+".above_min",resident,minimum);
     std::vector<float> ids,base;
     for(I i=0;i<count;++i)ids.insert(ids.end(),32,float(i));
     auto allIds=join(deltaConstant({count,32},ids),name+".positions");
     // A nonminimum gets a negative ID. A tied minimum with the largest
     // position is dropped, keeping the earlier positions at the cutoff.
-    auto penalty=mhcUnary(name+".penalty",above,"multiply",float(count));mhcDrain();
-    auto eligible=mhcAlu(name+".min_ids",allIds,penalty,"subtract");mhcDrain();
+    auto penalty=planarImmediate(name+".penalty",above,"multiply",float(count));mhcDrain();
+    auto eligible=planarAlu(name+".min_ids",allIds,penalty,"subtract");mhcDrain();
     auto loser=indexerMaxRows(name+".last_min",eligible);
     auto slots=sliceRows(allIds,0,keep);
     // Clamp slot - loser + 1 to [0,1]: every slot at/after the loser skips it.
-    auto skip=mhcAlu(name+".skip",slots,loser,"subtract",false,0.f,"f32",false,
+    auto skip=planarAlu(name+".skip",slots,loser,"subtract",false,0.f,"f32",false,
         {{"add",1.f},{"max",0.f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
     if((position+query(0)+1)/ratio<=keep) {
       std::vector<float> overflow;
       for(I lane=0;lane<32;++lane)overflow.push_back((position+query(lane)+1)/ratio>keep ? 1.f : 0.f);
-      skip=mhcAlu(name+".overflow_only",skip,deltaConstant({1,32},overflow),"multiply");mhcDrain();
+      skip=planarAlu(name+".overflow_only",skip,deltaConstant({1,32},overflow),"multiply");mhcDrain();
     }
     for(I i=0;i<keep;++i)for(I lane=0;lane<32;++lane)
       base.push_back(i<(position+query(lane)+1)/ratio ? float(i+offset) : -1.f);
-    auto result=mhcAlu(name+".compact",skip,deltaConstant({keep,32},base),"add");mhcDrain();
+    auto result=planarAlu(name+".compact",skip,deltaConstant({keep,32},base),"add");mhcDrain();
     return finish(result);
   }
   // Replace unreachable cells by a finite minimum before subtraction. This
@@ -257,17 +257,17 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
     validCells.push_back(valid?1.f:0.f);
   }
   auto causal=join(deltaConstant({n,32},validCells),name+".causal_mask");
-  scores=mhcAlu(name+".causal_live",scores,causal,"multiply");mhcDrain();
-  auto absent=mhcAlu(name+".causal_missing",causal,causal,"subtract",true,1.f,"f32",false,
+  scores=planarAlu(name+".causal_live",scores,causal,"multiply");mhcDrain();
+  auto absent=planarAlu(name+".causal_missing",causal,causal,"subtract",true,1.f,"f32",false,
       {{"multiply",std::numeric_limits<float>::max()}});mhcDrain();
-  scores=mhcAlu(name+".causal",scores,absent,"add");mhcDrain();
+  scores=planarAlu(name+".causal",scores,absent,"add");mhcDrain();
   std::vector<float> ids;for(I c=0;c<n;++c)for(I t=0;t<32;++t)ids.push_back(float(c));
   auto indices=join(deltaConstant({n,32},ids),name+".positions");
   const auto unary=[&](const std::string &label,const Tensor &a,const std::string &op,float imm=0.f) {
-    auto r=mhcUnary(label,a,op,imm);mhcDrain();return r;
+    auto r=planarImmediate(label,a,op,imm);mhcDrain();return r;
   };
   const auto binary=[&](const std::string &label,const Tensor &a,const Tensor &b,const std::string &op) {
-    auto r=mhcAlu(label,a,b,op);mhcDrain();return r;
+    auto r=planarAlu(label,a,b,op);mhcDrain();return r;
   };
   // Static bitonic compare/exchange network. All moves preserve token lanes.
   const auto network=[&](Tensor values,Tensor order,I size,bool withScores) {
@@ -281,7 +281,7 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
       const V shape{size/2,32};auto a=view(values,left,shape),b=view(values,right,shape);
       auto hi=binary(prefix+".max",a,b,"max");
       auto na=unary(prefix+".neg_a",a,"negate"),nb=unary(prefix+".neg_b",b,"negate");
-      auto lo=mhcAlu(prefix+".min",na,nb,"max",false,0.f,"f32",false,{{"negate",0.f}});mhcDrain();
+      auto lo=planarAlu(prefix+".min",na,nb,"max",false,0.f,"f32",false,{{"negate",0.f}});mhcDrain();
       Tensor hiId,loId;
       if(withScores) {
         auto ia=view(order,left,shape),ib=view(order,right,shape);
@@ -319,9 +319,9 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
   std::vector<float> visible;for(I t=0;t<32;++t)visible.push_back(float(std::min(count,(position+query(t)+1)/ratio)));
   auto bound=join(deltaConstant({1,32},visible),name+".visible");
   // visible-index is integral: clamping its positive part directly is exact.
-  auto valid=mhcAlu(name+".reachable",indices,bound,"subtract",false,0.f,"f32",false,
+  auto valid=planarAlu(name+".reachable",indices,bound,"subtract",false,0.f,"f32",false,
       {{"negate",0.f},{"max",0.f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
   auto shifted=unary(name+".offset",indices,"add",float(offset+1));
-  auto result=mhcAlu(name+".invalid_minus_one",shifted,valid,"multiply",false,0.f,"f32",false,{{"add",-1.f}});mhcDrain();
+  auto result=planarAlu(name+".invalid_minus_one",shifted,valid,"multiply",false,0.f,"f32",false,{{"add",-1.f}});mhcDrain();
   return finish(result);
 }

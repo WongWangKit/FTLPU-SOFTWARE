@@ -1,4 +1,5 @@
 #include "ftlpu/compiler/Analysis/planar_access.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/relative_word_view.hpp"
 #include <cstdlib>
 #include <iostream>
 
@@ -32,5 +33,18 @@ int main() {
   check(!planPlanarRead(0,1,{}),"empty domain accepted");
   auto one=planPlanarRead(2,1,{0,1});
   check(!slicePlanarRows(*one,1,2),"out-of-bounds slice accepted");
+  struct Lane { int node, output, index; };
+  std::vector<Lane> repeated;
+  constexpr int sourceRows[]={6,0,9,2};
+  for(int row=0;row<64;++row)
+    for(int lane=0;lane<32;++lane)
+      repeated.push_back({1,0,sourceRows[row%4]*32+lane});
+  auto compact=ftlpu::compiler::plan::compactMxmRows(repeated);
+  check(bool(compact),"repeated K32 rows could not be compacted");
+  for(int row=0;row<64;++row)
+    check(compact->address(row,0)==row%4,"compact domain changed producer row order");
+  repeated.back().output=1;
+  check(!ftlpu::compiler::plan::compactMxmRows(repeated),
+        "non-affine last row accepted after changing one lane's producer output");
   std::cout<<"planar access contracts passed\n";
 }

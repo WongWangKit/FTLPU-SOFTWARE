@@ -18,6 +18,92 @@ void useVideoFifo() {
   policies=attrs.getDictionary(&context);
 }
 
+// Evaluate the blocked FIFO schedule against a lower bound for the scalar
+// schedule (one open per input word and one capture per output word).
+std::optional<Tensor> batchedChannelFirstUnpack(const std::string &name,const Tensor &x,
+    const Tensor &out,llvm::ArrayRef<int64_t> grid,llvm::ArrayRef<int64_t> patch) {
+  const I word=target.memory().bytes_per_word,span=patch[2],cols=x.shape[1];
+  const I rasterWidth=out.shape[3],rasterHeight=out.shape[2],pixels=out.size()/out.shape[0];
+  using Source=std::pair<I,I>; // token, feature word offset
+  const I denseWords=(out.size()+word-1)/word;
+  I bestTransactions=x.shape[0]*((cols+word-1)/word)+denseWords;
+  std::vector<std::vector<Source>> bestSources;
+  std::map<V,V> bestPatterns;
+  const auto consider=[&](I width) {
+    const I count=(out.size()+width-1)/width;
+    std::vector<std::vector<Source>> sources(count);
+    std::map<V,V> patterns;
+    for (I i=0;i<count;++i) {
+      V lanes;
+      for (I j=i*width;j<std::min(out.size(),(i+1)*width);j+=span) {
+        const I w=j%rasterWidth, h=j/rasterWidth%rasterHeight;
+        const I f=j/(rasterWidth*rasterHeight)%out.shape[1];
+        const I token=(f/patch[0]*grid[1]+h/patch[1])*grid[2]+w/span;
+        const I feature=((j/pixels*patch[0]+f%patch[0])*patch[1]+h%patch[1])*span;
+        lanes.push_back(feature%word);
+        sources[i].emplace_back(token,feature/word*word);
+      }
+      patterns[lanes].push_back(i);
+    }
+    I transactions=0;
+    for (const auto &[lanes,indices]:patterns) for (I b=0;b<I(indices.size());b+=word) {
+      const I batch=std::min(word,I(indices.size())-b);
+      std::set<std::vector<Source>> stripes;
+      for (I k=0;k<I(lanes.size());++k) {
+        std::vector<Source> column;
+        for (I i=0;i<batch;++i) column.push_back(sources[indices[b+i]][k]);
+        stripes.insert(std::move(column));
+      }
+      transactions+=1+I(stripes.size());
+      if (transactions>=bestTransactions) return;
+    }
+    bestTransactions=transactions;
+    bestSources=std::move(sources);
+    bestPatterns=std::move(patterns);
+  };
+  consider(word);
+  // Keep each output piece within a patch row if that reduces captures.
+  // Bound planar padding to less than one extra physical word per piece.
+  const I patchRow=patch[1]*rasterWidth;
+  for (I width=word-span;2*width>word;width-=span)
+    if (patchRow%width==0) { consider(width); break; }
+  if (bestSources.empty()) return std::nullopt;
+  const auto &patterns=bestPatterns;
+  const auto &sources=bestSources;
+  std::vector<Tensor> words(sources.size());
+  for (const auto &[lanes,indices]:patterns) for (I b=0;b<I(indices.size());b+=word) {
+    const I batch=std::min(word,I(indices.size())-b);
+    const auto label=name+".batch"+std::to_string(indices[b]);
+    std::map<std::vector<Source>,Tensor> opened;
+    std::vector<Tensor> spans;
+    for (I k=0;k<I(lanes.size());++k) {
+      std::vector<Source> column;
+      I width=word;
+      for (I i=0;i<batch;++i) {
+        auto source=sources[indices[b+i]][k];
+        column.push_back(source);
+        width=std::min(width,cols-source.second);
+      }
+      auto it=opened.find(column);
+      if (it==opened.end()) {
+        std::vector<Tensor> rows;
+        for (auto [token,offset]:column)
+          rows.push_back(sliceColumns(sliceRows(x,token,1),offset,width));
+        auto stripe=planarGatherTranspose(label+".open"+std::to_string(k),concat(rows),batch,false);
+        it=opened.emplace(std::move(column),std::move(stripe)).first;
+      }
+      spans.push_back(sliceRows(it->second,lanes[k],span));
+    }
+    const I width=I(lanes.size())*span;
+    auto packed=planarGatherTranspose(label+".raster",concat(spans),width,false,0,0,true);
+    nodes.back().drainedFifoTile=true;
+    for (I i=0;i<batch;++i) words[indices[b+i]]=sliceRows(packed,i,1);
+  }
+  auto result=concat(words,1);
+  result.shape=out.shape;
+  return result;
+}
+
 Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
                     llvm::ArrayRef<int64_t> grid,llvm::ArrayRef<int64_t> patch,bool unpack,
                     bool channelFirstPatch=false) {
@@ -57,34 +143,57 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
     return videoTranspose(name+".tokens",join(concat(features),name+".kernel_order",true));
   }
   if (channelFirstPatch) {
-    // [token,channel,dt,dy,dx] to densely packed CTHW. Open each source
-    // word once. FIFO capture in raster order packs scalars from different
+    // [token,channel,dt,dy,dx] to densely packed CTHW. Reuse opened source
+    // words within each group. FIFO capture packs scalars from different
     // patch tokens into one destination word, including the last partial word.
     if (x.dtype!="bf16") throw std::runtime_error("channel-first video unpack requires BF16");
     const I word=target.memory().bytes_per_word, cols=matrix.shape[1];
-    std::map<std::pair<I,I>,Tensor> stripes;
-    std::vector<Tensor> words;
+    // Schedule output words by the source patch row containing their first
+    // pixel. Logical offsets still determine CTHW order at the boundary.
+    // This bounds the lifetime of expanded FIFO stripes across time/channels.
+    const I rasterWidth=latent.shape[3], rasterHeight=latent.shape[2];
+    const bool groupRows=tokens*word>target.memory().sram_depth_rows;
+    if (groupRows) {
+      mlir::NamedAttrList attrs(policies);
+      attrs.set("ftlpu.native_output_pieces",mlir::BoolAttr::get(&context,true));
+      policies=attrs.getDictionary(&context);
+    }
+    // Preserve adjacent patch pixels when several raster words can use
+    // the same source-lane pattern in a pair of FIFO transposes.
+    if (groupRows && !x.external() && word%patch[2]==0)
+      if (auto result=batchedChannelFirstUnpack(name,x,out,grid,patch)) return *result;
+    std::vector<V> patchRows(groupRows?grid[0]*grid[1]:1);
     for (I start=0; start<out.size(); start+=word) {
-      const I n=std::min(word,out.size()-start);
-      std::vector<Tensor> scalars;
-      for (I j=start;j<start+n;++j) {
-        const I c=j/pixels, f=j/latent.shape[3]/latent.shape[2]%latent.shape[1];
-        const I h=j/latent.shape[3]%latent.shape[2], w=j%latent.shape[3];
-        const I token=(f/patch[0]*grid[1]+h/patch[1])*grid[2]+w/patch[2];
-        const I col=((c*patch[0]+f%patch[0])*patch[1]+h%patch[1])*patch[2]+w%patch[2];
-        const I first=col/word*word;
-        const auto key=std::make_pair(token,first);
-        auto it=stripes.find(key);
-        if (it==stripes.end()) {
-          auto source=sliceColumns(sliceRows(x,token,1),first,std::min(word,cols-first));
-          const auto label=name+".open"+std::to_string(token)+"_"+std::to_string(first);
-          if (source.external()) source=join(std::move(source),label+".source");
-          auto stripe=planarGatherTranspose(label,std::move(source),1,false);
-          it=stripes.emplace(key,std::move(stripe)).first;
+      const I y=(start/rasterWidth)%rasterHeight;
+      const I frame=(start/(rasterWidth*rasterHeight))%latent.shape[1];
+      patchRows[groupRows?(frame/patch[0])*grid[1]+y/patch[1]:0].push_back(start);
+    }
+    std::vector<Tensor> words((out.size()+word-1)/word);
+    for (const auto &starts:patchRows) {
+      std::map<std::pair<I,I>,Tensor> stripes;
+      for (I start:starts) {
+        const I n=std::min(word,out.size()-start);
+        std::vector<Tensor> scalars;
+        for (I j=start;j<start+n;++j) {
+          const I c=j/pixels, f=j/latent.shape[3]/latent.shape[2]%latent.shape[1];
+          const I h=j/latent.shape[3]%latent.shape[2], w=j%latent.shape[3];
+          const I token=(f/patch[0]*grid[1]+h/patch[1])*grid[2]+w/patch[2];
+          const I col=((c*patch[0]+f%patch[0])*patch[1]+h%patch[1])*patch[2]+w%patch[2];
+          const I first=col/word*word;
+          const auto key=std::make_pair(token,first);
+          auto it=stripes.find(key);
+          if (it==stripes.end()) {
+            auto source=sliceColumns(sliceRows(x,token,1),first,std::min(word,cols-first));
+            const auto label=name+".open"+std::to_string(token)+"_"+std::to_string(first);
+            if (source.external()) source=join(std::move(source),label+".source");
+            auto stripe=planarGatherTranspose(label,std::move(source),1,false);
+            it=stripes.emplace(key,std::move(stripe)).first;
+          }
+          scalars.push_back(sliceRows(it->second,col-first,1));
         }
-        scalars.push_back(sliceRows(it->second,col-first,1));
+        words[start/word]=planarGatherTranspose(name+".raster"+std::to_string(start),concat(scalars),n,false);
+        nodes.back().drainedFifoTile=groupRows;
       }
-      words.push_back(planarGatherTranspose(name+".raster"+std::to_string(start),concat(scalars),n,false));
     }
     auto result=concat(words,1);
     result.shape=out.shape;
@@ -107,12 +216,12 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
 std::map<V,Tensor> causalTapTransposes;
 std::map<I,Tensor> causalSpatialPadding;
 Tensor planarGatherTranspose(const std::string &name,Tensor rows,I width,bool mirrored,
-                            I localSpan=0,I featureOffset=0) {
+                            I localSpan=0,I featureOffset=0,bool separateRows=false) {
   Node n; n.name=name; n.gatheredFifo=true; n.mirroredJoin=mirrored;
   const I channels=rows.shape[1];
   n.inputs.push_back(std::move(rows));
   for (I first=0;first<channels;) {
-    I live=channels-first;
+    I live=separateRows?1:channels-first;
     if (localSpan) {
       const I feature=first+featureOffset;
       live=std::min(live,localSpan-feature%localSpan);
@@ -347,25 +456,25 @@ Tensor timeFourier(const std::string &name,Tensor time,const Tensor &out) {
       std::vector<float> freq(count*live);
       for(I i=0;i<count;++i)
         std::fill_n(freq.begin()+i*live,live,float(std::pow(10000.,-double(f+i)/half)/2048.));
-      auto a=mhcAlu(prefix+".phase",deltaConstant({count,live},freq),t,"multiply");
-      auto z=mhcAlu(prefix+".square",a,a,"multiply");
+      auto a=planarAlu(prefix+".phase",deltaConstant({count,live},freq),t,"multiply");
+      auto z=planarAlu(prefix+".square",a,a,"multiply");
       auto poly=[&](const std::string &tag,std::initializer_list<float> cs) {
-        auto it=cs.begin();auto y=mhcUnary(prefix+tag+".lead",z,"multiply",*it++);
+        auto it=cs.begin();auto y=planarImmediate(prefix+tag+".lead",z,"multiply",*it++);
         for(I i=1;it!=cs.end();++i){
-          y=mhcUnary(prefix+tag+".add"+std::to_string(i),y,"add",*it++);
-          if(it!=cs.end())y=mhcAlu(prefix+tag+".mul"+std::to_string(i),y,z,"multiply");
+          y=planarImmediate(prefix+tag+".add"+std::to_string(i),y,"add",*it++);
+          if(it!=cs.end())y=planarAlu(prefix+tag+".mul"+std::to_string(i),y,z,"multiply");
         }
         return y;
       };
       // |a| <= 1000/2048. Reconstruct the full angle in eleven doublings.
-      auto s=mhcAlu(prefix+".sin",a,poly(".sp",{-1.f/5040,1.f/120,-1.f/6,1.f}),"multiply");
+      auto s=planarAlu(prefix+".sin",a,poly(".sp",{-1.f/5040,1.f/120,-1.f/6,1.f}),"multiply");
       auto c=poly(".cp",{1.f/40320,-1.f/720,1.f/24,-.5f,1.f});
       for(I j=0;j<11;++j) {
         const auto tag=prefix+".double"+std::to_string(j);
-        auto next=mhcAlu(tag+".sin",s,c,"multiply",false,0,"f32",false,{{"multiply",2.f}});
+        auto next=planarAlu(tag+".sin",s,c,"multiply",false,0,"f32",false,{{"multiply",2.f}});
         // cos(2a) from BOTH components avoids magnifying cancellation at small angles.
-        auto plus=mhcAlu(tag+".plus",c,s,"add"), minus=mhcAlu(tag+".minus",c,s,"subtract");
-        c=mhcAlu(tag+".cos",plus,minus,"multiply");s=next;
+        auto plus=planarAlu(tag+".plus",c,s,"add"), minus=planarAlu(tag+".minus",c,s,"subtract");
+        c=planarAlu(tag+".cos",plus,minus,"multiply");s=next;
       }
       cosines.push_back(c);
       sines.push_back(s);

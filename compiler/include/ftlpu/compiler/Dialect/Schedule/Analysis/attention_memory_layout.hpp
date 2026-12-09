@@ -27,6 +27,9 @@ constexpr int64_t packedTokenLaneRows(int64_t validTokens,
 mlir::FailureOr<mlir::DictionaryAttr> planAttentionCoreMemory(
     mlir::OpBuilder& builder, mlir::DictionaryAttr config,
     const target::LPUTargetModel& target);
+mlir::FailureOr<mlir::DictionaryAttr> planAttentionCoreMemory(
+    mlir::OpBuilder& builder, mlir::DictionaryAttr config,
+    const target::LPUTargetModel& target, mlir::DictionaryAttr selectedResources);
 
 enum class AttentionProjectionKind : std::uint8_t {
     Query,

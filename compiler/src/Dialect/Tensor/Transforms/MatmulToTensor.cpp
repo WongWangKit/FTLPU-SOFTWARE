@@ -1,4 +1,5 @@
 #include "KernelToTensorLowering.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
 
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
@@ -137,6 +138,19 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
                 target.memory().words_per_bank/2, op.getM()*op.getN()/(2*tile),
                 resultBytes, "fp16_pair_planar", "both", input.bank);
         }
+        if (auto ports=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.projection_ports")) {
+            auto bind=[&](auto &allocation,llvm::StringRef role) {
+                auto port=ports.getAs<mlir::DictionaryAttr>(role);
+                if (int64_t(allocation.slices.size())!=port.getAs<mlir::IntegerAttr>("word_planes").getInt())
+                    return false;
+                allocation.layout=port.getAs<mlir::StringAttr>("kind").getValue().str();
+                allocation.hemisphere=port.getAs<mlir::StringAttr>("hemisphere").getValue().str();
+                allocation.instruction_count=port.getAs<mlir::IntegerAttr>("words").getInt();
+                return true;
+            };
+            if (!bind(input,"input") || !bind(weight,"weight") || !bind(result,"result"))
+                return op.emitError("projection port width conflicts with physical MEM binding");
+        }
         auto memoryPlan = rewriter.getDictionaryAttr({
             rewriter.getNamedAttr(
                 "input", make_placement_attr(rewriter, input)),
@@ -145,29 +159,7 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
             rewriter.getNamedAttr(
                 "result", make_placement_attr(rewriter, result)),
         });
-        auto config = rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "m", rewriter.getI64IntegerAttr(op.getM())),
-            rewriter.getNamedAttr(
-                "n", rewriter.getI64IntegerAttr(op.getN())),
-            rewriter.getNamedAttr(
-                "k", rewriter.getI64IntegerAttr(op.getK())),
-            rewriter.getNamedAttr(
-                "rhs_scale", op.getRhsScaleAttr()),
-        });
-        if (const auto tiling = op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.triton_linear_tiling")) {
-            mlir::NamedAttrList flags(config);
-            flags.set("linear_tiling", tiling);
-            config = flags.getDictionary(rewriter.getContext());
-        }
-        if (outputTile) {
-            mlir::NamedAttrList flags(config);
-            flags.set("output_groups_per_tile",
-                rewriter.getI64IntegerAttr(outputGroupsPerTile));
-            if (op->hasAttr("ftlpu.triton_overlap_weights"))
-                flags.set("overlap_weights", rewriter.getBoolAttr(true));
-            config = flags.getDictionary(rewriter.getContext());
-        }
+        auto config=plan::linearProjectionConfig(op,tile,replicated);
         if (replicated) {
             if (outputGroupsPerTile != 1)
                 return op.emitError("grouped output tiles require a non-replicated result");
@@ -190,28 +182,8 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
                 plan.set(key, locked.getDictionary(rewriter.getContext()));
             }
             memoryPlan = plan.getDictionary(rewriter.getContext());
-            mlir::NamedAttrList flags(config);
-            flags.set("replicated_result", rewriter.getBoolAttr(true));
-            config = flags.getDictionary(rewriter.getContext());
         }
-        if (fp8 || blockScales) {
-            mlir::NamedAttrList flags(config);
-            if (auto west = op->getAttrOfType<mlir::FloatAttr>("rhs_scale_west"))
-                flags.set("rhs_scale_west", west);
-            if (blockScales) flags.set("rhs_block_scales", blockScales);
-            if (auto live=op->getAttrOfType<mlir::IntegerAttr>("graph_live_output_columns"))
-                flags.set("graph_live_output_columns",live);
-            if (auto order=op->getAttrOfType<mlir::BoolAttr>("graph_pair_order_reversed"))
-                flags.set("graph_pair_order_reversed",order);
-            config = flags.getDictionary(rewriter.getContext());
-        }
-        const mlir::Value oldResult = op.getResult();
-        if(narrowPair) {
-            mlir::NamedAttrList flags(config);
-            flags.set("replicated_result",rewriter.getBoolAttr(true));
-            flags.set("rhs_scale_west",op->getAttr("rhs_scale_west"));
-            config=flags.getDictionary(rewriter.getContext());
-        }
+        const mlir::Value oldResult=op.getResult();
         if (replicated && mlir::failed(planner.bind(oldResult, result))) {
             op.emitError("gated projection result conflicts with a live dense tensor");
             return mlir::failure();

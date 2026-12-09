@@ -37,6 +37,13 @@ mlir_tablegen(ftlpu/compiler/Dialect/Kernel/IR/KernelOpsDialect.h.inc -gen-diale
 mlir_tablegen(ftlpu/compiler/Dialect/Kernel/IR/KernelOpsDialect.cpp.inc -gen-dialect-defs)
 add_public_tablegen_target(FTLPUKernelOpsIncGen)
 
+set(LLVM_TARGET_DEFINITIONS include/ftlpu/compiler/Dialect/Plan/IR/PlanOps.td)
+mlir_tablegen(ftlpu/compiler/Dialect/Plan/IR/PlanOps.h.inc -gen-op-decls)
+mlir_tablegen(ftlpu/compiler/Dialect/Plan/IR/PlanOps.cpp.inc -gen-op-defs)
+mlir_tablegen(ftlpu/compiler/Dialect/Plan/IR/PlanOpsDialect.h.inc -gen-dialect-decls)
+mlir_tablegen(ftlpu/compiler/Dialect/Plan/IR/PlanOpsDialect.cpp.inc -gen-dialect-defs)
+add_public_tablegen_target(FTLPUPlanOpsIncGen)
+
 set(LLVM_TARGET_DEFINITIONS include/ftlpu/compiler/Dialect/Tensor/IR/TensorOps.td)
 mlir_tablegen(ftlpu/compiler/Dialect/Tensor/IR/TensorOps.h.inc -gen-op-decls)
 mlir_tablegen(ftlpu/compiler/Dialect/Tensor/IR/TensorOps.cpp.inc -gen-op-defs)
@@ -80,6 +87,11 @@ add_library(ftlpu_compiler
     src/Dialect/Kernel/Transforms/StableHloToKernel.cpp
     src/Dialect/Kernel/Transforms/ConnectedKernelGraphToSchedule.cpp
     src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Plan/IR/PlanDialect.cpp
+    src/Dialect/Plan/Analysis/KernelRegions.cpp
+    src/Dialect/Plan/Analysis/NormalizationHandoff.cpp
+    src/Dialect/Plan/Transforms/NormalizationPlan.cpp
+    src/Dialect/Plan/Transforms/PlanPasses.cpp
     src/Dialect/Tensor/IR/TensorDialect.cpp
     src/Dialect/Tensor/Analysis/AttentionTaskGraph.cpp
     src/Dialect/Tensor/Analysis/AttentionWeightTilePlan.cpp
@@ -220,6 +232,17 @@ set_property(SOURCE src/Dialect/Schedule/IR/ScheduleDialect.cpp
 set_property(SOURCE src/Dialect/Kernel/IR/KernelDialect.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_BINARY_DIR}/ftlpu/compiler/Dialect/Kernel/IR/KernelOps.cpp.inc;${CMAKE_CURRENT_BINARY_DIR}/ftlpu/compiler/Dialect/Kernel/IR/KernelOps.h.inc")
+# NativeBinding is returned by value across Plan and Tensor translation units.
+# All consumers must use the same layout, including the embedded DecoderGraph.
+set_property(SOURCE
+    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Plan/Analysis/KernelRegions.cpp
+    src/Dialect/Plan/Transforms/PlanPasses.cpp
+    src/Dialect/Tensor/Transforms/KernelToTensor.cpp
+    tools/ftlpu_opt.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/BlockFp8ActivationLowering.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/MhcGraphLowering.inc")
@@ -237,8 +260,8 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashTileLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryPlanarSchedule.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryTilePipeline.inc")
-set_property(SOURCE src/Dialect/Schedule/Analysis/AttentionMemoryLayout.cpp
-    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Analysis/FlashTileMemory.inc")
+set_property(SOURCE src/Dialect/Tensor/Transforms/KernelToTensor.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Tensor/Transforms/AttentionCoreBinding.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/AttentionScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/FlashTileScheduleEmitter.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
@@ -248,7 +271,14 @@ set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SiluMultiplyEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScaledMatvecEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerSolveEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerMxmEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/WeightedGramEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/HeadWeightedProductEmitter.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarAccessPlanning.inc")
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarAccessPlanning.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarFeatureRows.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarHandoffs.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/NormalizationTilePlan.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarRmsNormLowering.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarRmsNormSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/SymbolicGraphHandoffs.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarAccessEmitter.hpp")
 file(GLOB_RECURSE FTLPU_CMODEL_COMPILER_HEADERS CONFIGURE_DEPENDS
@@ -268,7 +298,7 @@ set_property(SOURCE ${FTLPU_CMODEL_COMPILER_CONSUMER_SOURCES}
     APPEND PROPERTY OBJECT_DEPENDS
         "${FTLPU_GENERATED_HARDWARE_CONFIG};${FTLPU_CMODEL_COMPILER_HEADERS};${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Target/lpu_target_model.hpp;${FTLPU_RUNTIME_ABI_HEADERS}")
 
-add_dependencies(ftlpu_compiler FTLPUKernelOpsIncGen FTLPUTensorOpsIncGen
+add_dependencies(ftlpu_compiler FTLPUKernelOpsIncGen FTLPUPlanOpsIncGen FTLPUTensorOpsIncGen
     FTLPUStreamOpsIncGen FTLPUScheduleOpsIncGen FTLPUCommandOpsIncGen)
 
 target_include_directories(ftlpu_compiler
@@ -807,6 +837,81 @@ if(Python3_Interpreter_FOUND)
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --channels 2048 --seq-len 64 --wide-sxm
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/projection_conv_chunk_views_seq64)
+    if(FTLPU_HARDWARE_CONFIG STREQUAL "${FTLPU_CMODEL_DIR}/config/ftlpu-lpu32.json")
+        set(handoff_fixture ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/projection_conv_chunk_views_seq64)
+        set_tests_properties(projection_conv_chunk_views_seq64_runtime_test PROPERTIES
+            FIXTURES_SETUP projection_conv_chunk_views_seq64)
+        add_test(NAME packed_projection_plan_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/packed_projection_plan_replay_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target ${FTLPU_HARDWARE_CONFIG})
+        add_test(NAME striped_projection_plan_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/striped_projection_plan_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target-config ${FTLPU_HARDWARE_CONFIG}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/striped_projection_plan)
+        add_test(NAME online_attention_plan_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/online_attention_plan_replay_test.py
+                --build-dir ${CMAKE_BINARY_DIR} --runner $<TARGET_FILE:compiled_stage_file_runner>
+                --target-config ${FTLPU_HARDWARE_CONFIG})
+        add_test(NAME block_fp8_product_plan_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/block_fp8_product_plan_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target-config ${FTLPU_HARDWARE_CONFIG}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/block_fp8_product_plan)
+        add_test(NAME flash_port_plan_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_port_plan_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target-config ${FTLPU_HARDWARE_CONFIG}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/flash_port_plan)
+        add_test(NAME native_plan_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_plan_replay_test.py
+                --opt $<TARGET_FILE:ftlpu_opt>
+                --kernel ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/kernel_matmul_lifetime.mlir --target ${FTLPU_HARDWARE_CONFIG})
+        add_test(NAME normalization_handoff_plan_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/normalization_handoff_plan_test.py
+                --compile $<TARGET_FILE:ftlpu_compile> --opt $<TARGET_FILE:ftlpu_opt>
+                --target-config ${FTLPU_HARDWARE_CONFIG}
+                --kernel ${handoff_fixture}/kernel.mlir --plan ${handoff_fixture}/plan.mlir
+                --output-dir ${handoff_fixture}/plan_verification)
+        set_tests_properties(normalization_handoff_plan_test PROPERTIES
+            FIXTURES_REQUIRED projection_conv_chunk_views_seq64)
+        add_test(NAME connected_plan_replay_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/connected_plan_replay_test.py
+                --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner>
+                --exporter $<TARGET_FILE:ftlpu_icu_program_export>
+                --target ${FTLPU_HARDWARE_CONFIG} --kernel ${handoff_fixture}/kernel.mlir
+                --reference ${handoff_fixture} --output-dir ${handoff_fixture}/separate_passes)
+        set_tests_properties(connected_plan_replay_test PROPERTIES
+            FIXTURES_REQUIRED projection_conv_chunk_views_seq64)
+        set(relay_fixture ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/projection_conv_peer_relay_seq64)
+        add_test(NAME projection_conv_peer_relay_runtime_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/projection_conv_direct_view_runtime_test.py
+                --compile $<TARGET_FILE:ftlpu_compile> --graph-compile $<TARGET_FILE:ftlpu_graph_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target-config ${FTLPU_HARDWARE_CONFIG}
+                --channels 256 --seq-len 64 --wide-sxm --repeated-public-word --output-dir ${relay_fixture})
+        set_tests_properties(projection_conv_peer_relay_runtime_test PROPERTIES FIXTURES_SETUP projection_conv_peer_relay)
+        add_test(NAME connected_peer_relay_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/connected_plan_replay_test.py
+                --compiler $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
+                --exporter $<TARGET_FILE:ftlpu_icu_program_export> --target ${FTLPU_HARDWARE_CONFIG}
+                --kernel ${relay_fixture}/kernel.mlir --reference ${relay_fixture}
+                --output-dir ${relay_fixture}/separate_passes --require-peer-relay)
+        set_tests_properties(connected_peer_relay_replay_test PROPERTIES FIXTURES_REQUIRED projection_conv_peer_relay)
+        add_test(NAME connected_sxm_unpack_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/parametric_partial_view_runtime_test.py
+                --build-dir ${CMAKE_BINARY_DIR} --target-config ${FTLPU_HARDWARE_CONFIG}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/source_sxm_unpack --require-source-unpack)
+        add_test(NAME connected_engram_gate_runtime_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/deepseek_v41_engram_test.py
+                --gate-only --tokens 32 --hidden 128 --build-dir ${CMAKE_BINARY_DIR}
+                --target-config ${FTLPU_HARDWARE_CONFIG}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/engram_gate)
+    endif()
     foreach(conv_channels IN ITEMS 64 2048)
         add_test(NAME chain_vxm_conv_${conv_channels}_runtime_test
             COMMAND ${Python3_EXECUTABLE}
@@ -1007,6 +1112,13 @@ if(Python3_Interpreter_FOUND)
               --tool $<TARGET_FILE:ftlpu_opt>
               --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/gated_delta_rule.kernel.mlir
               --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/gated_delta_rule)
+        add_test(NAME gated_delta_rule_plan_replay_test
+          COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/gated_delta_rule_plan_replay_test.py
+            --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/gated_delta_rule.kernel.mlir
+            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/gdn_replay)
         add_test(NAME gated_delta_rule_binary_runtime_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/gated_delta_rule_binary_runtime_test.py
@@ -1032,6 +1144,7 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME gdn_connected_chunkwise_seq32_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/gated_delta_chunkwise_runtime_test.py
+            --opt $<TARGET_FILE:ftlpu_opt>
             --compile $<TARGET_FILE:ftlpu_compile>
             --graph-compile $<TARGET_FILE:ftlpu_graph_compile>
             --runner $<TARGET_FILE:compiled_stage_file_runner>
@@ -1239,7 +1352,7 @@ if(Python3_Interpreter_FOUND)
             --build-dir ${CMAKE_BINARY_DIR} --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/external_output_policy)
         set_tests_properties(external_output_policy_test PROPERTIES TIMEOUT 1200)
-        foreach(flash_case negative gqa causal query_tiles causal_offset single_tile prefill_streaming)
+        foreach(flash_case negative gqa causal query_tiles causal_offset single_tile prefill_streaming paired_query_ingress)
           add_test(NAME flash_attention_${flash_case}_test
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attention_test.py
               --build-dir ${CMAKE_BINARY_DIR} --target-config ${FTLPU_HARDWARE_CONFIG}

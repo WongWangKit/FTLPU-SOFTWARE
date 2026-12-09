@@ -50,16 +50,16 @@ std::vector<Tensor> lowerCsaCompressor(const std::string &name,
     };
     auto k0=pairs(kv,a[4],0,name+".kv"),k1=pairs(kv,a[4],1,name+".kv");
     auto s0=pairs(score,a[5],0,name+".score"),s1=pairs(score,a[5],1,name+".score");
-    auto maximum=mhcAlu(name+".pool.max",s0,s1,"max");mhcDrain();
-    auto e0=mhcAlu(name+".pool.exp0",s0,maximum,"subtract",false,0.f,"f32",false,{{"exp",0.f}});mhcDrain();
-    auto e1=mhcAlu(name+".pool.exp1",s1,maximum,"subtract",false,0.f,"f32",false,{{"exp",0.f}});mhcDrain();
-    auto inverse=mhcAlu(name+".pool.inverse",e0,e1,"add",false,0.f,"f32",false,{{"reciprocal",0.f}});mhcDrain();
-    auto w0=mhcAlu(name+".pool.weight0",e0,inverse,"multiply");mhcDrain();
-    auto w1=mhcAlu(name+".pool.weight1",e1,inverse,"multiply");mhcDrain();
-    auto p0=mhcAlu(name+".pool.value0",k0,w0,"multiply");mhcDrain();
-    auto p1=mhcAlu(name+".pool.value1",k1,w1,"multiply");mhcDrain();
-    pooled=mhcAlu(name+".pool.sum",p0,p1,"add");mhcDrain();
-    auto narrow=mhcUnary(name+".pool.bf16",pooled,"multiply",1.f,"bf16");mhcDrain();
+    auto maximum=planarAlu(name+".pool.max",s0,s1,"max");mhcDrain();
+    auto e0=planarAlu(name+".pool.exp0",s0,maximum,"subtract",false,0.f,"f32",false,{{"exp",0.f}});mhcDrain();
+    auto e1=planarAlu(name+".pool.exp1",s1,maximum,"subtract",false,0.f,"f32",false,{{"exp",0.f}});mhcDrain();
+    auto inverse=planarAlu(name+".pool.inverse",e0,e1,"add",false,0.f,"f32",false,{{"reciprocal",0.f}});mhcDrain();
+    auto w0=planarAlu(name+".pool.weight0",e0,inverse,"multiply");mhcDrain();
+    auto w1=planarAlu(name+".pool.weight1",e1,inverse,"multiply");mhcDrain();
+    auto p0=planarAlu(name+".pool.value0",k0,w0,"multiply");mhcDrain();
+    auto p1=planarAlu(name+".pool.value1",k1,w1,"multiply");mhcDrain();
+    pooled=planarAlu(name+".pool.sum",p0,p1,"add");mhcDrain();
+    auto narrow=planarImmediate(name+".pool.bf16",pooled,"multiply",1.f,"bf16");mhcDrain();
     pooled.shape={groups,width};narrow.shape={groups,width};
     // A full normalization tile also covers the one-group decode case.
     // Padding consists solely of duplicate independent rows in compiler IR.

@@ -104,17 +104,18 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
     const auto& memory = target.memory();
     const auto& throughput = target.throughput();
     const auto module=op->getParentOfType<mlir::ModuleOp>();
-    const auto wide=module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
-    const auto legacy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.norm_distributed16");
-    if (wide && wide.getValue() && !(legacy && legacy.getValue())
-        && tile == 32 && throughput.tile_rows == 4 && throughput.lanes_per_tile == 8
-        && memory.bytes_per_word == 32 && rows == tile && memory.banks_per_slice >= 2
-        && hidden + 1 <= memory.words_per_bank) {
+    auto geometry=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.rms_geometry");
+    if (!geometry) return op.emitError("RMSNorm requires its strategy from Plan");
+    if (geometry.getAs<mlir::StringAttr>("strategy").getValue()=="wide_planar") {
+        auto ports=geometry.getAs<mlir::DictionaryAttr>("ports");
+        auto rowsFor=[&](llvm::StringRef role) {
+            return ports.getAs<mlir::DictionaryAttr>(role).getAs<mlir::IntegerAttr>("words").getInt();
+        };
         // A 32-token tile is ordinary feature-block-major planar storage.
         // SXM supplies token lanes to VXM; only its replay is retained.
         const auto storage=target.activation_storage_slices();
         if(storage.size()<8)return op.emitError("planar RMSNorm needs four legal MEM slice pairs");
-        const int64_t words=rows*hidden/tile;
+        const int64_t words=rowsFor("input_allocations");
         const auto alloc=[&](PlacementKind kind,int pair,int64_t count,int64_t bytes,int bank,
                              llvm::StringRef layout="fp16_pair_planar") {
             return fixed_allocation(kind,{storage[pair*2],storage[pair*2+1]},0,count,bytes,
@@ -164,11 +165,11 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
         gammaAttributes.set("bank_locked",rewriter.getBoolAttr(true));
         gammaPlacement=gammaAttributes.getDictionary(rewriter.getContext());
         auto replayPlan=planar_buffer(op,target,"rmsnorm.replay",PlacementKind::VxmResult,
-            hidden+1,(hidden+1)*tile*2,0,{inputPlacement,gammaPlacement},rewriter);
+            rowsFor("replay"),rowsFor("replay")*tile*2,0,{inputPlacement,gammaPlacement},rewriter);
         if(mlir::failed(replayPlan))return mlir::failure();
         const auto replay=*replayPlan;
         auto resultPlan=planar_buffer(op,target,"rmsnorm.result",PlacementKind::FinalResult,
-            words,rows*hidden*2,1,{inputPlacement,gammaPlacement,
+            rowsFor("result_allocations"),rows*hidden*2,1,{inputPlacement,gammaPlacement,
                 make_profile_placement(rewriter,replay,replay.layout,"both")},rewriter);
         if(mlir::failed(resultPlan))return mlir::failure();
         const auto result=*resultPlan;
@@ -202,10 +203,7 @@ mlir::LogicalResult lower_rms_norm(kernel::RmsNormOp op,
         rewriter.replaceOp(op,lowered.getResult());
         return mlir::success();
     }
-    const auto headPolicy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.l2_head_partition");
-    const bool headScratch = rows==tile && wide && wide.getValue()
-        && headPolicy && headPolicy.getValue() && target.uses_dedicated_slice_roles()
-        && op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.norm_retained_matrix_input");
+    const bool headScratch=geometry.getAs<mlir::BoolAttr>("head_scratch").getValue();
     const int64_t workingBank = weightBank >= 0
         ? (weightBank + 1) % memory.banks_per_slice : 0;
     const bool preservesInput = llvm::any_of(

@@ -72,6 +72,34 @@ def main():
     score = batch_matmul(graph, 'qk', q, k, True)
     result = batch_matmul(graph, 'pv', score, v)
     exe, env, binary = compile_graph(graph, [score.reshape(48, 64), result.reshape(48, 128)], out, build, target)
+    flags = ['--target-config', target, '--icu-compression', 'raw-macro', '--mxm-execution', 'ws',
+             '--sxm-architecture', env['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE']]
+    strict = ['--require-resolved-handoffs']
+    opt = exe('compiler', 'ftlpu_opt')
+    kernel = out / 'kernel.mlir'
+    plan = out / 'paired_k_tiles.plan.mlir'
+    tensor = out / 'paired_k_tiles.tensor.mlir'
+    schedule = out / 'paired_k_tiles.schedule.mlir'
+    run([opt, '--pipeline', 'ftlpu-kernel-to-plan', '--input', kernel, '--output', plan,
+         *flags, *strict], out / 'plan.log', env)
+    ir = plan.read_text()
+    assert 'contract = "read_partitioned_k_sum"' in ir
+    assert 'contract = "gather_compact_mirrored_region"' in ir
+    bind = [opt, '--pipeline', 'ftlpu-plan-to-tensor', '--kernel-input', kernel,
+            '--output', tensor, *flags, *strict]
+    wrong = out / 'invalid_sum.plan.mlir'
+    wrong.write_text(ir.replace('contract = "read_partitioned_k_sum"',
+                                'contract = "read_serial_identity"', 1))
+    rejected = subprocess.run([*bind, '--input', wrong], capture_output=True, env=env)
+    assert rejected.returncode and b'error:' in rejected.stderr, rejected.stderr[-1500:]
+    run([*bind, '--input', plan], out / 'bind.log', env)
+    run([opt, '--pipeline', 'ftlpu-tensor-to-schedule', '--input', tensor,
+         '--output', schedule, *flags], out / 'schedule.log', env)
+    split = out / 'paired_k_tiles.ftlpu'
+    run([exe('compiler', 'ftlpu-compile'), '--input-stage', 'schedule', '--input', schedule,
+         '--output', split, *flags], out / 'assemble.log', env)
+    assert split.read_bytes() == binary.read_bytes()
+    binary = split
     run([exe('runtime', 'compiled_stage_file_runner'), binary, out / 'inputs.txt',
          out / 'actual', out / 'runtime.pipeline.csv'], out / 'execution.log', env)
     expected_score = bf16(q @ k.transpose(0, 2, 1))

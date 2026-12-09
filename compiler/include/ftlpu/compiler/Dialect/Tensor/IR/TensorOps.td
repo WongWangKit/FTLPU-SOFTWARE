@@ -9,6 +9,41 @@ def TensorDialect : Dialect {
 class FTLPU_Tensor_Op<string mnemonic, list<Trait> traits = []>
     : Op<TensorDialect, mnemonic, traits>;
 
+def BoundTileOp : FTLPU_Tensor_Op<"bound_tile", [SingleBlock, NoTerminator]> {
+  let summary = "Physically bound tile, dataflow operands and its native operator implementation";
+  let arguments = (ins Variadic<AnyRankedTensor>:$sources, StrAttr:$tile_name, StrAttr:$implementation,
+                       ArrayAttr:$input_ports, ArrayAttr:$output_ports, ArrayAttr:$scratch);
+  let results = (outs Variadic<AnyRankedTensor>:$results);
+  let regions = (region AnyRegion:$body);
+}
+
+def BoundResultViewOp : FTLPU_Tensor_Op<"bound_result_view"> {
+  let summary = "Public result, its physical readout and whether it needs a gather";
+  let arguments = (ins Variadic<AnyRankedTensor>:$sources, DictionaryAttr:$view, I64Attr:$index,
+                       DictionaryAttr:$export_placement, DenseI64ArrayAttr:$export_shape,
+                       BoolAttr:$requires_gather);
+  let results = (outs AnyRankedTensor:$value);
+}
+
+def PackedFp4PageTaskOp : FTLPU_Tensor_Op<"packed_fp4_projection_task", [Pure]> {
+  let summary = "BF16 projection with two E2M1 codes per byte and one UE8M0 scale per output row and K32";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$weights,
+                       AnyRankedTensor:$scales, DictionaryAttr:$physical_ports);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $weights `,` $scales attr-dict `:` functional-type(operands, results)";
+}
+
+def MoeTileTaskOp : FTLPU_Tensor_Op<"moe_task", [Pure]> {
+  let summary = "Inference routing, expert dispatch, and token-major merge";
+  let arguments = (ins AnyRankedTensor:$hidden, AnyRankedTensor:$router,
+      AnyRankedTensor:$gate_up, AnyRankedTensor:$down,
+      Variadic<AnyRankedTensor>:$routing_parameters,
+      I64Attr:$k, StrAttr:$score_function, StrAttr:$group_reduce,
+      I64Attr:$groups, I64Attr:$top_groups, BoolAttr:$choice_bias,
+      BoolAttr:$normalize, F32Attr:$routed_scale, StrAttr:$shared_expert, DictionaryAttr:$physical_ports);
+  let results = (outs AnyRankedTensor:$result);
+}
+
 def MatmulOp : FTLPU_Tensor_Op<"matmul", [Pure]> {
   let summary = "Matrix multiplication with assigned LPU MEM storage";
   let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,

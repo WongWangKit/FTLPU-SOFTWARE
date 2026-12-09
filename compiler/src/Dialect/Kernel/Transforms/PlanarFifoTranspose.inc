@@ -2,6 +2,32 @@
 // Resolve each capture beat independently so there is no intermediate
 // gather buffer. A non-planar upstream producer keeps the ordinary staging
 // path and still uses the same physical FIFO.
+struct FifoCaptureWord {
+  mlir::DictionaryAttr home;
+  I offset, side; // -1 denotes a mirrored source.
+};
+
+std::optional<FifoCaptureWord> fifoCaptureWord(const Tensor &value,I row) {
+  const I cols=value.shape[1],word=s.target.memory().bytes_per_word;
+  const auto first=value.refs[row*cols];
+  const auto home=cache.at({first.node,first.output});
+  const auto &src=planner.nodes[first.node].outputs[first.output];
+  const bool pair=text(home,"kind")=="fp16_hemisphere_pair_planar";
+  const auto hemisphere=text(home,"hemisphere");
+  if (src.shape.size()!=2 || (!pair && text(home,"kind")!="fp16_pair_planar") ||
+      slices(home).size()!=2 || field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
+      home.get("planar_read") || home.get("storage_shape") || home.get("storage_offset") ||
+      (pair && (hemisphere!="both" || src.shape[1]%(2*word)))) return {};
+  const I column=first.index%src.shape[1],block=column/word;
+  const I offset=first.index/src.shape[1]+(pair?block/2:block)*src.shape[0];
+  if (column%word || column+cols>src.shape[1] || offset>=field(home,"instruction_count")) return {};
+  for (I c=1;c<cols;++c) {
+    const auto ref=value.refs[row*cols+c];
+    if (ref.node!=first.node || ref.output!=first.output || ref.index!=first.index+c) return {};
+  }
+  return FifoCaptureWord{home,offset,pair?block%2:(hemisphere=="both"?-1:I(hemisphere=="west"))};
+}
+
 void planGatheredFifo(I ni) {
   auto &node=planner.nodes[ni];
   const auto &value=node.inputs.front();
@@ -13,23 +39,12 @@ void planGatheredFifo(I ni) {
     throw std::runtime_error("invalid planar FIFO rectangle");
   bool direct=true;
   for (I row=0;direct && row<rows;++row) {
-    const auto first=value.refs[row*cols];
-    const auto home=cache.at({first.node,first.output});
-    const auto &src=planner.nodes[first.node].outputs[first.output];
-    direct=src.shape.size()==2 && (text(home,"hemisphere")=="both" || text(home,"hemisphere")=="east") &&
-        text(home,"kind")=="fp16_pair_planar" && slices(home).size()==2 &&
-        field(home,"address_stride")==1 && !field(home,"bank_tile_rows") &&
-        !home.get("planar_read") && !home.get("storage_shape") && !home.get("storage_offset");
-    if (!direct) break;
-    const I column=first.index%src.shape[1];
-    direct=column%word==0 && column+cols<=src.shape[1] &&
-        first.index/src.shape[1]+(column/word)*src.shape[0]<field(home,"instruction_count");
-    for (I c=1;direct && c<cols;++c) {
-      auto r=value.refs[row*cols+c];
-      direct=r.node==first.node && r.output==first.output && r.index==first.index+c;
-    }
+    auto capture=fifoCaptureWord(value,row);
+    direct=capture && (capture->side<0 || node.fifoCaptureSide<0 || node.fifoCaptureSide==capture->side);
+    if (direct && capture->side>=0) node.fifoCaptureSide=capture->side;
   }
   if (!direct) {
+    node.fifoCaptureSide=0;
     const Key scratch{ni,-1};last[scratch]=ni;
     node.in.push_back(allocate(scratch,value,"both",1));
   }
@@ -60,7 +75,7 @@ void emitGatheredFifo(I ni) {
   const I rows=value.shape[0],cols=value.shape[1],word=s.target.memory().bytes_per_word;
   const I sl=s.target.throughput().tile_rows,streams=s.target.streams().streams_per_direction;
   if (streams<18) throw std::runtime_error("planar FIFO requires capture stream 16/17");
-  const I begin=s.cursor;
+  const I begin=s.cursor,sourceSide=std::max<I>(0,node.fifoCaptureSide);
   if (!node.in.empty()) materialize(value,node.in.front());
   // Affine runs are complete MEM instructions. Identical source words
   // (spatial padding and the FIFO tail) use a zero address stride.
@@ -70,11 +85,15 @@ void emitGatheredFifo(I ni) {
     const I row=std::min(i,rows-1);
     mlir::DictionaryAttr home;
     I offset=row;
-    if (!node.in.empty()) home=node.in.front();
+    if (i>=rows && node.inputs.size()==2) {
+      const auto zero=node.inputs[1].refs.front();
+      home=cache.at({zero.node,zero.output});
+      offset=0;
+    } else if (!node.in.empty()) home=node.in.front();
     else {
-      const auto r=value.refs[row*cols];home=cache.at({r.node,r.output});
-      const auto &shape=planner.nodes[r.node].outputs[r.output].shape;
-      offset=(r.index%shape[1]/word)*shape[0]+r.index/shape[1];
+      const auto capture=fifoCaptureWord(value,row).value();
+      home=capture.home;
+      offset=capture.offset;
     }
     const I addr=field(home,"base_row")+offset;
     if (!runs.empty() && runs.back().home==home) {
@@ -90,11 +109,11 @@ void emitGatheredFifo(I ni) {
     capture=std::max(capture,s.cursor+1+s.target.transport_latency(E::Mem,E::SxmInput,D::East,slice).value()-run.beat);
   const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
   const I port=4;
-  s.emit("sxm",J{{"cycle",capture},{"hemisphere",0},{"opcode","transpose"},
+  s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({16,17})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});
   for (const auto &run:runs) {
-    auto from=s.change(run.home,J{{"hemisphere","east"}});
+    auto from=s.change(run.home,J{{"hemisphere",sourceSide?"west":"east"}});
     const auto ids=slices(from);
     for (I b=0;b<2;++b) {
       const I rd=capture+run.beat-s.target.transport_latency(E::Mem,E::SxmInput,D::East,ids[b]).value();
@@ -110,45 +129,42 @@ void emitGatheredFifo(I ni) {
       const auto ids=slices(to);
       const I count=node.outputs[i].shape[0];
       for (I b=0;b<2;++b) {
-        const I travel=side?s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0).value()+1+ids[b]/s.group:
+        const bool cross=side!=sourceSide;
+        const I travel=cross?s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0).value()+1+ids[b]/s.group:
                             s.target.transport_latency(E::SxmResult,E::Mem,D::West,ids[b]).value();
         const I wr=capture+latency+travel;
-        const char *op = !side && node.mirroredJoin ? "write_tap" : "write";
-        s.mem(wr+first,to,b,op,field(to,"base_row"),(side?0:streams)+port+b,{count,1,1},{1,0,0});
+        const char *op = !cross && node.mirroredJoin ? "write_tap" : "write";
+        s.mem(wr+first,to,b,op,field(to,"base_row"),(cross?0:streams)+port+b,{count,1,1},{1,0,0});
         s.cursor=std::max(s.cursor,wr+word+sl);
       }
       first+=count;
     }
   }
   nodeRanges.push_back(J{{"node",ni},{"name",node.name},{"direct_fifo_capture",node.in.empty()},
-                         {"source_runs",I(runs.size())}});
+                         {"fifo_zero_rows",node.inputs.size()==2?word-rows:0},{"source_runs",I(runs.size())},{"capture_hemisphere",sourceSide?"west":"east"}});
   s.emit("timeline",J{{"start",begin},{"end",s.cursor},{"name",node.name}});
+  if (node.drainedFifoTile)
+    s.emit("timeline",J{{"name","imem.drain.fifo_tile"},{"start",s.cursor-1},{"end",s.cursor}});
 }
 
 // Move a logical transpose using the target's streaming FIFO. Edge tiles
 // capture a full physical word and commit only the logical destination rows.
 bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
                              const V &fromShape, const V &toShape,
-                             const V &ix, const V &pos, mlir::DictionaryAttr zero={}) {
+                             const V &ix, const V &pos) {
   const I word = s.target.memory().bytes_per_word, sl = s.target.throughput().tile_rows;
   const auto kind = text(src, "kind");
   if ((kind != "fp16_pair_planar" && kind != "fp32_quad_planar") ||
       kind != text(dst, "kind") || fromShape.size() != 2 || toShape.size() != 2 ||
-      (!zero && ix.empty()) || ix.size() != pos.size() || field(src,"address_stride") != 1 ||
+      ix.empty() || ix.size() != pos.size() || field(src,"address_stride") != 1 ||
       field(dst,"address_stride") != 1 || s.target.streams().streams_per_direction < 18)
     return false;
   bool changesLane = false;
   for (size_t i=0; i<ix.size() && !changesLane; ++i)
     changesLane = ix[i]%fromShape[1]%word != pos[i]%toShape[1]%word;
-  if (!changesLane && !zero) return false;
+  if (!changesLane) return false;
   struct Tile { I row, col, srcRow, srcCol, rows, cols, elements; };
   std::map<Key,Tile> tiles;
-  if (zero) {
-    if (kind!="fp16_pair_planar" || fromShape[0]>=word || fromShape[1]>word ||
-        toShape!=V{fromShape[1],word} || text(zero,"hemisphere")!="both" ||
-        text(zero,"kind")!=kind) return false;
-    tiles.emplace(Key{0,0},Tile{0,0,0,0,fromShape[1],word,fromShape[1]*word});
-  }
   for (size_t j = 0; j < ix.size(); ++j) {
     const I row = pos[j] / toShape[1], col = pos[j] % toShape[1];
     const I r = row % word, c = col % word;
@@ -184,8 +200,6 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
       const auto ids = slices(from), outputs = slices(to);
       I lead = 1;
       for (I id : ids) lead = std::max(lead, 1 + *s.target.transport_latency(E::Mem,E::SxmInput,D::East,id));
-      if (zero) for (I id:slices(zero))
-        lead=std::max(lead,1+*s.target.transport_latency(E::Mem,E::SxmInput,D::East,id));
       const I port = 4+side*2;
       std::map<I,Key> writes;
       I capture=start+lead;
@@ -214,11 +228,7 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
           const I rd = capture - *s.target.transport_latency(E::Mem,E::SxmInput,D::East,ids[p+b]);
           const I addr = field(from,"base_row")+fromWord;
           s.mem(rd,from,p+b,"read",addr,16+b,{validCols,1,1},{1,0,0});
-          if (zero) {
-            const auto pad=s.change(zero,J{{"hemisphere",h}});
-            const I tail=capture+validCols-*s.target.transport_latency(E::Mem,E::SxmInput,D::East,slices(pad)[b]);
-            s.mem(tail,pad,b,"read",field(pad,"base_row"),16+b,{word-validCols,1,1},{0,0,0});
-          } else if (validCols < word)
+          if (validCols < word)
             s.mem(rd+validCols,from,p+b,"read",addr+validCols-1,16+b,{word-validCols,1,1},{0,0,0});
           const I latency = cross ?
               *s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0)+1+outputs[p+b]/s.group :

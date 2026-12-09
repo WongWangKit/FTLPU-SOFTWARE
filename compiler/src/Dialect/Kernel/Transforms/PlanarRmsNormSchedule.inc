@@ -1,28 +1,38 @@
-struct GridTileStorage {
+struct PlanarNormTileStorage {
+  bool prepareGain = true;
+  bool scaleTokenRows = false;
   std::vector<mlir::DictionaryAttr> inputs, transposed;
   V firstRows;
   mlir::DictionaryAttr phase, gain, broadcastGain, padding, partials, mean,
-      estimate, factor, weighted, diagonal, cross, scaled;
+      estimate, factor, weighted, diagonal, cross, scaled, tokenFactors;
 };
-std::map<I, GridTileStorage> gridStorage;
+std::map<I, PlanarNormTileStorage> normTileStorage;
+// Immutable gamma expanded by the FIFO, local to the hemisphere that
+// consumed it. Its allocation remains live through the last gamma user.
+std::map<std::tuple<I,I,I>,mlir::DictionaryAttr> expandedNormGains;
 
-void planGridRotaryNorm(I ni) {
+void planPlanarRmsNorm(I ni) {
   auto &node = planner.nodes[ni];
-  auto &g = gridStorage[ni];
+  auto &g = normTileStorage[ni];
   const auto &x = node.inputs[0];
   const I word = s.target.memory().bytes_per_word, cols = x.shape[1];
-  const auto pr = node.inputs[1].refs.front();
-  g.phase = cache.at({pr.node, pr.output});
+  g.scaleTokenRows = !node.normFeaturesInRows && !node.rotaryEpilogueHeadDim &&
+                     node.outputs.front().dtype=="bf16" && node.outputs.size()>1;
   const auto gr = node.inputs.back().refs.front();
   g.gain = cache.at({gr.node, gr.output});
+  if (node.rotaryEpilogueHeadDim) {
+    const auto pr = node.inputs[1].refs.front();
+    g.phase = cache.at({pr.node, pr.output});
+  }
+  const auto unusedPort = g.phase ? g.phase : g.gain;
   I scratch = -1;
   auto workspace = [&](I rows, llvm::StringRef dtype, std::string side,
-                       std::vector<mlir::DictionaryAttr> busy) {
+                       std::vector<mlir::DictionaryAttr> busy, I through=-1) {
     Tensor t;
     t.shape = {rows, word};
     t.dtype = dtype.str();
     const Key key{ni, scratch--};
-    last[key] = ni;
+    last[key] = std::max(ni,through);
     auto p = allocate(key, t, side, 1, {}, busy);
     node.workspaces.push_back(p);
     return p;
@@ -30,27 +40,40 @@ void planGridRotaryNorm(I ni) {
   for (I b = 0; b < I(node.outputs.size()); ++b) {
     const auto ref = x.refs.at(b * word);
     const auto &source = planner.nodes[ref.node].outputs.at(ref.output);
-    const auto home = cache.at({ref.node, ref.output});
-    if (text(home, "kind") != "fp16_pair_planar" ||
-        text(home, "hemisphere") == "both" || source.shape.size() != 2 ||
-        source.shape[1] != word || ref.index % word ||
+    auto home = cache.at({ref.node, ref.output});
+    if (text(home, "kind") != "fp16_pair_planar" || source.shape.size() != 2 ||
         field(home, "address_stride") != 1)
       throw std::runtime_error(
-          "grid RMSNorm requires token-major contiguous planar words");
+          "planar RMSNorm requires token-major contiguous planar words");
+    const I width=source.shape[1], sourceCol=ref.index%width;
+    if ((width!=word || text(home,"hemisphere")=="both") &&
+        (field(home,"bank_tile_rows") || home.get("planar_read") ||
+         home.get("storage_offset") || home.get("storage_shape")))
+      throw std::runtime_error("planar RMSNorm column view requires a plain planar home");
+    const I count=std::min(word,cols-b*word);
+    if (sourceCol%word || sourceCol+count>width)
+      throw std::runtime_error("planar RMSNorm feature tile is not a planar word");
+    // A mirrored planar producer has the same word on both sides. Bind
+    // each channel block to one local read port. The physical layout is
+    // [channel word][token row] even when the tensor's logical row is wider.
+    if (text(home,"hemisphere")=="both")
+      home=s.change(home,J{{"hemisphere",b%2?"west":"east"}});
+    const I firstRow=(sourceCol/word)*source.shape[0]+ref.index/width;
     for (I row = 0; row < x.shape[0]; ++row)
-      for (I c = 0; c < std::min(word, cols - b * word); ++c) {
+      for (I c = 0; c < count; ++c) {
         const auto r = x.refs[row * cols + b * word + c];
         if (r.node != ref.node || r.output != ref.output ||
-            r.index != ref.index + row * word + c)
+            r.index != ref.index + row * width + c)
           throw std::runtime_error(
-              "grid RMSNorm input tile crosses noncontiguous producer words");
+              "planar RMSNorm input tile crosses noncontiguous producer words");
       }
     g.inputs.push_back(home);
-    g.firstRows.push_back(ref.index / word);
-    g.transposed.push_back(
-        workspace(word, "bf16", text(home, "hemisphere"), {home}));
-    node.out.push_back(
-        allocate({ni, b}, node.outputs[b],
+    g.firstRows.push_back(firstRow);
+    g.transposed.push_back(node.normFeaturesInRows
+        ? s.change(home,J{{"base_row",field(home,"base_row")+firstRow}})
+        : workspace(word, "bf16", text(home, "hemisphere"), {home}));
+    if (!node.normFeaturesInRows && !g.scaleTokenRows)
+      node.out.push_back(allocate({ni, b}, node.outputs[b],
                  text(home, "hemisphere") == "east" ? "west" : "east", 1));
   }
   // A ragged half drains its sum while the other side is still reading
@@ -58,41 +81,117 @@ void planGridRotaryNorm(I ni) {
   g.partials = workspace(node.outputs.size(), "f32", "both", g.transposed);
   auto busy = g.transposed;
   busy.push_back(g.gain);
-  g.broadcastGain = workspace(word, "f32", "both", busy);
-  g.padding = workspace(1, "bf16", "both", {g.phase});
+  if (node.normFeaturesInRows) {
+    const I side=text(g.inputs.front(),"hemisphere")=="west";
+    auto key=std::make_tuple(gr.node,gr.output,side);
+    auto found=expandedNormGains.find(key);
+    if (found!=expandedNormGains.end() && !overlap(found->second,g.transposed.front())) {
+      g.broadcastGain=found->second;
+      g.prepareGain=false;
+    } else if (found==expandedNormGains.end()) {
+      const I through=last.at({gr.node,gr.output});
+      try {
+        g.broadcastGain=workspace(x.shape[0],"f32",side?"west":"east",busy,through);
+        expandedNormGains.emplace(key,g.broadcastGain);
+      } catch (const GraphSramAllocationFailure &) {
+        // Short-lived expansion also supports SRAM-constrained layouts.
+      }
+    }
+  }
+  if (!g.broadcastGain && !g.scaleTokenRows) g.broadcastGain = workspace(word, "f32", "both", busy);
+  g.padding = workspace(1, "bf16", "both", {unusedPort});
   g.mean = workspace(1, "f32", "both", {});
   g.estimate = workspace(1, "f32", "both", {g.mean});
-  g.factor = workspace(1, "f32", "both", {g.phase});
+  g.factor = workspace(1, "f32", "both", {unusedPort});
+  if (g.scaleTokenRows) {
+    // Gamma already has the channel layout of the original activation.
+    // Only the inverse RMS needs broadcasting, once for the whole token tile.
+    busy = g.inputs;
+    busy.push_back(g.factor);
+    busy.push_back(g.padding);
+    g.tokenFactors = workspace(x.shape[0], "f32", "both", busy);
+    busy.push_back(g.tokenFactors);
+    for (I b = 0; b < I(node.outputs.size()); ++b) {
+      const auto dest = text(g.inputs[b], "hemisphere") == "east" ? "west" : "east";
+      const Key key{ni,b};
+      if (oppositeNormWordDrains.count(key)) constrainedHomes[key]={"fp16_pair_planar",dest};
+      if (sharedPlanarResults.count(key)) {
+        auto reserved=busy;
+        for (I reader:projectionWordReaders[key]) {
+          const auto &consumer=planner.nodes[reader];
+          auto op=llvm::cast<fc::tensor::ProjectionTaskOp>(consumer.inputSlots[0][0].op);
+          for (auto p:{consumer.in[1],op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home")})
+            if(p) for(I bank=0;bank<s.target.memory().banks_per_slice;++bank)
+              reserved.push_back(s.change(p,J{{"bank",bank}}));
+        }
+        try {
+          node.out.push_back(allocate(key,node.outputs[b],"both",1,{},reserved));
+          continue;
+        } catch(const GraphSramAllocationFailure &) {
+          if(!selectPeerFallback(key)) throw;
+        }
+      }
+      node.out.push_back(allocate({ni, b}, node.outputs[b], dest, 1, {}, busy));
+    }
+    return;
+  }
+  if (node.normFeaturesInRows) {
+    // A write at II=1 reaches the opposite hemisphere while the unused
+    // half of the same VXM instruction reads its padding/phase operands.
+    const std::vector<mlir::DictionaryAttr> busyPorts{
+        g.padding,unusedPort,g.transposed.front(),g.broadcastGain};
+    mlir::DictionaryAttr outputHome;
+    if (sharedPlanarResults.count({ni,0})) {
+      try {
+        outputHome=allocate({ni,0},node.outputs.front(),"both",1,{},sharedReadExclusions({ni,0},busyPorts));
+      } catch (const GraphSramAllocationFailure &) {
+        if (!selectPeerFallback({ni,0})) throw;
+      }
+    }
+    if (!outputHome)
+      outputHome=allocate({ni,0},node.outputs.front(),
+          text(g.inputs.front(),"hemisphere")=="east" ? "west" : "east",1,{},busyPorts);
+    node.out.push_back(outputHome);
+    return;
+  }
   busy = g.transposed;
   busy.push_back(g.padding);
-  busy.push_back(g.phase);
+  busy.push_back(unusedPort);
   busy.push_back(g.broadcastGain);
-  if (!node.gridHeadDim)
+  if (!node.rotaryEpilogueHeadDim)
     busy.insert(busy.end(), node.out.begin(), node.out.end());
-  g.weighted = workspace(word, "f32", "both", busy);
-  if (!node.gridHeadDim) return;
-  g.diagonal = workspace(word, "f32", "both", {g.weighted, g.phase});
-  g.cross = workspace(word, "f32", "both", {g.weighted, g.phase, g.diagonal});
+  g.weighted = workspace(word, node.outputs.front().dtype, "both", busy);
+  if (!node.rotaryEpilogueHeadDim) return;
+  g.diagonal = workspace(word, "f32", "both", {g.weighted, unusedPort});
+  g.cross = workspace(word, "f32", "both", {g.weighted, unusedPort, g.diagonal});
   busy = node.out;
   busy.push_back(g.diagonal);
   busy.push_back(g.cross);
   g.scaled = workspace(word, "f32", "both", busy);
 }
 
-void emitGridRotaryNorm(I ni) {
+void emitPlanarRmsNorm(I ni) {
   auto &node = planner.nodes[ni];
-  auto &g = gridStorage.at(ni);
+  auto &g = normTileStorage.at(ni);
+  const auto unusedPort = g.phase ? g.phase : g.gain;
   using E = fc::target::StreamEndpoint;
   using D = fc::target::StreamDirection;
   const I word = s.target.memory().bytes_per_word,
           sl = s.target.throughput().tile_rows;
-  const I live = node.inputs[0].shape[0], cols = node.inputs[0].shape[1],
+  const I live = node.inputs[0].shape[node.normFeaturesInRows ? 1 : 0],
+          cols = node.inputs[0].shape[node.normFeaturesInRows ? 0 : 1],
           blocks = node.outputs.size();
   const I begin = s.cursor, streams = s.target.streams().streams_per_direction;
+  // MEM captures the stream driven by the physical VXM tail.
+  constexpr auto tailStream = [](I stage) -> I {
+    using Lane = ftlpu::VxmLane;
+    return Lane::fixed_output_stream_for_block(Lane::block_for_stage(stage));
+  };
+  constexpr I c1Stream = tailStream(1), c3Stream = tailStream(3), c7Stream = tailStream(7);
   // A tile with many channel words can span a physical VXM image. All
   // partials and outputs at these boundaries are already resident in MEM.
   const auto markChannelDrain = [&](const char *phase) {
-    if (blocks > word || node.gridHeadDim > word)
+    if (blocks > word || node.rotaryEpilogueHeadDim > word)
       s.emit("timeline", J{{"name", "imem.drain." + node.name + phase},
                            {"start", s.cursor - 1}, {"end", s.cursor}});
   };
@@ -102,7 +201,7 @@ void emitGridRotaryNorm(I ni) {
   auto latency = [&](E from, E to, D direction, I slice) {
     auto cycles = s.target.transport_latency(from, to, direction, slice);
     if (!cycles)
-      throw std::runtime_error("missing grid RMSNorm transport route");
+      throw std::runtime_error("missing planar RMSNorm transport route");
     return *cycles;
   };
   auto captureLead = [&](mlir::DictionaryAttr src) {
@@ -174,7 +273,7 @@ void emitGridRotaryNorm(I ni) {
   auto alu = [&](I at, I depth, I col, std::string opcode, std::string lhs,
                  std::string rhs, I count, I port = -1, float imm = 0.f,
                  bool acc = false, bool reset = false, bool emit = true,
-                 bool latch = false) {
+                 bool latch = false, bool narrow = false) {
     J a{{"cycle", at},
         {"queue", col},
         {"opcode", opcode},
@@ -185,7 +284,7 @@ void emitGridRotaryNorm(I ni) {
         {"rhs_kind", rhs},
         {"rhs_index", rhs == "stream_f32" ? 4 : 0},
         {"rhs_immediate", double(imm)},
-        {"cast_target", "fp32"},
+        {"cast_target", narrow ? "bf16" : "fp32"},
         {"output_stream", port},
         {"repeat_count", count},
         {"repeat_interval", 1},
@@ -234,14 +333,14 @@ void emitGridRotaryNorm(I ni) {
     return p.block[0] < 0 || p.block[1] < 0;
   });
   for (I side = 0; needsPadding && side < 2; ++side) {
-    const auto planes = slices(g.phase);
-    auto one = s.change(hemi(g.phase, side),
+    const auto planes = slices(unusedPort);
+    auto one = s.change(hemi(unusedPort, side),
                         J{{"slices", s.array({planes[2], planes[3]})},
                           {"kind", "fp16_pair_planar"}});
     s.copy(one, hemi(g.padding, 1 - side), {0}, {0});
   }
   const auto transportOverlap = planner.policies.getAs<mlir::BoolAttr>("ftlpu.common_transport_overlap");
-  const bool tapReduction = transportOverlap && transportOverlap.getValue();
+  const bool tapReduction = !node.normFeaturesInRows && transportOverlap && transportOverlap.getValue();
   for (const auto &p : pairs) {
     const I n = p.channels, start = s.cursor;
     I capture = -1;
@@ -249,7 +348,7 @@ void emitGridRotaryNorm(I ni) {
       for (I b : p.block)
         if (b >= 0) capture = std::max(capture, start + captureLead(g.inputs[b]));
     for (I b : p.block)
-      if (b >= 0)
+      if (b >= 0 && !node.normFeaturesInRows)
         transpose(start, g.inputs[b], g.firstRows[b], live, g.transposed[b], n, capture);
     // Preserve the transposed word for the scale pass and use the same
     // westbound beat for the square/sum chain. VXM issues at MEM boundary 0,
@@ -265,11 +364,11 @@ void emitGridRotaryNorm(I ni) {
     alu(at, 4, 0, "bypass", "stream_bf16", "immediate", n);
     alu(at, 4, 1, "multiply", "previous", "original", n);
     alu(at, 4, 2, "bypass", "previous", "immediate", n);
-    sum(at, 4, 3, n, 2);
+    sum(at, 4, 3, n, c3Stream);
     for (I side = 0; side < 2; ++side)
       if (I b = p.block[side]; b >= 0) {
         const I valid = std::min(word, cols - b * word);
-        writeWords(g.partials, side, at + valid - 1 + 6, 2, b, 1);
+        writeWords(g.partials, side, at + valid - 1 + 6, c3Stream, b, 1);
       }
     for (I side = 0; side < 2; ++side)
       if (I b = p.block[side]; b >= 0)
@@ -283,41 +382,44 @@ void emitGridRotaryNorm(I ni) {
   sum(at, 4, 1, blocks, -1);
   alu(at, 4, 2, "multiply", "previous", "immediate", blocks, -1,
       1.f / float(cols));
-  alu(at, 4, 3, "add", "previous", "immediate", blocks, 2,
-      node.gridNormEpsilon);
+  alu(at, 4, 3, "add", "previous", "immediate", blocks, c3Stream,
+      node.planarNormEpsilon);
   for (I side = 0; side < 2; ++side)
-    writeWords(g.mean, side, at + blocks - 1 + 6, 2, 0, 1);
+    writeWords(g.mean, side, at + blocks - 1 + 6, c3Stream, 0, 1);
   // The special ALU has FP16 lookup ingress with FTZ. Cover the finite
   // FP32 mean+epsilon range using the same overlapping power-of-four
   // bands as planar RMSNorm. A low-clamped band produces a lower bound;
   // an overflowed band contributes zero. Keep the largest estimate.
-  for (int exponent = -114;; exponent = std::min(136, exponent + 28)) {
-    const bool finalBand =
-        std::ldexp(1., exponent) >= 0x1p-14 / double(node.gridNormEpsilon);
-    const int firstExponent = std::min(126, exponent);
-    const float minimum = std::max(std::ldexp(1.f, -14 - exponent),
-                                   std::numeric_limits<float>::denorm_min());
-    at = s.cursor + lead;
+  const I firstBand=s.cursor+lead;
+  const auto bands=ftlpu::compiler::rsqrtBands(node.planarNormEpsilon);
+  for (size_t i=0;i<bands.size();++i) {
+    const auto &band=bands[i];
+    const bool finalBand=i+1==bands.size();
+    // Each band has a distinct configuration. Even the last column must
+    // fit all pending configs while its first token traverses the chain.
+    constexpr I bandLatency=16, configFifoEntries=3;
+    constexpr I configSpacing=(bandLatency+configFifoEntries-1)/configFifoEntries;
+    at = firstBand + I(i)*configSpacing;
     for (I side = 0; side < 2; ++side)
       readWords(g.mean, side, at, 0, 0, 1);
-    alu(at, 8, 0, "max", "stream_f32", "immediate", 1, -1, minimum);
+    alu(at, 8, 0, "max", "stream_f32", "immediate", 1, -1, band.minimum());
     alu(at, 8, 1, "multiply", "previous", "immediate", 1, -1,
-        std::ldexp(1.f, firstExponent));
+        band.scale());
     alu(at, 8, 2, "multiply", "previous", "immediate", 1, -1,
-        std::ldexp(1.f, exponent - firstExponent));
+        band.extraScale());
     alu(at, 8, 3, "rsqrt", "previous", "immediate", 1);
     alu(at, 8, 4, "multiply", "previous", "immediate", 1, -1,
-        std::ldexp(1.f, exponent / 2));
+        band.correction());
     alu(at, 8, 5, "bypass", "previous", "immediate", 1);
     alu(at, 8, 6, "bypass", "previous", "immediate", 1);
-    alu(at, 8, 7, "max", "previous", "accumulator", 1, finalBand ? 6 : -1, 0,
-        true, exponent == -114);
+    alu(at, 8, 7, "max", "previous", "accumulator", 1, finalBand ? c7Stream : -1, 0,
+        true, i == 0);
     // Eight basic stages, three extra multiplier cycles, four LUT cycles,
     // plus the SR output register.
-    s.cursor = at + 16 + sl;
+    s.cursor = at + bandLatency + sl;
     if (finalBand) {
       for (I side = 0; side < 2; ++side)
-        writeWords(g.estimate, side, at + 16, 6, 0, 1);
+        writeWords(g.estimate, side, at + bandLatency, c7Stream, 0, 1);
       break;
     }
   }
@@ -333,9 +435,47 @@ void emitGridRotaryNorm(I ni) {
   alu(at, 8, 3, "add", "previous", "immediate", 1, -1, 1.5f);
   alu(at, 8, 4, "multiply", "previous", "original", 1);
   for (I col = 5; col < 8; ++col)
-    alu(at, 8, col, "bypass", "previous", "immediate", 1, col == 7 ? 6 : -1);
+    alu(at, 8, col, "bypass", "previous", "immediate", 1, col == 7 ? c7Stream : -1);
   for (I side = 0; side < 2; ++side)
-    writeWords(g.factor, side, at + 13, 6, 0, 1);
+    writeWords(g.factor, side, at + 13, c7Stream, 0, 1);
+  if (g.scaleTokenRows) {
+    const I start = s.cursor;
+    for (I side = 0; side < 2; ++side)
+      transpose(start, hemi(g.factor, side), 0, 1, hemi(g.tokenFactors, side), live);
+    for (const auto &p : pairs) {
+      // Gamma is constant across token rows. Latch one FP32 gain in each
+      // C1 lane. The chain then carries x and inv_rms on its two fixed ports.
+      at = s.cursor + lead;
+      for (I side = 0; side < 2; ++side)
+        readWords(g.gain, side, at, 0, std::max<I>(0, p.block[side]), 1);
+      alu(at, 2, 0, "bypass", "stream_f32", "immediate", 1);
+      alu(at, 2, 1, "bypass", "previous", "immediate", 1, -1, 0, false, false, true, true);
+      at += 3 + sl + lead;
+      for (I side = 0; side < 2; ++side) {
+        const I b = p.block[side];
+        readWords(b < 0 ? g.padding : g.inputs[b], side, at, 0, b < 0 ? 0 : g.firstRows[b], live, b >= 0);
+        readWords(g.tokenFactors, side, at, 4, 0, live);
+      }
+      alu(at, 4, 0, "bypass", "stream_bf16", "stream_f32", live);
+      alu(at, 4, 1, "multiply", "previous", "accumulator", live);
+      alu(at, 4, 2, "multiply", "previous", "auxiliary", live);
+      alu(at, 4, 3, "bypass", "previous", "immediate", live, c3Stream, 0.f, false, false, true, false, true);
+      for (I side = 0; side < 2; ++side)
+        if (I b = p.block[side]; b >= 0)
+          writeWords(node.out[b], side, at + 7, c3Stream, 0, live);
+      for(I side=0;side<2;++side) {
+        const I b=p.block[side];
+        if(b<0 || text(node.out[b],"hemisphere")!="both") continue;
+        s.cursor=std::max(s.cursor,at+7+live+sl+s.target.streams().system_register_columns);
+        const auto reason=s.transportReason;
+        s.transportReason="shared_peer_copy";
+        const auto words=range(live);
+        s.copy(hemi(node.out[b],1-side),hemi(node.out[b],side),words,words);
+        s.transportReason=reason;
+      }
+      markChannelDrain(".output");
+    }
+  } else {
   at = s.cursor + lead;
   for (I side = 0; side < 2; ++side)
     readWords(g.factor, side, at, 0, 0, 1);
@@ -349,19 +489,40 @@ void emitGridRotaryNorm(I ni) {
     // Upload each gamma once in feature lanes. Replaying one compact word
     // into the FIFO broadcasts each channel to all token lanes on-chip.
     for (I side = 0; side < 2; ++side)
-      if (I b = p.block[side]; b >= 0)
+      if (I b = p.block[side]; b >= 0 && g.prepareGain)
         transpose(start, hemi(g.gain, side), b, 1, hemi(g.broadcastGain, side), n);
     at = s.cursor + lead;
     for (I side = 0; side < 2; ++side) {
       const I b = p.block[side];
       readWords(b < 0 ? g.padding : g.transposed[b], side, at, 0, 0, n, b >= 0);
-      readWords(b < 0 ? g.phase : g.broadcastGain, side, at, 4, 0, n, b >= 0);
+      readWords(b < 0 ? unusedPort : g.broadcastGain, side, at, 4, 0, n, b >= 0);
     }
     alu(at, 2, 0, "multiply", "stream_bf16", "stream_f32", n);
-    alu(at, 2, 1, "multiply", "previous", "accumulator", n, 0);
+    alu(at, 2, 1, "multiply", "previous", "accumulator", n, c1Stream, 0.f,
+        false, false, true, false, node.outputs.front().dtype=="bf16");
+    if (node.normFeaturesInRows) {
+      for (I side=0;side<2;++side)
+        if (I b=p.block[side]; b>=0)
+          writeWords(node.out[b],side,at+5,c1Stream,0,n);
+      // An iMEM cut freezes every compute ICU. The paired VXM also drives
+      // the unused hemisphere, whose last tile's beat traverses the SR
+      // fabric even after the useful result has been captured in MEM.
+      const I resultEnd = at+5+n;
+      s.cursor=std::max(s.cursor,resultEnd+sl+s.target.streams().system_register_columns);
+      for (I side=0;side<2;++side) {
+        const I b=p.block[side];
+        if (b<0 || text(node.out[b],"hemisphere")!="both") continue;
+        const auto reason=s.transportReason;
+        s.transportReason="shared_peer_copy";
+        const auto words=range(n);
+        s.copy(hemi(node.out[b],1-side),hemi(node.out[b],side),words,words);
+        s.transportReason=reason;
+      }
+      continue;
+    }
     for (I h = 0; h < 2; ++h)
-      writeWords(g.weighted, h, at + 5, 0, 0, n);
-    if (!node.gridHeadDim) {
+      writeWords(g.weighted, h, at + 5, c1Stream, 0, n);
+    if (!node.rotaryEpilogueHeadDim) {
       const I drain = s.cursor;
       for (I side = 0; side < 2; ++side)
         if (I b = p.block[side]; b >= 0)
@@ -379,8 +540,8 @@ void emitGridRotaryNorm(I ni) {
         // The multiply above delivered this operand to the opposite side.
         const I b = p.block[1 - h];
         if (b < 0) continue;
-        headFeature[h] = (b * word + f) % node.gridHeadDim;
-        count = std::min(count, node.gridHeadDim - headFeature[h]);
+        headFeature[h] = (b * word + f) % node.rotaryEpilogueHeadDim;
+        count = std::min(count, node.rotaryEpilogueHeadDim - headFeature[h]);
       }
       for (I parity = 0; parity < 2; ++parity) {
         at = s.cursor + lead;
@@ -393,9 +554,9 @@ void emitGridRotaryNorm(I ni) {
           readWords(g.phase, h, at, 4, 2 * headFeature[h] + parity, count, 2);
         }
         alu(at, 2, 0, "multiply", "stream_f32", "stream_f32", count);
-        alu(at, 2, 1, "bypass", "previous", "immediate", count, 0);
+        alu(at, 2, 1, "bypass", "previous", "immediate", count, c1Stream);
         for (I h = 0; h < 2; ++h)
-          writeWords(parity ? g.cross : g.diagonal, h, at + 4, 0, f, count);
+          writeWords(parity ? g.cross : g.diagonal, h, at + 4, c1Stream, f, count);
       }
       f += count;
     }
@@ -405,15 +566,16 @@ void emitGridRotaryNorm(I ni) {
       readWords(g.cross, h, at, 4, 0, n);
     }
     alu(at, 2, 0, "add", "stream_f32", "stream_f32", n);
-    alu(at, 2, 1, "bypass", "previous", "immediate", n, 0);
+    alu(at, 2, 1, "bypass", "previous", "immediate", n, c1Stream);
     for (I side = 0; side < 2; ++side)
       if (p.block[side] >= 0)
-        writeWords(g.scaled, side, at + 3, 0, 0, n);
+        writeWords(g.scaled, side, at + 3, c1Stream, 0, 0, n);
     const I drain = s.cursor;
     for (I side = 0; side < 2; ++side)
       if (I b = p.block[side]; b >= 0)
         transpose(drain, hemi(g.scaled, 1 - side), 0, n, node.out[b], live);
     markChannelDrain(".output");
+  }
   }
   // All token rows of this tile have drained to MEM. The image planner can
   // coalesce adjacent tiles until a physical ICU queue reaches its depth.
@@ -428,5 +590,6 @@ void emitGridRotaryNorm(I ni) {
                          {"rms_channels", cols},
                          {"live_tokens", live},
                          {"fifo_width", word}, {"sxm_to_vxm_reduction", tapReduction},
-                         {"head_dim", node.gridHeadDim}});
+                         {"scale_token_rows",g.scaleTokenRows},
+                         {"head_dim", node.rotaryEpilogueHeadDim}});
 }

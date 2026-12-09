@@ -335,6 +335,41 @@ def previous_window(a,package):
     return array(step_dir(a,a.layer).parent/f'step{a.step-1}/core','window_cache').reshape(-1,32,512)
 
 
+def check_previous_state(a,root,position,owner,ratio):
+    """Check the prior device bytes against the next invocation's logical BF16 input."""
+    if a.step==1:
+        return {}
+    previous_root=root.parent/f'step{a.step-1}'
+    prior=report(previous_root)
+    assert (prior['layer'],prior['batch'],prior['next_position'])==(a.layer,32,position)
+    tensors=[('core','window_cache','window_cache_prior',512,1)]
+    if a.layer==owner:
+        append=(position+1)%ratio==0
+        for stage,name,width in [('global','cache',512),('indexer','k',128)]:
+            binding=name+'_prior' if append else ('prior_cache' if name=='cache' else name)
+            tensors.append((stage,name,binding,width,ratio))
+    result={}
+    for stage,name,binding,width,compression in tensors:
+        names=report(previous_root/stage)['outputs']
+        path=previous_root/stage/f'actual.{list(names).index(name)}.bin'
+        data=path.read_bytes()
+        assert len(data)==(position//compression)*32*width*2
+        bound=root/stage/(binding+'.bin')
+        encoded=bound.read_bytes()
+        assert len(encoded)==((position+1)//compression)*32*width*2
+        assert encoded[:len(data)]==data,(stage,name,'previous state input')
+        result[name]=dict(source=str(path),input=str(bound),bytes=len(data),sha256=digest(path))
+    if a.layer==owner and ratio==2 and (position+1)%ratio==0:
+        outputs=list(report(previous_root/'global')['outputs'])
+        for name in ('kv','score'):
+            path=previous_root/'global'/f"actual.{outputs.index('next_'+name)}.bin"
+            bound=root/'global'/f'pending_{name}.bin'
+            data=path.read_bytes()
+            assert len(data)==32*512*4 and bound.read_bytes()==data,('pending',name)
+            result['pending_'+name]=dict(source=str(path),input=str(bound),bytes=len(data),sha256=digest(path))
+    return result
+
+
 def run_attention(a,root,package,pos,cfg):
     owner=max(i for i in cfg['kv_source_layer_ids'] if i<=a.layer)
     index=max(i for i in cfg['index_source_layer_ids'] if i<=a.layer)
@@ -512,7 +547,7 @@ def accept_batch(a,root,package,pos,config):
     passed(root,dict(layer=a.layer,batch=32,sequence=1,position=pos,next_position=pos+1,
         raw_macro=True,scope='B32 pre-MoE, separate raw-macro programs, common S32 prefix forked into 32 independent requests',
         metrics=metrics,request_moe_input=requests,global_kv_owner=owner,index_owner=index,
-        shared_cache_handoff=shared_cache,engram=engram_checks,
+        shared_cache_handoff=shared_cache,previous_device_state=check_previous_state(a,root,pos,owner,ratio),engram=engram_checks,
         window_cache_bits_exact=core['window_history_and_current_bits_exact'],
         global_fp4_comparison=core['global_fp4_difference'],
         indexer_fp4_comparison=published['fp4_comparison'],device_indices_match_requests=32,

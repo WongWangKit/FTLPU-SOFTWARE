@@ -1,38 +1,3 @@
-// Capture the activation directly, then fill the unused FIFO input clocks
-// from a resident zero word. No copy of the live rows is needed to append it.
-void planZeroPaddedFifo(I ni) {
-  auto &node=planner.nodes[ni];
-  const auto &matrix=node.inputs.front();
-  const auto ref=matrix.refs.front(), zero=node.inputs.back().refs.front();
-  auto source=cache.at({ref.node,ref.output});
-  const bool direct=matrix.shape==planner.nodes[ref.node].outputs[ref.output].shape &&
-      text(source,"kind")=="fp16_pair_planar" && field(source,"address_stride")==1 &&
-      !field(source,"bank_tile_rows") && !source.get("planar_read") &&
-      field(source,"instruction_count")>=matrix.shape[0] &&
-      matrix.refs.isWholeProducer(ref,matrix.size());
-  if (!direct) {
-    const Key scratch{ni,-1};
-    last[scratch]=ni;
-    source=allocate(scratch,matrix,"both",1);
-  }
-  node.stagedInputs={!direct};
-  node.in={source,cache.at({zero.node,zero.output})};
-  node.out={allocate({ni,0},node.outputs.front(),"both",1)};
-}
-
-void emitZeroPaddedFifo(I ni) {
-  auto &node=planner.nodes[ni];
-  const I begin=s.cursor;
-  if (node.stagedInputs.front())
-    materialize(node.inputs.front(),node.in.front());
-  if (!movePlanarFifoTranspose(node.in[0],node.out[0],node.inputs[0].shape,
-                               node.outputs[0].shape,{},{},node.in[1]))
-    throw std::runtime_error("invalid padded BF16 FIFO placement");
-  s.emit("timeline",J{{"name",node.name},{"start",begin},{"end",s.cursor}});
-  nodeRanges.push_back(J{{"node",ni},{"name",node.name},{"start",begin},{"end",s.cursor},
-                         {"fifo_zero_rows",s.target.memory().bytes_per_word-node.inputs[0].shape[0]}});
-}
-
 struct WideWordRun { mlir::DictionaryAttr home; I beat,address,count,stride; };
 using WideWordReads=std::vector<WideWordRun>;
 std::map<I,std::vector<WideWordReads>> wideProductReads;

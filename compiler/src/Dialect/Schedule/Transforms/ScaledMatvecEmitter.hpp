@@ -102,34 +102,23 @@ mlir::LogicalResult planScaledMatvecMemory(mlir::func::FuncOp function,
         const auto fp32Policy=function->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_fp32_ingress");
         const bool full=fp32Policy && fp32Policy.getValue() && m.getElementType().isF32();
         if(op->hasAttr("matrix_placement")) continue;
-        op->setAttr("matrix_placement",placement(r,m,0,"both",1,true,32));
-        op->setAttr("scale_placement",placement(r,d,4,"both",1,true,32));
-        op->setAttr("vector_placement",placement(r,k,8,"both",1,true,32));
-        op->setAttr("scaled_placement",placement(r,m,12,"both",1,true,32));
-        op->setAttr("product_placement",placement(r,p,16,"both",1,true,32));
-        auto broadcast=mlir::RankedTensorType::get({d.getDimSize(1),32},d.getElementType());
-        op->setAttr("scale_table",placement(r,broadcast,20,"both",1,true,32));
-        if(!op.getEpilogue().empty()) {
-            op->setAttr("value_placement",placement(r,llvm::cast<mlir::RankedTensorType>(op.getEpilogue()[0].getType()),24,"both",1,true,32));
-            op->setAttr("coefficient_placement",placement(r,d,full?28:26,"both",1,true,32));
-            op->setAttr("correction_placement",placement(r,p,36,"both",1,true,32));
-            op->setAttr("coefficient_table",placement(r,broadcast,40,"both",1,true,32));
-            if(op.getCorrection().size()>=2) {
-                op->setAttr("updated_placement",placement(r,m,44,"both",1,true,32));
-                // A second head buffer is used only by inter-head overlap.
-                // A one-head tile never accesses it: do not reserve its
-                // four FP32 queues across the entire connected graph.
-                // Multi-head tiles retain independent ping-pong queues.
-                auto rows=mlir::RankedTensorType::get({p.getDimSize(1),32},full?r.getF32Type():r.getBF16Type());
-                op->setAttr("correction_table",placement(r,rows,full?48:50,"both",1,true,32));
-                if(k.getDimSize(0)>1)
-                    op->setAttr("correction_table_alt",placement(r,rows,full?48:50,"both",0,true,32));
-                if(op.getEpilogue().size()==3) {
-                    op->setAttr("query_placement",placement(r,k,full?32:30,"both",1,true,32));
-                    op->setAttr("readout_placement",placement(r,p,44,"both",1,true,32));
-                }
-            }
-        }
+        auto resources=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.scaled_matvec_resources");
+        if (!resources) return op.emitError("scaled_matvec is missing Plan port and scratch geometry");
+        auto bind=[&](llvm::StringRef name,int64_t slice,int64_t bank=1) {
+            auto port=resources.getAs<mlir::DictionaryAttr>(name);
+            if (!port) return;
+            int64_t planes=port.getAs<mlir::IntegerAttr>("word_planes").getInt();
+            llvm::SmallVector<int64_t> ids;
+            for (int64_t i=0;i<planes;++i) ids.push_back(slice+i);
+            op->setAttr(name,tensor::bindPlanarWordPort(r,port,ids,bank,0));
+        };
+        bind("matrix_placement",0); bind("scale_placement",4); bind("vector_placement",8);
+        bind("scaled_placement",12); bind("product_placement",16); bind("scale_table",20);
+        bind("value_placement",24); bind("coefficient_placement",full?28:26);
+        bind("correction_placement",36); bind("coefficient_table",40); bind("updated_placement",44);
+        bind("correction_table",full?48:50); bind("correction_table_alt",full?48:50,0);
+        bind("query_placement",full?32:30); bind("readout_placement",44);
+        op->removeAttr("ftlpu.scaled_matvec_resources");
         if(mlir::failed(planScaledMatvecRoles(op,r,target,graphPrototypes)))return mlir::failure();
     }
     return mlir::success();
@@ -143,6 +132,21 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
     for(auto op:ops) {
         if(op->hasAttr("ftlpu.graph_role_prototypes"))
             return op.emitError("scaled_matvec graph roles must be allocated before schedule emission");
+        auto requirePorts=[&](std::initializer_list<const char *> names) -> mlir::LogicalResult {
+            for (auto name:names)
+                if (!op->getAttrOfType<mlir::DictionaryAttr>(name))
+                    return op.emitError("missing bound scaled_matvec port: ")<<name;
+            return mlir::success();
+        };
+        if (mlir::failed(requirePorts({"matrix_placement","scale_placement","vector_placement",
+                "scaled_placement","product_placement","scale_table"})) ||
+            (!op.getEpilogue().empty() && mlir::failed(requirePorts({"value_placement","coefficient_placement",
+                "correction_placement","coefficient_table"}))) ||
+            (op.getCorrection().size()>=2 && mlir::failed(requirePorts({"updated_placement","correction_table"}))) ||
+            (op.getCorrection().size()>=2 && op.getVector().getType().getDimSize(0)>1 &&
+                mlir::failed(requirePorts({"correction_table_alt"}))) ||
+            (op.getEpilogue().size()==3 && mlir::failed(requirePorts({"query_placement","readout_placement"}))))
+            return mlir::failure();
         llvm::SmallVector<mlir::DictionaryAttr> outputs;
         for(const char *name:{"scaled_placement","product_placement","correction_placement",
                 "updated_placement","readout_placement"})
@@ -257,6 +261,13 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
         }
         cursor+=(epilogue?160:80)*(inputBytes/2)+80;
         const int64_t begin=cursor;
+        // A C4 launch also needs a preview beat when the preceding cycle
+        // carries C0's final vector. The end of the C0 issue window is exclusive.
+        const auto needsPreview=[&](int64_t launch) {
+            const int64_t first=begin+31;
+            const int64_t count=heads*(vd/32)*(kd/32)*32;
+            return launch>first && launch<=first+count;
+        };
         // Each 32x32 matrix block is generated once. Its output is saved
         // while the BF16 pair directly feeds the MXM weight port.
         // The contraction never reads 'saved'; only the optional later
@@ -347,7 +358,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                         const int64_t firstArrival=start+(kd/32-1)*32+depth+forward+32
                             +target.mxm_first_result_latency()+returning;
                         const int64_t capture=std::min<int64_t>(start+63,firstArrival-5);
-                        const bool preview=capture<begin+31+heads*(vd/32)*(kd/32)*32;
+                        const bool preview=needsPreview(capture);
                         for(int64_t side=0;side<2;++side)for(int b=0;b<inputBytes;++b)
                             mem(coefficientTable,b+inputHigh,side,capture-preview-id(coefficientTable,b+inputHigh)/4,
                                 "read",h+op.getGroupOffset(),32+side*16+8+b,1+preview,0);
@@ -363,7 +374,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                             + *target.transport_latency(target::StreamEndpoint::Mem,
                             target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
                         const int64_t arrival=start+depth+forward+32+target.mxm_first_result_latency()+returning;
-                        const bool preview=arrival-1<begin+31+heads*(vd/32)*(kd/32)*32;
+                        const bool preview=needsPreview(arrival-1);
                         // The shared Bundle includes the newly decoding C4
                         // ports one cycle before C4 executes. C0 is already
                         // active, so supply that preview beat as well. It is

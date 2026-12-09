@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ftlpu::compiler {
 enum class FfnScheduleStrategy {
@@ -17,9 +18,12 @@ enum class AttentionScheduleStrategy {
 };
 
 std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass();
-std::unique_ptr<mlir::Pass> create_lower_connected_kernel_graph_pass();
-std::unique_ptr<mlir::Pass> create_lower_kernel_to_tensor_pass(
-    std::int64_t weight_bank = -1);
+std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output = {});
+std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output, bool requireResolved);
+std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input = {}, std::int64_t weight_bank = -1);
+std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input, std::int64_t weight_bank, bool requireResolved);
+std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass();
+void register_plan_passes();
 std::unique_ptr<mlir::Pass> create_lower_tensor_to_stream_pass();
 std::unique_ptr<mlir::Pass> create_lower_stream_to_schedule_pass(
     FfnScheduleStrategy ffn_strategy = FfnScheduleStrategy::Tail,

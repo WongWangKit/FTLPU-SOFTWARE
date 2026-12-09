@@ -277,20 +277,23 @@ void emit_domain(Domain domain, std::size_t source,
     std::stable_sort(plans.begin(), plans.end(),
         [](const Plan& a, const Plan& b) { return a.entries < b.entries; });
 
+    std::string contextError;
     const Plan* selected = nullptr;
     for (const auto& plan : plans) {
         try {
             validate_context(domain.native, make_schedule(domain, plan.keep));
             selected = &plan;
             break;
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error& error) {
+            contextError = error.what();
             // Another axis pair may fit the real row-transition field even
             // when the largest-work pair does not. No work points are expanded.
         }
     }
     if (!selected)
         throw std::invalid_argument(
-            "Macro coarse domain exceeds the descriptor budget or Active Context fields");
+            "Macro coarse domain exceeds the descriptor budget or Active Context fields"
+            + (contextError.empty() ? std::string{} : ": " + contextError));
     std::vector<std::size_t> drop;
     for (std::size_t axis = 0; axis < domain.axes.size(); ++axis)
         if (std::find(selected->keep.begin(), selected->keep.end(), axis)

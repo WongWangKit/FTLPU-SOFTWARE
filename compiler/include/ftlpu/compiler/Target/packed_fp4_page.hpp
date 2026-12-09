@@ -17,6 +17,7 @@ struct PackedFp4Placement {
     Hemisphere side = Hemisphere::East;
     PackedFp4Port input{2,0,0};
     PackedFp4Port output{10,0,0};
+    static constexpr unsigned weightSlice=4, scaleSlice=8;
 };
 inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool compact, bool bindings=false,
         bool bf16=false, const PackedFp4Placement* region=nullptr) {
@@ -28,7 +29,7 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
     if (hw::kPhysicalVectorBytes!=width || lanes!=8 || hw::kTileRows!=4)
         throw std::invalid_argument("packed FP4 projection requires LPU32 with four 8-lane tiles");
     if (!blocks || blocks>hw::kSramDepthRows/width) throw std::invalid_argument("projection page exceeds SRAM");
-    if (!region) ir << "module {\n  func.func @main() {\n";
+    if (!region || bindings) ir << "module {\n  func.func @main() {\n";
     if (bindings) {
         const auto binding = [&](const char* name, const char* role, const char* layout, const char* dtype,
                 unsigned index, int rows, int cols, unsigned bytes, int slice, unsigned planes,
@@ -43,11 +44,11 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
             for (unsigned b=0;b<planes;++b) ir << (b?",":"") << slice+b;
             ir << "]}}\n";
         };
-        binding("x","activation","fp16_pair_planar","bf16",0,1,width*blocks,2,2,2,blocks);
-        binding("weight","weight","packed_e2m1_sxm_columns","i8",1,width,width/2*blocks,1,4,4,4*blocks);
-        binding("scale","constant","ue8m0_sxm_columns","i8",2,width,blocks,1,8,1,blocks);
+        binding("x","activation","fp16_pair_planar","bf16",0,1,width*blocks,2,location.input.firstSlice,2,blocks);
+        binding("weight","weight","packed_e2m1_sxm_columns","i8",1,width,width/2*blocks,1,location.weightSlice,4,4*blocks);
+        binding("scale","constant","ue8m0_sxm_columns","i8",2,width,blocks,1,location.scaleSlice,1,blocks);
         binding("result","result",bf16?"fp16_pair_planar":"fp32_quad_planar",bf16?"bf16":"f32",0,1,width,
-                bf16?2:4,10,bf16?2:4,1,true);
+                bf16?2:4,location.output.firstSlice,bf16?2:4,1,true);
     }
     auto read = [&](std::size_t slice,std::size_t stream,std::size_t cycle,std::size_t address,
                     std::size_t count=1,std::size_t interval=1,std::size_t stride=0,
@@ -92,11 +93,11 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
         // Four independent byte planes share one SR in successive clocks.
         // The upper four lanes are don't-care at the RTL quant port.
         for (std::size_t byte=0;byte<bytesPerTile;++byte) {
-            const auto slice=4+byte;
+            const auto slice=location.weightSlice+byte;
             read(slice,16,capture-latency(slice,sxm.forward_input.column)+byte,0,
                  2,bytesPerTile,0,blocks*hw::kTileRows,lanes,1);
         }
-        read(8,17,capture-latency(8,sxm.forward_input.column),0,width,1,0,blocks,width,1);
+        read(location.scaleSlice,17,capture-latency(location.scaleSlice,sxm.forward_input.column),0,width,1,0,blocks,width,1);
         ir << "    ftlpu.command.sxm {cycle = " << capture
            << " : i64, hemisphere = " << static_cast<unsigned>(side) << " : i64, opcode = \"transpose\", source_streams = [16,17],"
               " destination_streams = [32,33], permute_map = [";
@@ -148,7 +149,7 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
             }
         }
     }
-    if (!region) ir << "    return\n  }\n}\n";
+    if (!region || bindings) ir << "    return\n  }\n}\n";
     if (!ir) throw std::runtime_error("cannot write Command IR");
     return drain;
 }

@@ -39,13 +39,22 @@ def main():
     kernel.write_text(source,encoding='utf-8')
     subprocess.run([str(a.opt.resolve()),'--input',str(kernel),'--output',str(out/'layer.schedule.mlir'),
         '--pipeline','ftlpu-kernel-to-schedule','--target-config',str(a.target_config.resolve()),
-        '--mxm-execution','vector','--ffn-schedule','fused'],check=True)
+        '--mxm-execution','ws','--ffn-schedule','fused'],check=True)
     path=json.loads((out/'lowering_path.json').read_text())
     assert path['ffn_subgraphs']==1 and path['deltanet_subgraphs']==1
     plan=json.loads((out/'graph_plan.json').read_text())
     assert sum(n.get('native_ffn',False) for n in plan['nodes'])==1
-    assert sum(n.get('stateful_mixer',False) for n in plan['nodes'])==32
-    layouts=[n['direct_output_layouts'][1] for n in plan['nodes'] if n.get('stateful_mixer')]
+    # Native scans can cover several tokens. Check the entire sequence and
+    # its shared state independently of the number of tokens in each scan.
+    scans=[n for n in plan['nodes'] if n.get('stateful_mixer')]
+    schedule=(out/'layer.schedule.mlir').read_text(encoding='utf-8')
+    bindings=dict(re.findall(r'name = "([^"\n]+)\.operand"[^\n]*role = "activation"[^\n]*-> tensor<(\d+)x\d+xbf16>',schedule))
+    next_token=0
+    for node in scans:
+        assert node['name'].endswith(f'.token{next_token}')
+        next_token+=int(bindings[node['name']])
+    assert next_token==32
+    layouts=[n['direct_output_layouts'][1] for n in scans]
     assert len({json.dumps(x,sort_keys=True) for x in layouts})==1
     assert plan['native_output_archive_copies']==0
     # A retained snapshot makes an earlier state live past the next scan.
@@ -64,8 +73,22 @@ def main():
     subprocess.run([str(a.opt.resolve()),'--input',str(kernel),'--output',str(branch_dir/'layer.schedule.mlir'),
         '--pipeline','ftlpu-kernel-to-schedule','--target-config',str(a.target_config.resolve())],check=True)
     branch_plan=json.loads((branch_dir/'graph_plan.json').read_text())
-    states=[n['direct_output_layouts'][1] for n in branch_plan['nodes'] if n.get('stateful_mixer')]
-    assert len(states)==2 and states[0]!=states[1]
+    states = [out for out in branch_plan['final_output_sources'] if out['index'] in (1, 2)]
+    assert len(states) == 2
+    state_rows = []
+    for output in states:
+        assert output['dtype'] == 'f32' and output['shape'] == list(initial.shape)
+        assert sum(s['elements'] for s in output['segments']) == initial.size
+        occupied = set()
+        for segment in output['segments']:
+            assert segment['live_until'] == 'graph_output'
+            layout = segment['layout']
+            sides = ('east', 'west') if layout['hemisphere'] == 'both' else (layout['hemisphere'],)
+            occupied.update((side, layout['bank'], sl, row) for side in sides for sl in layout['slices']
+                            for row in range(layout['base_row'], layout['base_row'] + layout['rows']))
+        assert occupied
+        state_rows.append(occupied)
+    assert state_rows[0].isdisjoint(state_rows[1])
     # Reject invalid view indices in the IR verifier, before any lowering.
     bad=out/'bad.kernel.mlir'
     bad.write_text('''module { func.func @bad(%a: tensor<1x1xbf16>) -> tensor<1x1xbf16> {

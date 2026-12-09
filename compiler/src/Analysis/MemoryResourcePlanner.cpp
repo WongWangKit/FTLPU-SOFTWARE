@@ -96,6 +96,50 @@ bool MemoryResourcePlanner::reserve(MemoryResourceRegion r)
     return true;
 }
 
+std::vector<MemoryResourceRegion> MemoryResourcePlanner::drainedScratchBindings(
+    const std::vector<MemoryResourceCandidate>& routes, int64_t maxRows) const
+{
+    std::vector<MemoryResourceRegion> free;
+    for (const auto& route : routes) {
+        MemoryResourceRegion slot{"transport.relay", route.slices, route.banks,
+            route.hemispheres, route.min_row, 1, 0, 1, true, true};
+        if (!valid(slot)) continue;
+        std::vector<std::pair<int64_t, int64_t>> occupied;
+        bool busy = false;
+        for (const auto& other : regions_) {
+            if (!sameResource(slot, other) || !liveTogether(slot, other)) continue;
+            if (other.reserve_queue && queuesTogether(slot, other)) {
+                busy = true;
+                break;
+            }
+            if (other.storage) occupied.emplace_back(other.base_row, other.base_row + other.rows);
+        }
+        if (busy) continue;
+        std::sort(occupied.begin(), occupied.end());
+        auto gap = [&](int64_t end) {
+            if (end <= slot.base_row) return;
+            slot.rows = std::min(maxRows, end - slot.base_row);
+            if (slot.rows > 0) free.push_back(slot);
+        };
+        for (auto [begin, end] : occupied) {
+            gap(begin);
+            slot.base_row = std::max(slot.base_row, end);
+        }
+        gap(limits_.rows);
+    }
+    // Equal rows retain the caller's route preference, as in prefer_low_rows.
+    std::stable_sort(free.begin(), free.end(), [](const auto& a, const auto& b) {
+        return a.base_row < b.base_row;
+    });
+    std::vector<MemoryResourceRegion> bindings;
+    for (auto& region : free) {
+        if (bindings.empty() || region.rows > bindings.back().rows)
+            bindings.push_back(std::move(region));
+        if (bindings.back().rows == maxRows) break;
+    }
+    return bindings;
+}
+
 std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocate(
     const MemoryResourceRequest& request)
 {
@@ -180,6 +224,69 @@ std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocate(
         }
     }
     return finish();
+}
+
+std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocateSlicePairs(
+    const MemoryResourceRequest& request, int64_t pairs)
+{
+    if (pairs<=0 || pairs>limits_.slices/2 || request.rows<=0 || request.rows>limits_.rows) return std::nullopt;
+    using Route=std::pair<std::vector<int64_t>,unsigned>;
+    std::map<Route,std::map<int64_t,int64_t>> groupStarts;
+    for (const auto &candidate:request.candidates) {
+        if (candidate.slices.size()!=static_cast<size_t>(2*pairs)) continue;
+        auto &starts=groupStarts[{candidate.banks,candidate.hemispheres}];
+        for (size_t i=0;i<candidate.slices.size();i+=2) {
+            const auto lo=candidate.slices[i];
+            if (lo%2 || candidate.slices[i+1]!=lo+1) continue;
+            auto [entry,inserted]=starts.emplace(lo,candidate.min_row);
+            if (!inserted) entry->second=std::min(entry->second,candidate.min_row);
+        }
+    }
+    // Free pairs change only at a candidate's first legal row or at the end
+    // of a live storage interval. All selected pairs have identical lifetimes.
+    for (const auto &[route,starts]:groupStarts) {
+        std::set<int64_t> rows;
+        struct Pair { int64_t slice, minimum; std::vector<std::pair<int64_t,int64_t>> occupied; };
+        std::vector<Pair> eligible;
+        MemoryResourceRegion binding{request.name,{},route.first,route.second,0,request.rows,
+            request.live_start,request.live_end,true,request.reserve_queue,request.queue_accesses};
+        for (auto [slice,minimum]:starts) {
+            binding.slices={slice,slice+1};
+            binding.base_row=minimum;
+            if (!valid(binding)) continue;
+            Pair pair{slice,minimum,{}};
+            bool busy=false;
+            for (const auto &other:regions_) {
+                if (!liveTogether(binding,other) || !sameResource(binding,other)) continue;
+                if (binding.reserve_queue && other.reserve_queue && queuesTogether(binding,other)) {
+                    busy=true;
+                    break;
+                }
+                if (other.storage) pair.occupied.emplace_back(other.base_row,other.base_row+other.rows);
+            }
+            if (busy) continue;
+            rows.insert(minimum);
+            for (auto interval:pair.occupied) rows.insert(interval.second);
+            eligible.push_back(std::move(pair));
+        }
+        for (auto row:rows) {
+            if (row>limits_.rows-request.rows) break;
+            binding.base_row=row;
+            binding.slices.clear();
+            for (const auto &pair:eligible) {
+                if (row<pair.minimum || std::any_of(pair.occupied.begin(),pair.occupied.end(),[&](auto span) {
+                        return row<span.second && span.first<row+request.rows;
+                    })) continue;
+                binding.slices.push_back(pair.slice);
+                binding.slices.push_back(pair.slice+1);
+                if (binding.slices.size()==static_cast<size_t>(2*pairs)) {
+                    if (reserve(binding)) return binding;
+                    break;
+                }
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 std::string MemoryResourcePlanner::failureDescription() const

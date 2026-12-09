@@ -15,18 +15,19 @@ mlir::LogicalResult lower_l2_norm(kernel::L2NormOp op,
     if (!is_lpu_16bit_float(type.getElementType()) || physicalRows % tile
         || width % tile || tile != 32 || lanes != 8)
         return op.emitError("L2Norm feedback requires tile-aligned 16-bit tensors and 32x8 geometry");
-    const auto module=op->getParentOfType<mlir::ModuleOp>();
-    const auto wide=module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
-    const auto legacy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.norm_distributed16");
-    if(wide && wide.getValue() && !(legacy && legacy.getValue()) && rows==tile
-        && target.throughput().tile_rows==4 && target.memory().bytes_per_word==32
-        && width+1<=target.memory().words_per_bank) {
+    auto resources=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.l2_port_geometry");
+    if (!resources) return op.emitError("L2Norm needs the input, output and feedback geometry from Plan");
+    auto rowsFor=[&](llvm::StringRef role) {
+        return resources.getAs<mlir::DictionaryAttr>(role).getAs<mlir::IntegerAttr>("words").getInt();
+    };
+    auto ingress=resources.getAs<mlir::DictionaryAttr>("input_allocations");
+    if(ingress.getAs<mlir::StringAttr>("kind").getValue()=="fp16_pair_planar") {
         // One logical reduction tile uses ordinary pair-planar x, replay,
         // and output. The graph tiles larger row domains before this pass.
         const auto storage=target.activation_storage_slices();
         if(storage.size()<2)return op.emitError("planar L2Norm needs a legal MEM slice pair");
         auto input=fixed_allocation(PlacementKind::Activation,{storage[0],storage[1]},
-            0,width,rows*width*2,"fp16_pair_planar","both",0);
+            0,rowsFor("input_allocations"),rows*width*2,"fp16_pair_planar","both",0);
         const auto producer=get_value_task_allocations(op.getInput());
         if(mlir::succeeded(producer) && !producer->empty()) {
             const auto p=llvm::cast<mlir::DictionaryAttr>((*producer)[0]).getAs<mlir::DictionaryAttr>("placement");
@@ -45,10 +46,10 @@ mlir::LogicalResult lower_l2_norm(kernel::L2NormOp op,
             return make_profile_placement(rewriter,a,a.layout,a.hemisphere);
         };
         auto replay=planar_buffer(op,target,"l2norm.replay",PlacementKind::VxmResult,
-            width+1,(width+1)*tile*2,0,{placement(input)},rewriter);
+            rowsFor("replay"),rowsFor("replay")*tile*2,0,{placement(input)},rewriter);
         if(mlir::failed(replay))return mlir::failure();
         auto result=planar_buffer(op,target,"l2norm.result",PlacementKind::FinalResult,
-            width,rows*width*2,1,{placement(input),placement(*replay)},rewriter);
+            rowsFor("result_allocations"),rows*width*2,1,{placement(input),placement(*replay)},rewriter);
         if(mlir::failed(result))return mlir::failure();
         if(mlir::failed(planner.bind(op.getInput(),input))
             || mlir::failed(planner.bind(op.getResult(),*result)))
@@ -75,9 +76,9 @@ mlir::LogicalResult lower_l2_norm(kernel::L2NormOp op,
     const auto slices = target.mxm_distributed_activation_slices();
     if (slices.size() != 16 || target.memory().banks_per_slice < 2)
         return op.emitError("L2Norm feedback requires 16 activation slices and two banks");
-    const int64_t dataRows = physicalRows * width / (tile * lanes);
+    const int64_t dataRows = rowsFor("input_allocations");
     // The square-sum scalar lives after the transposed feedback input.
-    const int64_t feedbackRows = dataRows + physicalRows / tile;
+    const int64_t feedbackRows = rowsFor("replay");
     if (3 * dataRows > target.memory().words_per_bank
         || feedbackRows > target.memory().words_per_bank)
         return op.emitError("L2Norm distributed input and reduction scalars exceed a bank");

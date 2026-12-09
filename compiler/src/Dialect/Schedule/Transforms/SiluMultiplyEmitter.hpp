@@ -8,9 +8,8 @@ std::optional<SiluMultiplyMatch> matchSiluMultiply(mlir::func::FuncOp function) 
     llvm::SmallVector<kernel::VectorAluOp> ops;
     function.walk([&](kernel::VectorAluOp op){ops.push_back(op);});
     if(ops.size()!=6 || function.getNumArguments()!=2) return std::nullopt;
-    const llvm::StringRef kinds[]={"negate","exp","add","reciprocal","multiply","multiply"};
-    for(int i=0;i<6;++i) {
-        if(ops[i].getKind()!=kinds[i] || ops[i].getReduce()) return std::nullopt;
+    for(int i=0;i<ffn_detail::siluArithmeticStages;++i) {
+        if(ops[i].getKind()!=ffn_detail::siluStages[i].opcode || ops[i].getReduce()) return std::nullopt;
         if(i<4 && !ops[i].getUseImmediate()) return std::nullopt;
         if(i<5 && !llvm::all_of(ops[i].getResult().getUsers(),
             [&](mlir::Operation* user){return user==ops[i+1].getOperation();})) return std::nullopt;
@@ -108,16 +107,8 @@ mlir::LogicalResult emitNativeSiluMultiply(mlir::IRRewriter& r,
     }
     // C0 captures z as original and normalized x as auxiliary; both travel
     // with the chain. No sigmoid/SiLU intermediates are spilled to MEM.
-    mlir::Value current=match.gate;
-    for(int col=0;col<8;++col) {
-        const llvm::StringRef opcodes[]={"negate","exp","add","reciprocal","multiply","multiply","bypass","bypass"};
-        auto op=ffn_detail::create_vxm(r,loc,current,current,type,start-1,col,opcodes[col],
-            col?"previous":"stream_bf16",0,0.f,
-            col==0?"stream_bf16":col==4?"original":col==5?"auxiliary":"immediate",
-            col==0?2:0,col==2?1.f:0.f,col==7?"bf16":"fp32",col==7?6:-1,
-            count,1,"east","west",-1,false,false,true,false,8);
-        current=op.getResult();
-    }
+    ffn_detail::emitRetainedSiluMultiply(r,loc,target,type,match.gate,{},start-1,count,1,
+                                         0,6,"bf16",std::nullopt);
     // Eight ALU stages + EXP/reciprocal extra latency + two multiplies.
     const int64_t latency=18;
     const auto ids=out.getAs<mlir::ArrayAttr>("slices");

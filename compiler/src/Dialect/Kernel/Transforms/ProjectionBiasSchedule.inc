@@ -7,6 +7,34 @@ struct ProjectionWordRun {
 };
 std::map<I, std::vector<std::vector<ProjectionWordRun>>> projectionBiasSources;
 
+bool canWriteStripedProjection(Node &node, I oi) {
+  if (tightFitMemory || node.projectionSolvePeer>=0 || node.projectionConvGroup>=0 ||
+      node.projectionVectorMember || !node.module ||
+      s.target.memory().banks_per_slice!=2 || s.target.memory().hemispheres!=2 ||
+      s.target.throughput().mxms_per_hemisphere!=2 || s.target.streams().streams_per_direction<8 ||
+      text(node.out[oi],"kind")!="fp32_hemisphere_pair_planar")
+    return false;
+  auto op=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(node.outputSlots[oi].op);
+  if (!op || op.getKind()!="linear" || !op.getConfig().get("rhs_block_scales") ||
+      !llvm::cast<mlir::RankedTensorType>(op.getWeight().getType()).getElementType().isInteger(8))
+    return false;
+  const I tile=s.target.throughput().mxm_rows;
+  const auto config=op.getConfig();
+  if (node.opensActivationWindow) {
+    auto sum=config.getAs<mlir::BoolAttr>("paired_sum_overlap");
+    if (!sum || !sum.getValue() || s.target.streams().streams_per_direction<24) return false;
+  }
+  return field(config,"m")>1 && field(config,"m")<=tile &&
+         field(config,"graph_live_output_columns",field(config,"n"))>2*tile;
+}
+
+bool canStripeProjectionResult(Node &node, I oi, llvm::ArrayRef<I> consumers) {
+  if (!canWriteStripedProjection(node,oi) || consumers.empty() ||
+      !llvm::all_of(consumers,[&](I user){return planner.nodes[user].projectionBias;})) return false;
+  auto op=llvm::cast<fc::tensor::ProjectionTaskOp>(node.outputSlots[oi].op);
+  return field(op.getConfig(),"k")==s.target.throughput().mxm_rows;
+}
+
 void planProjectionBias(I ni) {
   auto &node = planner.nodes[ni];
   const auto &x = node.inputs[0];
@@ -45,7 +73,10 @@ void planProjectionBias(I ni) {
           throw std::runtime_error(
               "noncontiguous projection bias source lanes");
       }
-      auto local = s.change(home, J{{"hemisphere", side ? "west" : "east"}});
+      const I stripe=field(home,"bank_tile_rows");
+      const I bank=field(home,"bank")^(stripe ? ((address-field(home,"base_row"))/stripe)%2 : 0);
+      auto local = s.change(home, J{{"hemisphere", side ? "west" : "east"},
+                                    {"bank",bank}});
       // The shared VXM control consumes both physical halves together.
       // Its result on the opposite side cannot use the other input ICU.
       if (!llvm::is_contained(occupied, home))

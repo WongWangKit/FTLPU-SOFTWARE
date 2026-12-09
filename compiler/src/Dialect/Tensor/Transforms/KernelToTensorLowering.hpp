@@ -93,7 +93,8 @@ private:
 class FunctionMemoryPlanner {
 public:
     FunctionMemoryPlanner(
-        mlir::func::FuncOp function, EastMemoryAllocator& allocator);
+        mlir::func::FuncOp function, EastMemoryAllocator& allocator,
+        llvm::DenseMap<mlir::Value, int64_t> lastUses);
 
     mlir::FailureOr<Allocation> allocate(
         mlir::Value value, PlacementKind kind);

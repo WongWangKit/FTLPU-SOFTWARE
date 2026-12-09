@@ -7,6 +7,22 @@ struct ProjectionReplica { mlir::DictionaryAttr source,destination; I sourceRow,
 std::map<I,std::vector<ProjectionReplica>> projectionReplicas;
 std::map<I,mlir::DictionaryAttr> projectionNativeInputs;
 
+// A shared activation or its peer replica must remain readable on every
+// weight page of the family. Pages may use different weight and scale ICUs.
+void excludeProjectionReadQueues(const Node &page,std::vector<mlir::DictionaryAttr> &busy) const {
+  auto add=[&](mlir::DictionaryAttr home) {
+    if (home && !llvm::is_contained(busy,home)) busy.push_back(home);
+  };
+  for (size_t i=1;i<page.in.size();++i) add(page.in[i]);
+  for (auto home:page.workspaces) add(home);
+}
+void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy) const {
+  auto users=tileReaders.find(source);
+  if (users==tileReaders.end()) return;
+  for (Key port:users->second)
+    if (stripedProjectionPorts.count(port)) excludeProjectionReadQueues(planner.nodes[port.first],busy);
+}
+
 // A K-page partial is interleaved across the two hemispheres by N word.
 // The fixed FP32 add reads a copy on each side. Keep the producing side
 // in place when its MEM queues can feed the add alongside the other port.
@@ -42,19 +58,7 @@ void planNativePageSumReads(Node &node) {
     if (offset+v.shape[0]>field(src,"instruction_count")) continue;
     auto owner=s.change(src,J{{"kind","fp32_quad_planar"},{"hemisphere",col/word%2?"west":"east"},
         {"base_row",field(src,"base_row")+offset},{"instruction_count",v.shape[0]}});
-    auto other=node.in[1-i];
-    if (overlap(owner,other) || overlap(owner,node.out.front()) ||
-        llvm::any_of(node.workspaces,[&](auto p){return overlap(owner,p);})) continue;
-    if (auto native=other.getAs<mlir::DictionaryAttr>("native_read_home"); native && overlap(owner,native)) continue;
-    mlir::NamedAttrList ports(staging);
-    ports.set("native_read_home",owner);
-    node.in[i]=ports.getDictionary(&s.context);
-    for (auto &slot:node.inputSlots[i]) slot.set(node.in[i]);
-    for (auto &entry:node.accessPlans) if (auto *plan=entry.getAsObject(); plan && plan->getInteger("input")==i) {
-      entry=J{{"input",i},{"decision","native_local_read_peer_copy"},{"reason","mirror_missing_peer"},
-              {"source_node",first.node},{"side",text(owner,"hemisphere")},{"words",v.shape[0]}};
-      break;
-    }
+    bindLocalPointwiseRead(node,i,owner,first.node);
   }
 }
 
@@ -64,7 +68,7 @@ bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,cons
   const I tile=s.target.throughput().mxm_rows, m=value.shape[0], k=value.shape[1];
   if (m!=tile || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
       value.refs.size()!=size_t(m*k) || node.inputs[1].dtype!="i8" ||
-      op.getConfig().get("rhs_block_scales") || op.getConfig().get("linear_tiling")) return false;
+      op.getConfig().get("linear_tiling")) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());
   if (mlir::failed(policy)) return false;
   auto strategy=fc::target::plan_mxm_execution_strategy(
@@ -74,9 +78,23 @@ bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,cons
   for (I col=0;col<k;col+=tile) {
     const auto first=value.refs[col];
     const auto &src=planner.nodes[first.node];
-    if (!src.gatheredFifo || !src.mirroredJoin || first.index!=0 || src.outputs[first.output].shape!=V{m,tile})
+    if ((!(src.gatheredFifo && src.mirroredJoin) && !sharedPlanarResults.count({first.node,first.output})) ||
+        first.index!=0 || src.outputs[first.output].shape!=V{m,tile})
       return false;
     auto home=cache.at({first.node,first.output});
+    if(text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both" ||
+       slices(home).size()!=2 || field(home,"instruction_count")!=m || field(home,"address_stride")!=1 ||
+       field(home,"bank_tile_rows") || home.get("planar_read") || home.get("storage_shape") ||
+       home.get("storage_offset")) return false;
+    if (op.getConfig().get("rhs_block_scales")) {
+      const auto scale=op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home");
+      if (!scale) return false;
+      // The IW/scale loader can use a different bank of the same slice.
+      // Its physical read port is still shared with the activation.
+      for (I slice:slices(home))
+        if (llvm::is_contained(slices(scale),slice) ||
+            llvm::is_contained(slices(node.in[1]),slice)) return false;
+    }
     if (overlap(home,node.in[1]) || llvm::any_of(node.workspaces,[&](auto p){return overlap(p,home);}) ||
         llvm::any_of(node.out,[&](auto p){return overlap(p,home);})) return false;
     for (I slice:slices(home)) if (!s.target.transport_latency(fc::target::StreamEndpoint::Mem,
@@ -102,7 +120,8 @@ bool planProjectionNativeAddresses(I ni,I operand) {
       node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvGroup>=0)return false;
   auto op=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(node.inputSlots[operand][0].op);
   const auto &value=node.inputs[operand];
-  if (node.causalWindowProjection && op && op.getKind()=="linear" && value.shape.size()==2 &&
+  if (op && (node.causalWindowProjection || op.getConfig().get("rhs_block_scales")) &&
+      op.getKind()=="linear" && value.shape.size()==2 &&
       value.dtype=="bf16" && planCapturedProjectionWords(node,op,value)) return true;
   if(!op || op.getKind()!="linear" || value.dtype!="bf16" || value.shape.size()!=2 ||
       value.shape[0]!=32 || value.shape[1]<=0 || value.shape[1]%64 || I(value.refs.size())!=value.size())return false;
@@ -141,8 +160,16 @@ bool planProjectionNativeAddresses(I ni,I operand) {
   if(auto found=projectionNativeInputs.find(family);found!=projectionNativeInputs.end()) {
     for(auto attr:found->second.getAs<mlir::ArrayAttr>("projection_source_segments")) {
       auto source=llvm::cast<mlir::DictionaryAttr>(attr);
-      for(I other=1;other<I(node.in.size());++other)if(overlap(source,node.in[other]))return false;
-      for(auto other:node.workspaces)if(overlap(source,other))return false;
+      for(I other=1;other<I(node.in.size());++other)if(overlap(source,node.in[other])) {
+        if (stripedProjectionPorts.count({ni,operand})) throw GraphSramAllocationFailure(
+            "shared projection word overlaps input "+std::to_string(other)+" at "+node.name);
+        return false;
+      }
+      for(auto other:node.workspaces)if(overlap(source,other)) {
+        if (stripedProjectionPorts.count({ni,operand})) throw GraphSramAllocationFailure(
+            "shared projection word overlaps a private workspace at "+node.name);
+        return false;
+      }
     }
     const auto &original=planner.nodes[family].inputs[0];
     if(original.shape!=value.shape || original.refs.size()!=value.refs.size())return false;
@@ -200,10 +227,32 @@ bool planProjectionNativeAddresses(I ni,I operand) {
     words.push_back(word);
     if(!llvm::is_contained(busy,word.home))busy.push_back(word.home);
   }
+  if (stripedProjectionPorts.count({ni,operand})) {
+    // Validate the saved local/peer routes before allocating a replica.
+    for (I block=0;block<blocks;++block) {
+      const auto ref=value.refs[block*32];
+      const Key source{ref.node,ref.output};
+      const auto rule=projectionWordOwners.at(source);
+      const auto kind=text(rule,"kind");
+      const I width=planner.nodes[ref.node].outputs[ref.output].shape[1];
+      const I column=ref.index%width;
+      std::string side;
+      if (kind=="mirrored_channel_words") side="both";
+      else if (kind=="rotary_result_side") side=text(cache.at(source),"hemisphere");
+      else if (kind=="flash_kv_head_parity")
+        side=(column/field(rule,"head_dim")/field(rule,"query_heads_per_kv"))%2 ? "west" : "east";
+      else if (kind=="alternating_channel_words") side=(column/32)%2 ? "west" : "east";
+      if ((side!="east" && side!="west" && !(side=="both" && kind=="mirrored_channel_words")) ||
+          text(words[block].home,"hemisphere")!=side)
+        throw GraphSramAllocationFailure("saved MXM word owner conflicts with physical source at "+node.name);
+    }
+  }
   I lastPage=ni;
   while(lastPage+1<I(planner.nodes.size()) && planner.nodes[lastPage+1].projectionPageFamily==family)++lastPage;
   auto replica=words.front().home;
   if(!repeatedRow) {
+    if (stripedProjectionPorts.count({ni,operand}))
+      for (I page=ni+1;page<=lastPage;++page) excludeProjectionReadQueues(planner.nodes[page],busy);
     const Key replicaKey{family,-60};last[replicaKey]=lastPage;
     replica=allocate(replicaKey,value,"both",1,node.in[0],busy);
   }

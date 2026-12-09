@@ -22,6 +22,15 @@ Tensor mhcTokenBlock(const std::string &name, Tensor input, I token, I column, I
   const V key{input.constant,input.sourceOffset,input.shape[0],input.shape[1],token,column,width};
   const bool cache=input.external() && input.sourceContiguous;
   if(cache && mhcInputBlocks.count(key))return mhcInputBlocks.at(key);
+  if(cache) {
+    // A smaller consumer tile is an interval of complete token words in
+    // the resident mirrored input. Keep that producer and its relative offset.
+    for(const auto &[region,block]:mhcInputBlocks) {
+      if(std::equal(key.begin(),key.begin()+5,region.begin()) &&
+         column>=region[5] && column-region[5]+width<=region[6])
+        return sliceRows(block,column-region[5],width);
+    }
+  }
   V order;
   for(I d=0;d<width;++d)for(I t=0;t<32;++t)order.push_back((token+t)*input.shape[1]+column+d);
   // This immutable block feeds both fixed VXM datapaths repeatedly. Give
@@ -30,78 +39,6 @@ Tensor mhcTokenBlock(const std::string &name, Tensor input, I token, I column, I
   auto result=join(view(input,order,{width,32}),name,true);
   if(cache)mhcInputBlocks.emplace(key,result);
   return result;
-}
-enum class ChainRhs { Immediate, Original };
-struct PointwiseStep {
-  std::string kind;
-  float value = 0.f;
-  ChainRhs rhs = ChainRhs::Immediate;
-};
-Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::string &kind,
-                      bool immediate,float value,const std::string &dtype,bool reduce,
-                      const std::vector<PointwiseStep> &tail) {
-  // Keep a coefficient row compact: the native READ3D repeats its address.
-  // Expanding [1,T32] here would materialize an entire hidden-width table.
-  const bool rowBroadcast=b.shape==V{1,a.shape[1]};
-  if(!immediate && (!rowBroadcast || (a.dtype=="f32" && b.dtype=="bf16")))
-    b=deltaBroadcast(b,a.shape);
-  // Narrow LHS + FP32 RHS has disjoint fixed ports. The reverse orientation
-  // aliases the RHS bytes, so commute finite elementwise operations instead
-  // of inserting a stored cast or relaxing the hardware port contract.
-  const bool swapInputs=!immediate && a.dtype=="f32" && b.dtype=="bf16" &&
-      (kind=="add" || kind=="multiply" || kind=="max");
-  if(swapInputs)std::swap(a,b);
-  const bool same=!a.external() && !b.external() && a.shape==b.shape && a.dtype==b.dtype &&
-      a.refs.size()==b.refs.size() && std::equal(a.refs.begin(),a.refs.end(),b.refs.begin(),
-          [](const Ref &x,const Ref &y){return x.node==y.node && x.output==y.output && x.index==y.index;});
-  const bool single=immediate || same;
-  Tensor result;result.dtype=dtype;result.shape=reduce?V{1,a.shape[1]}:a.shape;
-  mlir::OpBuilder builder(&context);const auto loc=builder.getUnknownLoc();
-  mlir::OwningOpRef<mlir::ModuleOp> module=mlir::ModuleOp::create(loc);
-  llvm::SmallVector<mlir::Type> args{type(&context,a)};
-  if(!single)args.push_back(type(&context,b));
-  auto fn=mlir::func::FuncOp::create(loc,"hc_arithmetic",builder.getFunctionType(args,{type(&context,result)}));
-  fn->setAttr("ftlpu.vector_bf16_spill",builder.getBoolAttr(true));
-  fn->setAttr("ftlpu.vector_independent_ports",builder.getBoolAttr(true));
-  fn->setAttr("ftlpu.tight_serial_schedule",builder.getUnitAttr());
-  module->push_back(fn);builder.setInsertionPointToStart(fn.addEntryBlock());
-  mlir::OperationState op(loc,fc::kernel::VectorAluOp::getOperationName());
-  auto intermediate=result;if(!tail.empty())intermediate.dtype="f32";
-  op.addOperands({fn.getArgument(0),fn.getArgument(single?0:1)});op.addTypes(type(&context,intermediate));
-  op.addAttribute("kind",builder.getStringAttr(kind));op.addAttribute("use_immediate",builder.getBoolAttr(immediate));
-  op.addAttribute("immediate",builder.getF32FloatAttr(value));op.addAttribute("reduce",builder.getBoolAttr(reduce));
-  op.addAttribute("ftlpu.vector_require_fp32",builder.getUnitAttr());
-  if(reduce) {
-    op.addAttribute("reduction_axis",builder.getI64IntegerAttr(0));
-    op.addAttribute("reduction_kind",builder.getStringAttr("add"));
-  }
-  mlir::Value current=builder.create(op)->getResult(0);
-  for(size_t i=0;i<tail.size();++i) {
-    mlir::OperationState next(loc,fc::kernel::VectorAluOp::getOperationName());
-    const auto &step=tail[i];
-    next.addOperands({current,step.rhs==ChainRhs::Original ? fn.getArgument(swapInputs?1:0) : current});
-    next.addTypes(type(&context,i+1==tail.size()?result:intermediate));
-    next.addAttribute("kind",builder.getStringAttr(step.kind));
-    next.addAttribute("use_immediate",builder.getBoolAttr(step.rhs==ChainRhs::Immediate));
-    next.addAttribute("immediate",builder.getF32FloatAttr(step.value));
-    next.addAttribute("reduce",builder.getBoolAttr(false));
-    next.addAttribute("ftlpu.vector_require_fp32",builder.getUnitAttr());
-    current=builder.create(next)->getResult(0);
-  }
-  builder.create<mlir::func::ReturnOp>(loc,current);
-  std::string source;llvm::raw_string_ostream os(source);module->print(os);
-  return add(name,source,single?std::vector<Tensor>{a}:std::vector<Tensor>{a,b},{result})[0];
-}
-Tensor mhcAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
-              bool immediate=false,float value=0.f,const std::string &dtype="f32",bool reduce=false,
-              const std::vector<std::pair<std::string,float>> &tail={}) {
-  std::vector<PointwiseStep> steps;
-  for (const auto &[opcode, number] : tail) steps.push_back({opcode,number});
-  return pointwiseChain(name,std::move(a),std::move(b),kind,immediate,value,dtype,reduce,steps);
-}
-Tensor mhcUnary(const std::string &name,const Tensor &a,const std::string &kind,float value=0.f,
-                const std::string &dtype="f32") {
-  return mhcAlu(name,a,a,kind,true,value,dtype);
 }
 Tensor mhcScaleAdd(const std::string &name,Tensor x,Tensor coefficient,Tensor partial,const std::string &dtype="f32",bool addThenScale=false) {
   if(!addThenScale)coefficient=deltaBroadcast(coefficient,{1,x.shape[1]});
@@ -115,17 +52,6 @@ Tensor mhcScaleAdd(const std::string &name,Tensor x,Tensor coefficient,Tensor pa
       " %y = ftlpu.kernel.vector_alu %p, %s {kind=\""+(addThenScale?"multiply":"add")+"\", use_immediate=false, immediate=0.0:f32, reduce=false, ftlpu.vector_require_fp32} : ("+pt+", "+st+") -> "+rt+
       " return %y : "+rt+" } }";
   return add(name,source,{x,coefficient,partial},{result})[0];
-}
-Tensor mhcSquareSum(const std::string &name,const Tensor &x) {
-  auto square=x;square.dtype="f32";auto result=square;result.shape={1,x.shape[1]};
-  const auto str=[&](const Tensor &t){std::string text;llvm::raw_string_ostream os(text);type(&context,t).print(os);return text;};
-  const auto xt=str(x),pt=str(square),rt=str(result);
-  const auto source="module { func.func @stage(%x: "+xt+") -> "+rt+
-      " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule} { "
-      "%p = ftlpu.kernel.vector_alu %x, %x {kind=\"multiply\", use_immediate=false, immediate=0.0:f32, reduce=false, ftlpu.vector_require_fp32} : ("+xt+", "+xt+") -> "+pt+
-      " %s = ftlpu.kernel.vector_alu %p, %p {kind=\"multiply\", use_immediate=true, immediate=1.0:f32, reduce=true, reduction_axis=0:i64, reduction_kind=\"add\", ftlpu.vector_require_fp32} : ("+pt+", "+pt+") -> "+rt+
-      " return %s : "+rt+" } }";
-  return add(name,source,{x},{result})[0];
 }
 Tensor mhcSum(const std::string &name,const std::vector<Tensor> &parts,const std::string &kind="add",
               const std::vector<std::pair<std::string,float>> &tail={}) {
@@ -154,8 +80,8 @@ Tensor mhcSum(const std::string &name,const std::vector<Tensor> &parts,const std
     return add(name,text,parts,{result})[0];
   }
   auto sum=parts.at(0);
-  for(I i=1;i<I(parts.size());++i)sum=mhcAlu(name+std::to_string(i),sum,parts[i],kind);
-  for(size_t i=0;i<tail.size();++i)sum=mhcUnary(name+".tail"+std::to_string(i),sum,tail[i].first,tail[i].second);
+  for(I i=1;i<I(parts.size());++i)sum=planarAlu(name+std::to_string(i),sum,parts[i],kind);
+  for(size_t i=0;i<tail.size();++i)sum=planarImmediate(name+".tail"+std::to_string(i),sum,tail[i].first,tail[i].second);
   return sum;
 }
 void mhcDrain() { nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context)); }
@@ -179,7 +105,7 @@ Tensor mhcMatrixBroadcast(const Tensor &values,I h,bool rows) {
 }
 Tensor mhcNormalize(const std::string &name,const Tensor &matrix,I h,bool rows,float epsilon,const std::string &dtype="f32") {
   auto inverse=mhcMatrixReduce(name+".inverse",matrix,h,rows,"add",{{"add",epsilon},{"reciprocal",0.f}});
-  auto result=mhcAlu(name+".normalize",matrix,mhcMatrixBroadcast(inverse,h,rows),"multiply",false,0.f,dtype);
+  auto result=planarAlu(name+".normalize",matrix,mhcMatrixBroadcast(inverse,h,rows),"multiply",false,0.f,dtype);
   mhcDrain();return result;
 }
 Tensor mhcProjection(const std::string &name,const Tensor &weight,
@@ -201,7 +127,7 @@ Tensor mhcProjection(const std::string &name,const Tensor &weight,
   auto sum=sliceRows(products,0,fields);
   if(partitions==2)
     return mhcScaleAdd(name+".combine_and_normalize",sum,sliceRows(products,fields,fields),inverse,"bf16",true);
-  return mhcAlu(name+".normalize",sum,inverse,"multiply",false,0.f,"bf16");
+  return planarAlu(name+".normalize",sum,inverse,"multiply",false,0.f,"bf16");
 }
 std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tensor> &inputs,
                                 I iterations,float epsilon,float normEpsilon) {
@@ -217,7 +143,7 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
       const I width=std::min(block,d-first),idx=xBlocks.size();
       auto x=mhcTokenBlock(prefix+".input"+std::to_string(idx),input,token,stream*d+first,width);
       xBlocks.push_back(x);
-      normParts.push_back(mhcSquareSum(prefix+".square_sum"+std::to_string(idx),x));
+      normParts.push_back(planarProductSum(prefix+".square_sum"+std::to_string(idx),x,x));
     }
     auto inverse=mhcSum(prefix+".inverse_rms",normParts,"add",
         {{"multiply",1.f/float(h*d)},{"add",normEpsilon},{"rsqrt",0.f}});
@@ -233,7 +159,7 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
       auto base=inputs[3];base.shape={1,fields};base=sliceColumns(base,field,1);
       auto affine=mhcScaleAdd(prefix+".affine"+std::to_string(field),mixes[field],scalar,base);
       if(field>=2*h) {logits.push_back(affine);continue;}
-      auto gate=mhcAlu(prefix+".gate"+std::to_string(field),affine,affine,"sigmoid",true,0.f,"bf16",false,
+      auto gate=planarAlu(prefix+".gate"+std::to_string(field),affine,affine,"sigmoid",true,0.f,"bf16",false,
           {{field<h?"add":"multiply",field<h?epsilon:2.f}});
       if(field<h)pre.push_back(gate);else post.push_back(gate);
     }
@@ -242,12 +168,12 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
     // The special ALU flushes FP16 subnormal exp results. A small value can
     // dominate a sparse column after Sinkhorn normalization. Compute the
     // half exponent in the LUT, then restore exp(x) in the FP32 multiplier.
-    auto halfShift=mhcAlu(prefix+".half_shift",matrix,mhcMatrixBroadcast(maximum,h,true),
+    auto halfShift=planarAlu(prefix+".half_shift",matrix,mhcMatrixBroadcast(maximum,h,true),
                           "subtract",false,0.f,"f32",false,{{"multiply",.5f}});
-    auto halfExp=mhcUnary(prefix+".half_exp",halfShift,"exp",0.f);
-    auto exponential=mhcAlu(prefix+".exp",halfExp,halfExp,"multiply");
+    auto halfExp=planarImmediate(prefix+".half_exp",halfShift,"exp",0.f);
+    auto exponential=planarAlu(prefix+".exp",halfExp,halfExp,"multiply");
     auto reciprocal=mhcMatrixReduce(prefix+".softmax_inverse",exponential,h,true,"add",{{"reciprocal",0.f}});
-    matrix=mhcAlu(prefix+".softmax",exponential,mhcMatrixBroadcast(reciprocal,h,true),"multiply",false,0.f,"f32",false,{{"add",epsilon}});
+    matrix=planarAlu(prefix+".softmax",exponential,mhcMatrixBroadcast(reciprocal,h,true),"multiply",false,0.f,"f32",false,{{"add",epsilon}});
     matrix=mhcNormalize(prefix+".sinkhorn0.column",matrix,h,false,epsilon,iterations==1?"bf16":"f32");
     for(I i=1;i<iterations;++i) {
       matrix=mhcNormalize(prefix+".sinkhorn"+std::to_string(i)+".row",matrix,h,true,epsilon);
@@ -280,7 +206,7 @@ Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &ar
       auto x=features(residual,src);
       auto c=coefficient(args[post?3:1],post?src*streams+dst:src);
       const std::string dtype=(!post && src+1==streams)?"bf16":"f32";
-      sum=src==0?mhcAlu(stem+".product",x,c,"multiply",false,0.f,dtype):
+      sum=src==0?planarAlu(stem+".product",x,c,"multiply",false,0.f,dtype):
                  mhcScaleAdd(stem+".add"+std::to_string(src),x,c,sum,dtype);
     }
     if(post)sum=mhcScaleAdd(stem+".post",features(args[0],0),coefficient(args[2],dst),sum,"bf16");
@@ -304,7 +230,7 @@ Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre)
         auto x=mhcTokenBlock(prefix+".input"+std::to_string(stream),input,token,stream*d+first,width);
         auto c=mhcCoefficient(pre,token,stream,h);
         sum=stream?mhcScaleAdd(prefix+".weighted_add"+std::to_string(stream),x,c,sum,stream+1==h?"bf16":"f32"):
-            mhcAlu(prefix+".multiply0",x,c,"multiply",false,0.f,h==1?"bf16":"f32");
+            planarAlu(prefix+".multiply0",x,c,"multiply",false,0.f,h==1?"bf16":"f32");
       }
       pieces.push_back(deltaTranspose(sum));mhcDrain();
     }
@@ -312,9 +238,8 @@ Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre)
   }
   return concat(tiles);
 }
-Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs) {
+Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I block) {
   const auto &residual=inputs[1];const I tokens=residual.shape[0],h=residual.shape[1],d=residual.shape[2];
-  const I block=std::min<I>(d,target.memory().words_per_bank/32*32);
   std::vector<Tensor> tiles;
   for(I token=0;token<tokens;token+=32) {
     std::vector<std::vector<Tensor>> pieces(h);
@@ -330,7 +255,7 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs) {
           auto x=mhcTokenBlock(prefix+".residual"+std::to_string(stream),residual,token,stream*d+first,width);
           auto c=mhcCoefficient(inputs[3],token,stream*h+output,h*h);
           sum=stream?mhcScaleAdd(prefix+".weighted_add"+std::to_string(stream),x,c,sum):
-              mhcAlu(prefix+".residual_mul0",x,c,"multiply");
+              planarAlu(prefix+".residual_mul0",x,c,"multiply");
         }
         if(output==0)sublayer=mhcTokenBlock(prefix+".sublayer",inputs[0],token,first,width);
         auto result=mhcScaleAdd(prefix+".result",sublayer,mhcCoefficient(inputs[2],token,output,h),sum,"bf16");

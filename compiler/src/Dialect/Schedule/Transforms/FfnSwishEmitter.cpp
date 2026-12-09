@@ -1,4 +1,5 @@
 #include "FfnEmitterUtils.hpp"
+#include "SiluMultiplyChain.hpp"
 
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/ffn_swish_planner.hpp"
 
@@ -18,61 +19,10 @@ std::pair<VxmOp, VxmOp> emitFfnSwishAlu(
         : 0;
     const int64_t encodedInput =
         target.streams().streams_per_direction + inputStream;
-    const auto hemi = hemisphere_name(hemisphere);
-    const auto dataFormat = lpu_16bit_data_format(
-        llvm::cast<mlir::RankedTensorType>(
-            resultType).getElementType());
-    const auto column = [&](int64_t stage) {
-        return hemisphere == 0
-            ? stage
-            : target.throughput().vxm_alus - 1 - stage;
-    };
-    const int64_t physicalOutputStream = hemisphere * 8 + outputStream;
-    auto head = create_vxm(rewriter, location, gateValue, upValue,
-        resultType, cycle, column(0), "negate", "stream_bf16",
-        encodedInput, 0, "stream_bf16",
-        encodedInput + 2, 0, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi);
-    // The encoded 32+ stream ids identify the register column, while the
-    // source attribute selects the physical hemisphere that supplies it.
-    // Tail and fused schedules both issue this mirrored VXM chain, so leaving
-    // the source implicit can make the passive chain consume the peer bundle.
-    const auto source = rewriter.getStringAttr(hemi);
-    head->setAttr("lhs_stream_source", source);
-    head->setAttr("rhs_stream_source", source);
-    // C4 reads the original Gate operand again after C0 negates it.
-    // Keep the input stream alive through the intervening VXM columns.
-    head->setAttr("lhs_stream_tap", rewriter.getBoolAttr(true));
-    mlir::Value value = head.getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(1), "exp", "alu", column(0), 0,
-        "immediate", 0, 0, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(2), "add", "alu", column(1), 0,
-        "immediate", 0, 1, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(3), "reciprocal", "alu",
-        column(2), 0, "immediate", 0, 0, "fp32", -1,
-        repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(4), "multiply", "alu", column(3), 0,
-        "original", 0, 0, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(5), "multiply", "alu", column(4), 0,
-        "auxiliary", 0, 0, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    value = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(6), "bypass", "alu", column(5), 0,
-        "immediate", 0, 0, "fp32", -1, repeatCount, repeatInterval,
-        hemi, hemi).getResult();
-    auto output = create_vxm(rewriter, location, value, upValue,
-        resultType, cycle, column(7), "bypass", "alu", column(6), 0,
-        "immediate", 0, 0, dataFormat, physicalOutputStream,
-        repeatCount, repeatInterval, hemi, hemi);
+    const auto format=lpu_16bit_data_format(llvm::cast<mlir::RankedTensorType>(
+        resultType).getElementType());
+    auto output=emitRetainedSiluMultiply(rewriter,location,target,resultType,gateValue,upValue,
+        cycle,repeatCount,repeatInterval,encodedInput,hemisphere*8+outputStream,format,hemisphere);
     return {output, output};
 }
 

@@ -3,11 +3,45 @@
 Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
     const Tensor &key, const Tensor &value, const Tensor &output,
     float scale, bool causal, I position,
-    mlir::DenseF32ArrayAttr sinks = {}, I window = 0, I liveQueries = 0) {
+    mlir::DenseF32ArrayAttr sinks = {}, I window = 0, I liveQueries = 0,
+    I globalPrefixStride = 0) {
   const I batches=query.shape[0], tokens=query.shape[1], heads=query.shape[2];
   const I width=query.shape[3], kvTokens=key.shape[1], kvHeads=key.shape[2];
   if(std::getenv("FTLPU_GRAPH_PROGRESS")) llvm::errs()<<"native dense attention: D="<<width<<" heads="<<heads<<" sinks="<<(sinks?sinks.size():0)<<"\n";
   const I tile=target.throughput().mxm_rows;
+  // Cold prefill with two causal KV sources. The logical table consists of
+  // local rows followed by one global row per completed compression group.
+  // Keep the entire table resident once; query-specific selections are views
+  // of these producers. Preserve the local-then-global online reduction order.
+  if(globalPrefixStride) {
+    if(globalPrefixStride<1 || !causal || position!=0 || window<=0 ||
+       batches!=1 || kvHeads!=1 || kvTokens!=tokens+tokens/globalPrefixStride)
+      throw std::runtime_error("global_prefix_stride requires a cold single-request local/global causal KV table");
+    const auto resident=[&](Tensor t,const std::string &label) {
+      t.shape={kvTokens,width};
+      return t.external()?join(t,name+label):t;
+    };
+    const auto keys=resident(key,".shared_key");
+    const bool tied=key.external() && value.external() && key.constant==value.constant &&
+        key.sourceOffset==value.sourceOffset && key.sourceView==value.sourceView && key.data==value.data;
+    const auto values=tied?keys:resident(value,".shared_value");
+    std::vector<Tensor> contexts;
+    for(I token=0;token<tokens;++token) {
+      const I begin=std::max<I>(0,token+1-window);
+      const I local=token+1-begin, global=(token+1)/globalPrefixStride;
+      auto indices=range(local*width,begin*width);
+      const auto suffix=range(global*width,tokens*width);
+      indices.insert(indices.end(),suffix.begin(),suffix.end());
+      const V shape={1,local+global,1,width};
+      auto k=view(keys,indices,shape), v=tied?k:view(values,indices,shape);
+      auto q=view(query,range(heads*width,token*heads*width),{1,1,heads,width});
+      auto o=output;o.shape=q.shape;
+      auto context=lowerFlashAttention(name+".token"+std::to_string(token),q,k,v,o,scale,false,0,sinks);
+      context.shape={1,heads*width};
+      contexts.push_back(std::move(context));
+    }
+    auto result=concat(contexts);result.shape=output.shape;return result;
+  }
   const bool partialWindowTile = tile == 32 && causal && window > 0 &&
       tokens > 1 && tokens % tile != 0;
   if(tile!=32 || (tokens!=1 && tokens%tile && !partialWindowTile) || position%tile ||

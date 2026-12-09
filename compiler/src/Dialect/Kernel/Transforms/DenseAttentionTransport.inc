@@ -51,7 +51,10 @@ DensePhysicalElement densePhysical(mlir::DictionaryAttr home, const V &shape, I 
       const bool planar = packed && packed.getValue();
       const auto pairedAttr = home.getAs<mlir::BoolAttr>("hemisphere_paired");
       const bool paired = planar && pairedAttr && pairedAttr.getValue();
-      if (planar ? (kind != "fp16_pair_planar" || slices(home).size()!=(paired?4u:2u))
+      const I headsPerKv=field(home,"query_heads_per_kv");
+      const bool singleKv=paired && headsPerKv==heads;
+      if (planar ? (kind != "fp16_pair_planar" || (slices(home).size()!=(paired?4u:2u) &&
+                         !(singleKv && slices(home).size()==2)))
                  : (kind != "fp16_head_planar" || slices(home).size() != size_t(2 * headBlocks)))
         throw std::runtime_error("dense attention context requires one planar byte pair per head block");
       row = (head * (planar ? headBlocks : 1) + (planar ? block : 0)) * tokenStride + token;
@@ -154,7 +157,11 @@ void bindDenseIngress(const Tensor &value, mlir::DictionaryAttr destination,
     for(const auto &entry:live)
       if(overlap(home,entry.second) && field(home,"base_row")<field(entry.second,"base_row")+field(entry.second,"instruction_count")
           && field(entry.second,"base_row")<field(home,"base_row")+field(home,"instruction_count"))
-        throw std::runtime_error("dense direct ingress overlaps live storage");
+        throw std::runtime_error("dense direct ingress "+name+" at "+text(home,"hemisphere")+
+            " slice "+std::to_string(slices(home).front())+" bank "+std::to_string(field(home,"bank"))+
+            " row "+std::to_string(field(home,"base_row"))+" overlaps live buffer "+
+            std::to_string(entry.first.first)+"."+std::to_string(entry.first.second)+
+            " row "+std::to_string(field(entry.second,"base_row")));
     const I id=inputs.size();inputs.push_back(tensor);
     s.function.insertArgument(s.function.getNumArguments(),type(&s.context,tensor),mlir::DictionaryAttr{},s.loc);
     s.binding(tensor,home,"input",id,name+".native"+std::to_string(piece++),s.function.getArgument(s.function.getNumArguments()-1));

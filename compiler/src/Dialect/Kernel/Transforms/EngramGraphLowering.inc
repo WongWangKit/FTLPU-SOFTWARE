@@ -1,17 +1,4 @@
 // Planar token lanes, reusing the same arithmetic and projection consumers as mHC.
-Tensor engramProductSum(const std::string &name,Tensor a,Tensor b) {
-  // Keep the narrow operand on the fixed LHS port and FP32 on RHS port 4.
-  if(a.dtype=="f32" && b.dtype=="bf16")std::swap(a,b);
-  auto product=a;product.dtype="f32";
-  auto result=product;result.shape={1,a.shape[1]};
-  const auto str=[&](const Tensor &t){std::string s;llvm::raw_string_ostream os(s);type(&context,t).print(os);return s;};
-  const auto source="module { func.func @product_sum(%a: "+str(a)+", %b: "+str(b)+") -> "+str(result)+
-      " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule} { "
-      "%p = ftlpu.kernel.vector_alu %a, %b {kind=\"multiply\", use_immediate=false, immediate=0.0:f32, reduce=false, ftlpu.vector_require_fp32} : ("+str(a)+", "+str(b)+") -> "+str(product)+
-      " %s = ftlpu.kernel.vector_alu %p, %p {kind=\"multiply\", use_immediate=true, immediate=1.0:f32, reduce=true, reduction_axis=0:i64, reduction_kind=\"add\", ftlpu.vector_require_fp32} : ("+str(product)+", "+str(product)+") -> "+str(result)+
-      " return %s : "+str(result)+" } }";
-  return add(name,source,{a,b},{result})[0];
-}
 // A page is a producer domain, not a post-schedule instruction split. Prepare
 // its native K view once and consume it for both FP32 reductions in one node.
 std::vector<Tensor> engramPageStatistics(const std::string &name, const Tensor &x,
@@ -90,38 +77,38 @@ std::vector<Tensor> lowerEngramGate(const std::string &name,
           auto statistics=engramPageStatistics(n+".page_statistics",x,k,qw,kw);
           xsums.push_back(statistics[0]);ksums.push_back(statistics[1]);dots.push_back(statistics[2]);
         } else {
-          xsums.push_back(mhcSquareSum(n+".x_sum",x));
-          ksums.push_back(mhcSquareSum(n+".k_sum",k));
-          auto weight=mhcAlu(n+".weight",qw,kw,"multiply");
-          auto weighted=mhcAlu(n+".weighted_x",x,weight,"multiply");
-          dots.push_back(engramProductSum(n+".dot",k,weighted));
+          xsums.push_back(planarProductSum(n+".x_sum",x,x));
+          ksums.push_back(planarProductSum(n+".k_sum",k,k));
+          auto weight=planarAlu(n+".weight",qw,kw,"multiply");
+          auto weighted=planarAlu(n+".weighted_x",x,weight,"multiply");
+          dots.push_back(planarProductSum(n+".dot",k,weighted));
         }
         mhcDrain();
         first+=width;
       }
       const auto inverseRms=[&](const std::string &label,const std::vector<Tensor> &sums) {
         auto sum=mhcSum(label+".sum",sums);
-        return mhcAlu(label,sum,sum,"multiply",true,1.f/hidden,"f32",false,{{"add",epsilon},{"rsqrt",0.f}});
+        return planarAlu(label,sum,sum,"multiply",true,1.f/hidden,"f32",false,{{"add",epsilon},{"rsqrt",0.f}});
       };
       auto xr=inverseRms(prefix+".x_rms",xsums);
       auto kr=inverseRms(prefix+".k_rms",ksums);
       auto dot=mhcSum(prefix+".dot_sum",dots);
-      auto score=mhcAlu(prefix+".score0",dot,xr,"multiply");
-      score=mhcAlu(prefix+".score",score,kr,"multiply",false,0.f,"f32",false,{{"multiply",1.f/std::sqrt(float(hidden))}});
+      auto score=planarAlu(prefix+".score0",dot,xr,"multiply");
+      score=planarAlu(prefix+".score",score,kr,"multiply",false,0.f,"f32",false,{{"multiply",1.f/std::sqrt(float(hidden))}});
       // Recover sign without a new opcode. Clamping before reciprocal avoids
       // FP16 overflow. Its signed-zero/FTZ behavior preserves sign at zero.
       // The factor two gives margin against the existing reciprocal LUT error.
-      auto sign=mhcAlu(prefix+".sign_rcp",score,score,"max",true,-1.f,"f32",false,
+      auto sign=planarAlu(prefix+".sign_rcp",score,score,"max",true,-1.f,"f32",false,
           {{"negate",0.f},{"max",-1.f},{"negate",0.f},{"reciprocal",0.f}});
-      sign=mhcAlu(prefix+".sign_clamp",sign,sign,"multiply",true,2.f,"f32",false,
+      sign=planarAlu(prefix+".sign_clamp",sign,sign,"multiply",true,2.f,"f32",false,
           {{"max",-1.f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});
-      auto neg=mhcUnary(prefix+".negative",score,"negate");
+      auto neg=planarImmediate(prefix+".negative",score,"negate");
       // Scale the sqrt domain above FP16 FTZ before the special ALU. The
       // reciprocal of rsqrt is sqrt; undo the power-of-two scale afterwards.
-      auto magnitude=mhcAlu(prefix+".sqrt_inverse",score,neg,"max",false,0.f,"f32",false,
+      auto magnitude=planarAlu(prefix+".sqrt_inverse",score,neg,"max",false,0.f,"f32",false,
           {{"max",clampMin},{"multiply",64.f},{"rsqrt",0.f}});
-      magnitude=mhcAlu(prefix+".sqrt",magnitude,magnitude,"reciprocal",true,0.f,"f32",false,{{"multiply",1.f/8.f}});
-      auto gate=mhcAlu(prefix+".sigmoid",magnitude,sign,"multiply",false,0.f,"f32",false,{{"sigmoid",0.f}});
+      magnitude=planarAlu(prefix+".sqrt",magnitude,magnitude,"reciprocal",true,0.f,"f32",false,{{"multiply",1.f/8.f}});
+      auto gate=planarAlu(prefix+".sigmoid",magnitude,sign,"multiply",false,0.f,"f32",false,{{"sigmoid",0.f}});
       headGates.push_back(gate);mhcDrain();
       std::vector<Tensor> updated;
       for(size_t b=0;b<xs.size();++b) {

@@ -1,25 +1,10 @@
-// Generic FP32-preserving planar arithmetic chains. These matches operate on
-// the logical SSA graph, before any instruction or placement trace is emitted.
-bool hasPlanarArithmeticContract(kernel::VectorAluOp op) {
-  auto fn=op->getParentOfType<mlir::func::FuncOp>();
-  return fn && fn->hasAttr("ftlpu.vector_bf16_spill");
-}
-bool isPlanarArithmeticType(mlir::RankedTensorType type) {
-  return type.getRank()==2 && type.getDimSize(0)>0 && type.getDimSize(1)>0 &&
-      (type.getElementType().isF32() || type.getElementType().isBF16());
-}
-bool matchScaleAdd(kernel::VectorAluOp mul,kernel::VectorAluOp add) {
-  if(!mul || !add || mul.getKind()!="multiply" || mul.getUseImmediate() || mul.getReduce() ||
-      add.getKind()!="add" || add.getUseImmediate() || add.getReduce() ||
-      add.getLhs()!=mul.getResult() || !mul.getResult().hasOneUse() ||
-      !mul.getResult().getType().getElementType().isF32() || !hasPlanarArithmeticContract(mul))return false;
-  const auto x=mul.getLhs().getType(),c=mul.getRhs().getType(),s=add.getRhs().getType();
-  return isPlanarArithmeticType(x) && isPlanarArithmeticType(c) && isPlanarArithmeticType(s) &&
-      isPlanarArithmeticType(add.getResult().getType()) && x.getDimSize(1)%32==0 &&
-      c.getShape()==llvm::ArrayRef<int64_t>({1,x.getDimSize(1)}) &&
-      s.getDimSize(1)==x.getDimSize(1) && (s.getDimSize(0)==1 || s.getDimSize(0)==x.getDimSize(0)) &&
-      !(x.getElementType().isF32() && !s.getElementType().isF32());
-}
+// The symbolic port planner and the FU emitter use the same chain matches.
+using plan::hasPlanarArithmeticContract;
+using plan::isPlanarArithmeticType;
+using plan::matchScaleAdd;
+using plan::matchAddScale;
+using plan::matchPointwiseFold;
+
 bool matchSquareSum(kernel::VectorAluOp square,kernel::VectorAluOp sum) {
   if(!square || !sum || square.getKind()!="multiply" || square.getUseImmediate() || square.getReduce() ||
       square.getLhs()!=square.getRhs() || !reduceAlongRows(sum) ||
@@ -44,54 +29,6 @@ bool matchProductSum(kernel::VectorAluOp product,kernel::VectorAluOp sum) {
       a.getDimSize(1)%32==0 && !(a.getElementType().isF32() && !b.getElementType().isF32()) &&
       product.getResult().getType().getElementType().isF32() &&
       sum.getResult().getType().getElementType().isF32() && kind && kind.getValue()=="add";
-}
-
-bool matchAddScale(kernel::VectorAluOp add,kernel::VectorAluOp mul) {
-  if(!add || !mul || add.getKind()!="add" || add.getUseImmediate() || add.getReduce() ||
-      mul.getKind()!="multiply" || mul.getUseImmediate() || mul.getReduce() ||
-      mul.getLhs()!=add.getResult() || !add.getResult().hasOneUse() ||
-      !add.getResult().getType().getElementType().isF32() || !hasPlanarArithmeticContract(add))return false;
-  const auto x=add.getLhs().getType(),y=add.getRhs().getType(),c=mul.getRhs().getType();
-  return isPlanarArithmeticType(x) && isPlanarArithmeticType(y) && isPlanarArithmeticType(c) &&
-      isPlanarArithmeticType(mul.getResult().getType()) && x.getDimSize(1)%32==0 && y.getShape()==x.getShape() &&
-      c.getShape()==llvm::ArrayRef<int64_t>({1,x.getDimSize(1)}) &&
-      !(x.getElementType().isF32() && !y.getElementType().isF32());
-}
-
-struct PointwiseFoldPlan {
-  llvm::SmallVector<int64_t> columns;
-  llvm::SmallVector<mlir::Value> inputs;
-};
-PointwiseFoldPlan matchPointwiseFold(llvm::ArrayRef<kernel::VectorAluOp> ops) {
-  PointwiseFoldPlan plan;
-  auto head=ops.front();const auto ty=head.getLhs().getType();
-  if((head.getKind()!="add" && head.getKind()!="max") || head.getUseImmediate() || head.getReduce() ||
-      !hasPlanarArithmeticContract(head) || !isPlanarArithmeticType(ty) ||
-      !ty.getElementType().isF32() || ty!=head.getRhs().getType() ||
-      ty.getDimSize(0)>32 || ty.getDimSize(1)%32)return plan;
-  plan.columns={0};plan.inputs={head.getLhs(),head.getRhs()};
-  size_t i=1;
-  for(;i<ops.size() && plan.inputs.size()<4;++i) {
-    auto next=ops[i],prior=ops[i-1];
-    if(next.getKind()!=head.getKind() || next.getUseImmediate() || next.getReduce() ||
-        next.getLhs()!=prior.getResult() || !prior.getResult().hasOneUse() ||
-        next.getRhs().getType()!=ty || next.getRhs().getDefiningOp<kernel::VectorAluOp>())break;
-    plan.columns.push_back(plan.inputs.size()==2?1:3);plan.inputs.push_back(next.getRhs());
-  }
-  if(plan.inputs.size()<3)return {};
-  for(;i<ops.size();++i) {
-    auto next=ops[i],prior=ops[i-1];
-    if(!next.getUseImmediate() || next.getReduce() || next.getLhs()!=prior.getResult() ||
-        !llvm::all_of(prior.getResult().getUsers(),[&](auto *user){return user==next.getOperation();}) ||
-        !prior.getResult().getType().getElementType().isF32())break;
-    auto k=next.getKind();
-    if(k!="add" && k!="multiply" && k!="reciprocal" && k!="rsqrt")break;
-    int64_t col=plan.columns.back()+1;
-    if(k=="reciprocal" || k=="rsqrt")while(col%4!=3)++col;
-    if(col>=8)break;
-    plan.columns.push_back(col);
-  }
-  return plan;
 }
 
 mlir::LogicalResult emitPointwiseFold(mlir::IRRewriter &r,

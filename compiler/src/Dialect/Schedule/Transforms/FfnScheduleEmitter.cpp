@@ -4,6 +4,7 @@
 
 #include "FfnStageEmitter.hpp"
 #include "FfnEmitterUtils.hpp"
+#include "SiluMultiplyChain.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 
 namespace {
@@ -537,29 +538,9 @@ mlir::FailureOr<mlir::Value> lowerNative4Ffn(
         mlir::Value swishOutput;
         if (physicalSr) {
             const auto type = plan.hidden0_route.getInput().getType();
-            const auto hemi = schedule::ffn_detail::hemisphere_name(hemisphere);
-            const auto column = [&](int64_t stage) {
-                return hemisphere == 0 ? stage : target.throughput().vxm_alus - 1 - stage;
-            };
-            const int64_t stream = target.streams().streams_per_direction + gateStream;
-            using schedule::ffn_detail::create_vxm;
-            auto value = create_vxm(rewriter, plan.getLoc(), gate->value, gate->value,
-                type, swishInputCycle - 1, column(0), "negate", "stream_bf16", stream,
-                0, "immediate", 0, 0, "fp32", -1, localWaves, 1, hemi, hemi).getResult();
-            const char* operations[] = {"exp", "add", "reciprocal"};
-            for (int64_t stage = 1; stage < 4; ++stage)
-                value = create_vxm(rewriter, plan.getLoc(), value, gate->value,
-                    type, swishInputCycle - 1, column(stage), operations[stage - 1],
-                    "alu", column(stage - 1), 0, "immediate", 0, stage == 2 ? 1 : 0,
-                    "fp32", -1, localWaves, 1, hemi, hemi).getResult();
-            value = create_vxm(rewriter, plan.getLoc(), value, gate->value,
-                type, swishInputCycle - 1, column(4), "multiply", "alu", column(3),
-                0, "stream_bf16", stream + 4, 0, "fp32", -1,
-                localWaves, 1, hemi, hemi).getResult();
-            swishOutput = create_vxm(rewriter, plan.getLoc(), value, up->value,
-                type, swishInputCycle - 1, column(5), "multiply", "alu", column(4),
-                0, "stream_bf16", stream + 2, 0, "bf16", hemisphere * 8 + 6,
-                localWaves, 1, hemi, hemi).getResult();
+            const int64_t stream=target.streams().streams_per_direction+gateStream;
+            swishOutput=schedule::ffn_detail::emitReplayedSiluMultiply(rewriter,plan.getLoc(),target,
+                type,gate->value,gate->value,up->value,swishInputCycle-1,localWaves,hemisphere,stream,"bf16");
         } else {
             swishOutput = schedule::ffn_detail::emitFfnSwishAlu(
                 rewriter, plan.getLoc(), plan.hidden0_route.getInput().getType(),

@@ -1108,6 +1108,7 @@ std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass()
 
 void register_ftlpu_passes()
 {
+    register_plan_passes();
     static mlir::PassRegistration<LowerStableHloToKernelPass> registration;
     (void)registration;
 }

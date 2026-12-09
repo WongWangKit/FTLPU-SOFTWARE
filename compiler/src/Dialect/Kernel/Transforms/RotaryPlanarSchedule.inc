@@ -57,8 +57,12 @@ void planPlanarRotary(I ni) {
       throw std::runtime_error("rotary word must retain one hemisphere across its token tile");
     // During tile overlap, final SXM writes also coexist with producer and
     // coefficient reads. Separate ICU queues, not merely row ranges.
-    node.out.push_back(allocate({ni,block},node.outputs[block],side?"east":"west",1,{},
-        rotaryTileOverlap()?readQueues:std::vector<mlir::DictionaryAttr>{}));
+    const Key result{ni,block};
+    if (oppositeRotaryDrains.count(result))
+      constrainedHomes[result]={"fp16_pair_planar",side?"east":"west"};
+    auto excluded=rotaryTileOverlap()?readQueues:std::vector<mlir::DictionaryAttr>{};
+    reserveProjectionReaders(result,excluded);
+    node.out.push_back(allocate(result,node.outputs[block],side?"east":"west",1,{},excluded));
     busy.push_back(node.out.back());
   }
   Tensor scratch;scratch.shape={rotaryTileOverlap()?32:blocks*32,32};scratch.dtype="bf16";

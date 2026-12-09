@@ -15,7 +15,9 @@ std::optional<GraphRegionMark> graphRegion;
 bool graphScheduleEnabled=false;
 std::string graphScheduleBoundary;
 I lastPrefetchConsumer=-1;
+std::set<I> dynamicPageSlices;
 I activeActivationPage=-1;
+mlir::Operation *residentWaveBegin=nullptr;
 I graphScheduleFloor=0, latestPhysicalIssueEnd=0;
 I advancedRegionCount=0, overlappingRegionCount=0;
 llvm::json::Array physicalPlacements;
@@ -37,7 +39,7 @@ void beginGraphRegion(I index) {
                                       nodeRanges.size(),s.transportDomains.size(),s.transferRegions.size()});
   if(node.activationWindow!=activeActivationPage || node.activationWindow<0)
     activeActivationPage=-1;
-  if(index<=lastPrefetchConsumer && activeActivationPage<0)
+  if(index<=lastPrefetchConsumer && activeActivationPage<0 && !node.residentComputeRegion)
     graphRegion->barrier="dynamic_prefetch";
   else if(node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvReady ||
           (node.planarBf16Product && (wideProductLanes.at(index).slot ||
@@ -52,11 +54,40 @@ bool finishGraphRegion() {
   llvm::SmallVector<mlir::Operation*> ops;
   for(auto *op=mark.before->getNextNode();op;op=op->getNextNode())ops.push_back(op);
   const auto all=llvm::ArrayRef<mlir::Operation*>(ops);
-  auto whole=describePhysicalRegion(all);
+  const auto &stripe=planner.nodes[mark.node];
+  auto whole=describePhysicalRegion(all,false,stripe.pairedPageSum);
+  if(stripe.residentStripeFirst>=0 &&
+     planner.nodes[stripe.residentStripeFirst+stripe.residentStripeCount-1].opensActivationWindow) {
+    // A resident WS wave has several planar input/output bindings but one
+    // native clock. Publish all its reservations before admitting any sums.
+    if(mark.node==stripe.residentStripeFirst)residentWaveBegin=mark.before;
+    if(mark.node+1<stripe.residentStripeFirst+stripe.residentStripeCount) {
+      publishGraphReady(mark.node,s.cursor);
+      return false;
+    }
+    llvm::SmallVector<mlir::Operation*> issues;
+    for(auto *op=residentWaveBegin->getNextNode();op;op=op->getNextNode())
+      if(op->hasAttr("cycle"))issues.push_back(op);
+    residentWaveBegin=nullptr;
+    auto wave=describePhysicalRegion(issues,true,true);
+    if(!wave.empty() && wave.fenceReason.empty()) {
+      graphScheduleFloor=std::max(graphScheduleFloor,wave.first);
+      fencePhysicalRegions(graphScheduleFloor);
+      wave.closed=true;
+      commitPhysicalRegion(wave,0);
+      latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,wave.end);
+      publishGraphReady(mark.node,s.cursor);
+      activeActivationPage=mark.node;
+      physicalPlacements.push_back(J{{"node",mark.node},{"role","anchored_resident_weight_stripes"},
+          {"first_node",stripe.residentStripeFirst},{"start",wave.first},{"end",wave.end}});
+      return false;
+    }
+    mark.barrier="unmodeled_resident_weight_wave";
+  }
   // The projection keeps its original anchor and paging rendezvous. Reserve
   // its entire native program, and let only consumers of the previous page
   // enter this epoch after native issue has begun.
-  if(planner.nodes[mark.node].opensActivationWindow && mark.preparationEnd && mark.nativeEnd) {
+  if(planner.nodes[mark.node].opensActivationWindow && stripe.residentStripeFirst<0 && mark.preparationEnd && mark.nativeEnd) {
     llvm::SmallVector<mlir::Operation*> native;
     for(auto *op=mark.preparationEnd->getNextNode();op;op=op->getNextNode()) {
       native.push_back(op);
@@ -82,15 +113,16 @@ bool finishGraphRegion() {
       return false;
     }
   }
-  if(activeActivationPage>=0) {
+  if(activeActivationPage>=0 || (mark.node<=lastPrefetchConsumer && planner.nodes[mark.node].residentComputeRegion)) {
     // C2C may fill either weight bank asynchronously during this epoch.
     for(const auto &[key,touch]:whole.rows)
-      for(I slice:weightSlotSlices)for(I side=0;side<2;++side)
+      for(I slice:dynamicPageSlices)for(I side=0;side<2;++side)
         if(key.first.starts_with("mem."+std::to_string(side)+"."+std::to_string(slice)+".bank"))
           mark.barrier="dynamic_weight_queue";
     const I streams=s.target.streams().streams_per_direction;
     for(I id=streams-s.target.streams().c2c_streams_per_direction;id<streams;++id)
-      if(whole.windows.count("sr."+std::to_string(id)))mark.barrier="dynamic_weight_stream";
+      if(whole.windows.count("sr."+std::to_string(id)) || whole.windows.count("sr."+std::to_string(id+streams)))
+        mark.barrier="dynamic_weight_stream";
   }
   const std::string barrier=mark.barrier.empty()?whole.fenceReason:mark.barrier;
   if(!barrier.empty()) {
@@ -125,7 +157,7 @@ bool finishGraphRegion() {
   size_t begin=0;
   const auto append=[&](size_t end) {
     if(end==begin)return;
-    auto region=describePhysicalRegion(all.slice(begin,end-begin));
+    auto region=describePhysicalRegion(all.slice(begin,end-begin),false,stripe.pairedPageSum);
     if(!region.empty())parts.push_back({begin,end,std::move(region)});
     begin=end;
   };
@@ -165,7 +197,11 @@ bool finishGraphRegion() {
       if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op))return m.getOpcode()=="write";
       return llvm::isa<fc::schedule::MemWriteOp>(op);
     });
-    region.closed=passive || (native && reads && writes);
+    // A direct gathered FIFO consumes SRAM rows and commits all its outputs
+    // to SRAM. Its input and delayed output streams have separate lifetimes.
+    const bool directFifo=node.gatheredFifo && node.in.empty() && parts.size()==1;
+    const bool planarPageSum=node.pairedPageSum && parts.size()==1;
+    region.closed=passive || ((native || directFifo || planarPageSum) && reads && writes);
     if(native && region.closed && allocatePrivateSxmInputs(group,mark.node)) {
       region=describePhysicalRegion(group);
       region.closed=true;

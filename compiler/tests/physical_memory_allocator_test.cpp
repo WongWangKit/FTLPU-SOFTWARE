@@ -148,6 +148,16 @@ int main()
     require(low && low->base_row==0 && low->slices.front()==2,
         "transport selected higher rows before a free low-row route");
 
+    MemoryResourcePlanner slices({8,1,16,2});
+    require(slices.reserve({"data",{2,3},{0},3,0,16,0,1,true,false}), "occupied pair rejected");
+    require(slices.reserve({"reader",{4,5},{0},3,0,1,0,1,false,true}), "active ICU pair rejected");
+    MemoryResourceRequest value{"value",8,0,1,true,{{{0,1,2,3},{0},3,0},{{4,5,6,7},{0},3,0}},true};
+    require(!slices.allocate(value), "contiguous value route unexpectedly fits");
+    auto paired=slices.allocateSlicePairs(value,2);
+    require(paired && paired->slices==std::vector<int64_t>({0,1,6,7}) && paired->base_row==0,
+        "value routes did not retain aligned byte pairs on a common bank and row");
+    require(!slices.allocateSlicePairs(value,2), "accepted a second user on the reserved ICU pairs");
+
     MemoryResourcePlanner accessWindows({4,2,64,2});
     require(accessWindows.reserve({"retained",{0},{0},1,0,16,0,10,true,true,
         {{0,2},{8,10}}}), "explicit access windows rejected");

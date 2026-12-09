@@ -113,7 +113,27 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
       x.shape={shape[0]*shape[1],shape[2]*shape[3]};
       x=join(x,name+role);x.shape=shape;return x;
     };
-    auto query=retain(q,".query_ingress"),key=retain(k,".key_ingress");
+    Tensor query;
+    const I tile=target.throughput().mxm_rows;
+    // Each decode request owns one contiguous head matrix. Store a
+    // request pair in its consuming hemisphere order at C2C ingress.
+    // This is a contiguous subrange of the original Q argument.
+    if(q.external() && q.sourceContiguous && q.dtype=="bf16" && tile==32 &&
+       q.shape[0]%2==0 && q.shape[1]==1 && k.shape[2]==1 && q.shape[2]%tile==0 &&
+       q.shape[3]>tile && q.shape[3]%tile==0 &&
+       q.shape[2]*(q.shape[3]/tile)<=target.memory().sram_depth_rows &&
+       target.throughput().mxm_weight_buffers>=2 && target.supports_mxm_weight_activation_overlap() &&
+       !nativeFlashTileEligible(q,k,v,position)) {
+      auto rows=q;rows.shape={q.shape[0]*q.shape[2],q.shape[3]};
+      std::vector<Tensor> pairs;
+      for(I first=0;first<rows.shape[0];first+=2*q.shape[2]) {
+        pairs.push_back(join(sliceRows(rows,first,2*q.shape[2]),
+            name+".query_pair"+std::to_string(first/q.shape[2]),true));
+        nodes.back().partitionQueryIngress=true;
+      }
+      query=concat(pairs);query.shape=q.shape;
+    } else query=retain(q,".query_ingress");
+    auto key=retain(k,".key_ingress");
     const bool same=k.external() && v.external() && k.constant==v.constant &&
         k.sourceOffset==v.sourceOffset && k.shape==v.shape && k.dtype==v.dtype && k.data==v.data;
     auto value=same?key:retain(v,".value_ingress");
@@ -203,7 +223,17 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
           auto it=sharedKvRows.find(first);
           if(it==sharedKvRows.end()) {
             keyTile.shape={2*tile,kd};
-            auto physical=join(keyTile,prefix+".kv_rows",true);
+            const auto head=keyTile.refs.front();
+            bool direct=head.node>=0 && nodes[head.node].attentionCacheIngress &&
+                head.output==0 && nodes[head.node].outputs[0].shape==keyTile.shape;
+            for(I i=0;direct && i<keyTile.size();++i) {
+              const auto ref=keyTile.refs[i];
+              direct=ref.node==head.node && ref.output==0 && ref.index==i;
+            }
+            auto physical=direct?keyTile:join(keyTile,prefix+".kv_rows",true);
+            if (!direct) nodes.back().pairedMatrixRows=true;
+            if(!direct && first==0 && keys==tile && qt==1 && kh==1 && pair+1<groups)
+              nodes.back().attentionKeyPrefix=true;
             physical.shape={2,tile,kd};
             it=sharedKvRows.emplace(first,std::move(physical)).first;
           }

@@ -1,11 +1,12 @@
 // Move only closed, page-local activations. Keep their ordinary lowering,
 // SRAM liveness and weight rendezvous; physical placement proves the overlap.
-void orderProjectionActivations(Planner &planner,std::vector<Tensor> &finals) {
+void orderProjectionActivations(Planner &planner,std::vector<Tensor> &finals,
+                                bool consumersEnabled,bool pageSumsEnabled) {
   auto &nodes=planner.nodes;
   const I count=nodes.size();
   std::map<I,V> after,before;
   std::set<I> moved;
-  for(I bias=0;bias<count;++bias) {
+  for(I bias=0;consumersEnabled && bias<count;++bias) {
     const auto &b=nodes[bias];
     if(!b.projectionBias || b.inputs[0].refs.empty())continue;
     const auto &refs=b.inputs[0].refs;
@@ -14,8 +15,23 @@ void orderProjectionActivations(Planner &planner,std::vector<Tensor> &finals) {
        nodes[next].projectionPageFamily!=nodes[page].projectionPageFamily ||
        !llvm::all_of(refs,[&](const Ref &r){return r.node==page;}))continue;
     V joins,consumers;
-    for(I i=bias+1;i<count;++i)if(nodes[i].activationBias==bias)
-      (nodes[i].module?consumers:joins).push_back(i);
+    std::set<I> prepared{bias},computed;
+    for(I i=bias+1;i<count;++i)if(nodes[i].activationBias==bias) {
+      const auto &candidate=nodes[i];
+      // A view can include a neighboring projection page, even when the
+      // arithmetic tile was tagged with this bias. Keep the original order
+      // whenever a producer is unavailable at the proposed insertion point.
+      const auto ready=[&](const Tensor &value) {
+        for(const auto &[id,output]:value.refs.producers())
+          if(id>page && !prepared.count(id) && !(candidate.module && computed.count(id)))
+            return false;
+        return true;
+      };
+      if(!llvm::all_of(candidate.inputs,ready) ||
+         (candidate.materializedView && !ready(*candidate.materializedView)))continue;
+      if(candidate.module) {consumers.push_back(i);computed.insert(i);}
+      else {joins.push_back(i);prepared.insert(i);}
+    }
     if(consumers.empty())continue;
     const I table=b.inputs[1].refs.front().node;
     if(nodes[table].module || nodes[table].inputs.size()!=1 || !nodes[table].inputs[0].external())continue;
@@ -29,6 +45,53 @@ void orderProjectionActivations(Planner &planner,std::vector<Tensor> &finals) {
     auto task=*nodes[next].function.getOps<fc::tensor::ProjectionTaskOp>().begin();
     mlir::NamedAttrList config(task.getConfig());
     config.set("activation_page_overlap",mlir::BoolAttr::get(&planner.context,true));
+    task->setAttr("config",config.getDictionary(&planner.context));
+  }
+  // The next W8 page can start as soon as its operands are resident. Move
+  // the previous sum past that page only when it is not one of its inputs.
+  // Liveness is then planned in the new order, before physical scheduling.
+  for (I i=1;pageSumsEnabled && i+1<count;++i) {
+    auto &sum=nodes[i];
+    auto &page=nodes[i+1];
+    if (!sum.pairedPageSum || !page.module || page.projectionPageFamily<0 ||
+        page.parallel>=0 || page.projectionConvGroup>=0 || page.projectionSolvePeer>=0 ||
+        page.opensActivationWindow || moved.count(i) || moved.count(i+1) ||
+        page.inputs.size()!=2 || page.inputs[1].dtype!="i8" || page.inputs[0].shape.size()!=2 ||
+        page.inputs[0].shape[0]!=planner.target.throughput().mxm_rows) continue;
+    // Adjacent token stripes share one resident weight page. Inserting an
+    // ALU node between them would issue a second DDR load for that page.
+    I anchor=i+1;
+    while (page.projectionWeightGroup>=0 && anchor+1<count &&
+           nodes[anchor+1].projectionWeightGroup==page.projectionWeightGroup) ++anchor;
+    I firstSum=i;
+    while (firstSum>0 && nodes[firstSum-1].pairedPageSum && !moved.count(firstSum-1))
+      --firstSum;
+    bool independent=true;
+    for (I n=i+1;n<=anchor && independent;++n) {
+      const auto &stripe=nodes[n];
+      independent=!moved.count(n) && !stripe.opensActivationWindow &&
+          !llvm::any_of(stripe.inputs,[&](const Tensor &x){
+            return llvm::any_of(x.refs.producers(),[&](Key key){
+              return key.first>=firstSum && key.first<=i;
+            });});
+    }
+    if (!independent) continue;
+    auto &lastPage=nodes[anchor];
+    auto projections=lastPage.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if (projections.empty()) continue;
+    auto task=*projections.begin();
+    if (!task.getConfig().get("rhs_block_scales")) continue;
+    for (I j=firstSum;j<=i;++j) {
+      if (anchor>i+1)
+        planner.strategySelections.push_back(J{{"node",nodes[j].name},{"selected","page_sum_after_shared_weight_group"},
+          {"weight_consumers",anchor-i},{"last_weight_consumer",lastPage.name}});
+      moved.insert(j);
+      after[anchor].push_back(j);
+      nodes[j].activationWindow=anchor;
+    }
+    lastPage.opensActivationWindow=true;
+    mlir::NamedAttrList config(task.getConfig());
+    config.set("paired_sum_overlap",mlir::BoolAttr::get(&planner.context,true));
     task->setAttr("config",config.getDictionary(&planner.context));
   }
   if(moved.empty())return;
@@ -200,10 +263,14 @@ void planProjectionVectorOverlap(Planner &planner, std::vector<Tensor> &finals) 
   auto enabled=planner.policies.getAs<mlir::BoolAttr>("ftlpu.projection_vector_overlap");
   auto consumer=planner.policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
   const bool vectors=enabled && enabled.getValue(),consumers=consumer && consumer.getValue();
-  if(!vectors && !consumers)return;
+  auto schedule=planner.policies.getAs<mlir::BoolAttr>("ftlpu.graph_schedule_overlap");
+  const bool pageSums=planner.mxmBufferOverlap && (!consumer || consumers) &&
+      (!schedule || schedule.getValue()) &&
+      llvm::any_of(planner.nodes,[](const Node &n){return n.pairedPageSum;});
+  if(!vectors && !consumers && !pageSums)return;
   const auto &target=planner.target;
-  if(consumers && target.streams().streams_per_direction==32 && target.throughput().mxm_rows>32)
-    orderProjectionActivations(planner,finals);
+  if((consumers || pageSums) && target.streams().streams_per_direction==32 && target.throughput().mxm_rows>32)
+    orderProjectionActivations(planner,finals,consumers,pageSums);
   const auto &hw=target.throughput();
   if(target.memory().hemispheres!=2 || hw.mxms_per_hemisphere!=1 || hw.mxm_rows!=32 ||
      hw.mxm_prefill_weight_streams!=1 || hw.mxm_weight_buffers!=2 ||

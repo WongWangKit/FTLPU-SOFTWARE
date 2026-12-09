@@ -2,6 +2,7 @@
 
 #include "DirectDomainEmitterUtils.hpp"
 #include "FfnEmitterUtils.hpp"
+#include "ftlpu/compiler/Analysis/depthwise_conv_epoch.hpp"
 
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
@@ -253,7 +254,7 @@ mlir::LogicalResult lowerFixedChain(mlir::IRRewriter& rewriter,
         // C1 needs at most three 3-word configurations per output. 128
         // outputs fit in its 2048-word iMEM with room for queue setup;
         // grouping blocks avoids a reload after every 32-token feature word.
-        const int64_t blocksPerEpoch=std::max<int64_t>(1,128/tokens);
+        const int64_t blocksPerEpoch=depthwiseConvBlocksPerEpoch(tokens);
         if ((block+1)%blocksPerEpoch==0 || block+1==blocks) {
             // Drain the last MAC and the furthest MEM write, then prelaunch
             // the next block's reads by their slice-to-VXM flight distance.

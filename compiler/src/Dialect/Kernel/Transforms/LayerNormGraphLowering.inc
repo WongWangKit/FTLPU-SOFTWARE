@@ -33,15 +33,15 @@ Tensor lowerLayerNorm(const std::string &name, const Tensor &x, const Tensor &ga
           ? transposeRectangle(tile,join(sliceColumns(sliceRows(x,t,live),c,n),tile+".rows",true),0,live,0,n)
           : transposeRectangle(tile,x,t,live,c,n);
       blocks.push_back(b);
-      sums.push_back(mhcAlu(prefix + ".sum" + std::to_string(c), b, b, "multiply", true, 1.f, "f32", true));
+      sums.push_back(planarAlu(prefix + ".sum" + std::to_string(c), b, b, "multiply", true, 1.f, "f32", true));
     }
     const auto mean = mhcSum(prefix + ".mean", sums, "add", {{"multiply", 1.f / float(channels)}});
     if (blocks.size()>size_t(word)) mhcDrain();
     for (I i = 0; i < I(blocks.size()); ++i) {
       const auto part = prefix + ".part" + std::to_string(i);
-      auto delta = mhcAlu(part + ".center", blocks[i], mean, "subtract");
+      auto delta = planarAlu(part + ".center", blocks[i], mean, "subtract");
       centered.push_back(delta);
-      squares.push_back(mhcSquareSum(part + ".ss", delta));
+      squares.push_back(planarProductSum(part + ".ss",delta,delta));
     }
     auto variance = mhcSum(prefix + ".var", squares, "add",
                            {{"multiply", 1.f / float(channels)}, {"add", eps}});
@@ -49,25 +49,22 @@ Tensor lowerLayerNorm(const std::string &name, const Tensor &x, const Tensor &ga
     // before the lookup, select the best finite lower band, then refine in
     // FP32. This also covers a constant row whose variance is exactly zero.
     Tensor seed;
-    for (int e = -114;; e = std::min(136, e + 28)) {
-      const auto band = prefix + ".band" + std::to_string(e);
-      const int first = std::min(126, e);
-      auto estimate = mhcAlu(band, variance, variance, "max", true,
-          std::max(std::ldexp(1.f,-14-e),std::numeric_limits<float>::denorm_min()), "f32", false,
-          {{"multiply", std::ldexp(1.f,first)}, {"multiply",std::ldexp(1.f,e-first)},
-           {"rsqrt",0.f}, {"multiply",std::ldexp(1.f,e/2)}});
-      seed = seed.shape.empty() ? estimate : mhcAlu(band + ".select", seed, estimate, "max");
-      if (std::ldexp(1.,e) >= 0x1p-14 / double(eps) || e == 136) break;
+    for (const auto &band : ftlpu::compiler::rsqrtBands(eps)) {
+      const auto label = prefix + ".band" + std::to_string(band.exponent);
+      auto estimate = planarAlu(label, variance, variance, "max", true,
+          band.minimum(), "f32", false, {{"multiply", band.scale()},
+          {"multiply", band.extraScale()}, {"rsqrt", 0.f}, {"multiply", band.correction()}});
+      seed = seed.shape.empty() ? estimate : planarAlu(label + ".select", seed, estimate, "max");
     }
-    auto scaled = mhcAlu(prefix + ".var_seed", variance, seed, "multiply");
-    auto correction = mhcAlu(prefix + ".newton", scaled, seed, "multiply", false, 0.f, "f32", false,
+    auto scaled = planarAlu(prefix + ".var_seed", variance, seed, "multiply");
+    auto correction = planarAlu(prefix + ".newton", scaled, seed, "multiply", false, 0.f, "f32", false,
                              {{"multiply", -.5f}, {"add", 1.5f}});
-    auto factor = mhcAlu(prefix + ".factor", seed, correction, "multiply");
+    auto factor = planarAlu(prefix + ".factor", seed, correction, "multiply");
     if (blocks.size()>size_t(word)) mhcDrain();
     for (I i = 0; i < I(blocks.size()); ++i) {
       const I c = i * chunk, n = blocks[i].shape[0];
       const auto part = prefix + ".part" + std::to_string(i);
-      auto normalized = mhcAlu(part + ".normalize", centered[i], factor, "multiply");
+      auto normalized = planarAlu(part + ".normalize", centered[i], factor, "multiply");
       auto matrix = transposeRectangle(part+".token_major",normalized,0,n,0,live);
       auto coefficients = range(n,c);
       auto gamma = view(gain, coefficients, {1,n});
@@ -85,12 +82,20 @@ Tensor softmaxInverse(const std::string &tile,const Tensor &total,I keys) {
   // the half-precision FTZ reciprocal lookup, then refine against the FP32 sum.
   float lutScale=1.f;
   while (double(keys)*lutScale>16384.) lutScale*=.5f;
-  auto lutInput=lutScale==1.f ? total : mhcUnary(tile+".lut_input",total,"multiply",lutScale);
-  auto seed=mhcUnary(tile+".reciprocal",lutInput,"reciprocal",0.f);
-  if (lutScale!=1.f) seed=mhcUnary(tile+".lut_scale",seed,"multiply",lutScale);
-  auto correction=mhcAlu(tile+".correction",total,seed,"multiply",false,0.f,"f32",false,
-                         {{"multiply",-1.f},{"add",2.f}});
-  return mhcAlu(tile+".inverse",seed,correction,"multiply");
+  auto lutInput=lutScale==1.f ? total : planarImmediate(tile+".lut_input",total,"multiply",lutScale);
+  auto seed=planarImmediate(tile+".reciprocal",lutInput,"reciprocal",0.f);
+  if (lutScale!=1.f) seed=planarImmediate(tile+".lut_scale",seed,"multiply",lutScale);
+  return pointwiseChain(tile+".inverse",seed,total,"multiply",false,0.f,"f32",false,
+                        {{"multiply",-1.f},{"add",2.f},{"multiply",0.f,ChainRhs::Original}});
+}
+
+// Halve the nonpositive argument before the FP16 exp lookup, then square
+// in FP32 to retain probabilities that would flush to zero at the LUT.
+Tensor softmaxExponential(const std::string &halfName,const std::string &expName,
+                          const Tensor &scores,const Tensor &maximum) {
+  auto half=planarAlu(halfName,scores,maximum,"subtract",false,0.f,"f32",false,
+                      {{"multiply",.5f},{"exp",0.f}});
+  return planarAlu(expName,half,half,"multiply");
 }
 
 // For a few query rows, assign a key block to each VXM lane. The time
@@ -103,7 +108,7 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
     auto tag=name+".g"+std::to_string(start);
     auto raw=join(view(scores,range(count*length,row*keys+start),{count,length}),tag+".rows",true);
     auto x=transposeRectangle(tag+".keys",raw,0,count,0,length);
-    if (scale!=1.f) x=mhcUnary(tag+".scale",x,"multiply",scale);
+    if (scale!=1.f) x=planarImmediate(tag+".scale",x,"multiply",scale);
     groups.push_back(x);
     auto m=flashTimeOp(tag+".max",x,"multiply","f32",nullptr,1.f,"max");
     maxima.push_back(transposeRectangle(tag+".partial_max",m,0,1,0,count));
@@ -121,21 +126,19 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
     auto tag=name+".group"+std::to_string(i);
     auto x=groups[i];
     auto high=broadcast(tag+".high",maximum,x.shape[1]);
-    auto half=mhcAlu(tag+".half",x,high,"subtract",false,0.f,"f32",false,
-                     {{"multiply",.5f},{"exp",0.f}});
-    auto e=mhcAlu(tag+".exp",half,half,"multiply");
+    auto e=softmaxExponential(tag+".half",tag+".exp",x,high);
     exps.push_back(e);
-    auto sum=mhcAlu(tag+".sum",e,e,"multiply",true,1.f,"f32",true);
+    auto sum=planarAlu(tag+".sum",e,e,"multiply",true,1.f,"f32",true);
     sums.push_back(transposeRectangle(tag+".partial_sum",sum,0,1,0,x.shape[1]));
   }
   auto packedSums=join(concat(sums),name+".sums",true);
-  auto total=mhcAlu(name+".total",packedSums,packedSums,"multiply",true,1.f,"f32",true);
+  auto total=planarAlu(name+".total",packedSums,packedSums,"multiply",true,1.f,"f32",true);
   auto inverse=softmaxInverse(name,total,keys);
   for (size_t i=0;i<exps.size();++i) {
     auto tag=name+".output"+std::to_string(i);
     auto e=exps[i];
     auto inv=broadcast(tag+".inverse",inverse,e.shape[1]);
-    auto p=mhcAlu(tag+".prob",e,inv,"multiply");
+    auto p=planarAlu(tag+".prob",e,inv,"multiply");
     auto native=transposeRectangle(tag+".rows",p,0,p.shape[0],0,p.shape[1]);
     native.shape={1,native.size()};
     outputs.push_back(native);
@@ -146,6 +149,17 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
 // Keep the token-major score pages. Replay their transpose for the global
 // max, global denominator and final probabilities so a ragged query tile
 // does not hold a word of scratch for every key throughout the reduction.
+// Materialize probabilities for either a logical FP32 result or a BF16
+// PV operand. Score residency only changes how the exponential is supplied.
+Tensor finishSoftmaxPage(const std::string &name,const Tensor &exponential,const Tensor &inverse,
+                         I live,std::vector<Tensor> *probabilityWords) {
+  auto p=planarAlu(name,exponential,inverse,"multiply",false,0.f,probabilityWords?"bf16":"f32");
+  if (!probabilityWords) return transposeRectangle(name+".token_major",p,0,p.shape[0],0,live);
+  auto packed=paddedWordTranspose(name+".token_major",p,true);
+  probabilityWords->push_back(packed);
+  return sliceColumns(packed,0,p.shape[0]);
+}
+
 Tensor streamedScoreSoftmax(const std::string &tile,const Tensor &scores,I first,I live,I chunk,
                             float scale,std::vector<Tensor> *probabilityWords) {
   const I keys=scores.shape[1];
@@ -159,42 +173,36 @@ Tensor streamedScoreSoftmax(const std::string &tile,const Tensor &scores,I first
   }
   auto read=[&](size_t i,const std::string &tag) {
     auto b=transposeRectangle(tag,pages[i],0,live,0,pages[i].shape[1]);
-    return scale==1.f ? b : mhcUnary(tag+".scale",b,"multiply",scale);
+    return scale==1.f ? b : planarImmediate(tag+".scale",b,"multiply",scale);
   };
   Tensor maximum,total;
   for (size_t i=0; i<pages.size(); ++i) {
     auto tag=tile+".max"+std::to_string(i);
     auto m=flashTimeOp(tag,read(i,tag+".read"),"multiply","f32",nullptr,1.f,"max");
-    maximum=i ? mhcAlu(tag+".fold",maximum,m,"max") : m;
+    maximum=i ? planarAlu(tag+".fold",maximum,m,"max") : m;
     mhcDrain();
   }
   auto exponential=[&](size_t i,const std::string &tag) {
-    auto half=mhcAlu(tag+".half",read(i,tag+".read"),maximum,"subtract",false,0.f,"f32",false,
-                     {{"multiply",.5f},{"exp",0.f}});
-    return mhcAlu(tag+".exp",half,half,"multiply");
+    return softmaxExponential(tag+".half",tag+".exp",read(i,tag+".read"),maximum);
   };
   for (size_t i=0; i<pages.size(); ++i) {
     auto tag=tile+".sum"+std::to_string(i);
     auto e=exponential(i,tag);
-    auto sum=mhcAlu(tag+".reduce",e,e,"multiply",true,1.f,"f32",true);
-    total=i ? mhcAlu(tag+".fold",total,sum,"add") : sum;
+    auto sum=planarAlu(tag+".reduce",e,e,"multiply",true,1.f,"f32",true);
+    total=i ? planarAlu(tag+".fold",total,sum,"add") : sum;
     mhcDrain();
   }
   auto inv=softmaxInverse(tile,total,keys);
   for (size_t i=0; i<pages.size(); ++i) {
     auto tag=tile+".prob"+std::to_string(i);
-    auto p=mhcAlu(tag,exponential(i,tag),inv,"multiply",false,0.f,probabilityWords?"bf16":"f32");
-    if (probabilityWords) {
-      auto packed=paddedWordTranspose(tag+".token_major",p,true);
-      probabilityWords->push_back(packed);
-      columns.push_back(sliceColumns(packed,0,p.shape[0]));
-    } else columns.push_back(transposeRectangle(tag+".token_major",p,0,p.shape[0],0,live));
+    columns.push_back(finishSoftmaxPage(tag,exponential(i,tag),inv,live,probabilityWords));
   }
   return concat(columns,1);
 }
 
 Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, float scale,
-                             std::vector<Tensor> *bf16ProbabilityWords=nullptr) {
+                             std::vector<Tensor> *bf16ProbabilityWords=nullptr,
+                             const std::vector<Tensor> *keyMajorTiles=nullptr) {
   const I word=target.memory().bytes_per_word, queries=scores.shape[0], keys=scores.shape[1];
   const I chunk=std::min(word,target.memory().words_per_bank);
   const auto &mem=target.memory();
@@ -224,32 +232,24 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
     std::vector<Tensor> blocks, maxima, exponentials, sums, columns;
     for (I k=0; k<keys; k+=chunk) {
       auto key=tile+".k"+std::to_string(k);
-      auto b=transposeRectangle(key,scores,first,live,k,std::min(chunk,keys-k));
-      if (scale!=1.f) b=mhcUnary(key+".scale",b,"multiply",scale);
+      auto b=keyMajorTiles ? keyMajorTiles->at(k/chunk)
+                           : transposeRectangle(key,scores,first,live,k,std::min(chunk,keys-k));
+      if (scale!=1.f) b=planarImmediate(key+".scale",b,"multiply",scale);
       blocks.push_back(b);
       maxima.push_back(flashTimeOp(key+".max",b,"multiply","f32",nullptr,1.f,"max"));
     }
     auto maximum=mhcSum(tile+".max",maxima,"max");
     for (I i=0; i<I(blocks.size()); ++i) {
       const auto key=tile+".block"+std::to_string(i);
-      // The existing exp LUT flushes FP16 subnormal results. Halving the
-      // nonpositive argument and squaring in FP32 preserves small probabilities.
-      auto half=mhcAlu(key+".half_exp",blocks[i],maximum,"subtract",false,0.f,"f32",false,
-                       {{"multiply",.5f},{"exp",0.f}});
-      auto e=mhcAlu(key+".exp",half,half,"multiply");
+      auto e=softmaxExponential(key+".half_exp",key+".exp",blocks[i],maximum);
       exponentials.push_back(e);
-      sums.push_back(mhcAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true));
+      sums.push_back(planarAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true));
     }
     auto total=mhcSum(tile+".sum",sums);
     auto inv=softmaxInverse(tile,total,keys);
     for (I i=0; i<I(blocks.size()); ++i) {
       auto key=tile+".prob"+std::to_string(i);
-      auto p=mhcAlu(key,exponentials[i],inv,"multiply",false,0.f,bf16ProbabilityWords?"bf16":"f32");
-      if (bf16ProbabilityWords) {
-        auto packed=paddedWordTranspose(key+".token_major",p,true);
-        bf16ProbabilityWords->push_back(packed);
-        columns.push_back(sliceColumns(packed,0,p.shape[0]));
-      } else columns.push_back(transposeRectangle(key+".token_major",p,0,p.shape[0],0,live));
+      columns.push_back(finishSoftmaxPage(key,exponentials[i],inv,live,bf16ProbabilityWords));
     }
     result.push_back(concat(columns,1));
   }

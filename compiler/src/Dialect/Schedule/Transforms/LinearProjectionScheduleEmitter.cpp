@@ -1,6 +1,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 
 #include "AttentionEmitterUtils.hpp"
+#include "CommonBarrierSchedule.hpp"
 #include "ProjectionGemmSchedule.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
@@ -264,9 +265,13 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const bool consumerOverlap=vectorOverlap && consumerAttr && consumerAttr.getValue();
     const auto pageFlag=op.getConfig().getAs<mlir::BoolAttr>("activation_page_overlap");
     const bool pageActivation=pageFlag && pageFlag.getValue();
-    const int64_t resultStream = pageActivation ? 10 : vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
+    // A concurrent FP32 page sum uses both VXM input groups. Move the
+    // MXM activation and result ports while preserving block-W8 IW width.
+    const auto sumFlag=op.getConfig().getAs<mlir::BoolAttr>("paired_sum_overlap");
+    const bool independentPorts=pageActivation || (sumFlag && sumFlag.getValue());
+    const int64_t resultStream = independentPorts ? 10 : vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
     const auto activationStreamFor = [&](int64_t hemisphere) {
-        return pageActivation ? 10 : consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
+        return independentPorts ? 10 : consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
     };
     const bool narrowPageLoad=pageActivation && target.throughput().mxm_prefill_weight_streams
         < target.throughput().mxm_int8_load_streams_per_cycle;
@@ -620,10 +625,31 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         const int64_t unitsPerSide = target.throughput().mxms_per_hemisphere;
         if (blockScales && weightType.getElementType().isInteger(8)) {
             const auto home=op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home");
-            if (!home || slices(home).size()!=2 || replicated || tokenPartition || nativeInputs ||
+            if (!home || slices(home).size()!=2 || replicated || tokenPartition ||
                 solveOverlap || vectorOverlap)
                 return op.emitOpError("block W8 projection requires a two-plane scale home and ordinary planar operands");
             const auto planes=slices(home);
+            const auto stripeCountAttr=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_stripes");
+            const auto stripeIndexAttr=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_index");
+            const int64_t stripeCount=stripeCountAttr?stripeCountAttr.getInt():1;
+            const int64_t stripeIndex=stripeIndexAttr?stripeIndexAttr.getInt():0;
+            if (stripeCount<1 || stripeIndex<0 || stripeIndex>=stripeCount ||
+                stripeCount>accumulatorRows/m || (stripeCount>1 &&
+                (!pingPong || outputGroups!=unitsPerSide || stagingEnd || !fp32Partial)))
+                return op.emitOpError("incompatible resident WS token stripes");
+            const auto burstRows=stripeCount*m;
+            const auto previousRows=op.getConfig().getAs<mlir::IntegerAttr>("previous_resident_rows");
+            const auto wsPhase=op.getConfig().getAs<mlir::IntegerAttr>("resident_ws_phase");
+            const bool yieldFinal=op.getConfig().contains("yield_before_final_compute");
+            const int64_t resultBytes=fp32Partial?4:2;
+            const auto resultStripe=resultPlacement.getAs<mlir::IntegerAttr>("bank_tile_rows");
+            const bool splitResultBanks=resultStripe && resultStripe.getInt()!=0;
+            // During a paired VXM sum its two reverse operand groups occupy
+            // SR 0..7 and 16..23. Two FP32 MXM writers fit exactly in 8..15.
+            const auto writeStream=splitResultBanks && sumFlag && sumFlag.getValue() ? 8 : resultStream;
+            if (splitResultBanks && (resultStripe.getInt()!=m || unitsPerSide!=2 ||
+                writeStream+unitsPerSide*resultBytes>target.streams().streams_per_direction))
+                return op.emitOpError("striped W8 result requires one row tile per bank and distinct MXM result streams");
             const auto liveColumns=op.getConfig().getAs<mlir::IntegerAttr>("graph_live_output_columns");
             if (liveColumns && (liveColumns.getInt()<=0 || liveColumns.getInt()>n))
                 return op.emitOpError("invalid live column count for a cropped projection page");
@@ -632,13 +658,34 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             const int64_t scaleBase=home.getAs<mlir::IntegerAttr>("base_row").getInt();
             const int64_t scaleBank=home.getAs<mlir::IntegerAttr>("bank").getInt();
             // Scale and weight use the existing IW ingress, in successive slots.
-            const int64_t scaleStream=std::min<int64_t>(weightStreamBase,target.streams().streams_per_direction-2);
-            const int64_t readLead=std::max({maxWeightLatency,weightReadLatency(planes[0]),
+            // The paired sum drains FP32 on forward 6..9 and 14..17. MXM
+            // activation uses 10..11; two column IW streams and the scale
+            // can time-share 12..13 without delaying the independent VXM sum.
+            const bool pairedColumnIngress=sumFlag && sumFlag.getValue() && columnLoad &&
+                unitsPerSide<=2 && target.streams().streams_per_direction>=24;
+            const auto iwPortBase=pairedColumnIngress?activationStreamFor(0)+2:weightStreamBase;
+            const int64_t scaleStream=std::min<int64_t>(iwPortBase,target.streams().streams_per_direction-2);
+            int64_t readLead=std::max({maxWeightLatency,weightReadLatency(planes[0]),
                 weightReadLatency(planes[1]),int64_t(target.streams().system_register_columns+2)});
+            if(previousRows || yieldFinal)
+                for(int64_t slice=0;slice<target.memory().slices_per_hemisphere;++slice)
+                    readLead=std::max(readLead,weightReadLatency(slice));
             int64_t cursor=stagingEnd+readLead, lastWrite=cursor;
             const bool independentIngress=llvm::none_of(inputSlices,[&](auto slice){
                 return llvm::is_contained(weightSlices,slice) || llvm::is_contained(planes,slice);
             });
+            const bool independentEgress=llvm::none_of(resultSlices,[&](auto slice){
+                return llvm::is_contained(weightSlices,slice) || llvm::is_contained(planes,slice);
+            });
+            const auto lastActivationStream=std::max(activationStreamFor(0),
+                activationStreamFor(target.memory().hemispheres-1))+1;
+            // A single K tile finishes each output group. Install the following
+            // group in the other WS bank while the MXMs consume this group's
+            // activations. Scale and IW occupy the upper forward streams.
+            const bool overlapColumnGroups=pingPong && reductionBlocks==1 &&
+                outputGroups>unitsPerSide && independentIngress && independentEgress &&
+                lastActivationStream<scaleStream;
+            int64_t nextComputeFloor=previousRows?readLead+previousRows.getInt():0;
             for (int64_t first=0; first<outputGroups; first+=unitsPerSide) {
                 const int64_t count=std::min(unitsPerSide,outputGroups-first);
                 // Each vector IW takes one column. Visit a whole physical
@@ -647,12 +694,26 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 // phase, using the existing packed weight image.
                 const bool parallelIw=columnLoad && count>1 && count<=stripes &&
                     count<=target.throughput().mxm_prefill_weight_streams &&
-                    weightStreamBase+count<=target.streams().streams_per_direction;
+                    iwPortBase+count<=target.streams().streams_per_direction;
                 const auto loadSpan=parallelIw?count+loadIssues:count*(loadIssues+1);
                 for (int64_t kTile=0; kTile<reductionBlocks; ++kTile) {
                     const bool final=kTile+1==reductionBlocks;
                     const auto lead=loadSpan-loadIssues+loadLead;
-                    const auto compute=cursor+lead;
+                    auto waveCompute=std::max(cursor+lead,nextComputeFloor);
+                    if(final && yieldFinal) {
+                        // All nonterminal partials and the final WS tile are
+                        // resident here. Stop every ICU on this stable boundary.
+                        const auto stop=waveCompute+commonBarrierDrainCycles(target);
+                        if(stripeIndex==0) {
+                            mlir::OperationState marker(op.getLoc(),TimelineOp::getOperationName());
+                            marker.addAttributes({rewriter.getNamedAttr("name",rewriter.getStringAttr("resident_ws.page_stop")),
+                                rewriter.getNamedAttr("start",rewriter.getI64IntegerAttr(waveCompute)),
+                                rewriter.getNamedAttr("end",rewriter.getI64IntegerAttr(stop))});
+                            rewriter.create(marker);
+                        }
+                        waveCompute=stop+readLead;
+                    }
+                    const auto compute=waveCompute+stripeIndex*m;
                     for (int64_t side=0; side<target.memory().hemispheres; ++side) {
                         const auto base=side*target.memory().slices_per_hemisphere;
                         const auto activation=activationStreamFor(side);
@@ -665,72 +726,106 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             const auto group=first+local;
                             const auto load=cursor+local*(parallelIw?1:loadIssues+1);
                             const auto iwStart=parallelIw?cursor+count:load+1;
-                            const auto weightPort=weightStreamBase+(parallelIw?local:0);
-                            for(int byte=0;byte<2;++byte) {
-                                emitMem(rewriter,op.getLoc(),load-weightReadLatency(planes[byte]),
-                                    base+planes[byte],"read",scaleBase+(group*2+side)*reductionBlocks+kTile,
-                                    scaleStream+byte,1,1,0,"sram",-1,scaleBank);
-                                op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
-                            }
-                            emitMxmDequant(rewriter,op.getLoc(),load,unit,1.f);
-                            op->getPrevNode()->setAttr("scale_load_stream",rewriter.getI64IntegerAttr(scaleStream));
-                            const auto buffer=kTile%target.throughput().mxm_weight_buffers;
-                            for(int64_t phase=0;phase<stripes;++phase) {
-                                const auto s=parallelIw?(phase+local)%stripes:phase;
-                                const auto offset=parallelIw?phase*rowsPerLoad:(columnLoad?s:0);
-                                emitMem3D(rewriter,op.getLoc(),iwStart+offset-weightReadLatency(weightSlices[s]),
-                                    base+weightSlices[s],"read",weightBase+(group*reductionBlocks+kTile)*rowsPerLoad
-                                        +(columnLoad?rowsPerLoad-1:0),weightPort+(columnLoad?0:s),
-                                    rowsPerLoad,columnLoad&&!parallelIw?stripes:1,columnLoad?-1:1,"sram",weightBinding,
-                                    1,1,0,1,1,0,weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt(),weightPage);
-                                if (parallelIw) {
-                                    MxmDomain3D iw;
-                                    iw.repeat_count=rowsPerLoad;
-                                    iw.repeat_weight_column_stride=stripes;
-                                    const auto lanes=target.throughput().lanes_per_tile;
-                                    emitMxm3D(rewriter,op.getLoc(),iwStart+offset,unit,"iw",buffer,s/lanes,0,0,0,1,
-                                        "sram",true,"vector",s%lanes,dataFormat,weightInputMode,{},iw,weightPort);
+                            const auto weightPort=iwPortBase+(parallelIw?local:0);
+                            const auto buffer=(overlapColumnGroups ? first/unitsPerSide : kTile+(wsPhase?wsPhase.getInt():0))
+                                % target.throughput().mxm_weight_buffers;
+                            if (stripeIndex==0) {
+                                for(int byte=0;byte<2;++byte) {
+                                    emitMem(rewriter,op.getLoc(),load-weightReadLatency(planes[byte]),
+                                        base+planes[byte],"read",scaleBase+(group*2+side)*reductionBlocks+kTile,
+                                        scaleStream+byte,1,1,0,"sram",-1,scaleBank);
+                                    op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
                                 }
-                            }
-                            emitMxmDequant(rewriter,op.getLoc(),iwStart,unit,1.f,loadIssues);
-                            op->getPrevNode()->setAttr("use_scale_register",rewriter.getUnitAttr());
-                            if (!parallelIw) {
-                                MxmDomain3D iw;
-                                iw.repeat_count=loadIssues;
-                                iw.repeat_weight_column_stride=columnLoad?1:-1;
-                                emitMxm3D(rewriter,op.getLoc(),iwStart,unit,"iw",buffer,columnLoad?0:loadIssues-1,0,0,
-                                    0,1,"sram",true,columnLoad?"vector":"block",0,dataFormat,weightInputMode,{},iw,weightPort);
+                                emitMxmDequant(rewriter,op.getLoc(),load,unit,1.f);
+                                op->getPrevNode()->setAttr("scale_load_stream",rewriter.getI64IntegerAttr(scaleStream));
+                                for(int64_t phase=0;phase<stripes;++phase) {
+                                    const auto s=parallelIw?(phase+local)%stripes:phase;
+                                    const auto offset=parallelIw?phase*rowsPerLoad:(columnLoad?s:0);
+                                    emitMem3D(rewriter,op.getLoc(),iwStart+offset-weightReadLatency(weightSlices[s]),
+                                        base+weightSlices[s],"read",weightBase+(group*reductionBlocks+kTile)*rowsPerLoad
+                                            +(columnLoad?rowsPerLoad-1:0),weightPort+(columnLoad?0:s),
+                                        rowsPerLoad,columnLoad&&!parallelIw?stripes:1,columnLoad?-1:1,"sram",weightBinding,
+                                        1,1,0,1,1,0,weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt(),weightPage);
+                                    if (parallelIw) {
+                                        MxmDomain3D iw;
+                                        iw.repeat_count=rowsPerLoad;
+                                        iw.repeat_weight_column_stride=stripes;
+                                        const auto lanes=target.throughput().lanes_per_tile;
+                                        emitMxm3D(rewriter,op.getLoc(),iwStart+offset,unit,"iw",buffer,s/lanes,0,0,0,1,
+                                            "sram",true,"vector",s%lanes,dataFormat,weightInputMode,{},iw,weightPort);
+                                    }
+                                }
+                                emitMxmDequant(rewriter,op.getLoc(),iwStart,unit,1.f,loadIssues);
+                                op->getPrevNode()->setAttr("use_scale_register",rewriter.getUnitAttr());
+                                if (!parallelIw) {
+                                    MxmDomain3D iw;
+                                    iw.repeat_count=loadIssues;
+                                    iw.repeat_weight_column_stride=columnLoad?1:-1;
+                                    emitMxm3D(rewriter,op.getLoc(),iwStart,unit,"iw",buffer,columnLoad?0:loadIssues-1,0,0,
+                                        0,1,"sram",true,columnLoad?"vector":"block",0,dataFormat,weightInputMode,{},iw,weightPort);
+                                }
                             }
                             MxmDomain3D rows;
                             rows.repeat_count=m;
-                            emitMxm3D(rewriter,op.getLoc(),compute+(final?local*m:0),unit,"compute",buffer,0,
-                                activation,resultStream,accumulatorAddress,1,final?"stream":"sram",final,
+                            // A striped result gives each co-located MXM its own bank
+                            // and reverse SRs. Both then consume the same activation wave.
+                            const auto outputStream=writeStream+(splitResultBanks?local*resultBytes:0);
+                            emitMxm3D(rewriter,op.getLoc(),compute+(final && !splitResultBanks?local*m:0),unit,"compute",buffer,0,
+                                activation,outputStream,accumulatorAddress-stripeIndex*m,1,final?"stream":"sram",final,
                                 "block",0,dataFormat,{},fp32Partial?"fp32":dataFormat,rows);
                         }
+                        const auto activationHome=nativeInputs?nativeWordsFor(side)[kTile]:inputPlacement;
+                        const auto activationPlanes=slices(activationHome);
+                        const auto activationRow=nativeInputs?activationHome.getAs<mlir::IntegerAttr>("base_row").getInt():
+                            inputBase+kTile*m;
+                        const auto rowStride=activationHome.getAs<mlir::IntegerAttr>("logical_row_stride");
                         for(int byte=0;byte<2;++byte) {
-                            const auto slice=inputSlices[byte];
+                            const auto slice=activationPlanes[byte];
                             auto d=target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,
                                 target::StreamDirection::East,slice);
                             if(!d)return mlir::failure();
-                            emitMem3D(rewriter,op.getLoc(),compute-*d,base+slice,"read",inputBase+kTile*m,
-                                activation+byte,m,1,1,"sram",inputBinding,final?sideCount:1,m,0,1,1,0,
-                                inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
+                            emitMem3D(rewriter,op.getLoc(),compute-*d,base+slice,"read",activationRow,
+                                activation+byte,m,1,rowStride?rowStride.getInt():1,"sram",nativeInputs?-1:inputBinding,
+                                final && !splitResultBanks?sideCount:1,m,0,1,1,0,
+                                activationHome.getAs<mlir::IntegerAttr>("bank").getInt());
                         }
-                        if(final)for(int byte=0;byte<(fp32Partial?4:2);++byte) {
+                        if(final)for(int byte=0;byte<resultBytes;++byte) {
                             const auto slice=resultSlices[byte];
                             auto d=target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,
                                 target::StreamDirection::West,slice);
                             if(!d)return mlir::failure();
                             const auto write=compute+target.mxm_first_result_latency()+*d;
-                            emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+first*m,
-                                target.streams().streams_per_direction+resultStream+byte,sideCount*m,1,1,"sram",-1,resultBank);
-                            lastWrite=std::max(lastWrite,write+sideCount*m);
+                            const auto runs=splitResultBanks?sideCount:1;
+                            const auto length=splitResultBanks?m:sideCount*m;
+                            for (int64_t local=0;local<runs;++local) {
+                                const auto group=first+local;
+                                const auto bank=splitResultBanks?(resultBank^(group%2)):resultBank;
+                                emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+group*m,
+                                    target.streams().streams_per_direction+writeStream+local*resultBytes+byte,
+                                    length,1,1,"sram",-1,bank);
+                            }
+                            lastWrite=std::max(lastWrite,write+length);
                         }
                     }
-                    if (!final && pingPong && independentIngress)
-                        cursor+=std::max({loadSpan,m,accumulatorLatency,(lead+m+1)/2});
+                    if (stripeCount>1 && !final) {
+                        const auto firstCompute=compute-stripeIndex*m;
+                        // Once the prior tile's final token enters Compute,
+                        // its WS bank can receive the next wave. Start IW as
+                        // soon as the other bank takes over, including K=1.
+                        cursor=std::max(cursor+loadSpan,firstCompute);
+                        nextComputeFloor=firstCompute+std::max(burstRows,accumulatorLatency);
+                    } else if (overlapColumnGroups) {
+                        // The current group has finished IW when Compute starts.
+                        // Give its result writeback and any shared activation
+                        // queues time to drain before issuing the next Compute.
+                        // A third IW consequently cannot overwrite a live bank.
+                        cursor=compute;
+                        nextComputeFloor=std::max(lastWrite,compute+accumulatorLatency)+readLead;
+                    } else if (!final && pingPong && independentIngress)
+                        cursor+=std::max({loadSpan,burstRows,accumulatorLatency,(lead+burstRows+1)/2});
                     else
-                        cursor=std::max({lastWrite,compute+accumulatorLatency,compute+(final?count:1)*m})+readLead;
+                        cursor=std::max({lastWrite,compute+accumulatorLatency,
+                            compute+(final && !splitResultBanks?count:1)*m})+readLead;
                 }
             }
             mlir::OperationState timeline(op.getLoc(),TimelineOp::getOperationName());

@@ -319,14 +319,9 @@ public:
             schedule::AttentionTaskGraph graph;
             graph.core = core;
             if (!graph.getMemoryPlan()) {
-                auto memoryPlan = schedule::planAttentionCoreMemory(
-                    rewriter, graph.config(), target);
-                if (mlir::failed(memoryPlan)) {
-                    core.emitError("cannot allocate native dense attention core storage");
-                    signalPassFailure();
-                    return;
-                }
-                core->setAttr("memory_plan", *memoryPlan);
+                core.emitError("attention core requires storage bound by Plan -> Tensor");
+                signalPassFailure();
+                return;
             }
             auto stages = schedule::planAttentionStages(
                 {graph.getSeqLen(), graph.getHidden(), graph.getQueryHeads(),

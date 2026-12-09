@@ -1,6 +1,7 @@
 #include "FfnStageEmitter.hpp"
 
 #include "FfnEmitterUtils.hpp"
+#include "SiluMultiplyChain.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include <algorithm>
 #include <array>
@@ -400,20 +401,9 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
             }
         }
         const auto type = ffn.getResult().getType();
-        mlir::Value value = gateValue;
-        const char* operations[] = {"negate", "exp", "add", "reciprocal",
-                                   "multiply", "multiply", "pass", "pass"};
-        for (int64_t stage = 0; stage < 8; ++stage) {
-            const auto rhs = stage == 0 ? "stream_bf16"
-                : stage == 4 ? "original" : stage == 5 ? "auxiliary" : "immediate";
-            value = create_vxm(rewriter, ffn.getLoc(), value, upValue, type,
-                inputCycle - 1, stage, operations[stage],
-                stage == 0 ? "stream_bf16" : "previous", stage == 0 ? 32 : 0, 0,
-                rhs, stage == 0 ? 34 : 0, stage == 2 ? 1 : 0,
-                stage == 7 ? lpu_16bit_data_format(llvm::cast<mlir::RankedTensorType>(type).getElementType()) : "fp32",
-                stage == 7 ? 6 : -1, rows, 1, "east", "west", -1,
-                false, false, true, false, 8).getResult();
-        }
+        const auto format=lpu_16bit_data_format(llvm::cast<mlir::RankedTensorType>(type).getElementType());
+        auto value=emitRetainedSiluMultiply(rewriter,ffn.getLoc(),target,type,gateValue,upValue,
+            inputCycle-1,rows,1,32,6,format,std::nullopt,"pass").getResult();
         for (const auto* completed : {&east, &*west})
             result.hidden = emitFfnSwishResultTile(rewriter, ffn, target,
                 context.hidden_slices, value, inputCycle, completed->m_tile,
@@ -508,9 +498,6 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
     for (int64_t hemisphere = 0; hemisphere < 2; ++hemisphere) {
         const auto hemi = context.hemisphereName(hemisphere);
         const int64_t stream = 8 + hemisphere * 8;
-        const auto column = [&](int64_t stage) {
-            return hemisphere == 0 ? stage : columns - 1 - stage;
-        };
         // Finish every M tile in a group before reclaiming its rows.
         for (int64_t group = 0; group * pairsPerGroup < timeline.pair_count;
              ++group) {
@@ -587,26 +574,10 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                         setFfnLoopDomain3D(upRead, rewriter, sourceDomain);
                         upValue = upRead.getOutput();
                     }
-                    auto value = create_vxm(rewriter, ffn.getLoc(), gateValue, upValue,
-                        ffn.getResult().getType(), inputCycle - 1, column(0),
-                        "negate", "stream_bf16", 32 + stream, 0,
-                        "immediate", 0, 0, "fp32", -1, samples, 1, hemi, hemi).getResult();
-                    const char* operations[] = {"exp", "add", "reciprocal", "multiply", "multiply"};
-                    for (int64_t stage = 1; stage <= 5; ++stage) {
-                        const bool multiply = stage >= 4;
-                        value = create_vxm(rewriter, ffn.getLoc(), value, upValue,
-                            ffn.getResult().getType(), inputCycle - 1, column(stage),
-                            operations[stage - 1], "alu", column(stage - 1), 0,
-                            multiply ? "stream_bf16" : "immediate",
-                            multiply ? 32 + stream + (stage == 4 ? 4 : 2) : 0,
-                            stage == 2 ? 1 : 0,
-                            stage == 5 ? lpu_16bit_data_format(
-                                llvm::cast<mlir::RankedTensorType>(
-                                    ffn.getResult().getType()).getElementType())
-                                : "fp32",
-                            stage == 5 ? hemisphere * 8 + 6 : -1,
-                            samples, 1, hemi, hemi).getResult();
-                    }
+                    const auto type=ffn.getResult().getType();
+                    const auto format=lpu_16bit_data_format(llvm::cast<mlir::RankedTensorType>(type).getElementType());
+                    auto value=emitReplayedSiluMultiply(rewriter,ffn.getLoc(),target,type,
+                        gateValue,upValue,upValue,inputCycle-1,samples,hemisphere,32+stream,format);
                     FfnLoopDomain3D outputDomain;
                     outputDomain.group_count = count;
                     outputDomain.group_interval = rows;

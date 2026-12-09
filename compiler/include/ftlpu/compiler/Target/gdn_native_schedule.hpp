@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/compiler/Target/vector32_triangular_schedule.hpp"
+#include "ftlpu/sxm/fifo_timing.hpp"
 #include <string>
 #include <tuple>
 #include <optional>
@@ -37,6 +38,26 @@ class GdnNativeLowering {
             p_.mem.push_back({side,pair+byte,write?time+hop:time-hop,write
                 ?MemAddressDomain::Write(loop,a,StreamId::East(side*8+byte))
                 :MemAddressDomain::Read(loop,a,StreamId::West(side*16+(rhs?2:0)+byte))});
+        }
+    }
+    // A FIFO transpose accepts 32 BF16 words on one stream pair. Repeating
+    // an input row 32 times broadcasts each of its columns in the output.
+    static constexpr std::size_t fifoEdge=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
+    void fifoTile() {
+        for (std::size_t side=0;side<2;++side)
+            p_.sxm.push_back({side,t_,1,32,SxmInstruction::Transpose({{16},{17}},{{32},{33}})});
+    }
+    void fifoWords(bool write,std::size_t pair,std::size_t address,std::size_t count,
+                   std::size_t beat,std::int64_t stride) {
+        if (!count) return;
+        const AffineLoopDomain loop{0,{count,1,1},{1,1,1}};
+        const auto rows=MemAddressPattern::Affine(address,{stride,0,0});
+        for (std::size_t side=0;side<2;++side) for (std::size_t b=0;b<2;++b) {
+            const auto hop=fifoEdge-(pair+b)/hw::kMemSlicesPerGroup;
+            const auto cycle=write?t_+sxm_fifo::output_offset+hop+beat:t_-hop+beat;
+            p_.mem.push_back({side,pair+b,cycle,write
+                ? MemAddressDomain::Write(loop,rows,StreamId::West(b))
+                : MemAddressDomain::Read(loop,rows,StreamId::East(16+b))});
         }
     }
     void vxm(std::size_t queue,std::size_t time,VxmLaneAluInstruction i) {
@@ -92,33 +113,14 @@ public:
         }
         finish("constants.ones_zero");
         begin();
-        const auto edge=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
-        for(std::size_t lane=0;lane<32;++lane){
-            for(std::size_t side=0;side<2;++side){
-                auto trans=SxmInstruction::Transpose({},{});
-                for(std::size_t s=16;s<32;++s){trans.src_streams.push_back({s});trans.dst_streams.push_back({s});}
-                // The physical permute encoding has no zero-fill selector.
-                // Transpose one all-one row and seven all-zero rows, then
-                // select their real lanes to construct a one-hot vector.
-                SxmInstruction::PermuteMap map;map.fill(1);map[lane]=0;
-                auto perm=SxmInstruction::Permute({}, {},map);
-                for(std::size_t s=16;s<32;++s)perm.src_streams.push_back({s});
-                for(std::size_t s=32;s<48;++s)perm.dst_streams.push_back({s});
-                perm.output_row=SxmInstruction::kConsumeOutputRowBase;
-                p_.sxm.push_back({side,t_,1,1,trans});p_.sxm.push_back({side,t_+5,1,1,perm});
-                for(std::size_t byte=0;byte<2;++byte){
-                    AffineLoopDomain loop{0,{1,1,1},{1,1,1}};
-                    const auto group=(6+byte)/hw::kMemSlicesPerGroup;
-                    for(std::size_t row=0;row<8;++row){
-                        const auto pair=row?26+2*row:6;
-                        p_.mem.push_back({side,pair+byte,t_-edge+(pair+byte)/hw::kMemSlicesPerGroup,
-                            MemAddressDomain::Read(loop,MemAddressPattern::Affine(0,{0,0,0}),StreamId::East(16+2*row+byte))});
-                    }
-                    p_.mem.push_back({side,6+byte,t_+5+edge-group,
-                        MemAddressDomain::Write(loop,MemAddressPattern::Affine(1+lane,{0,0,0}),StreamId::West(byte))});
-                }
-            }
-            t_+=use_mxm_?2*edge+8:64;
+        for (std::size_t lane=0;lane<32;++lane) {
+            fifoTile();
+            fifoWords(false,26,32,lane,0,0);
+            fifoWords(false,6,0,1,lane,0);
+            fifoWords(false,26,32,31-lane,lane+1,0);
+            // All 32 outputs contain the same basis vector. Store it once.
+            fifoWords(true,6,1+lane,1,0,0);
+            t_+=sxm_fifo::execution_cycles+2*fifoEdge;
         }
         finish("constants.diagonal");
     }
@@ -158,33 +160,18 @@ public:
         finish(name);
     }
     void expand(const std::string& name,GdnTensor a,std::size_t dest) {
-        // Split columns into epochs so transpose/permute iMEM stays bounded.
-        const auto edge=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
-        for(std::size_t first=0;first<a.cols;first+=16) {
+        const auto words=a.rows*a.words();
+        constexpr std::size_t tilesPerEpoch=32;
+        for (std::size_t first=0;first<words;first+=tilesPerEpoch) {
             begin();
-            for(std::size_t c=first;c<std::min(a.cols,first+16);++c) {
-                for(std::size_t side=0;side<2;++side) {
-                    auto trans=SxmInstruction::Transpose({{16},{17}},{});
-                    trans.input_row=SxmInstruction::kBroadcastInputRows;
-                    for(std::size_t s=16;s<32;++s)trans.dst_streams.push_back({s});
-                    SxmInstruction::PermuteMap map{};
-                    for(std::size_t lane=0;lane<32;++lane)map[lane]=(c%32/8)*8+lane%8;
-                    auto perm=SxmInstruction::Permute({}, {},map);
-                    for(std::size_t s=16;s<32;++s)perm.src_streams.push_back({s});
-                    for(std::size_t s=32;s<48;++s)perm.dst_streams.push_back({s});
-                    perm.output_row=c%8<7?9+c%8:7;
-                    p_.sxm.push_back({side,t_,a.rows,8,trans});p_.sxm.push_back({side,t_+5,a.rows,8,perm});
-                    for(std::size_t byte=0;byte<2;++byte){
-                        AffineLoopDomain loop{0,{a.rows,1,1},{8,1,1}};
-                        p_.mem.push_back({side,a.pair+byte,t_-edge+(a.pair+byte)/hw::kMemSlicesPerGroup,
-                            MemAddressDomain::Read(loop,MemAddressPattern::Affine(a.base+c/32,{static_cast<std::int64_t>(a.words()),0,0}),StreamId::East(16+byte))});
-                        p_.mem.push_back({side,dest+byte,t_+5+edge-(dest+byte)/hw::kMemSlicesPerGroup,
-                            MemAddressDomain::Write(loop,MemAddressPattern::Affine(c,{static_cast<std::int64_t>(a.cols),0,0}),StreamId::West(c%8*2+byte))});
-                    }
-                }
-                t_+=a.rows*8+(use_mxm_?2*edge+8:64);
+            for (auto word=first;word<std::min(words,first+tilesPerEpoch);++word) {
+                fifoTile();
+                fifoWords(false,a.pair,a.base+word,32,0,0);
+                fifoWords(true,dest,word*32,32,0,1);
+                t_+=32;
             }
-            finish(name+".cols"+std::to_string(first));
+            t_+=sxm_fifo::execution_cycles+fifoEdge;
+            finish(name+".words"+std::to_string(first));
         }
     }
     void product(const std::string& name,GdnTensor a,GdnTensor b,GdnTensor out) {

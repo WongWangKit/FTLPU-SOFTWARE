@@ -1,0 +1,269 @@
+// A residual can reread the original activation directly from the same
+// planar pages captured for its pre-norm. A complete immutable tensor and
+// a contiguous slice have distinct keys even when their shapes match.
+std::map<V,Tensor> residentBf16Inputs;
+// Internally, a normalized head can occupy one lane across successive
+// feature words. A diagnostic output needs that head in logical row order.
+void exportFeatureRowNorm(Tensor &value,const std::string &name) {
+  if (value.dtype!="bf16" || value.shape.size()!=2 || value.refs.empty() ||
+      value.refs.front().node<0 || !nodes[value.refs.front().node].normFeaturesInRows)
+    return;
+  const auto groups=planFeatureRowGroups(value,target.memory().bytes_per_word);
+  if (groups.empty()) return;
+  std::vector<Tensor> ordered(value.shape[0]);
+  for (const auto &group:groups) {
+    auto features=sliceColumns(group.features,0,group.logicalRows.size());
+    const auto label=name+".source"+std::to_string(features.refs.front().node);
+    auto rows=planarGatherTranspose(label,std::move(features),value.shape[1],false);
+    for (I i=0;i<I(group.logicalRows.size());++i)
+      ordered[group.logicalRows[i]]=sliceRows(rows,i,1);
+  }
+  value=concat(ordered);
+}
+V bf16InputKey(const Tensor &x) const {
+  if (!x.external() || x.dtype!="bf16" || !x.sourceContiguous || !x.sourceView.empty() ||
+      x.shape.size()!=2) return {};
+  return {x.constant,x.sourceOffset,x.shape[0],x.shape[1]};
+}
+
+Tensor residentPointwiseInput(const Tensor &x,const std::string &name) {
+  const auto key=bf16InputKey(x);
+  if (key.empty()) return x;
+  auto found=residentBf16Inputs.find(key);
+  if (found!=residentBf16Inputs.end()) return found->second;
+  // Upload a coefficient row once, including when token stripes reuse it.
+  if (x.shape[0]==1 && x.shape[1]<=target.memory().bytes_per_word*target.memory().words_per_bank) {
+    auto bound=join(x,name,true);
+    residentBf16Inputs.emplace(key,bound);
+    return bound;
+  }
+  return x;
+}
+
+// Split a packed producer row into independent normalization rows. The first
+// FIFO puts features in MEM addresses, where even a head crossing a word
+// boundary is a contiguous address range. The second puts each head in the
+// low lanes of its own word, preserving the input token order.
+Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independentHeads,
+                      const Tensor &gain,float epsilon,
+                      const std::string &resultType,bool &completed) {
+  const I channels=x.shape[1], word=target.memory().bytes_per_word;
+  const auto packed=packedHeadRowWidth(x,word);
+  if (!packed) return {};
+  const I width=*packed, tokens=x.size()/width;
+  strategySelections.push_back(J{{"node",name},{"selected","packed_head_rows"},
+      {"tokens",tokens},{"packed_features",width},{"head_features",channels}});
+  auto normalizeFeatures=[&](const std::string &label,Tensor features) {
+    Node norm;
+    norm.name=label;
+    norm.normFeaturesInRows=true;
+    norm.planarNormEpsilon=epsilon;
+    norm.inputs={std::move(features),gain};
+    norm.outputs={output(nodes.size(),0,{channels,word},resultType)};
+    auto rows=transpose2dView(norm.outputs.front());
+    nodes.push_back(std::move(norm));
+    return rows;
+  };
+  auto matrix=x;
+  matrix.shape={tokens,width};
+  const I heads = width / channels;
+  // For independent normalizations a full FIFO of tokens from the same
+  // head already supplies the contiguous rows consumed by PlanarNormTileStorage.
+  const bool keepHeadTiles=independentHeads && tokens%word==0 && heads>1;
+  std::vector<Tensor> stripes;
+  for (I t = 0; t < tokens; t += word) {
+    const I rows = std::min(word, tokens - t);
+    const auto prefix = name + ".unpack" + std::to_string(t);
+    auto tokenRows = sliceRows(matrix, t, rows);
+    // Heads with the same starting lane need the same crop after a FIFO
+    // transpose. Capture (token,head) pairs together, including the second
+    // source word when a head straddles the word boundary.
+    std::map<I,V> byLane;
+    for (I h=0;h<heads;++h) byLane[h*channels%word].push_back(h);
+    I captures=0;
+    for (const auto &[lane,group]:byLane)
+      captures+=((rows*I(group.size())+word-1)/word)*(2+(lane+channels>word));
+    if (!keepHeadTiles && captures<heads+(width+word-1)/word) {
+      const bool directNorm=resultType=="bf16" && independentHeads && tokens<word &&
+          tokens*heads<=std::min(target.memory().words_per_bank,target.memory().sram_depth_rows);
+      std::vector<Tensor> ordered(rows*heads);
+      for (const auto &[lane,group]:byLane) {
+        const I groupSize=I(group.size()), count=rows*groupSize;
+        for (I start=0;start<count;start+=word) {
+          const I live=std::min(word,count-start);
+          const auto label=prefix+".lane"+std::to_string(lane)+"."+std::to_string(start);
+          std::vector<Tensor> pieces;
+          for (I offset=0;offset<channels;) {
+            const I first=(lane+offset)%word;
+            const I size=std::min(channels-offset,word-first);
+            std::vector<Tensor> capture;
+            for (I i=start;i<start+live;++i) {
+              const I head=group[i%groupSize], column=head*channels+offset-first;
+              capture.push_back(sliceColumns(sliceRows(tokenRows,i/groupSize,1),column,first+size));
+            }
+            auto features=planarGatherTranspose(label+".part"+std::to_string(offset),
+                                                concat(capture),directNorm?word:live,false);
+            pieces.push_back(sliceRows(features,first,size));
+            offset+=size;
+          }
+          Tensor packed;
+          if (directNorm) {
+            // Lane i stays with its (token,head) through the reduction.
+            // Logically undo the grouping by assigning row references.
+            Tensor features=pieces.size()==1?pieces.front():join(concat(pieces),label+".features",true);
+            packed=normalizeFeatures(label+".norm",std::move(features));
+          } else packed=planarGatherTranspose(label+".heads",concat(pieces),word,false);
+          for (I i=start;i<start+live;++i)
+            ordered[(i/groupSize)*heads+group[i%groupSize]]=sliceRows(packed,i-start,1);
+        }
+      }
+      stripes.push_back(concat(ordered));
+      if (directNorm) {completed=true;return stripes.back();}
+      continue;
+    }
+    std::vector<Tensor> blocks, headTiles;
+    I nextHead=0;
+    for (I c = 0; c < width; c += word) {
+      auto part = sliceColumns(tokenRows, c, std::min(word, width - c));
+      blocks.push_back(planarGatherTranspose(prefix + ".features" + std::to_string(c),
+                                            std::move(part), rows, false));
+      // Emit each reduction as soon as its last feature arrives. A head
+      // crossing a FIFO boundary needs only the tail and the next prefix.
+      const I available=std::min(width,c+word);
+      while (keepHeadTiles && nextHead<heads && (nextHead+1)*channels<=available) {
+        const I start=nextHead*channels, offset=start%word;
+        const I count=std::min(channels,word-offset);
+        auto input=sliceRows(blocks[start/word],offset,count);
+        const auto suffix=std::to_string((t*heads+nextHead*word));
+        if (count<channels)
+          input=join(concat({input,sliceRows(blocks.back(),0,channels-count)}),name+".features"+suffix);
+        headTiles.push_back(normalizeFeatures(name+".token"+suffix,std::move(input)));
+        ++nextHead;
+      }
+    }
+    if (keepHeadTiles) {
+      stripes.push_back(transposeRowGroups(concat(headTiles),heads,word));
+      continue;
+    }
+    const auto features = concat(blocks);
+    std::vector<Tensor> headRows;
+    for (I h = 0; h < heads; ++h) {
+      auto part = sliceRows(features, h * channels, channels);
+      headRows.push_back(planarGatherTranspose(prefix + ".head" + std::to_string(h),
+                                               std::move(part), word, false));
+    }
+    auto stripe = concat(headRows, 1);
+    stripe.shape = {rows * heads, word};
+    stripes.push_back(std::move(stripe));
+  }
+  completed=keepHeadTiles;
+  return concat(stripes);
+}
+
+bool supportsPlanarRmsNorm() const {
+  return target.memory().bytes_per_word % 2 == 0 &&
+         target.streams().streams_per_direction == 32 &&
+         target.throughput().vxm_alus == 16;
+}
+
+// The optional legacy epilogue owns its coefficients. Ordinary RMSNorm
+// tiles have only the activation and gain, including for ragged head rows.
+template <typename FinishTile>
+Tensor lowerRmsNormTiles(const std::string &name, const Tensor &x, const Tensor &gamma,
+                         float epsilon, const std::string &resultType,
+                         bool independentHeads, FinishTile finishTile) {
+  if (!gamma.external())
+    throw std::runtime_error("planar RMSNorm requires immutable gamma");
+  // The FIFO tiles use planar transport even in a graph containing only RMSNorm.
+  mlir::NamedAttrList attrs(policies);
+  attrs.set("ftlpu.sxm_wide", mlir::BoolAttr::get(&context, true));
+  policies = attrs.getDictionary(&context);
+  const I rows = x.shape[0], cols = x.shape[1], word = target.memory().bytes_per_word;
+  const I padded = (cols + word - 1) / word * word;
+  Tensor gainParameter;
+  if (gamma.hasUnboundPayload()) {
+    gainParameter.shape={1,padded};
+    gainParameter.dtype="f32";
+    gainParameter.constant=deltaConstantId++;
+  } else {
+    std::vector<float> values(padded, 0.f);
+    if (gamma.dtype=="f32")
+      std::memcpy(values.data(),gamma.data.data(),sizeof(float)*cols);
+    else if (gamma.dtype=="bf16") {
+      for (I c=0;c<cols;++c) {
+        uint16_t bits;
+        std::memcpy(&bits,gamma.data.data()+sizeof(bits)*c,sizeof(bits));
+        values[c]=ftlpu::Bf16::from_bits(bits).to_float();
+      }
+    } else throw std::runtime_error("planar RMSNorm requires BF16 or FP32 gamma");
+    gainParameter=deltaConstant({1,padded},values);
+  }
+  auto gain=join(gainParameter,name+".gain",true);
+  bool completed=false;
+  const auto unpacked = unpackNormRows(name,x,independentHeads,gain,epsilon,resultType,completed);
+  if (completed) return unpacked;
+  std::vector<Tensor> tiles;
+  for (I first = 0; first < rows;) {
+    I live = std::min(word, rows - first);
+    // A FIFO capture advances one address per token within a single home.
+    // A row-tiled upstream producer may change home inside this window;
+    // stop the window at the earliest such boundary across channel words.
+    if (!x.external() && unpacked.shape.empty()) {
+      for (I c=0;c<cols && live>1;c+=word) {
+        const Ref base=x.refs[first*cols+c];
+        if (base.node<0) continue;
+        const auto &shape=nodes[base.node].outputs[base.output].shape;
+        if (shape.size()!=2) continue;
+        for (I r=1;r<live;++r) {
+          const Ref next=x.refs[(first+r)*cols+c];
+          if (next.node!=base.node || next.output!=base.output ||
+              next.index!=base.index+r*shape[1]) {
+            live=r;
+            break;
+          }
+        }
+      }
+    }
+    auto input = sliceRows(x, first, live);
+    if (!unpacked.shape.empty()) {
+      auto page = sliceRows(unpacked, first, live);
+      page=join(std::move(page),name + ".rows" + std::to_string(first));
+      input = sliceColumns(page, 0, cols);
+    } else if (input.external()) {
+      std::vector<Tensor> pages;
+      for (I c = 0; c < cols; c += word) {
+        auto page = join(sliceColumns(input, c, word, true),
+                         name + ".input" + std::to_string(first) + "." +
+                             std::to_string(c));
+        pages.push_back(sliceColumns(page, 0, std::min(word, cols - c)));
+      }
+      input = concat(pages, 1);
+      if (live==rows) {
+        const V key=bf16InputKey(x);
+        if (!key.empty()) residentBf16Inputs.emplace(key,input);
+      }
+    }
+    Node n;
+    n.name = name + ".token" + std::to_string(first);
+    n.planarNormEpsilon = epsilon;
+    n.inputs = {std::move(input)};
+    finishTile(n, first, live, word);
+    n.inputs.push_back(gain);
+    std::vector<Tensor> columns;
+    for (I c = 0; c < cols; c += word) {
+      n.outputs.push_back(output(nodes.size(), c / word, {live, word}, resultType));
+      columns.push_back(
+          sliceColumns(n.outputs.back(), 0, std::min(word, cols - c)));
+    }
+    nodes.push_back(std::move(n));
+    tiles.push_back(concat(columns, 1));
+    first+=live;
+  }
+  return concat(tiles);
+}
+
+Tensor lowerPlanarRmsNorm(const std::string &name, const Tensor &x, const Tensor &gamma,
+                         float epsilon, const std::string &resultType) {
+  return lowerRmsNormTiles(name, x, gamma, epsilon, resultType, true,
+                          [](Node &, I, I, I) {});
+}

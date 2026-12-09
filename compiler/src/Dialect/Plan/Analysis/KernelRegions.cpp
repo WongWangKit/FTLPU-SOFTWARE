@@ -1,0 +1,1357 @@
+#include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
+#include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/fp8_weight_pages.hpp"
+#include "ftlpu/compiler/Target/lpu_target_model.hpp"
+#include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/flash_tile_resources.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/dense_attention_resources.hpp"
+#include "llvm/Support/MathExtras.h"
+#include "ftlpu/compiler/Support/float_format.hpp"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/SHA256.h"
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/Builders.h"
+#include <set>
+#include <optional>
+#include <stdexcept>
+
+namespace ftlpu::compiler::plan {
+using namespace mlir;
+using Function = func::FuncOp;
+namespace {
+struct Operations {
+    llvm::SmallVector<Operation *> ordered;
+    llvm::DenseMap<Operation *, int64_t> index;
+    explicit Operations(Function f) {
+        for (auto &op : f.front()) {
+            index[&op] = ordered.size();
+            ordered.push_back(&op);
+        }
+    }
+};
+
+// Hash the semantic operations with stable, function-local SSA numbering.
+// Checkpoint filenames and artifact_directory belong to the execution invocation.
+std::string signature(Function f) {
+    // Generated page tiles identify checkpoint scales by parameter and relative
+    // scale row. Binding the bytes cannot change their saved port contract.
+    mlir::OwningOpRef<Function> symbolic;
+    if (llvm::any_of(f.getOps<kernel::MatmulOp>(),[](auto op) {
+            return op->hasAttr("ftlpu.fp8_scale_parameter") && op->hasAttr("rhs_block_scales");
+        })) {
+        symbolic=mlir::cast<Function>(f->clone());
+        f=*symbolic;
+        for (auto op:f.getOps<kernel::MatmulOp>())
+            if (op->hasAttr("ftlpu.fp8_scale_parameter")) op->removeAttr("rhs_block_scales");
+    }
+    llvm::SHA256 hash;
+    AsmState state(f, OpPrintingFlags().useLocalScope());
+    std::string text;
+    llvm::raw_string_ostream stream(text);
+    f.getFunctionType().print(stream);
+    hash.update(text);
+    for (auto &op : f.front()) {
+        text.clear();
+        op.print(stream, state);
+        hash.update(text);
+    }
+    return llvm::toHex(hash.final(), true);
+}
+
+void addRegion(OpBuilder &b, const Operations &ops, int64_t id,
+               StringRef strategy, ArrayRef<Operation *> members) {
+    llvm::SmallVector<int64_t> indices;
+    for (auto *op : members) indices.push_back(ops.index.lookup(op));
+    OperationState state(b.getUnknownLoc(), PlanRegionOp::getOperationName());
+    state.addAttribute("id", b.getI64IntegerAttr(id));
+    state.addAttribute("strategy", b.getStringAttr(strategy));
+    state.addAttribute("members", b.getDenseI64ArrayAttr(indices));
+    b.create(state);
+}
+
+void stamp(ModuleOp plan, Function f, StringRef entry) {
+    Builder b(f.getContext());
+    plan->setAttr("ftlpu.plan.entry", b.getStringAttr(entry));
+    plan->setAttr("ftlpu.plan.kernel_sha256", b.getStringAttr(signature(f)));
+    auto target = target::LPUTargetModel::from_operation(f);
+    if (failed(target)) throw std::runtime_error("invalid Kernel target");
+    plan->setAttr("ftlpu.plan.word_lanes", b.getI64IntegerAttr(target->memory().bytes_per_word));
+    std::string config;
+    llvm::raw_string_ostream os(config);
+    target->to_attribute(f.getContext()).print(os);
+    plan->setAttr("ftlpu.plan.target_sha256", b.getStringAttr(
+        llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(config)),true)));
+}
+
+void verifySource(ModuleOp plan, Function f, StringRef entry) {
+    // Check constraints before resolving any member IDs or allocating a row.
+    OwningOpRef<ModuleOp> expected = ModuleOp::create(f.getLoc());
+    stamp(*expected, f, entry);
+    for (auto key : {"ftlpu.plan.entry", "ftlpu.plan.word_lanes", "ftlpu.plan.kernel_sha256", "ftlpu.plan.target_sha256"})
+        if (plan->getAttr(key) != (*expected)->getAttr(key))
+            throw std::runtime_error(std::string("Plan -> Tensor requires replanning: ") +
+                (StringRef(key).ends_with("word_lanes") ? "symbolic word width disagrees with the target" : key));
+}
+
+KernelRegions readGroups(ModuleOp plan, Function f, bool connected) {
+    verifySource(plan, f, connected ? "connected" : "native");
+    Operations ops(f);
+    KernelRegions groups;
+    std::set<Operation *> seen;
+    for (auto region : plan.getOps<PlanRegionOp>()) {
+        if (connected != (region.getStrategy() == "connected"))
+            throw std::runtime_error("Plan region has the wrong implementation strategy");
+        auto page=region->getAttrOfType<DictionaryAttr>("fp8_weight_pages");
+        auto members=region.getMembers();
+        auto *root=members.size()==1 && members[0]>=0 && size_t(members[0])<ops.ordered.size()
+                   ? ops.ordered[members[0]] : nullptr;
+        auto post=root ? dyn_cast<kernel::HcPostOp>(root) : kernel::HcPostOp{};
+        auto width=region->getAttrOfType<IntegerAttr>("residual_channel_tile");
+        auto axis=region->getAttrOfType<StringAttr>("residual_lane_axis");
+        if (bool(width)!=bool(connected && post) || bool(axis)!=bool(width))
+            throw std::runtime_error("mHC Post channel tile does not match its Kernel region; regenerate the Plan");
+        if (width) {
+            auto model=target::LPUTargetModel::from_operation(f);
+            const auto hidden=post.getResidual().getType().getDimSize(2);
+            if (failed(model)) throw std::runtime_error("invalid mHC Post target");
+            const auto &mem=model->memory();
+            const bool channel=axis.getValue()=="channel";
+            if ((!channel && axis.getValue()!="token") || width.getInt()<1 || width.getInt()>hidden ||
+                (channel && (post.getResidual().getType().getDimSize(0)!=1 || width.getInt()!=hidden ||
+                             hidden%mem.bytes_per_word || hidden/mem.bytes_per_word>mem.words_per_bank)) ||
+                (!channel && (width.getInt()>mem.words_per_bank ||
+                 (width.getInt()<hidden && width.getInt()%mem.bytes_per_word))))
+                throw std::runtime_error("mHC Post channel tile exceeds the Kernel or target geometry");
+        }
+        auto weights=root ? fp8PageWeights(root) : RankedTensorType{};
+        if (bool(weights)!=bool(page))
+            throw std::runtime_error("FP8 weight page contract does not match its Kernel region; regenerate the Plan");
+        if (page) {
+            auto groupsAttr=root->getAttrOfType<IntegerAttr>("groups");
+            const auto g=groupsAttr?groupsAttr.getInt():1;
+            if (!validFp8PageShape(page) || page.getAs<IntegerAttr>("groups").getInt()!=g ||
+                page.getAs<IntegerAttr>("k").getInt()!=weights.getDimSize(1) ||
+                page.getAs<IntegerAttr>("group_columns").getInt()!=weights.getDimSize(0)/g)
+                throw std::runtime_error("FP8 weight page geometry disagrees with Kernel");
+            auto model=target::LPUTargetModel::from_operation(f);
+            if (failed(model)) throw std::runtime_error("invalid FP8 weight page target");
+            auto policy=f->getParentOfType<ModuleOp>()->getAttrDictionary();
+            NamedAttrList attrs(policy);
+            if (auto rows=f->getAttr("ftlpu.weight_page_rows")) attrs.set("ftlpu.weight_page_rows",rows);
+            int64_t slotRows=target::GraphWeightPaging::resolve(*model,attrs.getDictionary(f.getContext())).rows;
+            const int64_t width=page.getAs<IntegerAttr>("columns_per_page").getInt();
+            const int64_t item=model->memory().hemispheres*model->throughput().mxm_rows;
+            if (!item || width%item || width/item>fp8PageItemCapacity(*model,weights.getDimSize(1),slotRows))
+                throw std::runtime_error("FP8 page exceeds the target weight slot; regenerate the Plan");
+
+        }
+        auto &group = groups[region.getIdAttr().getInt()];
+        if (!group.empty()) throw std::runtime_error("duplicate Plan region");
+        for (auto id : region.getMembers()) {
+            if (id < 0 || size_t(id) >= ops.ordered.size()) throw std::runtime_error("invalid Kernel region member ID");
+            auto *op = ops.ordered[id];
+            if (isa<func::ReturnOp>(op) || (connected && isa<kernel::IndexedViewOp>(op)) || !seen.insert(op).second)
+                throw std::runtime_error("invalid or duplicate Kernel region member at " + std::to_string(id));
+            group.push_back(op);
+        }
+    }
+    for (auto *op : ops.ordered)
+        if (!isa<func::ReturnOp>(op) && !(connected && isa<kernel::IndexedViewOp>(op)) && !seen.count(op))
+            throw std::runtime_error("incomplete Plan: missing region for " + op->getName().getStringRef().str() +
+                                     " at Kernel operation " + std::to_string(ops.index.lookup(op)));
+    return groups;
+}
+} // namespace
+
+KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::DecoderGraph &graph,
+    const target::LPUTargetModel &model, llvm::function_ref<bool(kernel::AttentionGraph &)> canFuseAttention) {
+  using I=int64_t;
+  KernelRegions groups;
+  llvm::DenseMap<mlir::Operation*,I> groupOf;
+  I nextGroup = 0;
+  for (auto &op : function.front())
+    if (!llvm::isa<kernel::IndexedViewOp, mlir::func::ReturnOp>(op)) {
+      auto declared=op.getAttrOfType<mlir::IntegerAttr>("ftlpu.logical_region");
+      I group=declared ? declared.getInt() : nextGroup;
+      nextGroup = std::max(nextGroup,group+1); groupOf[&op] = group; groups[group].push_back(&op);
+    }
+  for (auto &ffn : graph.ffns) {
+    I group = nextGroup++;
+    for (auto *op : ffn.operations) {
+      auto &old = groups[groupOf.find(op)->second]; llvm::erase(old,op);
+      groupOf[op] = group;
+    }
+    groups[group].assign(ffn.operations.begin(),ffn.operations.end());
+  }
+  for(auto &attention:graph.attentions) {
+    if(!canFuseAttention(attention))continue;
+    I group=nextGroup++;
+    for(auto *op:attention.operations) {
+      auto &old=groups[groupOf.find(op)->second];llvm::erase(old,op);groupOf[op]=group;
+    }
+    groups[group].assign(attention.operations.begin(),attention.operations.end());
+    // Matcher membership is not topological (head norms/output gates are
+    // appended after recognition). Clone in SSA order before regional lowering.
+    llvm::sort(groups[group],[](auto *lhs,auto *rhs){return lhs->isBeforeInBlock(rhs);});
+  }
+  // Two independent narrow projections share X and fit one MXM output word
+  // per hemisphere. Preserve each INT8 scale rather than requantizing either
+  // checkpoint matrix to a common scale.
+  llvm::SmallVector<kernel::MatmulOp> narrow;
+  for(auto op:function.getOps<kernel::MatmulOp>()) {
+    if(op.getM()!=model.throughput().mxm_rows || op.getN()>model.throughput().mxm_rows ||
+       op.getN()==0 || !op.getRhs().getType().getElementType().isInteger(8) ||
+       !op.getLhs().getType().getElementType().isBF16() ||
+       groups[groupOf.lookup(op.getOperation())].size()!=1 ||
+       !llvm::all_of(op.getResult().getUsers(),[](mlir::Operation *user){return llvm::isa<kernel::VectorAluOp>(user);})) continue;
+    auto policy=target::mxm_execution_policy_from_operation(op.getOperation());
+    if(mlir::failed(policy)) continue;
+    auto strategy=target::plan_mxm_execution_strategy(
+        {I(op.getM()),2*I(model.throughput().mxm_rows),I(op.getK()),true,true,true,true},model,*policy);
+    if(mlir::failed(strategy) || !strategy->uses_local_dequant()) continue;
+    auto found=llvm::find_if(narrow,[&](auto prior){return prior.getLhs()==op.getLhs() && prior.getK()==op.getK();});
+    if(found==narrow.end()) {narrow.push_back(op);continue;}
+    I from=groupOf.lookup(found->getOperation()),to=groupOf.lookup(op.getOperation());
+    groups[from].push_back(op.getOperation());groups[to].clear();groupOf[op.getOperation()]=from;narrow.erase(found);
+  }
+  // Consume each spatial window tile in MXM and VXM before expanding the
+  // next tile. The history is an independent result of the same region.
+  for (auto windows:function.getOps<kernel::CausalVideoWindowsOp>()) {
+    if (!windows.getWindows().hasOneUse()) continue;
+    auto mm=llvm::dyn_cast<kernel::MatmulOp>(*windows.getWindows().getUsers().begin());
+    if (!mm || mm.getLhs()!=windows.getWindows() || !mm.getResult().hasOneUse() ||
+        (mm.getM()<model.memory().bytes_per_word && !windows->hasAttr("ftlpu.gather_windows")) ||
+        !mm.getRhs().getType().getElementType().isInteger(8) ||
+        !mm.getResult().getType().getElementType().isF32() ||
+        !llvm::isa<mlir::BlockArgument>(mm.getRhs())) continue;
+    auto bias=llvm::dyn_cast<kernel::BiasAddOp>(*mm.getResult().getUsers().begin());
+    if (!bias || bias.getInput()!=mm.getResult() || !bias.getResult().getType().getElementType().isBF16() ||
+        !llvm::isa<mlir::BlockArgument>(bias.getBias())) continue;
+    auto w=groupOf.lookup(windows.getOperation()),m=groupOf.lookup(mm.getOperation()),b=groupOf.lookup(bias.getOperation());
+    if (w==m || m==b || w==b || groups[w].size()!=1 || groups[m].size()!=1 || groups[b].size()!=1)
+      continue;
+    groups[w].push_back(mm.getOperation());
+    groups[w].push_back(bias.getOperation());
+    groups[m].clear(); groups[b].clear();
+    groupOf[mm.getOperation()]=groupOf[bias.getOperation()]=w;
+  }
+  // Logical importer regions are not hardware barriers. A unary pointwise
+  // consumer can join its pointwise producer before memory planning. Keep
+  // externally used producer results as region returns; a private result
+  // (e.g. multiply -> exp) then needs neither a spill nor a linker copy.
+  // Row scans and specialized vector kernels are not pointwise, even when
+  // reduce=false: their full-token layout cannot inherit token-half placement.
+  auto isPointwise = [](kernel::VectorAluOp op) {
+    if (!op || op.getReduce()) return false;
+    auto kind = op.getKind();
+    return kind == "add" || kind == "subtract" || kind == "multiply" ||
+           kind == "max" || kind == "negate" || kind == "cast" ||
+           kind == "exp" || kind == "reciprocal" || kind == "rsqrt" ||
+           kind == "log" || kind == "sigmoid" || kind == "softplus";
+  };
+  for (auto &operation : function.front()) {
+    auto unary=llvm::dyn_cast<kernel::VectorAluOp>(operation);
+    if(!isPointwise(unary) || !unary.getUseImmediate()) continue;
+    auto producer=unary.getLhs().getDefiningOp<kernel::VectorAluOp>();
+    if(!isPointwise(producer)) continue;
+    I from=groupOf.lookup(producer.getOperation()),to=groupOf.lookup(&operation);
+    if(from==to || groups[to].size()!=1) continue;
+    if(!llvm::all_of(groups[from],[&](mlir::Operation *op) {
+        return isPointwise(llvm::dyn_cast<kernel::VectorAluOp>(op));
+      })) continue;
+    groups[from].push_back(&operation);groups[to].clear();groupOf[&operation]=from;
+  }
+  return groups;
+}
+
+// Estimate row fragmentation while the mirrored residual and the incoming
+// and outgoing FP32 partial are live. A wide tile uses only floor(depth/D)
+// slots per physical plane. Balance the last two tiles when a split is needed.
+static int64_t residualChannelTile(kernel::HcPostOp op, const target::LPUTargetModel &model) {
+    const auto shape=op.getResidual().getType().getShape();
+    const auto &mem=model.memory();
+    const auto lanes=mem.bytes_per_word, depth=mem.words_per_bank;
+    const auto slices=model.uses_dedicated_slice_roles() ? mem.w8a16_weight_slice_base : mem.slices_per_hemisphere;
+    const auto columns=std::max<int64_t>(1,slices*mem.banks_per_slice);
+    const auto residualPlanes=llvm::divideCeil(shape[0],lanes)*shape[1]*2;
+    const int64_t sharing=llvm::divideCeil(residualPlanes+8,columns);
+    const int64_t capacity=std::max(lanes,depth/sharing/lanes*lanes);
+    if (shape[2]<=capacity) return shape[2];
+    const int64_t tiles=llvm::divideCeil(shape[2],capacity);
+    return llvm::alignTo(llvm::divideCeil(shape[2],tiles),lanes);
+}
+
+void saveConnectedRegions(ModuleOp plan, Function f, const KernelRegions &groups, const target::LPUTargetModel &model, int64_t slotRows) {
+    stamp(plan, f, "connected");
+    Operations ops(f);
+    OpBuilder b(f.getContext()); b.setInsertionPointToEnd(plan.getBody());
+    for (const auto &[id, group] : groups)
+        if (!group.empty()) {
+            addRegion(b, ops, id, "connected", group);
+            if (group.size()==1) {
+                if (auto post=dyn_cast<kernel::HcPostOp>(group.front())) {
+                    const auto shape=post.getResidual().getType().getShape();
+                    const auto &mem=model.memory();
+                    const bool channel=shape[0]==1 && shape[2]%mem.bytes_per_word==0 &&
+                                       shape[2]/mem.bytes_per_word<=mem.words_per_bank;
+                    plan.getBody()->back().setAttr("residual_lane_axis",b.getStringAttr(channel?"channel":"token"));
+                    plan.getBody()->back().setAttr("residual_channel_tile",
+                        b.getI64IntegerAttr(channel?shape[2]:residualChannelTile(post,model)));
+                }
+                if (auto pages=planFp8WeightPages(group.front(),model,slotRows))
+                    plan.getBody()->back().setAttr("fp8_weight_pages",pages);
+            }
+        }
+}
+
+KernelRegions readConnectedRegions(ModuleOp plan, Function f) {
+    auto groups=readGroups(plan,f,true);
+    llvm::DenseMap<Operation *, int64_t> owner;
+    for (auto &[id, members] : groups)
+        for (auto *op : members) owner[op]=id;
+    std::map<int64_t,std::set<int64_t>> dependencies;
+    for (auto &[id,members] : groups) {
+        llvm::SmallPtrSet<Operation *,32> emitted;
+        for (auto *op : members) {
+            llvm::SmallVector<Value> pending(op->operand_begin(),op->operand_end());
+            llvm::SmallPtrSet<Operation *,8> views;
+            while (!pending.empty()) {
+                auto *source=pending.pop_back_val().getDefiningOp();
+                if (!source) continue;
+                if (isa<kernel::IndexedViewOp>(source)) {
+                    if (views.insert(source).second) llvm::append_range(pending,source->getOperands());
+                    continue;
+                }
+                const auto src=owner.find(source);
+                if (src==owner.end()) throw std::runtime_error("Plan region depends on an unplanned operation");
+                if (src->second!=id) dependencies[id].insert(src->second);
+                else if (!emitted.contains(source))
+                    throw std::runtime_error("Plan region member precedes its producer");
+            }
+            emitted.insert(op);
+        }
+    }
+    std::map<int64_t,unsigned> visited;
+    auto visit=[&](auto &self,int64_t id)->void {
+        if (visited[id]==1) throw std::runtime_error("cyclic dependencies between saved Plan regions");
+        if (visited[id]==2) return;
+        visited[id]=1;
+        for (auto predecessor : dependencies[id]) self(self,predecessor);
+        visited[id]=2;
+    };
+    for (const auto &[id,members] : groups) visit(visit,id);
+    return groups;
+}
+
+static bool isWeightArgument(BlockArgument argument) {
+    return llvm::any_of(argument.getUses(), [](OpOperand &u) {
+        auto *op=u.getOwner(); auto port=u.getOperandNumber();
+        return (isa<kernel::BlockFp8MatmulOp>(op) && (port==2 || port==3)) ||
+               (isa<kernel::BlockFp8ProjectionOp>(op) && (port==1 || port==2)) ||
+               (isa<kernel::PackedFp4ProjectionOp>(op) && (port==1 || port==2)) ||
+               (isa<kernel::MoeOp>(op) && port>=1 && port<=3) ||
+               (isa<kernel::MatmulOp,kernel::DepthwiseConv1DOp>(op) && port==1) ||
+               (isa<kernel::SwigluOp>(op) && (port==1 || port==2));
+    });
+}
+
+static bool usesWideNorm(Function f,RankedTensorType input,const target::LPUTargetModel &model) {
+    auto module=f->getParentOfType<ModuleOp>();
+    auto wide=module->getAttrOfType<BoolAttr>("ftlpu.sxm_wide");
+    auto old=module->getAttrOfType<BoolAttr>("ftlpu.norm_distributed16");
+    const auto &hw=model.throughput(); const auto &mem=model.memory();
+    return wide && wide.getValue() && !(old && old.getValue()) && hw.mxm_rows==32 && hw.tile_rows==4 &&
+        hw.lanes_per_tile==8 && mem.bytes_per_word==32 && mem.banks_per_slice>=2 &&
+        input.getDimSize(0)==32 && input.getDimSize(1)<mem.words_per_bank;
+}
+
+bool isW8A16Ffn(kernel::FfnGraph& graph,
+    const target::LPUTargetModel& target)
+{
+    return is_lpu_16bit_float(
+               graph.gate.getLhs().getType().getElementType())
+        && graph.gate.getRhs().getType().getElementType().isInteger(8)
+        && graph.up.getRhs().getType().getElementType().isInteger(8)
+        && graph.output.getRhs().getType().getElementType().isInteger(8)
+        && is_lpu_16bit_float(
+            graph.output.getResult().getType().getElementType())
+        && target.supports_w8a16_ffn_shape(graph.gate.getM(),
+            graph.gate.getK(), graph.gate.getN(), graph.output.getN());
+}
+
+static DictionaryAttr ffnInterface(kernel::FfnGraph &g,const target::LPUTargetModel &target) {
+    if (!isW8A16Ffn(g,target)) return {};
+    auto policy=target::mxm_execution_policy_from_operation(g.output);
+    if (failed(policy)) throw std::runtime_error("invalid FFN execution policy");
+    const int64_t m=g.gate.getM(), hidden=g.gate.getN(), k=g.gate.getK(), n=g.output.getN();
+    auto strategy=target::plan_mxm_execution_strategy(
+        {m,n,hidden,g.gate.getLhs().getType().getElementType().isBF16(),true,true,true},target,*policy);
+    if (failed(strategy)) throw std::runtime_error("unsupported FFN execution policy");
+    const auto &hw=target.throughput();
+    int64_t size;
+    if (llvm::MulOverflow(m,k,size)) throw std::runtime_error("FFN activation size overflow");
+    const auto rows=size/hw.mxm_rows;
+    const bool distributed=!strategy->decode_native4 && rows>target.memory().sram_depth_rows;
+    const auto wave=target.memory().hemispheres*(hw.mxms_per_hemisphere==1?2:hw.mxms_per_hemisphere)*hw.tile_rows*hw.lanes_per_tile;
+    Builder b(g.output.getContext());
+    auto port=[&](StringRef layout,int64_t words,int64_t planes) {
+        return b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(layout)),
+            b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(words)),b.getNamedAttr("hemisphere",b.getStringAttr("both"))});
+    };
+    int64_t resultWords;
+    if (wave<=0 || llvm::MulOverflow(m,1+(n-1)/wave,resultWords)) throw std::runtime_error("invalid FFN drain width");
+    NamedAttrList interface;
+    interface.set("decode_native4",b.getBoolAttr(strategy->decode_native4));
+    interface.set("down_wave_columns",b.getI64IntegerAttr(wave));
+    interface.set("activation",port(distributed?"fp16_mxm_distributed_16":"fp16_mxm_activation_planar",
+        rows/(distributed?hw.mxm_block_rows:1),distributed?target.mxm_distributed_activation_slices().size():
+            strategy->decode_native4?2:hw.mxm_activation_streams));
+    interface.set("result",port("fp16_pair_planar",resultWords,strategy->decode_native4?4:hw.mxm_activation_streams));
+    int64_t gateRows, downRows;
+    const bool native4 = strategy->decode_native4;
+    const bool singleMxm = hw.mxms_per_hemisphere == 1;
+    const int64_t planes = native4 ? hw.mxm_columns : target.memory().w8a16_weight_slice_count;
+    StringRef gateLayout, downLayout;
+    if (native4) {
+        const int64_t columns = 2 * hw.mxm_columns;
+        if (columns <= 0 || hidden % columns || n % columns || k % (2 * hw.mxm_rows) ||
+            hidden % (2 * hw.mxm_rows) ||
+            llvm::MulOverflow(hidden / columns, k / hw.mxm_rows, gateRows) ||
+            llvm::MulOverflow(n / columns, hidden / hw.mxm_rows, downRows))
+            throw std::runtime_error("Native4 FFN weight shape is not aligned to the physical MXM waves");
+        gateLayout = downLayout = "w8a16_is_weight";
+    } else {
+        const int64_t replicas = singleMxm ? target.memory().hemispheres : 1;
+        const int64_t rowWidth = replicas * planes * hw.tile_rows * hw.lanes_per_tile;
+        int64_t gateElements, downItems;
+        if (rowWidth <= 0 || llvm::MulOverflow(k, hidden, gateElements) ||
+            llvm::MulOverflow(1 + (n - 1) / wave, hidden / hw.mxm_rows, downItems) ||
+            llvm::MulOverflow(downItems, planes, downRows))
+            throw std::runtime_error("invalid FFN weight shape");
+        gateRows = gateElements / rowWidth;
+        downLayout = "w8a16_mxm_weight_wave_striped";
+        gateLayout = singleMxm ? downLayout : "w8a16_mxm_weight_replicated";
+    }
+    auto projection = port(gateLayout, gateRows, planes);
+    interface.set("gate_weight", projection);
+    interface.set("up_weight", projection);
+    interface.set("down_weight", port(downLayout, downRows, planes));
+    return interface.getDictionary(b.getContext());
+}
+
+// Share the logical projection descriptor with the Tensor binder. In particular
+// FP8 scales and paired-column order belong to the Kernel and never encode MEM addresses.
+mlir::DictionaryAttr linearProjectionConfig(kernel::MatmulOp op,int64_t tile,bool replicated) {
+    Builder b(op.getContext());
+    NamedAttrList flags;
+    flags.set("m",b.getI64IntegerAttr(op.getM()));
+    flags.set("n",b.getI64IntegerAttr(op.getN()));
+    flags.set("k",b.getI64IntegerAttr(op.getK()));
+    flags.set("rhs_scale",op.getRhsScaleAttr());
+    if (auto tiling=op->getAttr("ftlpu.triton_linear_tiling")) flags.set("linear_tiling",tiling);
+    if (auto columns=op->getAttrOfType<IntegerAttr>("ftlpu.output_tile_n")) {
+        flags.set("output_groups_per_tile",b.getI64IntegerAttr(columns.getInt()/(2*tile)));
+        if (op->hasAttr("ftlpu.triton_overlap_weights")) flags.set("overlap_weights",b.getBoolAttr(true));
+    }
+    if (isa<Float8E4M3FNType>(op.getRhs().getType().getElementType()) || op->hasAttr("rhs_block_scales"))
+        for (const char *key:{"rhs_scale_west","rhs_block_scales","graph_live_output_columns","graph_pair_order_reversed"})
+            if (auto value=op->getAttr(key)) flags.set(key,value);
+    if (replicated || op->hasAttr("ftlpu.replicated_narrow_pair")) flags.set("replicated_result",b.getBoolAttr(true));
+    if (op->hasAttr("ftlpu.replicated_narrow_pair"))
+        if (auto scale=op->getAttr("rhs_scale_west")) flags.set("rhs_scale_west",scale);
+    return flags.getDictionary(b.getContext());
+}
+
+static DictionaryAttr linearProjectionPorts(Function f,const target::LPUTargetModel &model) {
+    const auto ops=f.getOps<kernel::MatmulOp>();
+    if (f.front().getOperations().size()!=2 || !llvm::hasSingleElement(ops)) return {};
+    auto op=*ops.begin();
+    auto lhs=op.getLhs().getType().getElementType(),rhs=op.getRhs().getType().getElementType();
+    auto out=op.getResult().getType().getElementType();
+    if (!(lhs.isBF16() || lhs.isF16()) || !(rhs.isInteger(8) || isa<Float8E4M3FNType>(rhs)) ||
+        !(out.isBF16() || out.isF16() || out.isF32())) return {};
+    const int64_t tile=model.throughput().mxm_rows,m=op.getM(),n=op.getN(),k=op.getK();
+    if (tile<8 || tile%8 || m<=0 || n<=0 || k<=0 || (m>tile && m%tile) || n%(2*tile) || k%tile)
+        throw std::runtime_error("unaligned W8A16 projection port shape");
+    const bool paired=op->hasAttr("ftlpu.replicated_narrow_pair");
+    Builder b(f.getContext());
+    NamedAttrList ports;
+    auto add=[&](StringRef name,StringRef kind,int64_t planes,int64_t outer,int64_t inner) {
+        int64_t words;
+        if (llvm::MulOverflow(outer,inner,words)) throw std::runtime_error("projection port size overflow");
+        ports.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(kind)),
+            b.getNamedAttr("hemisphere",b.getStringAttr("both")),b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(words))}));
+    };
+    add("input","fp16_pair_planar",2,m,k/tile);
+    add("weight","w8a16_mxm_weight_striped",8,n/(2*tile),k/8);
+    add("result",paired?"fp16_pair_planar":out.isF32()?"fp32_hemisphere_pair_planar":"fp16_hemisphere_pair_planar",
+        paired || out.isF32()?4:2,m,paired?1:n/(2*tile));
+    return ports.getDictionary(b.getContext());
+}
+
+// One superlane carries 32 neighbouring channels. Scratch is private to a
+// tile, but its fan-out and the direction of each drain are part of the ABI.
+static ArrayAttr depthwiseResources(Function f) {
+    Builder b(f.getContext());
+    SmallVector<Attribute> tables;
+    auto legacy=f->getAttrOfType<BoolAttr>("ftlpu.depthwise_conv_distributed_output");
+    for (auto conv:f.getOps<kernel::DepthwiseConv1DOp>()) {
+        auto type=conv.getResult().getType();
+        const int64_t tokens=type.getDimSize(0),channels=type.getDimSize(1);
+        const bool bf16=type.getElementType().isBF16(), distributed=legacy && legacy.getValue();
+        if (tokens<=0 || channels<=0) throw std::runtime_error("expected static Conv1D tile");
+        const int64_t blocks=1+(channels-1)/32, taps=conv.getKernelSize();
+        int64_t words,paddedWords,weightWords;
+        if (taps<=0 || llvm::MulOverflow(tokens,blocks,words) ||
+            llvm::MulOverflow(taps,blocks,weightWords) ||
+            llvm::AddOverflow(words,weightWords-blocks,paddedWords))
+            throw std::runtime_error("invalid Conv1D port geometry");
+        NamedAttrList ports;
+        auto add=[&](StringRef name,StringRef kind,StringRef side,int64_t planes,int64_t rows) {
+            ports.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(kind)),
+                b.getNamedAttr("hemisphere",b.getStringAttr(side)),b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+                b.getNamedAttr("words",b.getI64IntegerAttr(rows))}));
+        };
+        add("input_allocations","fp16_pair_planar",bf16?"west":"east",2,words);
+        add("weight_allocations","fp16_depthwise_kernel4","west",8,weightWords);
+        add("result_allocations",distributed?"fp16_mxm_distributed_16":"fp16_pair_planar","west",
+            distributed?16:2,distributed?words/8:words);
+        add("padded","bf16_causal_padded","west",8,paddedWords);
+        add("conv_result","fp16_pair_planar",bf16?"east":"west",2,words);
+        add("silu_result","fp16_pair_planar","west",2,words);
+        tables.push_back(ports.getDictionary(b.getContext()));
+    }
+    return tables.empty()?ArrayAttr{}:b.getArrayAttr(tables);
+}
+
+static ArrayAttr rmsNormResources(Function f,const target::LPUTargetModel &model) {
+    Builder b(f.getContext());
+    SmallVector<Attribute> choices;
+    for (auto norm:f.getOps<kernel::RmsNormOp>()) {
+        const auto input=norm.getInput().getType();
+        bool wide=usesWideNorm(f,input,model);
+        NamedAttrList choice;
+        choice.set("strategy",b.getStringAttr(wide?"wide_planar":"feedback"));
+        auto module=f->getParentOfType<ModuleOp>();
+        auto sxm=module->getAttrOfType<BoolAttr>("ftlpu.sxm_wide");
+        auto heads=module->getAttrOfType<BoolAttr>("ftlpu.l2_head_partition");
+        choice.set("head_scratch",b.getBoolAttr(!wide && input.getDimSize(0)==model.throughput().mxm_rows &&
+            sxm && sxm.getValue() && heads && heads.getValue() && model.uses_dedicated_slice_roles() &&
+            f->hasAttr("ftlpu.norm_retained_matrix_input")));
+        if (wide) {
+            const int64_t words=input.getDimSize(1);
+            NamedAttrList roles;
+            auto add=[&](StringRef name,StringRef kind,int64_t count) {
+                roles.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(kind)),
+                    b.getNamedAttr("hemisphere",b.getStringAttr("both")),
+                    b.getNamedAttr("word_planes",b.getI64IntegerAttr(2)),
+                    b.getNamedAttr("words",b.getI64IntegerAttr(count))}));
+            };
+            add("input_allocations","fp16_pair_planar",words);
+            add("weight_allocations","fp16_vxm_gamma_broadcast",words);
+            add("result_allocations","fp16_pair_planar",words);
+            add("replay","fp16_pair_planar",words+1);
+            choice.set("ports",roles.getDictionary(b.getContext()));
+        }
+        choices.push_back(choice.getDictionary(b.getContext()));
+    }
+    return choices.empty()?ArrayAttr{}:b.getArrayAttr(choices);
+}
+
+
+// Record which native unit owns each ingress, including shared arguments.
+// Row addresses and the choice of a free MEM slice remain allocation decisions.
+static ArrayAttr argumentPorts(BlockArgument arg, Function f, const target::LPUTargetModel &model) {
+    Builder b(f.getContext());
+    llvm::SmallVector<Attribute> roles;
+    const auto add=[&](StringRef role){roles.push_back(b.getStringAttr(role));};
+    const auto uses=[&](auto predicate){return llvm::any_of(arg.getUses(),predicate);};
+    for (auto &use:arg.getUses()) {
+        const auto i=use.getOperandNumber();
+        if (isa<kernel::PackedFp4ProjectionOp>(use.getOwner())) {
+            constexpr const char *ports[]={"page_activation","packed_e2m1_weight","e8m0_block_scale"};
+            add(ports[i]);
+        } else if (isa<kernel::MoeOp>(use.getOwner())) {
+            constexpr const char *ports[]={"hidden","router_weight","expert_gate_up_weight","expert_down_weight"};
+            add(i<4?ports[i]:"routing_parameter");
+        }
+    }
+    const auto type=dyn_cast<RankedTensorType>(arg.getType());
+    if (type && type.getRank()==2 && (type.getElementType().isBF16() || type.getElementType().isF16()) &&
+        type.getDimSize(1)%model.throughput().mxm_rows==0) {
+        if (uses([](OpOperand &u){return isa<kernel::RmsNormOp>(u.getOwner()) && u.getOperandNumber()==0;})) {
+            const bool planar=usesWideNorm(f,type,model);
+            add(planar ? "streaming_norm_ingress" : "feedback_norm_ingress");
+        } else add("native_16bit_ingress");
+    }
+    if (uses([](OpOperand &u){return isa<kernel::RmsNormOp>(u.getOwner()) && u.getOperandNumber()==1;}))
+        add("norm_gain");
+    if (uses([](OpOperand &u){return isa<kernel::GatedDeltaRuleOp>(u.getOwner());}))
+        add("delta_rule_port");
+    if (!arg.use_empty() && llvm::all_of(arg.getUses(),[](OpOperand &u) {
+            auto m=dyn_cast<kernel::MatmulOp>(u.getOwner());
+            return m && m.getLhs().getType().getElementType().isBF16() && m.getRhs().getType().getElementType().isInteger(8) &&
+                   (m.getResult().getType().getElementType().isBF16() || m.getResult().getType().getElementType().isF32());
+        })) add("w8a16_projection_port");
+    if (!arg.use_empty() && llvm::all_of(arg.getUses(),[](OpOperand &u){
+            return isa<kernel::VectorAluOp,kernel::ScaledMatvecOp>(u.getOwner());
+        })) add("vxm_operand");
+    return b.getArrayAttr(roles);
+}
+
+mlir::DictionaryAttr flashTileResources(mlir::Builder &b, mlir::DictionaryAttr config,
+                                        const target::LPUTargetModel &model) {
+    auto strategy=config.getAs<mlir::StringAttr>("attention_strategy");
+    if (!strategy || strategy.getValue()!="flash_tile") return {};
+    const auto integer=[&](StringRef key) {
+        auto a=config.getAs<IntegerAttr>(key);
+        if (!a) throw std::runtime_error("Flash Plan is missing "+key.str());
+        return a.getInt();
+    };
+    const auto times=[](int64_t a,int64_t b) {
+        int64_t result;
+        if (llvm::MulOverflow(a,b,result)) throw std::runtime_error("Flash tile dimensions overflow");
+        return result;
+    };
+    const int64_t q=integer("seq_len"),h=integer("query_heads"),kh=integer("kv_heads"),d=integer("head_dim");
+    if (q<=0 || kh<=0 || h<=0 || h%kh || d<=0) throw std::runtime_error("invalid Flash tile dimensions");
+    const int64_t rows=times(q,h/kh), pairs=kh/2, tiles=rows/32;
+    if (model.throughput().mxm_rows!=32 || model.throughput().mxms_per_hemisphere!=1 ||
+        model.memory().hemispheres!=2 || model.memory().banks_per_slice<2 || kh%2 || rows%32 ||
+        integer("kv_seq_len")!=32 || integer("actual_kv_len")!=32 || d%32 ||
+        model.throughput().mxm_weight_buffers<2 || !model.supports_mxm_weight_activation_overlap())
+        throw std::runtime_error("Flash tile geometry is incompatible with the target or attention shape");
+    NamedAttrList resources;
+    auto add=[&](StringRef name,int64_t planes,int64_t words,StringRef role={}) {
+        NamedAttrList p;
+        p.set("kind",b.getStringAttr(name=="causal_mask" ? "fp16_causal_mask_tile" :
+                                    planes==4 ? "fp32_quad_planar" : "fp16_pair_planar"));
+        p.set("hemisphere",b.getStringAttr("both"));
+        p.set("word_planes",b.getI64IntegerAttr(planes));
+        p.set("words",b.getI64IntegerAttr(words));
+        if (!role.empty()) {
+            const bool query=role=="flash_query" || role=="flash_context";
+            p.set("dense_attention_role",b.getStringAttr(role));
+            p.set("heads",b.getI64IntegerAttr(query?h:kh));
+            p.set("head_dim",b.getI64IntegerAttr(d));
+            p.set("token_stride",b.getI64IntegerAttr(query?q:32));
+            p.set("query_heads_per_kv",b.getI64IntegerAttr(h/kh));
+            p.set("flash_query_rows",b.getI64IntegerAttr(rows));
+            if (auto major=config.getAs<BoolAttr>("query_head_major")) p.set("query_head_major",major);
+        }
+        resources.set(name,p.getDictionary(b.getContext()));
+    };
+    add("query",2,times(times(pairs,rows),d/32),"flash_query");
+    add("key",2,times(pairs,d),"flash_key");
+    add("value",2,times(pairs,d),"flash_value");
+    add("score",2,32); add("score_alt",2,32); add("scaled",2,32);
+    add("causal_mask",2,31); add("exp",4,32); add("inverse",4,1);
+    add("context",2,times(times(pairs,tiles),d),"flash_context");
+    if (auto sink=config.getAs<BoolAttr>("has_sink_tensor");sink && sink.getValue())
+        add("sink",4,times(2*pairs,tiles));
+    return resources.getDictionary(b.getContext());
+}
+
+// State, contraction and epilogue ports share a channel-word layout. Keep
+// the temporary broadcast tables in the same resource list as the SSA ports.
+// The direct scan uses the fixed C0/C1 chain on mirrored local MEM. Record
+// the persistent state, controls and reduction scratch before choosing slices.
+static ArrayAttr deltaRuleResources(Function f, const target::LPUTargetModel &model) {
+    Builder b(f.getContext());
+    SmallVector<Attribute> choices;
+    auto module=f->getParentOfType<ModuleOp>();
+    auto flag=[&](StringRef name) {
+        auto field=module->getAttrOfType<BoolAttr>(name);
+        return field && field.getValue();
+    };
+    for (auto op:f.getOps<kernel::GatedDeltaRuleOp>()) {
+        NamedAttrList choice,ports;
+        auto q=op.getQuery().getType(), state=op.getInitialState().getType();
+        const int64_t tokens=q.getDimSize(0), heads=op.getHeads(), kd=op.getKeyDim(), vd=op.getValueDim();
+        if (auto queue=f->getAttrOfType<IntegerAttr>("ftlpu.vxm_queue_base");
+            queue && queue.getInt()!=0 && queue.getInt()!=8)
+            throw std::runtime_error("GDN requires a VXM hemisphere queue base of 0 or 8");
+        const bool native=op->hasAttr("native_chunkwise_bf16");
+        const bool reload=!native && tokens==1 && flag("ftlpu.vector_bf16_spill");
+        const bool partition=!native && heads%2==0 && flag("ftlpu.gdn_partition_heads");
+        choice.set("strategy",b.getStringAttr(native?"native_chunkwise_bf16":reload?"decode_bf16_reload":"fixed_port_scan"));
+        const bool mxmRetrieval=reload && flag("ftlpu.gdn_decode_retrieval_mxm");
+        const bool prefetch=!native && flag("ftlpu.gdn_prefetch_next_state");
+        if (mxmRetrieval && (partition || kd!=128))
+            throw std::runtime_error("GDN MXM retrieval requires mirrored 128-wide heads");
+        if (prefetch && (!partition || f.getNumArguments()!=7 || f.getArgument(6).getType()!=state))
+            throw std::runtime_error("GDN next-state prefetch requires partitioned heads and a matching seventh input");
+        choice.set("mxm_retrieval",b.getBoolAttr(mxmRetrieval));
+        choice.set("prefetch_next_state",b.getBoolAttr(prefetch));
+        choice.set("partition_heads",b.getBoolAttr(partition));
+        auto port=[&](StringRef role,StringRef kind,StringRef side,int64_t planes,int64_t words) {
+            if (words<=0 || words>model.memory().sram_depth_rows)
+                throw std::runtime_error("GDN Plan exceeds MEM row capacity for "+role.str());
+            ports.set(role,b.getDictionaryAttr({
+                b.getNamedAttr("kind",b.getStringAttr(kind)),b.getNamedAttr("hemisphere",b.getStringAttr(side)),
+                b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),b.getNamedAttr("words",b.getI64IntegerAttr(words))}));
+        };
+        if (!native) {
+            if (model.memory().bytes_per_word!=32 || kd%32 || vd%32 || tokens<=0 ||
+                !state.getElementType().isF32() || (reload && !q.getElementType().isBF16()))
+                throw std::runtime_error("fixed-port GDN requires 32 lanes, aligned K/V, FP32 state and BF16 or FP16 Q/K/V");
+            auto add=[&](StringRef role,StringRef kind,int64_t planes,int64_t words) {
+                port(role,kind,"both",planes,words);
+            };
+            const int64_t localHeads=partition?heads/2:heads;
+            const int64_t vectorWords=localHeads*(vd/32),stateWords=vectorWords*kd;
+            add("query","fp16_scalar_broadcast_planar",2,q.getNumElements());
+            add("key","fp16_scalar_broadcast_planar",2,q.getNumElements());
+            add("value","fp16_pair_planar",2,tokens*heads*(vd/32));
+            add("decay","fp32_scalar_broadcast_planar",4,tokens*heads);
+            add("beta","fp32_scalar_broadcast_planar",4,tokens*heads);
+            for (StringRef role:{"initial_state","final_state"})
+                add(role,partition?"token_partition_planar":"fp32_quad_planar",4,stateWords);
+            add("output",partition?"column_partition_planar":"fp16_pair_planar",2,tokens*vectorWords);
+            for (StringRef role:{"decayed","product","remembered","delta"})
+                add(role,"fp32_quad_planar",4,(role=="decayed" || role=="product")?stateWords:vectorWords);
+        } else {
+            // The existing chunk kernel has a mirrored scratch ABI and single-sided public edges.
+            for (StringRef role:{"query","key"}) port(role,"fp16_pair_planar","east",2,tokens*heads*(kd/32));
+            for (StringRef role:{"value","output"}) port(role,"fp16_pair_planar","east",2,tokens*heads*(vd/32));
+            for (StringRef role:{"decay","beta"}) port(role,"fp32_scalar_broadcast_planar","east",4,tokens*heads);
+            port("initial_state","fp32_quad_planar","east",4,heads*kd*(vd/32));
+            port("final_state","fp32_quad_planar","west",4,heads*kd*(vd/32));
+            for (auto [id,request]:llvm::enumerate(analysis::native_gdn_workspace()))
+                port("arena_"+std::to_string(id),"fp16_pair_planar","both",2,request.rows);
+        }
+        choice.set("ports",ports.getDictionary(b.getContext()));
+        choices.push_back(choice.getDictionary(b.getContext()));
+    }
+    return choices.empty()?ArrayAttr{}:b.getArrayAttr(choices);
+}
+
+static DictionaryAttr scaledMatvecResources(kernel::ScaledMatvecOp op,
+                                            const target::LPUTargetModel &model) {
+    Builder b(op.getContext());
+    NamedAttrList resources;
+    const auto m=op.getMatrix().getType(), d=op.getScale().getType();
+    const auto k=op.getVector().getType(), p=op.getProduct().getType();
+    const int64_t lanes=model.memory().bytes_per_word;
+    if (lanes!=32 || model.throughput().mxm_weight_buffers<2)
+        throw std::runtime_error("scaled_matvec requires 32 lanes and two weight buffers");
+    auto add=[&](StringRef role,RankedTensorType type) {
+        const int64_t planes=type.getElementType().isF32()?4:2;
+        const int64_t cols=type.getDimSize(1);
+        int64_t words;
+        if (cols<=0 || type.getDimSize(0)<=0 ||
+            llvm::MulOverflow(type.getDimSize(0),1+(cols-1)/lanes,words))
+            throw std::runtime_error("invalid scaled_matvec tile size for "+role.str());
+        resources.set(role,b.getDictionaryAttr({
+            b.getNamedAttr("kind",b.getStringAttr(planes==4?"fp32_quad_planar":"fp16_pair_planar")),
+            b.getNamedAttr("hemisphere",b.getStringAttr("both")),
+            b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(words))}));
+    };
+    add("matrix_placement",m); add("scale_placement",d); add("vector_placement",k);
+    add("scaled_placement",m); add("product_placement",p);
+    auto broadcast=RankedTensorType::get({d.getDimSize(1),lanes},d.getElementType());
+    add("scale_table",broadcast);
+    if (!op.getEpilogue().empty()) {
+        add("value_placement",cast<RankedTensorType>(op.getEpilogue()[0].getType()));
+        add("coefficient_placement",d); add("correction_placement",p); add("coefficient_table",broadcast);
+        if (op.getCorrection().size()>=2) {
+            add("updated_placement",m);
+            auto ingress=op->getParentOfType<ModuleOp>()->getAttrOfType<BoolAttr>("ftlpu.vector_fp32_ingress");
+            const bool full=ingress && ingress.getValue() && m.getElementType().isF32();
+            auto rows=RankedTensorType::get({p.getDimSize(1),lanes},full?b.getF32Type():b.getBF16Type());
+            add("correction_table",rows);
+            if (k.getDimSize(0)>1) add("correction_table_alt",rows);
+            if (op.getEpilogue().size()==3) {
+                add("query_placement",k); add("readout_placement",p);
+            }
+        }
+    }
+    return resources.getDictionary(b.getContext());
+}
+static ArrayAttr contractionResources(Function f,const target::LPUTargetModel &model) {
+    SmallVector<Attribute> resources;
+    for (auto op:f.getOps<kernel::ScaledMatvecOp>()) resources.push_back(scaledMatvecResources(op,model));
+    return resources.empty()?ArrayAttr{}:ArrayAttr::get(f.getContext(),resources);
+}
+
+DictionaryAttr denseAttentionResources(Builder &b, DictionaryAttr config, const target::LPUTargetModel &model) {
+    auto get=[&](StringRef name) {
+        auto field=config.getAs<IntegerAttr>(name);
+        if (!field) throw std::runtime_error("missing dense attention dimension "+name.str());
+        return field.getInt();
+    };
+    const auto q=get("seq_len"), k=get("kv_seq_len"), h=get("query_heads"), kv=get("kv_heads"), d=get("head_dim");
+    const auto &hw=model.throughput();
+    if (hw.mxm_rows!=32 || hw.lanes_per_tile!=8 || hw.tile_rows!=4 ||
+        model.memory().hemispheres!=2 || model.memory().banks_per_slice<2 || q<=0 || (q!=1 && q%32) ||
+        k<=0 || k%32 || h<=0 || kv<=0 || h%kv || (d!=32 && d!=64 && d!=128 && d!=512))
+        throw std::runtime_error("unsupported dense attention port geometry");
+    auto product=[](std::initializer_list<int64_t> factors) {
+        int64_t value=1;
+        for (auto f:factors) if (llvm::MulOverflow(value,f,value))
+            throw std::runtime_error("dense attention port size overflows");
+        return value;
+    };
+    const int64_t blocks=d/32, half=std::max<int64_t>(1,blocks/2), queryTiles=q==1 ? 1 : q/32;
+    const int64_t stride=queryTiles*32, contextWords=product({h,q,blocks});
+    const bool paired=contextWords<=model.memory().sram_depth_rows/2;
+    NamedAttrList ports;
+    auto add=[&](StringRef name,StringRef kind,int64_t planes,int64_t words,int64_t heads,int64_t tokenStride,
+                 StringRef role={}) {
+        NamedAttrList port;
+        port.set("kind",b.getStringAttr(kind)); port.set("dtype",b.getStringAttr("bf16"));
+        port.set("hemisphere",b.getStringAttr("both"));
+        port.set("words",b.getI64IntegerAttr(words)); port.set("word_planes",b.getI64IntegerAttr(planes));
+        port.set("heads",b.getI64IntegerAttr(heads)); port.set("head_dim",b.getI64IntegerAttr(d));
+        port.set("query_heads_per_kv",b.getI64IntegerAttr(h/kv)); port.set("token_stride",b.getI64IntegerAttr(tokenStride));
+        if (!role.empty()) port.set("dense_attention_role",b.getStringAttr(role));
+        // Conventional attention finishes QK, softmax and the probability
+        // transpose before PV begins. These ports have no queue use in PV.
+        if (lastUseBeforePv(name))
+            port.set("last_use_before_pv",b.getUnitAttr());
+        if (name=="query" || name=="key") port.set("reduction_split",b.getI64IntegerAttr(half));
+        if (name=="context") {
+            port.set("mirrored",b.getBoolAttr(true)); port.set("head_block_packed",b.getBoolAttr(paired));
+            port.set("hemisphere_paired",b.getBoolAttr(paired));
+        }
+        ports.set(name,port.getDictionary(b.getContext()));
+    };
+    add("query","fp16_query_iw",16,product({h,half,queryTiles,4}),h,stride,"query");
+    add("key","fp16_head_planar",4,product({kv,half,k}),kv,k,"key");
+    add("value","fp16_value_x16",32,product({kv,blocks,k/32,4}),kv,k,"value");
+    for (StringRef name:{"score","score_mxm1","exp","exp_mxm1"})
+        add(name,"fp16_score_block",4,product({h,queryTiles,k}),h,stride);
+    for (StringRef name:{"causal_mask","causal_mask_mxm1"}) add(name,"fp16_causal_mask_tile",2,31,h,stride);
+    add("probability_pack","fp16_probability_x16",16,product({h,queryTiles,k/8}),h,stride);
+    add("probability_diagonal","fp16_probability_diagonal",16,product({h,queryTiles,k/32,4}),h,stride);
+    add("context",paired?"fp16_pair_planar":"fp16_head_planar",paired?2*std::min<int64_t>(kv,2):2*blocks,paired?contextWords:h*q,h,q,"context");
+    return ports.getDictionary(b.getContext());
+}
+
+static DictionaryAttr nativeDenseResources(Function f,const target::LPUTargetModel &model) {
+    auto cores=f.getOps<kernel::AttentionCoreOp>();
+    if (!llvm::hasSingleElement(cores)) return {};
+    auto core=*cores.begin();
+    auto strategy=core.getConfig().getAs<StringAttr>("attention_strategy");
+    if (strategy && strategy.getValue()=="flash_tile") return {};
+    Builder b(f.getContext());
+    return denseAttentionResources(b,core.getConfig(),model);
+}
+
+static DictionaryAttr nativeFlashResources(Function f, const target::LPUTargetModel &model) {
+    auto cores=f.getOps<kernel::AttentionCoreOp>();
+    if (!llvm::hasSingleElement(cores)) return {};
+    Builder b(f.getContext());
+    return flashTileResources(b,(*cores.begin()).getConfig(),model);
+}
+
+// Select the existing L2 implementation and describe all of its buffers before
+// the Tensor binder chooses slices, bank numbers or rows.
+static ArrayAttr l2Resources(Function f,const target::LPUTargetModel &model) {
+    Builder b(f.getContext());
+    SmallVector<Attribute> tables;
+    auto module=f->getParentOfType<ModuleOp>();
+    auto wide=module->getAttrOfType<BoolAttr>("ftlpu.sxm_wide");
+    auto legacy=module->getAttrOfType<BoolAttr>("ftlpu.norm_distributed16");
+    for (auto op:f.getOps<kernel::L2NormOp>()) {
+        const auto type=op.getInput().getType();
+        const int64_t rows=type.getDimSize(0), width=type.getDimSize(1);
+        const auto &hw=model.throughput();
+        if (hw.mxm_rows!=32 || hw.lanes_per_tile!=8 || rows<=0 || rows%32 || width<=0 || width%32)
+            throw std::runtime_error("L2Norm requires tile-aligned rows and width on a 32x8 target");
+        const bool planar=wide && wide.getValue() && !(legacy && legacy.getValue()) && rows==32 &&
+            hw.tile_rows==4 && model.memory().bytes_per_word==32 && width<model.memory().words_per_bank;
+        int64_t elements;
+        if (llvm::MulOverflow(rows,width,elements)) throw std::runtime_error("L2Norm domain overflows");
+        const int64_t words=planar?width:elements/(32*8);
+        const auto publicLayout=planar?"fp16_pair_planar":"fp16_mxm_distributed_16";
+        const auto replayLayout=planar?"fp16_pair_planar":"fp16_vxm_distributed_16";
+        NamedAttrList roles;
+        auto add=[&](StringRef name,StringRef layout,int64_t n) {
+            roles.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(layout)),
+                b.getNamedAttr("hemisphere",b.getStringAttr("both")),
+                b.getNamedAttr("word_planes",b.getI64IntegerAttr(planar?2:16)),
+                b.getNamedAttr("words",b.getI64IntegerAttr(n))}));
+        };
+        add("input_allocations",publicLayout,words);
+        add("result_allocations",publicLayout,words);
+        add("replay",replayLayout,words+rows/32);
+        if (!planar) add("feedback_output",replayLayout,words);
+        tables.push_back(roles.getDictionary(b.getContext()));
+    }
+    return tables.empty()?ArrayAttr{}:b.getArrayAttr(tables);
+}
+
+// Select the native VXM operand layout from SSA shapes. Allocation consumes
+// this choice after the tile's argument and result ports have been verified.
+static StringAttr vectorOperandLayout(Function f) {
+    auto ops=f.getOps<kernel::VectorAluOp>();
+    if (ops.empty()) return {};
+    auto scalar=f->getAttrOfType<BoolAttr>("ftlpu.vector_scalar_layout");
+    auto update=f->getAttrOfType<BoolAttr>("ftlpu.vector_packed_update");
+    auto canPack=[](kernel::VectorAluOp op) {
+        auto axis=op->getAttrOfType<IntegerAttr>("reduction_axis");
+        if (op.getReduce() && axis && axis.getInt()==0) return true;
+        if (llvm::StringSwitch<bool>(op.getKind())
+                .Case("head_last_row_scale_transpose",true).Case("head_cross_product",true).Case("gram_row_scale",true)
+                .Case("head_mask",true).Case("cross_gram",true).Case("weighted_gram",true).Case("unit_lower_solve",true)
+                .Case("unit_lower_solve_blocked",true).Case("head_scale",true).Case("unit_lower_inverse",true).Case("head_matmul",true)
+                .Default(false)) return true;
+        const auto lhs=op.getLhs().getType(),rhs=op.getRhs().getType();
+        return !op.getReduce() && (op.getUseImmediate() ||
+            (lhs.getDimSize(1)==rhs.getDimSize(1) && (lhs.getDimSize(0)==rhs.getDimSize(0) || rhs.getDimSize(0)==1)));
+    };
+    const bool packed=!(scalar && scalar.getValue()) && ((update && update.getValue()) || llvm::all_of(ops,canPack));
+    return StringAttr::get(f.getContext(),packed ? "channel_words" : "broadcast_elements");
+}
+
+// Select issue chains and RNE spill boundaries on a logical copy. Each stage
+// exposes both operand ports, including any external value shared by stages.
+static ArrayAttr ordinaryVectorChains(Function f, const target::LPUTargetModel &model,
+                                      std::optional<ArrayAttr> saved = std::nullopt) {
+    auto original=f.getOps<kernel::VectorAluOp>();
+    const auto count=std::distance(original.begin(),original.end());
+    if (count<2 || size_t(count+1)!=f.front().getOperations().size()) return {};
+    for (auto op:original)
+        if (!llvm::StringSwitch<bool>(op.getKind())
+                .Case("add",true).Case("subtract",true).Case("multiply",true).Case("negate",true)
+                .Case("max",true).Case("min",true).Case("exp",true).Case("log",true)
+                .Case("reciprocal",true).Case("rsqrt",true).Case("bypass",true).Case("cast",true)
+                .Case("reduce_sum",true).Default(false))
+            return {};
+    auto module=f->getParentOfType<ModuleOp>();
+    OwningOpRef<ModuleOp> scope=ModuleOp::create(f.getLoc());
+    (*scope)->setAttrs(module->getAttrs());
+    Function work=f.clone();
+    scope->push_back(work);
+    SmallVector<kernel::VectorAluOp> ops;
+    for (auto op:work.getOps<kernel::VectorAluOp>()) ops.push_back(op);
+    Builder b(f.getContext());
+    const bool packed=vectorOperandLayout(f).getValue()=="channel_words";
+    auto flag=[](Operation *o,StringRef name){auto a=o->getAttrOfType<BoolAttr>(name);return a && a.getValue();};
+    const bool update=flag(f,"ftlpu.vector_packed_update");
+    bool both=update || f->hasAttr("ftlpu.vector_bf16_spill") || f->hasAttr("ftlpu.vector_fixed_ports") ||
+              (!packed && flag(module,"ftlpu.vector_fp32_ingress"));
+    for (auto stage:ops) {
+        auto axis=stage->getAttrOfType<IntegerAttr>("reduction_axis");
+        both |= (stage.getReduce() && axis && axis.getInt()==0) || (!packed && stage->hasAttr("ftlpu.vector_require_fp32"));
+    }
+    if (saved && (!*saved || saved->size() != ops.size()))
+        throw std::runtime_error("saved VXM chain stages conflict with Kernel stage count");
+    // An independently supplied Plan can legally stop a chain before the next
+    // operation. Validate the chosen group in isolation, without considering
+    // later stages when checking its ALU ports and Previous dependencies.
+    auto groupColumns = [&](size_t first) {
+        auto candidates = llvm::ArrayRef(ops).drop_front(first);
+        if (!saved) return schedule::vectorIssueColumns(candidates, packed);
+        auto descriptor = dyn_cast<DictionaryAttr>((*saved)[first]);
+        auto columns = descriptor ? descriptor.getAs<DenseI64ArrayAttr>("columns") : DenseI64ArrayAttr{};
+        if (!columns || columns.empty() || size_t(columns.size()) > candidates.size())
+            throw std::runtime_error("saved VXM chain stages conflict with Kernel group length");
+        auto legal = schedule::vectorIssueColumns(candidates.take_front(columns.size()), packed);
+        if (!llvm::equal(legal, columns.asArrayRef()))
+            throw std::runtime_error("saved VXM chain stages conflict with ALU or operand ports");
+        return legal;
+    };
+    SmallVector<bool> rounded(ops.size(),false);
+    if (f->hasAttr("ftlpu.vector_bf16_spill") && flag(module,"ftlpu.vector_bf16_rne_spill")) {
+        for (size_t i=0;i<ops.size();) {
+            i+=groupColumns(i).size();
+            auto stage=ops[i-1]; auto result=stage.getResult(); auto type=result.getType();
+            if (type.getElementType().isF32() && !stage->hasAttr("ftlpu.vector_require_fp32") &&
+                llvm::none_of(result.getUsers(),[](Operation *use){return isa<func::ReturnOp>(use);})) {
+                rounded[i-1]=true;
+                result.setType(RankedTensorType::get(type.getShape(),b.getBF16Type()));
+            }
+        }
+    }
+    const int64_t lanes=model.memory().bytes_per_word;
+    auto port=[&](RankedTensorType t) {
+        int64_t cols=t.getDimSize(1),words;
+        const int64_t planes=t.getElementType().isF32()?4:2;
+        const bool channels=packed && !(update && cols==1);
+        if (cols<=0 || lanes<=0 || t.getDimSize(0)<=0 ||
+            llvm::MulOverflow(t.getDimSize(0),channels?1+(cols-1)/lanes:cols,words))
+            throw std::runtime_error("invalid VXM chain width");
+        return b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(channels?
+            (planes==4?"fp32_quad_planar":"fp16_pair_planar"):(planes==4?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar"))),
+            b.getNamedAttr("hemisphere",b.getStringAttr(both?"both":"west")),b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(words))});
+    };
+    SmallVector<Attribute> result;
+    for (size_t first=0;first<ops.size();) {
+        auto columns=groupColumns(first);
+        for (size_t j=0;j<columns.size();++j) {
+            auto stage=ops[first+j];
+            auto ports=b.getDictionaryAttr({b.getNamedAttr("ftlpu.vector_lhs_placement",port(stage.getLhs().getType())),
+                b.getNamedAttr("ftlpu.vector_rhs_placement",port(stage.getRhs().getType())),
+                b.getNamedAttr("ftlpu.vector_result_placement",port(stage.getResult().getType()))});
+            result.push_back(b.getDictionaryAttr({b.getNamedAttr("ports",ports),
+                b.getNamedAttr("columns",b.getDenseI64ArrayAttr(j?llvm::ArrayRef<int64_t>{}:llvm::ArrayRef<int64_t>(columns))),
+                b.getNamedAttr("round_bf16",b.getBoolAttr(rounded[first+j]))}));
+        }
+        first+=columns.size();
+    }
+    return b.getArrayAttr(result);
+}
+
+// Long BF16 K tiles have two mirrored matrix ports, a partitioned FP32
+// drain, and optionally a VXM add fed by the MXM product and the old sum.
+static ArrayAttr kTilePorts(Function f,const target::LPUTargetModel &model) {
+    auto ops=f.getOps<kernel::VectorAluOp>();
+    auto count=std::distance(ops.begin(),ops.end());
+    if (count<1 || count>3 || size_t(count+1)!=f.front().getOperations().size()) return {};
+    auto product=*ops.begin();
+    auto precision=product->getAttrOfType<StringAttr>("mxm_precision");
+    auto lhs=product.getLhs().getType(), rhs=product.getRhs().getType(), dst=product.getResult().getType();
+    const int64_t lanes=model.memory().bytes_per_word;
+    if (product.getKind()!="head_matmul" || !precision || precision.getValue()!="bf16" ||
+        lanes!=32 || model.throughput().mxm_rows!=lanes || lhs.getRank()!=2 || rhs.getRank()!=2 ||
+        dst.getRank()!=2 || !lhs.getElementType().isBF16() || !rhs.getElementType().isBF16() ||
+        !dst.getElementType().isF32()) return {};
+    const auto k=lhs.getDimSize(1);
+    const auto columns=rhs.getDimSize(1);
+    if (k<lanes || k%lanes || k>std::numeric_limits<int64_t>::max()/2 ||
+        lhs.getDimSize(0)!=2*lanes || rhs.getDimSize(0)!=2*k ||
+        dst.getDimSize(0)!=2*lanes || dst.getDimSize(1)!=columns) return {};
+    // One K32 PV product reads head-partitioned operands. A longer K
+    // contraction reads mirrored operands and can fold the previous sum.
+    if (k==lanes) {
+        if (columns!=lanes && columns!=2*lanes) return {};
+    } else if (columns!=lanes) return {};
+    if (count>=2) {
+        auto sum=*std::next(ops.begin());
+        if (!kernel::isNativeMatmulAdd(product,sum)) return {};
+        if (count==3 && !kernel::isNativeMatmulCast(sum,*std::next(ops.begin(),2))) return {};
+    }
+    Builder b(f.getContext());
+    auto port=[&](RankedTensorType t,StringRef kind) {
+        return b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(kind)),
+            b.getNamedAttr("hemisphere",b.getStringAttr("both")),
+            b.getNamedAttr("word_planes",b.getI64IntegerAttr(t.getElementType().isF32()?4:2)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(t.getDimSize(0)*(t.getDimSize(1)/lanes)))});
+    };
+    SmallVector<Attribute> stages;
+    for (auto op:ops) {
+        auto inputKind=op!=product?"fp32_quad_planar":
+            k==lanes?"token_partition_planar":"fp16_pair_planar";
+        stages.push_back(b.getDictionaryAttr({
+            b.getNamedAttr("ftlpu.vector_lhs_placement",port(op.getLhs().getType(),inputKind)),
+            b.getNamedAttr("ftlpu.vector_rhs_placement",port(op.getRhs().getType(),inputKind)),
+            b.getNamedAttr("ftlpu.vector_result_placement",port(op.getResult().getType(),"token_partition_east_first_planar"))}));
+    }
+    return b.getArrayAttr(stages);
+}
+
+static ArrayAttr fixedResourceNames(Function f) {
+    Builder b(f.getContext());
+    if (!f.getOps<kernel::PackedFp4ProjectionOp>().empty())
+        return b.getStrArrayAttr({"input","weight","scale","output"});
+    if (!f.getOps<kernel::MoeOp>().empty())
+        return b.getStrArrayAttr({"hidden","router_hidden","scores","packed","expert","output"});
+    return {};
+}
+
+// Named private matrices are relative word domains. Their MEM queues and
+// the two coefficient banks are bound after the Plan has been verified.
+static DictionaryAttr triangularVectorPorts(kernel::VectorAluOp op,const target::LPUTargetModel &model) {
+    const auto kind=op.getKind();
+    const bool solve=kind=="unit_lower_solve" || kind=="unit_lower_solve_blocked";
+    const bool scale=kind=="head_scale", inverse=kind=="unit_lower_inverse";
+    const auto precision=op->getAttrOfType<StringAttr>("mxm_precision");
+    const bool product=kind=="head_matmul" && (!precision || precision.getValue()!="bf16");
+    if ((!solve && !scale && !inverse && !product) || model.memory().bytes_per_word!=32) return {};
+    const auto lhs=op.getLhs().getType(),rhs=op.getRhs().getType(),out=op.getResult().getType();
+    if (lhs.getRank()!=2 || rhs.getRank()!=2 || out.getRank()!=2 || !out.getElementType().isF32() ||
+        !rhs.getElementType().isF32() || !(lhs.getElementType().isF32() || (scale && lhs.getElementType().isBF16())) ||
+        !out.hasStaticShape() || out.getDimSize(0)%64 || out.getDimSize(1)%32 ||
+        (!scale && lhs.getDimSize(1)!=32)) return {};
+    Builder b(op.getContext());
+    NamedAttrList ports;
+    auto add=[&](StringRef name,StringRef layout,int64_t planes,int64_t words) {
+        ports.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(layout)),
+            b.getNamedAttr("hemisphere",b.getStringAttr("both")),b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(words))}));
+    };
+    auto operand=[&](StringRef role,RankedTensorType type,StringRef layout) {
+        if (type.getDimSize(0)<=0 || type.getDimSize(1)<=0) throw std::runtime_error("invalid triangular operand");
+        int64_t words;
+        if (llvm::MulOverflow(type.getDimSize(0),1+(type.getDimSize(1)-1)/32,words))
+            throw std::runtime_error("triangular operand exceeds symbolic word range");
+        add(role,layout,type.getElementType().isF32()?4:2,words);
+    };
+    const StringRef east="token_partition_east_first_planar",west="token_partition_planar",fp32="fp32_quad_planar";
+    operand("ftlpu.vector_lhs_placement",lhs,scale?(lhs.getElementType().isF32()?fp32:StringRef("fp16_pair_planar")):
+            solve || inverse?east:west);
+    operand("ftlpu.vector_rhs_placement",rhs,scale?fp32:inverse?east:west);
+    operand("ftlpu.vector_result_placement",out,solve || product?east:west);
+    if (scale || solve) {
+        for (auto role:{"solve.coefficients","solve.coefficients_alternate"}) add(role,fp32,4,32);
+        if (solve) add("solve.feedback",fp32,4,out.getDimSize(1));
+        if (kind=="unit_lower_solve_blocked") {
+            add("solve_block.weight_tile","fp16_pair_planar",2,32);
+            add("solve_block.product",fp32,4,out.getDimSize(1)/2);
+        }
+    } else {
+        add("solve_mxm.weight_tile","fp16_pair_planar",2,32);
+        for (auto role:{"solve_mxm.a1","solve_mxm.a2","solve_mxm.b1","solve_mxm.b2","solve_mxm.residual_bridge"})
+            add(role,fp32,4,32);
+        if (inverse) for (auto role:{"solve_mxm.t0","solve_mxm.t1","solve_mxm.p0","solve_mxm.p1"})
+            add(role,fp32,4,32);
+    }
+    return ports.getDictionary(b.getContext());
+}
+
+// The single ordinary ALU operation has two MEM ingress ports and one drain.
+// More specialized operators, such as triangular solve, also have private tables.
+static DictionaryAttr singleVectorPorts(Function f,const target::LPUTargetModel &model) {
+    auto ops=f.getOps<kernel::VectorAluOp>();
+    if (f.front().getOperations().size()!=2 || !llvm::hasSingleElement(ops)) return {};
+    auto op=*ops.begin();
+    if (auto ports=triangularVectorPorts(op,model)) return ports;
+    const auto kind=op.getKind();
+    if (kind!="add" && kind!="subtract" && kind!="multiply" && kind!="negate" &&
+        kind!="max" && kind!="min" && kind!="exp" && kind!="log" && kind!="reciprocal" &&
+        kind!="rsqrt" && kind!="bypass" && kind!="reduce_sum") return {};
+    Builder b(f.getContext());
+    const bool packed=vectorOperandLayout(f).getValue()=="channel_words";
+    auto flag=[](Operation *owner,StringRef name) {
+        auto arg=owner->getAttrOfType<BoolAttr>(name); return arg && arg.getValue();
+    };
+    auto update=flag(f,"ftlpu.vector_packed_update");
+    auto ingress=flag(f->getParentOfType<ModuleOp>(),"ftlpu.vector_fp32_ingress");
+    auto axis=op->getAttrOfType<IntegerAttr>("reduction_axis");
+    bool mirrored=(!packed && (ingress || op->hasAttr("ftlpu.vector_require_fp32"))) ||
+                  update || (op.getReduce() && axis && axis.getInt()==0) ||
+                  f->hasAttr("ftlpu.vector_bf16_spill") || f->hasAttr("ftlpu.vector_fixed_ports");
+    NamedAttrList ports;
+    auto add=[&](StringRef name,RankedTensorType value,bool result) {
+        const int64_t planes=value.getElementType().isF32()?4:2;
+        const bool words=packed && !(update && value.getDimSize(1)==1);
+        const int64_t cols=value.getDimSize(1),lanes=model.memory().bytes_per_word;
+        int64_t count;
+        if (cols<=0 || lanes<=0 || value.getDimSize(0)<=0 || llvm::MulOverflow(value.getDimSize(0),
+                words?1+(cols-1)/lanes:cols,count)) throw std::runtime_error("invalid VXM word count");
+        const auto layout=words?(planes==4?"fp32_quad_planar":"fp16_pair_planar"):
+             (planes==4?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar");
+        ports.set(name,b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr(layout)),
+            b.getNamedAttr("hemisphere",b.getStringAttr(mirrored?"both":result?"west":"east")),
+            b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
+            b.getNamedAttr("words",b.getI64IntegerAttr(count))}));
+    };
+    add("ftlpu.vector_lhs_placement",op.getLhs().getType(),false);
+    add("ftlpu.vector_rhs_placement",op.getRhs().getType(),false);
+    add("ftlpu.vector_result_placement",op.getResult().getType(),true);
+    return ports.getDictionary(b.getContext());
+}
+
+OwningOpRef<ModuleOp> planNativeFunction(Function f) {
+    if (!f.getBody().hasOneBlock()) throw std::runtime_error("native planning requires one Kernel block");
+    f.getContext()->getOrLoadDialect<PlanDialect>();
+    OwningOpRef<ModuleOp> plan = ModuleOp::create(f.getLoc());
+    stamp(*plan, f, "native");
+    if (auto layout=vectorOperandLayout(f)) (*plan)->setAttr("ftlpu.plan.vector_operand_layout",layout);
+    Operations ops(f);
+    OpBuilder b(f.getContext()); b.setInsertionPointToEnd(plan->getBody());
+    std::set<Operation *> claimed;
+    auto add = [&](Operation *root, StringRef strategy, ArrayRef<Operation *> members) {
+        for (auto *op : members)
+            if (!claimed.insert(op).second) throw std::runtime_error("overlapping native fusion groups");
+        addRegion(b, ops, ops.index.lookup(root), strategy, members);
+    };
+    auto graph = kernel::match_decoder_graph(f);
+    for (auto &g : graph.attentions) add(g.output, "attention", g.operations);
+    auto model=target::LPUTargetModel::from_operation(f);
+    if (failed(model)) throw std::runtime_error("invalid target for native operand ports");
+    for (auto &g : graph.ffns) {
+        add(g.output,"ffn",g.operations);
+        if (auto ports=ffnInterface(g,*model)) plan->getBody()->back().setAttr("ffn_interface",ports);
+    }
+    for (auto *op : ops.ordered)
+        if (!isa<func::ReturnOp>(op) && !claimed.count(op)) {
+            add(op, "operator", {op});
+            if (fp8PageWeights(op)) {
+                auto config=target::GraphWeightPaging::resolve(*model,f->getParentOfType<ModuleOp>()->getAttrDictionary());
+                plan->getBody()->back().setAttr("fp8_weight_pages",planFp8WeightPages(op,*model,config.rows));
+            }
+        }
+    llvm::DenseMap<Operation *, int64_t> regionOf;
+    for (auto r : plan->getOps<PlanRegionOp>())
+        for (auto member : r.getMembers()) regionOf[ops.ordered[member]]=r.getIdAttr().getInt();
+
+    if (auto roles=fixedResourceNames(f)) (*plan)->setAttr("ftlpu.plan.fixed_port_roles",roles);
+    if (auto ports=linearProjectionPorts(f,*model)) (*plan)->setAttr("ftlpu.plan.projection_ports",ports);
+    if (auto roles=deltaRuleResources(f,*model)) (*plan)->setAttr("ftlpu.plan.delta_rule_resources",roles);
+    if (auto roles=depthwiseResources(f)) (*plan)->setAttr("ftlpu.plan.depthwise_resources",roles);
+    if (auto roles=rmsNormResources(f,*model)) (*plan)->setAttr("ftlpu.plan.rms_resources",roles);
+    if (auto roles=l2Resources(f,*model)) (*plan)->setAttr("ftlpu.plan.l2_resources",roles);
+    if (auto stages=ordinaryVectorChains(f,*model)) (*plan)->setAttr("ftlpu.plan.vector_chains",stages);
+    if (auto ports=singleVectorPorts(f,*model)) (*plan)->setAttr("ftlpu.plan.vector_ports",ports);
+    if (auto ports=kTilePorts(f,*model)) (*plan)->setAttr("ftlpu.plan.mxm_k_tile_ports",ports);
+    if (auto resources=contractionResources(f,*model))
+        (*plan)->setAttr("ftlpu.plan.scaled_matvec_resources",resources);
+    if (auto resources=nativeDenseResources(f,*model))
+        (*plan)->setAttr("ftlpu.plan.dense_attention_resources",resources);
+    if (auto resources=nativeFlashResources(f,*model))
+        (*plan)->setAttr("ftlpu.plan.flash_resources",resources);
+    auto addValue = [&](Value value, int64_t owner, int64_t output, StringRef layout) {
+        int64_t last=-1;
+        for (auto &use : value.getUses()) last=std::max(last,ops.index.lookup(use.getOwner()));
+        OperationState buffer(f.getLoc(),PlanBufferOp::getOperationName());
+        buffer.addTypes(value.getType());
+        buffer.addAttribute("producer_index",b.getI64IntegerAttr(owner));
+        buffer.addAttribute("output",b.getI64IntegerAttr(output));
+        buffer.addAttribute("producer",b.getStringAttr(owner<0 ? "function_argument" : ops.ordered[owner]->getName().getStringRef()));
+        buffer.addAttribute("layout",b.getStringAttr(layout));
+        buffer.addAttribute("hemisphere",b.getStringAttr("operand_port"));
+        buffer.addAttribute("last_use",b.getI64IntegerAttr(last));
+        if (auto argument=dyn_cast<BlockArgument>(value))
+            buffer.addAttribute("input_ports",argumentPorts(argument,f,*model));
+        auto storage=b.create(buffer)->getResult(0);
+        for (auto &use : value.getUses()) {
+            auto *consumer=use.getOwner();
+            const auto i=ops.index.lookup(consumer);
+            bool ret=isa<func::ReturnOp>(consumer);
+            bool internal=!ret && owner>=0 && regionOf.lookup(ops.ordered[owner])==regionOf.lookup(consumer);
+            OperationState edge(f.getLoc(),PlanHandoffOp::getOperationName());
+            edge.addOperands(storage);
+            edge.addAttribute("consumer",b.getStringAttr(consumer->getName().getStringRef()));
+            edge.addAttribute("consumer_index",b.getI64IntegerAttr(i));
+            edge.addAttribute("input",b.getI64IntegerAttr(use.getOperandNumber()));
+            edge.addAttribute("kind",b.getStringAttr(ret?"public_output":owner<0?"external_load":internal?"region_internal":"region_input"));
+            edge.addAttribute("reason",b.getStringAttr(ret?"caller observes this result":internal?"consumed inside the selected fusion group":"live at region entry"));
+            edge.addAttribute("ports",b.getDictionaryAttr({}));
+            edge.addAttribute("view",b.getDictionaryAttr({}));
+            b.create(edge);
+        }
+    };
+    for (auto arg : f.getArguments()) {
+        const bool weight=isWeightArgument(arg);
+        addValue(arg,-1,arg.getArgNumber(),weight?"weight_operand":"activation_operand");
+    }
+    for (auto *op : ops.ordered)
+        for (auto result : op->getResults()) addValue(result,ops.index.lookup(op),result.getResultNumber(),"region_result");
+    return plan;
+}
+
+NativeBinding bindNativeFunction(ModuleOp plan, Function f) {
+    auto groups = readGroups(plan,f,false);
+    if (plan->getAttr("ftlpu.plan.vector_operand_layout")!=vectorOperandLayout(f))
+        throw std::runtime_error("saved VXM operand layout conflicts with Kernel shapes or port policy");
+    Operations ops(f);
+    NativeBinding result;
+    result.weightInputs.resize(f.getNumArguments(),false);
+    result.inputPorts.resize(f.getNumArguments());
+    auto model=target::LPUTargetModel::from_operation(f);
+    if (failed(model)) throw std::runtime_error("invalid target for saved native ports");
+    if (plan->getAttr("ftlpu.plan.fixed_port_roles")!=fixedResourceNames(f))
+        throw std::runtime_error("saved fixed device port roles conflict with Kernel");
+    if (plan->getAttr("ftlpu.plan.projection_ports")!=linearProjectionPorts(f,*model))
+        throw std::runtime_error("saved projection port geometry conflicts with Kernel");
+    if (plan->getAttr("ftlpu.plan.delta_rule_resources")!=deltaRuleResources(f,*model))
+        throw std::runtime_error("saved GDN strategy or port geometry conflicts with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.depthwise_resources")!=depthwiseResources(f))
+        throw std::runtime_error("saved Conv1D port geometry conflicts with Kernel");
+    if (plan->getAttr("ftlpu.plan.rms_resources")!=rmsNormResources(f,*model))
+        throw std::runtime_error("saved RMSNorm strategy or ports conflict with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.l2_resources")!=l2Resources(f,*model))
+        throw std::runtime_error("saved L2Norm resources conflict with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.vector_chains")!=ordinaryVectorChains(f,*model,
+            plan->getAttrOfType<ArrayAttr>("ftlpu.plan.vector_chains")))
+        throw std::runtime_error("saved VXM chain stages conflict with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.vector_ports")!=singleVectorPorts(f,*model))
+        throw std::runtime_error("saved VXM port geometry conflicts with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.mxm_k_tile_ports")!=kTilePorts(f,*model))
+        throw std::runtime_error("saved MXM K-tile geometry conflicts with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.scaled_matvec_resources")!=contractionResources(f,*model))
+        throw std::runtime_error("saved scaled_matvec resources conflict with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.dense_attention_resources")!=nativeDenseResources(f,*model))
+        throw std::runtime_error("saved dense attention port geometry conflicts with Kernel or target");
+    if (plan->getAttr("ftlpu.plan.flash_resources")!=nativeFlashResources(f,*model))
+        throw std::runtime_error("saved Flash resource geometry conflicts with Kernel or target");
+    llvm::DenseMap<Operation *,int64_t> regionOf;
+    for (auto &[id,members] : groups)
+        for (auto *op : members) regionOf[op]=id;
+    llvm::DenseSet<Value> covered;
+    for (auto buffer : plan.getOps<PlanBufferOp>()) {
+        auto producer=buffer->getAttrOfType<IntegerAttr>("producer_index");
+        auto last=buffer->getAttrOfType<IntegerAttr>("last_use");
+        if (!producer || !last) throw std::runtime_error("native Plan buffer lacks producer or lifetime");
+        const auto owner=producer.getInt(), output=buffer.getOutputAttr().getInt();
+        Value value;
+        if (owner==-1 && output>=0 && output<f.getNumArguments()) {
+            value=f.getArgument(output);
+            if (buffer.getProducer()!="function_argument" ||
+                (buffer.getLayout()!="weight_operand" && buffer.getLayout()!="activation_operand"))
+                throw std::runtime_error("invalid native argument storage class");
+            result.weightInputs[output]=buffer.getLayout()=="weight_operand";
+            auto arg=f.getArgument(output);
+            auto ports=buffer->getAttrOfType<ArrayAttr>("input_ports");
+            if (result.weightInputs[output]!=isWeightArgument(arg) || !ports || ports!=argumentPorts(arg,f,*model))
+                throw std::runtime_error("saved native storage or port conflicts with Kernel argument "+std::to_string(output));
+            result.inputPorts[output]=ports;
+        } else if (owner>=0 && size_t(owner)<ops.ordered.size() && output>=0 &&
+                   output<ops.ordered[owner]->getNumResults() && buffer.getLayout()=="region_result" &&
+                   buffer.getProducer()==ops.ordered[owner]->getName().getStringRef()) value=ops.ordered[owner]->getResult(output);
+        if (!value || value.getType()!=buffer.getBuffer().getType() || !covered.insert(value).second)
+            throw std::runtime_error("invalid or duplicate native Plan buffer");
+        llvm::SmallDenseSet<OpOperand *> users;
+        for (auto &u : value.getUses()) users.insert(&u);
+        int64_t required=-1;
+        for (auto *op : buffer.getBuffer().getUsers()) {
+            auto e=dyn_cast<PlanHandoffOp>(op);
+            auto i=e ? op->getAttrOfType<IntegerAttr>("consumer_index") : IntegerAttr{};
+            if (!i || i.getInt()<0 || size_t(i.getInt())>=ops.ordered.size()) throw std::runtime_error("invalid consumer ID");
+            auto *user=ops.ordered[i.getInt()];
+            auto port=e.getInputAttr().getInt();
+            StringRef kind=isa<func::ReturnOp>(user)?"public_output":owner<0?"external_load":
+                regionOf.lookup(ops.ordered[owner])==regionOf.lookup(user)?"region_internal":"region_input";
+            if (e.getConsumer()!=user->getName().getStringRef() || e.getKind()!=kind ||
+                port<0 || port>=user->getNumOperands() || !users.erase(&user->getOpOperand(port)))
+                throw std::runtime_error("wrong native Plan operand for "+user->getName().getStringRef().str());
+            required=std::max(required,i.getInt());
+        }
+        if (!users.empty()) {
+            auto *missing=*users.begin();
+            throw std::runtime_error("incomplete Plan: missing "+missing->getOwner()->getName().getStringRef().str()+
+                                     " operand "+std::to_string(missing->getOperandNumber()));
+        }
+        if (last.getInt()!=required) throw std::runtime_error("invalid native Plan lifetime");
+        if (required>=0) result.lastUses[value]=required;
+    }
+    size_t n=f.getNumArguments();
+    for (auto *op : ops.ordered) n+=op->getNumResults();
+    if (covered.size()!=n) throw std::runtime_error("incomplete native Plan buffer coverage");
+    for (auto region : plan.getOps<PlanRegionOp>()) {
+        const auto id = region.getIdAttr().getInt();
+        if (size_t(id) >= ops.ordered.size()) throw std::runtime_error("invalid native region root");
+        auto &members = groups.at(id);
+        if (!llvm::is_contained(members,ops.ordered[id])) throw std::runtime_error("native region omits its root");
+        if (region.getStrategy()=="operator") continue;
+        auto root = dyn_cast<kernel::MatmulOp>(ops.ordered[id]);
+        if (!root) throw std::runtime_error("a fused native region requires a projection root");
+        if (region.getStrategy()=="attention") {
+            auto g=kernel::match_attention_graph(root);
+            if (!g || g->operations!=members) throw std::runtime_error("invalid attention members at saved root");
+            result.graph.attentions.push_back(std::move(*g));
+        } else if (region.getStrategy()=="ffn") {
+            auto g=kernel::match_ffn_graph(root);
+            if (!g || g->operations!=members) throw std::runtime_error("invalid FFN members at saved root");
+            for (auto *op : members)
+                if (op!=root.getOperation() && llvm::any_of(op->getUsers(),[&](auto *u){return !llvm::is_contained(members,u);}))
+                    throw std::runtime_error("selected FFN would hide an externally used intermediate");
+            auto ports=region->getAttrOfType<DictionaryAttr>("ffn_interface");
+            if (ports!=ffnInterface(*g,*model)) throw std::runtime_error("saved FFN interface conflicts with Kernel or target");
+            if (ports) result.ffnInterfaces[root.getOperation()]=ports;
+            result.graph.ffns.push_back(std::move(*g));
+        }
+    }
+    return result;
+}
+} // namespace ftlpu::compiler::plan

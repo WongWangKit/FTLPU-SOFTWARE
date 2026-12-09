@@ -8,7 +8,7 @@ mlir::DictionaryAttr withPlanarRead(mlir::DictionaryAttr home,
   return attrs.getDictionary(&s.context);
 }
 
-bool acceptsPlanarRead(const Node &node, I operand) {
+bool acceptsPlanarRead(const Node &node, I operand) const {
   if(operand<0 || operand>=I(node.inputSlots.size()) || node.inputSlots[operand].empty())return false;
   const auto update=node.function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed_update");
   if(update && update.getValue())return true;
@@ -30,14 +30,32 @@ bool acceptsPlanarRead(const Node &node, I operand) {
       node.inputs[operand].shape.size()==2 && node.inputs[operand].shape[0]==64;
 }
 
-std::optional<fc::analysis::PlanarReadPlan> analyzePlanarView(
-    const Tensor &value,mlir::DictionaryAttr home,std::string &reason) {
-  const auto fail=[&](const char *why)->std::optional<fc::analysis::PlanarReadPlan> {
+using ReadPlan=fc::analysis::PlanarReadPlan;
+
+// Prove the relative word sequence without a physical MEM placement.
+std::optional<ReadPlan> planarReadForRefs(const Tensor &value,I lanes,I capacity,
+    const std::optional<ReadPlan> &sourceView,std::string &reason,
+    const ReadPlan *requiredView=nullptr) const {
+  if (value.refs.empty() || value.shape.size()!=2) {
+    reason="no_matrix_view";
+    return {};
+  }
+  const auto first=value.refs.front();
+  if (first.node<0) { reason="no_producer"; return {}; }
+  const auto &shape=planner.nodes[first.node].outputs[first.output].shape;
+  if (shape.size()!=2) { reason="no_matrix_view"; return {}; }
+  return fc::plan::proveRelativeWordView(value.refs,value.shape[0],value.shape[1],
+      shape[0],shape[1],lanes,capacity,sourceView,reason,requiredView);
+}
+
+std::optional<ReadPlan> analyzePlanarView(const Tensor &value,mlir::DictionaryAttr home,
+    std::string &reason,bool localPort=false) {
+  const auto fail=[&](const char *why)->std::optional<ReadPlan> {
     reason=why;return std::nullopt;
   };
   if(value.refs.empty() || value.shape.size()!=2)return fail("no_matrix_view");
-  const auto first=value.refs.front();const Key source{first.node,first.output};
-  const auto &producer=planner.nodes[source.first].outputs[source.second];
+  const auto first=value.refs.front();
+  const auto &producer=planner.nodes[first.node].outputs[first.output];
   // Native attention uses head ownership and token ordering that differ
   // from an ordinary mirrored column-major planar matrix. Byte-plane count
   // alone cannot establish an affine read view; use densePhysical transport.
@@ -45,35 +63,68 @@ std::optional<fc::analysis::PlanarReadPlan> analyzePlanarView(
   const auto kind=text(home,"kind");
   const bool scalarWords=kind=="fp16_scalar_broadcast_planar" || kind=="fp32_scalar_broadcast_planar";
   const bool packedWords=kind=="fp16_pair_planar" || kind=="fp32_quad_planar";
-  if((!scalarWords && !packedWords) || text(home,"hemisphere")!="both")return fail("ownership_or_storage_format");
+  if((!scalarWords && !packedWords) || (!localPort && text(home,"hemisphere")!="both"))return fail("ownership_or_storage_format");
   if(slices(home).size()!=size_t(value.bytes()) || value.dtype!=producer.dtype)
     return fail("byte_plane_or_precision_change");
   if(producer.shape.size()!=2 || home.get("storage_shape") || home.get("storage_offset"))
     return fail("physical_shape_view_requires_legalization");
   const I lanes=scalarWords?1:s.target.memory().bytes_per_word;
-  const auto sourceView=fc::analysis::decodePlanarRead(home);
-  V offsets;
-  const I rows=value.shape[0],columns=(value.shape[1]+lanes-1)/lanes;
-  for(I c=0;c<columns;++c)for(I r=0;r<rows;++r) {
-    const auto base=value.refs[r*value.shape[1]+c*lanes];
-    const I liveLanes=std::min(lanes,value.shape[1]-c*lanes);
-    if(base.node!=source.first || base.output!=source.second)return fail("multiple_allocations");
-    if(base.index<0 || base.index+liveLanes>producer.size() ||
-       base.index%producer.shape[1]+liveLanes>producer.shape[1] || base.index%producer.shape[1]%lanes)
-      return fail("partial_word_or_lane_change");
-    for(I lane=0;lane<liveLanes;++lane) {
-      const auto ref=value.refs[r*value.shape[1]+c*lanes+lane];
-      if(ref.node!=base.node || ref.output!=base.output || ref.index!=base.index+lane)
-        return fail("lane_permutation");
-    }
-    const I sr=base.index/producer.shape[1],sc=base.index%producer.shape[1]/lanes;
-    const I address=sourceView?sourceView->address(sr,sc):sc*producer.shape[0]+sr;
-    if(address<0 || address>=field(home,"instruction_count"))return fail("view_exceeds_allocation");
-    offsets.push_back(address);
+  return planarReadForRefs(value,lanes,field(home,"instruction_count"),
+                           fc::analysis::decodePlanarRead(home),reason);
+}
+
+// The existing fixed-port VXM schedule can read its local producer in place
+// and fill only the peer's staging rows. Both source views and the other
+// operand still have to clear the physical MEM queue checks.
+void bindLocalPointwiseRead(Node &node,I i,mlir::DictionaryAttr owner,I sourceNode) {
+  auto other=node.in[1-i];
+  auto native=other.getAs<mlir::DictionaryAttr>("native_read_home");
+  if (overlap(owner,other) || (native && overlap(owner,native)) || overlap(owner,node.out.front()) ||
+      llvm::any_of(node.workspaces,[&](auto p){return overlap(owner,p);})) {
+    for (auto &entry:node.accessPlans) if (auto *plan=entry.getAsObject(); plan && plan->getInteger("input")==i)
+      (*plan)["reason"]="mem_icu_queue_conflict";
+    return;
   }
-  auto access=fc::analysis::planPlanarRead(rows,columns,offsets);
-  if(!access)return fail("not_one_affine_3d_domain");
-  return access;
+  mlir::NamedAttrList ports(node.in[i]);
+  ports.set("native_read_home",owner);
+  node.in[i]=ports.getDictionary(&s.context);
+  for (auto &slot:node.inputSlots[i]) slot.set(node.in[i]);
+  for (auto &entry:node.accessPlans) if (auto *plan=entry.getAsObject(); plan && plan->getInteger("input")==i) {
+    entry=J{{"input",i},{"decision","native_local_read_peer_copy"},{"reason","mirror_missing_peer"},
+            {"source_node",sourceNode},{"side",text(owner,"hemisphere")},{"words",node.inputs[i].shape[0]}};
+    break;
+  }
+}
+
+void planLocalPlanarReads(I ni) {
+  auto &node=planner.nodes[ni];
+  if (node.parallel>=0 || node.in.size()!=2 || node.out.size()!=1 ||
+      !node.function->hasAttr("ftlpu.vector_bf16_spill") ||
+      !node.function->hasAttr("ftlpu.vector_independent_ports")) return;
+  const I word=s.target.memory().bytes_per_word;
+  const auto halves=(*node.module)->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_token_halves");
+  // The fixed-port emitter uses token halves for these rows. A native
+  // address view is only legal when both sides execute the same row domain.
+  if (halves && halves.getValue() && node.inputs.front().shape[0]==32) return;
+  for (I i=0;i<2;++i) {
+    const auto &value=node.inputs[i];
+    auto staging=node.in[i];
+    if (node.stagedInputs[i] || !acceptsPlanarRead(node,i) || value.refs.empty() ||
+        value.dtype!="bf16" || value.shape.size()!=2 || value.shape[1]!=word ||
+        staging.get("planar_read") || text(staging,"kind")!="fp16_pair_planar" ||
+        text(staging,"hemisphere")!="both") continue;
+    const auto first=value.refs.front();
+    if (first.node<0) continue;
+    const auto home=cache.at({first.node,first.output});
+    const auto side=text(home,"hemisphere");
+    const auto planes=slices(home);
+    if ((side!="east" && side!="west") || text(home,"kind")!="fp16_pair_planar" ||
+        planes.size()!=2 || planes[1]!=planes[0]+1 ||
+        field(home,"bank_tile_rows") || field(home,"address_stride")!=1) continue;
+    std::string reason;
+    if (auto plan=bindPlannedRead(ni,i,home,reason,true))
+      bindLocalPointwiseRead(node,i,withPlanarRead(home,*plan),first.node);
+  }
 }
 
 // IW loads a column per cycle. A view of an already transposed matrix
@@ -89,7 +140,8 @@ bool planMxmWeightColumns(I ni,I operand) {
      rhs.dtype!="bf16" || rhs.shape!=V{2*k,32} || I(rhs.refs.size())!=rhs.size())return false;
   const auto first=rhs.refs.front();
   const auto home=cache.at({first.node,first.output});
-  if(text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both")return false;
+  const bool partitioned=text(home,"kind")=="token_partition_east_first_planar";
+  if((!partitioned && text(home,"kind")!="fp16_pair_planar") || text(home,"hemisphere")!="both")return false;
   for(I slice:slices(home))
     if(!s.target.transport_latency(fc::target::StreamEndpoint::Mem,fc::target::StreamEndpoint::MxmWeight,
                                    fc::target::StreamDirection::East,slice))return false;
@@ -102,7 +154,16 @@ bool planMxmWeightColumns(I ni,I operand) {
   for(I side=0;side<2;++side)for(I column=0;column<32;++column)for(I i=0;i<k;++i)
     indices.push_back((side*k+i)*32+column);
   std::string reason;
-  auto columns=analyzePlanarView(view(rhs,indices,{64,k}),home,reason);
+  auto matrix=view(rhs,indices,{64,k});
+  std::optional<fc::analysis::PlanarReadPlan> columns;
+  if(partitioned) {
+    const auto &producer=planner.nodes[first.node].outputs[first.output];
+    if(producer.shape.size()!=2 || producer.shape[0]%2 || producer.shape[1]%32 ||
+        slices(home).size()!=2 || field(home,"address_stride")!=1 || home.get("planar_read") ||
+        home.get("storage_offset") || home.get("storage_shape") || field(home,"bank_tile_rows") ||
+        home.get("partition_row_sides") || home.get("dense_attention_role"))return false;
+    columns=partitionedMxmColumns(matrix,first,k,field(home,"instruction_count"));
+  } else columns=analyzePlanarView(matrix,home,reason);
   if(!columns)return false;
   for(I side=0;side<2;++side)
     if(!fc::analysis::slicePlanarRows(*columns,side*32,32))return false;
@@ -114,6 +175,60 @@ bool planMxmWeightColumns(I ni,I operand) {
   node.accessPlans.push_back(J{{"input",operand},{"decision","direct_mxm_weight_columns"},
                                 {"source_node",first.node},{"k_tiles",k/32}});
   return true;
+}
+
+void publishMxmRhsSegments(Node &node,I operand,llvm::ArrayRef<mlir::Attribute> segments,I rows) {
+  mlir::NamedAttrList attrs(llvm::cast<mlir::DictionaryAttr>(segments.front()));
+  attrs.set("mxm_rhs_segments",s.b.getArrayAttr(segments));
+  auto placement=attrs.getDictionary(&s.context);
+  node.in[operand]=placement;
+  for(auto &slot:node.inputSlots[operand])slot.set(placement);
+  node.stagedInputs[operand]=true;
+  node.accessPlans.push_back(J{{"input",operand},{"decision","segmented_native_mxm_read"},
+      {"segments",I(segments.size())},{"logical_words",rows}});
+}
+
+void bindMxmRhsSegments(I ni,I port,const std::map<Key,V> &sources) {
+  auto &node=planner.nodes[ni];
+  const I lanes=s.target.memory().bytes_per_word, rows=node.inputs[port].shape[0], headRows=rows/2;
+  std::map<I,mlir::Attribute> ordered;
+  for (const auto &[src,runs]:sources) {
+    auto home=cache.at(src);
+    if (text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both" ||
+        slices(home).size()!=2 || home.get("storage_shape") || home.get("storage_offset") ||
+        home.get("planar_read") || home.get("dense_attention_role") || field(home,"bank_tile_rows") ||
+        field(home,"address_stride")!=1)
+      throw GraphSramAllocationFailure("Plan requires mirrored contiguous BF16 RHS words at "+node.name);
+    for (auto p:node.workspaces) if (overlap(home,p))
+      throw GraphSramAllocationFailure("planned segmented RHS shares an MXM workspace queue at "+node.name);
+    for (auto p:node.out) if (overlap(home,p))
+      throw GraphSramAllocationFailure("planned segmented RHS shares an MXM output queue at "+node.name);
+    for (I i=0;i<I(node.in.size());++i) {
+      if (i==port) continue;
+      auto other=node.in[i];
+      if (mxmPartialReads.count({ni,i})) {
+        auto prior=node.inputs[i].refs.front();
+        other=cache.at({prior.node,prior.output});
+      }
+      if (overlap(home,other))
+        throw GraphSramAllocationFailure("planned segmented RHS from "+planner.nodes[src.first].name+
+            " shares the MEM queue of MXM operand "+std::to_string(i)+" at "+node.name);
+    }
+    for (size_t at=0;at<runs.size();at+=4) {
+      I row=runs[at]/lanes, offset=runs[at+1]/lanes, remaining=runs[at+2]/lanes;
+      if (offset+remaining>field(home,"instruction_count"))
+        throw GraphSramAllocationFailure("planned segmented RHS exceeds its producer at "+node.name);
+      while (remaining) {
+        const I count=std::min(remaining,headRows-row%headRows);
+        ordered.emplace(row,s.change(home,J{{"base_row",field(home,"base_row")+offset},
+            {"logical_begin",row},{"word_count",count},{"instruction_count",count}}));
+        row+=count;offset+=count;remaining-=count;
+      }
+    }
+  }
+  llvm::SmallVector<mlir::Attribute> segments;
+  for (const auto &[start,segment]:ordered) segments.push_back(segment);
+  publishMxmRhsSegments(node,port,segments,rows);
 }
 
 bool planSegmentedMxmRhs(I ni,I operand) {
@@ -159,24 +274,21 @@ bool planSegmentedMxmRhs(I ni,I operand) {
         {"logical_begin",row},{"word_count",count},{"instruction_count",count}}));
     row+=count;
   }
-  mlir::NamedAttrList attrs(llvm::cast<mlir::DictionaryAttr>(segments.front()));
-  attrs.set("mxm_rhs_segments",s.b.getArrayAttr(segments));
-  auto placement=attrs.getDictionary(&s.context);
-  node.in[operand]=placement;
-  for(auto &slot:node.inputSlots[operand])slot.set(placement);
-  node.stagedInputs[operand]=true;
-  node.accessPlans.push_back(J{{"input",operand},{"decision","segmented_native_mxm_read"},
-      {"segments",I(segments.size())},{"logical_words",2*k}});
+  publishMxmRhsSegments(node,operand,segments,2*k);
   return true;
 }
 
 // A handled operand either adopted a view or must keep its native input
 // role for materialization. Only unhandled operands may try an identity alias.
-bool handlePlanarInput(I ni,I operand) {
+bool handlePlanarInput(I ni,I operand,std::string *bindingFailure=nullptr) {
   auto &node=planner.nodes[ni];
-  if(!acceptsPlanarRead(node,operand))return false;
+  if(!acceptsPlanarRead(node,operand)){
+    if(bindingFailure)*bindingFailure="consumer does not accept affine planar reads on this port";
+    return false;
+  }
   const auto &value=node.inputs[operand];
   const auto fail=[&](const std::string &reason) {
+    if(bindingFailure)*bindingFailure=reason;
     node.accessPlans.push_back(J{{"input",operand},{"decision","materialize_or_legacy"},{"reason",reason}});
     return false;
   };
@@ -186,17 +298,33 @@ bool handlePlanarInput(I ni,I operand) {
   if(text(home,"kind")!=text(expected,"kind") || slices(home).size()!=slices(expected).size())
     return fail("consumer_storage_contract");
   std::string reason;
-  auto access=analyzePlanarView(value,home,reason);
+  auto access=bindPlannedRead(ni,operand,home,reason,false);
   if(!access)return fail(reason);
   // Two independent fixed-port reads cannot occupy the same MEM ICU, even
   // if their source addresses differ. Native matmul's LHS/RHS overlap too.
-  const auto captured=[&](I arg) {
-    const auto args=node.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_capture_arguments");
-    return args && llvm::any_of(args,[&](auto a){return llvm::cast<mlir::IntegerAttr>(a).getInt()==arg;});
-  };
+  const auto captured=node.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_capture_arguments");
   for(I other=0;other<I(node.in.size());++other) {
-    if(other!=operand && !captured(operand) && !captured(other) && overlap(home,node.in[other])) {
-      fail("mem_icu_queue_conflict");
+    // A segmented weight port has no single staging queue. Its binder
+    // checks every physical source against this LHS once the LHS is bound.
+    if (operand==0 && other==1 && mxmRhsReads.count({ni,1}) && mxmWholeLhsReads.count({ni,0}))
+      continue;
+    if (operand==0 && other==1 && mxmWholeLhsReads.count({ni,0})) {
+      const auto rhs=serialMatrixReads.find({ni,1});
+      if (rhs!=serialMatrixReads.end() && rhs->second.contract=="read_mxm_weight_columns") {
+        const auto ref=node.inputs[1].refs.front();
+        if (!overlap(home,cache.at({ref.node,ref.output}))) continue;
+        fail("MXM activation and resident weight columns use the same MEM ICU");
+        return true;
+      }
+    }
+    if (operand==0 && other==2 && mxmWholeLhsReads.count({ni,0}) && mxmPartialReads.count({ni,2})) {
+      const auto prior=node.inputs[other].refs.front();
+      if (!overlap(home,cache.at({prior.node,prior.output}))) continue;
+      fail("MXM LHS conflicts with resident K-tile sum");
+      return true;
+    }
+    if(fc::plan::readsConcurrently(captured,operand,other) && overlap(home,node.in[other])) {
+      fail("simultaneous MEM read conflicts with operand "+std::to_string(other));
       return true;
     }
   }
@@ -255,6 +383,42 @@ bool planDirectPlanarJoin(I ni,const std::vector<mlir::DictionaryAttr>& otherQue
   return true;
 }
 
+// A prepared activation can share storage capacity with the value rows
+// yet cannot read the same MEM ICU when their matrix multiply issues.
+// An as-yet unallocated RHS join may only be a column slice of a live
+// matrix. Prefer other queues for this new LHS buffer so the RHS can
+// subsequently use the ordinary checked affine-view path.
+void allocateMatmulJoin(I ni,const std::vector<mlir::DictionaryAttr> &required) {
+  const auto &node=planner.nodes[ni];
+  auto preferred=required;
+  const auto peers=independentPortPeers.find(ni);
+  if(node.matmulLhsJoin && peers!=independentPortPeers.end()) {
+    for(const auto &[source,output]:peers->second) {
+      if(source<=ni || output!=0)continue;
+      const auto &peer=planner.nodes[source];
+      if(!peer.mirroredJoin || peer.inputs.size()!=1 || peer.inputs[0].refs.empty() ||
+         !planarJoinConsumers(source))continue;
+      const auto &view=peer.inputs[0];const auto ref=view.refs.front();
+      const Key key{ref.node,ref.output};
+      const auto resident=live.find(key);
+      if(resident==live.end() || text(resident->second,"kind")!="fp16_pair_planar" ||
+         llvm::is_contained(preferred,resident->second))continue;
+      std::string reason;
+      if(analyzePlanarView(view,resident->second,reason))preferred.push_back(resident->second);
+    }
+  }
+  if(preferred.size()!=required.size()) {
+    try {
+      allocate({ni,0},node.outputs[0],"both",1,{},preferred);
+      return;
+    } catch(const GraphSramAllocationFailure &) {
+      // The peer's original materialization remains legal if capacity
+      // requires reusing its source queues at distinct addresses.
+    }
+  }
+  allocate({ni,0},node.outputs[0],"both",1,{},required);
+}
+
 // A join is a request for an operand view, not an unconditional expanded
 // buffer. For matrix consumers, repeated logical rows can share storage.
 bool planCompactPlanarJoin(I ni,const std::vector<mlir::DictionaryAttr>& otherQueues) {
@@ -265,23 +429,24 @@ bool planCompactPlanarJoin(I ni,const std::vector<mlir::DictionaryAttr>& otherQu
   // The compact view is exposed only to consumers with the access-plan
   // contract. Unsupported/export consumers must retain normal storage.
   if(!planarJoinConsumers(ni))return false;
-  std::map<std::vector<std::tuple<I,I,I>>,I> unique;
-  V selected,offsets;
-  for(I row=0;row<64;++row) {
-    std::vector<std::tuple<I,I,I>> key;
-    for(I lane=0;lane<32;++lane) {
-      const auto ref=value.refs[row*32+lane];key.emplace_back(ref.node,ref.output,ref.index);
-    }
-    auto [entry,inserted]=unique.emplace(key,I(unique.size()));
-    if(inserted)for(I lane=0;lane<32;++lane)selected.push_back(row*32+lane);
-    offsets.push_back(entry->second);
-  }
-  if(unique.size()==64){node.viewReason="no_repeated_rows";return false;}
-  const auto access=fc::analysis::planPlanarRead(64,1,offsets);
-  if(!access){node.viewReason="not_one_affine_3d_domain";return false;}
-  node.materializedView=view(value,selected,{I(unique.size()),32});
-  auto home=allocate({ni,0},*node.materializedView,"both",1,{},otherQueues);
-  cache[{ni,0}]=live[{ni,0}]=withPlanarRead(home,*access);
-  node.viewReason="compact_unique_rows_with_affine_read";
+  const auto access=fc::plan::compactMxmRows(value.refs);
+  if (!access) {node.viewReason="no_affine_compact_rows";return false;}
+  bindCompactMxmRows(ni,otherQueues,*access);
   return true;
+}
+
+void bindCompactMxmRows(I ni,const std::vector<mlir::DictionaryAttr>& otherQueues,const ReadPlan &access) {
+  auto &node=planner.nodes[ni];
+  const auto &value=node.inputs[0];
+  V selected;
+  for (I row=0;row<access.rows;++row) {
+    const I next=I(selected.size())/32;
+    const I address=access.address(row,0);
+    if (address<0 || address>next) throw GraphSramAllocationFailure("invalid compact MXM row order at "+node.name);
+    if (address==next) for (I lane=0;lane<32;++lane) selected.push_back(row*32+lane);
+  }
+  node.materializedView=view(value,selected,{I(selected.size())/32,32});
+  auto home=allocate({ni,0},*node.materializedView,"both",1,{},otherQueues);
+  cache[{ni,0}]=live[{ni,0}]=withPlanarRead(home,access);
+  node.viewReason="compact_unique_rows_with_affine_read";
 }

@@ -1,7 +1,10 @@
+#include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/vector_capture.hpp"
 #include "ftlpu/sxm/fifo_timing.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
 #include "ftlpu/compiler/Analysis/planar_graph_scratch.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/planar_word_binding.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
@@ -9,6 +12,7 @@
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
 #include "DirectDomainEmitterUtils.hpp"
 #include "FfnEmitterUtils.hpp"
+#include "SiluMultiplyChain.hpp"
 #include "AttentionEmitterUtils.hpp"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APFloat.h"
@@ -202,25 +206,6 @@ Storage storageOf(mlir::DictionaryAttr p)
 // One streamed head followed by immediate operations. Keep multi-use values
 // and quantizing edges as boundaries. This plan also determines SRAM lifetimes:
 // a head operand remains live until the entire chain has drained.
-bool isHeadMatmulAdd(kernel::VectorAluOp product, kernel::VectorAluOp sum)
-{
-    if(!product || !sum || product.getKind()!="head_matmul" || sum.getKind()!="add") return false;
-    const auto precision=product->getAttrOfType<mlir::StringAttr>("mxm_precision");
-    return precision && precision.getValue()=="bf16" && product.getResult().hasOneUse() &&
-        !sum.getUseImmediate() && !sum.getReduce() && sum.getLhs()==product.getResult() &&
-        sum.getRhs().getType()==product.getResult().getType() && sum.getResult().getType()==product.getResult().getType() &&
-        sum.getResult().getType().getElementType().isF32();
-}
-
-bool isHeadMatmulCast(kernel::VectorAluOp sum, kernel::VectorAluOp cast)
-{
-    return cast && cast.getKind()=="multiply" && cast.getUseImmediate() && !cast.getReduce() &&
-        cast.getImmediate().convertToFloat()==1.f && cast.getLhs()==sum.getResult() &&
-        cast.getResult().getType().getElementType().isBF16() &&
-        cast.getResult().getType().getShape()==sum.getResult().getType().getShape() &&
-        llvm::all_of(sum.getResult().getUsers(),[&](mlir::Operation *user){return user==cast.getOperation();});
-}
-
 llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
                                       bool packed)
 {
@@ -247,8 +232,8 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
             && llvm::all_of(head.getResult().getUsers(), [&](auto *user) { return user == next.getOperation(); }))
             return {1, 3};
     }
-    if(ops.size()>=2 && isHeadMatmulAdd(head,ops[1]))
-        return ops.size()>=3 && isHeadMatmulCast(ops[1],ops[2])?
+    if(ops.size()>=2 && kernel::isNativeMatmulAdd(head,ops[1]))
+        return ops.size()>=3 && kernel::isNativeMatmulCast(ops[1],ops[2])?
             llvm::SmallVector<int64_t>{0,1,2}:llvm::SmallVector<int64_t>{0,1};
     // Fuse a matrix contraction and its pointwise epilogue before emitting
     // hardware domains. The intermediate matrix never acquires a MEM stream.
@@ -587,7 +572,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             return op.emitError("axis-zero scan/reduction requires mirrored packed fixed ports");
         const auto kind=op->getAttrOfType<mlir::StringAttr>("reduction_kind");
         const bool maximum=!scan && kind && kind.getValue()=="max";
-        if (!scan && (!fp32Ingress || !op.getUseImmediate() || !kind ||
+        const bool reductionInput=lhsType.getElementType().isBF16() ||
+            (fp32Ingress && lhsType.getElementType().isF32());
+        if (!scan && (!reductionInput || !op.getUseImmediate() || !kind ||
             (kind.getValue()!="add" && !maximum) || op.getKind()!="multiply" ||
             op.getImmediate().convertToFloat()!=1.f || !outType.getElementType().isF32() ||
             outType.getDimSize(0)!=1 || outType.getDimSize(1)!=lhsType.getDimSize(1)))
@@ -865,9 +852,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             const bool reverseGroups=tail->hasAttr("ftlpu.vector_reverse_transpose_groups");
             const auto wide=op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
             const int64_t tile=target.throughput().mxm_rows;
-            if(!wide || !wide.getValue() || partition || update || tile!=32 ||
-               lhsType.getDimSize(0)!=tile || packedColumns!=2 || !outType.getElementType().isBF16())
-                return op.emitError("streamed result transpose requires two full mirrored BF16 tiles and wide SXM");
+            if(!wide || !wide.getValue() || partition || update || tile!=wordElements ||
+               lhsType.getDimSize(0)!=tile || (packedColumns!=1 && packedColumns!=2) || !outType.getElementType().isBF16())
+                return op.emitError("streamed result transpose requires one or two full mirrored BF16 tiles and wide SXM");
             // The fixed chain's final BF16 output appears before its usual
             // MEM write by VXM->MEM transport latency. Capture that exact
             // stream, preserving the cast and the key reduction order.
@@ -876,24 +863,26 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                 target::StreamDirection::East,0);
             llvm::SmallVector<int64_t> identity;
             for(int64_t lane=0;lane<tile;++lane)identity.push_back(lane);
+            const int64_t resultStream=target.streams().streams_per_direction+4;
+            const int64_t fifoLatency=ftlpu::sxm_fifo::first_output_cycle(tile,target.throughput().tile_rows);
             int64_t end=capture;
             for(int64_t side=0;side<2;++side) {
                 const int64_t inputStream=(1-side)*8+6;
                 // Fixed FP32 input occupies reverse ports 0..3. Keep SXM
                 // output on 4/5 while the next tile still enters VXM.
                 attention_detail::emitSxm(r,op.getLoc(),capture,side,"transpose",
-                    {inputStream,inputStream+1},{36,37},identity,"wide_matrix",
+                    {inputStream,inputStream+1},{resultStream,resultStream+1},identity,"wide_matrix",
                     -1,-1,-1,packedColumns,tile);
                 for(int64_t byte=0;byte<2;++byte) {
                     const int64_t slice=outStorage.slice+byte;
-                    const int64_t at=capture+ftlpu::sxm_fifo::output_offset+
+                    const int64_t at=capture+fifoLatency+
                         *target.transport_latency(target::StreamEndpoint::SxmResult,
                             target::StreamEndpoint::Mem,target::StreamDirection::West,slice);
                     // SXM emits each complete transposed group in producer
                     // order. The write addresses can place either group first.
                     direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
                         side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+(reverseGroups?tile:0),
-                        36+byte,tile,1,1,packedColumns,tile,reverseGroups?-tile:tile,1,1,0,-1,outStorage.bank);
+                        resultStream+byte,tile,1,1,packedColumns,tile,reverseGroups?-tile:tile,1,1,0,-1,outStorage.bank);
                     end=std::max(end,at+packedColumns*tile);
                 }
             }
@@ -1041,198 +1030,95 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
 }
 } // namespace
 
+llvm::SmallVector<int64_t> vectorIssueColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,bool packed) {
+    return chainColumns(ops,packed);
+}
+
+static mlir::LogicalResult verifyVectorPorts(llvm::ArrayRef<kernel::VectorAluOp> ops,
+                                             const target::LPUTargetModel &target) {
+    for (auto op : ops) {
+        const auto packed = op->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed");
+        if (!packed) return op.emitError("incomplete vector memory plan: missing packing policy");
+        for (const auto name : {"ftlpu.vector_lhs_placement", "ftlpu.vector_rhs_placement", "ftlpu.vector_result_placement"}) {
+            const auto p = op->getAttrOfType<mlir::DictionaryAttr>(name);
+            if (!p) return op.emitError("incomplete vector memory plan");
+            const auto ids = p.getAs<mlir::ArrayAttr>("slices");
+            const auto bank = p.getAs<mlir::IntegerAttr>("bank");
+            const auto base = p.getAs<mlir::IntegerAttr>("base_row");
+            const auto count = p.getAs<mlir::IntegerAttr>("instruction_count");
+            const auto hemi = p.getAs<mlir::StringAttr>("hemisphere");
+            if (!ids || ids.empty() || !bank || !base || !count || !hemi ||
+                (hemi.getValue() != "east" && hemi.getValue() != "west" && hemi.getValue() != "both") ||
+                bank.getInt() < 0 || bank.getInt() >= target.memory().banks_per_slice ||
+                base.getInt() < 0 || count.getInt() <= 0 ||
+                base.getInt() + count.getInt() > target.memory().sram_depth_rows)
+                return op.emitError("invalid vector memory plan bounds");
+            int64_t prior = -1;
+            for (auto id : ids) {
+                const auto slice = llvm::dyn_cast<mlir::IntegerAttr>(id);
+                if (!slice)
+                    return op.emitError("vector memory plan slice must be an integer");
+                if (slice.getInt() < 0 || slice.getInt() >= target.memory().slices_per_hemisphere)
+                    return op.emitError("vector memory plan slice is outside the target hemisphere: ")
+                        << slice.getInt() << " not in [0, "
+                        << target.memory().slices_per_hemisphere << ") in " << name;
+                if (prior >= 0 && slice.getInt() != prior + 1)
+                    return op.emitError("vector memory plan requires consecutive byte-plane slices");
+                prior = slice.getInt();
+            }
+        }
+    }
+    return mlir::success();
+}
+
 mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     const target::LPUTargetModel& target, bool graphPrototypes)
 {
     if (mlir::failed(planScaledMatvecMemory(function,target,graphPrototypes))) return mlir::failure();
-    // Expand mathematical unary operators before storage planning. Importers
-    // supply sigmoid/softplus semantics, never a hardware approximation or
-    // instruction sequence. Every generated value is executed by VXM.
-    llvm::SmallVector<kernel::VectorAluOp> semantic;
-    function.walk([&](kernel::VectorAluOp op) {
-        if (op.getKind() == "sigmoid" || op.getKind() == "softplus" || op.getKind() == "sqrtsoftplus")
-            semantic.push_back(op);
-    });
-    mlir::IRRewriter expansion(function.getContext());
-    for (auto op : semantic) {
-        if (op->hasAttr("ftlpu.vector_result_placement"))
-            return op.emitError("semantic vector operations must expand before memory planning");
-        expansion.setInsertionPoint(op);
-        const auto alu = [&](llvm::StringRef kind, mlir::Value lhs,
-                             mlir::Value rhs = {}, float immediate = 0.0f) {
-            mlir::OperationState state(op.getLoc(), kernel::VectorAluOp::getOperationName());
-            state.addOperands({lhs, rhs ? rhs : lhs});
-            state.addTypes(op.getResult().getType());
-            state.addAttributes({
-                expansion.getNamedAttr("kind", expansion.getStringAttr(kind)),
-                expansion.getNamedAttr("use_immediate", expansion.getBoolAttr(!rhs)),
-                expansion.getNamedAttr("immediate", expansion.getF32FloatAttr(immediate)),
-                expansion.getNamedAttr("reduce", expansion.getBoolAttr(false)),
-            });
-            return expansion.create(state)->getResult(0);
-        };
-        auto x = op.getLhs();
-        mlir::Value result;
-        if (op.getKind() == "sqrtsoftplus") {
-            // Evaluate exp(-|x|) with FP32 multiplies. Range reduction keeps
-            // the Taylor argument in [-1/2,0]; below exp(-64) even its square
-            // root is < 1.3e-14. This avoids FP16 LUT rounding near Top-K ties.
-            const auto unary = [&](llvm::StringRef kind, mlir::Value a, float imm=0.f) {
-                return alu(kind,a,{},imm);
-            };
-            auto negAbs = unary("negate",alu("max",x,unary("negate",x)));
-            auto z = unary("multiply",unary("max",negAbs,-64.f),1.f/128);
-            auto exponential = unary("add",unary("multiply",z,1.f/40320),1.f/5040);
-            for (float c : {1.f/720,1.f/120,1.f/24,1.f/6,0.5f,1.f,1.f})
-                exponential = unary("add",alu("multiply",exponential,z),c);
-            for (int i=0;i<6;++i) exponential=alu("multiply",exponential,exponential);
-            auto halfExp=exponential;
-            exponential=alu("multiply",exponential,exponential);
-            auto denominator=unary("add",exponential,2.f);
-            auto inv=unary("reciprocal",denominator);
-            inv=alu("multiply",inv,unary("add",unary("negate",alu("multiply",denominator,inv)),2.f));
-            auto t=alu("multiply",exponential,inv);
-            auto square=alu("multiply",t,t);
-            auto p=unary("add",unary("multiply",square,1.f/11),1.f/9);
-            for (float c : {1.f/7,1.f/5,1.f/3,1.f}) p=unary("add",alu("multiply",p,square),c);
-            auto s=alu("add",unary("max",x),unary("multiply",alu("multiply",t,p),2.f));
-            // For small s, sqrt(log1p(t)) differs from sqrt(t) by O(t^1.5).
-            // Use that tail below the FP16 normal range of the rsqrt seed.
-            constexpr float floor=1.f/16384;
-            auto seed=unary("rsqrt",unary("max",s,floor));
-            auto root=alu("multiply",s,seed);
-            result=alu("multiply",root,unary("add",unary("multiply",alu("multiply",root,seed),-0.5f),1.5f));
-            auto tail=unary("negate",unary("max",unary("negate",halfExp),-1.f/128));
-            result=alu("max",result,tail);
-        } else if (op.getKind() == "sigmoid") {
-            auto neg = alu("negate", x);
-            auto exponential = alu("exp", neg);
-            result = alu("reciprocal", alu("add", exponential, {}, 1.0f));
-        } else if (auto policy = function->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_log_softplus");
-                   policy && policy.getValue()) {
-            // Split t=exp(-abs(x)) at an exactly representable boundary.
-            // Log sees >=1+1/16, avoiding FP16 cancellation around 1.
-            // Its baseline is subtracted inside the chain before BF16 spill.
-            // Below the boundary use u-u^2/2+u^3/3 (absolute error <4e-6).
-            constexpr float boundary = 0.0625f;
-            // Commutative max keeps negate -> max(previous, Original) in
-            // one chain. No opposite-side spill/mirror is needed for abs(x).
-            auto absolute = alu("max", alu("negate", x), x);
-            auto exponential = alu("exp", alu("negate", absolute));
-            auto upper = alu("max", exponential, {}, boundary);
-            auto logarithm = alu("log", alu("add", upper, {}, 1.0f));
-            // The standard runtime LUT stores its baseline in FP16. Match
-            // that coefficient exactly so the clamped branch produces zero.
-            llvm::APFloat baseline(std::log1p(boundary));
-            bool losesInfo = false;
-            baseline.convert(llvm::APFloat::IEEEhalf(), llvm::APFloat::rmNearestTiesToEven, &losesInfo);
-            auto large = alu("subtract", logarithm, {}, baseline.convertToFloat());
-            // p(t)=t-t^2/2+t^3/3 is monotone on [0,1], hence
-            // p(min(t,a))=min(p(t),p(a)). Clamp after the polynomial:
-            // every multiply can reuse the chain's Original=t, eliminating
-            // the clamped-t spill and keeping both branch outputs on the
-            // same token hemisphere. C7 performs the final negate/output.
-            float limit=boundary*(1.0f/3.0f);
-            limit=(limit-0.5f)*boundary;
-            limit=(limit+1.0f)*boundary;
-            auto polynomial = alu("add", alu("multiply", exponential, {}, 1.0f/3), {}, -0.5f);
-            polynomial = alu("add", alu("multiply", polynomial, exponential), {}, 1.0f);
-            polynomial = alu("multiply", polynomial, exponential);
-            auto small = alu("negate", alu("max", alu("negate", polynomial), {}, -limit));
-            auto correction = alu("add", large, small);
-            result = alu("add", alu("max", x), correction);
-        } else {
-            // softplus(x) = max(x,0) + 2*atanh(t),
-            // t = exp(-abs(x))/(2+exp(-abs(x))) in [0,1/3].
-            // Six odd Taylor terms bound truncation error below 1.1e-7;
-            // exp never sees a positive input, including for large logits.
-            auto absolute = alu("max", x, alu("negate", x));
-            auto exponential = alu("exp", alu("negate", absolute));
-            auto inverse = alu("reciprocal", alu("add", exponential, {}, 2.0f));
-            auto t = alu("multiply", exponential, inverse);
-            auto square = alu("multiply", t, t);
-            auto polynomial = alu("add", alu("multiply", square, {}, 1.0f/11), {}, 1.0f/9);
-            for (int degree : {7, 5, 3, 1})
-                polynomial = alu("add", alu("multiply", polynomial, square), {}, 1.0f/degree);
-            auto correction = alu("multiply", alu("multiply", polynomial, t), {}, 2.0f);
-            result = alu("add", alu("max", x), correction);
-        }
-        expansion.replaceOp(op, result);
-    }
     llvm::SmallVector<kernel::VectorAluOp> ops;
     function.walk([&](kernel::VectorAluOp op) { ops.push_back(op); });
     if (ops.empty()) return planNativeVectorWorkspaces(function,target);
-    // Capture phases finish before the binary stream starts. Their sources
-    // may share MEM queues with ordinary data reads without simultaneous use.
-    llvm::SmallVector<mlir::Attribute> captured;
-    const auto captureArgument=[&](mlir::Value value) {
-        if(auto arg=llvm::dyn_cast<mlir::BlockArgument>(value))
-            captured.push_back(mlir::IntegerAttr::get(mlir::IntegerType::get(function.getContext(),64),arg.getArgNumber()));
-    };
-    if(ops.size()==2 && matchScaleAdd(ops[0],ops[1]) && ops[0].getRhs()!=ops[0].getLhs() && ops[0].getRhs()!=ops[1].getRhs())
-        captureArgument(ops[0].getRhs());
-    if(ops.size()==2 && matchAddScale(ops[0],ops[1]) && ops[1].getRhs()!=ops[0].getLhs() && ops[1].getRhs()!=ops[0].getRhs())
-        captureArgument(ops[1].getRhs());
-    if(auto fold=matchPointwiseFold(ops);fold.columns.size()==ops.size())
-        for(size_t i=2;i<fold.inputs.size();++i)
-            if(fold.inputs[i]!=fold.inputs[0] && fold.inputs[i]!=fold.inputs[1])captureArgument(fold.inputs[i]);
-    if(!captured.empty())function->setAttr("ftlpu.vector_capture_arguments",mlir::ArrayAttr::get(function.getContext(),captured));
+    plan::recordVectorCaptureArguments(function,ops);
     if (function->hasAttr("ftlpu.vector_bf16_spill") && matchSiluMultiply(function))
         function->setAttr("ftlpu.native_silu_multiply",mlir::UnitAttr::get(function.getContext()));
     // A graph-level plan is authoritative; repeated lowering must not reset it.
     if (llvm::any_of(ops, [](auto op) { return op->hasAttr("ftlpu.vector_result_placement"); })) {
-        for (auto op : ops) {
-            const auto packed = op->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed");
-            if (!packed) return op.emitError("incomplete vector memory plan: missing packing policy");
-            for (const auto name : {"ftlpu.vector_lhs_placement", "ftlpu.vector_rhs_placement", "ftlpu.vector_result_placement"}) {
-                const auto p = op->getAttrOfType<mlir::DictionaryAttr>(name);
-                if (!p) return op.emitError("incomplete vector memory plan");
-                const auto ids = p.getAs<mlir::ArrayAttr>("slices");
-                const auto bank = p.getAs<mlir::IntegerAttr>("bank");
-                const auto base = p.getAs<mlir::IntegerAttr>("base_row");
-                const auto count = p.getAs<mlir::IntegerAttr>("instruction_count");
-                const auto hemi = p.getAs<mlir::StringAttr>("hemisphere");
-                if (!ids || ids.empty() || !bank || !base || !count || !hemi ||
-                    (hemi.getValue() != "east" && hemi.getValue() != "west" && hemi.getValue() != "both") ||
-                    bank.getInt() < 0 || bank.getInt() >= target.memory().banks_per_slice ||
-                    base.getInt() < 0 || count.getInt() <= 0 ||
-                    base.getInt() + count.getInt() > target.memory().sram_depth_rows)
-                    return op.emitError("invalid vector memory plan bounds");
-                int64_t prior = -1;
-                for (auto id : ids) {
-                    const auto slice = llvm::dyn_cast<mlir::IntegerAttr>(id);
-                    if (!slice)
-                        return op.emitError("vector memory plan slice must be an integer");
-                    if (slice.getInt() < 0 || slice.getInt() >= target.memory().slices_per_hemisphere)
-                        return op.emitError("vector memory plan slice is outside the target hemisphere: ")
-                            << slice.getInt() << " not in [0, "
-                            << target.memory().slices_per_hemisphere << ") in " << name;
-                    if (prior >= 0 && slice.getInt() != prior + 1)
-                        return op.emitError("vector memory plan requires consecutive byte-plane slices");
-                    prior = slice.getInt();
-                }
-            }
-        }
-        return mlir::success();
+        return verifyVectorPorts(ops,target);
     }
     mlir::IRRewriter r(function.getContext());
-    const auto scalarPolicy=function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_scalar_layout");
     const bool update=packedUpdate(function);
     const bool timeReduction=llvm::any_of(ops, [](auto op){return reduceAlongRows(op);});
-    const bool packed = !(scalarPolicy && scalarPolicy.getValue()) && (update || llvm::all_of(ops, [&](auto op) {
-        const auto lhs = op.getLhs().getType(), rhs = op.getRhs().getType();
-        if(reduceAlongRows(op)) return true;
-        if(op.getKind()=="head_last_row_scale_transpose" || op.getKind()=="head_cross_product" || op.getKind()=="gram_row_scale" || op.getKind()=="head_mask" || op.getKind()=="cross_gram" || op.getKind()=="weighted_gram" || (op.getKind()=="unit_lower_solve" || op.getKind()=="unit_lower_solve_blocked") || op.getKind()=="head_scale" || op.getKind()=="unit_lower_inverse" || op.getKind()=="head_matmul") return true;
-        return !op.getReduce() && (op.getUseImmediate()
-            || (lhs.getDimSize(1) == rhs.getDimSize(1)
-                && (lhs.getDimSize(0) == rhs.getDimSize(0) || rhs.getDimSize(0) == 1)));
-    }));
+    auto layout=function->getAttrOfType<mlir::StringAttr>("ftlpu.vector_operand_layout");
+    if (!layout || (layout.getValue()!="channel_words" && layout.getValue()!="broadcast_elements"))
+        return function.emitError("VXM allocation requires a selected operand layout from Kernel -> Plan");
+    const bool packed=layout.getValue()=="channel_words";
     // Quantize only existing spill boundaries, not values kept inside an ALU
     // chain. A fixed BF16 input port must consume an actual RNE output rather
     // than silently dropping the low planes of a stored FP32 intermediate.
     const auto rneSpills = function->getParentOfType<mlir::ModuleOp>()
         ->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_rne_spill");
-    if (function->hasAttr("ftlpu.vector_bf16_spill") && rneSpills && rneSpills.getValue()) {
+    auto chainPlan=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_chain_geometry");
+    if (chainPlan) {
+        if (chainPlan.size()!=ops.size()) return function.emitError("missing VXM chain stage");
+        size_t remaining = 0;
+        size_t index = 0;
+        for (auto [stage,chosen]:llvm::zip(ops,chainPlan)) {
+            auto descriptor = llvm::dyn_cast<mlir::DictionaryAttr>(chosen);
+            auto columns = descriptor ? descriptor.getAs<mlir::DenseI64ArrayAttr>("columns") : mlir::DenseI64ArrayAttr{};
+            auto round = descriptor ? descriptor.getAs<mlir::BoolAttr>("round_bf16") : mlir::BoolAttr{};
+            if (!columns || !round || (remaining ? !columns.empty() : columns.empty()) ||
+                size_t(columns.size()) > ops.size() - index)
+                return stage.emitError("invalid bound VXM chain descriptor");
+            if (!remaining) remaining = columns.size();
+            --remaining;
+            ++index;
+            if (round.getValue()) {
+                auto type=stage.getResult().getType();
+                stage.getResult().setType(mlir::RankedTensorType::get(type.getShape(),r.getBF16Type()));
+            }
+            stage->setAttr("ftlpu.vector_issue_columns",columns);
+        }
+    } else if (function->hasAttr("ftlpu.vector_bf16_spill") && rneSpills && rneSpills.getValue()) {
         for (std::size_t first=0; first<ops.size();) {
             const auto columns=chainColumns(llvm::ArrayRef(ops).drop_front(first),packed);
             auto value=ops[first+columns.size()-1].getResult();
@@ -1246,6 +1132,12 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             first+=columns.size();
         }
     }
+    // Liveness and register-only results must use the same chain boundaries
+    // that the emitter reads. An intermediate at a saved boundary needs MEM.
+    auto groupSize = [&](size_t first) -> size_t {
+        if (!chainPlan) return chainColumns(llvm::ArrayRef(ops).drop_front(first), packed).size();
+        return ops[first]->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.vector_issue_columns").size();
+    };
     llvm::DenseMap<mlir::Value, Storage> storage;
     llvm::DenseMap<mlir::Value, int64_t> lastUse;
     for (auto [index, op] : llvm::enumerate(ops)) {
@@ -1253,8 +1145,8 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
         if (!op.getUseImmediate()) lastUse[op.getRhs()] = index;
     }
     for (std::size_t first = 0; first < ops.size();) {
-        const auto columns = chainColumns(llvm::ArrayRef(ops).drop_front(first), packed);
-        const int64_t end = first + columns.size() - 1;
+        const auto count = groupSize(first);
+        const int64_t end = first + count - 1;
         for (auto value : {ops[first].getLhs(), ops[first].getRhs()})
             lastUse[value] = std::max(lastUse.lookup(value), end);
         first = end + 1;
@@ -1311,8 +1203,8 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     // treated as register-only chains here.
     llvm::SmallVector<bool> registerOnly(ops.size(),false);
     for(std::size_t first=0;first<ops.size();) {
-        const auto columns=chainColumns(llvm::ArrayRef(ops).drop_front(first),packed);
-        const auto chain=llvm::ArrayRef(ops).slice(first,columns.size());
+        const auto count=groupSize(first);
+        const auto chain=llvm::ArrayRef(ops).slice(first,count);
         const bool ordinary=llvm::all_of(chain,[](auto op) {
             const auto kind=op.getKind();
             return !op.getReduce() && (kind=="add" || kind=="subtract" || kind=="multiply" ||
@@ -1359,7 +1251,15 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     const bool requireFp32 = llvm::any_of(ops, [](auto alu) {
         return alu->hasAttr("ftlpu.vector_require_fp32");
     });
-    const auto plan = [&](mlir::Value value, Storage st) {
+    auto chosenPorts=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_port_geometry");
+    const auto plan = [&](mlir::Value value, Storage st, llvm::StringRef role) {
+        if (chosenPorts) {
+            auto geometry=chosenPorts.getAs<mlir::DictionaryAttr>(role);
+            const int64_t planes=geometry.getAs<mlir::IntegerAttr>("word_planes").getInt();
+            llvm::SmallVector<int64_t> ids;
+            for (int64_t i=0;i<planes;++i) ids.push_back(st.slice+i);
+            return tensor::bindPlanarWordPort(r,geometry,ids,st.bank,0);
+        }
         const auto ingress=function->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_fp32_ingress");
         const bool fixedScalar = !packed && (requireFp32 || (ingress && ingress.getValue()));
         const auto type=llvm::cast<mlir::RankedTensorType>(value.getType());
@@ -1369,13 +1269,16 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
                 function->hasAttr("ftlpu.vector_fixed_ports")) ? "both" : st.west ? "west" : "east", st.bank, wordPacked, target.memory().bytes_per_word);
     };
     for (auto [index, op] : llvm::enumerate(ops)) {
+        if (chainPlan) chosenPorts=llvm::cast<mlir::DictionaryAttr>(chainPlan[index]).getAs<mlir::DictionaryAttr>("ports");
+        if (auto geometry=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.mxm_k_tile_geometry"))
+            chosenPorts=geometry;
         if (!storage.contains(op.getLhs()) || !storage.contains(op.getRhs()))
             return op.emitError("vector graph operand has no storage plan");
         const Storage output = outputs[index];
         if(compact && registerOnly[index])op->setAttr("ftlpu.vector_register_result",r.getUnitAttr());
-        op->setAttr("ftlpu.vector_lhs_placement", plan(op.getLhs(), storage.lookup(op.getLhs())));
-        op->setAttr("ftlpu.vector_rhs_placement", plan(op.getRhs(), storage.lookup(op.getRhs())));
-        op->setAttr("ftlpu.vector_result_placement", plan(op.getResult(), output));
+        op->setAttr("ftlpu.vector_lhs_placement", plan(op.getLhs(), storage.lookup(op.getLhs()),"ftlpu.vector_lhs_placement"));
+        op->setAttr("ftlpu.vector_rhs_placement", plan(op.getRhs(), storage.lookup(op.getRhs()),"ftlpu.vector_rhs_placement"));
+        op->setAttr("ftlpu.vector_result_placement", plan(op.getResult(), output,"ftlpu.vector_result_placement"));
         if(op.getKind()=="head_last_row_scale_transpose" || op.getKind()=="head_cross_product") {
             for(auto name:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement","ftlpu.vector_result_placement"}) {
                 mlir::NamedAttrList p(op->getAttrOfType<mlir::DictionaryAttr>(name));
@@ -1406,6 +1309,15 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             op->setAttr("gram_scale.masked",placement(r,mlir::RankedTensorType::get({op.getLhs().getType().getDimSize(0),32},r.getF32Type()),24,"both",1,true,32));
             op->setAttr("gram_scale.broadcast",placement(r,mlir::RankedTensorType::get({op.getLhs().getType().getDimSize(0),32},r.getF32Type()),24,"both",0,true,32));
         }
+        const auto bindScratch=[&](llvm::StringRef role,mlir::RankedTensorType type,int64_t slice,int64_t bank) {
+            if (!chosenPorts) return placement(r,type,slice,"both",bank,true,32);
+            auto geometry=chosenPorts.getAs<mlir::DictionaryAttr>(role);
+            if (!geometry) throw std::runtime_error("missing planned workspace "+role.str());
+            const auto planes=geometry.getAs<mlir::IntegerAttr>("word_planes").getInt();
+            llvm::SmallVector<int64_t> ids;
+            for (int64_t i=0;i<planes;++i) ids.push_back(slice+i);
+            return tensor::bindPlanarWordPort(r,geometry,ids,bank,0);
+        };
         if((op.getKind()=="unit_lower_solve" || op.getKind()=="unit_lower_solve_blocked") || op.getKind()=="head_scale") {
             const bool solve=(op.getKind()=="unit_lower_solve" || op.getKind()=="unit_lower_solve_blocked");
             auto table=mlir::RankedTensorType::get({32,32},r.getF32Type());
@@ -1419,34 +1331,39 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             if(solve && module->hasAttr("ftlpu.weight_paging_policy"))
                 coefficientSlice=target::GraphWeightPaging::resolve(target,module->getAttrDictionary())
                     .scratchSlice(coefficientSlice,4,target.memory().slices_per_hemisphere);
-            op->setAttr("solve.coefficients",placement(r,table,coefficientSlice,"both",0,true,32));
-            op->setAttr("solve.coefficients_alternate",placement(r,table,coefficientSlice,"both",1,true,32));
+            op->setAttr("solve.coefficients",bindScratch("solve.coefficients",table,coefficientSlice,0));
+            op->setAttr("solve.coefficients_alternate",bindScratch("solve.coefficients_alternate",table,coefficientSlice,1));
             if(solve) {
-                for(auto name:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement"}) {
+                if (!chosenPorts) for(auto name:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement"}) {
                     mlir::NamedAttrList input(op->getAttrOfType<mlir::DictionaryAttr>(name));
                     input.set("kind",r.getStringAttr(llvm::StringRef(name)=="ftlpu.vector_lhs_placement"?"token_partition_east_first_planar":"token_partition_planar"));
                     op->setAttr(name,input.getDictionary(r.getContext()));
                 }
                 auto feedback=mlir::RankedTensorType::get({32,op.getRhs().getType().getDimSize(1)},r.getF32Type());
-                op->setAttr("solve.feedback",placement(r,feedback,36,"both",0,true,32));
+                op->setAttr("solve.feedback",bindScratch("solve.feedback",feedback,36,0));
                 if(op.getKind()=="unit_lower_solve_blocked") {
                     auto tile=mlir::RankedTensorType::get({32,32},r.getBF16Type());
                     auto product=mlir::RankedTensorType::get({16,op.getRhs().getType().getDimSize(1)},r.getF32Type());
-                    op->setAttr("solve_block.weight_tile",placement(r,tile,40,"both",0,true,32));
-                    op->setAttr("solve_block.product",placement(r,product,44,"both",0,true,32));
+                    op->setAttr("solve_block.weight_tile",bindScratch("solve_block.weight_tile",tile,40,0));
+                    op->setAttr("solve_block.product",bindScratch("solve_block.product",product,44,0));
                 }
             }
+            if (!chosenPorts) {
             mlir::NamedAttrList out(op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_result_placement"));
             out.set("kind",r.getStringAttr(solve?"token_partition_east_first_planar":"token_partition_planar"));
             op->setAttr("ftlpu.vector_result_placement",out.getDictionary(r.getContext()));
+            }
         }
-        if(op.getKind()=="unit_lower_inverse" || op.getKind()=="head_matmul") {
+        // Saved BF16 MXM tile ports already describe both operands and the drain.
+        // Only other native operators infer these layouts during compatibility lowering.
+        const bool plannedMxmTile=op->hasAttr("ftlpu.mxm_k_tile_geometry");
+        if(!plannedMxmTile && (op.getKind()=="unit_lower_inverse" || op.getKind()=="head_matmul")) {
             const bool inverse=op.getKind()=="unit_lower_inverse";
             const bool sharedWeight=!inverse && llvm::any_of(op.getRhs().getUsers(),[](mlir::Operation *user) {
                 auto other=llvm::dyn_cast<kernel::VectorAluOp>(user);
                 return other && other.getKind()=="head_cross_product";
             });
-            for(auto name:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement","ftlpu.vector_result_placement"}) {
+            if (!chosenPorts) for(auto name:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement","ftlpu.vector_result_placement"}) {
                 mlir::NamedAttrList p(op->getAttrOfType<mlir::DictionaryAttr>(name));
                 const bool result=llvm::StringRef(name)=="ftlpu.vector_result_placement";
                 p.set("kind",r.getStringAttr((sharedWeight?!result:(inverse!=result))?"token_partition_east_first_planar":"token_partition_planar"));
@@ -1461,23 +1378,23 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             const auto precision=op->getAttrOfType<mlir::StringAttr>("mxm_precision");
             if(inverse || !precision || precision.getValue()!="bf16") {
             auto tile=mlir::RankedTensorType::get({32,32},r.getBF16Type());
-            op->setAttr("solve_mxm.weight_tile",placement(r,tile,40,"both",0,true,32));
+            op->setAttr("solve_mxm.weight_tile",bindScratch("solve_mxm.weight_tile",tile,40,0));
             auto residualType=mlir::RankedTensorType::get({32,32},r.getF32Type());
-            op->setAttr("solve_mxm.a1",placement(r,residualType,24,"both",0,true,32));
-            op->setAttr("solve_mxm.a2",placement(r,residualType,24,"both",1,true,32));
-            op->setAttr("solve_mxm.b1",placement(r,residualType,28,"both",0,true,32));
-            op->setAttr("solve_mxm.b2",placement(r,residualType,28,"both",1,true,32));
-            op->setAttr("solve_mxm.residual_bridge",placement(r,residualType,36,"both",1,true,32));
+            op->setAttr("solve_mxm.a1",bindScratch("solve_mxm.a1",residualType,24,0));
+            op->setAttr("solve_mxm.a2",bindScratch("solve_mxm.a2",residualType,24,1));
+            op->setAttr("solve_mxm.b1",bindScratch("solve_mxm.b1",residualType,28,0));
+            op->setAttr("solve_mxm.b2",bindScratch("solve_mxm.b2",residualType,28,1));
+            op->setAttr("solve_mxm.residual_bridge",bindScratch("solve_mxm.residual_bridge",residualType,36,1));
             }
             if(inverse) {
                 auto matrix=mlir::RankedTensorType::get({32,32},r.getF32Type());
-                op->setAttr("solve_mxm.t0",placement(r,matrix,16,"both",0,true,32));
-                op->setAttr("solve_mxm.t1",placement(r,matrix,16,"both",1,true,32));
-                op->setAttr("solve_mxm.p0",placement(r,matrix,20,"both",0,true,32));
-                op->setAttr("solve_mxm.p1",placement(r,matrix,20,"both",1,true,32));
+                op->setAttr("solve_mxm.t0",bindScratch("solve_mxm.t0",matrix,16,0));
+                op->setAttr("solve_mxm.t1",bindScratch("solve_mxm.t1",matrix,16,1));
+                op->setAttr("solve_mxm.p0",bindScratch("solve_mxm.p0",matrix,20,0));
+                op->setAttr("solve_mxm.p1",bindScratch("solve_mxm.p1",matrix,20,1));
             }
         }
-        if(auto product=op.getLhs().getDefiningOp<kernel::VectorAluOp>(); isHeadMatmulAdd(product,op)) {
+        if(auto product=op.getLhs().getDefiningOp<kernel::VectorAluOp>(); !plannedMxmTile && kernel::isNativeMatmulAdd(product,op)) {
             // The previous FP32 partial sum remains a real input. The new
             // MXM product feeds C0 directly and therefore needs no MEM home.
             mlir::NamedAttrList prior(op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_rhs_placement"));
@@ -1489,8 +1406,8 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
             result.set("hemisphere",r.getStringAttr("both"));
             op->setAttr("ftlpu.vector_result_placement",result.getDictionary(r.getContext()));
         }
-        if(auto sum=op.getLhs().getDefiningOp<kernel::VectorAluOp>(); sum &&
-            isHeadMatmulAdd(sum.getLhs().getDefiningOp<kernel::VectorAluOp>(),sum) && isHeadMatmulCast(sum,op)) {
+        if(auto sum=op.getLhs().getDefiningOp<kernel::VectorAluOp>(); !plannedMxmTile && sum &&
+            kernel::isNativeMatmulAdd(sum.getLhs().getDefiningOp<kernel::VectorAluOp>(),sum) && kernel::isNativeMatmulCast(sum,op)) {
             mlir::NamedAttrList result(op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_result_placement"));
             result.set("kind",sum->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_result_placement").get("kind"));
             result.set("hemisphere",r.getStringAttr("both"));
@@ -1505,7 +1422,9 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
 mlir::LogicalResult lowerVectorAluSchedules(mlir::IRRewriter& r,
     mlir::func::FuncOp function, const target::LPUTargetModel& target)
 {
-    if (mlir::failed(planVectorAluMemory(function, target))) return mlir::failure();
+    llvm::SmallVector<kernel::VectorAluOp> placed;
+    function.walk([&](kernel::VectorAluOp op) { placed.push_back(op); });
+    if (mlir::failed(verifyVectorPorts(placed,target))) return mlir::failure();
     if (mlir::failed(lowerScaledMatvecSchedules(r,function,target))) return mlir::failure();
     if(function->hasAttr("native_packed_update_lhs"))
         return emitNativePackedUpdate(r,function,target);
@@ -1520,7 +1439,11 @@ mlir::LogicalResult lowerVectorAluSchedules(mlir::IRRewriter& r,
     for (std::size_t index = 0; index < ops.size();) {
         auto op = ops[index];
         const bool packed = op->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed").getValue();
-        const auto columns = chainColumns(llvm::ArrayRef(ops).drop_front(index), packed);
+        llvm::SmallVector<int64_t> columns;
+        if (auto saved=op->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.vector_issue_columns")) {
+            if (saved.empty() || saved.size()>ops.size()-index) return op.emitError("invalid bound VXM chain");
+            columns.append(saved.asArrayRef().begin(),saved.asArrayRef().end());
+        } else columns=chainColumns(llvm::ArrayRef(ops).drop_front(index),packed);
         const auto chain = llvm::ArrayRef(ops).slice(index, columns.size());
         const auto count = chain.size();
         auto *before = op->getPrevNode();

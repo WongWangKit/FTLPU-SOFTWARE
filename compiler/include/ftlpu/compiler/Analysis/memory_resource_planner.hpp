@@ -83,6 +83,15 @@ public:
     bool addConstraint(MemoryResourceRegion region);
     bool reserve(MemoryResourceRegion region);
     std::optional<MemoryResourceRegion> allocate(const MemoryResourceRequest& request);
+    // Independently addressable BF16 slice pairs can share one base row and bank.
+    // Restrict each pair to the routes already supplied by the caller.
+    std::optional<MemoryResourceRegion> allocateSlicePairs(const MemoryResourceRequest& request,
+                                                         int64_t pairs);
+    // For a reusable scratch port, bind the first legal low-row route for
+    // every transfer length up to max_rows. Each entry extends the previous
+    // length range. Only one drained transfer owns the port at a time.
+    std::vector<MemoryResourceRegion> drainedScratchBindings(
+        const std::vector<MemoryResourceCandidate>& routes, int64_t max_rows) const;
     const MemoryResourceSearchStats& lastSearch() const { return stats_; }
     const std::vector<MemoryResourceRegion>& regions() const { return regions_; }
     std::string failureDescription() const;

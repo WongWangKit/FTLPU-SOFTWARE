@@ -1,11 +1,14 @@
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Plan/IR/plan_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
@@ -36,6 +39,9 @@ struct Args {
     std::filesystem::path input;
     std::filesystem::path output;
     std::filesystem::path target_config;
+    std::filesystem::path kernel_input;
+    std::filesystem::path logical_input_list;
+    bool require_resolved_handoffs=false;
     std::string sxm_architecture;
     std::string pipeline{"ftlpu-stablehlo-to-kernel"};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
@@ -67,6 +73,9 @@ Args parse_args(int argc, char** argv)
             return argv[i];
         };
         if (arg == "--input") args.input = next();
+        else if (arg == "--kernel-input") args.kernel_input = next();
+        else if (arg == "--logical-input-list") args.logical_input_list = next();
+        else if (arg == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
         else if (arg == "--output") args.output = next();
         else if (arg == "--target-config") args.target_config = next();
         else if (arg == "--sxm-architecture") {
@@ -165,6 +174,14 @@ Args parse_args(int argc, char** argv)
 
         else throw std::runtime_error("unknown argument: " + arg);
     }
+    if (args.require_resolved_handoffs && args.pipeline!="ftlpu-verify-plan" &&
+        args.pipeline!="ftlpu-plan-to-tensor" &&
+        !args.pipeline.starts_with("ftlpu-kernel-to-") &&
+        args.pipeline!="ftlpu-stablehlo-to-tensor" && args.pipeline!="ftlpu-stablehlo-to-stream" &&
+        args.pipeline!="ftlpu-stablehlo-to-schedule" && args.pipeline!="ftlpu-stablehlo-to-commands")
+        throw std::runtime_error("--require-resolved-handoffs requires a Kernel-to-Plan, verify-Plan or Plan-to-Tensor pipeline");
+    if (!args.kernel_input.empty() && args.pipeline != "ftlpu-verify-plan" && args.pipeline != "ftlpu-plan-to-tensor")
+        throw std::runtime_error("--kernel-input requires --pipeline ftlpu-verify-plan or ftlpu-plan-to-tensor");
     if (args.input.empty() || args.output.empty()) {
         throw std::runtime_error("usage: ftlpu-opt --input in.mlir --output out.mlir "
                                  "[--pipeline ftlpu-stablehlo-to-kernel|ftlpu-stablehlo-to-tensor|"
@@ -175,7 +192,8 @@ Args parse_args(int argc, char** argv)
                                  "ftlpu-stream-to-schedule|"
                                  "ftlpu-stablehlo-to-commands|ftlpu-schedule-to-commands|"
                                  "ftlpu-verified-schedule-to-commands|"
-                                 "ftlpu-compress-schedule|ftlpu-verify-schedule] "
+                                 "ftlpu-compress-schedule|ftlpu-verify-schedule|ftlpu-verify-plan|ftlpu-kernel-to-plan|ftlpu-plan-to-tensor|ftlpu-tensor-to-schedule] "
+                                 "[--kernel-input source.mlir] [--logical-input-list parameters.txt (Plan -> Tensor, one path per argument)] "
                                  "[--ffn-schedule tail|fused] "
                                  "[--attention-schedule tail|fused] "
                                  "[--projection-rope-overlap on|off] "
@@ -200,7 +218,7 @@ try {
     llvm::InitLLVM initLLVM(argc, argv);
     auto args = parse_args(argc, argv);
     const bool kernelInput = args.pipeline.starts_with("ftlpu-kernel-to-");
-    if (kernelInput)
+    if (kernelInput && args.pipeline!="ftlpu-kernel-to-plan")
         args.pipeline.replace(6, 6, "stablehlo");
     if (args.triton.reuse_weights && args.triton.loop_order.empty())
         throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
@@ -219,32 +237,50 @@ try {
         args.attention_schedule == ftlpu::compiler::AttentionScheduleStrategy::Fused ? "fused" : "tail";
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect, mlir::stablehlo::StablehloDialect,
-        ftlpu::compiler::kernel::KernelDialect, ftlpu::compiler::tensor::TensorDialect>();
+        ftlpu::compiler::kernel::KernelDialect, ftlpu::compiler::plan::PlanDialect,
+        ftlpu::compiler::tensor::TensorDialect>();
     registry.insert<ftlpu::compiler::stream::StreamDialect,
         ftlpu::compiler::schedule::ScheduleDialect,
         ftlpu::compiler::command::CommandDialect>();
     mlir::MLIRContext context(registry);
     context.disableMultithreading();
     context.getOrLoadDialect<ftlpu::compiler::kernel::KernelDialect>();
+    context.getOrLoadDialect<ftlpu::compiler::plan::PlanDialect>();
     context.getOrLoadDialect<ftlpu::compiler::tensor::TensorDialect>();
     context.getOrLoadDialect<ftlpu::compiler::stream::StreamDialect>();
     context.getOrLoadDialect<ftlpu::compiler::schedule::ScheduleDialect>();
     context.getOrLoadDialect<ftlpu::compiler::command::CommandDialect>();
 
-    auto module = mlir::parseSourceFile<mlir::ModuleOp>(args.input.string(), &context);
+    const bool replayTensor=args.pipeline=="ftlpu-plan-to-tensor";
+    if (replayTensor && args.kernel_input.empty())
+        throw std::runtime_error("Plan replay requires --kernel-input FILE");
+    auto module = mlir::parseSourceFile<mlir::ModuleOp>(
+        (replayTensor ? args.kernel_input : args.input).string(), &context);
     if (!module) return 1;
-    (*module)->setAttr("ftlpu.sxm_wide",
-            mlir::BoolAttr::get(&context, true));
-    const auto inheritedProjectionRopeOverlap =
-        (*module)->getAttrOfType<mlir::BoolAttr>(
-            "ftlpu.projection_rope_overlap");
-    const bool projectionRopeOverlapEnabled =
-        args.projection_rope_overlap_specified
-            ? args.projection_rope_overlap_enabled
-            : (inheritedProjectionRopeOverlap &&
-               inheritedProjectionRopeOverlap.getValue());
-    (*module)->setAttr("ftlpu.projection_rope_overlap",
-        mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
+    if (!args.logical_input_list.empty()) {
+        if (!replayTensor) throw std::runtime_error("--logical-input-list binds parameters during Plan -> Tensor");
+        auto funcs=module->getOps<mlir::func::FuncOp>();
+        if (!llvm::hasSingleElement(funcs)) throw std::runtime_error("logical input list requires one Kernel function");
+        auto function=*funcs.begin();
+        auto manifest=std::filesystem::absolute(args.logical_input_list);
+        std::ifstream stream(manifest);
+        if (!stream) throw std::runtime_error("cannot read logical input list: "+manifest.string());
+        mlir::Builder builder(&context);
+        llvm::SmallVector<mlir::Attribute> inputs;
+        std::string line;
+        while (std::getline(stream,line)) {
+            if (!line.empty() && line.back()=='\r') line.pop_back();
+            if (line.empty()) throw std::runtime_error("empty parameter path in logical input list");
+            auto path=(manifest.parent_path()/std::filesystem::u8path(line)).lexically_normal();
+            inputs.push_back(builder.getStringAttr(path.generic_string()));
+        }
+        if (stream.bad() || inputs.size()!=function.getNumArguments())
+            throw std::runtime_error("logical input list must name one tensor per Kernel argument in argument order");
+        function->setAttr("ftlpu.logical_inputs",builder.getArrayAttr(inputs));
+        if (!function->hasAttr("ftlpu.artifact_directory"))
+            function->setAttr("ftlpu.artifact_directory",builder.getStringAttr(
+                std::filesystem::absolute(args.output).parent_path().generic_string()));
+    }
     ftlpu::compiler::target::LPUTargetModel target;
     if (!args.target_config.empty()) {
         std::ifstream file(args.target_config, std::ios::binary);
@@ -263,6 +299,38 @@ try {
                 "invalid target configuration: " + target_error);
         target = *parsed_target;
     }
+    if (args.pipeline == "ftlpu-verify-plan") {
+        if (mlir::failed(ftlpu::compiler::plan::verifySymbolicPlan(*module)))
+            throw std::runtime_error("expected a verified symbolic graph plan");
+        if (args.require_resolved_handoffs && mlir::failed(ftlpu::compiler::plan::verifyResolvedHandoffs(*module)))
+            return 1;
+        if (!args.kernel_input.empty()) {
+            auto kernel = mlir::parseSourceFile<mlir::ModuleOp>(args.kernel_input.string(), &context);
+            if (!kernel) return 1;
+            (*kernel)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+            if (!args.target_config.empty())
+                (*kernel)->setAttr("ftlpu.target",target.to_attribute(&context));
+            if (mlir::failed(ftlpu::compiler::plan::verifyPlanSource(*module,*kernel))) return 1;
+        }
+        std::error_code error;
+        llvm::raw_fd_ostream output(args.output.string(),error);
+        if (error) throw std::runtime_error(error.message());
+        module->print(output);
+        output << "\n";
+        return 0;
+    }
+    (*module)->setAttr("ftlpu.sxm_wide",
+            mlir::BoolAttr::get(&context, true));
+    const auto inheritedProjectionRopeOverlap =
+        (*module)->getAttrOfType<mlir::BoolAttr>(
+            "ftlpu.projection_rope_overlap");
+    const bool projectionRopeOverlapEnabled =
+        args.projection_rope_overlap_specified
+            ? args.projection_rope_overlap_enabled
+            : (inheritedProjectionRopeOverlap &&
+               inheritedProjectionRopeOverlap.getValue());
+    (*module)->setAttr("ftlpu.projection_rope_overlap",
+        mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
     if (args.weight_bank >= target.memory().banks_per_slice)
         throw std::runtime_error(
             "weight bank is outside the target memory");
@@ -327,6 +395,45 @@ try {
                 || (!producesCommands && !producesDirectSchedule
                     && requestedCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro)));
 
+    if (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-tensor-to-schedule" || replayTensor) {
+        auto funcs=module->getOps<mlir::func::FuncOp>();
+        if (!llvm::hasSingleElement(funcs) || (*funcs.begin()).isDeclaration())
+            throw std::runtime_error("standalone Plan stages require one defined Kernel function");
+        if (std::filesystem::exists(args.output) && (std::filesystem::equivalent(args.input,args.output) ||
+            (replayTensor && std::filesystem::equivalent(args.kernel_input,args.output))))
+            throw std::runtime_error("stage output would overwrite an input");
+        mlir::PassManager pm(&context);
+        if (args.pipeline=="ftlpu-kernel-to-plan") {
+            pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),args.require_resolved_handoffs));
+            return mlir::failed(pm.run(*module)) ? 1 : 0;
+        }
+        if ((*funcs.begin())->hasAttr("ftlpu.logical_inputs") || (*funcs.begin())->hasAttr("ftlpu.bound_tensor_graph")) {
+            auto directory=std::filesystem::absolute(args.output).parent_path();
+            auto current=(*funcs.begin())->getAttrOfType<mlir::StringAttr>("ftlpu.artifact_directory");
+            if (!current || std::filesystem::absolute(current.getValue().str()).lexically_normal()!=directory.lexically_normal())
+                (*funcs.begin())->setAttr("ftlpu.artifact_directory",mlir::StringAttr::get(&context,directory.string()));
+        }
+        if (replayTensor) pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input.string(),args.weight_bank,args.require_resolved_handoffs));
+        else {
+            auto function=*funcs.begin();
+            if (function->hasAttr("ftlpu.bound_tensor_graph")) {
+                pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
+            } else if (function->hasAttr("ftlpu.bound_native_tensor")) {
+                if (!function.getOps<ftlpu::compiler::tensor::MoeTileTaskOp>().empty() ||
+                    !function.getOps<ftlpu::compiler::tensor::PackedFp4PageTaskOp>().empty())
+                    throw std::runtime_error("this bound device task uses the raw program emitter in ftlpu-compile");
+                pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_tensor_to_stream_pass());
+                pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stream_to_schedule_pass(
+                    args.ffn_schedule,args.attention_schedule,args.pass_timing,projectionRopeOverlapEnabled));
+            } else throw std::runtime_error("scheduling requires a bound Tensor from Plan -> Tensor");
+        }
+        if (mlir::failed(pm.run(*module))) return 1;
+        std::error_code ec; llvm::raw_fd_ostream stream(args.output.string(),ec);
+        if (ec) throw std::runtime_error(ec.message());
+        module->print(stream); stream.close();
+        if (stream.has_error()) throw std::runtime_error("could not write Tensor IR");
+        return 0;
+    }
     mlir::PassManager pass_manager(&context);
     const bool deferVerificationUntilCompressed =
         args.pipeline == "ftlpu-stream-to-compressed-schedule";
@@ -359,16 +466,13 @@ try {
     if (!args.triton.manifest.empty())
         pass_manager.addPass(
             ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
-    if (args.pipeline == "ftlpu-stablehlo-to-schedule"
-        || args.pipeline == "ftlpu-stablehlo-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_connected_kernel_graph_pass());
     if (args.pipeline == "ftlpu-stablehlo-to-tensor" || args.pipeline == "ftlpu-stablehlo-to-stream"
-        || args.pipeline == "ftlpu-stablehlo-to-schedule"
-        || args.pipeline == "ftlpu-stablehlo-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_kernel_to_tensor_pass(
-                args.weight_bank));
+        || args.pipeline == "ftlpu-stablehlo-to-schedule" || args.pipeline == "ftlpu-stablehlo-to-commands") {
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,args.require_resolved_handoffs));
+        if (args.pipeline!="ftlpu-stablehlo-to-tensor")
+            pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
+    }
     if (args.pipeline == "ftlpu-stablehlo-to-stream" || args.pipeline == "ftlpu-stablehlo-to-schedule"
         || args.pipeline == "ftlpu-stablehlo-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_tensor_to_stream_pass());

@@ -17,10 +17,7 @@ Tensor lowerHalfSplitRotary(const std::string &name,const Tensor &input,
   for(I t=0;t<tokens;++t)for(I d=0;d<half;++d) {
     const float angle=float(position+t)/std::pow(theta,float(2*d)/rotaryDim);
     const auto coefficient=[&](float value) {
-      if(!bf16Coefficients)return value;
-      uint32_t bits;std::memcpy(&bits,&value,4);
-      bits=(bits+0x7fffu+((bits>>16)&1u))&0xffff0000u;
-      std::memcpy(&value,&bits,4);return value;
+      return bf16Coefficients ? ftlpu::Bf16::from_float(value).to_float() : value;
     };
     cosines.push_back(coefficient(std::cos(angle)));
     sines.push_back(coefficient((inverse?-1.f:1.f)*std::sin(angle)));
@@ -28,9 +25,7 @@ Tensor lowerHalfSplitRotary(const std::string &name,const Tensor &input,
   auto cosine=deltaConstant({tokens,half},cosines),sine=deltaConstant({tokens,half},sines);
   const auto binary=[&](const std::string &label,const Tensor &a,const Tensor &b,
                         const std::string &kind,const std::string &dtype) {
-    auto result=deltaAlu(label,a,b,kind,false,dtype,true,true);
-    nodes.back().function->setAttr("ftlpu.vector_independent_ports",mlir::BoolAttr::get(&context,true));
-    return result;
+    return planarAlu(label,a,b,kind,false,0.f,dtype);
   };
   std::vector<Tensor> results;
   for(I head=0;head<heads;++head) {
@@ -50,7 +45,7 @@ Tensor lowerHalfSplitRotary(const std::string &name,const Tensor &input,
       std::vector<float> products;
       for(I t=0;t<tokens;++t)for(I d=0;d<half;++d) {
         uint16_t bits;std::memcpy(&bits,bias->data.data()+2*(head*width+offset+d),2);
-        uint32_t full=uint32_t(bits)<<16;float b;std::memcpy(&b,&full,4);
+        const float b=ftlpu::Bf16::from_bits(bits).to_float();
         products.push_back(b*values[t*half+d]);
       }
       return binary(label+".bias",p,deltaConstant({tokens,half},products),"add","bf16");
@@ -81,6 +76,20 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
   const auto shape=x.shape;
   const I heads=shape[1], width=shape[2], axes=positions.shape[1], half=axes*frequencies;
   const I word=target.memory().bytes_per_word, rows=shape[0]*heads;
+  // A reduction word per head is convenient for MXM, but its unused
+  // lanes occupy SRAM until attention starts. Pack the heads once this
+  // representation would span more rows than a physical MEM bank.
+  const auto &mem=target.memory();
+  const I bankRows=std::min(mem.words_per_bank,mem.sram_depth_rows);
+  // Budget the live Q/K planes and their packed staging rows after the MEM
+  // weight pages have been reserved. Leave the other half for V and scores.
+  const auto paging=fc::target::GraphWeightPaging::resolve(target,policies);
+  const I freeRows=(mem.slices_per_hemisphere*bankRows-
+                    (paging.overlap ? paging.slice_count*paging.rows : 0))*mem.banks_per_slice;
+  const I packedRows=shape[0]*((heads*width+word-1)/word);
+  const bool residentTile=mxmBufferOverlap && shape[0]==word &&
+      2*(2*rows+packedRows)<=freeRows/2;
+  const bool compact=width<word && heads>1 && rows>bankRows && !residentTile;
   mlir::NamedAttrList policy(policies);
   policy.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
   policies=policy.getDictionary(&context);
@@ -90,21 +99,75 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     throw std::runtime_error("multi-axis RoPE position must be finite");
   for (I d=0;d<frequencies;++d) inv[d]=1.f/std::pow(theta,float(d)/frequencies);
   x.shape={rows,width};
-  std::vector<Tensor> tiles;
-  for (I start=0;start<rows;start+=word) {
-    const I live=std::min(word,rows-start);
-    const auto prefix=name+".row"+std::to_string(start);
-    auto source=join(sliceRows(x,start,live),prefix+".rows",true);
-    auto features=paddedWordTranspose(prefix+".features",source,false);
+  auto groups = heads>1 && width<word ? planFeatureRowGroups(x,word)
+                                       : std::vector<FeatureRowGroup>{};
+  if (compact && !groups.empty()) {
+    // Compact output is emitted by token tile then head. Its coefficient
+    // lanes and exit FIFO must see exactly that ordering.
+    std::sort(groups.begin(),groups.end(),[](const auto &a,const auto &b) {
+      return a.logicalRows.front()<b.logicalRows.front();
+    });
+    bool matches=I(groups.size())==((shape[0]+word-1)/word)*heads;
+    for (I i=0;matches && i<I(groups.size());++i) {
+      const I first=(i/heads)*word,head=i%heads;
+      const auto &lanes=groups[i].logicalRows;
+      matches=I(lanes.size())==std::min(word,shape[0]-first);
+      for (I lane=0;matches && lane<I(lanes.size());++lane)
+        matches=lanes[lane]==(first+lane)*heads+head;
+    }
+    if (!matches) groups.clear();
+  }
+  // Row-major head tiles can also be captured directly by the input FIFO.
+  bool headTiles=groups.empty() && !compact && !x.external() && heads>1 &&
+                 shape[0]%word==0 && width<=word;
+  for (I t=0;headTiles && t<shape[0];++t) for (I h=0;headTiles && h<heads;++h) {
+    const auto base=x.refs[((t-t%word)*heads+h)*width];
+    for (I d=0;d<width;++d) {
+      const auto ref=x.refs[(t*heads+h)*width+d];
+      if (ref.node!=base.node || ref.output!=base.output ||
+          ref.index!=base.index+(t%word)*word+d) {headTiles=false;break;}
+    }
+  }
+  if (headTiles) x=transposeRowGroups(x,word,heads);
+  if (!groups.empty())
+    strategySelections.push_back(J{{"node",name},{"selected","feature_word_view"},
+        {"logical_rows",rows},{"features",width},{"word_lanes",word},
+        {"source_tiles",I(groups.size())}});
+  std::vector<Tensor> ordered(groups.empty() || compact ? 0 : rows);
+  std::vector<Tensor> tiles,headFeatures;
+  const I count=!groups.empty()?I(groups.size()):compact?((shape[0]+word-1)/word)*heads:(rows+word-1)/word;
+  for (I i=0;i<count;++i) {
+    const I start=i*word, firstToken=(i/heads)*word;
+    const I live=!groups.empty()?I(groups[i].logicalRows.size()):
+                 compact?std::min(word,shape[0]-firstToken):std::min(word,rows-start);
+    const auto prefix=compact ? name+".t"+std::to_string(firstToken)+".h"+std::to_string(i%heads)
+                              : name+".row"+std::to_string(start);
+    Tensor page;
+    if (compact && groups.empty()) {
+      V indices;
+      indices.reserve(live*width);
+      for (I t=firstToken;t<firstToken+live;++t) {
+        const I first=(t*heads+i%heads)*width;
+        for (I d=0;d<width;++d) indices.push_back(first+d);
+      }
+      page=view(x,indices,{live,width});
+    } else if (groups.empty()) page=sliceRows(x,start,live);
+    auto features=!groups.empty()?groups[i].features
+        : paddedWordTranspose(prefix+".features",join(std::move(page),prefix+".rows",true),false);
     if (features.dtype=="f32")
-      features=mhcUnary(prefix+".norm_bf16",features,"multiply",1.f,"bf16");
+      features=planarImmediate(prefix+".norm_bf16",features,"multiply",1.f,"bf16");
     auto low=sliceRows(features,0,half), high=sliceRows(features,half,half);
     auto table=[&]() {
       Tensor t;t.constant=deltaConstantId++;t.dtype="bf16";t.shape={2*half,word};
       t.data.resize(t.size()*2);return t;
     };
     uint32_t thetaBits;std::memcpy(&thetaBits,&theta,sizeof(thetaBits));
-    const V tableKey{positions.constant,positions.sourceOffset,shape[0],heads,axes,frequencies,thetaBits,start,live,word};
+    const I tokenBase=compact ? firstToken : headTiles ? start/(heads*word)*word : start;
+    V tableKey{positions.constant,positions.sourceOffset,shape[0],heads,axes,frequencies,thetaBits,
+                     groups.empty()?tokenBase:0,live,word,I(compact || headTiles)};
+    if (!groups.empty()) {
+      for (I row:groups[i].logicalRows) tableKey.push_back(row/heads);
+    }
     const bool cacheable=positions.sourceContiguous && positions.sourceView.empty();
     Tensor cosine,sine;
     auto prev=multiAxisRopeTables.find(tableKey);
@@ -114,7 +177,9 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
       auto cosines=table(),sines=table();
       auto put=[](Tensor &t,I index,uint16_t value) {std::memcpy(t.data.data()+2*index,&value,2);};
       for (I f=0;f<half;++f) for (I lane=0;lane<word;++lane) {
-        const I token=(start+std::min(lane,live-1))/heads;
+        const I token=!groups.empty()?groups[i].logicalRows[std::min(lane,live-1)]/heads:
+                      compact || headTiles ? tokenBase+std::min(lane,live-1)
+                                          : (start+std::min(lane,live-1))/heads;
         const float angle=coord[token*axes+f/frequencies]*inv[f%frequencies];
         const I i=f*word+lane, paired=i+half*word;
         const auto c=ftlpu::Bf16::from_float(std::cos(angle)).bits();
@@ -127,26 +192,53 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
       if (cacheable) multiAxisRopeTables.emplace(tableKey,std::make_pair(cosine,sine));
     }
     auto op=[&](const char *label,const Tensor &a,const Tensor &b,const char *kind) {
-      return mhcAlu(prefix+label,a,b,kind,false,0.f,"bf16");
+      return planarAlu(prefix+label,a,b,kind,false,0.f,"bf16");
     };
     // The two halves have the same ALU program after folding the sign
     // into the constant sine. Both products still round to BF16 before add.
     auto direct=op(".cos_product",sliceRows(features,0,2*half),cosine,"multiply");
     auto crossed=op(".sin_product",concat({high,low}),sine,"multiply");
     std::vector<Tensor> chunks{op(".rotate",direct,crossed,"add")};
+    // Once the last rotary ALU commits its word, the live result is in MEM.
+    if (i+1==count && nodes.back().module)
+      nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
     if (width>2*half) chunks.push_back(sliceRows(features,2*half,width-2*half));
-    auto packed=join(concat(chunks),prefix+".assembled",true);
-    if (width<word && heads>1) {
+    auto packed=concat(chunks);
+    if (compact) {
+      // Each physical row is one feature across token lanes. Select whole
+      // feature rows, including heads split at a word boundary, before the
+      // FIFO writes the compact token-major rows needed by later kernels.
+      headFeatures.push_back(std::move(packed));
+      if (i%heads==heads-1) {
+        const auto all=concat(headFeatures);
+        std::vector<Tensor> columns;
+        for (I c=0;c<heads*width;c+=word) {
+          const I n=std::min(word,heads*width-c);
+          auto part=sliceRows(all,c,n);
+          if (live<word) part=sliceColumns(part,0,live);
+          columns.push_back(planarGatherTranspose(name+".t"+std::to_string(firstToken)+
+              ".columns"+std::to_string(c),std::move(part),n,true));
+        }
+        tiles.push_back(concat(columns,1));
+        headFeatures.clear();
+      }
+    } else if (width<word && heads>1) {
       // Produce a complete BF16 reduction word at the existing exit transpose.
       // The logical result exposes D channels. A WS dot product can reuse
       // the zero-filled suffix without transposing this head twice more.
       auto words=paddedWordTranspose(prefix+".token_major",packed,true);
-      tiles.push_back(sliceColumns(sliceRows(words,0,live),0,width));
+      auto logical=sliceColumns(sliceRows(words,0,live),0,width);
+      if (groups.empty()) tiles.push_back(logical);
+      else for (I lane=0;lane<live;++lane)
+        ordered[groups[i].logicalRows[lane]]=sliceRows(logical,lane,1);
     } else {
-      tiles.push_back(transposeRectangle(prefix+".token_major",packed,0,width,0,live));
+      auto resident=join(std::move(packed),prefix+".assembled",true);
+      tiles.push_back(transposeRectangle(prefix+".token_major",resident,0,width,0,live));
     }
   }
-  auto result=concat(tiles);result.shape=shape;return result;
+  auto result=groups.empty() || compact ?concat(tiles):concat(ordered);
+  if (headTiles) result=transposeRowGroups(result,heads,word);
+  result.shape=shape;return result;
 }
 
 // Standalone adjacent-pair RoPE. Constants encode only positional mathematics;
@@ -344,14 +436,6 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
   }
   auto cosine=join(deltaConstant({tokens,rotaryDim},cosines),name+".cosine_table");
   auto sine=join(deltaConstant({tokens,rotaryDim},sines),name+".sine_table");
-  const auto binary=[&](const std::string &label,const Tensor &a,const Tensor &b,
-                        const std::string &kind,const std::string &dtype) {
-    auto result=deltaAlu(label,a,b,kind,false,dtype,true,true);
-    // Both operands arrive on the fixed VXM ports in the same cycle.
-    // The common allocator must assign distinct MEM ICU queues to them.
-    nodes.back().function->setAttr("ftlpu.vector_independent_ports",mlir::BoolAttr::get(&context,true));
-    return result;
-  };
   std::vector<Tensor> perHead;
   for(I h=0;h<heads;++h) {
     V ids;for(I t=0;t<tokens;++t)for(I d=0;d<width;++d)ids.push_back((t*heads+h)*width+d);
@@ -359,9 +443,9 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     auto lhs=tail;lhs.shape={1,tokens,rotaryDim};auto output=lhs;
     auto rotated=lowerActivationBatchMatmul(name+".head"+std::to_string(h)+".pair_rotation",lhs,rotation,output,false);
     rotated.shape=tail.shape;
-    const auto a=binary(name+".cos"+std::to_string(h),tail,cosine,"multiply","f32");
-    const auto b=binary(name+".sin"+std::to_string(h),rotated,sine,"multiply","f32");
-    auto r=binary(name+".sum"+std::to_string(h),a,b,"add","bf16");
+    const auto a=planarAlu(name+".cos"+std::to_string(h),tail,cosine,"multiply",false,0.f,"f32");
+    const auto b=planarAlu(name+".sin"+std::to_string(h),rotated,sine,"multiply",false,0.f,"f32");
+    auto r=planarAlu(name+".sum"+std::to_string(h),a,b,"add",false,0.f,"bf16");
     std::vector<Tensor> parts;
     if(rotaryOffset)parts.push_back(sliceColumns(row,0,rotaryOffset));
     parts.push_back(r);

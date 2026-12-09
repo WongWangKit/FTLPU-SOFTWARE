@@ -8,6 +8,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
+#include "ftlpu/compiler/Support/rsqrt_bands.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
@@ -1026,20 +1027,7 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
     // Retain the sum in the FP32 feedback chain for the multi-range lookup.
     const bool rangeSafeFactor = !l2Norm && inputType.getElementType().isBF16()
         && epsilon > 0.0 && epsilon <= 0x1p-30;
-    llvm::SmallVector<int> lookupExponents;
-    if (rangeSafeFactor) {
-        // FP16 normal exponents span [-14,15]. A stride of 28 gives
-        // overlapping bands; even exponents make the correction exact.
-        int exponent = -114;
-        const double minimumScale = 0x1p-14 / epsilon;
-        // The smallest positive binary32 epsilon is 2^-149, requiring
-        // a final even scale exponent of at most 136.
-        while (std::ldexp(1.0, exponent) < minimumScale && exponent < 136) {
-            lookupExponents.push_back(exponent);
-            exponent = std::min(exponent + 28, 136);
-        }
-        lookupExponents.push_back(exponent);
-    }
+    const auto bands = rangeSafeFactor ? rsqrtBands(epsilon) : std::vector<RsqrtBand>{};
     if ((!planarReplay && (inputSlices.size() != 16 || outputSlices.size() != 16))
         || (!l2Norm && weightSlices.size() != 2 && weightSlices.size() != 4
             && weightSlices.size() != 16))
@@ -1226,12 +1214,12 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
         constexpr int64_t bandInterval = lookupLatency + feedbackEdge
             + correctionLatency + feedbackEdge;
         constexpr int64_t extraScalePass = basic + basic + mul + mul + feedbackEdge;
-        const bool splitFinalScale = rangeSafeFactor && lookupExponents.back() > 126;
+        const bool splitFinalScale = rangeSafeFactor && bands.back().exponent > 126;
         const int64_t factorInput = rangeSafeFactor
             ? sumOutput + feedbackEdge + correctionLatency + feedbackEdge
             : scalarReady + maxReadLatency(scalarSlices) + 1;
         const int64_t normalizeInput = rangeSafeFactor
-            ? factorInput + bandInterval * lookupExponents.size()
+            ? factorInput + bandInterval * bands.size()
                 + (splitFinalScale ? extraScalePass : 0) + 1
             : factorInput + 10;
         // The first input pair also holds the reduction scalar. A later pair
@@ -1292,12 +1280,9 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
                 static_cast<float>(epsilon),"fp32",-1,1,4,false,false,true,true);
             pass(sumFeedback,2);
             pass(sumFeedback,3);
-            for (auto [index, exponent] : llvm::enumerate(lookupExponents)) {
+            for (auto [index, band] : llvm::enumerate(bands)) {
                 const int64_t issue = factorInput + index * bandInterval;
-                const int firstExponent = std::min(exponent, 126);
-                const float scale = std::ldexp(1.f, firstExponent);
-                const float minimum = std::max(std::ldexp(1.f, -14 - exponent),
-                                               std::numeric_limits<float>::denorm_min());
+                const float scale = band.scale(), minimum = band.minimum();
                 // f_s(y) = sqrt(s) * rsqrt(s * max(y, 2^-14/s)).
                 // Below its band f_s is a lower bound, above it the FP16
                 // ingress returns +inf and RSQRT returns zero.
@@ -1305,11 +1290,11 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
                 vxm(issue,1,"max","previous",0,0.f,"accumulator",0,0.f,"fp32",-1,1,4);
                 vxm(issue,2,"multiply","previous",0,0.f,"immediate",0,scale,"fp32",-1,1,4);
                 int64_t lookup = issue;
-                if (exponent > firstExponent) {
+                if (band.exponent > 126) {
                     // Represent the final scale as two finite FP32 powers
                     // when epsilon itself is in the binary32 subnormal range.
                     vxm(issue,3,"multiply","previous",0,0.f,"immediate",0,
-                        std::ldexp(1.f, exponent - firstExponent),"fp32",-1,1,4);
+                        band.extraScale(),"fp32",-1,1,4);
                     lookup = issue + 1;
                     vxm(lookup,0,"pass","feedback",0,0.f,"immediate",0,0.f,"fp32",-1,1,4);
                     pass(lookup,1);
@@ -1320,7 +1305,7 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
                 // selector immediately; it waits for the five-cycle LUT.
                 const int64_t feedback = lookup + 1;
                 vxm(feedback,0,"multiply","feedback",0,0.f,"immediate",0,
-                    std::ldexp(1.f, exponent / 2),"fp32",-1,1,4);
+                    band.correction(),"fp32",-1,1,4);
                 pass(feedback,1);
                 pass(feedback,2);
                 vxm(feedback,3,"max","previous",0,0.f,"accumulator",0,0.f,
@@ -1734,6 +1719,38 @@ int64_t emitRowParallelVxmFeedback(mlir::IRRewriter& rewriter,
 // forward those same indices eastbound while later input tiles are in flight.
 constexpr int64_t kPlanarNormSxmInputStream = 24;
 
+struct PlanarNormWord {
+    mlir::DictionaryAttr p;
+    int64_t address;
+};
+
+// Capture one word per cycle at SXM directly from its producer. Padding lanes
+// can replay the same address with a zero stride.
+void emitPlanarNormWordReads(mlir::IRRewriter& rewriter, mlir::Location location,
+    const target::LPUTargetModel& target, int64_t side, int64_t capture,
+    llvm::ArrayRef<PlanarNormWord> sources)
+{
+    for (int64_t row = 0, rows = sources.size(); row < rows;) {
+        const auto word = sources[row];
+        int64_t count = 1, stride = 0;
+        if (row + 1 < rows && sources[row + 1].p == word.p)
+            stride = sources[row + 1].address - word.address;
+        while (row + count < rows && sources[row + count].p == word.p
+            && sources[row + count].address == word.address + count * stride)
+            ++count;
+        const auto ids = slices(word.p);
+        for (int64_t byte = 0; byte < 2; ++byte) {
+            const auto latency = *target.transport_latency(target::StreamEndpoint::Mem,
+                target::StreamEndpoint::SxmInput, kMemToSxmDirection, ids[byte]);
+            emitMem3D(rewriter, location, target, capture + row - latency,
+                side * target.memory().slices_per_hemisphere + ids[byte], "read",
+                word.address, kPlanarNormSxmInputStream + byte, count, 1, stride,
+                1, 1, 0, 1, 1, 0, -1, bank(word.p));
+        }
+        row += count;
+    }
+}
+
 // Shared planar ingress/egress for RMSNorm and L2Norm. The arithmetic remains
 // distinct in emitVxmFeedbackImpl (mean+epsilon+gamma versus sum+epsilon).
 mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
@@ -1748,14 +1765,13 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
     const auto partitionedWords=op->getAttrOfType<mlir::ArrayAttr>("native_partitioned_planar_words");
     const int64_t blocks=inputType.getDimSize(1)/32;
     const auto stageSlices=slices(feedbackOutput), feedbackSlices=slices(feedbackInput);
-    struct Word { mlir::DictionaryAttr p; int64_t address; };
-    llvm::SmallVector<llvm::SmallVector<Word>> tileSources[2];
+    llvm::SmallVector<llvm::SmallVector<PlanarNormWord>> tileSources[2];
     int64_t gatherIssue[2]={32,32}, gatherEnd=32;
     // Shared VXM controls execute on both fixed chains. Prepare only
     // missing source words on each fabric, before either SXM starts.
     // Padding rows alias their real head; do not copy them twice.
     for(int64_t side=0;side<2;++side) for(int64_t block=0;block<blocks;++block) {
-        llvm::SmallVector<Word> sources;
+        llvm::SmallVector<PlanarNormWord> sources;
         for(int64_t row=0;row<32;++row) {
             const auto d=llvm::cast<mlir::DictionaryAttr>(partitionedWords
                 ? partitionedWords[(side*32+row)*blocks+block] : words[row*blocks+block]);
@@ -1802,19 +1818,7 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
         for(int64_t block=0;block<blocks;++block) {
             const auto &sources=tileSources[side][block];
             const int64_t capture=firstCapture+block*32;
-            for(int64_t row=0;row<32;) {
-                const auto w=sources[row];int64_t count=1,stride=0;
-                if(row+1<32 && sources[row+1].p==w.p) stride=sources[row+1].address-w.address;
-                while(row+count<32 && sources[row+count].p==w.p && sources[row+count].address==w.address+count*stride) ++count;
-                const auto ids=slices(w.p);
-                for(int64_t byte=0;byte<2;++byte) {
-                    const int64_t latency=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,ids[byte]);
-                    emitMem3D(rewriter,op->getLoc(),target,capture+row-latency,
-                        side*target.memory().slices_per_hemisphere+ids[byte],"read",w.address,kPlanarNormSxmInputStream+byte,
-                        count,1,stride,1,1,0,1,1,0,-1,bank(w.p));
-                }
-                row+=count;
-            }
+            emitPlanarNormWordReads(rewriter,op->getLoc(),target,side,capture,sources);
             for(int64_t pair=0;pair<8;++pair) for(int64_t byte=0;byte<2;++byte) {
                 const int64_t dst=feedbackSlices[2*pair+byte];
                 const int64_t latency=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
@@ -1874,7 +1878,8 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
     mlir::RankedTensorType type, const target::LPUTargetModel& target,
     mlir::DictionaryAttr input, mlir::DictionaryAttr weight,
     mlir::DictionaryAttr replay, mlir::DictionaryAttr result,
-    double epsilon, bool l2Norm, float outputScale, int64_t start)
+    double epsilon, bool l2Norm, float outputScale, int64_t start,
+    mlir::ArrayAttr partitionedWords = {})
 {
     if(target.throughput().mxm_rows!=32 || target.throughput().tile_rows!=4
         || target.throughput().lanes_per_tile!=8 || target.memory().bytes_per_word!=32
@@ -1891,14 +1896,35 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
     const std::string prefix=l2Norm?"l2norm":"rmsnorm";
     int64_t firstCapture=start+32;
     for(auto id:inputIds) firstCapture=std::max(firstCapture,start+latency(E::Mem,E::SxmInput,D::East,id)+32);
+    llvm::SmallVector<PlanarNormWord> captures[2];
+    if (partitionedWords) {
+        if (partitionedWords.size() != static_cast<size_t>(2 * hidden))
+            throw std::runtime_error("partitioned norm requires a full word map on each hemisphere");
+        for (int64_t side = 0; side < 2; ++side)
+            for (int64_t block = 0; block < blocks; ++block)
+                for (int64_t row = 0; row < 32; ++row) {
+                    auto word = llvm::cast<mlir::DictionaryAttr>(
+                        partitionedWords[(side * 32 + row) * blocks + block]);
+                    auto p = word.getAs<mlir::DictionaryAttr>("placement");
+                    auto address = word.getAs<mlir::IntegerAttr>("address");
+                    if (!p || !address || slices(p).size() != 2
+                        || p.getAs<mlir::StringAttr>("hemisphere").getValue() != (side ? "west" : "east"))
+                        throw std::runtime_error("partitioned norm reads two local byte planes per word");
+                    captures[side].push_back({p, address.getInt()});
+                    for (auto id : slices(p))
+                        firstCapture = std::max(firstCapture, start + latency(E::Mem,E::SxmInput,D::East,id) + 32);
+                }
+    }
     int64_t replayEnd=0;
     for(int64_t side=0;side<2;++side) {
         emitSxm(rewriter,location,firstCapture,side,"transpose",
             {kPlanarNormSxmInputStream,kPlanarNormSxmInputStream+1},
             {32+side*16,33+side*16},attention_detail::identityMap(target),
             "wide_matrix",-1,-1,-1,blocks,32);
+        if (partitionedWords)
+            emitPlanarNormWordReads(rewriter,location,target,side,firstCapture,captures[side]);
         for(int64_t byte=0;byte<2;++byte) {
-            emitMem3D(rewriter,location,target,
+            if (!partitionedWords) emitMem3D(rewriter,location,target,
                 firstCapture-latency(E::Mem,E::SxmInput,D::East,inputIds[byte]),
                 side*target.memory().slices_per_hemisphere+inputIds[byte],
                 "read",baseRow(input),kPlanarNormSxmInputStream+byte,hidden,1,1,1,1,0,1,1,0,
@@ -1917,7 +1943,7 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
     int64_t normalized=0;
     const auto feedbackEnd=emitVxmFeedbackImpl(rewriter,location,inputValue,weightValue,
         type,epsilon,target,replay,weight,result,replayEnd,
-        l2Norm,outputScale,arrivals,false,&normalized);
+        l2Norm,outputScale,arrivals,bool(partitionedWords),&normalized);
     const int64_t capture=normalized+latency(E::VxmResult,E::SxmInput,D::East);
     int64_t end=feedbackEnd;
     for(int64_t side=0;side<2;++side) {
@@ -2146,9 +2172,9 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
             if(auto arg=llvm::dyn_cast<mlir::BlockArgument>(op.getInput()))
                 createBinding(rewriter,op.getLoc(),op.getInput(),arg.getArgNumber(),
                     "input","activation",inputType,input);
-            emitStreamingPlanarNorm(rewriter,op.getLoc(),op.getInput(),op.getInput(),inputType,target,
+            emitStreamingPlanarNormImpl(rewriter,op.getLoc(),op.getInput(),op.getInput(),inputType,target,
                 input,{},feedbackInput,result,op.getEpsilon().convertToDouble(),true,
-                op.getScale().convertToFloat(),0);
+                op.getScale().convertToFloat(),0,op->getAttrOfType<mlir::ArrayAttr>("native_partitioned_planar_words"));
             auto output=createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",inputType,result);
             output->setAttr("name",rewriter.getStringAttr("l2norm.result."+std::to_string(outputIndex++)));
             rewriter.replaceOp(op,output.getValue());continue;

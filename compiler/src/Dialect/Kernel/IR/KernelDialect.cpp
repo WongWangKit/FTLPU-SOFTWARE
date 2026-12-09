@@ -594,7 +594,8 @@ LogicalResult RmsNormOp::verify()
     const auto input = getInput().getType();
     const auto weight = getWeight().getType();
     const auto result = getResult().getType();
-    const bool promote = input.getElementType().isBF16() && result.getElementType().isF32() &&
+    const bool promote = input.getElementType().isBF16() &&
+        (result.getElementType().isF32() || result.getElementType().isBF16()) &&
         weight.getElementType().isF32();
     if (!input.hasStaticShape() || !weight.hasStaticShape()
         || input.getRank() != 2 || weight.getRank() != 1 || result.getShape() != input.getShape()

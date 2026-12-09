@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
 #include "KernelToTensorLowering.hpp"
 
 #include "ftlpu/compiler/Support/float_format.hpp"
@@ -9,14 +10,13 @@
 namespace ftlpu::compiler::tensor_lowering {
 
 FunctionMemoryPlanner::FunctionMemoryPlanner(
-    mlir::func::FuncOp function, EastMemoryAllocator& allocator)
-    : allocator_(allocator)
+    mlir::func::FuncOp function, EastMemoryAllocator& allocator,
+    llvm::DenseMap<mlir::Value, int64_t> lastUses)
+    : allocator_(allocator), last_uses_(std::move(lastUses))
 {
     int64_t ordinal = 0;
     for (mlir::Operation& operation : function.getBody().front()) {
         ordinals_[&operation] = ordinal;
-        for (mlir::Value operand : operation.getOperands())
-            last_uses_[operand] = ordinal;
         ++ordinal;
     }
 }
@@ -299,15 +299,7 @@ Allocation fixed_allocation(PlacementKind kind,
 bool is_w8a16_ffn(kernel::FfnGraph& graph,
     const target::LPUTargetModel& target)
 {
-    return is_lpu_16bit_float(
-               graph.gate.getLhs().getType().getElementType())
-        && graph.gate.getRhs().getType().getElementType().isInteger(8)
-        && graph.up.getRhs().getType().getElementType().isInteger(8)
-        && graph.output.getRhs().getType().getElementType().isInteger(8)
-        && is_lpu_16bit_float(
-            graph.output.getResult().getType().getElementType())
-        && target.supports_w8a16_ffn_shape(graph.gate.getM(),
-            graph.gate.getK(), graph.gate.getN(), graph.output.getN());
+    return plan::isW8A16Ffn(graph,target);
 }
 
 mlir::DictionaryAttr make_profile_placement(

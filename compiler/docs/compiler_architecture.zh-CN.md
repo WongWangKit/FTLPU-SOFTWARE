@@ -8,6 +8,7 @@
 ONNX / PyTorch / TensorFlow
   -> StableHLO
   -> FTLPU kernel IR
+  -> FTLPU Plan IR
   -> FTLPU tensor IR
   -> FTLPU stream IR
   -> FTLPU schedule IR
@@ -25,13 +26,63 @@ ONNX / PyTorch / TensorFlow
 | 需要停留的产物 | `ftlpu-opt --pipeline` | 实际 pass 顺序 |
 | --- | --- | --- |
 | Kernel IR | `ftlpu-stablehlo-to-kernel` | P1 |
-| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2 |
-| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2 → P3 |
-| 已验证的 Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2 → P3 → P4 → P5 → P6 |
-| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2 → P3 → P4 → P5 → P6 → P7 |
+| Plan IR | `ftlpu-kernel-to-plan` | P2a |
+| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2a → P2b |
+| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2a → P2b → P3 |
+| 已验证的 Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2a → P2b → P3 → P4 → P5 → P6 |
+| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2a → P2b → P3 → P4 → P5 → P6 → P7 |
 | 从 Schedule IR 生成 Command IR | `ftlpu-schedule-to-commands` | P5 → P6 → P7 |
 
 StableHLO 是主要的前端/共同模型 IR 边界。IREE 是参考编译器框架和对比工具，不是 LPU 后端必须永久依赖的 IR。
+
+## Kernel、Plan 和物理 Tensor
+
+Kernel 和 StableHLO 编译入口共用 Kernel → Plan → Tensor。普通函数的 Plan 记录融合组、参数端口、存储类别和最后使用点。带逻辑输入的整图还记录 tile 顺序、每个结果的消费者、公开输出和相对寻址方式。使用保存的 Plan 时，物理分配必须满足相应的布局和端口约束。资源冲突会报告出错的端口或对象，供重新规划。
+
+以下命令分别保存 Plan、物理 Tensor、排程和可执行程序。第二条命令写出已绑定的 tile、输入输出和临时缓冲。请在各次调用中使用相同的目标配置和策略。
+
+```sh
+ftlpu_opt --pipeline ftlpu-kernel-to-plan --input kernel.mlir --output plan.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu_opt --pipeline ftlpu-plan-to-tensor --input plan.mlir --kernel-input kernel.mlir --output physical.tensor.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu_opt --pipeline ftlpu-tensor-to-schedule --input physical.tensor.mlir --output schedule.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu-compile --input-stage schedule --input schedule.mlir --output run/from_tensor.ftlpu --mxm-execution ws --icu-compression raw-macro --target-config target.json
+```
+
+对于由独立 FP8 投影、K32 激活量化及 RMSNorm 组成的投影图，第一条命令可直接读取只有类型和 SSA 的 Kernel。Plan 中每个投影的 `fp8_weight_pages` 给出每组输出通道数、每页宽度、页数以及权重和 scale 的 DDR 行跨度。第二条命令可追加 `--logical-input-list parameters.txt` 绑定实际参数，继续使用同一份 Kernel 和 Plan。清单按函数参数顺序每行给出一个二进制文件，相对路径从清单所在目录解析。
+
+```sh
+ftlpu-compile --input-stage kernel --input kernel.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json --input-plan plan.mlir --output run/model.ftlpu
+```
+
+对于融合的 W8A16 FFN，Plan 的 `ffn_interface` 描述激活端口、Down 分块和结果端口。单 MXM WS、多 MXM WS 和 native4 IS 都在这里指定 Gate、Up 和 Down 权重的布局及逻辑行数，每页实际占用的 MEM 行由物理分配确定。VXM 链在 Plan 中保存选中的运算阶段和端口形状。
+
+VXM 链的首个运算记录该组的 ALU 列，后续运算的列列表为空。绑定阶段在已选组内校验端口和数据依赖。临时值的生存期和最终发射都读取同一组边界。例如，在 FP32 中间值处把 sigmoid 的 negate 与后续三步拆开，会增加该中间值的写回和读入。
+
+整图的物理 Tensor 用 `ftlpu.bound_output_allocations` 按分配顺序记录图结果的 slice、bank 和起始行。Tensor → Schedule 按记录占用对应地址，并校验候选布局、可用行数和生存期冲突。两次独立调用应产生相同的物理绑定，破坏已绑定的输出地址应当触发诊断。
+
+每个公开结果的 `ftlpu.tensor.bound_result_view` 记录读出地址或原址分片、导出形状和 `requires_gather`。需要汇集的多个结果在最后一个 tile 排空后同时占用各自的 MEM 行，直至主机读出。宽 SXM 整图的 `ftlpu.plan.peer_relay` 描述同侧传输需要经另一半球中转的条件。物理 Tensor 用 `ftlpu.bound_peer_relays` 逐 tile 记录每个容量区间可用的 slice、bank 和起始行。排程按传输长度读取绑定，校验在途数据和 MEM ICU 占用。最后一个容量表条目覆盖公开输出的汇集阶段。跨半球解包先在源侧 SXM 展开向量，再向目的半球传输。当源 MEM 队列与默认中转位置冲突时，物理绑定会记录避开这些队列的地址。排程重放只能使用已绑定的地址。连续前端的双侧 L2 输入、跨侧 Conv 通道汇集以及 FP32 收缩的独立读端口都在 Plan 中显式表示。
+
+对于 FP32 紧凑向量链，Plan 保存向量读的相对行映射和同时读取的端口。提前捕获的操作数可以和后续流式操作数共用 MEM ICU；两个同时流式读取同一生产者的操作数需要各自的端口。C2C 分配入口时也遵守这些约束，绑定阶段会在导出物理 Tensor 前检查直读能否实现。
+
+对于固定 VXM 端口上的逐行乘法，形如 `[M,C] × [M,1]` 的 FP32 输入可沿通道打包。以 LPU32 上的 `[8,2304]` 为例，每行激活占 72 个向量字，同一行的路由系数向 32 个 lane 广播。Kernel → Plan 按这一占用选择 tile 和读端口，保留乘法结果声明的精度。下游投影若需要补行或改变通道次序，Plan 会记录对应的输入汇集，Plan → Tensor 再绑定源地址和目的地址。
+
+DeepSeek router 的 FP32 logits 按输出列分给多个 MXM tile，每个 tile 的结果又分布在两个半球。VXM 按完整的通道行读取时，Plan 为每个源保留逻辑元素区间，多个 `gather_partitioned_vector` 交接共享一个目的端口。后续 bias 加法读取完整的 `sqrtsoftplus` 结果时，若生产者输出和读端口都是双侧四平面 FP32，Plan 选择 `read_fp32_matrix`。物理 Tensor 的该输入复用生产者地址，并标记为已驻留。
+
+Top‑K 权重归一化沿行对 `[K,32]` 求和，每个 lane 保留一个 token 的分母。双侧 FP32 输出占一个四平面向量字。计算倒数时可以原址读取该字，后续逐行相乘时也可原址读取倒数，由 VXM 复用于 K 行。
+
+对于 GDN 递推，`ftlpu.plan.delta_rule_resources` 保存递推策略、分头方式、State 精度对应的端口，以及每个输入、输出和工作缓冲所需的半球、字节平面和行数。逐 token 路径在固定 VXM 端口上归约。chunk32 原生路径在 MXM 上执行六个矩阵乘，通过 FIFO SXM 展开系数，在 VXM 上完成逐元素计算和前代。独立的 Plan → Tensor 进程读取以上约束并绑定 MEM 地址。同一个 State 还要对外输出或供其他消费者读取时，后续 token 需要独立可写的 State。
+
+对于尚未迁移的图，`existing_lowering` 表示布局或交接策略仍由原有 lowering 选择。部分原生 tile 仍在规划时调用既有端口模板；图输入和内部临时缓冲的分配也需要分别验证。
+
+在 LPU32 的下三角求解路径中，Kernel → Plan 为系数双缓冲、反馈向量和分块乘积分别记录布局、字平面数和向量字数。若上游生成完整的双半球四平面 FP32 矩阵，求解器通过 `read_mirrored_solve_matrix` 原址读取；逆矩阵的按头分区与后续矩阵乘端口一致时使用 `read_serial_identity`。Plan → Tensor 校验并绑定这些端口及工作区。可用 `unit_lower_solve_runtime_test.py --produced-rhs` 对照分阶段和一次性编译的原始指令，并以 FP64 解检查设备输出。
+
+对于成对执行的 BF16 batch matmul，K=32 的分块在 Plan 中记录镜像操作数的读取方式，以及下一个分块从哪个半球读取 FP32 部分和。尾块补齐造成重复行时，可直接读取的行序写成相对 READ3D 域，需要整理的行显式记录搬运方式。Plan → Tensor 根据保存的决定绑定 MEM 端口，并校验累加结果的半球归属。
+
+对本次编译生成的 Plan，可用 `ftlpu_opt --pipeline ftlpu-verify-plan --require-resolved-handoffs --input plan.mlir --kernel-input kernel.mlir --output checked.mlir` 检查迁移覆盖。该检查统计待定交接、待定输出布局，以及调用物理分配器推断端口的 tile。编译和校验使用相同的 `--target-config`。数值和周期由运行生成的 raw-macro 镜像另行验证。 两个独立阶段也接受 `--require-resolved-handoffs`。Kernel → Plan 在缺少符号端口时、调用旧分配器之前报出 tile，并在导出前检查交接和输出。Plan → Tensor 在分配地址前检查读入的 Plan。 `ftlpu-compile` 和 `ftlpu-graph-compile` 的一次性编译、导出 Plan、读盘回放均接受该选项。一次性编译因资源冲突返回规划阶段时，替代 Plan 同样要通过严格检查。
+
+Flash attention 的 Q 端口可直接读取生产者的完整通道字。K、V 分别记录 lane 方向、head 归属和可复用的前一 tile。长 K 的 BF16 分块矩阵乘保存左右输入端口、RHS 的相对读区间以及 FP32 部分和的半球归属。物理分配检查同时活动的队列、容量和复用期限。
+
+常规 QK / softmax / PV 的 `ftlpu.plan.dense_attention_resources` 记录 Q 和 K 的归约分段、V 的 x16 端口、score、mask、概率转置暂存以及 context 的字平面数。采用按 head block 紧凑排列时，单 KV 头分块只需一对 context 字节平面。Plan → Tensor 为各角色分配 slice、bank、base_row，K 的位置改变时同步更新两个分段。
 
 ## 各层职责
 

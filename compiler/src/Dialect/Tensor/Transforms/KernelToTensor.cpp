@@ -1,8 +1,13 @@
 #include "KernelToTensorLowering.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
+#include "mlir/Pass/PassManager.h"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
-#include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/attention_core_binding.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/Analysis/planar_word_binding.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 
@@ -14,31 +19,62 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 
+#include "AttentionCoreBinding.inc"
+
 namespace ftlpu::compiler {
 namespace {
 using namespace tensor_lowering;
 
-class LowerKernelToTensorPass final
-    : public mlir::PassWrapper<LowerKernelToTensorPass, mlir::OperationPass<mlir::func::FuncOp>> {
+class BindNativePlanPass final
+    : public mlir::PassWrapper<BindNativePlanPass, mlir::OperationPass<mlir::func::FuncOp>> {
 public:
-    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerKernelToTensorPass)
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BindNativePlanPass)
 
-    LowerKernelToTensorPass() = default;
-    explicit LowerKernelToTensorPass(int64_t weightBank)
-        : weight_bank_(weightBank)
+    BindNativePlanPass() = default;
+    BindNativePlanPass(mlir::ModuleOp plan, int64_t weightBank)
+        : plan_(plan), weight_bank_(weightBank)
     {
     }
 
-    llvm::StringRef getArgument() const final { return "ftlpu-kernel-to-tensor"; }
+    llvm::StringRef getArgument() const final { return "ftlpu-bind-native-plan"; }
     llvm::StringRef getDescription() const final
     {
-        return "Assigns physical LPU MEM storage to Kernel IR tensors";
+        return "Bind a verified native Plan to physical Tensor ports and workspaces";
     }
 
     void runOnOperation() final
     {
         mlir::func::FuncOp function = getOperation();
-        if (function->hasAttr("ftlpu.connected_graph_schedule")) return;
+        plan::NativeBinding binding;
+        auto &decoderGraph=binding.graph;
+        try { binding=plan::bindNativeFunction(plan_,function); }
+        catch (const std::exception &error) { function.emitError(error.what()); signalPassFailure(); return; }
+        for (auto &[root,ports]:binding.ffnInterfaces) root->setAttr("ftlpu.ffn_interface",ports);
+        if (auto layout=plan_->getAttr("ftlpu.plan.vector_operand_layout"))
+            function->setAttr("ftlpu.vector_operand_layout",layout);
+        if (auto ports=plan_->getAttr("ftlpu.plan.projection_ports"))
+            (*function.getOps<kernel::MatmulOp>().begin())->setAttr("ftlpu.projection_ports",ports);
+        if (auto resources=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.depthwise_resources"))
+            for (auto [op,geometry]:llvm::zip(function.getOps<kernel::DepthwiseConv1DOp>(),resources))
+                op->setAttr("ftlpu.depthwise_geometry",geometry);
+        if (auto resources=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.rms_resources"))
+            for (auto [op,geometry]:llvm::zip(function.getOps<kernel::RmsNormOp>(),resources))
+                op->setAttr("ftlpu.rms_geometry",geometry);
+        if (auto resources=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.l2_resources"))
+            for (auto [op,geometry]:llvm::zip(function.getOps<kernel::L2NormOp>(),resources))
+                op->setAttr("ftlpu.l2_port_geometry",geometry);
+        if (auto stages=plan_->getAttr("ftlpu.plan.vector_chains")) function->setAttr("ftlpu.vector_chain_geometry",stages);
+        if (auto ports=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.mxm_k_tile_ports"))
+            for (auto [op,geometry]:llvm::zip(function.getOps<kernel::VectorAluOp>(),ports))
+                op->setAttr("ftlpu.mxm_k_tile_geometry",geometry);
+        if (auto ports=plan_->getAttrOfType<mlir::DictionaryAttr>("ftlpu.plan.vector_ports"))
+            function->setAttr("ftlpu.vector_port_geometry",ports);
+        if (auto choices=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.delta_rule_resources"))
+            for (auto [op,choice]:llvm::zip(function.getOps<kernel::GatedDeltaRuleOp>(),choices))
+                op->setAttr("ftlpu.delta_rule_geometry",choice);
+        if (auto resources=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.scaled_matvec_resources"))
+            for (auto [op,geometry]:llvm::zip(function.getOps<kernel::ScaledMatvecOp>(),resources))
+                op->setAttr("ftlpu.scaled_matvec_resources",geometry);
         if (!function.getBody().hasOneBlock()) {
             function.emitError("MEM lifetime allocation currently requires a single-block function");
             signalPassFailure();
@@ -72,7 +108,17 @@ public:
             mlir::NamedAttrList config(core.getConfig());
             config.set("kv_cache_resident_tokens", config.get("kv_seq_len"));
             auto configuration = config.getDictionary(builder.getContext());
-            auto memory = schedule::planAttentionCoreMemory(builder, configuration, target);
+            mlir::FailureOr<mlir::DictionaryAttr> memory = mlir::failure();
+            try {
+                auto resources=plan_->getAttrOfType<mlir::DictionaryAttr>("ftlpu.plan.flash_resources");
+                if (!resources) resources=plan_->getAttrOfType<mlir::DictionaryAttr>("ftlpu.plan.dense_attention_resources");
+                if (!resources) throw std::runtime_error("missing attention port table");
+                memory = tensor::bindAttentionCoreMemory(builder, configuration, target, resources);
+            } catch (const std::runtime_error &error) {
+                core.emitError("Plan -> Tensor requires replanning: ") << error.what();
+                signalPassFailure();
+                return;
+            }
             if (mlir::failed(memory)) {
                 core.emitError("cannot allocate native attention QK/softmax/PV memory within the supported shape and target capacity");
                 signalPassFailure();
@@ -80,6 +126,41 @@ public:
             }
             core->setAttr("config", configuration);
             core->setAttr("memory_plan", *memory);
+            return;
+        }
+        for (auto &op : llvm::make_early_inc_range(function.front())) {
+            bool page=llvm::isa<kernel::PackedFp4ProjectionOp>(op);
+            if (!page && !llvm::isa<kernel::MoeOp>(op)) continue;
+            if (function.front().getOperations().size()!=2 || !llvm::isa<mlir::func::ReturnOp>(function.front().back())) {
+                op.emitError("fixed device task requires an isolated region"); signalPassFailure(); return;
+            }
+            mlir::OpBuilder b(&op);
+            mlir::OperationState state(op.getLoc(),page ? tensor::PackedFp4PageTaskOp::getOperationName() :
+                                                       tensor::MoeTileTaskOp::getOperationName());
+            state.addOperands(op.getOperands()); state.addTypes(op.getResultTypes());
+            state.addAttributes(op.getAttrs());
+            auto abi=page?tensor::packedPagePorts(b):tensor::expertTilePorts(b);
+            mlir::NamedAttrList ports;
+            auto roles=plan_->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.fixed_port_roles");
+            if (!roles || roles.size()!=abi.size()) {
+                op.emitError("missing fixed device port roles in Plan"); signalPassFailure(); return;
+            }
+            for (auto entry:roles) {
+                auto role=llvm::cast<mlir::StringAttr>(entry);
+                auto port=abi.getAs<mlir::DictionaryAttr>(role.getValue());
+                const auto coordinate=[&](llvm::StringRef name) {return port.getAs<mlir::IntegerAttr>(name).getInt();};
+                if (!port || coordinate("slice")>=target.memory().slices_per_hemisphere ||
+                    coordinate("bank")>=target.memory().banks_per_slice || coordinate("side")>=target.memory().hemispheres ||
+                    coordinate("base_row")>=target.memory().sram_depth_rows) {
+                    op.emitError("Plan -> Tensor cannot bind fixed device port ") << role;
+                    signalPassFailure(); return;
+                }
+                ports.set(role,port);
+            }
+            state.addAttribute("physical_ports",ports.getDictionary(b.getContext()));
+            auto *placed=b.create(state);
+            op.replaceAllUsesWith(placed);
+            op.erase();
             return;
         }
         EastMemoryAllocator allocator(target);
@@ -108,7 +189,6 @@ public:
                     llvm::dyn_cast<kernel::DepthwiseConv1DOp>(&operation))
                 depthwiseConvs.push_back(conv);
         }
-        auto decoderGraph = kernel::match_decoder_graph(function);
         for (auto& matched : decoderGraph.attentions) {
             auto* graph = &matched;
             attention_operations.insert(
@@ -135,27 +215,13 @@ public:
                 || attention_operations.contains(op.getOperation());
         });
 
-        FunctionMemoryPlanner planner(function, allocator);
+        FunctionMemoryPlanner planner(function, allocator, std::move(binding.lastUses));
         auto allocate_value = [&](mlir::Value value, PlacementKind kind) {
             return planner.allocate(value, kind);
         };
 
-        auto argument_kind = [](mlir::BlockArgument argument) {
-            for (mlir::OpOperand& use : argument.getUses()) {
-                if (auto matmul = llvm::dyn_cast<kernel::MatmulOp>(use.getOwner())) {
-                    if (use.getOperandNumber() == 1) return PlacementKind::Weight;
-                }
-                if (auto swiglu = llvm::dyn_cast<kernel::SwigluOp>(use.getOwner())) {
-                    if (use.getOperandNumber() == 1 || use.getOperandNumber() == 2)
-                        return PlacementKind::Weight;
-                }
-                if (auto conv = llvm::dyn_cast<kernel::DepthwiseConv1DOp>(
-                        use.getOwner())) {
-                    if (use.getOperandNumber() == 1)
-                        return PlacementKind::Weight;
-                }
-            }
-            return PlacementKind::Activation;
+        auto argument_kind = [&](mlir::BlockArgument arg) {
+            return binding.weightInputs[arg.getArgNumber()] ? PlacementKind::Weight : PlacementKind::Activation;
         };
 
         // Function arguments are model inputs and coexist in MEM at entry.
@@ -343,82 +409,60 @@ public:
             if (argument.use_empty()) continue;
             const auto type =
                 llvm::dyn_cast<mlir::RankedTensorType>(argument.getType());
-            if (type && type.getRank() == 2
-                && is_lpu_16bit_float(type.getElementType())
-                && type.getDimSize(1) % target.throughput().mxm_rows == 0) {
-                bool feedsFeedbackRmsNorm = false;
-                for (mlir::OpOperand& use : argument.getUses()) {
-                    auto rmsNorm = llvm::dyn_cast<kernel::RmsNormOp>(
-                        use.getOwner());
-                    feedsFeedbackRmsNorm |= rmsNorm
-                        && use.getOperandNumber() == 0;
+            const auto ports=binding.inputPorts[argument.getArgNumber()];
+            const auto hasPort=[&](llvm::StringRef role) {
+                return llvm::is_contained(ports,mlir::StringAttr::get(function.getContext(),role));
+            };
+            if (hasPort("streaming_norm_ingress") || hasPort("native_16bit_ingress"))
+                continue;
+            if (hasPort("feedback_norm_ingress")) {
+                const int64_t bytes = type.getNumElements() * 2;
+                // A decode token still occupies one physical MXM row
+                // group. Reserve every SRAM row addressed by that group
+                // so later scratch cannot overwrite the live residual.
+                const int64_t physicalRowSpan =
+                    ((type.getDimSize(0)
+                          + target.throughput().mxm_rows - 1)
+                         / target.throughput().mxm_rows)
+                    * (type.getDimSize(1)
+                       / target.memory().bytes_per_word)
+                    * target.throughput().tile_rows;
+                const int64_t inputBank =
+                    target.uses_dedicated_slice_roles()
+                        && weight_bank_ >= 0
+                    ? (weight_bank_ + 1)
+                        % target.memory().banks_per_slice
+                    : 0;
+                const int64_t inputBase =
+                    type.getDimSize(0) == 1
+                        && target.uses_dedicated_slice_roles()
+                        && target.memory().words_per_bank <= 1024
+                    ? target.memory().words_per_bank
+                        - type.getDimSize(1)
+                            / target.throughput().mxm_rows
+                        - physicalRowSpan
+                    : target.uses_dedicated_slice_roles() ? 0 : 4096;
+                if (inputBase < 0) {
+                    function.emitError(
+                        "decode residual input does not fit below attention staging");
+                    signalPassFailure();
+                    return;
                 }
-                if (feedsFeedbackRmsNorm) {
-                    const auto module=function->getParentOfType<mlir::ModuleOp>();
-                    const auto wide=module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
-                    const auto legacy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.norm_distributed16");
-                    // The streaming norm owns its planar ingress. Do not
-                    // pre-bind that argument to the legacy striped layout.
-                    if(wide && wide.getValue() && !(legacy && legacy.getValue())
-                        && target.throughput().mxm_rows==32 && type.getDimSize(0)==32
-                        && target.memory().banks_per_slice>=2
-                        && type.getDimSize(1)+1<=target.memory().words_per_bank)
-                        continue;
-                    const int64_t bytes = type.getNumElements() * 2;
-                    // A decode token still occupies one physical MXM row
-                    // group. Reserve every SRAM row addressed by that group
-                    // so later scratch cannot overwrite the live residual.
-                    const int64_t physicalRowSpan =
-                        ((type.getDimSize(0)
-                              + target.throughput().mxm_rows - 1)
-                             / target.throughput().mxm_rows)
-                        * (type.getDimSize(1)
-                           / target.memory().bytes_per_word)
-                        * target.throughput().tile_rows;
-                    const int64_t inputBank =
-                        target.uses_dedicated_slice_roles()
-                            && weight_bank_ >= 0
-                        ? (weight_bank_ + 1)
-                            % target.memory().banks_per_slice
-                        : 0;
-                    const int64_t inputBase =
-                        type.getDimSize(0) == 1
-                            && target.uses_dedicated_slice_roles()
-                            && target.memory().words_per_bank <= 1024
-                        ? target.memory().words_per_bank
-                            - type.getDimSize(1)
-                                / target.throughput().mxm_rows
-                            - physicalRowSpan
-                        : target.uses_dedicated_slice_roles() ? 0 : 4096;
-                    if (inputBase < 0) {
-                        function.emitError(
-                            "decode residual input does not fit below attention staging");
-                        signalPassFailure();
-                        return;
-                    }
-                    const auto allocation = fixed_allocation(
-                        PlacementKind::Activation,
-                        target.mxm_distributed_activation_slices(),
-                        inputBase,
-                        physicalRowSpan, bytes,
-                        "fp16_mxm_distributed_16", "both", inputBank);
-                    if (mlir::failed(planner.bind(argument, allocation))) {
-                        function.emitError(
-                            "conflicting distributed input placement");
-                        signalPassFailure();
-                        return;
-                    }
-                    continue;
+                const auto allocation = fixed_allocation(
+                    PlacementKind::Activation,
+                    target.mxm_distributed_activation_slices(),
+                    inputBase,
+                    physicalRowSpan, bytes,
+                    "fp16_mxm_distributed_16", "both", inputBank);
+                if (mlir::failed(planner.bind(argument, allocation))) {
+                    function.emitError(
+                        "conflicting distributed input placement");
+                    signalPassFailure();
+                    return;
                 }
                 continue;
             }
-            bool rmsWeight = false;
-            for (mlir::OpOperand& use : argument.getUses()) {
-                auto rmsNorm =
-                    llvm::dyn_cast<kernel::RmsNormOp>(use.getOwner());
-                rmsWeight |= rmsNorm && use.getOperandNumber() == 1;
-            }
-            if (rmsWeight) {
+            if (hasPort("norm_gain")) {
                 const auto type =
                     llvm::cast<mlir::RankedTensorType>(
                         argument.getType());
@@ -441,12 +485,10 @@ public:
                 }
                 continue;
             }
-            bool fixed_w8a16_operand = false;
+            bool fixed_w8a16_operand = hasPort("delta_rule_port");
             for (mlir::OpOperand& use : argument.getUses()) {
                 // The recurrent operator owns disjoint, packed physical
                 // buffers, including a state that can occupy a whole bank.
-                fixed_w8a16_operand |=
-                    llvm::isa<kernel::GatedDeltaRuleOp>(use.getOwner());
                 fixed_w8a16_operand |=
                     fixed_ffn_operations.contains(use.getOwner());
                 fixed_w8a16_operand |=
@@ -456,22 +498,10 @@ public:
             // A native W8A16 projection supplies its own planar input and
             // striped weight bindings. A generic single-slice reservation
             // here rejects operands that fit their actual placement.
-            if (llvm::all_of(argument.getUses(), [](mlir::OpOperand &use) {
-                    auto matmul = llvm::dyn_cast<kernel::MatmulOp>(use.getOwner());
-                    return matmul && matmul.getLhs().getType().getElementType().isBF16()
-                        && matmul.getRhs().getType().getElementType().isInteger(8)
-                        && (matmul.getResult().getType().getElementType().isBF16()
-                            || matmul.getResult().getType().getElementType().isF32());
-                })) continue;
-            // VectorAlu operands are assigned by planVectorAluMemory. The
-            // generic activation allocator would reserve their scalar-sized
-            // storage before the packed vector layout is even selected.
-            if (!argument.use_empty() && llvm::all_of(argument.getUses(),
-                    [](mlir::OpOperand &use) {
-                        return llvm::isa<kernel::VectorAluOp,kernel::ScaledMatvecOp>(use.getOwner());
-                    })) continue;
+            if (hasPort("w8a16_projection_port") || hasPort("vxm_operand")) continue;
             if (mlir::failed(allocate_value(argument, argument_kind(argument)))) {
-                function.emitError("cannot allocate function inputs in the east MEM hemisphere");
+                function.emitError("Plan -> Tensor requires replanning: cannot allocate Kernel argument ")
+                    << argument.getArgNumber() << " of type " << argument.getType() << " in the east MEM hemisphere";
                 signalPassFailure();
                 return;
             }
@@ -593,15 +623,17 @@ public:
     }
 
 private:
+    mlir::ModuleOp plan_;
     int64_t weight_bank_ = -1;
 };
 
 } // namespace
 
-std::unique_ptr<mlir::Pass> create_lower_kernel_to_tensor_pass(
-    std::int64_t weight_bank)
-{
-    return std::make_unique<LowerKernelToTensorPass>(weight_bank);
+mlir::LogicalResult plan::allocateNativeFunction(mlir::func::FuncOp function, mlir::ModuleOp selected, int64_t weightBank) {
+    mlir::PassManager manager(function.getContext(),function.getOperationName());
+    manager.enableVerifier(false);
+    manager.addPass(std::make_unique<BindNativePlanPass>(selected,weightBank));
+    return manager.run(function);
 }
 
 } // namespace ftlpu::compiler

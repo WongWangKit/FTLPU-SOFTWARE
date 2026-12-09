@@ -2,177 +2,113 @@
 #include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
 
 namespace ftlpu::compiler::tensor_lowering {
-namespace {
-
-mlir::FailureOr<mlir::ArrayAttr> planValue(mlir::Value value,
-    PlacementKind kind, llvm::ArrayRef<int64_t> slices,
-    llvm::StringRef layout, llvm::StringRef hemisphere,
-    int64_t instructionCount, AllocateValueFn allocateValue,
-    mlir::IRRewriter& rewriter)
-{
-    if (auto existing = get_value_task_allocations(value);
-        mlir::succeeded(existing))
-        return *existing;
-    static_cast<void>(allocateValue);
-    const auto type = llvm::cast<mlir::RankedTensorType>(value.getType());
-    auto allocation = fixed_allocation(kind, slices, 0, instructionCount,
-        type.getNumElements() * (type.getElementType().isF32() ? 4 : 2),
-        layout, hemisphere);
-    return make_task_allocations(rewriter,
-        {make_task_allocation(rewriter, allocation,
-            make_placement_attr(rewriter, allocation))});
-}
-
-int64_t planarRows(mlir::RankedTensorType type)
-{
-    return type.getDimSize(0) * ((type.getDimSize(1) + 31) / 32);
-}
-
-} // namespace
 
 mlir::LogicalResult lower_gated_delta_rule(kernel::GatedDeltaRuleOp op,
-    EastMemoryAllocator& allocator, AllocateValueFn allocateValue,
-    mlir::IRRewriter& rewriter)
+    EastMemoryAllocator&, AllocateValueFn, mlir::IRRewriter& rewriter)
 {
-    const auto queryType = op.getQuery().getType();
-    const auto valueType = op.getValue().getType();
-    const auto scalarType = op.getDecay().getType();
-    const auto stateType = op.getInitialState().getType();
-    const bool native=op->hasAttr("native_chunkwise_bf16");
-    const auto module = op->getParentOfType<mlir::ModuleOp>();
-    const auto bf16Spill = module
-        ? module->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_spill")
-        : mlir::BoolAttr{};
-    const bool fixedDecode = queryType.getDimSize(0) == 1
-        && bf16Spill && bf16Spill.getValue();
-    auto query = planValue(op.getQuery(), PlacementKind::Activation,
-        {0, 1}, native ? "fp16_pair_planar" : "fp16_scalar_broadcast_planar", "east",
-        native ? planarRows(queryType) : queryType.getNumElements(),
-        allocateValue, rewriter);
-    auto key = planValue(op.getKey(), PlacementKind::Activation,
-        {2, 3}, native ? "fp16_pair_planar" : "fp16_scalar_broadcast_planar", "east",
-        native ? planarRows(queryType) : queryType.getNumElements(),
-        allocateValue, rewriter);
-    auto value = planValue(op.getValue(), PlacementKind::Activation,
-        {4, 5}, "fp16_pair_planar", "east", planarRows(valueType),
-        allocateValue, rewriter);
-    auto decay = planValue(op.getDecay(), PlacementKind::Activation,
-        {6, 7, 8, 9}, "fp32_scalar_broadcast_planar", "east",
-        scalarType.getNumElements(), allocateValue, rewriter);
-    auto beta = planValue(op.getBeta(), PlacementKind::Activation,
-        {10, 11, 12, 13}, "fp32_scalar_broadcast_planar", "east",
-        scalarType.getNumElements(), allocateValue, rewriter);
-    auto state = planValue(op.getInitialState(), PlacementKind::Activation,
-        {16, 17, 18, 19}, "fp32_quad_planar", "east",
-        planarRows(stateType), allocateValue, rewriter);
-    auto output = planValue(op.getOutput(), PlacementKind::FinalResult,
-        {42, 43}, "fp16_pair_planar", "east", planarRows(valueType),
-        allocateValue, rewriter);
-    auto finalState = planValue(op.getFinalState(),
-        PlacementKind::FinalResult, {44, 45, 46, 47},
-        "fp32_quad_planar", native ? "west" : "east", planarRows(stateType),
-        allocateValue, rewriter);
-    if (mlir::failed(query) || mlir::failed(key) || mlir::failed(value)
-        || mlir::failed(decay) || mlir::failed(beta)
-        || mlir::failed(state) || mlir::failed(output)
-        || mlir::failed(finalState))
-        return op.emitError("cannot allocate gated delta-rule buffers");
-
-    if (fixedDecode) {
-        for (auto* allocations : {&query, &key, &value, &decay, &beta, &state, &output, &finalState}) {
-            llvm::SmallVector<mlir::Attribute> mirrored;
-            for (auto item : **allocations) {
-                mlir::NamedAttrList entry(llvm::cast<mlir::DictionaryAttr>(item));
-                mlir::NamedAttrList p(llvm::cast<mlir::DictionaryAttr>(entry.get("placement")));
-                p.set("hemisphere", rewriter.getStringAttr("both"));
-                if (allocations == &state)
-                    if (const auto memoryBank = module->getAttrOfType<mlir::IntegerAttr>("ftlpu.gdn_state_bank"))
-                        p.set("bank", memoryBank);
-                const auto partition = module->getAttrOfType<mlir::BoolAttr>("ftlpu.gdn_partition_heads");
-                if (partition && partition.getValue() && op.getHeads() % 2 == 0) {
-                    if (allocations == &state || allocations == &finalState) {
-                        p.set("kind", rewriter.getStringAttr("token_partition_planar"));
-                        p.set("instruction_count", rewriter.getI64IntegerAttr(planarRows(stateType) / 2));
-                    }
-                    if (allocations == &output) {
-                        p.set("kind", rewriter.getStringAttr("column_partition_planar"));
-                        p.set("instruction_count", rewriter.getI64IntegerAttr(planarRows(valueType) / 2));
-                    }
-                }
-                entry.set("placement", p.getDictionary(rewriter.getContext()));
-                mirrored.push_back(entry.getDictionary(rewriter.getContext()));
-            }
-            *allocations = rewriter.getArrayAttr(mirrored);
-        }
-    }
-
-    const auto scratchPlan = [&](llvm::ArrayRef<int64_t> slices,
-                                 llvm::StringRef layout,
-                                 llvm::StringRef hemisphere,
-                                 int64_t bytes, int64_t rows,
-                                 PlacementKind kind)
-        -> mlir::FailureOr<mlir::DictionaryAttr> {
-        // These buffers occupy disjoint physical slices. Their actual row
-        // bounds are checked by Schedule verification, rather than by the
-        // legacy byte-based allocator shared with unrelated layouts.
-        const auto allocation = fixed_allocation(kind, slices, 0, rows,
-            bytes, layout, hemisphere);
-        return make_task_allocation(rewriter, allocation,
-            make_placement_attr(rewriter, allocation));
-    };
-    const int64_t stateBytes = stateType.getNumElements() * 4;
-    const int64_t vectorBytes = op.getHeads() * op.getValueDim() * 4;
-    auto pingPong = scratchPlan({20, 21, 22, 23},
-        "fp32_quad_planar", fixedDecode ? "both" : "east", stateBytes,
-        planarRows(stateType), PlacementKind::Result);
-    auto productState = scratchPlan({24, 25, 26, 27},
-        "fp32_quad_planar", fixedDecode ? "both" : "east", stateBytes,
-        planarRows(stateType), PlacementKind::Result);
-    auto remembered = scratchPlan({28, 29, 30, 31},
-        "fp32_quad_planar", fixedDecode ? "both" : "east", vectorBytes,
-        op.getHeads() * ((op.getValueDim() + 31) / 32),
-        PlacementKind::VxmResult);
-    auto delta = scratchPlan({34, 35, 36, 37},
-        "fp32_quad_planar", fixedDecode ? "both" : "east", vectorBytes,
-        op.getHeads() * ((op.getValueDim() + 31) / 32),
-        PlacementKind::VxmResult1);
-    if (mlir::failed(pingPong) || mlir::failed(productState)
-        || mlir::failed(remembered)
-        || mlir::failed(delta))
-        return op.emitError("cannot allocate gated delta-rule scratch");
-
-    llvm::SmallVector<mlir::Attribute> scratch{*pingPong,*productState,*remembered,*delta};
-    if(native){
-        const auto relocate=[&](mlir::FailureOr<mlir::ArrayAttr>& values){
-            llvm::SmallVector<mlir::Attribute> result;
-            for(auto value:*values){
-                mlir::NamedAttrList entry(llvm::cast<mlir::DictionaryAttr>(value));
-                mlir::NamedAttrList place(llvm::cast<mlir::DictionaryAttr>(entry.get("placement")));
-                place.set("bank",rewriter.getI64IntegerAttr(1));
-                // Graph edges have one owner; only the internal compute arena
-                // is mirrored. The native ingress copies to both hemispheres.
-                entry.set("placement",place.getDictionary(rewriter.getContext()));
-                result.push_back(entry.getDictionary(rewriter.getContext()));
-            }
-            values=rewriter.getArrayAttr(result);
+    auto choice=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.delta_rule_geometry");
+    if (!choice) return op.emitError("GDN requires a verified recurrence Plan");
+    auto ports=choice.getAs<mlir::DictionaryAttr>("ports");
+    auto strategy=choice.getAs<mlir::StringAttr>("strategy").getValue();
+    const bool native=strategy=="native_chunkwise_bf16";
+    const bool narrowReload=strategy=="decode_bf16_reload";
+    auto model=target::LPUTargetModel::from_operation(op);
+    if (mlir::failed(model)) return op.emitError("invalid GDN target");
+    tensor::PhysicalMemoryAllocator storage(*model);
+    llvm::SmallVector<int64_t> allSlices;
+    for (int64_t i=0;i<model->memory().slices_per_hemisphere;++i) allSlices.push_back(i);
+    const auto module=op->getParentOfType<mlir::ModuleOp>();
+    auto stateBank=module->getAttrOfType<mlir::IntegerAttr>("ftlpu.gdn_state_bank");
+    auto bind=[&](llvm::StringRef role, mlir::Value value, PlacementKind kind,
+                  llvm::ArrayRef<int64_t> preferred, bool arena=false) -> mlir::FailureOr<mlir::DictionaryAttr> {
+        auto port=ports.getAs<mlir::DictionaryAttr>(role);
+        if (!port) return op.emitError("missing GDN Plan buffer ") << role;
+        const auto planes=port.getAs<mlir::IntegerAttr>("word_planes").getInt();
+        const auto rows=port.getAs<mlir::IntegerAttr>("words").getInt();
+        auto layout=port.getAs<mlir::StringAttr>("kind"),side=port.getAs<mlir::StringAttr>("hemisphere");
+        const int64_t bank=native?(arena?0:1):role=="initial_state" && stateBank?stateBank.getInt():0;
+        auto reserveNext=[&](const tensor::PhysicalAllocation &current) {
+            if (role!="initial_state" || !choice.getAs<mlir::BoolAttr>("prefetch_next_state").getValue())
+                return mlir::success();
+            auto next=current;
+            next.name="next_state";
+            next.bank=1-current.bank;
+            return storage.reserve(next);
         };
-        for(auto* values:{&query,&key,&value,&decay,&beta,&state,&output,&finalState})relocate(*values);
-        scratch.clear();
-        // The native node owns bank 0 while running. Live graph edges are
-        // allocated in bank 1 and copied at this explicit operator boundary.
+        if (value) {
+            if (auto existing=get_value_task_allocations(value); mlir::succeeded(existing)) {
+                auto entry=llvm::cast<mlir::DictionaryAttr>((*existing)[0]);
+                auto placed=entry.getAs<mlir::DictionaryAttr>("placement");
+                llvm::SmallVector<int64_t,16> slices;
+                for (auto id:placed.getAs<mlir::ArrayAttr>("slices"))
+                    slices.push_back(llvm::cast<mlir::IntegerAttr>(id).getInt());
+                auto bankAttr=placed.getAs<mlir::IntegerAttr>("bank");
+                const int64_t existingBank=bankAttr?bankAttr.getInt():0;
+                tensor::PhysicalAllocation current{role.str(),slices,placed.getAs<mlir::IntegerAttr>("base_row").getInt(),
+                                                   rows,0,1,true,existingBank};
+                if (placed.get("kind")!=layout || placed.get("hemisphere")!=side || int64_t(slices.size())!=planes ||
+                    placed.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=rows ||
+                    ((native || (role=="initial_state" && stateBank)) && existingBank!=bank) ||
+                    mlir::failed(storage.reserve(current)) || mlir::failed(reserveNext(current)))
+                    return op.emitError("producer placement conflicts with GDN Plan for ") << role;
+                return entry;
+            }
+        }
+        const auto allocate=[&](llvm::ArrayRef<int64_t> candidates) {
+            return storage.allocate({role.str(),planes,0,rows,0,1,candidates,true,{bank},{}});
+        };
+        auto home=allocate(preferred);
+        if (mlir::failed(home) && !arena) home=allocate(allSlices);
+        if (mlir::failed(home))
+            return op.emitError("cannot bind GDN Plan buffer ") << role << " (" << planes << " planes, "
+                << rows << " rows, bank " << bank << "); replan the region";
+        if (mlir::failed(reserveNext(*home)))
+            return op.emitError("cannot reserve the alternate GDN prefetch bank");
+        const int64_t bytes=value?llvm::cast<mlir::RankedTensorType>(value.getType()).getNumElements()*
+            (llvm::cast<mlir::RankedTensorType>(value.getType()).getElementType().getIntOrFloatBitWidth()/8)
+            :rows*planes*model->memory().bytes_per_word;
+        auto allocation=fixed_allocation(kind,home->slices,home->base_row,rows,bytes,
+                                         layout.getValue(),side.getValue(),bank);
+        return make_task_allocation(rewriter,allocation,make_placement_attr(rewriter,allocation));
+    };
+    auto pub=[&](llvm::StringRef role,mlir::Value value,PlacementKind kind,llvm::ArrayRef<int64_t> slices)
+        -> mlir::FailureOr<mlir::ArrayAttr> {
+        auto entry=bind(role,value,kind,slices);
+        if (mlir::failed(entry)) return mlir::failure();
+        return make_task_allocations(rewriter,{*entry});
+    };
+    auto query=pub("query",op.getQuery(),PlacementKind::Activation,{0,1});
+    auto key=pub("key",op.getKey(),PlacementKind::Activation,{2,3});
+    auto value=pub("value",op.getValue(),PlacementKind::Activation,{4,5});
+    auto decay=pub("decay",op.getDecay(),PlacementKind::Activation,{6,7,8,9});
+    auto beta=pub("beta",op.getBeta(),PlacementKind::Activation,{10,11,12,13});
+    auto state=pub("initial_state",op.getInitialState(),PlacementKind::Activation,{16,17,18,19});
+    auto output=pub("output",op.getOutput(),PlacementKind::FinalResult,{42,43});
+    auto finalState=pub("final_state",op.getFinalState(),PlacementKind::FinalResult,{44,45,46,47});
+    if (mlir::failed(query) || mlir::failed(key) || mlir::failed(value) || mlir::failed(decay) ||
+        mlir::failed(beta) || mlir::failed(state) || mlir::failed(output) || mlir::failed(finalState))
+        return mlir::failure();
+
+    llvm::SmallVector<mlir::Attribute> scratch;
+    if (native) {
         std::string unavailable;
-        auto nativeTarget=target::LPUTargetModel::from_operation(op.getOperation());
-        if(mlir::failed(nativeTarget))return op.emitError("invalid native GDN target");
-        if(!analysis::native_gdn_workspace_fits(*nativeTarget,unavailable))
+        if (!analysis::native_gdn_workspace_fits(*model,unavailable))
             return op.emitError("native GDN workspace unavailable: ") << unavailable;
-        for(const auto &request:analysis::native_gdn_workspace()){
-            const int64_t rows=request.rows;
-            auto p=scratchPlan(request.slices,"fp16_pair_planar","both",rows*64,rows,PlacementKind::Result);
-            if(mlir::failed(p))return op.emitError("cannot reserve native GDN arena");
-            scratch.push_back(*p);
+        for (auto [id,request]:llvm::enumerate(analysis::native_gdn_workspace())) {
+            auto entry=bind("arena_"+std::to_string(id),{},PlacementKind::Result,request.slices,true);
+            if (mlir::failed(entry)) return mlir::failure();
+            scratch.push_back(*entry);
+        }
+    } else {
+        struct Scratch { const char *role; int64_t first; PlacementKind kind; };
+        for (const Scratch &item : {Scratch{"decayed",20,PlacementKind::Result},{"product",24,PlacementKind::Result},
+                  {"remembered",28,PlacementKind::VxmResult},{"delta",34,PlacementKind::VxmResult1}}) {
+            auto first=item.first;
+            auto entry=bind(item.role,{},item.kind,{first,first+1,first+2,first+3});
+            if (mlir::failed(entry)) return mlir::failure();
+            scratch.push_back(*entry);
         }
     }
-
     rewriter.setInsertionPoint(op);
     mlir::OperationState task(
         op.getLoc(), tensor::GatedDeltaRuleTaskOp::getOperationName());
@@ -197,10 +133,13 @@ mlir::LogicalResult lower_gated_delta_rule(kernel::GatedDeltaRuleOp op,
         rewriter.getNamedAttr("config", rewriter.getDictionaryAttr({
             rewriter.getNamedAttr("lowering",
                 rewriter.getStringAttr(native ? "native_chunkwise_bf16" : "direct_recurrent_scan")),
+            rewriter.getNamedAttr("partition_heads",choice.get("partition_heads")),
+            rewriter.getNamedAttr("mxm_retrieval",choice.get("mxm_retrieval")),
+            rewriter.getNamedAttr("prefetch_next_state",choice.get("prefetch_next_state")),
             rewriter.getNamedAttr("state_precision",
                 rewriter.getStringAttr(native ? "bf16" : "fp32")),
             rewriter.getNamedAttr("ingress_conversion",
-                rewriter.getStringAttr(native ? "fp32_upper16_truncate" : "none")),
+                rewriter.getStringAttr((native || narrowReload) ? "fp32_upper16_truncate" : "none")),
         })),
     });
     auto lowered = llvm::cast<tensor::GatedDeltaRuleTaskOp>(

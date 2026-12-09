@@ -78,28 +78,10 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     const mlir::Value up_weight = graph.up.getRhs();
     const mlir::Value down_weight = graph.output.getRhs();
     const bool w8a16 = is_w8a16_ffn(graph, target);
-    auto executionPolicy =
-        target::mxm_execution_policy_from_operation(op);
-    if (mlir::failed(executionPolicy)) {
-        op.emitError("invalid MXM execution policy");
-        return mlir::failure();
-    }
-    bool native4 = false;
+    auto interface=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.ffn_interface");
+    if (w8a16 && !interface) return op.emitError("W8A16 FFN requires its saved Plan interface");
+    const bool native4=w8a16 && interface.getAs<mlir::BoolAttr>("decode_native4").getValue();
     if (w8a16) {
-        auto strategy = target::plan_mxm_execution_strategy(
-            {m, n, hidden,
-                llvm::cast<mlir::RankedTensorType>(
-                    input_value.getType())
-                    .getElementType()
-                    .isBF16(),
-                true, true, true},
-            target, *executionPolicy);
-        if (mlir::failed(strategy)) {
-            op.emitError(
-                "cannot select an MXM execution strategy for FFN");
-            return mlir::failure();
-        }
-        native4 = strategy->decode_native4;
         if (native4 && hw::kMxmIsColumns != hw::kMxmSupercellsPerPlane) {
             op.emitError("IS FFN output layout currently requires all physical columns; "
                          "reduced IS columns are supported by primitive MXM instructions");
@@ -135,48 +117,24 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     // Large prefill inputs use the same distributed token layout as RMSNorm.
     // Standalone/connected FFNs must not require an oversized planar staging
     // allocation merely because their producer is lowered in another region.
-    const bool distributedInput = w8a16 && !native4
-        && m * k / throughput.mxm_rows > memory.sram_depth_rows;
-    if (distributedInput)
-        activation_slices = target.mxm_distributed_activation_slices();
-    const int64_t inputRows = m * k / (throughput.mxm_rows
-        * (distributedInput ? throughput.mxm_block_rows : 1));
-    const llvm::StringRef inputKind = distributedInput
-        ? "fp16_mxm_distributed_16" : "fp16_mxm_activation_planar";
+    auto inputPort=w8a16?interface.getAs<mlir::DictionaryAttr>("activation"):mlir::DictionaryAttr{};
+    auto resultPort=w8a16?interface.getAs<mlir::DictionaryAttr>("result"):mlir::DictionaryAttr{};
+    const llvm::StringRef inputKind=w8a16?inputPort.getAs<mlir::StringAttr>("kind").getValue():"fp16_mxm_activation_planar";
+    if (inputKind=="fp16_mxm_distributed_16") activation_slices=target.mxm_distributed_activation_slices();
+    const int64_t inputRows=w8a16?inputPort.getAs<mlir::IntegerAttr>("words").getInt():m*k/throughput.mxm_rows;
     const int64_t hidden_pass_bytes = w8a16
         ? m * hidden * 2
         : m * 320;
     const bool singleMxmVector = w8a16
         && throughput.mxms_per_hemisphere == 1;
     const int64_t nativeWaveColumns = 2 * throughput.mxm_columns;
-    if (native4 && (nativeWaveColumns <= 0
-            || hidden % nativeWaveColumns != 0
-            || n % nativeWaveColumns != 0
-            || k % (2 * throughput.mxm_rows) != 0
-            || hidden % (2 * throughput.mxm_rows) != 0)) {
-        op.emitError(
-            "Native4 FFN shape is not aligned to the physical MXM waves");
-        return mlir::failure();
-    }
-    const int64_t gate_rows = native4
-        ? (hidden / nativeWaveColumns) * (k / throughput.mxm_rows)
-        : w8a16
-        ? k * hidden
-            / ((singleMxmVector ? memory.hemispheres : 1)
-                * memory.w8a16_weight_slice_count
-                * throughput.tile_rows * throughput.lanes_per_tile)
-        : 0;
-    const int64_t down_wave_columns = memory.hemispheres
-        * (singleMxmVector
-                ? 2 : throughput.mxms_per_hemisphere)
-        * throughput.tile_rows * throughput.lanes_per_tile;
-    const int64_t down_rows = native4
-        ? (n / nativeWaveColumns) * (hidden / throughput.mxm_rows)
-        : w8a16
-        ? ((n + down_wave_columns - 1) / down_wave_columns)
-            * (hidden / throughput.mxm_rows)
-            * memory.w8a16_weight_slice_count
-        : 0;
+    auto gatePort = w8a16 ? interface.getAs<mlir::DictionaryAttr>("gate_weight") : mlir::DictionaryAttr{};
+    auto upPort = w8a16 ? interface.getAs<mlir::DictionaryAttr>("up_weight") : mlir::DictionaryAttr{};
+    auto downPort = w8a16 ? interface.getAs<mlir::DictionaryAttr>("down_weight") : mlir::DictionaryAttr{};
+    const int64_t gate_rows = w8a16 ? gatePort.getAs<mlir::IntegerAttr>("words").getInt() : 0;
+    const int64_t down_rows = w8a16 ? downPort.getAs<mlir::IntegerAttr>("words").getInt() : 0;
+    const int64_t down_wave_columns = w8a16 ? interface.getAs<mlir::IntegerAttr>("down_wave_columns").getInt()
+        : memory.hemispheres * throughput.mxms_per_hemisphere * throughput.tile_rows * throughput.lanes_per_tile;
     const int64_t nativeProjectionReductions =
         k / throughput.mxm_rows;
     const int64_t nativeDownReductions =
@@ -549,7 +507,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
             if (workingBank != inputBank) banks.push_back(inputBank);
             const auto replacement = results.allocate({"ffn.down.result",
                 static_cast<int64_t>(result_slices.size()), 0,
-                ((n + down_wave_columns - 1) / down_wave_columns) * m,
+                resultPort.getAs<mlir::IntegerAttr>("words").getInt(),
                 0, 1, candidates, true, banks, {}});
             if (mlir::failed(replacement))
                 return op.emitError("FFN Down result has no queues independent of live hidden and residual buffers");
@@ -607,7 +565,7 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     const auto result = w8a16 && mlir::succeeded(result_bytes)
         ? mlir::FailureOr<Allocation>(fixed_allocation(PlacementKind::FinalResult,
             result_slices, resultBaseRow,
-            ((n + down_wave_columns - 1) / down_wave_columns) * m,
+            resultPort.getAs<mlir::IntegerAttr>("words").getInt(),
             *result_bytes, {},
             "both", target.uses_dedicated_slice_roles()
                 ? resultBank
@@ -778,10 +736,8 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     };
     auto gate_placement = withWeightPaging(w8a16
         ? make_profile_placement(rewriter, *gate,
-            native4 ? "w8a16_is_weight" : singleMxmVector
-                ? "w8a16_mxm_weight_wave_striped"
-                : "w8a16_mxm_weight_replicated",
-            "both")
+            gatePort.getAs<mlir::StringAttr>("kind").getValue(),
+            gatePort.getAs<mlir::StringAttr>("hemisphere").getValue())
         : make_placement_attr(rewriter, *gate), projectionPageCount,
         tiledWeights ? weightTilePlan->projection_waves_per_page : 0,
         tiledWeights ? weightTilePlan->projection_gate_slice_group_base : 0,
@@ -795,10 +751,8 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     }
     auto up_placement = withWeightPaging(w8a16
         ? make_profile_placement(rewriter, *up,
-            native4 ? "w8a16_is_weight" : singleMxmVector
-                ? "w8a16_mxm_weight_wave_striped"
-                : "w8a16_mxm_weight_replicated",
-            "both")
+            upPort.getAs<mlir::StringAttr>("kind").getValue(),
+            upPort.getAs<mlir::StringAttr>("hemisphere").getValue())
         : make_placement_attr(rewriter, *up), projectionPageCount,
         tiledWeights ? weightTilePlan->projection_waves_per_page : 0,
         tiledWeights ? weightTilePlan->projection_up_slice_group_base : 0,
@@ -812,9 +766,8 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     }
     const auto down_placement = withWeightPaging(w8a16
         ? make_profile_placement(rewriter, *down,
-            native4 ? "w8a16_is_weight"
-                    : "w8a16_mxm_weight_wave_striped",
-            "both")
+            downPort.getAs<mlir::StringAttr>("kind").getValue(),
+            downPort.getAs<mlir::StringAttr>("hemisphere").getValue())
         : make_placement_attr(rewriter, *down), downPageCount,
         tiledWeights ? weightTilePlan->down_items_per_page : 0,
         0, tiledWeights ? weightTilePlan->slice_group_count : 0,
@@ -835,8 +788,8 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
         : make_placement_attr(rewriter, *hidden1);
     const auto result_placement = w8a16
         ? make_profile_placement(rewriter, *result,
-            "fp16_pair_planar",
-            "both")
+            resultPort.getAs<mlir::StringAttr>("kind").getValue(),
+            resultPort.getAs<mlir::StringAttr>("hemisphere").getValue())
         : make_placement_attr(rewriter, *result);
 
     auto inheritedInputAllocations =

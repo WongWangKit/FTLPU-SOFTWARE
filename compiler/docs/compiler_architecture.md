@@ -8,6 +8,7 @@ This document fixes the compiler split for the first LPU backend work:
 ONNX / PyTorch / TensorFlow
   -> StableHLO
   -> FTLPU kernel IR
+  -> FTLPU Plan IR
   -> FTLPU tensor IR
   -> FTLPU stream IR
   -> FTLPU schedule IR
@@ -25,10 +26,11 @@ Nodes labeled “Pass” are the actual MLIR pass arguments returned by `getArgu
 | Requested stop point | `ftlpu-opt --pipeline` | Ordered pass expansion |
 | --- | --- | --- |
 | Kernel IR | `ftlpu-stablehlo-to-kernel` | P1 |
-| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2 |
-| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2 → P3 |
-| Verified Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2 → P3 → P4 → P5 → P6 |
-| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2 → P3 → P4 → P5 → P6 → P7 |
+| Plan IR | `ftlpu-kernel-to-plan` | P2a |
+| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2a → P2b |
+| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2a → P2b → P3 |
+| Verified Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2a → P2b → P3 → P4 → P5 → P6 |
+| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2a → P2b → P3 → P4 → P5 → P6 → P7 |
 | Command IR from Schedule input | `ftlpu-schedule-to-commands` | P5 → P6 → P7 |
 
 StableHLO is the primary frontend/common model IR boundary. IREE is a reference compiler framework and a comparison tool, not the IR that the LPU backend must permanently depend on.
@@ -36,6 +38,41 @@ StableHLO is the primary frontend/common model IR boundary. IREE is a reference 
 The composite pipeline names in the table are driver selections rather than additional passes. The decoder-layer runtime flow can stop at any intermediate IR for testing; its complete path reaches Command IR through P7 and then invokes `ftlpu-translate` to write the binary.
 
 The repository does not currently contain a frontend-generated `forward.mlir`. The decoder test starts from `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir`; the Hugging Face importer supplies real weights and golden data, not automatic graph export.
+
+## Kernel, Plan and physical Tensor
+
+Kernel and StableHLO compilation share the Kernel → Plan → Tensor stages. A native function Plan records fusion groups, operand ports, storage classes and last uses. A connected graph Plan also records tile order, readers of each result, public outputs and relative address views. Replay binds the saved choices to MEM. Resource conflicts identify the port or object that needs replanning.
+
+Run these stages in separate processes to inspect a connected graph. The second invocation emits placed tiles with input, output and scratch bindings. The third reads the physical Tensor and emits the schedule. Use the same target and execution policies across invocations.
+
+```sh
+ftlpu_opt --pipeline ftlpu-kernel-to-plan --input kernel.mlir --output plan.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu_opt --pipeline ftlpu-plan-to-tensor --input plan.mlir --kernel-input kernel.mlir --output physical.tensor.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu_opt --pipeline ftlpu-tensor-to-schedule --input physical.tensor.mlir --output schedule.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json
+ftlpu-compile --input-stage schedule --input schedule.mlir --output run/from_tensor.ftlpu --mxm-execution ws --icu-compression raw-macro --target-config target.json
+```
+
+```sh
+ftlpu-compile --input-stage kernel --input kernel.mlir --mxm-execution ws --icu-compression raw-macro --target-config target.json --input-plan plan.mlir --output run/model.ftlpu
+```
+
+For fused W8A16 FFNs, the Plan region's `ffn_interface` describes the activation port, Down tiling and output port. It records the weight layout and logical rows for Gate, Up and Down for single-MXM WS, replicated multi-MXM WS and native4 IS. Physical allocation determines how many MEM rows each page occupies. VXM chains record their selected operation stages and port shapes in the Plan.
+
+The first operation of a VXM chain records its group's ALU columns. Subsequent operations in the group have empty column lists. Binding checks ports and dependencies within each selected group. Both scratch liveness and instruction emission use the saved boundaries. For example, splitting sigmoid after its FP32 negate adds a spill and reload.
+
+For connected graphs, the physical Tensor function records graph result allocations in order in `ftlpu.bound_output_allocations`. Tensor → Schedule reserves each recorded slice, bank and base row after checking the candidate layout, row bounds and lifetime conflicts. Independent invocations should agree on physical bindings, and corrupting an output address should produce a diagnostic.
+
+Each public `ftlpu.tensor.bound_result_view` records the readout placement or pieces, export shape and `requires_gather`. Gather destinations coexist from the final tile drain through host readout. For wide SXM graphs, `ftlpu.plan.peer_relay` describes when a same-side copy needs a hop through the opposite hemisphere. Physical Tensor records the eligible slice, bank and row per tile and capacity interval in `ftlpu.bound_peer_relays`. Scheduling reads the binding for the requested length and checks live rows and MEM ICU reservations. The final capacity table entry covers public output gathers. For cross-hemisphere unpack, the source SXM expands the vector before the peer copy. Physical binding records alternative addresses for source MEM queues that conflict with the default slot. Replay checks those bindings against the live queues. The connected Plan also records bilateral L2 inputs, gathers of striped Conv channels and independent FP32 contraction read ports.
+
+For packed FP32 vector chains, the Plan records relative row mappings and concurrent read ports. Captured operands may share a MEM ICU with later streamed operands. Two concurrent streams reading the same producer need independent ports. C2C ingress placement observes these constraints, and binding checks the direct reads before exporting the physical Tensor.
+
+An `existing_lowering` entry marks a layout or handoff still delegated to the operand implementation. Some native tiles still consult existing port templates during planning. Graph inputs and private workspaces require separate allocation checks.
+
+For paired BF16 batch-matmul tiles with K=32, the Plan records the mirrored operand reads and how the next tile consumes the FP32 partial sum on each hemisphere. If the tail repeats rows, the Plan records the relative READ3D domain when representable or an explicit gather when needed. Plan → Tensor binds those choices to MEM ports and checks the accumulator ownership.
+
+For a newly emitted Plan, `ftlpu_opt --pipeline ftlpu-verify-plan --require-resolved-handoffs --input plan.mlir --kernel-input kernel.mlir --output checked.mlir` checks for delegated handoffs, unresolved output layouts and native tiles that probed the physical allocator for their port geometry. Pass the same `--target-config` used during compilation. Execute the assembled raw macros to validate numerical results and timing. Both stage commands also accept `--require-resolved-handoffs`. Kernel → Plan diagnoses a missing symbolic port before invoking the legacy allocator and verifies handoffs and outputs before export. Plan → Tensor checks the supplied Plan before binding addresses. `ftlpu-compile` and `ftlpu-graph-compile` also forward the flag for one-shot compilation, Plan export, and replay of a saved Plan. A one-shot placement retry applies the same strictness to the replacement Plan.
+
+Flash Q can read complete channel words from their producers. Each K/V port records its lane order, head ownership and eligible resident predecessor. Long-K BF16 contractions record their matrix ports, relative RHS segments and FP32 partial-sum ownership. Binding validates simultaneous queue use, capacity and the lifetime of each reused tile.
 
 ## Responsibilities
 

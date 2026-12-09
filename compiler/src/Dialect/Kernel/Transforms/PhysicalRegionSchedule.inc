@@ -64,30 +64,39 @@ std::map<std::string,std::map<I,I>> physicalCalendar;
 std::map<std::string,I> physicalOrderedRelease;
 std::map<PhysicalRegion::RowBucket,std::pair<I,I>> physicalRowRelease;
 I physicalFence=0;
+bool separatePlanarStreamDirections=false;
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
-                                      bool anchoredWeightPage=false) {
+                                      bool anchoredWeightPage=false,bool knownPlanarRoutes=false) {
   PhysicalRegion region;
   const auto &topology=s.target.streams();
   const auto &units=s.target.throughput();
   // A byte stream may be forwarded across the hemisphere boundary. Folding
   // directions and charging both fabrics is conservative for local traffic.
   const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
-  const auto stream=[&](I id,I start,I end) {
+  enum class Direction { Either, Forward, Reverse };
+  const auto stream=[&](I id,I start,I end,Direction route=Direction::Either) {
     if(id<0 || id>=topology.encoded_streams) {region.fenceReason="unknown_stream";return;}
-    const auto key="sr."+std::to_string(id%topology.streams_per_direction);
-    region.reserve(key,start,end+flight);
-    PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+flight);
+    const auto reserve=[&](I direction) {
+      const auto key="sr."+std::to_string(id%topology.streams_per_direction+direction*topology.streams_per_direction);
+      region.reserve(key,start,end+flight);
+      PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+flight);
+    };
+    if(!separatePlanarStreamDirections) {reserve(0);return;}
+    // Both fabrics remain reserved for every region without a proved
+    // endpoint direction. Local MEM/WS and the mirrored add use packed SRs.
+    if(!knownPlanarRoutes || route!=Direction::Reverse)reserve(0);
+    if(!knownPlanarRoutes || route!=Direction::Forward)reserve(1);
   };
   const auto allStreams=[&](I start,I end) {
     for(I id=0;id<topology.streams_per_direction;++id)stream(id,start,end);
   };
-  const auto streamRange=[&](I base,I width,I start,I end) {
+  const auto streamRange=[&](I base,I width,I start,I end,Direction route=Direction::Either) {
     if(base<0 || width<=0 || base%topology.streams_per_direction+width>topology.streams_per_direction) {
       region.fenceReason="unmodeled_stream_range";
       return;
     }
-    for(I i=0;i<width;++i)stream(base+i,start,end);
+    for(I i=0;i<width;++i)stream(base+i,start,end,route);
   };
   // Give a reused ICU time to refill its bounded instruction reservoir.
   // The normal raw encoder and frontend remain responsible for validating
@@ -181,7 +190,8 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       if(transfer.getAddressBinding().has_value())lo=hi=-1;
       const bool read=transfer.getOpcode()=="read";
       mem(transfer.getHemisphere(),transfer.getSlice(),transfer.getBank().value_or(0),start,end,lo,hi,read,!read);
-      stream(transfer.getPackedStream(),start,end);
+      stream(transfer.getPackedStream(),start,end,transfer.getPackedStream()>=topology.streams_per_direction
+          ? Direction::Reverse : Direction::Forward);
     } else if(llvm::isa<fc::schedule::MemReadOp,fc::schedule::MemWriteOp>(op)) {
       // ScheduleToCommand issues one domain per physical slice; for reads
       // the shorter routes launch later so all byte planes arrive together.
@@ -258,13 +268,13 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
           auto k=kind=="stream_f32"?ftlpu::VxmLaneOperandKind::StreamFloat32:
               ftlpu::VxmLaneOperandKind::StreamFloat16;
           streamRange(ftlpu::VxmLane::fixed_input_base_for_stage(stage,rhs,k),
-              ftlpu::VxmLane::stream_operand_bytes(k),start,end+tail);
+              ftlpu::VxmLane::stream_operand_bytes(k),start,end+tail,Direction::Reverse);
         };
         operand(vxm.getLhsKind(),false);
         operand(vxm.getRhsKind(),true);
         if(vxm.getOutputStreamAttr().getInt()>=0)
           streamRange(ftlpu::VxmLane::fixed_output_stream_for_block(stage/2),
-              vxm.getCastTarget()=="fp32"?4:vxm.getCastTarget()=="i8"?1:2,start,end+tail);
+              vxm.getCastTarget()=="fp32"?4:vxm.getCastTarget()=="i8"?1:2,start,end+tail,Direction::Forward);
       }
     } else if(llvm::isa<fc::schedule::MxmIssueOp,fc::schedule::MxmDequantOp,
                         fc::schedule::MxmLoadOp,fc::schedule::MxmComputeOp,
@@ -276,7 +286,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
           units.mxm1_accumulator_latency,units.accumulator_read_to_vxm_latency,
           units.qk_iw_to_compute_latency});
       if(auto scaleStream=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
-        streamRange(scaleStream.getInt(),2,start,end);
+        streamRange(scaleStream.getInt(),2,start,end,Direction::Forward);
       fc::schedule::MxmAccumulateOp accumulator;
       if(auto compute=llvm::dyn_cast<fc::schedule::MxmComputeOp>(op)) {
         // The command takes missing group fields and destination from its
@@ -326,14 +336,14 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         const I width=column?(narrow?ftlpu::hw::kMxmInt8ColumnLoadStreamsPerCycle:
             ftlpu::hw::kMxmColumnLoadStreamsPerCycle):
             (narrow?units.mxm_int8_load_streams_per_cycle:units.mxm_load_streams_per_cycle);
-        streamRange(base(opcode=="iw"?"weight_stream_base":"stream_base"),width,start,end);
+        streamRange(base(opcode=="iw"?"weight_stream_base":"stream_base"),width,start,end,Direction::Forward);
       } else if(opcode=="compute" || llvm::isa<fc::schedule::MxmComputeOp>(op)) {
         // WS Compute (FP16/BF16) decodes one 16-bit vector, exactly SR[base]
         // and SR[base+1] in Mxm::collect_activation. IS has separate ports.
         const auto format=str("data_format","fp16");
         const I inputs=(format=="bf16" || format=="fp16")?
             I(ftlpu::hw::kMxmActivationStreamsPerVector):units.mxm_activation_streams;
-        streamRange(base("activation_stream_base"),inputs,start,end);
+        streamRange(base("activation_stream_base"),inputs,start,end,Direction::Forward);
         const auto destination=accumulator?(accumulator.getDestination()=="local"?"sram":"stream"):
             str("accumulator_destination","stream");
         const auto outputFormat=accumulator?accumulator.getAccumulatorOutputFormat().value_or("fp32"):
@@ -341,7 +351,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         I width=destination!="sram"?resultWidth(outputFormat):0;
         if(str("terminal_accumulator_destination",destination)!="sram")
           width=std::max(width,resultWidth(str("terminal_accumulator_output_format",outputFormat)));
-        if(width)streamRange(base("output_stream_base"),width,start,end+tail);
+        if(width)streamRange(base("output_stream_base"),width,start,end+tail,Direction::Reverse);
       } else if(opcode=="accumulator_read" || llvm::isa<fc::schedule::MxmAccumulatorReadOp>(op)) {
         const I width=llvm::isa<fc::schedule::MxmAccumulatorReadOp>(op)?
             resultWidth(str("data_format","fp32")):units.mxm_result_streams;
@@ -354,11 +364,23 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         allStreams(start,end+tail);
       }
     } else if(auto sxm=llvm::dyn_cast<fc::schedule::SxmOp>(op)) {
-      // FIFO transposes keep emitting after their last input command.
-      const I tail=ftlpu::sxm_fifo::execution_cycles;
-      region.reserve("sxm."+std::to_string(sxm.getHemisphere()),start,end+tail+refill);
-      for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
-      for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
+      const auto port="sxm."+std::to_string(sxm.getHemisphere());
+      const auto layout=op->getAttrOfType<mlir::StringAttr>("weight_layout");
+      if (sxm.getOpcode()=="transpose" && layout && layout.getValue()=="vector_columns") {
+        const I width=s.target.memory().bytes_per_word, skew=units.tile_rows-1;
+        const I offset=ftlpu::sxm_fifo::first_output_cycle(width,units.tile_rows);
+        const I last=end-1;
+        region.reserve(port,start,last+width+refill);
+        for(auto attr:sxm.getSourceStreams())
+          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,last+width+skew);
+        for(auto attr:sxm.getDestinationStreams())
+          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start+offset,last+offset+width+skew);
+      } else {
+        const I tail=ftlpu::sxm_fifo::execution_cycles;
+        region.reserve(port,start,end+tail+refill);
+        for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
+        for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
+      }
     } else region.fenceReason="unmodeled_operation";
     region.first=std::min(region.first,start);
     region.end=std::max(region.end,end);

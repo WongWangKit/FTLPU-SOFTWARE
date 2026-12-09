@@ -4,6 +4,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp"
 #include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
@@ -16,6 +17,7 @@
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
@@ -37,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -52,6 +55,7 @@ enum class InputStage {
 struct Args {
     std::filesystem::path input;
     std::filesystem::path output;
+    std::filesystem::path logical_inputs;
     std::filesystem::path target_config;
     std::string sxm_architecture;
     InputStage input_stage{InputStage::StableHlo};
@@ -72,6 +76,9 @@ struct Args {
     bool verify_icu_issues{false};
     bool direct_ffn_up_3d{false};
     bool common_barrier{false};
+    bool emit_plan{false};
+    bool require_resolved_handoffs{false};
+    std::filesystem::path input_plan;
     ftlpu::compiler::TritonKernelOptions triton;
 };
 
@@ -98,6 +105,10 @@ Args parse_args(int argc, char** argv)
         };
         if (argument == "--input") args.input = next();
         else if (argument == "--output") args.output = next();
+        else if (argument == "--input-plan") args.input_plan = next();
+        else if (argument == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
+        else if (argument == "--emit-plan") args.emit_plan = true;
+        else if (argument == "--logical-inputs") args.logical_inputs = next();
         else if (argument == "--input-stage")
             args.input_stage = parse_input_stage(next());
         else if (argument == "--target-config") args.target_config = next();
@@ -201,6 +212,9 @@ Args parse_args(int argc, char** argv)
         throw std::runtime_error(
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
+            "[--logical-inputs logical-tensor-files.txt (kernel input)] "
+            "[--emit-plan (write symbolic Plan IR for a connected Kernel graph)] "
+            "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
             "[--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
@@ -216,6 +230,13 @@ Args parse_args(int argc, char** argv)
             "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
             "[--triton-attention-projections q|k|v|qkv] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
+    const bool acceptsPlan=args.input_stage==InputStage::Kernel || args.input_stage==InputStage::StableHlo;
+    if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan || args.direct_ffn_up_3d))
+        throw std::runtime_error("--input-plan requires a Kernel or StableHLO input and executable output");
+    if (args.require_resolved_handoffs && !acceptsPlan)
+        throw std::runtime_error("--require-resolved-handoffs needs Kernel or StableHLO input");
+    if (args.emit_plan && !acceptsPlan)
+        throw std::runtime_error("--emit-plan requires a Kernel or StableHLO input");
     if (args.triton.reuse_weights && args.triton.loop_order.empty())
         throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
     if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
@@ -320,11 +341,14 @@ void select_moe_profile(
 // expand its expert tasks without evaluating the router at compile time.
 bool lower_moe(mlir::ModuleOp module, const Args& args)
 {
-    using ftlpu::compiler::kernel::MoeOp;
+    using MoeOp=ftlpu::compiler::tensor::MoeTileTaskOp;
     MoeOp moe;
     unsigned count = 0;
     module.walk([&](MoeOp op) { moe = op; ++count; });
     if (!count) return false;
+    mlir::Builder builder(module.getContext());
+    if (moe.getPhysicalPorts()!=ftlpu::compiler::tensor::expertTilePorts(builder))
+        throw std::runtime_error("physical ports do not match the device expert templates");
 
     auto function = moe->getParentOfType<mlir::func::FuncOp>();
     auto functions = module.getOps<mlir::func::FuncOp>();
@@ -411,6 +435,90 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     return true;
 }
 
+// Give a plain Kernel SSA module the same logical binding contract as an
+// imported graph. The connected planner owns physical binding order and files.
+std::vector<std::filesystem::path> connected_outputs(const Args &args, const std::filesystem::path &directory)
+{
+    namespace fs = std::filesystem;
+    // Keep source files intact when a compile is retried. The graph packer
+    // publishes inputs.txt, input<N>.bin and its reports beside the binary.
+    const auto graphArtifact = [](const fs::path& path) {
+        auto name = path.filename().string();
+#ifdef _WIN32
+        name = llvm::StringRef(name).lower();
+#endif
+        return name == "inputs.txt" || name == "graph_plan.json" || name == "plan.mlir" ||
+               name == "decoder_layer.schedule.mlir" || name == "lowering_path.json" ||
+               (name.starts_with("input") && name.ends_with(".bin") && name.size() > 9 &&
+                name.find_first_not_of("0123456789", 5) == name.size()-4);
+    };
+    if (graphArtifact(args.output) &&
+        !(args.emit_plan && llvm::StringRef(args.output.filename().string()).equals_insensitive("plan.mlir")))
+        throw std::runtime_error("executable name conflicts with graph artifact: " + args.output.string());
+    // Include aliases of existing artifact files (including filesystem links).
+    std::vector<fs::path> outputs;
+    for (const auto &entry : fs::directory_iterator(directory))
+        if (graphArtifact(entry.path()) && entry.is_regular_file() &&
+            (args.input_plan.empty() || !llvm::StringRef(entry.path().filename().string()).equals_insensitive("plan.mlir")))
+            outputs.push_back(entry.path());
+    for (const auto& artifact : {args.output, fs::path(args.output).concat(".resource_plan.json")})
+        if (fs::exists(artifact)) outputs.push_back(artifact);
+    return outputs;
+}
+
+void protect_connected_input(const std::filesystem::path &source, const std::vector<std::filesystem::path> &outputs)
+{
+    for (const auto &output : outputs)
+        if (std::filesystem::equivalent(source, output))
+            throw std::runtime_error("graph input would be overwritten: " + source.string());
+}
+
+void bind_logical_inputs(mlir::ModuleOp module, const Args& args)
+{
+    if (args.input_stage != InputStage::Kernel)
+        throw std::runtime_error("--logical-inputs requires --input-stage kernel");
+    auto functions = module.getOps<mlir::func::FuncOp>();
+    if (std::distance(functions.begin(), functions.end()) != 1)
+        throw std::runtime_error("--logical-inputs requires one kernel function");
+    auto function = *functions.begin();
+    if (function->hasAttr("ftlpu.logical_inputs"))
+        throw std::runtime_error("kernel already declares logical input files");
+    if (!function.getBody().hasOneBlock())
+        throw std::runtime_error("--logical-inputs requires one defined, single-block kernel function");
+    for (auto &op : function.front())
+        if (llvm::isa<ftlpu::compiler::kernel::PackedFp4ProjectionOp,
+                      ftlpu::compiler::kernel::MoeOp>(op))
+            throw std::runtime_error("standalone hardware pages use their native input ABI and cannot use --logical-inputs");
+
+    namespace fs = std::filesystem;
+    const auto manifest = fs::absolute(args.logical_inputs);
+    const auto directory = fs::absolute(args.output).parent_path();
+    std::ifstream listing(manifest);
+    if (!listing)
+        throw std::runtime_error("cannot open logical input list: " + manifest.string());
+    fs::create_directories(directory);
+    const auto outputs = connected_outputs(args, directory);
+    const auto checkSource = [&](const fs::path &source) { protect_connected_input(source, outputs); };
+    checkSource(args.input);
+    checkSource(manifest);
+    mlir::Builder builder(module.getContext());
+    llvm::SmallVector<mlir::Attribute> files;
+    std::string line;
+    while (std::getline(listing, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto file = manifest.parent_path() / fs::path(line);
+        if (!fs::is_regular_file(file))
+            throw std::runtime_error("missing logical tensor file: " + file.string());
+        checkSource(file);
+        files.push_back(builder.getStringAttr(file.lexically_normal().string()));
+    }
+    if (listing.bad() || files.size() != function.getNumArguments())
+        throw std::runtime_error("provide one logical tensor file per function argument, in argument order");
+    function->setAttr("ftlpu.logical_inputs", builder.getArrayAttr(files));
+    function->setAttr("ftlpu.artifact_directory", builder.getStringAttr(directory.string()));
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -431,6 +539,43 @@ try {
     auto module = mlir::parseSourceFile<mlir::ModuleOp>(
         args.input.string(), &context);
     if (!module) return 1;
+    if (!args.logical_inputs.empty()) bind_logical_inputs(*module, args);
+    if (!args.input_plan.empty()) {
+        auto funcs = module->getOps<mlir::func::FuncOp>();
+        if (!llvm::hasSingleElement(funcs))
+            throw std::runtime_error("--input-plan requires one Kernel function");
+        const auto dir = std::filesystem::absolute(args.output).parent_path();
+        std::filesystem::create_directories(dir);
+        const auto outputs = connected_outputs(args, dir);
+        protect_connected_input(args.input, outputs);
+        protect_connected_input(args.input_plan, outputs);
+        if (auto bindings=(*funcs.begin())->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs"))
+        for (auto binding : bindings) {
+            auto file = mlir::dyn_cast<mlir::StringAttr>(binding);
+            if (!file) throw std::runtime_error("expected a logical input file name");
+            protect_connected_input(file.getValue().str(), outputs);
+        }
+        (*funcs.begin())->setAttr("ftlpu.artifact_directory", mlir::StringAttr::get(&context,dir.string()));
+    }
+    if (args.emit_plan) {
+        auto functions = module->getOps<mlir::func::FuncOp>();
+        if (!llvm::hasSingleElement(functions) || (*functions.begin()).isDeclaration())
+            throw std::runtime_error("--emit-plan requires one defined Kernel function");
+        if (std::filesystem::exists(args.output)) {
+            auto protect = [&](const std::filesystem::path &source) {
+                if (std::filesystem::equivalent(source, args.output))
+                    throw std::runtime_error("Plan output would overwrite a graph input: " + source.string());
+            };
+            protect(args.input);
+            auto bindings = (*functions.begin())->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs");
+            if (bindings)
+                for (auto item : bindings) {
+                    auto file = mlir::dyn_cast<mlir::StringAttr>(item);
+                    if (!file) throw std::runtime_error("expected logical input file names");
+                    protect(file.getValue().str());
+                }
+        }
+    }
     (*module)->setAttr("ftlpu.sxm_wide",
             mlir::BoolAttr::get(&context, true));
     const auto inheritedProjectionRopeOverlap =
@@ -445,45 +590,6 @@ try {
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
     const auto target = load_target(args.target_config);
-    if (args.input_stage == InputStage::Kernel) {
-        using ftlpu::compiler::kernel::PackedFp4ProjectionOp;
-        PackedFp4ProjectionOp packed;
-        module->walk([&](PackedFp4ProjectionOp op) { packed=op; });
-        if (packed) {
-            auto fn=packed->getParentOfType<mlir::func::FuncOp>();
-            const auto functions=module->getOps<mlir::func::FuncOp>();
-            auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(fn.front().getTerminator());
-            if (std::distance(functions.begin(),functions.end())!=1 || !fn.getBody().hasOneBlock() ||
-                fn.front().getOperations().size()!=2 || fn.getNumArguments()!=3 ||
-                !ret || ret.getNumOperands()!=1 || ret.getOperand(0)!=packed.getResult() ||
-                packed.getInput()!=fn.getArgument(0) || packed.getWeights()!=fn.getArgument(1) ||
-                packed.getScales()!=fn.getArgument(2))
-                throw std::runtime_error("packed FP4 currently requires a standalone projection page with ABI (x, w, scales)");
-            if (target.to_attribute(&context)!=load_target({}).to_attribute(&context) ||
-                target.memory().bytes_per_word!=32 || packed.getInput().getType().getDimSize(0)!=1 ||
-                packed.getWeights().getType().getDimSize(0)!=32 ||
-                args.weight_bank>=0 || args.direct_ffn_up_3d ||
-                args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
-                throw std::runtime_error("packed FP4 page requires the configured LPU32 WS target and M1/N32");
-            std::ostringstream body;
-            ftlpu::compiler::target::emitPackedFp4Page(body,packed.getInput().getType().getDimSize(1)/32,
-                true,true,packed.getResult().getType().getElementType().isBF16());
-            auto lowered=mlir::parseSourceString<mlir::ModuleOp>(body.str(),&context);
-            if (!lowered) throw std::runtime_error("invalid packed FP4 page Command IR");
-            module=std::move(lowered);
-            (*module)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
-            (*module)->setAttr("ftlpu.command_lowering",mlir::StringAttr::get(&context,"direct"));
-            args.input_stage=InputStage::Command;
-        }
-        if (!args.target_config.empty() &&
-            target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
-            bool hasMoe = false;
-            module->walk([&](ftlpu::compiler::kernel::MoeOp) { hasMoe = true; });
-            if (hasMoe)
-                throw std::runtime_error("MoE tile requires the configured LPU32 target");
-        }
-        if (lower_moe(*module, args)) return 0;
-    }
     if (args.direct_ffn_up_3d
         && args.input_stage != InputStage::Stream)
         throw std::runtime_error(
@@ -558,7 +664,75 @@ try {
         (*module)->setAttr("ftlpu.external_sram_preload",
             mlir::BoolAttr::get(&context, true));
 
-    const bool canRetrySerialWeights=!args.direct_ffn_up_3d
+    if (args.input_stage==InputStage::StableHlo && (args.emit_plan || !args.input_plan.empty())) {
+        mlir::PassManager frontend(&context);
+        frontend.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
+        if (mlir::failed(frontend.run(*module))) return 1;
+        args.input_stage=InputStage::Kernel;
+    }
+    if (args.emit_plan) {
+        mlir::PassManager passes(&context);
+        if (!args.triton.manifest.empty())
+            passes.addPass(ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
+        passes.addNestedPass<mlir::func::FuncOp>(
+            ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),args.require_resolved_handoffs));
+        return mlir::failed(passes.run(*module)) ? 1 : 0;
+    }
+    if (args.input_stage == InputStage::Kernel &&
+        module->walk([](mlir::Operation *op) {
+            return llvm::isa<ftlpu::compiler::kernel::PackedFp4ProjectionOp,ftlpu::compiler::kernel::MoeOp>(op)
+                ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
+        }).wasInterrupted()) {
+        mlir::PassManager fixed(&context);
+        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
+        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,args.require_resolved_handoffs));
+        if (mlir::failed(fixed.run(*module))) return 1;
+        using PackedFp4ProjectionOp=ftlpu::compiler::tensor::PackedFp4PageTaskOp;
+        PackedFp4ProjectionOp packed;
+        module->walk([&](PackedFp4ProjectionOp op) { packed=op; });
+        if (packed) {
+            mlir::Builder builder(&context);
+            if (packed.getPhysicalPorts()!=ftlpu::compiler::tensor::packedPagePorts(builder))
+                throw std::runtime_error("physical ports do not match the packed FP4 page ABI");
+            auto fn=packed->getParentOfType<mlir::func::FuncOp>();
+            const auto functions=module->getOps<mlir::func::FuncOp>();
+            auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(fn.front().getTerminator());
+            if (std::distance(functions.begin(),functions.end())!=1 || !fn.getBody().hasOneBlock() ||
+                fn.front().getOperations().size()!=2 || fn.getNumArguments()!=3 ||
+                !ret || ret.getNumOperands()!=1 || ret.getOperand(0)!=packed.getResult() ||
+                packed.getInput()!=fn.getArgument(0) || packed.getWeights()!=fn.getArgument(1) ||
+                packed.getScales()!=fn.getArgument(2))
+                throw std::runtime_error("packed FP4 currently requires a standalone projection page with ABI (x, w, scales)");
+            if (target.to_attribute(&context)!=load_target({}).to_attribute(&context) ||
+                target.memory().bytes_per_word!=32 || packed.getInput().getType().getDimSize(0)!=1 ||
+                packed.getWeights().getType().getDimSize(0)!=32 ||
+                args.weight_bank>=0 || args.direct_ffn_up_3d ||
+                args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
+                throw std::runtime_error("packed FP4 page requires the configured LPU32 WS target and M1/N32");
+            std::ostringstream body;
+            ftlpu::compiler::target::emitPackedFp4Page(body,packed.getInput().getType().getDimSize(1)/32,
+                true,true,packed.getResult().getType().getElementType().isBF16());
+            auto lowered=mlir::parseSourceString<mlir::ModuleOp>(body.str(),&context);
+            if (!lowered) throw std::runtime_error("invalid packed FP4 page Command IR");
+            for (auto attr:(*module)->getAttrs())
+                if (!(*lowered)->hasAttr(attr.getName()))
+                    (*lowered)->setAttr(attr.getName(),attr.getValue());
+            module=std::move(lowered);
+            (*module)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+            (*module)->setAttr("ftlpu.command_lowering",mlir::StringAttr::get(&context,"direct"));
+            (*module)->setAttr("ftlpu.icu_compression",mlir::StringAttr::get(&context,"raw-macro"));
+            args.input_stage=InputStage::Command;
+        }
+        if (!args.target_config.empty() &&
+            target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
+            bool hasMoe = false;
+            module->walk([&](ftlpu::compiler::tensor::MoeTileTaskOp) { hasMoe = true; });
+            if (hasMoe)
+                throw std::runtime_error("MoE tile requires the configured LPU32 target");
+        }
+        if (lower_moe(*module, args)) return 0;
+    }
+    const bool canRetrySerialWeights=args.input_plan.empty() && !args.direct_ffn_up_3d
         && (args.input_stage==InputStage::StableHlo || args.input_stage==InputStage::Kernel)
         && effectiveCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro;
     mlir::OwningOpRef<mlir::ModuleOp> sourceModule;
@@ -584,11 +758,11 @@ try {
         if (!args.triton.manifest.empty())
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
+        if (args.input_plan.empty())
+            passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
         passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_connected_kernel_graph_pass());
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_kernel_to_tensor_pass(
-                args.weight_bank));
+            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,args.require_resolved_handoffs));
+        passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
     }

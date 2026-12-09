@@ -68,6 +68,17 @@ def check_direct_row_scale(plan_path, control_path, expected_tiles):
     return dict(unit='transported vector byte planes', tiles=rows, context_export=export_stats)
 
 
+def check_runtime_budget(timing):
+    # Recorded LPU32 raw-macro run of this two-request, 128-row ring fixture.
+    # Keep cold ingress inside the first window and diagnostic export outside.
+    limits = {'cold_cycles_through_compute': 63711, 'invocation_cycles': 47503}
+    measured = {key: timing[key] for key in limits}
+    for key, limit in limits.items():
+        if measured[key] > limit:
+            raise ValueError(f'SWA batch2 performance regression: {key}={measured[key]}, budget={limit}')
+    return {'limits': limits, 'measured': measured}
+
+
 def main():
     root = Path(__file__).resolve().parents[2]
     results = root/'results'
@@ -172,6 +183,7 @@ def main():
         assert report['runtime']['host_operations']==0
         report.update(status='passed',timing=trace_times(out/'runtime.pipeline.csv'))
         if not args.allow_materialized_numerator:
+            report['performance_budget'] = check_runtime_budget(report['timing'])
             topology = json.loads(config.read_text())['topology']
             tile = topology['tiles_per_slice'] * topology['lanes_per_tile']
             batch, query_tokens, query_heads, _ = queries.shape
