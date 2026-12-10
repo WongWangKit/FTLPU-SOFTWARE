@@ -703,16 +703,17 @@ public:
   IndexedReadTrace& operator=(const IndexedReadTrace&) = delete;
 private:
   void enable(bool active) {
-    if (system_) for (auto side : {Hemisphere::East, Hemisphere::West})
-      system_->dma(side).enable_cycle_trace(active);
+    if (!system_) return;
+    for (std::size_t side = 0; side < hw::kHemispheres; ++side)
+      system_->dma(static_cast<Hemisphere>(side)).enable_cycle_trace(active);
   }
   C2cDmaSystem* system_;
 };
 
 void record_indexed_reads(CModelRuntime& runtime, C2cDmaSystem& system,
                           std::size_t cycle, const char* readResource) {
-  for (auto side : {Hemisphere::East, Hemisphere::West}) {
-    for (const auto& event : system.dma(side).last_cycle_trace()) {
+  for (std::size_t side = 0; side < hw::kHemispheres; ++side) {
+    for (const auto& event : system.dma(static_cast<Hemisphere>(side)).last_cycle_trace()) {
       if (!event.instruction.row_index.row_limit) continue;
       const std::string_view stage(event.stage);
       const bool resolved = stage == "row_index_resolved";
@@ -1119,8 +1120,8 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
   }
   std::array<std::size_t, hw::kHemispheres> cursor{};
   std::size_t transferredVectors = 0;
-  while (cursor[0] < byHemisphere[0].size() ||
-         cursor[1] < byHemisphere[1].size()) {
+  std::size_t remainingSegments = image.segments.size();
+  while (remainingSegments > 0) {
     c2c_system_->clear_completed_program();
     const std::size_t batchBeginCycle = c2c_system_->cycle();
     struct BatchSegment {
@@ -1232,6 +1233,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
             IcuControlInstruction::Sync());
     }
 
+    remainingSegments -= batch.size();
     bool ready = false;
     // Both hemispheres may reach the shared DDR writer in sequence under
     // backpressure.  A 64-cycle/vector guard only covered one half of a

@@ -293,7 +293,7 @@ target_link_libraries(ftlpu_opt PRIVATE ftlpu_compiler)
 add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
-add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
+add_executable(ftlpu_compile tools/ftlpu_compile.cpp tools/MiniImageBundle.cpp)
 add_executable(ftlpu_link_packed_expert tools/ftlpu_link_packed_expert.cpp)
 target_include_directories(ftlpu_link_packed_expert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ftlpu_link_packed_expert PRIVATE ftlpu_software)
@@ -302,7 +302,17 @@ add_executable(ftlpu_link_attention_ingress tools/ftlpu_link_attention_ingress.c
 target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
-if(Python3_Interpreter_FOUND)
+if(TARGET ftlpu_image_tile_runner AND Python3_Interpreter_FOUND)
+    add_test(NAME mini_image_bundle_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/mini_image_bundle_test.py"
+        $<TARGET_FILE:ftlpu_compile> "${FTLPU_HARDWARE_CONFIG}"
+        $<TARGET_FILE:ftlpu_image_tile_runner> "${CMAKE_SOURCE_DIR}/runtime/tools/run_image_bundle.py")
+    set_tests_properties(mini_image_bundle_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+if(FTLPU_HAS_CSA2)
+    target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_CSA2)
+endif()
+if(FTLPU_HAS_CSA2 AND Python3_Interpreter_FOUND)
     add_test(NAME csa2_compiler_test COMMAND
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/csa2_compiler_test.py
         --opt $<TARGET_FILE:ftlpu_opt>

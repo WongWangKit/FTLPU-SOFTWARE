@@ -631,10 +631,10 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     initialize_vxm_luts(system_);
     for (std::size_t group = 0; group < 16; ++group)
         system_.configure_vxm_input_group_source(group,
-            group < 8 ? Hemisphere::East : Hemisphere::West);
+            group >= 8 && hw::kHemispheres > 1 ? Hemisphere::West : Hemisphere::East);
     for (std::size_t block = 0; block < 8; ++block)
         system_.configure_vxm_output_block_destination(block,
-            block < 4 ? Hemisphere::West : Hemisphere::East);
+            block < 4 && hw::kHemispheres > 1 ? Hemisphere::West : Hemisphere::East);
     for (const auto& descriptor : program.routing_descriptors) {
         if (descriptor.opcode != RoutingOpcode::ExpertTemplate) continue;
         for (std::size_t block = 0; block < 8; ++block)

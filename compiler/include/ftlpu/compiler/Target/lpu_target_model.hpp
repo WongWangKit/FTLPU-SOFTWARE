@@ -102,7 +102,7 @@ struct ThroughputModel {
     int64_t mxm_weight_buffers = 2;
     int64_t mxm_accumulator_blocks = hw::kMxmAccumulatorBlockCount;
     int64_t vxm_alus = hw::kVxmAluCount;
-    int64_t vxm_cross_hemisphere_streams_enabled = 1;
+    int64_t vxm_cross_hemisphere_streams_enabled = hw::kHemispheres > 1;
     int64_t vxm_weight_to_iw_latency = hw::kVxmWeightToIwLatency;
     int64_t mem_to_sxm_latency = hw::kMemToSxmLatency;
     int64_t mem_to_mxm_latency = hw::kMemToMxmLatency;

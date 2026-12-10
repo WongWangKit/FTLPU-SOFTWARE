@@ -54,7 +54,7 @@ struct ExecutableHardwareConfig {
     std::uint32_t mxms_per_hemisphere{hw::kMxmsPerHemisphere};
     std::uint32_t mxm_weight_buffers{2};
     std::uint32_t vxm_alus{hw::kVxmAluCount};
-    std::uint32_t vxm_cross_hemisphere_streams_enabled{1};
+    std::uint32_t vxm_cross_hemisphere_streams_enabled{hw::kHemispheres > 1};
     // Reserved to preserve the command ABI field offsets used by v26+.
     // VXM has no fused multiply opcode; new executables always write zero.
     // ISA discriminator: 0 = retired explicit-SR VALU, 1 = mirrored chain.

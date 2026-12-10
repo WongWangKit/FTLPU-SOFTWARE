@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(FTLPU_SOFTWARE LANGUAGES CXX)
+project(FTLPU_SOFTWARE LANGUAGES C CXX)
 
 option(FTLPU_ENABLE_ADDRESS_SANITIZER
     "Instrument FTLPU compiler and runtime targets with AddressSanitizer" OFF)
@@ -35,6 +35,11 @@ include("${FTLPU_CMODEL_DIR}/cmake/FTLPUHardwareConfig.cmake")
 ftlpu_generate_hardware_config(
     "${FTLPU_HARDWARE_CONFIG}"
     "${FTLPU_GENERATED_HARDWARE_CONFIG}")
+
+# The CSA2 schedules use the west hemisphere and a fixed 4-by-8 lane layout.
+if(FTLPU_HW_HEMISPHERES EQUAL 2 AND FTLPU_HW_TILES_PER_SLICE EQUAL 4 AND FTLPU_HW_LANES_PER_TILE EQUAL 8)
+    set(FTLPU_HAS_CSA2 ON)
+endif()
 
 enable_testing()
 

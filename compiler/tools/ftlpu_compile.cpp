@@ -12,7 +12,9 @@
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#ifdef FTLPU_HAS_CSA2
 #include "ftlpu/software/runtime/csa2_program.hpp"
+#endif
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 
@@ -38,6 +40,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+namespace ftlpu::compiler::image {
+void compileBundle(mlir::ModuleOp, const target::LPUTargetModel&, const std::filesystem::path&);
+}
 
 namespace {
 
@@ -73,6 +79,7 @@ struct Args {
     bool verify_icu_issues{false};
     bool direct_ffn_up_3d{false};
     bool common_barrier{false};
+    bool mini_image_bundle{false};
     ftlpu::compiler::TritonKernelOptions triton;
 };
 
@@ -132,6 +139,8 @@ Args parse_args(int argc, char** argv)
             args.kv_cache_capacity = std::stoll(next());
         else if (argument == "--pass-timing")
             args.pass_timing = true;
+        else if (argument == "--mini-image-bundle")
+            args.mini_image_bundle = true;
         else if (argument == "--common-barrier")
             args.common_barrier = true;
         else if (argument == "--verify-icu-issues")
@@ -202,6 +211,7 @@ Args parse_args(int argc, char** argv)
         throw std::runtime_error(
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
+            "[--mini-image-bundle (StableHLO image graph to a directory of tiled ICU programs)] "
             "[--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
@@ -322,7 +332,6 @@ void select_moe_profile(
 bool lower_csa2(mlir::ModuleOp module, const Args& args,
                bool configured_target)
 {
-    namespace csa2 = ftlpu::software::runtime::csa2;
     using namespace ftlpu::compiler::kernel;
     IndexerScoreOp score;
     Top512IndicesOp top;
@@ -330,6 +339,10 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
     module.walk([&](IndexerScoreOp op) { score = op; ++score_count; });
     module.walk([&](Top512IndicesOp op) { top = op; ++top_count; });
     if (!score_count && !top_count) return false;
+#ifndef FTLPU_HAS_CSA2
+    throw std::runtime_error("CSA2 requires a dual-hemisphere LPU32 target");
+#else
+    namespace csa2 = ftlpu::software::runtime::csa2;
     if (score_count > 1 || top_count > 1 || !configured_target ||
         args.weight_bank >= 0 || args.direct_ffn_up_3d ||
         args.verify_icu_issues || args.common_barrier ||
@@ -376,6 +389,7 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
         std::filesystem::create_directories(args.output.parent_path());
     csa2::write_csa2_plan(plan, args.output);
     return true;
+#endif
 }
 
 // MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot
@@ -507,6 +521,13 @@ try {
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
     const auto target = load_target(args.target_config);
+    if (args.mini_image_bundle) {
+        if (args.input_stage != InputStage::StableHlo ||
+            ftlpu::hw::kHemispheres != 1 || ftlpu::hw::kMxmRows != 8)
+            throw std::runtime_error("MINI image bundles require StableHLO and the configured hardware target");
+        ftlpu::compiler::image::compileBundle(*module, target, args.output);
+        return 0;
+    }
     if (args.input_stage == InputStage::StableHlo)
         for (auto function : module->getOps<mlir::func::FuncOp>())
             ftlpu::compiler::recognize_csa2_kernels(function);
