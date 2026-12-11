@@ -19,15 +19,14 @@ void check(bool condition, const char *message) {
 }
 
 RoutingTensorView view(RoutingElement type, unsigned rows, unsigned columns,
-                       unsigned side, unsigned slice, unsigned bank = 0,
-                       unsigned base = 0) {
+                       MoeTilePort port) {
   RoutingTensorView v;
   v.element = type;
   v.rows = rows;
   v.columns = columns;
   v.feature_stride = rows;
   for (unsigned p = 0; p < v.bytes(); ++p)
-    v.planes[p] = {side, slice + p, bank, base};
+    v.planes[p] = {port.side, port.slice + p, port.bank, port.row};
   return v;
 }
 template <class Instruction>
@@ -70,12 +69,12 @@ struct TileEmitter {
   explicit TileEmitter(const MoeTileConfig &config)
       : T(config.tokens), E(config.experts + config.shared_sigmoid_gate),
         K(config.k),
-        input(view(RoutingElement::BF16, T, kMoeTileWidth, 0, 44)),
-        scores(view(RoutingElement::F32, T, config.experts, 1, 40, 0, 500)),
-        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, 0, 50, 0, 64)),
+        input(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::hidden)),
+        scores(view(RoutingElement::F32, T, config.experts, MoeTilePorts::scores)),
+        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, MoeTilePorts::packed)),
         expert_output(view(RoutingElement::BF16,
-                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, 1, 0)),
-        output(view(RoutingElement::BF16, T, kMoeTileWidth, 1, 8)) {
+                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, MoeTilePorts::expert)),
+        output(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::result)) {
     for (unsigned expert = 0; expert < E; ++expert)
       for (unsigned index = 0; index < kMoeTileSegments; ++index) {
         const auto address = 0x200000ull + segments.size() * 0x1000ull;
@@ -531,7 +530,7 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
   TileEmitter emitter(config);
   if (config.normalize_selected_logits) {
     const auto router_input = view(RoutingElement::BF16, config.tokens, kMoeTileWidth,
-                                   1, 50, 0, 300);
+                                   MoeTilePorts::routerHidden);
     emitter.program.bindings = {
         binding(emitter.input, BindingAccess::Input, 0, "moe_hidden"),
         binding(router_input, BindingAccess::Input, 1, "moe_router_hidden"),

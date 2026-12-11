@@ -324,6 +324,7 @@ add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
+target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_CSA2_RADIX=$<BOOL:${FTLPU_HAS_CSA2_RADIX}>)
 add_executable(ftlpu_link_packed_expert tools/ftlpu_link_packed_expert.cpp)
 target_include_directories(ftlpu_link_packed_expert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ftlpu_link_packed_expert PRIVATE ftlpu_software)
@@ -336,13 +337,15 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME scalar_broadcast_plan_test COMMAND
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_broadcast_plan_test.py
         --opt $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG})
-    add_test(NAME csa2_compiler_test COMMAND
-        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/csa2_compiler_test.py
-        --opt $<TARGET_FILE:ftlpu_opt>
-        --compile $<TARGET_FILE:ftlpu_compile>
-        --runner $<TARGET_FILE:csa2_indexer_radix_test>
-        --output ${CMAKE_CURRENT_BINARY_DIR}/csa2_compiler_test
-        --candidates 1024 --check-standalone)
+    if(FTLPU_HAS_CSA2_RADIX)
+        add_test(NAME csa2_compiler_test COMMAND
+            ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/csa2_compiler_test.py
+            --opt $<TARGET_FILE:ftlpu_opt>
+            --compile $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:csa2_indexer_radix_test>
+            --output ${CMAKE_CURRENT_BINARY_DIR}/csa2_compiler_test
+            --candidates 1024 --check-standalone)
+    endif()
 endif()
 add_executable(ftlpu_graph_compile tools/ftlpu_graph_compile.cpp)
 set_target_properties(ftlpu_graph_compile PROPERTIES OUTPUT_NAME "ftlpu-graph-compile")

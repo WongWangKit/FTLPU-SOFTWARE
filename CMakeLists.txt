@@ -36,6 +36,21 @@ ftlpu_generate_hardware_config(
     "${FTLPU_HARDWARE_CONFIG}"
     "${FTLPU_GENERATED_HARDWARE_CONFIG}")
 
+# The CSA2 radix schedule uses four 8-lane tiles, slices 0..51, two
+# banks, and scratch rows 6144..6175. Other profiles use the common runtime.
+file(READ "${FTLPU_HARDWARE_CONFIG}" hardware_json)
+string(JSON tile_rows GET "${hardware_json}" topology tiles_per_slice)
+string(JSON tile_lanes GET "${hardware_json}" topology lanes_per_tile)
+string(JSON lane_bytes GET "${hardware_json}" mem bytes_per_lane)
+string(JSON mem_slices GET "${hardware_json}" mem slices_per_hemisphere)
+string(JSON mem_banks GET "${hardware_json}" mem banks_per_slice)
+string(JSON mem_rows GET "${hardware_json}" mem rows_per_bank)
+set(FTLPU_HAS_CSA2_RADIX OFF)
+if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND lane_bytes EQUAL 1 AND mem_slices GREATER_EQUAL 52
+   AND mem_banks GREATER_EQUAL 2 AND mem_rows GREATER 6175)
+    set(FTLPU_HAS_CSA2_RADIX ON)
+endif()
+
 enable_testing()
 
 add_subdirectory(runtime)

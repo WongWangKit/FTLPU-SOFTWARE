@@ -13,7 +13,9 @@
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#if FTLPU_HAS_CSA2_RADIX
 #include "ftlpu/software/runtime/csa2_program.hpp"
+#endif
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 
@@ -343,7 +345,6 @@ void select_moe_profile(
 bool lower_csa2(mlir::ModuleOp module, const Args& args,
                bool configured_target)
 {
-    namespace csa2 = ftlpu::software::runtime::csa2;
     using namespace ftlpu::compiler::kernel;
     IndexerScoreOp score;
     Top512IndicesOp top;
@@ -351,6 +352,10 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
     module.walk([&](IndexerScoreOp op) { score = op; ++score_count; });
     module.walk([&](Top512IndicesOp op) { top = op; ++top_count; });
     if (!score_count && !top_count) return false;
+#if !FTLPU_HAS_CSA2_RADIX
+    throw std::runtime_error("CSA2 radix lowering is unavailable for the configured hardware geometry");
+#else
+    namespace csa2 = ftlpu::software::runtime::csa2;
     if (score_count > 1 || top_count > 1 || !configured_target ||
         args.weight_bank >= 0 || args.direct_ffn_up_3d ||
         args.verify_icu_issues || args.common_barrier ||
@@ -397,6 +402,7 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
         std::filesystem::create_directories(args.output.parent_path());
     csa2::write_csa2_plan(plan, args.output);
     return true;
+#endif
 }
 
 // MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot

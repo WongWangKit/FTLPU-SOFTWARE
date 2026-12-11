@@ -9,6 +9,20 @@ inline constexpr unsigned kMoeTileWidth = 32;
 inline constexpr unsigned kMoeTileRows = 2;
 inline constexpr unsigned kMoeTileSegments = 20;
 
+// The Tensor IR physical ports and the device template use the same layout.
+struct MoeTilePort {
+  unsigned side, slice, bank, row;
+};
+
+struct MoeTilePorts {
+  static constexpr MoeTilePort hidden{0, 44, 0, 0};
+  static constexpr MoeTilePort routerHidden{1, 50, 0, 300};
+  static constexpr MoeTilePort scores{1, 40, 0, 500};
+  static constexpr MoeTilePort packed{0, 50, 0, 64};
+  static constexpr MoeTilePort expert{1, 0, 0, 0};
+  static constexpr MoeTilePort result{1, 8, 0, 0};
+};
+
 struct MoeTileConfig {
   unsigned tokens{}, experts{}, k{};
   bool vxm_topk{true};
