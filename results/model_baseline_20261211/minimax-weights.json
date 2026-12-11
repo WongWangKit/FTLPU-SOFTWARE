@@ -1,0 +1,171 @@
+{
+  "repo": "MiniMaxAI/MiniMax-H3",
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "source": "official_publisher_huggingface_repository",
+  "config_sha256": "78f67deec3d63aae807f2bfe7154bc1e26f6372cb20b63265fcbae1b62bb5745",
+  "embedding_token_ids": [],
+  "tensors": {
+    "post_quant_conv.weight": {
+      "file": "vae/diffusion_pytorch_model-00003-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        24,
+        24,
+        1,
+        1,
+        1
+      ],
+      "downloaded_shape": [
+        24,
+        24,
+        1,
+        1,
+        1
+      ],
+      "range": [
+        398527624,
+        398529927
+      ],
+      "bytes": 2304,
+      "sha256": "cbf1865066e0b7b7b582d0b0e80dfad086c20f0b3c39f01ddd5789aa22ecb700"
+    },
+    "post_quant_conv.bias": {
+      "file": "vae/diffusion_pytorch_model-00003-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        24
+      ],
+      "downloaded_shape": [
+        24
+      ],
+      "range": [
+        398527528,
+        398527623
+      ],
+      "bytes": 96,
+      "sha256": "d290eade2dba357fbf47725d1c572d641b0ab70586f242a98fe06ac9274a7dd8"
+    },
+    "decoder.proj_in.weight": {
+      "file": "vae/diffusion_pytorch_model-00002-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        2048,
+        24
+      ],
+      "downloaded_shape": [
+        2048,
+        24
+      ],
+      "range": [
+        52128,
+        248735
+      ],
+      "bytes": 196608,
+      "sha256": "9df43d1b5be0bdfbea5c6ed7a03647ff16ed74b9c74c88f1d92e297088995c16"
+    },
+    "decoder.proj_in.bias": {
+      "file": "vae/diffusion_pytorch_model-00002-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        2048
+      ],
+      "downloaded_shape": [
+        2048
+      ],
+      "range": [
+        43936,
+        52127
+      ],
+      "bytes": 8192,
+      "sha256": "5dbf44f2c8dee144050a31f1da2aa3fd6baa31f896632a14853089a1795feef4"
+    },
+    "decoder.norm_out.weight": {
+      "file": "vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        2048
+      ],
+      "downloaded_shape": [
+        2048
+      ],
+      "range": [
+        44096,
+        52287
+      ],
+      "bytes": 8192,
+      "sha256": "2b0ceafd90da467879e2e3815c9c633d32ed34a2de9f4958a8170b8edbd4465e"
+    },
+    "decoder.norm_out.bias": {
+      "file": "vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        2048
+      ],
+      "downloaded_shape": [
+        2048
+      ],
+      "range": [
+        35904,
+        44095
+      ],
+      "bytes": 8192,
+      "sha256": "49d582932af6ce1f9234474e7dfd0c7701379d65df0ed6b9ca2aae2411cf0e27"
+    },
+    "decoder.proj_out.weight": {
+      "file": "vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        3072,
+        2048
+      ],
+      "downloaded_shape": [
+        3072,
+        2048
+      ],
+      "range": [
+        64576,
+        25230399
+      ],
+      "bytes": 25165824,
+      "sha256": "ca416c4fe822e000081ff3940f3e9501c8d3fac7ce1d7cf3ddfbdd4300ae3823"
+    },
+    "decoder.proj_out.bias": {
+      "file": "vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        3072
+      ],
+      "downloaded_shape": [
+        3072
+      ],
+      "range": [
+        52288,
+        64575
+      ],
+      "bytes": 12288,
+      "sha256": "5b5aa0ebaeb657238c1df4f3104b1d95d0bcf581ba4add2338413f57756dfecb"
+    },
+    "decoder.register_tokens": {
+      "file": "vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "dtype": "F32",
+      "original_shape": [
+        1,
+        4,
+        2048
+      ],
+      "downloaded_shape": [
+        1,
+        4,
+        2048
+      ],
+      "range": [
+        25230400,
+        25263167
+      ],
+      "bytes": 32768,
+      "sha256": "f85ae9f5cd3e3873dbc6573bb21943dde6e04a9a40d82c45d158ba875b38bbf7"
+    }
+  },
+  "scope": "visual VAE decoder input and output boundaries",
+  "subset_sha256": "0b9af67d33d8cf6c2c6421354c68056e069ef7ca4174012aa4e257c395c627ec"
+}

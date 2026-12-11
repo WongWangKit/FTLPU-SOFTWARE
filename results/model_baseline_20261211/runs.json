@@ -1,0 +1,748 @@
+{
+  "software": "1f4dff59d571f9baef1cbe12b172f87bf273a0c4",
+  "hardware_pre_migration": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+  "builds": {
+    "build.log": {
+      "software": "1f4dff59d571f9baef1cbe12b172f87bf273a0c4",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "lpu32",
+      "failed_targets": [
+        "FAILED: compiler/CMakeFiles/ftlpu_compiler.dir/src/Dialect/Tensor/Transforms/KernelToTensor.cpp.obj"
+      ],
+      "first_errors": [
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2039: 'MoeTilePorts': is not a member of 'ftlpu::software::runtime'",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C4430: missing type specifier - int assumed. Note: C++ does not support default-int",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2146: syntax error: missing ';' before identifier 'p'",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2065: 'p': undeclared identifier",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C2039: 'MoeTilePort': is not a member of 'ftlpu::software::runtime'",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C4430: missing type specifier - int assumed. Note: C++ does not support default-int",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C2143: syntax error: missing ',' before '&'",
+        "out\\model-baseline-1f4dff5\\source\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(23): error C2065: 'port': undeclared identifier"
+      ],
+      "log_sha256": "efa9589ca66b5f27dda7edc0b4ebde9e69303b5d6eee16ab05b4c7baf95313f4",
+      "last_build_step": "[130/224] Building CXX object compiler\\CMakeFiles\\ftlpu_compiler.dir\\src\\Dialect\\Kernel\\Transforms\\LogicalKernelGraphToSchedule.cpp.obj"
+    },
+    "build-max.log": {
+      "software": "1f4dff59d571f9baef1cbe12b172f87bf273a0c4",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "max",
+      "failed_targets": [
+        "FAILED: runtime/CMakeFiles/ftlpu_software.dir/src/runtime/csa2_program.cpp.obj"
+      ],
+      "first_errors": [
+        "out\\model-baseline-1f4dff5\\source\\runtime\\include\\ftlpu/software/runtime/radix_select_program.hpp(385): error C2607: static assertion failed",
+        "out\\model-baseline-1f4dff5\\source\\runtime\\include\\ftlpu/software/runtime/radix_select_program.hpp(442): error C2607: static assertion failed",
+        "out\\model-baseline-1f4dff5\\source\\runtime\\include\\ftlpu/software/runtime/csa2_program.hpp(25): error C2607: static assertion failed"
+      ],
+      "log_sha256": "7cdd036731ad5c0ca1903d7897236d1d2e5523a382eb92cde5af4faca54547d6",
+      "last_build_step": "[76/224] Building CXX object runtime\\CMakeFiles\\ftlpu_software.dir\\src\\runtime\\binary.cpp.obj"
+    },
+    "build-oldmax.log": {
+      "software": "fae80b22eb87e6f0a62a6d93fee9c9fbe3deda71",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "max",
+      "failed_targets": [
+        "FAILED: compiler/CMakeFiles/ftlpu_compiler.dir/src/Dialect/Tensor/Transforms/KernelToTensor.cpp.obj"
+      ],
+      "first_errors": [
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2039: 'MoeTilePorts': is not a member of 'ftlpu::software::runtime'",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C4430: missing type specifier - int assumed. Note: C++ does not support default-int",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2146: syntax error: missing ';' before identifier 'p'",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(21): error C2065: 'p': undeclared identifier",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C2039: 'MoeTilePort': is not a member of 'ftlpu::software::runtime'",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C4430: missing type specifier - int assumed. Note: C++ does not support default-int",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(22): error C2143: syntax error: missing ',' before '&'",
+        "out\\model-baseline-1f4dff5\\pre-csa2\\compiler\\include\\ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp(23): error C2065: 'port': undeclared identifier"
+      ],
+      "log_sha256": "601df5a6535a605dc82f0aa2f036e52f77c770832b5215b1a7d50866f6dbead4",
+      "last_build_step": "[130/223] Building CXX object compiler\\CMakeFiles\\ftlpu_compiler.dir\\src\\Dialect\\Kernel\\Transforms\\LogicalKernelGraphToSchedule.cpp.obj"
+    },
+    "build-ref32.log": {
+      "software": "2579caeb5e22961b3e139eb46e5799e4d45597c7",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "lpu32",
+      "failed_targets": [],
+      "first_errors": [],
+      "log_sha256": "a6ece9619236fec39c5755ecc24d386520dbb5125232080dca9234420fbc0aa4",
+      "last_build_step": "[211/212] Linking CXX executable compiler\\ftlpu-compile.exe"
+    },
+    "build-refmax.log": {
+      "software": "2579caeb5e22961b3e139eb46e5799e4d45597c7",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "max",
+      "failed_targets": [],
+      "first_errors": [],
+      "log_sha256": "88f55a0339ed9c417cf6d4d36820d1251e542147f42ac68c6516b613b5c13c71",
+      "last_build_step": "[213/214] Linking CXX executable compiler\\ftlpu-translate.exe"
+    },
+    "main-runtime-build.log": {
+      "software": "1f4dff59d571f9baef1cbe12b172f87bf273a0c4",
+      "cmodel": "e2b409be09ada18e78f0fd40a30d579e6bb3b65a",
+      "profile": "lpu32",
+      "failed_targets": [],
+      "first_errors": [],
+      "log_sha256": "2fcf2aff79e81b37b18da44402e9e1fb9f76cc219f3589a13befbabb45dd9aaa",
+      "last_build_step": "[6/7] Linking CXX executable runtime\\csa2_indexer_radix_test.exe"
+    }
+  },
+  "runs": {
+    "deepseek-main-runtime": {
+      "case": "deepseek",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\csa2_compiler_test.py",
+        "--compile",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe",
+        "--opt",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe",
+        "--runner",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\build32\\runtime\\csa2_indexer_radix_test.exe",
+        "--output",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\deepseek-main-runtime\\case",
+        "--candidates",
+        "1024"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 22.45,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\csa2_compiler_test.py": "a88cdaf0d74030334e79b462dfa32c89847a6363ce72a091ccc0d913eedc41c9",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\CMakeCache.txt": "4627acc0dbfc7e859a098284d210ba729e041ef7374e1dd71c1548607572699b",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\build32\\CMakeCache.txt": "1c1b6cecdd417f21aa78b5478456395897fb8f65819e715b0c89ae3d03cc4c68",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe": "4f76672bf1321621f3a989c2810e5a4cd79f269a9103d31ac3693a560123729a",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe": "213c60cca8d103704ba71f1d5744eae93497a3eaf6507da6954f19f0926db79f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\build32\\runtime\\compiled_stage_file_runner.exe": "dbf9147fd6ce8689b5612da2f6893db3210c203fcc302e3e70cc9a3480b9b506",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\build32\\runtime\\csa2_indexer_radix_test.exe": "03ba97d68e775ce49f3d5ae611c9cfdb51b125d89808935b91806d0f8a151bdb"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;",
+      "packages": {
+        "numpy": "2.3.5"
+      },
+      "outputs": {},
+      "log_sha256": "ae3bb17c06da589dc0ea853b675353a65a51a1b5e5ab3ded60fd2f09b7de69c1",
+      "log_tail": [
+        "    raise RuntimeError(f\"{command} failed:\\n{result.stdout}\\n{result.stderr}\")",
+        "RuntimeError: (WindowsPath('E:/Fudan_University/internship/timesintelli/LPU/work/FTLPU-SOFTWARE/out/model-baseline-1f4dff5/build32/runtime/csa2_indexer_radix_test.exe'), '--compiled', WindowsPath('E:/Fudan_University/internship/timesintelli/LPU/work/FTLPU-SOFTWARE/out/model-baseline-1f4dff5/runs/deepseek-main-runtime/case/csa2.plan')) failed:",
+        "",
+        "only the FIFO full-tile SXM transpose can execute; recompile the program"
+      ],
+      "compiler_errors": [],
+      "plan_sha256": "6e2cff4737cdef64835afe145e871b7d63b5a802eff79260a73a4d13b4c30da8"
+    },
+    "existing-deepseek": {
+      "case": "deepseek",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\csa2_compiler_test.py",
+        "--compile",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe",
+        "--opt",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe",
+        "--runner",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\csa2_indexer_radix_test.exe",
+        "--output",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\existing-deepseek\\case",
+        "--candidates",
+        "1024"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 85.94,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\csa2_compiler_test.py": "a88cdaf0d74030334e79b462dfa32c89847a6363ce72a091ccc0d913eedc41c9",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\CMakeCache.txt": "4627acc0dbfc7e859a098284d210ba729e041ef7374e1dd71c1548607572699b",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe": "4f76672bf1321621f3a989c2810e5a4cd79f269a9103d31ac3693a560123729a",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe": "213c60cca8d103704ba71f1d5744eae93497a3eaf6507da6954f19f0926db79f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\compiled_stage_file_runner.exe": "87685e666d5e9a40402b30f0ef101cfd5616e50b76236360643fb87f1642764f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\csa2_indexer_radix_test.exe": "c2e7af233601e9ebd391be68bfdbc4a2c23a6a8839ec472c0bd1a9a2768e2d5c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\ftlpu_icu_program_export.exe": "55d4d1f4635378421e651615afc4c3f6e36863ac26b64a958e2395f887afc60f"
+      },
+      "log_sha256": "409fe3de4a401116180efed1fe5bf5c8e076bddd24ff790d127dddc6c05254e1",
+      "log_tail": [
+        "Verified 1024 scores and 512 indices on the compiled CSA2 plan"
+      ],
+      "compiler_errors": [],
+      "plan_sha256": "6e2cff4737cdef64835afe145e871b7d63b5a802eff79260a73a4d13b4c30da8",
+      "numerical_summary": {
+        "verified_scores": 1024,
+        "verified_indices": 512,
+        "dot_cycles": 5845,
+        "reduction_and_writeback_cycles": 1297,
+        "verified_rounds": 5
+      },
+      "summary_sha256": "0e30dd19e5978099978466a6a42c1163c1fd303b75144cb4f49462209297cac2"
+    },
+    "existing-glm-layout": {
+      "case": "glm-layout",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py",
+        "--tool",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe",
+        "--target-config",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\existing-glm-layout\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 1.09,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py": "a1ed58ce8050c82ab6db62577be9ff2220af6fbfff7392dfa0b464da6bd5907c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\CMakeCache.txt": "4627acc0dbfc7e859a098284d210ba729e041ef7374e1dd71c1548607572699b",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe": "4f76672bf1321621f3a989c2810e5a4cd79f269a9103d31ac3693a560123729a",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe": "213c60cca8d103704ba71f1d5744eae93497a3eaf6507da6954f19f0926db79f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\compiled_stage_file_runner.exe": "87685e666d5e9a40402b30f0ef101cfd5616e50b76236360643fb87f1642764f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\csa2_indexer_radix_test.exe": "c2e7af233601e9ebd391be68bfdbc4a2c23a6a8839ec472c0bd1a9a2768e2d5c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\ftlpu_icu_program_export.exe": "55d4d1f4635378421e651615afc4c3f6e36863ac26b64a958e2395f887afc60f"
+      },
+      "log_sha256": "82fb9f9eb65b3189d1e5c8915c6de432e6cf0e447bace636c7759f285ac11662",
+      "log_tail": [
+        "  File \"E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py\", line 44, in main",
+        "    assert len(norms) == 2 and all('materialize_gamma = true' in line for line in norms)",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "AssertionError"
+      ],
+      "compiler_errors": []
+    },
+    "existing-qwen": {
+      "case": "qwen",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_compiled_decoder_layer_test.py",
+        "--compile",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe",
+        "--runner",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\compiled_stage_file_runner.exe",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\existing-qwen\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 0.59,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_compiled_decoder_layer_test.py": "f43c866b1da38b2633cc3b86e2563e3cefbde49c1241fa27ced7a1554f88c0c8",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\CMakeCache.txt": "4627acc0dbfc7e859a098284d210ba729e041ef7374e1dd71c1548607572699b",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu-compile.exe": "4f76672bf1321621f3a989c2810e5a4cd79f269a9103d31ac3693a560123729a",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\compiler\\ftlpu_opt.exe": "213c60cca8d103704ba71f1d5744eae93497a3eaf6507da6954f19f0926db79f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\compiled_stage_file_runner.exe": "87685e666d5e9a40402b30f0ef101cfd5616e50b76236360643fb87f1642764f",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\csa2_indexer_radix_test.exe": "c2e7af233601e9ebd391be68bfdbc4a2c23a6a8839ec472c0bd1a9a2768e2d5c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\build-csa2-compiler\\runtime\\ftlpu_icu_program_export.exe": "55d4d1f4635378421e651615afc4c3f6e36863ac26b64a958e2395f887afc60f"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;",
+      "packages": {
+        "numpy": "2.3.5"
+      },
+      "outputs": {},
+      "log_sha256": "0860eb811751d0f37dae38469c58d2cea0c4e93a4b516b85960881a2f46c678f",
+      "log_tail": [
+        "    values = self.stages.run(self.name, source, self.inputs, [self.values[i] for i in outputs])",
+        "  File \"E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools\\qwen3_5_compiled_layer.py\", line 54, in run",
+        "    raise RuntimeError(f\"compile {name} (exit {result.returncode}): {result.stderr}\")",
+        "RuntimeError: compile softplus_probe (exit 1): ftlpu-compile failed: chain VXM absolute input hemisphere requires a configured group mux; current runtime uses mirrored local inputs"
+      ],
+      "compiler_errors": [
+        "RuntimeError: compile softplus_probe (exit 1): ftlpu-compile failed: chain VXM absolute input hemisphere requires a configured group mux; current runtime uses mirrored local inputs"
+      ]
+    },
+    "glm-import": {
+      "case": "glm-import",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_importer_test.py"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 2.07,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_importer_test.py": "4b360f3917a178ee225156fe117614614b1e19f1b43280e55db23a47a8048686"
+      },
+      "log_sha256": "8c3c7b80699e97a21924e618b59c70b0df0f3f31fe8b2ae30fb01ee44737e31e",
+      "log_tail": [
+        "GLM-4 fused weights/bias, partial RoPE and dense graph import passed"
+      ],
+      "compiler_errors": []
+    },
+    "qwen-reference": {
+      "case": "qwen-reference",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_gated_deltanet_reference_test.py"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 1.36,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_gated_deltanet_reference_test.py": "d1b1963581671fa50336bda9b59a00ed11c4077b74cfa0240edab7ef686939f6"
+      },
+      "log_sha256": "ea851aac760a899c9fa8ec0555153be694d304da88b83e1313c1ade3ad6b9445",
+      "log_tail": [
+        "Qwen3.5 DeltaNet reference passed: seq32 prefill == 32 decode steps, kernel=4, conv_state=64 KiB/layer, recurrent_state=2 MiB/layer"
+      ],
+      "compiler_errors": []
+    },
+    "ref32-glm": {
+      "case": "glm",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decode_core_test.py",
+        "--build-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32",
+        "--target-config",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\ref32-glm\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 0.7,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decode_core_test.py": "43ca4ec6fc6ad53e993b9478cc4429e521ef81f82669e3ff23958b5cbe03f737",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\CMakeCache.txt": "3b178be314f7a52f15fdd13d3c6fb77a3d8266e3815e1b2b61badc1ae4ae73bb",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe": "19da576372a0c9a5224a7b718ff294b0fea7878a1f5d0a0ef948f25354d38582",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe": "0bc4262eefe761b38e3f8ce1c2ab02ccbfea448264549e28550d9efe0a319e8d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-graph-compile.exe": "b8ce8e5356e4094a9027fa54651928da27eb312be80f3a3024e6360879d0c1a2"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {},
+      "log_sha256": "c6ebdc1a72b32d692113e3ed6d14856ef9c52349797a1df8f08c1e6da0e51477",
+      "log_tail": [
+        "                     ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decode_test.py\", line 124, in attention",
+        "    raise ValueError('intermediate softmax diagnostics require strategy=generic')",
+        "ValueError: intermediate softmax diagnostics require strategy=generic"
+      ],
+      "compiler_errors": []
+    },
+    "ref32-glm-layout": {
+      "case": "glm-layout",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py",
+        "--tool",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe",
+        "--target-config",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\ref32-glm-layout\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 0.86,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py": "a1ed58ce8050c82ab6db62577be9ff2220af6fbfff7392dfa0b464da6bd5907c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\CMakeCache.txt": "3b178be314f7a52f15fdd13d3c6fb77a3d8266e3815e1b2b61badc1ae4ae73bb",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe": "19da576372a0c9a5224a7b718ff294b0fea7878a1f5d0a0ef948f25354d38582",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe": "0bc4262eefe761b38e3f8ce1c2ab02ccbfea448264549e28550d9efe0a319e8d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-graph-compile.exe": "b8ce8e5356e4094a9027fa54651928da27eb312be80f3a3024e6360879d0c1a2"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {},
+      "log_sha256": "82fb9f9eb65b3189d1e5c8915c6de432e6cf0e447bace636c7759f285ac11662",
+      "log_tail": [
+        "  File \"E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_decoder_layout_test.py\", line 44, in main",
+        "    assert len(norms) == 2 and all('materialize_gamma = true' in line for line in norms)",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "AssertionError"
+      ],
+      "compiler_errors": []
+    },
+    "ref32-glm-prefill": {
+      "case": "glm-prefill",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_prefill_attention_test.py",
+        "--build-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32",
+        "--target-config",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\ref32-glm-prefill\\case",
+        "--synthetic",
+        "--strategy",
+        "dense",
+        "--export-context"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 3.57,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\glm4_prefill_attention_test.py": "2c1f1f75807190e1ed69bbf2c05dc7dca754114ab7514f1088353af8a1923f03",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\CMakeCache.txt": "3b178be314f7a52f15fdd13d3c6fb77a3d8266e3815e1b2b61badc1ae4ae73bb",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe": "19da576372a0c9a5224a7b718ff294b0fea7878a1f5d0a0ef948f25354d38582",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe": "0bc4262eefe761b38e3f8ce1c2ab02ccbfea448264549e28550d9efe0a319e8d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-graph-compile.exe": "b8ce8e5356e4094a9027fa54651928da27eb312be80f3a3024e6360879d0c1a2",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\ftlpu_icu_program_export.exe": "7e14f5e4bfb1c1d2f64f9969589a0e2da0e6a4b1def9a995435d44a34cadd628"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {},
+      "log_sha256": "89945ab8f7465ae1f3aa315f0bf616d64f18abf3118a8c2b1218457587005eb2",
+      "log_tail": [
+        "batch=1: dense attention compile",
+        "batch=1: dense attention CModel raw-macro",
+        "dense {'max_abs': 0.01569572313372891, 'mean_abs': 0.0026895768701910255, 'relative_l2': 0.0016132227930073233, 'cosine': 0.9999986987554659} {'runtime_cycles': 13054, 'runtime_ms': 0.026108, 'initial_ingress_window_cycles': 5201, 'device_execution_window_cycles': 2545, 'static_schedule_cycles': 2545, 'weight_page_wait_cycles': 0, 'output_readback_including_diagnostics_cycles': 5308, 'isolated_diagnostic_readback_cycles': 0, 'other_timeline_cycles': 0, 'compiler_sha256': 'd23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869', 'program_sha256': '06a6409274c82b12aaf06176c4a29de4c14a54a96eb07442652fb8447bb7d90c', 'required_output_readback_cycles': 5308}"
+      ],
+      "compiler_errors": [],
+      "numerical_summary": {
+        "status": "passed",
+        "batch": 1,
+        "context_metrics": {
+          "max_abs": 0.01569572313372891,
+          "mean_abs": 0.0026895768701910255,
+          "relative_l2": 0.0016132227930073233,
+          "cosine": 0.9999986987554659
+        },
+        "limits": {
+          "context_relative_l2": 0.03,
+          "end_to_end_context_relative_l2": 0.03
+        },
+        "timing": {
+          "runtime_cycles": 13054,
+          "runtime_ms": 0.026108,
+          "initial_ingress_window_cycles": 5201,
+          "device_execution_window_cycles": 2545,
+          "static_schedule_cycles": 2545,
+          "weight_page_wait_cycles": 0,
+          "output_readback_including_diagnostics_cycles": 5308,
+          "isolated_diagnostic_readback_cycles": 0,
+          "other_timeline_cycles": 0,
+          "compiler_sha256": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+          "program_sha256": "06a6409274c82b12aaf06176c4a29de4c14a54a96eb07442652fb8447bb7d90c",
+          "required_output_readback_cycles": 5308
+        },
+        "output_sha256": [
+          "e35256dba23deff8cbdcaf75a930495b74c2f83c86e171dfb961b956680fa3da"
+        ]
+      },
+      "summary_sha256": "e519a58317c520bd36c70cdc935b5430bd790c39fbd25d58416e3f50a45ee7b6"
+    },
+    "ref32-qwen": {
+      "case": "qwen",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_compiled_decoder_layer_test.py",
+        "--compile",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe",
+        "--runner",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\ref32-qwen\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 1.41,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_compiled_decoder_layer_test.py": "f43c866b1da38b2633cc3b86e2563e3cefbde49c1241fa27ced7a1554f88c0c8",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\CMakeCache.txt": "3b178be314f7a52f15fdd13d3c6fb77a3d8266e3815e1b2b61badc1ae4ae73bb",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe": "19da576372a0c9a5224a7b718ff294b0fea7878a1f5d0a0ef948f25354d38582",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe": "0bc4262eefe761b38e3f8ce1c2ab02ccbfea448264549e28550d9efe0a319e8d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-graph-compile.exe": "b8ce8e5356e4094a9027fa54651928da27eb312be80f3a3024e6360879d0c1a2"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {},
+      "log_sha256": "0860eb811751d0f37dae38469c58d2cea0c4e93a4b516b85960881a2f46c678f",
+      "log_tail": [
+        "    values = self.stages.run(self.name, source, self.inputs, [self.values[i] for i in outputs])",
+        "  File \"E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools\\qwen3_5_compiled_layer.py\", line 54, in run",
+        "    raise RuntimeError(f\"compile {name} (exit {result.returncode}): {result.stderr}\")",
+        "RuntimeError: compile softplus_probe (exit 1): ftlpu-compile failed: chain VXM absolute input hemisphere requires a configured group mux; current runtime uses mirrored local inputs"
+      ],
+      "compiler_errors": [
+        "RuntimeError: compile softplus_probe (exit 1): ftlpu-compile failed: chain VXM absolute input hemisphere requires a configured group mux; current runtime uses mirrored local inputs"
+      ]
+    },
+    "ref32-qwen-resident": {
+      "case": "qwen-resident",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_resident_decoder_layer_test.py",
+        "--opt",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe",
+        "--compile",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe",
+        "--runner",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe",
+        "--target-config",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json",
+        "--output-dir",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\ref32-qwen-resident\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 1,
+      "elapsed_seconds": 0.96,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\qwen3_5_resident_decoder_layer_test.py": "2ea50e4a5b0181cf0dd4b0ada39dbd86f2baf7d4727d1b7408b82873d044b129",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-lpu32.json": "d0c59b48e060eefea647132b2dfd9aa974df025da66b8a3802feb08c60e14325",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\CMakeCache.txt": "3b178be314f7a52f15fdd13d3c6fb77a3d8266e3815e1b2b61badc1ae4ae73bb",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-compile.exe": "d23c8c9d8a6478517370b04be9e87cbf3544291142e1a68048730fda34a0c869",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu_opt.exe": "19da576372a0c9a5224a7b718ff294b0fea7878a1f5d0a0ef948f25354d38582",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\compiled_stage_file_runner.exe": "0bc4262eefe761b38e3f8ce1c2ab02ccbfea448264549e28550d9efe0a319e8d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\compiler\\ftlpu-graph-compile.exe": "b8ce8e5356e4094a9027fa54651928da27eb312be80f3a3024e6360879d0c1a2",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\ref32\\runtime\\ftlpu_icu_program_export.exe": "7e14f5e4bfb1c1d2f64f9969589a0e2da0e6a4b1def9a995435d44a34cadd628"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {},
+      "log_sha256": "d3b414aff3e3d2beae713f57ebb429af3375569f67d5a2ae370ceb5a3c0af913",
+      "log_tail": [
+        "  File \"C:\\Users\\Jiang_Hua\\anaconda3\\Lib\\subprocess.py\", line 577, in run",
+        "    raise CalledProcessError(retcode, process.args,",
+        "                             output=stdout, stderr=stderr)",
+        "subprocess.CalledProcessError: Command '['E:\\\\Fudan_University\\\\internship\\\\timesintelli\\\\LPU\\\\work\\\\FTLPU-SOFTWARE\\\\out\\\\model-baseline-1f4dff5\\\\ref32\\\\compiler\\\\ftlpu-compile.exe', '--input', 'E:\\\\Fudan_University\\\\internship\\\\timesintelli\\\\LPU\\\\work\\\\FTLPU-SOFTWARE\\\\out\\\\model-baseline-1f4dff5\\\\runs\\\\ref32-qwen-resident\\\\case\\\\decoder_layer.kernel.mlir', '--input-stage', 'kernel', '--output', 'E:\\\\Fudan_University\\\\internship\\\\timesintelli\\\\LPU\\\\work\\\\FTLPU-SOFTWARE\\\\out\\\\model-baseline-1f4dff5\\\\runs\\\\ref32-qwen-resident\\\\case\\\\decoder_layer.ftlpu', '--mxm-execution', 'ws', '--ffn-schedule', 'fused', '--icu-compression', 'raw-macro', '--sxm-architecture', 'wide', '--target-config', 'E:\\\\Fudan_University\\\\internship\\\\timesintelli\\\\LPU\\\\work\\\\FTLPU-SOFTWARE\\\\out\\\\model-baseline-1f4dff5\\\\hardware\\\\config\\\\ftlpu-lpu32.json']' returned non-zero exit status 1."
+      ],
+      "compiler_errors": [
+        "ftlpu-compile failed: explicit-SR tap/terminal controls are not encoded by chain VXM; split or re-lower the operation"
+      ]
+    },
+    "refmax-minimax": {
+      "case": "minimax",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\minimax_h3_video_vae_test.py",
+        "input",
+        "--grid",
+        "2",
+        "1",
+        "3",
+        "--seed",
+        "20261130",
+        "--weights",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\weights\\minimax-vae",
+        "--build",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax",
+        "--target",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-max.json",
+        "--out",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\refmax-minimax\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 38.29,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\minimax_h3_video_vae_test.py": "66ae90d6e4364aa274b847213e56892fad8fbb50fb72906dfdc7baec2f18f99b",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-max.json": "602f5f4fdb0c2751a2b9f6744e459e01d6d35e8b198297e9883b76c4996a7fd7",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\CMakeCache.txt": "7c193759a174e6d718c10e32215398dc69d6fc6483ce0075b22fe034d7e04c5d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu_opt.exe": "d3a47239ed9e5976ce31e2271ca08c68d40cf7581e69b1ce2ebfe76ecf85535c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\runtime\\compiled_stage_file_runner.exe": "3b6321c94e1e11d46f2c40503d16588957bba118fae25dba1ed61620330e1796",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu-graph-compile.exe": "abf1e5d1c26b5810592fcf58e1c54e3be3421b2cda67ab3690a95390ecf72d09",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu-translate.exe": "aff055ab1fd7b8db4e0eac99499e4f6d9517cb4c008965f7c428cf334400f577",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\runtime\\ftlpu_icu_program_export.exe": "7ae402382d5ef34cc0adc0ca9113a39f5eba890ed56e9a0bbcd0fdc76d5b9779",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\weights\\minimax-vae\\provenance.json": "a55c147cedb692ad7678e072719266e96b11d1cff67e326789aeb422b0bc0ca2",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\weights\\minimax-vae\\model.safetensors": "0b9af67d33d8cf6c2c6421354c68056e069ef7ca4174012aa4e257c395c627ec",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\weights\\minimax-vae\\config.json": "78f67deec3d63aae807f2bfe7154bc1e26f6372cb20b63265fcbae1b62bb5745"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {
+        "case\\actual.0.bin": "e132bf89349099a7dd2c848322fd0db5e6141af483279303b7ec423ebba4017f",
+        "case\\summary.json": "091d57441da970407625bb60c7af6f926c7a3ad585a675dcb491e36862fd8efa"
+      },
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "log_tail": [],
+      "compiler_errors": [],
+      "numerical_summary": {
+        "status": "passed",
+        "seed": 20261130,
+        "grid": [
+          2,
+          1,
+          3
+        ],
+        "runtime": {
+          "cycles": 5334,
+          "host_operations": 0,
+          "weight_page_runtime_wait_cycles": 0,
+          "weight_page_prefetches": 2,
+          "weight_page_prefetch_bytes": 1024000,
+          "execution_epochs": 3,
+          "ddr_peak_bytes_per_second": 1200000000000,
+          "lpu_clock_hz": 1000000000,
+          "imem_reload_cycles": 0,
+          "imem_reload_count": 0,
+          "input_cycles": 1651,
+          "invocation_cycles": 5334,
+          "output_ready_cycle": 6985,
+          "diagnostic_readback_cycles": 1312,
+          "total_cycles_including_readback": 8297
+        },
+        "hardware_order_w8": {
+          "relative_l2": 0.0,
+          "max_abs": 0.0,
+          "outside_tolerance": 0,
+          "first_mismatches": []
+        },
+        "max_abs_by_section": {
+          "video_tokens": 0.0,
+          "register_tokens": 0.0,
+          "cls_token": 0.0
+        },
+        "checkpoint_fp32": {
+          "relative_l2": 0.007967398501932621,
+          "max_abs": 0.0008756667375564575,
+          "outside_tolerance": 6313,
+          "first_mismatches": [
+            {
+              "index": 3,
+              "actual": 0.025390625,
+              "reference": 0.025804266333580017
+            },
+            {
+              "index": 4,
+              "actual": -0.01556396484375,
+              "reference": -0.015973098576068878
+            },
+            {
+              "index": 5,
+              "actual": -0.0191650390625,
+              "reference": -0.019666185602545738
+            },
+            {
+              "index": 6,
+              "actual": 0.0022430419921875,
+              "reference": 0.0024163927882909775
+            },
+            {
+              "index": 7,
+              "actual": -0.01226806640625,
+              "reference": -0.012706389650702477
+            },
+            {
+              "index": 9,
+              "actual": 0.0164794921875,
+              "reference": 0.016655704006552696
+            },
+            {
+              "index": 10,
+              "actual": -0.0023956298828125,
+              "reference": -0.0021920097060501575
+            },
+            {
+              "index": 13,
+              "actual": 0.0113525390625,
+              "reference": 0.011486775241792202
+            }
+          ]
+        }
+      },
+      "summary_sha256": "091d57441da970407625bb60c7af6f926c7a3ad585a675dcb491e36862fd8efa"
+    },
+    "refmax-wan": {
+      "case": "wan",
+      "command": [
+        "C:\\Users\\Jiang_Hua\\anaconda3\\python.exe",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\wan_gelu_chain_runtime_test.py",
+        "--case",
+        "tail",
+        "--build",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax",
+        "--target",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-max.json",
+        "--out",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\runs\\refmax-wan\\case"
+      ],
+      "cwd": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source",
+      "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+      "exit_code": 0,
+      "elapsed_seconds": 7.73,
+      "hashes": {
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests\\wan_gelu_chain_runtime_test.py": "7d6029321e9b6f34d343212a51f23224b10310da65ee0fc778061ed33b8c44e6",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\hardware\\config\\ftlpu-max.json": "602f5f4fdb0c2751a2b9f6744e459e01d6d35e8b198297e9883b76c4996a7fd7",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\CMakeCache.txt": "7c193759a174e6d718c10e32215398dc69d6fc6483ce0075b22fe034d7e04c5d",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu_opt.exe": "d3a47239ed9e5976ce31e2271ca08c68d40cf7581e69b1ce2ebfe76ecf85535c",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\runtime\\compiled_stage_file_runner.exe": "3b6321c94e1e11d46f2c40503d16588957bba118fae25dba1ed61620330e1796",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu-graph-compile.exe": "abf1e5d1c26b5810592fcf58e1c54e3be3421b2cda67ab3690a95390ecf72d09",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\compiler\\ftlpu-translate.exe": "aff055ab1fd7b8db4e0eac99499e4f6d9517cb4c008965f7c428cf334400f577",
+        "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\refmax\\runtime\\ftlpu_icu_program_export.exe": "7ae402382d5ef34cc0adc0ca9113a39f5eba890ed56e9a0bbcd0fdc76d5b9779"
+      },
+      "pythonpath": "E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\compiler\\tests;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\out\\model-baseline-1f4dff5\\source\\tools;E:\\Fudan_University\\internship\\timesintelli\\LPU\\work\\FTLPU-SOFTWARE\\.cache\\frontend-python",
+      "packages": {
+        "numpy": "2.3.5",
+        "torch": "2.14.1"
+      },
+      "outputs": {
+        "case\\actual.0.bin": "757e99e6b65a92b10a8df32c18f94aa01cb460f53afe569bd52ae052f7d5de7f",
+        "case\\summary.json": "117dd79eb03b73ac02737e101ad2e47909cf5fa1444d50940b82150ab486a525"
+      },
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "log_tail": [],
+      "compiler_errors": [],
+      "numerical_summary": {
+        "case": "tail",
+        "shape": [
+          3,
+          321
+        ],
+        "mismatches": 0,
+        "runtime": {
+          "cycles": 990,
+          "host_operations": 0,
+          "weight_page_runtime_wait_cycles": 0,
+          "weight_page_prefetches": 0,
+          "weight_page_prefetch_bytes": 0,
+          "execution_epochs": 1,
+          "ddr_peak_bytes_per_second": 1200000000000,
+          "lpu_clock_hz": 1000000000,
+          "imem_reload_cycles": 0,
+          "imem_reload_count": 0,
+          "input_cycles": 545,
+          "invocation_cycles": 990,
+          "output_ready_cycle": 1535,
+          "diagnostic_readback_cycles": 146,
+          "total_cycles_including_readback": 1681
+        }
+      },
+      "summary_sha256": "117dd79eb03b73ac02737e101ad2e47909cf5fa1444d50940b82150ab486a525"
+    }
+  },
+  "main_qwen_router": {
+    "result": "Qwen3-30B-A3B router passed: tokens=32 experts=128 top_k=8 active_experts=85 assignments=256",
+    "command": "build32/runtime/qwen3_moe_router_test.exe",
+    "execution": "host routing regression"
+  }
+}
