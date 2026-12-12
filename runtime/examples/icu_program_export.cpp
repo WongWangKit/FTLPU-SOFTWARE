@@ -1,4 +1,4 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
@@ -269,10 +269,24 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
             } else if(queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute) {
                 const auto instruction=ftlpu::software::runtime::decode_sxm_command(command);
                 row.opcode=queue.kind==QueueKind::SxmTranspose?"SXM_TRANSPOSE_MACRO":"SXM_PERMUTE_MACRO";
+#if __has_include("ftlpu/sxm/config.hpp")
+                if (instruction.is_stream_operation()) {
+                    const bool rotate = instruction.opcode == ftlpu::SxmOpcode::VectorRotate;
+                    row.opcode = rotate ? "SXM_VECTOR_ROTATE" : "SXM_LOCAL_TRANSPOSE";
+                    row.details += " architecture=mem-buffered output_offset=" + std::to_string(
+                        rotate ? ftlpu::sxm_config::rotate_latency : ftlpu::sxm_config::transpose_latency);
+                } else if (ftlpu::SxmWideTranspose::accepts(instruction)) {
+                    row.details += " architecture=wide-streaming output_offset="
+                        + std::to_string(ftlpu::SxmWideTranspose::output_offset);
+                }
+#else
                 row.details += " architecture=fifo exchange=fixed output_offset="
-                    + std::to_string(ftlpu::sxm_fifo::output_offset)
-                    + " source_stream_base=" + std::to_string(instruction.src_streams[0].stream)
-                    + " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
+                    + std::to_string(ftlpu::software::sxm_timing::wide_tile::output_offset);
+#endif
+                if (!instruction.src_streams.empty())
+                    row.details += " source_stream_base=" + std::to_string(instruction.src_streams[0].stream);
+                if (!instruction.dst_streams.empty())
+                    row.details += " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
             } else if(queue.kind==QueueKind::MxmDequant) {
                 row.opcode="MXM_DEQUANT_MACRO";
                 row.details+=" scale_bf16="+std::to_string(command.words[0]&0xffffU);

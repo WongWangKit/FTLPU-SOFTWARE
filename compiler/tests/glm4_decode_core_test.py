@@ -15,7 +15,8 @@ def main():
     random = lambda shape: bf16(rng.normal(0, .4, shape).astype('f4'))
     q, k, v = random((batch, 4096)), random((batch, 256)), random((batch, 256))
     pk, pv = random((batch, 32, 2, 128)), random((batch, 32, 2, 128))
-    graph, outputs = attention(q, k, v, pk, pv, dict(num_attention_heads=32), diagnostics=True)
+    graph, outputs = attention(q, k, v, pk, pv, dict(num_attention_heads=32),
+                               diagnostics=True, strategy='generic')
     folder = a.output_dir.resolve()
     exe, env, binary = compile_graph(graph, outputs, folder, a.build_dir.resolve(), a.target_config.resolve(), fp32_spills=True)
     run([exe('runtime', 'compiled_stage_file_runner'), binary, folder/'inputs.txt',

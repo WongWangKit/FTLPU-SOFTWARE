@@ -186,6 +186,9 @@ add_library(ftlpu_compiler
     src/Target/LPUTargetModel.cpp
     src/Target/MxmExecutionStrategy.cpp
     src/Target/CommandBinary.cpp)
+if(FTLPU_HAS_NMX2_PROJECTION)
+    target_sources(ftlpu_compiler PRIVATE src/Target/NativeProjection.cpp)
+endif()
 
 if(FTLPU_ENABLE_ADDRESS_SANITIZER AND MSVC)
     target_compile_options(ftlpu_compiler PRIVATE /fsanitize=address)
@@ -289,6 +292,7 @@ set(FTLPU_CMODEL_COMPILER_CONSUMER_SOURCES
     src/Dialect/Command/Transforms/MacroCommandMaterializer.cpp
     src/Dialect/Command/Transforms/StandaloneFfnUp3DToCommand.cpp
     src/Target/CommandBinary.cpp
+    src/Target/NativeProjection.cpp
     tools/ftlpu_translate.cpp
     tools/ftlpu_compile.cpp
     tests/ffn_up_3d_lowering_test.cpp)
@@ -324,6 +328,7 @@ add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
+target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_NMX2_PROJECTION=$<BOOL:${FTLPU_HAS_NMX2_PROJECTION}>)
 target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_CSA2_RADIX=$<BOOL:${FTLPU_HAS_CSA2_RADIX}>)
 add_executable(ftlpu_link_packed_expert tools/ftlpu_link_packed_expert.cpp)
 target_include_directories(ftlpu_link_packed_expert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -334,6 +339,12 @@ target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
 if(Python3_Interpreter_FOUND)
+    if(FTLPU_HAS_NMX2_PROJECTION)
+        add_test(NAME native_projection_device_test COMMAND
+            ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_projection_device_test.py
+            --target-config ${FTLPU_HARDWARE_CONFIG} --opt $<TARGET_FILE:ftlpu_opt>
+            --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>)
+    endif()
     add_test(NAME scalar_broadcast_plan_test COMMAND
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_broadcast_plan_test.py
         --opt $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG})
@@ -482,6 +493,16 @@ if(Python3_Interpreter_FOUND)
         RESULT_VARIABLE FTLPU_FRONTEND_TEST_DEPS
         OUTPUT_QUIET ERROR_QUIET)
     if(FTLPU_FRONTEND_TEST_DEPS EQUAL 0)
+        if(FTLPU_HAS_NMX2_PROJECTION)
+            add_test(NAME native_ffn_device_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ffn_device_test.py
+                    --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
+                    --target-config ${FTLPU_HARDWARE_CONFIG})
+            add_test(NAME native_moe_tile_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_moe_tile_test.py
+                    --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:ftlpu_moe_run>
+                    --target-config ${FTLPU_HARDWARE_CONFIG})
+        endif()
         add_test(NAME hf_frontend_protocol_test
             COMMAND ${Python3_EXECUTABLE} -B -m pytest -q -p no:cacheprovider
                 --basetemp ${CMAKE_CURRENT_BINARY_DIR}/hf_frontend_protocol_tmp

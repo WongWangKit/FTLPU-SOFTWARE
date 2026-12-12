@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 
 #include "mlir/IR/Attributes.h"
@@ -103,13 +104,13 @@ struct ThroughputModel {
     int64_t mxm_accumulator_blocks = hw::kMxmAccumulatorBlockCount;
     int64_t vxm_alus = hw::kVxmAluCount;
     int64_t vxm_cross_hemisphere_streams_enabled = 1;
-    int64_t vxm_weight_to_iw_latency = hw::kVxmWeightToIwLatency;
-    int64_t mem_to_sxm_latency = hw::kMemToSxmLatency;
-    int64_t mem_to_mxm_latency = hw::kMemToMxmLatency;
+    int64_t vxm_weight_to_iw_latency = ftlpu::software::stream_timing::kVxmWeightToIwLatency;
+    int64_t mem_to_sxm_latency = ftlpu::software::stream_timing::kMemToSxmLatency;
+    int64_t mem_to_mxm_latency = ftlpu::software::stream_timing::kMemToMxmLatency;
     int64_t mxm0_accumulator_latency = 6;
     int64_t mxm1_accumulator_latency = 5;
-    int64_t accumulator_to_vxm_latency = hw::kAccumulatorToVxmLatency;
-    int64_t accumulator_read_to_vxm_latency = hw::kAccumulatorReadToVxmLatency;
+    int64_t accumulator_to_vxm_latency = ftlpu::software::stream_timing::kAccumulatorToVxmLatency;
+    int64_t accumulator_read_to_vxm_latency = ftlpu::software::stream_timing::kAccumulatorReadToVxmLatency;
     int64_t swiglu_write_latency = 13;
 };
 

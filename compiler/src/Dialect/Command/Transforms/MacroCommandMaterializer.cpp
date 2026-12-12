@@ -91,13 +91,18 @@ QueueCommand native_command(const MxmDequantInstruction& instruction)
 QueueCommand induce(const QueueCommand& base, IcuInductionTarget target,
     std::int64_t delta)
 {
+    const auto induced = [&](auto instruction) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(instruction, target, delta));
+#else
+        return native_command(::ftlpu::detail::apply_macro_induction(instruction, target, delta));
+#endif
+    };
     switch (base.instruction_kind) {
     case InstructionKind::Mem:
-        return native_command(::ftlpu::detail::apply_macro_induction(
-            isa::decode_mem_instruction(native_bits(base)), target, delta));
+        return induced(isa::decode_mem_instruction(native_bits(base)));
     case InstructionKind::Mxm:
-        return native_command(::ftlpu::detail::apply_macro_induction(
-            isa::decode_mxm_instruction(native_bits(base)), target, delta));
+        return induced(isa::decode_mxm_instruction(native_bits(base)));
     case InstructionKind::Sxm:
     case InstructionKind::MxmDequant:
         if (target == IcuInductionTarget::None && delta == 0) return base;
@@ -117,9 +122,13 @@ void validate_context(const QueueCommand& native,
         static_cast<void>(IcuActiveMacroContextCodec256<MxmControlInstruction>::
             pack_initial(schedule, isa::decode_mxm_instruction(native_bits(native))));
     } else if(native.instruction_kind==InstructionKind::Sxm) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        throw std::invalid_argument("native SXM instructions require a scheduled transpose or rotate queue");
+#else
         const auto ins=decode_sxm_command(native);
         if(ins.opcode==SxmOpcode::Transpose) (void)IcuSxmActiveMacroContextCodec<true>::pack_initial(schedule,ins);
         else (void)IcuSxmActiveMacroContextCodec<false>::pack_initial(schedule,ins);
+#endif
     } else {
         static_cast<void>(IcuActiveMacroContextCodec256<MxmDequantInstruction>::
             pack_initial(schedule, isa::decode_mxm_dequant_instruction(native.words[0])));

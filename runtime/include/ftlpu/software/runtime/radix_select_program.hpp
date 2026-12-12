@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/software/runtime/vxm_top512_program.hpp"
 
 #include <bit>
@@ -467,7 +468,7 @@ inline BinaryProgram transpose_counts(U source, U first_row, U row_count) {
           source, row < row_count ? first_row + row : scratch + 31)[byte];
       auto read = schedule;
       read.induction_target = IcuInductionTarget::MemAddress;
-      read.start_cycle -= hw::stream_issue_latency(
+      read.start_cycle -= ftlpu::software::stream_timing::issue_distance(
           layout.mem_ports.output_column(plane.slice, east),
           layout.sxm_ports.input_column(east));
       vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
@@ -494,7 +495,7 @@ inline BinaryProgram transpose_counts(U source, U first_row, U row_count) {
             vxm512::planes(transposed[tile], scratch + row)[byte];
         auto write = schedule;
         write.induction_target = IcuInductionTarget::MemAddress;
-        write.start_cycle += hw::stream_issue_latency(
+        write.start_cycle += ftlpu::software::stream_timing::issue_distance(
             layout.sxm_ports.output_column(west),
             layout.mem_ports.input_column(plane.slice, west));
         vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
@@ -680,7 +681,7 @@ inline BinaryProgram route_tile0(U source, U source_row, U rows, bool broadcast,
                                                            : scratch + 31)[b];
       auto read = issue;
       read.induction_target = IcuInductionTarget::MemAddress;
-      read.start_cycle -= hw::stream_issue_latency(
+      read.start_cycle -= ftlpu::software::stream_timing::issue_distance(
           layout.mem_ports.output_column(plane.slice, east),
           layout.sxm_ports.input_column(east));
       vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
@@ -706,7 +707,7 @@ inline BinaryProgram route_tile0(U source, U source_row, U rows, bool broadcast,
       const auto plane = vxm512::planes(group, row)[b];
       auto write = issue;
       write.induction_target = IcuInductionTarget::MemAddress;
-      write.start_cycle += hw::stream_issue_latency(
+      write.start_cycle += ftlpu::software::stream_timing::issue_distance(
           layout.sxm_ports.output_column(west),
           layout.mem_ports.input_column(plane.slice, west));
       vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),

@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Command/Transforms/macro_command_materializer.hpp"
@@ -243,15 +244,6 @@ MxmAccumulatorDestination mxm_destination(llvm::StringRef value)
     return value == "stream"
         ? MxmAccumulatorDestination::Stream
         : MxmAccumulatorDestination::Sram;
-}
-
-MxmWeightInputMode mxm_weight_input_mode(llvm::StringRef value)
-{
-    if (value == "fp8_dequant_bf16") return MxmWeightInputMode::Fp8DequantBf16;
-    if (value == "packed_fp4_ue8m0") return MxmWeightInputMode::PackedFp4Ue8m0;
-    return value == "int8_dequant_bf16"
-        ? MxmWeightInputMode::Int8DequantBf16
-        : MxmWeightInputMode::Direct16;
 }
 
 MxmBufferSelection mxm_buffer_mode(llvm::StringRef value)
@@ -570,10 +562,15 @@ void create_mxm_dequant_command(
     mlir::OpBuilder& builder, schedule::MxmDequantOp op)
 {
     auto fu = MxmDequantInstruction::Scale(static_cast<float>(op.getScaleAttr().getValueAsDouble()));
+#if __has_include("ftlpu/core/port_config.hpp")
+    if (op->hasAttr("scale_load_stream") || op->hasAttr("use_scale_register"))
+        throw std::invalid_argument("MXM scale register operations require native parameter lowering");
+#else
     if(auto source=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
         fu=MxmDequantInstruction::LoadScale(as_size(source.getInt(),"MXM scale stream"));
     else if(op->hasAttr("use_scale_register"))
         fu=MxmDequantInstruction::UseScale();
+#endif
     auto instruction = MxmDequantDomain::Dequant(
         loop_3d(op.getCycle(), op.getRepeatCount(), op.getRepeatInterval(),
             op.getWaveCount().value_or(1),

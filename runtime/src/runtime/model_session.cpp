@@ -713,11 +713,12 @@ void record_indexed_reads(CModelRuntime& runtime, C2cDmaSystem& system,
                           std::size_t cycle, const char* readResource) {
   for (auto side : {Hemisphere::East, Hemisphere::West}) {
     for (const auto& event : system.dma(side).last_cycle_trace()) {
-      if (!event.instruction.row_index.row_limit) continue;
+      const auto index = dma_row_index(event.instruction);
+      if (!index.row_limit) continue;
       const std::string_view stage(event.stage);
       const bool resolved = stage == "row_index_resolved";
       if (!resolved && stage != "ddr_read_request") continue;
-      std::string detail = "index_ddr=" + std::to_string(event.instruction.row_index.address)
+      std::string detail = "index_ddr=" + std::to_string(index.address)
           + " address=" + std::to_string(event.address);
       if (resolved) detail += " row=" + std::to_string(event.tag);
       runtime.record_execution_trace_interval(cycle, cycle + 1,

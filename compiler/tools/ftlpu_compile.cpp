@@ -10,6 +10,9 @@
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Target/packed_fp4_page.hpp"
+#if FTLPU_HAS_NMX2_PROJECTION
+#include "ftlpu/compiler/Target/native_projection.hpp"
+#endif
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
@@ -454,7 +457,7 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         sharedDown.getDimSize(1) != width || hidden.getDimSize(0) > width ||
         experts >= ftlpu::ExpertWeightTableDescriptor::max_segments /
                        ftlpu::software::runtime::kMoeTileSegments)
-        throw std::runtime_error("MoE tile requires BF16 H=F=32, T<=32, and at most eleven routed experts plus one shared expert");
+        throw std::runtime_error("MoE tile requires BF16 H=F=32, T<=32, and a resident expert weight table including the shared expert");
 
     ftlpu::software::runtime::MoeTileConfig config{
         static_cast<unsigned>(hidden.getDimSize(0)), static_cast<unsigned>(experts),
@@ -484,6 +487,16 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
             config.retime_gate_reuse = retime.value_or(false);
         }
     }
+#if FTLPU_HAS_NMX2_PROJECTION
+    auto profile = ftlpu::compiler::target::LPUTargetModel::from_operation(module.getOperation());
+    if (mlir::failed(profile)) throw std::runtime_error("invalid MoE target");
+    const auto active = profile->throughput().mxms_per_hemisphere;
+    if (active < 1 || active > std::int64_t(ftlpu::hw::kMxmsPerHemisphere) ||
+        profile->abi_fingerprint() != ftlpu::software::runtime::lpu_32stream_target_abi(active) ||
+        profile->to_attribute(module.getContext()).get("icu_memory") !=
+            load_target({}).to_attribute(module.getContext()).get("icu_memory"))
+        throw std::runtime_error("MoE tile requires the configured LPU32 target");
+#endif
     auto tile = ftlpu::software::runtime::build_moe_tile_program(config);
     if (!args.triton.tuning_table.empty()) {
         select_moe_profile(args.triton.tuning_table, tile.program.target_abi, config);
@@ -499,6 +512,11 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     }
     if (args.output.has_parent_path())
         std::filesystem::create_directories(args.output.parent_path());
+#if FTLPU_HAS_NMX2_PROJECTION
+    tile.program.hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
+    tile.program.target_name = profile->name();
+    tile.program.target_abi = ftlpu::software::runtime::executable_target_abi(tile.program.hardware);
+#endif
     ftlpu::software::runtime::write_binary_program(tile.program, args.output);
     return true;
 }
@@ -799,6 +817,7 @@ try {
             (*module)->setAttr("ftlpu.icu_compression",mlir::StringAttr::get(&context,"raw-macro"));
             args.input_stage=InputStage::Command;
         }
+#if !FTLPU_HAS_NMX2_PROJECTION
         if (!args.target_config.empty() &&
             target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
             bool hasMoe = false;
@@ -806,6 +825,7 @@ try {
             if (hasMoe)
                 throw std::runtime_error("MoE tile requires the configured LPU32 target");
         }
+#endif
         if (lower_moe(*module, args)) return 0;
     }
     const bool canRetrySerialWeights=args.input_plan.empty() && !args.direct_ffn_up_3d
@@ -815,6 +835,30 @@ try {
     if(canRetrySerialWeights)
         sourceModule=mlir::cast<mlir::ModuleOp>((*module)->clone());
     const auto lowerProgram=[&](mlir::ModuleOp loweringModule) {
+    if (args.input_stage == InputStage::StableHlo) {
+        mlir::PassManager frontend(&context);
+        if (args.pass_timing) frontend.enableTiming();
+        frontend.addNestedPass<mlir::func::FuncOp>(
+            ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
+        if (mlir::failed(frontend.run(loweringModule)))
+            throw std::runtime_error("StableHLO to Kernel lowering failed");
+    }
+#if FTLPU_HAS_NMX2_PROJECTION
+    if ((args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) &&
+        args.input_plan.empty() && !args.require_resolved_handoffs && !args.common_barrier &&
+        !args.direct_ffn_up_3d &&
+        args.triton.manifest.empty() &&
+        args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
+        effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro) {
+        auto native = ftlpu::compiler::target::lower_standalone_projection(
+            loweringModule, args.weight_bank < 0 ? 0u : static_cast<std::uint32_t>(args.weight_bank));
+        if (native) {
+            if (!args.output.parent_path().empty())
+                std::filesystem::create_directories(args.output.parent_path());
+            return std::move(*native);
+        }
+    }
+#endif
     mlir::PassManager passes(&context);
     // Verify the operator-owned closed-form Schedule IR once before direct
     // command lowering and verify the resulting Command IR once afterward.
@@ -828,9 +872,6 @@ try {
             ftlpu::compiler::
                 create_lower_standalone_ffn_up_to_3d_command_pass());
     } else if (args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) {
-        if (args.input_stage == InputStage::StableHlo)
-            passes.addNestedPass<mlir::func::FuncOp>(
-                ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
         if (!args.triton.manifest.empty())
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
@@ -929,6 +970,12 @@ try {
         ftlpu::software::runtime::write_binary_program(program,encoded);
         encoded.seekg(0);
         const auto baseline = ftlpu::software::runtime::read_binary_program(encoded);
+        if (!std::equal(program.native_compute_images.begin(), program.native_compute_images.end(),
+                        baseline.native_compute_images.begin(), baseline.native_compute_images.end(),
+                        [](const auto& a, const auto& b) {
+                            return a.kind == b.kind && a.unit == b.unit && a.words == b.words;
+                        }))
+            throw std::runtime_error("native compute image changed during binary round trip");
         const auto comparison =
             ftlpu::software::runtime::compare_logical_issues(
                 program, baseline);
@@ -955,7 +1002,8 @@ try {
     std::ofstream resourcePlan(resourcePlanPath);
     if(!resourcePlan) throw std::runtime_error("cannot write compiler resource plan");
     resourcePlan << "{\n  \"strategy\": \""
-        << (selectedCompactQueryGroups>=0 ? "serial_kv" : "default")
+        << (selectedCompactQueryGroups>=0 ? "serial_kv" :
+            program.native_compute_images.empty() ? "default" : "native_compute")
         << "\",\n  \"compact_query_groups\": " << std::max<int64_t>(0,selectedCompactQueryGroups)
         << ",\n  \"physical_weight_buffers\": " << target.throughput().mxm_weight_buffers
         << ",\n  \"original_max_cycle\": "

@@ -40,6 +40,8 @@ def main() -> None:
         args.tool, args.input, args.output_dir / "explored.kernel.mlir",
         args.target_config)
 
+    config = json.loads(args.hardware_config.read_text(encoding="utf-8"))
+    columns = len(config["stream_topology"]["fabric_template"]["columns"])
     required = [
         "ftlpu.target",
         'name = "lpu_exploration_40stream"',
@@ -47,7 +49,8 @@ def main() -> None:
         "streams_per_direction = 40 : i64",
         "encoded_streams = 80 : i64",
         "mxm_pipeline_rows = 6 : i64",
-        "vxm_weight_to_iw_latency = 10 : i64",
+        f"vxm_weight_to_iw_latency = {columns} : i64",
+        f"accumulator_to_vxm_latency = {columns + 6 - 1} : i64",
         "swiglu_write_latency = 11 : i64",
         "ftlpu.kernel.matmul",
         "ftlpu.kernel.swish",
@@ -59,8 +62,10 @@ def main() -> None:
             f"configured Kernel IR is missing: {missing}")
     if 'name = "ftlpu-lpu32"' not in baseline:
         raise AssertionError("default Kernel IR has no explicit 32-stream target")
-    config = json.loads(args.hardware_config.read_text(encoding="utf-8"))
     shared_fields = [
+        f"mem_to_sxm_latency = {columns - 2} : i64",
+        f"mem_to_mxm_latency = {columns} : i64",
+        f"accumulator_read_to_vxm_latency = {columns} : i64",
         f"sram_depth_rows = {config['mem']['rows_per_bank']} : i64",
         f"mxm_accumulator_blocks = {config['mxm']['accum_contexts']} : i64",
     ]

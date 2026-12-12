@@ -50,7 +50,19 @@ int main(int argc,char** argv) try {
     selection.selected_ids=view(RoutingElement::U32,t,k,8);
     selection.selected_scores=view(RoutingElement::F32,t,k,12);
     rt::BinaryProgram program;
-    rt::RoutingProgramBuilder(program).select(selection,1);
+    rt::RoutingProgramBuilder builder(program);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    RouteVxmSelectSchedule schedule;
+    for (unsigned i = 0; i < schedule.streams; ++i)
+        schedule.score_planes[i] = {static_cast<unsigned>(Hemisphere::East), i, 1, 0};
+    schedule.bundle_interval = 4;
+    schedule.raw_offset = ((t + hw::kPhysicalVectorBytes - 1) / hw::kPhysicalVectorBytes) *
+                          schedule.workspace_blocks(e);
+    schedule = builder.pack_vxm_scores(selection, schedule, 20);
+    builder.select_vxm(selection, schedule, 1);
+#else
+    builder.select(selection,1);
+#endif
     fs::path out=argv[6];fs::create_directories(out);
     rt::write_binary_program(program,out/"program.ftlpu");
     SystemHardwareConfiguration config;config.routing.enabled=true;

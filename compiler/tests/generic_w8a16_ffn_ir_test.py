@@ -24,6 +24,48 @@ def require(text: str, values: list[str], layer: str) -> None:
         raise AssertionError(f"{layer} IR is missing: {missing}")
 
 
+def integer(text, name):
+    match = re.search(rf"\b{name} = (\d+) : i64", text)
+    if not match:
+        raise AssertionError(f"missing {name}")
+    return int(match[1])
+
+
+def check_block_loads(schedule, command):
+    # This checks the explicit ftlpu-opt Schedule -> raw Macro pipeline.
+    # The direct NMX2/NVX1 binary path is covered by native_ffn_device_test.
+    columns = integer(schedule, "tile_rows")
+    expected = []
+    for line in schedule.splitlines():
+        if "ftlpu.schedule.mxm_load " not in line:
+            continue
+        require(line, ['weight_buffer_mode = "toggle_dim2"', 'weight_load_mode = "block"',
+                       'weight_input_mode = "int8_dequant_bf16"', 'data_format = "bf16"'], "load")
+        assert integer(line, "duration") == columns
+        for group in range(integer(line, "group_count")):
+            start = integer(line, "cycle") + group * integer(line, "group_interval")
+            buffer = integer(line, "weight_buffer") ^ (group & 1)
+            for i in range(columns):
+                expected.append((integer(line, "unit_id"), start + i, buffer, columns - 1 - i))
+
+    actual = []
+    for line in command.splitlines():
+        if "ftlpu.command.macro " not in line or integer(line, "kind") != 1:
+            continue
+        # MxmLoad uses bit 2 for the buffer, then the IW column field.
+        assert integer(line, "instruction_kind") == 2
+        word = int(re.search(r"words = \[(\d+)", line)[1])
+        payload = [int(v) for v in re.search(r"payload = \[([^]]+)\]", line)[1].split(",")]
+        _, start, count, interval, stride, outer, _, _, target = payload
+        assert outer == 1 and target == 2 and start == integer(line, "cycle")
+        if stride >= 1 << 31:
+            stride -= 1 << 32
+        for i in range(count):
+            column = ((word >> 3) & 31) + i * stride
+            actual.append((integer(line, "queue"), start + i * interval, (word >> 2) & 1, column))
+    assert expected and sorted(actual) == sorted(expected), "incorrect IW cycle, buffer or column"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", type=Path, required=True)
@@ -49,9 +91,10 @@ def main() -> None:
     tensor = lower(args.tool, args.input, args.output_dir / "ffn.tensor.mlir",
                    "ftlpu-stablehlo-to-tensor")
     down_weight_kind = 'kind = "w8a16_mxm_weight_wave_striped"'
+    gate_layout = ('kind = "w8a16_mxm_weight_replicated"'
+                   if integer(tensor, "mxms_per_hemisphere") > 1 else down_weight_kind)
     require(tensor, ["ftlpu.tensor.matmul_task", "ftlpu.tensor.swish_task",
-                     "ftlpu.tensor.elementwise_task",
-                     'kind = "w8a16_mxm_weight_striped"',
+                     "ftlpu.tensor.elementwise_task", gate_layout,
                      down_weight_kind,
                      'hemisphere = "both"'], "Tensor")
     if "ftlpu.tensor.ffn" in tensor:
@@ -63,7 +106,7 @@ def main() -> None:
                      "ftlpu.stream.elementwise_task",
                      'kind = "multiply"', 'kind = "add_quant"',
                      'destination = "MXM.weight"',
-                     "stream_count = 16 : i64",
+                     f"stream_count = {integer(tensor, 'w8a16_weight_slice_count')} : i64",
                      "result_stream_counts = [4]"], "Stream")
     if not bf16:
         require(stream, ["ftlpu.stream.dequantize",
@@ -81,14 +124,23 @@ def main() -> None:
          "ftlpu.schedule.mxm_compute", "ftlpu.schedule.vxm",
          "ftlpu.schedule.mem_write"]
     )
-    require(schedule, schedule_ops + ["weight_buffer = 1 : i64"],
-            "Schedule")
+    require(schedule, schedule_ops, "Schedule")
     if bf16:
         require(schedule, ['data_format = "bf16"',
                            'cast_target = "bf16"'], "BF16 Schedule")
 
     command = lower(args.tool, args.input, args.output_dir / "ffn.command.mlir",
                     "ftlpu-stablehlo-to-commands")
+    if bf16 and "ftlpu.command.macro " in command:
+        require(command, ["ftlpu.command.binding", "ftlpu.command.vxm",
+                          'element_type = "bf16"', 'cast_target = "bf16"',
+                          'instruction_kind = 1 : i64, kind = 0 : i64',
+                          'instruction_kind = 2 : i64, kind = 2 : i64',
+                          'instruction_kind = 5 : i64, kind = 3 : i64'], "Macro")
+        assert set(re.findall(r"scale_binding = (\d+) : i64", command)) == {"1", "2", "3"}
+        check_block_loads(schedule, command)
+        return
+    require(schedule, ["weight_buffer = 1 : i64"], "Schedule")
     require(command, ["ftlpu.command.binding", "ftlpu.command.mem",
                       "ftlpu.command.mxm", "ftlpu.command.vxm"], "Command")
     if bf16:

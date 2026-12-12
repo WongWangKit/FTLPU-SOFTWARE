@@ -2,9 +2,8 @@
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/compiler/Support/rsqrt_bands.hpp"
 #include "ftlpu/compiler/Analysis/depthwise_conv_epoch.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
-#include "ftlpu/icu/sxm_macro_instruction.hpp"
 #include "ftlpu/compiler/Analysis/memory_resource_attrs.hpp"
 #include "ftlpu/compiler/Analysis/planar_graph_scratch.hpp"
 #include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
@@ -3885,8 +3884,8 @@ public:
             const I wr=*target.transport_latency(fc::target::StreamEndpoint::SxmResult,
                 fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,slices(to)[plane+byte]);
             mem(capture-rd,from,plane+byte,"read",field(from,"base_row")+address,16+side*2+byte,{32,1,1});
-            mem(capture+ftlpu::sxm_fifo::output_offset+wr,to,plane+byte,"write",field(to,"base_row")+selected[0],36+side*2+byte,write.count,write.dst,wi);
-            end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+36);
+            mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,to,plane+byte,"write",field(to,"base_row")+selected[0],36+side*2+byte,write.count,write.dst,wi);
+            end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+36);
           }
         }
         cursor=end;
@@ -3958,9 +3957,9 @@ public:
             mem(capture-rd,source,plane+byte,"read",field(source,"base_row")+word.address,
                 16+side*2+byte,{32,1,1});
             for(auto [lane,offset]:word.laneOffsets)
-              mem(capture+ftlpu::sxm_fifo::output_offset+wr+lane,dest,plane+byte,"write",field(dest,"base_row")+offset,
+              mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+lane,dest,plane+byte,"write",field(dest,"base_row")+offset,
                   36+side*2+byte,{1,1,1});
-            end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+32+target.throughput().tile_rows);
+            end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+32+target.throughput().tile_rows);
           }
           cursor=end;
         }
@@ -4091,8 +4090,8 @@ public:
             const I wr=*target.transport_latency(fc::target::StreamEndpoint::SxmResult,
                 fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,slices(to)[plane+byte]);
             mem(capture-rd,from,plane+byte,"read",field(from,"base_row")+selected[0],16+side*2+byte,read.count,read.src,ri);
-            mem(capture+ftlpu::sxm_fifo::output_offset+wr,to,plane+byte,"write",field(to,"base_row")+offsets[word],36+side*2+byte);
-            end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+4);
+            mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,to,plane+byte,"write",field(to,"base_row")+offsets[word],36+side*2+byte);
+            end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+4);
           }
         }
         cursor=end;
@@ -5548,8 +5547,8 @@ public:
                     fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,slices(to)[planeBase+byte]);
           // Capture the full physical tile, but drain only logical rows.
           // Decode views commonly select one token lane from D x 32 data.
-          s.mem(capture+ftlpu::sxm_fifo::output_offset+wr,to,planeBase+byte,"write",field(to,"base_row")+destWord,(cross?4:36)+side*2+byte,{liveRows,1,1},{1,0,0});
-          end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+36);
+          s.mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,to,planeBase+byte,"write",field(to,"base_row")+destWord,(cross?4:36)+side*2+byte,{liveRows,1,1},{1,0,0});
+          end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+36);
         }
       }
       s.cursor=end;
@@ -5953,9 +5952,9 @@ public:
                         fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,ds[plane+byte]);
                     s.mem(capture-rd,from,plane+byte,"read",field(src,"base_row")+address,
                         16+side*2+byte,{32,1,1},{0,0,0});
-                    s.mem(capture+ftlpu::sxm_fifo::output_offset+wr+beats[0],to,plane+byte,"write",field(dst,"base_row")+offsets[0],
+                    s.mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+beats[0],to,plane+byte,"write",field(dst,"base_row")+offsets[0],
                         36+side*2+byte,write.count,write.dst,intervals);
-                    end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+beats.back()+4);
+                    end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+beats.back()+4);
                   }
                 }
                 s.cursor=end;
@@ -10133,9 +10132,9 @@ public:
               const I writeLatency=*s.target.transport_latency(fc::target::StreamEndpoint::SxmResult,
                   fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,ds[plane]);
               s.mem(capture-readLatency,from,plane,"read",field(src,"base_row")+sourceRow,16+byte,{32,1,1},{0,0,0},{1,32,32});
-              s.mem(capture+ftlpu::sxm_fifo::output_offset+writeLatency,to,plane,"write",field(dst,"base_row"),32+side*16+byte,
+              s.mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+writeLatency,to,plane,"write",field(dst,"base_row"),32+side*16+byte,
                   {heads,1,1},{1,0,0},{1,heads,heads});
-              end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+writeLatency+32);
+              end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+writeLatency+32);
             }
           }
           s.cursor=end+32;

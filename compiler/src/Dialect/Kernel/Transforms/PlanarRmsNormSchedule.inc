@@ -210,7 +210,7 @@ void emitPlanarRmsNorm(I ni) {
       lead = std::max(lead, 1 + latency(E::Mem, E::SxmInput, D::East, slice));
     return lead;
   };
-  const I outputOffset = ftlpu::sxm_fifo::first_output_cycle(word, sl);
+  const I outputOffset = ftlpu::software::sxm_timing::wide_tile::first_output_cycle(word, sl);
   auto transpose = [&](I start, mlir::DictionaryAttr src, I srcRow, I rows,
                        mlir::DictionaryAttr dest, I count, I tapCapture = -1) {
     const I side = text(src, "hemisphere") == "west";

@@ -20,8 +20,16 @@
 int main(int argc, char** argv)
 try {
     using namespace ftlpu::software::runtime;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    const auto sxmArchitecture = ftlpu::SxmTransposeArchitecture::MemBuffered;
+    if (const auto* name = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
+        name && std::string_view(name) != "mem-buffered")
+        throw std::invalid_argument("native file runner requires mem-buffered SXM");
+    std::cout << "sxm_architecture=mem-buffered\n";
+#else
     const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
     std::cout << "sxm_architecture=fifo\n";
+#endif
     if (argc != 4 && argc != 5) throw std::runtime_error("usage: compiled_stage_file_runner program.ftlpu inputs.txt output-prefix [runtime-pipeline.csv]");
 #ifdef FTLPU_FILE_RUNNER_LINK_CHECK
 #ifdef _WIN32

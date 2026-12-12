@@ -70,6 +70,15 @@ private:
         if (bucket_profile.active())
           bucket_profile.observe(*chip);
         if (trace_mxm_) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+          const auto& out = chip->mxm_unit(mxm_unit).core().output();
+          const bool load = !out.load.empty() && out.load.front().has_value();
+          const bool compute = !out.compute.empty() && out.compute.front().has_value();
+          frame_.mxm.load += load;
+          frame_.mxm.compute += compute;
+          frame_.mxm.read += !out.result.empty() && out.result.front().values.has_value();
+          frame_.mxm.overlap += load && compute;
+#else
           const auto action =
               chip->icu().mxm_load_iq(mxm_unit).last_trace().action;
           const auto &control = chip->mxm_unit(mxm_unit).control();
@@ -79,11 +88,16 @@ private:
           frame_.mxm.compute += compute;
           frame_.mxm.read += control.accumulator_read_pulse(0).has_value();
           frame_.mxm.overlap += load && compute;
+#endif
         }
         if (!trace_writeback_)
           return;
         for (U tile = 0; tile < hw::kTileRows; ++tile)
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+          if (!chip->vxm_unit().outputs_at(tile).empty())
+#else
           if (chip->vxm_unit().output_at(tile))
+#endif
             frame_.last_output = cycle;
         for (const auto &store :
              chip->mem_array(Hemisphere::West).executed_transfers()) {
@@ -581,9 +595,12 @@ void Device::flush_parameters() {
 
 int main(int argc, char **argv) try {
   std::optional<ExecutionPlan> compiled;
-  if (argc > 1 && std::string_view(argv[1]) == "--compiled") {
+  const bool roundtrip = argc > 1 && std::string_view(argv[1]) == "--indexer-roundtrip";
+  if (roundtrip || (argc > 1 && std::string_view(argv[1]) == "--compiled")) {
     if (argc != 3)
-      throw std::invalid_argument("usage: csa2_indexer_radix_test --compiled <CSA2 plan>");
+      throw std::invalid_argument("expected one CSA2 plan path");
+    if (roundtrip)
+      write_csa2_plan({1024, lower_indexer({1024, 32, 128}), {}}, argv[2]);
     compiled = read_csa2_plan(argv[2]);
   }
   const auto* indexer = compiled && compiled->indexer ? &*compiled->indexer : nullptr;
@@ -699,10 +716,15 @@ int main(int argc, char **argv) try {
         for (U lane = 0; lane < lanes; ++lane) {
           const float key = keys[((group + local) * lanes + lane) * dim + d];
           if (use_mxm) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+            const U slot = (local * blocks + d / mxm_dim) * mxm_dim + mxm_dim - 1 - lane;
+            device.write_mxm_bf16(0, mxm_input_row + slot, d % mxm_dim, key);
+#else
             const U slot = (local * blocks + d / mxm_dim) * iw_per_block +
                            lane / columns_per_iw;
             device.write_mxm_bf16(2 * (lane % columns_per_iw),
                                   mxm_input_row + slot, d % mxm_dim, key);
+#endif
           } else {
             device.write(key_group, local * dim + d, lane,
                          std::bit_cast<U>(key));
@@ -713,7 +735,12 @@ int main(int argc, char **argv) try {
         const auto dot = tile ? device.execute(tile->dot, false, false, true)
                               : device.execute(mxm_dot_page(slab, heads, blocks),
                                                false, false, true);
-        if (dot.mxm.load != slab * blocks * iw_per_block ||
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        const U expected_loads = slab * blocks;
+#else
+        const U expected_loads = slab * blocks * iw_per_block;
+#endif
+        if (dot.mxm.load != expected_loads ||
             dot.mxm.compute != slab * blocks * heads ||
             dot.mxm.read != slab * heads)
           throw std::runtime_error(
@@ -726,7 +753,7 @@ int main(int argc, char **argv) try {
         mxm.compute += dot.mxm.compute;
         mxm.read += dot.mxm.read;
         mxm.overlap += dot.mxm.overlap;
-        for (U local = 0; !compiled && local < slab; ++local)
+        for (U local = 0; (!compiled || roundtrip) && local < slab; ++local)
           for (U h = 0; h < heads; ++h)
             for (U lane = 0; lane < lanes; ++lane) {
               const U candidate = (group + local) * lanes + lane;

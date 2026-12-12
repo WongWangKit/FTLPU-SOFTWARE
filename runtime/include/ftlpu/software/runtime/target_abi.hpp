@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 
 #include <cstdint>
@@ -7,6 +8,12 @@
 #include <utility>
 
 namespace ftlpu::software::runtime {
+
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+inline constexpr unsigned kCommandAbiRevision = 23; // Native SXM, NMX2 and NVX1.
+#else
+inline constexpr unsigned kCommandAbiRevision = 22;
+#endif
 
 inline constexpr std::string_view kLpu32StreamTargetName = hw::kTargetName;
 
@@ -60,13 +67,13 @@ struct ExecutableHardwareConfig {
     // ISA discriminator: 0 = retired explicit-SR VALU, 1 = mirrored chain.
     // Packet width is identical, so old programs must not be reinterpreted.
     std::uint32_t vxm_reserved_feature{1};
-    std::uint32_t vxm_weight_to_iw_latency{hw::kVxmWeightToIwLatency};
-    std::uint32_t mem_to_sxm_latency{hw::kMemToSxmLatency};
-    std::uint32_t mem_to_mxm_latency{hw::kMemToMxmLatency};
+    std::uint32_t vxm_weight_to_iw_latency{ftlpu::software::stream_timing::kVxmWeightToIwLatency};
+    std::uint32_t mem_to_sxm_latency{ftlpu::software::stream_timing::kMemToSxmLatency};
+    std::uint32_t mem_to_mxm_latency{ftlpu::software::stream_timing::kMemToMxmLatency};
     std::uint32_t mxm0_accumulator_latency{6};
     std::uint32_t mxm1_accumulator_latency{5};
-    std::uint32_t accumulator_to_vxm_latency{hw::kAccumulatorToVxmLatency};
-    std::uint32_t accumulator_read_to_vxm_latency{hw::kAccumulatorReadToVxmLatency};
+    std::uint32_t accumulator_to_vxm_latency{ftlpu::software::stream_timing::kAccumulatorToVxmLatency};
+    std::uint32_t accumulator_read_to_vxm_latency{ftlpu::software::stream_timing::kAccumulatorReadToVxmLatency};
     std::uint32_t swiglu_write_latency{13};
     std::uint32_t mxm_accumulator_blocks{hw::kMxmAccumulatorBlockCount};
     std::uint32_t lpu_clock_mhz{500};
@@ -371,7 +378,7 @@ constexpr std::uint64_t lpu_32stream_target_abi(
     config.mxms_per_hemisphere =
         static_cast<std::uint32_t>(mxms_per_hemisphere);
     TargetAbiHasher hash;
-    hash.add(22); // WS/IS: retired Linear1x16 bit now selects IS-vector.
+    hash.add(ftlpu::software::runtime::kCommandAbiRevision);
     hash.add(hw::kMxmIsColumns);
     // i-MEM capacity is a deployment constraint rather than a command-bit ABI
     // change. Keep legacy Schedule attributes valid and validate geometry
@@ -397,7 +404,7 @@ constexpr std::uint64_t executable_target_abi(
     const ExecutableHardwareConfig& config)
 {
     TargetAbiHasher hash;
-    hash.add(22); // WS/IS instruction semantics and configured IS columns.
+    hash.add(ftlpu::software::runtime::kCommandAbiRevision);
     hash.add(hw::kMxmIsColumns);
     config.visit_command_abi([&](std::uint32_t value) { hash.add(value); });
     hash.add(config.common_barrier_encoding_version);

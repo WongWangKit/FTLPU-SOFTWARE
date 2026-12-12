@@ -3,6 +3,7 @@
 #include "ftlpu/c2c/icu_instruction.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/common_page_range.hpp"
+#include "ftlpu/software/runtime/dma_row_index.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 
 #include <cstddef>
@@ -33,7 +34,7 @@ struct C2cWeightSegment {
     // may use these; overlapped executable paging remains contiguous only.
     std::uint32_t mem_row_stride{1};
     std::uint32_t ddr_vector_stride{hw::kPhysicalVectorBytes};
-    C2cRowIndex row_index{};
+    DmaRowIndex row_index{};
 };
 
 struct C2cWeightPage {

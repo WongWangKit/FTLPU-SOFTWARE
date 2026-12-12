@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
@@ -123,6 +124,23 @@ std::vector<VxmLutEntry> make_vxm_lut(
 
 void initialize_vxm_luts(TspSliceSystem& system)
 {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    // The four native banks use the same fixed-point tables as the cmodel
+    // kernels. Exp additionally takes an FP16 minimum and segment width.
+    for (unsigned i = 0; i < 64; ++i) {
+        const double x = -0.5 + double(i) / 64.0;
+        const double m = 1.0 + double(i) / 64.0;
+        const double n = 1.0 + double(i % 32) / 32.0;
+        const double parity = i < 32 ? 1.0 : 2.0;
+        system.initialize_native_vxm_lut(0, i, std::llround(std::exp(x) * (1ull << 25)), 0xb800, 0x2400);
+        system.initialize_native_vxm_lut(1, i, (std::uint64_t(std::llround(32768 / (m*m))) << 16) |
+                                              std::uint64_t(std::llround(32768 / m)));
+        system.initialize_native_vxm_lut(2, i, (std::uint64_t(std::llround(32768 / (2*std::sqrt(parity)*n*std::sqrt(n)))) << 16) |
+                                              std::uint64_t(std::llround(32768 / std::sqrt(parity*n))));
+        system.initialize_native_vxm_lut(3, i, (std::uint64_t(std::llround(std::log(m) * (1ull << 28))) << 22) |
+                                              std::uint64_t(std::llround((1ull << 21) / m)));
+    }
+#else
     constexpr std::size_t entries = 256;
     constexpr float ln2 = 0.6931471805599453f;
     const float expWidth = ln2 / static_cast<float>(entries);
@@ -147,6 +165,7 @@ void initialize_vxm_luts(TspSliceSystem& system)
         {1.0f, rsqrtWidth},
         make_vxm_lut(1.0f, rsqrtWidth, entries,
             [](float x) { return 1.0f / std::sqrt(x); }));
+#endif
 }
 
 void validate_cmodel_hardware_config(const BinaryProgram& program)
@@ -516,6 +535,10 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
                     std::make_pair(q.kind,static_cast<std::size_t>(q.index)))!=preparedQueues.end();
             };
             preparedSegments=plan_compute_imem_segments(program);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+            if (c2c_system_ && preparedSegments.size() > 1)
+                throw std::invalid_argument("native program loader cannot continue a segmented C2C program");
+#endif
             preparedBoundary=preparedSegments.front().max_cycle;
             std::erase_if(initialQueues,selected);
             const auto& first=preparedSegments.front().queues;
@@ -605,9 +628,11 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     compute_imem_segment_=0;compute_imem_boundary_=preparedBoundary;
     compute_imem_reloading_=false;compute_imem_reload_begin_.reset();
     imem_reload_cycles_=imem_reload_count_=imem_reload_bytes_=0;
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
     for (std::size_t tile=0;tile<VxmSlice::kTileCount;++tile)
         for (std::size_t lane=0;lane<hw::kLanesPerTile;++lane)
             system_.vxm_unit().superlane(tile).lane(lane).set_statistics_timeline_retention(false);
+#endif
 
     queue_control_protocol_ = program.queue_control_protocol;
     queue_progress_.clear();
@@ -650,7 +675,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
             system_.icu().seal_program_image(image.descriptor);
         }
         system_.icu().for_each_program_queue([](auto& q){q.launch();});
-        instruction_prefill_cycles_=system_.icu().prime_raw_macro_frontends();
+        instruction_prefill_cycles_=prime_program_frontends(system_.icu());
     }
     if (!timed && c2c_system_ != nullptr) {
         constexpr auto kInstructionImageBase =
@@ -700,7 +725,9 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
         if(c2c_system_) {
             auto& loader=c2c_system_->program_loader();
             loader.begin_direct_program(system_.cycle(),newGeneration);
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
             loader.set_continuation_pending(compute_imem_segments_.size()>1);
+#endif
         }
     }
     uploaded_inputs_.clear();
@@ -721,6 +748,14 @@ void CModelRuntime::initialize_internal_data(const BinaryProgram& program)
     for (const BinaryBinding& binding : program.bindings) {
         if (binding.access != BindingAccess::Internal) continue;
         if (binding.initializer == BindingInitializer::None) continue;
+        if (binding.initializer == BindingInitializer::F32Splat) {
+            if (binding.layout != BindingLayout::Fp32ScalarBroadcastPlanar ||
+                binding.element_type != BindingElementType::F32 || binding.slices.size() != 4 ||
+                binding.shape != std::vector<std::uint64_t>{1, 1} || binding.byte_size != 4)
+                throw std::invalid_argument("invalid FP32 scalar constant");
+            upload_binding_impl(binding, std::bit_cast<std::array<std::uint8_t, 4>>(binding.scalar_f32));
+            continue;
+        }
         if (binding.initializer == BindingInitializer::Zero) {
             if (binding.base_row < 0 || binding.instruction_count <= 0)
                 throw std::logic_error("invalid zero-initialized internal binding");
@@ -1001,6 +1036,11 @@ void CModelRuntime::upload_binding(
 void CModelRuntime::upload_binding_impl(
     const BinaryBinding& binding, std::span<const std::uint8_t> data)
 {
+    if (is_nmx2_weight(binding.layout)) {
+        auto physical = nmx2_weight_planes(binding, hardware_.bytes_per_word);
+        upload_binding_impl(physical, convert_nmx2_weights(binding, data, false));
+        return;
+    }
     if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
         auto physical=binding; physical.layout=BindingLayout::Fp16PairPlanar;
         upload_binding_impl(physical, rotate_planar_binding_words(binding,data,hardware_.bytes_per_word,false));
@@ -1649,6 +1689,10 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
         }
         return result;
     }
+    if (is_nmx2_weight(binding.layout)) {
+        auto physical = nmx2_weight_planes(binding, hardware_.bytes_per_word);
+        return convert_nmx2_weights(binding, download_binding(physical), true);
+    }
     if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
         auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
         return rotate_planar_binding_words(binding,download_binding(physical),hardware_.bytes_per_word,true);
@@ -1709,7 +1753,7 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
             const auto address = static_cast<std::size_t>(binding.base_row) + row * row_stride;
             for (std::size_t column = 0; column < columns; ++column)
                 result[row * columns + column] =
-                    read_binding_sram_byte(system_, binding, Hemisphere::East,
+                    read_binding_sram_byte(system_, binding, single_binding_hemisphere(binding),
                         binding.slices[0], address, column);
         }
         return result;
@@ -2428,6 +2472,9 @@ void CModelRuntime::reload_drained_compute_imem()
         // The static cut must include all compute consumers, not only their
         // producers. Draining a pending result while its future MEM write is
         // paused would discard the SR value and silently change numerics.
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        throw std::logic_error("segmented C2C program passed native loader validation");
+#else
         if(!compute_imem_reload_begin_ && !system_.common_compute_resources_drained())
             throw std::runtime_error("compiler iMEM drain reached with pending FU/SR compute data");
         if(!compute_imem_reload_begin_)compute_imem_reload_begin_=system_.cycle();
@@ -2470,6 +2517,7 @@ void CModelRuntime::reload_drained_compute_imem()
         ++compute_imem_segment_;compute_imem_boundary_+=part.max_cycle;
         loader.set_continuation_pending(compute_imem_segment_+1<compute_imem_segments_.size());
         return;
+#endif
     }
     if(!system_.common_compute_resources_drained())
         throw std::runtime_error("compiler iMEM drain reached while compute resources are active");

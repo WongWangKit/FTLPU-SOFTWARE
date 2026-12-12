@@ -107,7 +107,7 @@ void emitGatheredFifo(I ni) {
   I capture=s.cursor+1;
   for (const auto &run:runs) for (I slice:slices(run.home))
     capture=std::max(capture,s.cursor+1+s.target.transport_latency(E::Mem,E::SxmInput,D::East,slice).value()-run.beat);
-  const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
+  const I latency = ftlpu::software::sxm_timing::wide_tile::first_output_cycle(word, sl);
   const I port=4;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({16,17})},{"destination_streams",s.array({streams+port,streams+port+1})},
@@ -185,7 +185,7 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
   using D = fc::target::StreamDirection;
   const auto fromH = text(src,"hemisphere"), toH = text(dst,"hemisphere");
   const I streams = s.target.streams().streams_per_direction;
-  const I offset = ftlpu::sxm_fifo::first_output_cycle(word, sl);
+  const I offset = ftlpu::software::sxm_timing::wide_tile::first_output_cycle(word, sl);
   for (auto &[key,t] : tiles) {
     const I fromWord = t.srcCol / word * fromShape[0] + t.srcRow;
     const I validCols=std::min(t.cols,fromShape[0]-t.srcRow);

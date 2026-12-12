@@ -368,7 +368,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       const auto layout=op->getAttrOfType<mlir::StringAttr>("weight_layout");
       if (sxm.getOpcode()=="transpose" && layout && layout.getValue()=="vector_columns") {
         const I width=s.target.memory().bytes_per_word, skew=units.tile_rows-1;
-        const I offset=ftlpu::sxm_fifo::first_output_cycle(width,units.tile_rows);
+        const I offset=ftlpu::software::sxm_timing::wide_tile::first_output_cycle(width,units.tile_rows);
         const I last=end-1;
         region.reserve(port,start,last+width+refill);
         for(auto attr:sxm.getSourceStreams())
@@ -376,7 +376,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         for(auto attr:sxm.getDestinationStreams())
           stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start+offset,last+offset+width+skew);
       } else {
-        const I tail=ftlpu::sxm_fifo::execution_cycles;
+        const I tail=ftlpu::software::sxm_timing::wide_tile::execution_cycles;
         region.reserve(port,start,end+tail+refill);
         for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
         for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);

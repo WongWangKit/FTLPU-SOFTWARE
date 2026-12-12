@@ -997,6 +997,27 @@ public:
             if (named(operation, "stablehlo.convert"))
                 converts.push_back(operation);
         });
+        // Normalize each projection independently. A square Linear weight
+        // still needs its RHS transpose when it contracts dimension one.
+        const auto ffn_weight = [&](mlir::Operation* operation, mlir::Value weight) -> mlir::Value {
+            auto dot = llvm::cast<hlo::DotGeneralOp>(operation);
+            const auto dims = dot.getDotDimensionNumbers();
+            auto type = llvm::dyn_cast<mlir::RankedTensorType>(weight.getType());
+            if (!type || type.getRank() != 2 || !dims.getLhsBatchingDimensions().empty() ||
+                !dims.getRhsBatchingDimensions().empty() ||
+                dims.getLhsContractingDimensions() != llvm::ArrayRef<int64_t>{1} ||
+                dims.getRhsContractingDimensions().size() != 1 || operation->getAttr("algorithm")) {
+                operation->emitError("unsupported FFN matrix contraction or dot algorithm");
+                return {};
+            }
+            if (dims.getRhsContractingDimensions().front() == 0) return weight;
+            mlir::OperationState state(operation->getLoc(), kernel::TransposeOp::getOperationName());
+            state.addOperands(weight);
+            state.addTypes(mlir::RankedTensorType::get(
+                {type.getDimSize(1), type.getDimSize(0)}, type.getElementType()));
+            state.addAttribute("permutation", rewriter.getDenseI64ArrayAttr({1, 0}));
+            return rewriter.create(state)->getResult(0);
+        };
         const auto create_ffn_graph = [&](mlir::Location location,
                                           mlir::Value input,
                                           mlir::Value gate_weight,
@@ -1041,45 +1062,44 @@ public:
             if (!convert->getBlock()) continue;
             if (auto match = match_w8a16_ffn(convert)) {
                 auto input_type = llvm::cast<mlir::RankedTensorType>(match->input.getType());
-                auto gate_type = llvm::cast<mlir::RankedTensorType>(match->gate_weight.getType());
-                auto down_type = llvm::cast<mlir::RankedTensorType>(match->down_weight.getType());
                 auto result_type = llvm::cast<mlir::RankedTensorType>(convert->getResult(0).getType());
                 rewriter.setInsertionPoint(convert);
+                auto gate = ffn_weight(match->gate_dot, match->gate_weight);
+                auto up = ffn_weight(match->up_dot, match->up_weight);
+                auto down = ffn_weight(match->down_dot, match->down_weight);
+                if (!gate || !up || !down) {
+                    signalPassFailure();
+                    return;
+                }
                 auto lowered = create_ffn_graph(convert->getLoc(),
-                    match->input, match->gate_weight, match->up_weight,
-                    match->down_weight, match->gate_dot->getResult(0).getType(),
+                    match->input, gate, up, down, match->gate_dot->getResult(0).getType(),
                     result_type, input_type.getDimSize(0), input_type.getDimSize(1),
-                    gate_type.getDimSize(1), down_type.getDimSize(1),
+                    llvm::cast<mlir::RankedTensorType>(gate.getType()).getDimSize(1), result_type.getDimSize(1),
                     match->gate_scale, match->up_scale, match->down_scale);
                 rewriter.replaceOp(convert, lowered.getResult());
-                for (mlir::Operation* op : {match->down_dot, match->swiglu_mul,
-                         match->gated_mul, match->logistic, match->gate_dot, match->up_dot})
-                    rewriter.eraseOp(op);
-                llvm::SmallVector<mlir::Operation*> dead_converts;
-                getOperation().walk([&](mlir::Operation* op) {
-                    if (named(op, "stablehlo.convert") && op->use_empty()) dead_converts.push_back(op);
-                });
-                for (mlir::Operation* op : llvm::reverse(dead_converts)) rewriter.eraseOp(op);
+                // The dead StableHLO sweep below runs after the convert walk.
+                // Other conversions in the matched graph may still be in that
+                // worklist, or feed another live use of a projection.
                 continue;
             }
             if (auto match = match_ffn(convert)) {
                 auto input_type = llvm::cast<mlir::RankedTensorType>(
                     match->swiglu.gate_dot->getOperand(0).getType());
-                auto gate_type = llvm::cast<mlir::RankedTensorType>(
-                    match->swiglu.gate_dot->getOperand(1).getType());
-                auto down_type = llvm::cast<mlir::RankedTensorType>(
-                    match->down_dot->getOperand(1).getType());
                 auto result_type = llvm::cast<mlir::RankedTensorType>(
                     match->final_convert->getResult(0).getType());
                 rewriter.setInsertionPoint(match->final_convert);
+                auto gate = ffn_weight(match->swiglu.gate_dot, match->swiglu.gate_dot->getOperand(1));
+                auto up = ffn_weight(match->swiglu.up_dot, match->swiglu.up_dot->getOperand(1));
+                auto down = ffn_weight(match->down_dot, match->down_dot->getOperand(1));
+                if (!gate || !up || !down) {
+                    signalPassFailure();
+                    return;
+                }
                 auto lowered = create_ffn_graph(match->final_convert->getLoc(),
-                    match->swiglu.gate_dot->getOperand(0),
-                    match->swiglu.gate_dot->getOperand(1),
-                    match->swiglu.up_dot->getOperand(1),
-                    match->down_dot->getOperand(1),
+                    match->swiglu.gate_dot->getOperand(0), gate, up, down,
                     match->swiglu.gate_dot->getResult(0).getType(), result_type,
                     input_type.getDimSize(0), input_type.getDimSize(1),
-                    gate_type.getDimSize(1), down_type.getDimSize(1),
+                    llvm::cast<mlir::RankedTensorType>(gate.getType()).getDimSize(1), result_type.getDimSize(1),
                     1.0f, 1.0f, 1.0f);
                 rewriter.replaceOp(match->final_convert, lowered.getResult());
                 rewriter.eraseOp(match->down_dot);
@@ -1138,7 +1158,7 @@ public:
 
         llvm::SmallVector<mlir::Operation*> dot_generals;
         getOperation().walk([&](mlir::Operation* operation) {
-            if (operation->getName().getStringRef() == "stablehlo.dot_general") {
+            if (llvm::isa<hlo::DotGeneralOp, hlo::DotOp>(operation)) {
                 dot_generals.push_back(operation);
             }
         });
@@ -1152,33 +1172,64 @@ public:
             const auto lhs = llvm::dyn_cast<mlir::RankedTensorType>(dot_general->getOperand(0).getType());
             const auto rhs = llvm::dyn_cast<mlir::RankedTensorType>(dot_general->getOperand(1).getType());
             const auto result = llvm::dyn_cast<mlir::RankedTensorType>(dot_general->getResult(0).getType());
+            // For Linear, the RHS contracts dimension 1. Preserve that
+            // orientation even for square weights where shapes alone match.
+            bool transposeRhs = false;
+            if (auto dot = llvm::dyn_cast<hlo::DotGeneralOp>(dot_general)) {
+                const auto dims = dot.getDotDimensionNumbers();
+                if (!dims.getLhsBatchingDimensions().empty() || !dims.getRhsBatchingDimensions().empty() ||
+                    dims.getLhsContractingDimensions() != llvm::ArrayRef<int64_t>{1} ||
+                    dims.getRhsContractingDimensions().size() != 1 || dot->getAttr("algorithm")) {
+                    dot->emitError("unsupported matrix contraction or dot algorithm");
+                    signalPassFailure();
+                    return;
+                }
+                transposeRhs = dims.getRhsContractingDimensions().front() == 1;
+            }
             if (!lhs || !rhs || !result || lhs.getRank() != 2 || rhs.getRank() != 2 || result.getRank() != 2
-                || lhs.getShape()[1] != rhs.getShape()[0] || lhs.getShape()[0] != result.getShape()[0]
-                || rhs.getShape()[1] != result.getShape()[1]) {
+                || lhs.getDimSize(1) != rhs.getDimSize(transposeRhs ? 1 : 0)
+                || lhs.getDimSize(0) != result.getDimSize(0)
+                || rhs.getDimSize(transposeRhs ? 0 : 1) != result.getDimSize(1)) {
                 dot_general->emitError("only well-formed rank-2 matrix multiplication is supported");
                 signalPassFailure();
                 return;
             }
 
             mlir::Value loweredRhs = dot_general->getOperand(1);
+            if (auto transpose = loweredRhs.getDefiningOp<hlo::TransposeOp>()) {
+                auto permutation = transpose->getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
+                if (permutation && permutation.asArrayRef() == llvm::ArrayRef<int64_t>{1, 0}) {
+                    loweredRhs = transpose->getOperand(0);
+                    transposeRhs = !transposeRhs;
+                }
+            }
             float rhsScale = 1.0f;
-            if (const auto scaledWeight =
-                    match_scaled_weight(dot_general->getOperand(1))) {
+            if (const auto scaledWeight = match_scaled_weight(loweredRhs)) {
                 const auto storageType =
                     llvm::dyn_cast<mlir::RankedTensorType>(
                         scaledWeight->storage.getType());
                 if (storageType
                     && storageType.getElementType().isInteger(8)
                     && is_lpu_16bit_float(lhs.getElementType())
-                    && is_lpu_16bit_float(result.getElementType())) {
+                    && (is_lpu_16bit_float(result.getElementType()) ||
+                        (lhs.getElementType().isBF16() && result.getElementType().isF32()))) {
                     loweredRhs = scaledWeight->storage;
                     rhsScale = scaledWeight->scale;
                 }
             }
             rewriter.setInsertionPoint(dot_general);
+            if (transposeRhs) {
+                mlir::OperationState state(dot_general->getLoc(), kernel::TransposeOp::getOperationName());
+                state.addOperands(loweredRhs);
+                state.addTypes(mlir::RankedTensorType::get(
+                    {lhs.getDimSize(1), result.getDimSize(1)},
+                    llvm::cast<mlir::RankedTensorType>(loweredRhs.getType()).getElementType()));
+                state.addAttribute("permutation", rewriter.getDenseI64ArrayAttr({1, 0}));
+                loweredRhs = rewriter.create(state)->getResult(0);
+            }
             const auto lowered = rewriter.create<kernel::MatmulOp>(dot_general->getLoc(),
                 dot_general->getOperand(0), loweredRhs, result,
-                lhs.getShape()[0], rhs.getShape()[1], lhs.getShape()[1]);
+                lhs.getShape()[0], result.getShape()[1], lhs.getShape()[1]);
             lowered->setAttr(
                 "rhs_scale", rewriter.getF32FloatAttr(rhsScale));
             rewriter.replaceOp(dot_general, lowered->getResult(0));

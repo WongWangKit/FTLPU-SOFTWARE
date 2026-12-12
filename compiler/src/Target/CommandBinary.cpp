@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
 #include "ftlpu/compiler/Target/command_binary.hpp"
@@ -607,9 +608,12 @@ StreamReleaseSummary stream_release_cycles(
             const auto ins=isa::decode_mxm_instruction(bits);
             if(kind==QueueKind::MxmLoad) {
                 const bool direct = ins.weight_input_mode == MxmWeightInputMode::Direct16;
-                const auto width = ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0 ? 1
-                    : direct ? target.throughput().mxm_load_streams_per_cycle
-                             : target.throughput().mxm_int8_load_streams_per_cycle;
+                auto width = direct ? target.throughput().mxm_load_streams_per_cycle
+                                    : target.throughput().mxm_int8_load_streams_per_cycle;
+#if !__has_include("ftlpu/core/port_config.hpp")
+                if (ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0)
+                    width = 1;
+#endif
                 markRange(ins.weight_stream_base,width,end);
             } else {
                 if(ins.opcode==MxmControlOpcode::Compute || ins.opcode==MxmControlOpcode::IS)
@@ -912,13 +916,7 @@ void collect_mxm(command::MxmOp op, QueueMap& queues)
     const auto destination = op.getAccumulatorDestination() == "stream"
         ? MxmAccumulatorDestination::Stream : MxmAccumulatorDestination::Sram;
     const auto weightMode = op.getWeightInputMode().value_or("direct16");
-    const auto inputMode = weightMode == "packed_fp4_ue8m0" ? MxmWeightInputMode::PackedFp4Ue8m0
-        : weightMode == "fp8_dequant_bf16"
-        ? MxmWeightInputMode::Fp8DequantBf16
-        : op.getWeightInputMode().value_or("direct16")
-            == "int8_dequant_bf16"
-        ? MxmWeightInputMode::Int8DequantBf16
-        : MxmWeightInputMode::Direct16;
+    const auto inputMode = mxm_weight_input_mode(weightMode);
     const auto kind = is_load ? QueueKind::MxmLoad : QueueKind::MxmCompute;
     const int64_t waveCount = op.getWaveCount().value_or(1);
     const int64_t waveInterval = op.getWaveInterval().value_or(1);

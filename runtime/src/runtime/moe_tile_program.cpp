@@ -4,6 +4,13 @@
 #include "ftlpu/software/runtime/routing_program.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+#include "ftlpu/software/runtime/native_projection.hpp"
+#include "ftlpu/software/runtime/stream_timing.hpp"
+#include "nmx2_panel.hpp"
+#include "native_swiglu.hpp"
+#endif
+
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
@@ -78,17 +85,32 @@ struct TileEmitter {
     for (unsigned expert = 0; expert < E; ++expert)
       for (unsigned index = 0; index < kMoeTileSegments; ++index) {
         const auto address = 0x200000ull + segments.size() * 0x1000ull;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        if (index < 6)
+          segments.push_back({address, kMoeTileWidth, unsigned(index >= 4), index, 1, 64, 30});
+        else
+          segments.push_back({address, 1, 1, index + 4, 1, 64, 30});
+#else
         if (index < 16)
           segments.push_back({address, 12, 0, index, 1, 64, 30});
         else
           segments.push_back({address, 1, 1, index - 12, 1, 64, 30});
+#endif
       }
     build(config);
   }
 
   void build(const MoeTileConfig &config) {
     const bool use_vxm_topk = config.vxm_topk;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (config.gate_direct || config.gate_weight_reuse || config.retime_gate_reuse)
+      throw std::invalid_argument("legacy Gate reuse profiles cannot be issued on NMX2");
+    build_router(config.normalize_selected_logits);
+    const auto router_ready = static_cast<unsigned>(program.max_cycle);
+#else
     if (use_vxm_topk) build_router(config.normalize_selected_logits);
+    constexpr unsigned router_ready = 200;
+#endif
     rt::RoutingProgramBuilder builder(program);
     RouteSelectDescriptor select;
     select.tokens = T;
@@ -100,7 +122,7 @@ struct TileEmitter {
       schedule.bundle_interval = 4;
       for (unsigned stream = 0; stream < schedule.streams; ++stream)
         schedule.score_planes[stream] = {1, 16 + stream, 1, 800};
-      schedule = builder.pack_vxm_scores(select, schedule, 200);
+      schedule = builder.pack_vxm_scores(select, schedule, router_ready);
       builder.select_vxm(select, schedule, 1);
     } else {
       builder.select(select, 1);
@@ -124,6 +146,9 @@ struct TileEmitter {
     builder.weight_table(1, entries, segments);
     ExpertMacroTemplateDescriptor descriptor;
     descriptor.output = expert_output;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    build_native_expert(descriptor);
+#else
     if (config.normalize_selected_logits || config.shared_sigmoid_gate)
       descriptor.vxm_output_east_mask = 1u << 3;
     // A hit omits the initial Gate weight reads and IW. The first remaining
@@ -415,19 +440,141 @@ struct TileEmitter {
         descriptor.queues.push_back(std::move(spec));
         program.queues.push_back(std::move(q));
       }
+#endif
     builder.expert_template(descriptor);
     builder.combine({1, expert_output, output}, 4);
     builder.completion_event(77, {4});
     builder.wait_for(rt::QueueKind::Mem,
                      static_cast<std::uint16_t>(memq(1, 30, 0)), 77);
     if (!use_vxm_topk) {
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
       build_router(config.normalize_selected_logits);
+#endif
       for (auto &q : program.queues)
         if (q.kind == rt::QueueKind::Routing)
-          q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(200)});
+          q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(router_ready)});
     }
     program.max_cycle = std::max<std::size_t>(program.max_cycle, 600);
   }
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  void build_native_expert(ExpertMacroTemplateDescriptor &descriptor) {
+    // All queues here are restarted by the RCU. Global router instructions
+    // must never occupy these MEM queues.
+    const auto mem = [&](unsigned side, unsigned slice, unsigned bank,
+                         MemInstruction ins, unsigned cycle, unsigned count,
+                         unsigned interval, unsigned stride, bool dynamic = false,
+                         std::optional<MacroTaskParameter> base = {}) {
+      const auto index = memq(side, slice, bank);
+      auto spec = std::ranges::find_if(descriptor.queues,
+          [&](const auto &q) { return q.kind == 0 && q.index == index; });
+      auto q = std::ranges::find_if(program.queues,
+          [&](const auto &q) { return q.kind == QueueKind::Mem && q.index == index; });
+      if (spec == descriptor.queues.end()) {
+        check(q == program.queues.end(), "expert MEM queue conflicts with router");
+        descriptor.queues.push_back({0, index, {}, 64});
+        spec = std::prev(descriptor.queues.end());
+        program.queues.push_back({QueueKind::Mem, static_cast<std::uint16_t>(index), {}});
+        q = std::prev(program.queues.end());
+        q->requires_raw_macro = true;
+      }
+      const auto record = static_cast<unsigned>(q->commands.size());
+      IcuMacroSchedule schedule;
+      schedule.start_cycle = cycle;
+      schedule.inner_count = count;
+      schedule.inner_interval = interval;
+      schedule.inner_stride = stride;
+      schedule.induction_target = IcuInductionTarget::MemAddress;
+      q->commands.push_back(macro(ins, schedule));
+      if (dynamic)
+        spec->bindings.push_back({record, MacroBindingTarget::InnerCount, MacroTaskParameter::Rows});
+      if (base)
+        spec->bindings.push_back({record, MacroBindingTarget::Operand, *base, 1, 0, true});
+    };
+    using Param = MacroTaskParameter;
+    constexpr unsigned interval = 32;
+    MxmProgram east, west;
+    west.unit = hw::kMxmsPerHemisphere;
+    const auto projection = [&](unsigned side, unsigned weight, unsigned activation,
+                                unsigned result, unsigned load, bool down) {
+      const auto panel = nmx2::append_panel(side ? west : east, load, 1, interval,
+          rtl::WeightFormat::Bf16Direct, rtl::BackendOperation::DirectOut, true, true);
+      for (unsigned b = 0; b < 2; ++b) {
+        const auto stream = b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
+        mem(side, weight + b, 1, MemInstruction::Read(0, StreamId::East(stream)).with_delay3(),
+            load - nmx2::distance + (weight + b) / hw::kMemSlicesPerGroup,
+            kMoeTileWidth, 1, 1, false, Param::WeightBase);
+        mem(side, activation + b, 0,
+            MemInstruction::Read(down ? 220 : 0, StreamId::East(8 + b)).with_delay3(),
+            panel.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
+            kMoeTileRows, interval, 1, true, down ? std::nullopt : std::optional{Param::InputBase});
+        mem(side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
+            panel.backend + nmx2::result_latency + nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
+            kMoeTileRows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt);
+      }
+    };
+    projection(0, 0, 50, 40, 64, false);
+    projection(0, 2, 50, 42, 240, false);
+
+    // BF16 Gate and Up enter an eight-stage FP32 chain. Keep both halves
+    // until a second, two-stage chain rounds the product once to BF16.
+    const auto swiglu = nvx1::swiglu(true);
+    const auto narrow = nvx1::narrow_bf16();
+    descriptor.vxm_output_east_mask = 1u << 3;
+    VxmProgram vxm;
+    const auto layout = make_configured_stream_layout();
+    const auto read_at = [&](unsigned slice, unsigned arrival) {
+      return arrival - stream_timing::issue_distance(
+          layout.mem_ports.output_column(slice, StreamDirection::West), layout.vxm_input.column);
+    };
+    const auto write_at = [&](unsigned slice, unsigned ready) {
+      return ready + stream_timing::issue_distance(
+          layout.vxm_output.column, layout.mem_ports.input_column(slice, StreamDirection::East));
+    };
+    // Resident repeats reduce into one final result. Issue one independent
+    // command per scratch row. Only valid rows are projected and committed.
+    using nvx1::arrival;
+    using nvx1::slot;
+    for (unsigned row = 0; row < kMoeTileRows; ++row) {
+      const unsigned start = 400 + row * 2 * slot;
+      const unsigned a = start + arrival, c = a + slot;
+      vxm.runs.push_back({start, swiglu, false});
+      vxm.runs.push_back({start + slot, narrow, false});
+      for (unsigned b = 0; b < 4; ++b) {
+        mem(0, 40 + b, 0, MemInstruction::Read(200 + row, StreamId::West(b)),
+            read_at(40 + b, a), 1, 1, 0);
+        mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+            read_at(10 + b, a + 1), 1, 1, 0, false, Param::WeightBase);
+        mem(0, 36 + b, 0, MemInstruction::Write(210 + row, StreamId::East(6 + b % 2)),
+            write_at(36 + b, a + nvx1::swiglu_latency(true) + b / 2), 1, 1, 0);
+        mem(0, 36 + b, 0, MemInstruction::Read(210 + row, StreamId::West(b % 2)),
+            read_at(36 + b, c + b / 2), 1, 1, 0);
+      }
+      for (unsigned b = 0; b < 2; ++b) {
+        mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+            read_at(10 + b, c + 1), 2, 1, 0, false, Param::WeightBase);
+        mem(1, 48 + b, 0, MemInstruction::Write(220 + row, StreamId::East(b)),
+            write_at(48 + b, c + nvx1::cast_latency), 1, 1, 0);
+      }
+    }
+    projection(1, 4, 48, 0, 400 + kMoeTileRows * 2 * slot + 16, true);
+    descriptor.mxm_programs = {std::move(east), std::move(west)};
+    descriptor.vxm_program = std::move(vxm);
+  }
+  void build_router(bool bf16_logits) {
+    NativeProjection spec{T, kMoeTileWidth, E};
+    spec.activation = {50, 0, 300};
+    spec.weight = {0, 1, 128};
+    // BF16 logits occupy the upper bytes of zero-initialized FP32 planes.
+    spec.result = {bf16_logits ? 42u : 40u, 0, 500};
+    spec.bf16_output = bf16_logits;
+    // The native projection implementation is linked only for LPU32.
+    if constexpr (hw::kTileRows == 4 && hw::kLanesPerTile == 8 &&
+                  hw::kMemBytesPerLane == 1 && hw::kMemSliceColumns >= 52)
+      program = build_native_projection(spec, false);
+    else
+      throw std::invalid_argument("native MoE requires LPU32");
+  }
+#else
   void build_router(bool bf16_logits) {
     // A separate physical West MXM computes router logits once, before SELECT.
     // Its queues are not owned by the dynamically restarted expert template.
@@ -492,6 +639,7 @@ struct TileEmitter {
              rows(arrival, T, 1, IcuInductionTarget::MemAddress));
     }
   }
+#endif
 };
 
 BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,

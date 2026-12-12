@@ -230,6 +230,16 @@ bool is_mxm_queue(QueueKind kind)
            kind == QueueKind::MxmDequant;
 }
 
+void validate_compute_queue_format(const QueueProgram& queue)
+{
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (queue.commands.empty() && !queue.packed_macro_imem) return;
+    if (is_mxm_queue(queue.kind) || queue.kind == QueueKind::Vxm)
+        throw std::invalid_argument("legacy " + queue_name(queue.kind, queue.index) +
+            " requires lowering to " + (queue.kind == QueueKind::Vxm ? "NVX1" : "NMX2"));
+#endif
+}
+
 IcuLocation queue_location(QueueKind kind, std::size_t queueIndex)
 {
     switch (kind) {
@@ -500,7 +510,7 @@ IcuControlInstruction decode_icu_control_raw_word(
     if (!is_icu_control_raw_word_command(command))
         throw std::logic_error(
             "queue command is not a physical ICU control word");
-    isa::EncodedMemIcuWord word {{
+    InstructionControlUnit::MemIcu::Entry word {{
         command.words[0], command.words[1], command.words[2]}};
     return InstructionControlUnit::MemIcu::decode_control_raw_word(word);
 }
@@ -1013,10 +1023,24 @@ void IcuProgram::emit_vxm(std::size_t cycle, std::size_t alu,
     emit_vxm(cycle, alu, VxmChainDepth::Eight, std::move(instruction));
 }
 
+static bool transpose_opcode(SxmOpcode op) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (op == SxmOpcode::LocalTransposeToStream) return true;
+#endif
+    return op == SxmOpcode::Transpose;
+}
+
+static bool permute_opcode(SxmOpcode op) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (op == SxmOpcode::VectorRotate) return true;
+#endif
+    return op == SxmOpcode::Permute;
+}
+
 void IcuProgram::emit_sxm_transpose(std::size_t cycle, Hemisphere hemisphere,
                                     SxmInstruction instruction)
 {
-    if (instruction.opcode != SxmOpcode::Transpose)
+    if (!transpose_opcode(instruction.opcode))
         throw std::invalid_argument(
             "SXM transpose queue only accepts Transpose instructions");
     sxm_transpose_[hemisphere_index(hemisphere)].push_back(
@@ -1027,7 +1051,7 @@ void IcuProgram::emit_sxm_transpose(std::size_t cycle, Hemisphere hemisphere,
 void IcuProgram::emit_sxm_permute(std::size_t cycle, Hemisphere hemisphere,
                                   SxmInstruction instruction)
 {
-    if (instruction.opcode != SxmOpcode::Permute)
+    if (!permute_opcode(instruction.opcode))
         throw std::invalid_argument(
             "SXM permute queue only accepts Permute instructions");
     sxm_permute_[hemisphere_index(hemisphere)].push_back(
@@ -1273,10 +1297,13 @@ std::vector<ProgramQueueImage> prepare_program_images(
     return result;
 }
 std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& program,std::uint64_t source_base,bool include_imem) {
+    if (!include_imem)
+        for (const auto& queue : program.queues) validate_compute_queue_format(queue);
     auto result=include_imem?prepare_program_images(program.queues,source_base,program.hardware.mxms_per_hemisphere):std::vector<ProgramQueueImage>{};
     if(!result.empty()) {const auto& last=result.back().descriptor;source_base=last.source_address+last.vector_count()*hw::kPhysicalVectorBytes;}
     auto encoded=std::make_unique<InstructionControlUnit>();
     if(include_imem) load_transport_queue_programs_into_icu(program.transport_queues,*encoded);
+    validate_native_compute_images(program);
     if(include_imem) for(const auto& queue:program.transport_queues) {
         ProgramImage image{0,IcuMacroQueueKind::Mem,queue.index,0,ftlpu::IcuQueueMode::Native};
         image.storage=ProgramStorage::TransportImem;
@@ -1308,6 +1335,20 @@ std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& progr
         for(const auto& b:program.barriers) {append_u32(bytes,b.stop_cycle);append_u32(bytes,b.event_id);}
         append_program_image(result,image,std::move(bytes),source_base);
     }
+    // ProgramLoader orders native compute images after routing and control RAMs.
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    for (const auto& native : program.native_compute_images) {
+        const bool mxm = native.kind == NativeComputeImage::Kind::Mxm;
+        ProgramImage image{};
+        image.storage = mxm ? ProgramStorage::NativeMxm : ProgramStorage::NativeVxm;
+        image.mode = mxm ? ftlpu::IcuQueueMode::Macro : ftlpu::IcuQueueMode::Native;
+        image.queue_index = native.unit;
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(4 * native.words.size());
+        for (auto word : native.words) append_u32(bytes, word);
+        append_program_image(result, image, std::move(bytes), source_base);
+    }
+#endif
     if(program.queue_control_protocol || program.common_barrier_protocol) {
         ProgramImage image;image.generation=1;image.storage=program.queue_control_protocol?ProgramStorage::QueueEvents:ProgramStorage::BarrierEvents;
         std::vector<std::uint8_t> bytes;
@@ -1330,6 +1371,7 @@ std::size_t load_queue_programs_into_icu(
     std::size_t logical_mxms_per_hemisphere, const BinaryProgram* control_program, bool prime_frontends)
 {
     for (const auto& source_queue : queues) {
+        validate_compute_queue_format(source_queue);
         // Independent Macro QueueMode: runtime writes the physical 96/128-bit
         // image and CModel alone decodes it into active contexts/calendar.
         // Packed .ftlpu images are reused bit-for-bit unless relocation has
@@ -1594,7 +1636,7 @@ std::size_t load_queue_programs_into_icu(
                 break;
             case QueueKind::SxmTranspose: {
                 const auto instruction = decode_sxm_command(command);
-                if (instruction.opcode != SxmOpcode::Transpose)
+                if (!transpose_opcode(instruction.opcode))
                     throw std::logic_error("SXM transpose queue received a "
                                            "non-transpose instruction");
                 icu.enqueue_sxm_transpose(static_cast<Hemisphere>(queue_index),
@@ -1603,7 +1645,7 @@ std::size_t load_queue_programs_into_icu(
             }
             case QueueKind::SxmPermute: {
                 const auto instruction = decode_sxm_command(command);
-                if (instruction.opcode != SxmOpcode::Permute)
+                if (!permute_opcode(instruction.opcode))
                     throw std::logic_error(
                         "SXM permute queue received a non-permute instruction");
                 icu.enqueue_sxm_permute(static_cast<Hemisphere>(queue_index),
@@ -1673,7 +1715,7 @@ std::size_t load_queue_programs_into_icu(
         }
         for(const auto& q:control_program->transport_queues)icu.mem_transport_iq(q.index).launch();
     }
-    return prime_frontends ? icu.prime_raw_macro_frontends() : 0;
+    return prime_frontends ? prime_program_frontends(icu) : 0;
 }
 
 void IcuProgram::check_mem_column(std::size_t column) const

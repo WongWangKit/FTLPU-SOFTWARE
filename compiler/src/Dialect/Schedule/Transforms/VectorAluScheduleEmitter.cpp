@@ -1,6 +1,6 @@
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/vector_capture.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
 #include "ftlpu/compiler/Analysis/planar_graph_scratch.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/Analysis/physical_memory_allocator.hpp"
@@ -490,7 +490,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                         {stream,stream+1},{36,37},map,"wide_matrix",-1,-1,-1,tokens,pitch);
                     for(int64_t byte=0;byte<2;++byte) {
                         const auto slice=outStorage.slice+byte;
-                        const int64_t at=capture+ftlpu::sxm_fifo::output_offset+*target.transport_latency(
+                        const int64_t at=capture+ftlpu::software::sxm_timing::wide_tile::output_offset+*target.transport_latency(
                             target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,
                             target::StreamDirection::West,slice);
                         direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
@@ -864,7 +864,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             llvm::SmallVector<int64_t> identity;
             for(int64_t lane=0;lane<tile;++lane)identity.push_back(lane);
             const int64_t resultStream=target.streams().streams_per_direction+4;
-            const int64_t fifoLatency=ftlpu::sxm_fifo::first_output_cycle(tile,target.throughput().tile_rows);
+            const int64_t fifoLatency=ftlpu::software::sxm_timing::wide_tile::first_output_cycle(tile,target.throughput().tile_rows);
             int64_t end=capture;
             for(int64_t side=0;side<2;++side) {
                 const int64_t inputStream=(1-side)*8+6;

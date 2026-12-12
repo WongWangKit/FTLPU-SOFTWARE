@@ -2,6 +2,9 @@
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+#include "moe_native_weights.hpp"
+#endif
 #include <algorithm>
 #include <bit>
 #include <filesystem>
@@ -41,6 +44,13 @@ const RoutingDescriptor &find(const rt::BinaryProgram &program, RoutingOpcode op
 
 void stage_router(C2cDmaSystem &system, const std::vector<std::uint16_t> &router,
                   const std::vector<std::uint16_t> &shared_gate) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  rt::stage_native_router(system, [&](unsigned output, unsigned input) -> std::uint16_t {
+    const auto experts = router.size() / width;
+    if (output < experts) return router[output * width + input];
+    return output == experts ? shared_gate[input] : 0;
+  });
+#else
   auto &mem = system.chip().mem_array(Hemisphere::West);
   const auto experts = router.size() / width;
   for (unsigned output = 0; output < width; ++output)
@@ -56,6 +66,7 @@ void stage_router(C2cDmaSystem &system, const std::vector<std::uint16_t> &router
                           128 + output / 8, input, std::uint8_t(bits >> (8 * p)));
       }
     }
+#endif
 }
 
 void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &table,
@@ -75,6 +86,13 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
                               : routed_down.data() + expert * width * width;
     for (unsigned index = 0; index < count; ++index) {
       const auto segment = expert_weight_segment(table, base + index);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+      rt::stage_native_expert_segment(system, segment, index,
+          [&](unsigned projection, unsigned output, unsigned input) {
+            return projection < 2 ? gate_up[(projection * width + output) * width + input]
+                                  : down[output * width + input];
+          });
+#else
       if (segment.vector_count != (index < 16 ? 12u : 1u))
         throw std::invalid_argument("unexpected BF16 tile weight segment size");
       for (unsigned row = 0; row < segment.vector_count; ++row) {
@@ -91,6 +109,7 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
         system.ddr4().initialize_vector(
             segment.ddr_address + row * hw::kPhysicalVectorBytes, vector);
       }
+#endif
     }
   }
 }
@@ -182,7 +201,11 @@ int main(int argc, char **argv) try {
     if (trace.empty() || trace.back().finish_cycle <= last_finish)
       return;
     last_finish = trace.back().finish_cycle;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    const auto &mem = chip.mem_array(Hemisphere::West);
+#else
     const auto &mem = chip.mem_array(Hemisphere::East);
+#endif
     for (unsigned row = 0; row < trace.back().task.valid_rows; ++row)
       for (unsigned column = 0; column < width; ++column)
         for (unsigned byte = 0; byte < 2; ++byte)

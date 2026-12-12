@@ -43,6 +43,10 @@ const char* mem_opcode_name(MemOpcode opcode)
     case MemOpcode::Write: return "Write";
     case MemOpcode::Gather: return "Gather";
     case MemOpcode::Scatter: return "Scatter";
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    case MemOpcode::DiagonalRead: return "DiagonalRead";
+    case MemOpcode::DiagonalWrite: return "DiagonalWrite";
+#endif
     }
     return "Unknown";
 }
@@ -65,7 +69,10 @@ MemInstruction decode_mem_instruction_for_target(
     const auto address_mask = static_cast<std::uint64_t>(sram_depth_rows - 1);
     const auto address = static_cast<std::size_t>((word >> 15) & address_mask);
     const bool preserve_stream = ((word >> 31) & 0x1) != 0;
-    const auto used_mask = 0x80007fffull | (address_mask << 15);
+    auto used_mask = 0x80007fffull | (address_mask << 15);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    used_mask |= 1ull << 30;
+#endif
     if ((word & ~used_mask) != 0)
         throw std::logic_error(
             "encoded MEM instruction exceeds target SRAM address width");
@@ -80,6 +87,10 @@ MemInstruction decode_mem_instruction_for_target(
             : MemInstruction::Write(address, stream);
     case MemOpcode::Gather: return MemInstruction::Gather(stream, map_stream);
     case MemOpcode::Scatter: return MemInstruction::Scatter(stream, map_stream);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    case MemOpcode::DiagonalRead: return MemInstruction::DiagonalRead(address, StreamId::from_packed(stream));
+    case MemOpcode::DiagonalWrite: return MemInstruction::DiagonalWrite(address, StreamId::from_packed(stream));
+#endif
     }
     throw std::logic_error("unknown encoded MEM opcode");
 }
@@ -108,6 +119,9 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
             | (static_cast<isa::EncodedMemInstruction>(command.words[1]) << 32);
         auto instruction = decode_mem_instruction_for_target(
             encoded, sram_depth_rows);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        instruction.delay3 = ((encoded >> 30) & 1u) != 0;
+#endif
         const auto address =
             static_cast<std::int64_t>(instruction.address) + address_delta;
         if (address < 0)
@@ -116,8 +130,12 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
         std::ostringstream detail;
         detail << "slice=" << slice << " bank=" << bank
                << " operation="
-               << (instruction.opcode == MemOpcode::Read ? "read" : "write")
+               << ((instruction.opcode == MemOpcode::Read || instruction.opcode == MemOpcode::Gather ||
+                    instruction.opcode == MemOpcode::DiagonalRead) ? "read" : "write")
                << " addr=" << address << " stream=" << stream_name(instruction.stream);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        if (instruction.delay3) detail << " delay3=1";
+#endif
         const char* opcodeName = instruction.preserve_stream
             ? "WriteTap"
             : mem_opcode_name(instruction.opcode);
@@ -215,11 +233,13 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
         const auto side =
             queue.index < perHemisphere ? "E" : "W";
         std::ostringstream detail;
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
         if (instruction.loads_scale())
             detail << "load_scale stream=" << instruction.scale_bf16-MxmDequantInstruction::kLoadScaleBase;
         else if (instruction.scale_bf16 == MxmDequantInstruction::kUseScale)
             detail << "scale_source=register";
         else
+#endif
             detail << "scale=" << instruction.scale();
         return {std::string("MXM.") + side
                 + std::to_string(queue.index % perHemisphere)

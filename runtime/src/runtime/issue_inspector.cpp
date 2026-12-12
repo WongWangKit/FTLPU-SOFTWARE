@@ -30,6 +30,16 @@ std::uint64_t words64(const QueueCommand& command)
         | (static_cast<std::uint64_t>(command.words[1]) << 32);
 }
 
+template <typename Instruction>
+Instruction apply_induction(Instruction instruction, IcuInductionTarget target, std::int64_t delta)
+{
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    return detail::apply_icu_repeat_2d_stride(instruction, target, delta);
+#else
+    return detail::apply_macro_induction(instruction, target, delta);
+#endif
+}
+
 QueueCommand canonical_instruction(QueueCommand command,
     IcuInductionTarget target = IcuInductionTarget::None,
     std::int64_t delta = 0)
@@ -40,7 +50,7 @@ QueueCommand canonical_instruction(QueueCommand command,
     switch (command.instruction_kind) {
     case InstructionKind::Mem: {
         auto instruction = isa::decode_mem_instruction(words64(command));
-        instruction = detail::apply_macro_induction(
+        instruction = apply_induction(
             instruction, target, delta);
         const auto encoded = isa::encode_mem_instruction(instruction);
         command.word_count = 2;
@@ -51,7 +61,7 @@ QueueCommand canonical_instruction(QueueCommand command,
     }
     case InstructionKind::Mxm: {
         auto instruction = isa::decode_mxm_instruction(words64(command));
-        instruction = detail::apply_macro_induction(
+        instruction = apply_induction(
             instruction, target, delta);
         const auto encoded = isa::encode_mxm_instruction(instruction);
         command.word_count = 2;

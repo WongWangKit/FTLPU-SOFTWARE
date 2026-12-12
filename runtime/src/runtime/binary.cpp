@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <span>
+#include <set>
 #include <stdexcept>
 #include <streambuf>
 #include <type_traits>
@@ -548,6 +549,8 @@ void write_binding(std::ostream& os, const BinaryBinding& binding)
     write_scalar<std::uint16_t>(
         os, static_cast<std::uint16_t>(binding.initializer));
     write_scalar<std::uint16_t>(os, binding.bank);
+    if (binding.initializer == BindingInitializer::F32Splat)
+        write_scalar<float>(os, binding.scalar_f32);
     write_scalar<float>(os, binding.rope_theta);
     write_scalar<std::uint32_t>(os, binding.rope_head_dim);
     write_scalar<std::uint32_t>(os, binding.rope_rotary_dim);
@@ -631,6 +634,8 @@ BinaryBinding read_binding(std::istream& is, std::uint32_t version, bool child =
                 read_scalar<std::uint16_t>(is));
             const auto bank_or_reserved = read_scalar<std::uint16_t>(is);
             binding.bank = version >= 17 ? bank_or_reserved : 0;
+            if (binding.initializer == BindingInitializer::F32Splat)
+                binding.scalar_f32 = read_scalar<float>(is);
             binding.rope_theta = read_scalar<float>(is);
             binding.rope_head_dim = read_scalar<std::uint32_t>(is);
             if (version >= 33) {
@@ -1255,6 +1260,8 @@ BinaryBinding read_binding(ByteReader& reader, std::uint32_t version, bool child
                 reader.read<std::uint16_t>());
             const auto bank_or_reserved = reader.read<std::uint16_t>();
             binding.bank = version >= 17 ? bank_or_reserved : 0;
+            if (binding.initializer == BindingInitializer::F32Splat)
+                binding.scalar_f32 = reader.read<float>();
             binding.rope_theta = reader.read<float>();
             binding.rope_head_dim = reader.read<std::uint32_t>();
             if (version >= 33) {
@@ -1462,6 +1469,26 @@ template<class Reader> void read_routing_section(Reader& reader,BinaryProgram& p
     for(const auto& d:program.routing_descriptors)RoutingControlUnit::validate_descriptor(d,program.hardware.sram_depth_rows);
 }
 
+template<class Reader>
+void read_native_images(Reader& reader, BinaryProgram& program) {
+    const auto count = read_le<std::uint32_t>(reader);
+    if (count > InstructionControlUnit::kMxmQueues + 1)
+        throw std::invalid_argument("too many native compute images");
+    for (std::uint32_t i = 0; i < count; ++i) {
+        NativeComputeImage image{};
+        image.kind = static_cast<NativeComputeImage::Kind>(read_le<std::uint32_t>(reader));
+        image.unit = read_le<std::uint32_t>(reader);
+        const auto size = read_le<std::uint32_t>(reader);
+        if (!size || size > 3 + 25 * 4096)
+            throw std::invalid_argument("invalid native compute image size");
+        image.words.reserve(size);
+        for (std::uint32_t w = 0; w < size; ++w)
+            image.words.push_back(read_le<std::uint32_t>(reader));
+        program.native_compute_images.push_back(std::move(image));
+    }
+    validate_native_compute_images(program);
+}
+
 struct BinaryHeader {
     BinaryProgram program;
     std::uint32_t version;
@@ -1642,6 +1669,7 @@ BinaryHeader read_header(ByteReader& reader)
     if (version >= 37)
         read_barrier_sections(reader, program, barrier_event_count);
     if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); validate_queue_sync_plan(program, false); }
+    if (version >= 43) read_native_images(reader, program);
     return {std::move(program), version, queue_count, relocation_count,
         address_relocation_count, weight_page_use_count,
         stream_release_count, transport_queue_count};
@@ -1864,6 +1892,34 @@ void validate_routing_program(const BinaryProgram& program, bool commands)
         for(auto instance:e.page_use_indices)if(!completions.contains(instance))throw std::runtime_error("Routing event has no device command");
 }
 
+void validate_native_compute_images(const BinaryProgram& program)
+{
+    if (program.native_compute_images.empty()) return;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    std::set<std::pair<NativeComputeImage::Kind, std::uint32_t>> destinations;
+    for (const auto& image : program.native_compute_images) {
+        if (!destinations.emplace(image.kind, image.unit).second)
+            throw std::invalid_argument("duplicate native compute image");
+        switch (image.kind) {
+        case NativeComputeImage::Kind::Mxm:
+            if (image.unit >= InstructionControlUnit::kMxmQueues ||
+                image.unit % hw::kMxmsPerHemisphere >= program.hardware.mxms_per_hemisphere ||
+                decode_mxm_program_image(image.words).program.unit != image.unit)
+                throw std::invalid_argument("invalid native MXM unit");
+            break;
+        case NativeComputeImage::Kind::Vxm:
+            if (image.unit != 0) throw std::invalid_argument("invalid native VXM unit");
+            (void)decode_vxm_program_image(image.words);
+            break;
+        default:
+            throw std::invalid_argument("unknown native compute image kind");
+        }
+    }
+#else
+    throw std::invalid_argument("this target has no native MXM/VXM program storage");
+#endif
+}
+
 void validate_queue_sync_plan(const BinaryProgram& program, bool bindings)
 {
     validate_routing_program(program,bindings);
@@ -2065,8 +2121,9 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
 {
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_compute_images(program);
     os.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-    write_scalar<std::uint32_t>(os, kBinaryFormatVersion);
+    write_scalar<std::uint32_t>(os, program.native_compute_images.empty() ? 42u : kBinaryFormatVersion);
     if (program.target_name.empty()
         || program.target_name.size() > std::numeric_limits<std::uint16_t>::max()
         || program.target_abi == 0)
@@ -2142,6 +2199,15 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
     const auto routingWords=encode_routing_descriptors(program.routing_descriptors);
     write_le<std::uint32_t>(os,static_cast<std::uint32_t>(routingWords.size()));
     for(auto w:routingWords)write_le<std::uint32_t>(os,w);
+    if (!program.native_compute_images.empty()) {
+        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_compute_images.size()));
+        for (const auto& image : program.native_compute_images) {
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.kind));
+            write_le<std::uint32_t>(os, image.unit);
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.words.size()));
+            for (auto word : image.words) write_le<std::uint32_t>(os, word);
+        }
+    }
     for (std::size_t queue_id = 0;
          queue_id < program.queues.size() + program.transport_queues.size(); ++queue_id) {
         const auto& queue = queue_id < program.queues.size()
@@ -2296,6 +2362,7 @@ BinaryProgram read_binary_program(std::istream& is)
     if (version >= 37)
         read_barrier_sections(is, program, barrier_event_count);
     if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); validate_queue_sync_plan(program, false); }
+    if (version >= 43) read_native_images(is, program);
     program.queues.reserve(queue_count - transport_queue_count);
 
     for (std::uint32_t queue_id = 0; queue_id < queue_count; ++queue_id) {
@@ -2421,7 +2488,7 @@ BinaryProgram read_binary_program_metadata(std::istream& is)
     if (version >= 39 && version <= kBinaryFormatVersion) {
         is.seekg(start);
         auto metadata=read_binary_program(is);
-        metadata.queues.clear(); metadata.transport_queues.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }
@@ -2719,7 +2786,7 @@ BinaryProgram read_binary_program_metadata(
 {
     if (data.size() >= 12 && data[8] >= 39 && data[8] <= kBinaryFormatVersion && data[9] == 0 && data[10] == 0 && data[11] == 0) {
         auto metadata=read_binary_program(data);
-        metadata.queues.clear(); metadata.transport_queues.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }

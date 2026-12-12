@@ -1,4 +1,3 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
 // Chunk32 polynomial inverse and head-wise matmul. All dynamic arithmetic is
 // emitted as real MXM/VXM instructions; the second inverse operand is immutable I.
 mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
@@ -101,8 +100,8 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(b,byte+2));
                 auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(tile,byte));
                 mem(b,byte+2,side,capture-rd,"read",externalB?address(b,pair,side,block):0,16+byte);
-                mem(tile,byte,side,capture+ftlpu::sxm_fifo::output_offset+wr,"write",0,56+byte);
-                transposed=std::max(transposed,capture+ftlpu::sxm_fifo::output_offset+wr+32);
+                mem(tile,byte,side,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,"write",0,56+byte);
+                transposed=std::max(transposed,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+32);
             }
         }
         const int64_t load=transposed+32,compute=newWeights?load+32:cursor;
@@ -198,7 +197,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         if(!sxmToWeight)return op.emitError("native K contraction requires SXM-to-MXM routing");
         const int64_t period=std::max<int64_t>(32,target.throughput().mxm0_accumulator_latency);
         const auto iwColumns=rhs.get("mxm_iw_columns")?analysis::decodePlanarRead(rhs):std::nullopt;
-        const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32;
+        const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::software::sxm_timing::wide_tile::output_offset+*sxmToWeight,compute=load+32;
         const auto returning=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)
             +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
         const int64_t arrival=compute+(tiles-1)*period+target.mxm_first_result_latency()+returning;
@@ -304,7 +303,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         const auto sxmToWeight=target.transport_latency(target::StreamEndpoint::SxmResult,
             target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
         if(!sxmToWeight)return op.emitError("head_matmul requires SXM-to-MXM weight routing");
-        const int64_t capture=96,load=capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32,jobs=half*blocks;
+        const int64_t capture=96,load=capture+ftlpu::software::sxm_timing::wide_tile::output_offset+*sxmToWeight,compute=load+32,jobs=half*blocks;
         const auto domainMem=[&](mlir::DictionaryAttr p,int byte,int side,int64_t at,
                                 llvm::StringRef opcode,int stream,int64_t blockStride,int logicalSide=-1) {
             if(opcode=="read")if(auto source=analysis::decodePlanarRead(p)) {

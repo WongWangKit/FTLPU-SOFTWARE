@@ -296,21 +296,6 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             model.throughput_.tile_rows;
         model.throughput_.vxm_alus = vxm_columns;
         model.throughput_.mxm_block_compute_enabled = 0;
-        model.throughput_.mem_to_sxm_latency =
-            model.streams_.system_register_columns - 2;
-        model.throughput_.mem_to_mxm_latency =
-            model.streams_.system_register_columns;
-        // Same generated linear SR topology as CModel: one cycle per hop,
-        // plus the endpoint issue cycle. WS compute adds only its local MXM
-        // row pipeline; ACC_READ does not re-execute that pipeline.
-        model.throughput_.vxm_weight_to_iw_latency =
-            model.streams_.system_register_columns;
-        model.throughput_.accumulator_read_to_vxm_latency =
-            model.streams_.system_register_columns;
-        model.throughput_.accumulator_to_vxm_latency =
-            model.streams_.system_register_columns
-            + model.throughput_.mxm_pipeline_rows - 1;
-
         const auto* supported_modes = mxm->getArray("supported_modes");
         if (!supported_modes || supported_modes->empty()) {
             error = "mxm.supported_modes must be a non-empty array";
@@ -414,6 +399,21 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
     READ_THROUGHPUT(mxm_accumulator_blocks);
     READ_THROUGHPUT(vxm_alus);
     READ_THROUGHPUT(vxm_cross_hemisphere_streams_enabled);
+
+    // Derive defaults from the final topology, including exploration overlays.
+    // Explicit timing fields below are still checked by validate().
+    const auto columns = model.streams_.system_register_columns;
+    const auto rows = model.throughput_.mxm_pipeline_rows;
+    if (columns <= 2 || rows <= 0 || columns > std::numeric_limits<int64_t>::max() - (rows - 1)) {
+        error = "invalid stream-register columns or MXM pipeline rows";
+        return mlir::failure();
+    }
+    model.throughput_.mem_to_sxm_latency = columns - 2;
+    model.throughput_.mem_to_mxm_latency = columns;
+    model.throughput_.vxm_weight_to_iw_latency = columns;
+    model.throughput_.accumulator_read_to_vxm_latency = columns;
+    model.throughput_.accumulator_to_vxm_latency = columns + (rows - 1);
+
     READ_THROUGHPUT(vxm_weight_to_iw_latency);
     READ_THROUGHPUT(mem_to_sxm_latency);
     READ_THROUGHPUT(mem_to_mxm_latency);
@@ -995,9 +995,11 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
             != streams_.system_register_columns
         || throughput_.accumulator_read_to_vxm_latency
             != streams_.system_register_columns
+        || throughput_.mxm_pipeline_rows < 1
+        || streams_.system_register_columns > std::numeric_limits<int64_t>::max()
+                - (throughput_.mxm_pipeline_rows - 1)
         || throughput_.accumulator_to_vxm_latency
-            != streams_.system_register_columns
-                + throughput_.mxm_pipeline_rows - 1)
+            != streams_.system_register_columns + (throughput_.mxm_pipeline_rows - 1))
         return fail("transport latencies must match the stream-register topology and local MXM pipeline");
     if (throughput_.mxm_rows % throughput_.tile_rows != 0
         || throughput_.mxm_columns % throughput_.lanes_per_tile != 0
@@ -1082,7 +1084,7 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
 std::uint64_t LPUTargetModel::abi_fingerprint() const
 {
     software::runtime::TargetAbiHasher hash;
-    hash.add(22); // WS/IS instruction semantics and configured IS columns.
+    hash.add(ftlpu::software::runtime::kCommandAbiRevision);
     hash.add(hw::kMxmIsColumns);
 #define HASH(field) hash.add(memory_.field)
     HASH(hemispheres);

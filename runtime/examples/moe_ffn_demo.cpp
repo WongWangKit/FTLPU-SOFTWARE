@@ -3,7 +3,11 @@
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 #include "ftlpu/software/runtime/routing_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+#include "moe_native_weights.hpp"
+#else
 #include "moe_cycle_trace.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -139,6 +143,16 @@ struct Fixture {
         put(chip, input, t, c, bits);
         put(chip, router_input, t, c, bits);
       }
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    rt::stage_native_router(system, [&](unsigned n, unsigned k) {
+      return Bf16::from_float(router[k * H + n]).bits();
+    });
+    for (unsigned index = 0; index < segments.size(); ++index)
+      rt::stage_native_expert_segment(system, segments[index], index % rt::kMoeTileSegments,
+          [&](unsigned projection, unsigned n, unsigned k) {
+            return Bf16::from_float(weights[index / rt::kMoeTileSegments][projection][k * H + n]).bits();
+          });
+#else
     for (unsigned r = 0; r < H; ++r)
       for (unsigned c = 0; c < H; ++c) {
         const auto bits = Bf16::from_float(router[r * H + c]).bits();
@@ -167,6 +181,7 @@ struct Fixture {
             segment.ddr_address + row * hw::kPhysicalVectorBytes, vector);
       }
     }
+#endif
   }
 };
 std::array<float, H> dot(const std::array<float, H> &x, const Matrix &w,
@@ -180,6 +195,7 @@ std::array<float, H> dot(const std::array<float, H> &x, const Matrix &w,
   }
   return y;
 }
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
 VxmSpecialAlu reference_lut() {
   VxmSpecialAlu alu;
   constexpr float ln2 = 0.6931471805599453f;
@@ -198,15 +214,37 @@ VxmSpecialAlu reference_lut() {
        [](float x) { return 1.f / x; });
   return alu;
 }
+#endif
 struct Reference {
   std::array<float, T * H> quantized{}, mathematical{};
   std::array<std::array<unsigned, K>, T> experts{};
   std::array<float, T * K> route_weights{};
   std::array<unsigned, E> counts{};
 };
-Reference reference(const Fixture &f) {
+Reference reference(const Fixture &f, const TspSliceSystem &chip) {
   Reference result;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  // Evaluate the scalar reference against the configured 64-entry banks.
+  // Keep the mathematical comparison below independent of the device LUT.
+  const auto &lut = chip.vxm_unit().native_tile(0).lane_luts(0);
+  const auto sigmoid_of = [&](float gate) {
+    bool fault = false;
+    const auto exp = rtl::VxmArithmetic::exp(
+        rtl::Format::Fp32, std::bit_cast<std::uint32_t>(-gate), lut[0], fault);
+    const auto sum = 1.f + std::bit_cast<float>(exp);
+    const auto bits = rtl::VxmArithmetic::reciprocal_or_rsqrt(
+        false, rtl::Format::Fp32, std::bit_cast<std::uint32_t>(sum), lut[1], fault);
+    check(!fault, "native sigmoid LUT fault");
+    return std::bit_cast<float>(bits);
+  };
+#else
+  (void)chip;
   auto lut = reference_lut();
+  const auto sigmoid_of = [&](float gate) {
+    return lut.execute(VxmSpecialAluOpcode::Reciprocal,
+                       1.f + lut.execute(VxmSpecialAluOpcode::Exp, -gate));
+  };
+#endif
   for (unsigned t = 0; t < T; ++t) {
     std::array<float, H> x;
     std::copy_n(f.x.begin() + t * H, H, x.begin());
@@ -225,9 +263,7 @@ Reference reference(const Fixture &f) {
                  u = dot(x, f.weights[e][1], true);
       auto hidden = g;
       for (unsigned c = 0; c < H; ++c) {
-        const float sigmoid =
-            lut.execute(VxmSpecialAluOpcode::Reciprocal,
-                        1.f + lut.execute(VxmSpecialAluOpcode::Exp, -g[c]));
+        const float sigmoid = sigmoid_of(g[c]);
         hidden[c] = bf((sigmoid * g[c]) * u[c]);
       }
       const auto y = dot(hidden, f.weights[e][2], true);
@@ -270,11 +306,16 @@ void observed_trace(rt::CModelRuntime &runtime, TspSliceSystem &chip,
                    " bank=" + std::to_string(trace.bank) +
                    " tile=" + std::to_string(trace.tile) + " source=runtime");
     }
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  if (!chip.vxm_unit().idle())
+    record("VXM.Native", "native VXM active; source=runtime");
+#else
   const auto &lane = chip.vxm_unit().superlane(0).lane(0);
   for (unsigned stage = 0; stage < 8; ++stage)
     if (lane.last_trace()[stage].state == VxmLaneAluTraceState::Executed)
       record("VXM.Datapath.C" + std::to_string(stage),
              "actual lane=0 tile=0 source=runtime");
+#endif
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -287,7 +328,6 @@ int main(int argc, char **argv) try {
     throw std::invalid_argument("usage: moe_ffn_demo [output [checkpoint_tiles [serial|overlap|double-buffered]]]");
   std::filesystem::create_directories(out);
   Fixture fixture(checkpoint_tiles);
-  const auto golden = reference(fixture);
   rt::write_binary_program(fixture.program, out / "program.ftlpu");
   auto program = rt::read_binary_program(out / "program.ftlpu");
   SystemHardwareConfiguration config;
@@ -301,13 +341,15 @@ int main(int argc, char **argv) try {
   runtime.enable_mem_execution_trace();
   runtime.stream_mem_execution_trace_csv(out / "runtime.mem.csv");
   runtime.load_timed(program);
+  const auto golden = reference(fixture, chip);
   chip.expert_tasks().set_input_weight_overlap(overlap);
   chip.expert_weights().set_double_buffered(double_buffered);
-  // Initial, fixed mux configuration: the 8-stage SwiGLU tail feeds the
-  // East hidden buffer; the 2-stage final projection still writes West.
+  // The SwiGLU chain writes East. The final BF16 result goes West.
   chip.configure_vxm_output_block_destination(3, Hemisphere::East);
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
   MoeCycleTrace instructions(out / "instructions.cycles.csv", program);
   instructions.enable(*system);
+#endif
   struct ObservedRoute {
     RoutingOpcode opcode;
     std::uint64_t start, end;
@@ -316,7 +358,9 @@ int main(int argc, char **argv) try {
   std::size_t route_sequence = 0;
   for (unsigned n = 0; n < 300000 && !runtime.kernel_done(); ++n) {
     runtime.run_until_complete(1);
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
     instructions.sample(*system);
+#endif
     observed_trace(runtime, chip, system->cycle() - 1);
     if (chip.routing().busy() && !chip.routing().trace().empty()) {
       if (route_sequence != chip.routing().trace().size()) {
@@ -431,8 +475,8 @@ int main(int argc, char **argv) try {
              "\"tokens\": 5, \"experts\": 4, \"top_k\": 2, \"hidden\": 32, "
              "\"intermediate\": 32,\n  \"router_weights\": \"selected "
              "FP32 logits; no softmax or renormalization\",\n  "
-             "\"expert_dtype\": \"BF16 storage; existing VXM FP32 basic ALUs "
-             "and FP16 LUT special functions\",\n  \"physical_cycles\": "
+             "\"expert_dtype\": \"BF16 storage; VXM FP32 basic ALUs "
+             "and LUT special functions\",\n  \"physical_cycles\": "
           << system->cycle()
           << ",\n  \"expert_tasks\": " << chip.expert_macros().trace().size()
           << ",\n  \"max_abs_error_vs_bf16_lut\": " << maximum

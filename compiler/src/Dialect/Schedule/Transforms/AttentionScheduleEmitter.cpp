@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp"
 
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_stage_plan.hpp"

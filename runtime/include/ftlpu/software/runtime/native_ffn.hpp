@@ -1,0 +1,22 @@
+#pragma once
+
+#include "ftlpu/software/runtime/binary.hpp"
+#include <array>
+
+namespace ftlpu::software::runtime {
+
+struct NativeFfn {
+    std::int64_t m, k, hidden, n;
+    std::uint32_t weight_bank;
+    bool bf16_projection, bf16_output, fused;
+    // Gate, Up, Down in logical argument order.
+    std::array<bool, 3> int8_weight;
+    std::array<float, 3> scale;
+    std::array<bool, 3> transposed{};
+};
+
+// Four dense inputs (activation, Gate, Up, Down) and one dense result.
+// The BF16 SwiGLU handoff remains resident on the device.
+BinaryProgram build_native_ffn(const NativeFfn& spec);
+
+} // namespace ftlpu::software::runtime

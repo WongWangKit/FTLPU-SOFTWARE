@@ -67,7 +67,11 @@ public:
     }
     if (arithmetic_)
       for (std::size_t tile = 0; tile < hw::kTileRows; ++tile)
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        if (!chip.vxm_unit().outputs_at(tile).empty())
+#else
         if (chip.vxm_unit().output_at(tile))
+#endif
           last_vxm_output_ = cycle;
   }
 

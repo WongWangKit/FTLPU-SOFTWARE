@@ -54,6 +54,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/c2c_weight_pager.cpp
     src/runtime/cmodel_runtime.cpp
     src/runtime/csa2_program.cpp
+    src/runtime/native_projection.cpp
     src/runtime/macro_queue_link.cpp
     src/runtime/icu_program.cpp
     src/runtime/issue_inspector.cpp
@@ -148,6 +149,14 @@ add_library(ftlpu_software
     src/runtime/session_memory_planner.cpp
     src/runtime/weight_page_builder.cpp
     src/runtime/weight_prefetch_plan.cpp)
+
+if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/mxm/native_instruction.hpp"
+    AND EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp"
+    AND tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND lane_bytes EQUAL 1
+    AND mem_slices GREATER_EQUAL 52)
+    target_sources(ftlpu_software PRIVATE src/runtime/native_projection.cpp)
+    set(FTLPU_HAS_NMX2_PROJECTION ON PARENT_SCOPE)
+endif()
 
 if(FTLPU_HAS_CSA2_RADIX)
     target_sources(ftlpu_software PRIVATE src/runtime/csa2_program.cpp)
@@ -652,6 +661,13 @@ target_link_libraries(binary_queue_control_test PRIVATE ftlpu_software)
 add_test(NAME binary_queue_control_test COMMAND $<TARGET_FILE:binary_queue_control_test>)
 
 add_executable(routing_runtime_test tests/runtime/routing_runtime_test.cpp)
+if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52 AND
+   mem_banks GREATER_EQUAL 2 AND mem_rows GREATER_EQUAL 816 AND
+   EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp")
+    add_executable(native_score_transpose_test tests/runtime/native_score_transpose_test.cpp)
+    target_link_libraries(native_score_transpose_test PRIVATE ftlpu_software)
+    add_test(NAME native_score_transpose_test COMMAND native_score_transpose_test)
+endif()
 add_executable(routing_select_file_runner tests/runtime/routing_select_file_runner.cpp)
 target_link_libraries(routing_select_file_runner PRIVATE ftlpu_software)
 target_link_libraries(routing_runtime_test PRIVATE ftlpu_software)
@@ -677,6 +693,10 @@ if(FTLPU_HAS_CSA2_RADIX)
     add_test(NAME csa2_radix_select_mask_only COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=all)
     add_executable(csa2_indexer_radix_test tests/runtime/csa2_indexer_radix_test.cpp)
     target_link_libraries(csa2_indexer_radix_test PRIVATE ftlpu_software)
+    if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp")
+        add_test(NAME native_csa2_indexer_roundtrip COMMAND csa2_indexer_radix_test
+            --indexer-roundtrip "${CMAKE_CURRENT_BINARY_DIR}/native-csa2-indexer.plan")
+    endif()
     add_test(NAME csa2_indexer_radix_test COMMAND csa2_indexer_radix_test 1024 4 32)
     add_test(NAME csa2_indexer_mxm_radix_test COMMAND csa2_indexer_radix_test 512 32 128 mxm)
     add_test(NAME csa2_indexer_timed_radix_test
