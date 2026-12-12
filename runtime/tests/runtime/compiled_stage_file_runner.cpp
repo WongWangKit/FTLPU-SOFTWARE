@@ -45,7 +45,7 @@ try {
             std::cerr << "iMEM overflow kind=" << static_cast<int>(queue.kind)
                       << " queue=" << queue.index << " slots=" << queue.physical_slots
                       << " depth=" << queue.depth << '\n';
-    if (!program.weight_page_uses.empty()
+    if (!program.native_blocks.empty() || !program.weight_page_uses.empty()
         || std::getenv("FTLPU_FILE_RUNNER_MODEL_SESSION") != nullptr) {
         // Use the generic executable session for paging, or explicitly for
         // C2C I/O of a resident program. Paged compiler images already carry

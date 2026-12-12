@@ -505,6 +505,8 @@ bool CModelRuntime::inputs_ready() const
 void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uint64_t image_base,
     bool initializeInternalData)
 {
+    if (!program.native_blocks.empty())
+        throw std::invalid_argument("paged native blocks require ModelSession with C2C");
     if (!can_load_program())
         throw std::logic_error("cannot replace a program before all execution and transport resources drain");
     validate_cmodel_hardware_config(program);

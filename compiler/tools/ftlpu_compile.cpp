@@ -970,29 +970,43 @@ try {
         ftlpu::software::runtime::write_binary_program(program,encoded);
         encoded.seekg(0);
         const auto baseline = ftlpu::software::runtime::read_binary_program(encoded);
-        if (!std::equal(program.native_compute_images.begin(), program.native_compute_images.end(),
-                        baseline.native_compute_images.begin(), baseline.native_compute_images.end(),
-                        [](const auto& a, const auto& b) {
-                            return a.kind == b.kind && a.unit == b.unit && a.words == b.words;
-                        }))
-            throw std::runtime_error("native compute image changed during binary round trip");
-        const auto comparison =
-            ftlpu::software::runtime::compare_logical_issues(
-                program, baseline);
-        if (!comparison.equivalent) {
-            std::string detail = comparison.first_mismatch
-                ? comparison.first_mismatch->reason : "unknown mismatch";
-            if (comparison.first_mismatch)
-                detail += " at cycle="
-                    + std::to_string(
-                        comparison.first_mismatch->cycle);
-            throw std::runtime_error(
-                "ICU compression changed the logical issue stream: "
-                + detail);
-        }
-        std::cout << "verified ICU logical issue equivalence: functional_issues="
-                  << ftlpu::software::runtime::inspect_logical_issues(
-                         program).functional_issues
+        const auto verify = [](const auto& program, const auto& baseline) {
+            if (program.weight_page_uses.size() != baseline.weight_page_uses.size())
+                throw std::runtime_error("weight page count changed during binary round trip");
+            for (std::size_t i = 0; i < program.weight_page_uses.size(); ++i) {
+                const auto& a = program.weight_page_uses[i];
+                const auto& b = baseline.weight_page_uses[i];
+                if (a.binding_index != b.binding_index || a.page_index != b.page_index || a.bank != b.bank)
+                    throw std::runtime_error("weight page changed during binary round trip");
+            }
+            if (!std::equal(program.native_compute_images.begin(), program.native_compute_images.end(),
+                            baseline.native_compute_images.begin(), baseline.native_compute_images.end(),
+                            [](const auto& a, const auto& b) {
+                                return a.kind == b.kind && a.unit == b.unit && a.words == b.words;
+                            }))
+                throw std::runtime_error("native compute image changed during binary round trip");
+            const auto comparison =
+                ftlpu::software::runtime::compare_logical_issues(
+                    program, baseline);
+            if (!comparison.equivalent) {
+                std::string detail = comparison.first_mismatch
+                    ? comparison.first_mismatch->reason : "unknown mismatch";
+                if (comparison.first_mismatch)
+                    detail += " at cycle="
+                        + std::to_string(
+                            comparison.first_mismatch->cycle);
+                throw std::runtime_error(
+                    "ICU compression changed the logical issue stream: "
+                    + detail);
+            }
+            return ftlpu::software::runtime::inspect_logical_issues(program).functional_issues;
+        };
+        if (program.native_blocks.size() != baseline.native_blocks.size())
+            throw std::runtime_error("native block count changed during binary round trip");
+        std::uint64_t issues = program.native_blocks.empty() ? verify(program, baseline) : 0;
+        for (std::size_t i = 0; i < program.native_blocks.size(); ++i)
+            issues += verify(program.native_blocks[i], baseline.native_blocks[i]);
+        std::cout << "verified ICU logical issue equivalence: functional_issues=" << issues
                   << " max_cycle=" << program.max_cycle << '\n';
     }
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
@@ -1003,8 +1017,10 @@ try {
     if(!resourcePlan) throw std::runtime_error("cannot write compiler resource plan");
     resourcePlan << "{\n  \"strategy\": \""
         << (selectedCompactQueryGroups>=0 ? "serial_kv" :
+            !program.native_blocks.empty() ? "native_paged_ffn" :
             program.native_compute_images.empty() ? "default" : "native_compute")
-        << "\",\n  \"compact_query_groups\": " << std::max<int64_t>(0,selectedCompactQueryGroups)
+        << "\",\n  \"native_blocks\": " << program.native_blocks.size()
+        << ",\n  \"compact_query_groups\": " << std::max<int64_t>(0,selectedCompactQueryGroups)
         << ",\n  \"physical_weight_buffers\": " << target.throughput().mxm_weight_buffers
         << ",\n  \"original_max_cycle\": "
         << (selectedCompactQueryGroups>=0 ? retryBaselineMaxCycle : program.max_cycle)

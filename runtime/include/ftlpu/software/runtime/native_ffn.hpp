@@ -16,7 +16,9 @@ struct NativeFfn {
 };
 
 // Four dense inputs (activation, Gate, Up, Down) and one dense result.
-// The BF16 SwiGLU handoff remains resident on the device.
+// Activations and the BF16 SwiGLU handoff remain resident. When weight,
+// accumulator or NVX1 capacity requires multiple launches, native_blocks
+// holds their execution order and ModelSession supplies the pages via C2C.
 BinaryProgram build_native_ffn(const NativeFfn& spec);
 
 } // namespace ftlpu::software::runtime

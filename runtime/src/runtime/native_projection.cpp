@@ -5,6 +5,7 @@
 #include "ftlpu/system/tsp_slice_system.hpp"
 #include "nmx2_panel.hpp"
 #include "native_swiglu.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace ftlpu::software::runtime {
@@ -39,12 +40,16 @@ BinaryBinding matrix(ProjectionPlacement p, U rows, U columns, U words, U bytes,
     return b;
 }
 
-void validate_projection(const NativeProjection& spec)
+void validate_projection(const NativeProjection& spec, bool paged = false)
 {
     if (spec.m <= 0 || spec.k <= 0 || spec.n <= 0 || spec.k % tile)
         throw std::invalid_argument("NMX2 requires positive M,K,N and K divisible by 32");
-    if (spec.m > std::int64_t(rtl::Config{}.accumulator_depth) ||
-        spec.k > std::int64_t(hw::kSramDepthRows) || spec.n > std::int64_t(hw::kSramDepthRows))
+    constexpr U depth = hw::kSramDepthRows;
+    if (spec.m > depth || spec.k > depth * tile || spec.n > depth * tile ||
+        spec.m * (spec.k / tile) > depth || spec.m * ((spec.n + tile - 1) / tile) > depth)
+        throw std::invalid_argument("NMX2 activation exceeds resident SRAM capacity");
+    if (!paged && (spec.m > std::int64_t(rtl::Config{}.accumulator_depth) ||
+                   spec.k > depth || spec.n > depth))
         throw std::invalid_argument("NMX2 projection exceeds resident accumulator or SRAM capacity");
     const U m = static_cast<U>(spec.m), k = static_cast<U>(spec.k), n = static_cast<U>(spec.n);
     const U blocks = k / tile, groups = (n + tile - 1) / tile;
@@ -56,7 +61,7 @@ void validate_projection(const NativeProjection& spec)
     if (!spec.int8_weight && spec.rhs_scale != 1.0f)
         throw std::invalid_argument("NMX2 BF16 direct weights require unit rhs_scale");
     check_placement(x, 2, blocks * m);
-    check_placement(w, weight_bytes, groups * k);
+    check_placement(w, weight_bytes, paged ? std::min(depth, groups * k) : groups * k);
     check_placement(y, bytes, groups * m);
     // Each plane has its own MEM queue. Sharing one would require merging
     // its read and write runs and proving address lifetimes.
@@ -73,11 +78,20 @@ void validate_projection(const NativeProjection& spec)
         throw std::invalid_argument("NMX2 projection requires distinct MEM queues");
 }
 
+struct ProjectionWindow {
+    U row = 0, rows = 0;
+    U weight_begin = 0, weight_end = 0;
+    U input_stride = 0, output_stride = 0;
+};
+
 U append_projection(BinaryProgram& program, MxmProgram& mxm, const NativeProjection& spec,
-                    U load, U first, U groups)
+                    U load, U first, U groups, ProjectionWindow window = {})
 {
     using nmx2::distance;
-    const U m = static_cast<U>(spec.m), k = static_cast<U>(spec.k);
+    const U stride = static_cast<U>(spec.m), k = static_cast<U>(spec.k);
+    const U m = window.rows ? window.rows : stride;
+    const U x_stride = window.input_stride ? window.input_stride : stride;
+    const U y_stride = window.output_stride ? window.output_stride : stride;
     const U blocks = k / tile, bytes = spec.bf16_output ? 2 : 4;
     const U weight_bytes = spec.int8_weight ? 1 : 2;
     const auto x = spec.activation, w = spec.weight, y = spec.result;
@@ -101,7 +115,11 @@ U append_projection(BinaryProgram& program, MxmProgram& mxm, const NativeProject
         }
     }
     for (U g = first; g < first + groups; ++g) {
-        for (U block = 0; block < blocks; ++block) {
+        // K indices stay global for Store/AccStore/AccOut selection, while
+        // only the weight SRAM address is relative to the current page.
+        const U begin = window.weight_begin > g * k ? (window.weight_begin - g * k) / tile : 0;
+        const U end = window.weight_end ? std::min(blocks, (window.weight_end - g * k) / tile) : blocks;
+        for (U block = begin; block < end; ++block) {
             const bool last = block + 1 == blocks;
             using Op = rtl::BackendOperation;
             const auto op = block == 0 ? (last ? Op::DirectOut : Op::Store)
@@ -112,18 +130,18 @@ U append_projection(BinaryProgram& program, MxmProgram& mxm, const NativeProject
             for (U b = 0; b < weight_bytes; ++b) {
                 const U stream = spec.int8_weight ? mxm.weight_q_stream :
                                  b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
-                emit(w.slice + b, w.bank, MemInstruction::Read(w.row + g * k + block * tile,
+                emit(w.slice + b, w.bank, MemInstruction::Read(w.row + g * k + block * tile - window.weight_begin,
                      StreamId::East(stream)).with_delay3(),
                      load - distance + (w.slice + b) / hw::kMemSlicesPerGroup, tile, 1);
             }
             for (U b = 0; b < 2; ++b) {
-                emit(x.slice + b, x.bank, MemInstruction::Read(x.row + block * m,
+                emit(x.slice + b, x.bank, MemInstruction::Read(x.row + block * x_stride + window.row,
                      StreamId::East(8 + b)).with_delay3(),
                      panel.compute - distance + (x.slice + b) / hw::kMemSlicesPerGroup, m, interval);
             }
             if (last) {
                 for (U b = 0; b < bytes; ++b)
-                    emit(y.slice + b, y.bank, MemInstruction::Write(y.row + g * m, StreamId::West(16 + b)),
+                    emit(y.slice + b, y.bank, MemInstruction::Write(y.row + g * y_stride + window.row, StreamId::West(16 + b)),
                          panel.backend + nmx2::result_latency + distance - (y.slice + b) / hw::kMemSlicesPerGroup, m, interval);
             }
             load = panel.backend + m * interval + tile;
@@ -133,7 +151,7 @@ U append_projection(BinaryProgram& program, MxmProgram& mxm, const NativeProject
 }
 
 void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
-                 const char* name, const char* scale_name)
+                 const char* name, const char* scale_name, U page_rows = 0)
 {
     using Layout = BindingLayout;
     const U k = static_cast<U>(spec.k), n = static_cast<U>(spec.n);
@@ -145,6 +163,21 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
         : matrix(spec.weight, k, n, rows, bytes, name,
                  spec.int8_weight ? Layout::Nmx2Int8WeightKN : Layout::Nmx2Bf16WeightKN);
     weight.index = index;
+    if (page_rows) {
+        weight.paged_weight = true;
+        weight.instruction_count = weight.page_rows = page_rows;
+        weight.page_count = (rows + page_rows - 1) / page_rows;
+        weight.page_granularity = tile;
+        weight.page_role_group_count = weight.page_bank_count = 1;
+        weight.page_items_per_slice_group = page_rows / tile;
+        weight.page_storage_slices = weight.slices;
+        weight.page_banks.assign(weight.page_count, weight.bank);
+        weight.page_slice_group_bases.assign(weight.page_count, 0);
+        weight.page_slice_group_counts.assign(weight.page_count, 1);
+        weight.page_base_rows.assign(weight.page_count, 0);
+        for (U base = 0; base < rows; base += page_rows)
+            weight.page_row_counts.push_back(std::min(page_rows, rows - base));
+    }
     program.bindings.push_back(std::move(weight));
     if (spec.int8_weight) {
         auto scale = matrix(spec.scale, 1, 1, 1, 4, scale_name, Layout::Fp32ScalarBroadcastPlanar);
@@ -237,6 +270,105 @@ U append_swiglu(BinaryProgram& program, VxmProgram& vxm, bool bf16,
         write(west, hidden.slice + b, b, c + cast_latency);
     return cast + rows * slot;
 }
+constexpr U swiglu_rows = 4096 / 2; // one NVX1 activation and one cast per vector
+constexpr U depth = hw::kSramDepthRows;
+
+U weight_rows(const NativeProjection& p)
+{
+    return static_cast<U>((p.n + tile - 1) / tile * p.k);
+}
+
+U page_size(const NativeProjection& p, U swiglu_m = 0)
+{
+    // Keep whole output groups together whenever one reduction fits.
+    const U k = static_cast<U>(p.k);
+    if (k > depth) return depth;
+    U groups = depth / k;
+    // Split output groups before M so each weight page is read only once
+    // when a complete row stripe fits in the accumulator and NVX1.
+    if (swiglu_m)
+        groups = std::min(groups, std::max<U>(1, swiglu_rows / swiglu_m));
+    return std::min(weight_rows(p), groups * k);
+}
+
+void finish_block(BinaryProgram& parent, BinaryProgram& block, U cycles,
+                  const MxmProgram& mxm, const VxmProgram& vxm)
+{
+    if (!mxm.runs.empty())
+        block.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
+                                                encode_mxm_program_image({mxm, 1, false})});
+    if (!vxm.runs.empty())
+        block.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+                                                encode_vxm_program_image(vxm)});
+    for (auto& use : block.weight_page_uses) use.release_cycle = cycles;
+    block.max_cycle = cycles;
+    parent.max_cycle += cycles;
+    parent.native_blocks.push_back(std::move(block));
+}
+
+// A stripe must visit all its K pages before the next stripe can reuse
+// accumulator address zero. Gate and Up may share a launch only at full K.
+void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index,
+                       U page, U external_m, const NativeProjection* up = nullptr, bool fused = false)
+{
+    const U total = weight_rows(p);
+    const U m = static_cast<U>(p.m), k = static_cast<U>(p.k);
+    const U stripe = std::min<U>(rtl::Config{}.accumulator_depth,
+                                 up ? swiglu_rows / (page / k) : m);
+    for (U row = 0; row < m; row += stripe) {
+        for (U begin = 0; begin < total; begin += page) {
+            const U end = std::min(total, begin + page);
+            // The input and final output retain their full M stride. Gate,
+            // Up and SwiGLU are packed into the current scratch window.
+            const ProjectionWindow window{row, std::min(m - row, stripe), begin, end,
+                                          index == 3 ? m : external_m, index == 3 ? external_m : m};
+            BinaryProgram block;
+            MxmProgram mxm;
+            mxm.unit = TspSliceSystem::kMxmCountPerHemisphere;
+            VxmProgram vxm;
+            block.weight_page_uses.push_back({index, begin / page, static_cast<std::uint16_t>(p.weight.bank)});
+            if (up)
+                block.weight_page_uses.push_back({index + 1, begin / page, static_cast<std::uint16_t>(up->weight.bank)});
+            U cycle = 64;
+            const U limit = (end + k - 1) / k;
+            for (U g = begin / k; g < limit;) {
+                const U batch = up && fused ? 1 : limit - g;
+                cycle = append_projection(block, mxm, p, cycle, g, batch, window);
+                if (up) {
+                    cycle = append_projection(block, mxm, *up, cycle, g, batch, window);
+                    if (window.rows == m)
+                        cycle = append_swiglu(block, vxm, p.bf16_output, cycle, g * m, batch * m);
+                    else
+                        for (U t = g; t < g + batch; ++t)
+                            cycle = append_swiglu(block, vxm, p.bf16_output, cycle, t * m + row, window.rows);
+                }
+                g += batch;
+            }
+            finish_block(parent, block, cycle, mxm, vxm);
+        }
+    }
+}
+
+void gate_up_blocks(BinaryProgram& program, const NativeProjection& gate,
+                    const NativeProjection& up, U page, U external_m, bool fused)
+{
+    if (gate.k <= depth) {
+        projection_blocks(program, gate, 1, page, external_m, &up, fused);
+        return;
+    }
+    // A partial K page holds the only live accumulator. Complete each
+    // projection separately before consuming the resident gate/up vectors.
+    projection_blocks(program, gate, 1, page, external_m);
+    projection_blocks(program, up, 2, page, external_m);
+    const U rows = static_cast<U>(gate.m * gate.n / tile);
+    for (U base = 0; base < rows; base += swiglu_rows) {
+        BinaryProgram block;
+        VxmProgram vxm;
+        const U cycles = append_swiglu(block, vxm, gate.bf16_output, 64, base,
+                                       std::min(swiglu_rows, rows - base));
+        finish_block(program, block, cycles, {}, vxm);
+    }
+}
 } // namespace
 
 BinaryProgram build_native_projection(const NativeProjection& spec, bool bind_io)
@@ -265,6 +397,12 @@ BinaryProgram build_native_ffn(const NativeFfn& spec)
     gate.bf16_output = up.bf16_output = spec.bf16_projection;
     down.activation = hidden;
     down.bf16_output = spec.bf16_output;
+    if (spec.hidden <= 0 || spec.hidden % tile)
+        throw std::invalid_argument("NMX2 FFN requires positive hidden K divisible by 32");
+    if (spec.m <= 0 || spec.m > depth || spec.hidden > depth * tile)
+        throw std::invalid_argument("NMX2 activation exceeds resident SRAM capacity");
+    const U groups = static_cast<U>(spec.hidden / tile), m = static_cast<U>(spec.m);
+    const U scratch_m = std::min(m, depth / groups);
     U i = 0;
     for (auto* p : {&gate, &up, &down}) {
         p->weight = {2 * i, spec.weight_bank, 0};
@@ -273,39 +411,56 @@ BinaryProgram build_native_ffn(const NativeFfn& spec)
         p->rhs_scale = spec.scale[i];
         p->rhs_transposed = spec.transposed[i];
         ++i;
-        validate_projection(*p);
+        auto window = *p;
+        window.m = scratch_m;
+        validate_projection(window, true);
     }
-    const U groups = spec.hidden / tile, m = spec.m;
-    if (groups * m > 4096 / 2)
-        throw std::invalid_argument("native FFN exceeds NVX1 capacity (two commands per hidden vector)");
-
+    check_placement(gate.activation, 2, m * static_cast<U>(spec.k / tile));
+    check_placement(down.result, spec.bf16_output ? 2 : 4,
+                    m * static_cast<U>((spec.n + tile - 1) / tile));
+    const U gate_page = page_size(gate, scratch_m), down_page = page_size(down);
+    const bool paged = m > rtl::Config{}.accumulator_depth || groups * m > swiglu_rows ||
+                       weight_rows(gate) > depth || weight_rows(down) > depth;
     BinaryProgram program;
-    MxmProgram mxm;
-    mxm.unit = TspSliceSystem::kMxmCountPerHemisphere;
-    VxmProgram vxm;
-    U cycle = 64;
-    // Fused consumes each 32-column panel immediately. Tail batches all
-    // Gate and Up panels before switching the fabric to SwiGLU.
-    const U batch = spec.fused ? 1 : groups;
-    for (U first = 0; first < groups; first += batch) {
-        cycle = append_projection(program, mxm, gate, cycle, first, batch);
-        cycle = append_projection(program, mxm, up, cycle, first, batch);
-        cycle = append_swiglu(program, vxm, spec.bf16_projection, cycle, first * m, batch * m);
+    std::size_t handoff_cycle = 0;
+    if (paged) {
+        for (U first = 0; first < m; first += scratch_m) {
+            auto g = gate, u = up, d = down;
+            g.m = u.m = d.m = std::min(scratch_m, m - first);
+            g.activation.row = u.activation.row = d.result.row = first;
+            gate_up_blocks(program, g, u, gate_page, m, spec.fused);
+            handoff_cycle = program.max_cycle;
+            projection_blocks(program, d, 3, down_page, m);
+        }
+    } else {
+        MxmProgram mxm;
+        mxm.unit = TspSliceSystem::kMxmCountPerHemisphere;
+        VxmProgram vxm;
+        U cycle = 64;
+        // Fused consumes each 32-column panel immediately. Tail batches all
+        // Gate and Up panels before switching the fabric to SwiGLU.
+        const U batch = spec.fused ? 1 : groups;
+        for (U first = 0; first < groups; first += batch) {
+            cycle = append_projection(program, mxm, gate, cycle, first, batch);
+            cycle = append_projection(program, mxm, up, cycle, first, batch);
+            cycle = append_swiglu(program, vxm, spec.bf16_projection, cycle, first * m, batch * m);
+        }
+        program.max_cycle = append_projection(program, mxm, down, cycle, 0, (spec.n + tile - 1) / tile);
+        program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
+                                                 encode_mxm_program_image({mxm, 1, false})});
+        program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+                                                 encode_vxm_program_image(vxm)});
+        handoff_cycle = cycle;
     }
-    program.max_cycle = append_projection(program, mxm, down, cycle, 0, (spec.n + tile - 1) / tile);
-    program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
-                                             encode_mxm_program_image({mxm, 1, false})});
-    program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
-                                             encode_vxm_program_image(vxm)});
     bind_input(program, gate);
-    bind_weight(program, gate, 1, "gate_weight", "gate_scale");
-    bind_weight(program, up, 2, "up_weight", "up_scale");
-    bind_weight(program, down, 3, "down_weight", "down_scale");
+    bind_weight(program, gate, 1, "gate_weight", "gate_scale", paged ? gate_page : 0);
+    bind_weight(program, up, 2, "up_weight", "up_scale", paged ? gate_page : 0);
+    bind_weight(program, down, 3, "down_weight", "down_scale", paged ? down_page : 0);
     bind_result(program, down);
-    auto handoff = matrix(hidden, m, spec.hidden, groups * m, 2, "swiglu", BindingLayout::Fp16PairPlanar);
+    auto handoff = matrix(hidden, scratch_m, spec.hidden, groups * scratch_m, 2, "swiglu", BindingLayout::Fp16PairPlanar);
     handoff.access = BindingAccess::Internal;
     handoff.index = 3;
-    handoff.ready_cycle = cycle;
+    handoff.ready_cycle = handoff_cycle;
     program.bindings.push_back(std::move(handoff));
     bind_zero(program, 4, east_zero, Hemisphere::East, "swiglu_gate_zero");
     bind_zero(program, 5, {east_zero.slice + 4, 0, 0}, Hemisphere::East, "swiglu_up_zero");

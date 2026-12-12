@@ -13,7 +13,7 @@
 
 namespace ftlpu::software::runtime {
 
-inline constexpr std::uint32_t kBinaryFormatVersion = 43;
+inline constexpr std::uint32_t kBinaryFormatVersion = 44;
 inline constexpr std::uint32_t kBinaryCommonBarrierMaxCompletionInstances = 65535;
 
 enum class BindingAccess : std::uint16_t {
@@ -328,11 +328,15 @@ struct BinaryProgram {
     // range from the inbound West direction after its release point.
     std::vector<std::uint64_t> stream_release_cycles{};
     std::vector<NativeComputeImage> native_compute_images{};
+    // v44: ordered launches sharing the parent's bindings and SRAM. Each
+    // block has a local timeline, native images and startup page uses.
+    std::vector<BinaryProgram> native_blocks{};
 };
 
 // Checked conversion for linker arithmetic; never truncate a logical cycle.
 BinaryBarrier make_binary_barrier(std::uint64_t stop_cycle, std::uint32_t event_id);
 void validate_binary_barriers(const BinaryProgram& program);
+void validate_native_blocks(const BinaryProgram& program);
 void validate_native_compute_images(const BinaryProgram& program);
 void validate_routing_program(const BinaryProgram& program, bool validate_commands = true);
 void validate_queue_sync_plan(const BinaryProgram& program, bool validate_bindings = true);

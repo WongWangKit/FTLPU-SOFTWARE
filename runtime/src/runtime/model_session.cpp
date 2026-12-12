@@ -1738,6 +1738,7 @@ void ModelSession::prepare_executable_weight_lookahead(
   const BinaryProgram nextProgram = parameterize_program(
       package_, nextInvocation, memory_plan_.invocations.at(nextIndex),
       materialize_model_executable(nextExecutable));
+  if (!nextProgram.native_blocks.empty()) return;
   lookahead_executable_weight_transfers_ =
       build_executable_weight_pages(nextProgram, nextInvocation);
 
@@ -2597,7 +2598,6 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   if(queueControlRequested) compiledInput=macro_queue_link_input(compiledInput);
   BinaryProgram program =
       parameterize_program(package_, invocation, invocation_plan,std::move(compiledInput));
-  const BinaryQueueLinkSource relinkRecipe{false,program.queues,program.address_relocations,program.scale_relocations};
   const bool finalQueueEncoding=queueControlRequested || std::getenv("FTLPU_QUEUE_CONTROL_FINAL_ENCODING")!=nullptr;
   report("program parameterized");
 
@@ -2691,6 +2691,46 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   // writing the constants a second time.
   if (weight_pager_)
     runtime_.initialize_internal_data(program);
+  if (program.native_blocks.empty()) {
+    execute_launch(index, std::move(program), LaunchKind::Standalone,
+                   drain_cycles, await_quiescence, finalQueueEncoding);
+    return;
+  }
+
+  // Native blocks share the parent bindings. Only the final launch exports
+  // outputs. Earlier launches must drain before replacing weight SRAM.
+  if (!weight_pager_ || finalQueueEncoding || std::getenv("FTLPU_SESSION_STOP_CYCLE") ||
+      std::getenv("FTLPU_SESSION_EXECUTE_LINKED_IMAGE"))
+    throw std::invalid_argument("native blocks require C2C and complete native launches");
+  validate_native_blocks(program);
+  last_linked_program_ = std::move(program);
+  const auto& blocks = last_linked_program_->native_blocks;
+  if (const char *path = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
+    write_last_linked_program(path);
+  if (std::getenv("FTLPU_SESSION_LINK_ONLY")) return;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    auto block = blocks[i];
+    block.bindings = last_linked_program_->bindings;
+    const bool last = i + 1 == blocks.size();
+    execute_launch(index, std::move(block),
+                   last ? LaunchKind::FinalBlock : LaunchKind::IntermediateBlock,
+                   last ? drain_cycles : 0, !last || await_quiescence, false);
+  }
+}
+
+void ModelSession::execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
+                                  std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding) {
+  const bool blocked = kind != LaunchKind::Standalone;
+  const auto &invocation = package_.invocations[index];
+  const auto &invocation_plan = memory_plan_.invocations.at(index);
+  const bool reportProgress = std::getenv("FTLPU_SESSION_PROGRESS") != nullptr;
+  const auto report = [&](const char *phase) {
+    if (reportProgress)
+      std::clog << "FTLPU invocation " << index << ": " << phase << std::endl;
+  };
+  BinaryQueueLinkSource relinkRecipe;
+  if (finalQueueEncoding)
+    relinkRecipe = {false, program.queues, program.address_relocations, program.scale_relocations};
   prepare_executable_weight_pages(program, invocation, index);
   report("executable weight pages prepared");
   // Standalone model-page, state, host-input and executable-page transfers
@@ -2702,7 +2742,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     runtime_.configure_execution_trace_segment(traceOrigin,
                                                execution_trace_has_segment_);
   if (weight_pager_) {
-    prepare_executable_weight_lookahead(index, program);
+    if (!blocked) prepare_executable_weight_lookahead(index, program);
     schedule_executable_weight_pages(program);
     if (program.common_barrier_protocol) {
       // All run-time barriers and future SRAM replacement instances must be
@@ -2720,10 +2760,11 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   // datapath error.  Besides making failures diagnosable, this reflects the
   // program that was actually handed to the runtime, including its linked
   // C2C queues and compiler-authored MEM sync words.
-  last_linked_program_ = program;
-  if (const char *diagnosticPath =
-          std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
-    write_last_linked_program(diagnosticPath);
+  if (!blocked) {
+    last_linked_program_ = program;
+    if (const char *diagnosticPath = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
+      write_last_linked_program(diagnosticPath);
+  }
   report("loading runtime program");
   BinaryProgram runtimeProgram = without_compiled_mem_read_sync(program);
   // The linked WAIT_EVENT instructions are the hardware-visible page
@@ -2778,9 +2819,10 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     runtimeProgram.queue_link_source=relinkRecipe;
     validate_queue_sync_plan(runtimeProgram);
   }
-  if (const char *diagnosticPath =
-          std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
-    write_binary_program(runtimeProgram, std::string(diagnosticPath) + ".loaded.ftlpu");
+  if (!blocked) {
+    if (const char *diagnosticPath = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
+      write_binary_program(runtimeProgram, std::string(diagnosticPath) + ".loaded.ftlpu");
+  }
   if(const auto finalImage=std::getenv("FTLPU_SESSION_EXECUTE_LINKED_IMAGE")) {
     auto loadedImage=read_binary_program(std::filesystem::path(finalImage));
     std::ostringstream expected(std::ios::binary),actual(std::ios::binary);
@@ -3001,10 +3043,15 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
         "index=" + std::to_string(index) + " name=" + invocation.name);
   executable_clock_active_ = false;
   completed_invocation_ = true;
+  if (kind == LaunchKind::IntermediateBlock) {
+    execution_trace_cycle_cursor_ = traceOrigin + static_cast<std::int64_t>(invocationPhysicalCycles);
+    execution_trace_has_segment_ = true;
+    return;
+  }
   if (std::getenv("FTLPU_SESSION_TRACE_BINDINGS") != nullptr) {
     for (const BinaryBinding &binding : program.bindings) {
       if (binding.shape.size() != 2 || !is_16bit_float(binding.element_type) ||
-          binding.role == "weight")
+          binding.paged_weight || binding.role == "weight")
         continue;
       std::vector<std::uint8_t> data;
       try {
@@ -3131,7 +3178,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       static_cast<std::int64_t>(outputTransferCycles);
   execution_trace_has_segment_ = true;
   report("complete");
-  if(!runtimeProgram.queue_control_protocol) last_linked_program_ = std::move(program);
+  if (!blocked && !runtimeProgram.queue_control_protocol) last_linked_program_ = std::move(program);
 }
 
 void ModelSession::run_embedding_lookups() {

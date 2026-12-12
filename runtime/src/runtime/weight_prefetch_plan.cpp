@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 
 #include <algorithm>
@@ -27,6 +28,9 @@ std::uint64_t page_byte_size(
 {
     if (binding.page_count == 0 || page >= binding.page_count)
         throw std::logic_error("weight-page index is outside its binding");
+    if (is_nmx2_weight(binding.layout))
+        return std::uint64_t(resolve_weight_page_placement(binding, page).row_count) *
+               hw::kPhysicalVectorBytes * binding.slices.size();
     const auto quotient = binding.byte_size / binding.page_count;
     const auto remainder = binding.byte_size % binding.page_count;
     return quotient + (page < remainder ? 1 : 0);

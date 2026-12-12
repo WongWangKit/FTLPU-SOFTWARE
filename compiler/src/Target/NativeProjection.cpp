@@ -46,6 +46,11 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank)
         program.target_name = target->name();
         program.hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
         program.target_abi = abi;
+        for (auto& block : program.native_blocks) {
+            block.target_name = program.target_name;
+            block.hardware = program.hardware;
+            block.target_abi = abi;
+        }
         return program;
     };
     if (fn.getNumArguments() == 4) {

@@ -1,6 +1,7 @@
-"""Run complete resident FFNs with independent dense, nonuniform weights."""
+"""Run resident and paged FFNs with independent dense, nonuniform weights."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -139,6 +140,35 @@ def check_linear(args, work):
     check(work / "linear.0.bin", expected, "bf16")
 
 
+def check_paged(args, work, spec, strategy, bank, blocks, pages):
+    expected = fixture(work, *spec)
+    binary = compile_case(args, work, spec, strategy, bank)
+    plan = json.loads(Path(str(binary) + ".resource_plan.json").read_text())
+    assert plan["strategy"] == "native_paged_ffn" and plan["native_blocks"] == blocks, plan
+    data = binary.read_bytes()
+    assert int.from_bytes(data[8:12], "little") == 44
+    prefix = work / "paged"
+    run = subprocess.run([args.runner, binary, work / "inputs.txt", prefix],
+                         stdout=subprocess.PIPE, text=True, check=True)
+    print(run.stdout, flush=True)
+    stats = dict(token.split("=", 1) for token in run.stdout.split() if "=" in token)
+    _, k, h, n, weight, _, output, _ = spec
+    physical = (2 * k * h + h * ((n + 31) // 32 * 32)) * (1 if weight == "i8" else 2)
+    assert int(stats["execution_epochs"]) == blocks
+    assert int(stats["weight_page_prefetches"]) == pages
+    assert int(stats["weight_page_prefetch_bytes"]) == physical
+    assert int(stats["host_operations"]) == 0
+    check(work / "paged.0.bin", expected, output)
+
+    # Reject a nested v44 container before decoding a second block table.
+    child = data.index(data[:8], 12)
+    corrupt = work / "nested.ftlpu"
+    corrupt.write_bytes(data[:child + 8] + bytes([44]) + data[child + 9:])
+    bad = subprocess.run([args.runner, corrupt, work / "inputs.txt", prefix],
+                         capture_output=True, text=True)
+    assert bad.returncode and "expected v43 native block" in bad.stderr, bad.stderr
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("compile", "runner", "target-config"):
@@ -166,9 +196,22 @@ def main():
                         np.testing.assert_array_equal(result, results[0])
                     results.append(result)
         check_linear(args, work)
+        # Gate, Up and Down all have short final pages. Down also pads N.
+        check_paged(args, work, (1, 288, 960, 289, "i8", "f32", "f32", scales),
+                    "fused", 1, 4, 6)
+        # Page boundaries within K require persistent MXM partial sums.
+        check_paged(args, work, (1, 8224, 32, 35, "bf16", "f32", "f32", (1.0,) * 3),
+                    "tail", 0, 6, 5)
+        check_paged(args, work, (1, 32, 8224, 33, "i8", "f32", "f32", scales),
+                    "tail", 1, 5, 7)
+        for shape in [(32, 32, 2080, 32), (1, 1024, 1024, 32),
+                      (32, 576, 1536, 576), (128, 576, 1536, 576),
+                      (32, 2048, 768, 2048), (32, 1536, 8960, 1536)]:
+            binary = compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0)
+            assert int.from_bytes(binary.read_bytes()[8:12], "little") == 44
         for shape, error in [((1, 32, 33, 32), "K divisible by 32"),
-                             ((32, 32, 2080, 32), "NVX1 capacity"),
-                             ((1, 1024, 1024, 32), "resident SRAM")]:
+                             ((32, 8224, 32, 32), "resident SRAM"),
+                             ((32, 32, 32, 8193), "resident SRAM")]:
             compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0, error)
 
 

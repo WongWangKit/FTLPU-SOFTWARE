@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <limits>
 #include <span>
 #include <set>
@@ -1489,6 +1490,29 @@ void read_native_images(Reader& reader, BinaryProgram& program) {
     validate_native_compute_images(program);
 }
 
+constexpr std::size_t max_blocks = 65536;
+constexpr std::size_t max_block_bytes = 16 * 1024 * 1024;
+
+template<class Reader>
+void read_native_blocks(Reader& reader, BinaryProgram& program)
+{
+    const auto count = read_le<std::uint32_t>(reader);
+    if (!count || count > max_blocks) throw std::invalid_argument("invalid native block count");
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto size = read_le<std::uint32_t>(reader);
+        if (size < 12 || size > max_block_bytes) throw std::invalid_argument("invalid native block length");
+        std::vector<std::uint8_t> bytes(size);
+        if constexpr (std::is_same_v<Reader, ByteReader>)
+            reader.read_bytes(bytes.data(), size);
+        else if (!reader.read(reinterpret_cast<char*>(bytes.data()), size))
+            throw std::runtime_error("truncated native block");
+        // Require a v43 leaf before calling the ordinary reader. No nesting.
+        if (bytes[8] != 43 || bytes[9] || bytes[10] || bytes[11])
+            throw std::invalid_argument("expected v43 native block");
+        program.native_blocks.push_back(read_binary_program(std::span<const std::uint8_t>(bytes)));
+    }
+}
+
 struct BinaryHeader {
     BinaryProgram program;
     std::uint32_t version;
@@ -1670,6 +1694,7 @@ BinaryHeader read_header(ByteReader& reader)
         read_barrier_sections(reader, program, barrier_event_count);
     if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); validate_queue_sync_plan(program, false); }
     if (version >= 43) read_native_images(reader, program);
+    if (version >= 44) read_native_blocks(reader, program);
     return {std::move(program), version, queue_count, relocation_count,
         address_relocation_count, weight_page_use_count,
         stream_release_count, transport_queue_count};
@@ -1890,6 +1915,39 @@ void validate_routing_program(const BinaryProgram& program, bool commands)
     }
     for(const auto& e:program.queue_sync_plan.events)if(e.source==QueueEventSource::Routing)
         for(auto instance:e.page_use_indices)if(!completions.contains(instance))throw std::runtime_error("Routing event has no device command");
+}
+
+void validate_native_blocks(const BinaryProgram& program)
+{
+    if (program.native_blocks.empty()) return;
+    const auto incompatible = [](const BinaryProgram& p) {
+        return p.common_barrier_protocol || p.queue_control_protocol || p.transport_overlap_protocol ||
+               !p.transport_queues.empty() || !p.routing_descriptors.empty() || p.queue_link_source.required ||
+               !p.address_relocations.empty() || !p.scale_relocations.empty();
+    };
+    if (program.native_blocks.size() > max_blocks || incompatible(program) ||
+        !program.native_compute_images.empty() || !program.queues.empty() || !program.weight_page_uses.empty())
+        throw std::invalid_argument("invalid native block container");
+    auto remaining = program.max_cycle;
+    for (const auto& block : program.native_blocks) {
+        if (!block.native_blocks.empty() || !block.bindings.empty() || incompatible(block) ||
+            block.target_abi != program.target_abi || block.target_name != program.target_name ||
+            block.native_compute_images.empty() || !block.max_cycle || block.max_cycle > remaining)
+            throw std::invalid_argument("invalid native launch block");
+        remaining -= block.max_cycle;
+        std::set<std::uint32_t> inputs;
+        for (const auto& use : block.weight_page_uses) {
+            const auto it = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const auto& b) {
+                return b.access == BindingAccess::Input && b.index == use.binding_index && b.paged_weight;
+            });
+            if (it == program.bindings.end() || use.page_index >= it->page_count ||
+                resolve_weight_page_placement(*it, use.page_index).bank != use.bank ||
+                !inputs.insert(use.binding_index).second || use.runtime_prefetch || use.ready_cycle ||
+                use.release_cycle != block.max_cycle || use.transport_launch_event_id || use.transport_launch_cycle)
+                throw std::invalid_argument("invalid native block weight page");
+        }
+    }
+    if (remaining) throw std::invalid_argument("native block cycle total mismatch");
 }
 
 void validate_native_compute_images(const BinaryProgram& program)
@@ -2122,8 +2180,9 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
     validate_native_compute_images(program);
+    validate_native_blocks(program);
     os.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-    write_scalar<std::uint32_t>(os, program.native_compute_images.empty() ? 42u : kBinaryFormatVersion);
+    write_scalar<std::uint32_t>(os, !program.native_blocks.empty() ? 44u : program.native_compute_images.empty() ? 42u : 43u);
     if (program.target_name.empty()
         || program.target_name.size() > std::numeric_limits<std::uint16_t>::max()
         || program.target_abi == 0)
@@ -2199,13 +2258,24 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
     const auto routingWords=encode_routing_descriptors(program.routing_descriptors);
     write_le<std::uint32_t>(os,static_cast<std::uint32_t>(routingWords.size()));
     for(auto w:routingWords)write_le<std::uint32_t>(os,w);
-    if (!program.native_compute_images.empty()) {
+    if (!program.native_compute_images.empty() || !program.native_blocks.empty()) {
         write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_compute_images.size()));
         for (const auto& image : program.native_compute_images) {
             write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.kind));
             write_le<std::uint32_t>(os, image.unit);
             write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.words.size()));
             for (auto word : image.words) write_le<std::uint32_t>(os, word);
+        }
+    }
+    if (!program.native_blocks.empty()) {
+        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_blocks.size()));
+        for (const auto& block : program.native_blocks) {
+            std::ostringstream stream(std::ios::binary);
+            write_binary_program(block, stream);
+            const auto bytes = stream.str();
+            if (bytes.size() > max_block_bytes) throw std::invalid_argument("native block too large");
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(bytes.size()));
+            os.write(bytes.data(), bytes.size());
         }
     }
     for (std::size_t queue_id = 0;
@@ -2363,6 +2433,7 @@ BinaryProgram read_binary_program(std::istream& is)
         read_barrier_sections(is, program, barrier_event_count);
     if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); validate_queue_sync_plan(program, false); }
     if (version >= 43) read_native_images(is, program);
+    if (version >= 44) read_native_blocks(is, program);
     program.queues.reserve(queue_count - transport_queue_count);
 
     for (std::uint32_t queue_id = 0; queue_id < queue_count; ++queue_id) {
@@ -2473,6 +2544,7 @@ BinaryProgram read_binary_program(std::istream& is)
 
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_blocks(program);
     return program;
 }
 
@@ -2488,7 +2560,7 @@ BinaryProgram read_binary_program_metadata(std::istream& is)
     if (version >= 39 && version <= kBinaryFormatVersion) {
         is.seekg(start);
         auto metadata=read_binary_program(is);
-        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear(); metadata.native_blocks.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }
@@ -2778,6 +2850,7 @@ BinaryProgram read_binary_program(std::span<const std::uint8_t> data)
         throw std::runtime_error("FTLPU binary has trailing data");
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_blocks(program);
     return std::move(program);
 }
 
@@ -2786,7 +2859,7 @@ BinaryProgram read_binary_program_metadata(
 {
     if (data.size() >= 12 && data[8] >= 39 && data[8] <= kBinaryFormatVersion && data[9] == 0 && data[10] == 0 && data[11] == 0) {
         auto metadata=read_binary_program(data);
-        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear(); metadata.native_blocks.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }

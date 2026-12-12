@@ -119,6 +119,9 @@ public:
 
 private:
     void execute_invocation(std::size_t index, std::size_t drain_cycles, bool await_quiescence);
+    enum class LaunchKind { Standalone, IntermediateBlock, FinalBlock };
+    void execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
+                        std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding);
     struct DeviceValue {
         BinaryBinding binding{};
         std::uint64_t target_abi{0};
