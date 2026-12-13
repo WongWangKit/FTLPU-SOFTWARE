@@ -1920,20 +1920,62 @@ void validate_routing_program(const BinaryProgram& program, bool commands)
 void validate_native_blocks(const BinaryProgram& program)
 {
     if (program.native_blocks.empty()) return;
-    const auto incompatible = [](const BinaryProgram& p) {
-        return p.common_barrier_protocol || p.queue_control_protocol || p.transport_overlap_protocol ||
-               !p.transport_queues.empty() || !p.routing_descriptors.empty() || p.queue_link_source.required ||
+    const auto incompatible = [](const BinaryProgram& p, bool routed = false) {
+        return p.common_barrier_protocol || p.queue_control_protocol != routed || p.transport_overlap_protocol ||
+               !p.transport_queues.empty() || (!p.routing_descriptors.empty()) != routed || p.queue_link_source.required ||
                !p.address_relocations.empty() || !p.scale_relocations.empty();
     };
     if (program.native_blocks.size() > max_blocks || incompatible(program) ||
         !program.native_compute_images.empty() || !program.queues.empty() || !program.weight_page_uses.empty())
         throw std::invalid_argument("invalid native block container");
+    // A routed page owns its C2C weight table and QCTL completion fence.
+    // Never mix it with ordinary FFN prefetches or static launch blocks.
+    const bool routed = !program.native_blocks.front().routing_descriptors.empty();
+    std::vector<std::uint32_t> routing_plan;
+    std::uint64_t previous_end = 0;
+    std::optional<RoutingTensorView> partial;
     auto remaining = program.max_cycle;
     for (const auto& block : program.native_blocks) {
-        if (!block.native_blocks.empty() || !block.bindings.empty() || incompatible(block) ||
+        if (!block.native_blocks.empty() || !block.bindings.empty() || incompatible(block, routed) ||
             block.target_abi != program.target_abi || block.target_name != program.target_name ||
             block.native_compute_images.empty() || !block.max_cycle || block.max_cycle > remaining)
             throw std::invalid_argument("invalid native launch block");
+        if (routed) {
+            const auto& descriptors = block.routing_descriptors;
+            const auto count = [&](RoutingOpcode op) {
+                return std::ranges::count_if(descriptors, [op](const auto& d) { return d.opcode == op; });
+            };
+            const bool last = &block == &program.native_blocks.back();
+            if (!block.weight_page_uses.empty() || count(RoutingOpcode::SelectVxm) != 1 ||
+                count(RoutingOpcode::Plan) != 1 || count(RoutingOpcode::WeightTable) != 1 ||
+                count(RoutingOpcode::Dispatch) != 1 || count(RoutingOpcode::ExpertTemplate) != 1 ||
+                count(RoutingOpcode::Combine) != (last ? 1 : 0))
+                throw std::invalid_argument("invalid routed native block sequence");
+            // AssignmentBase identifies the same SRAM partial on every page.
+            // Reject a changed routing plan or overlapping DDR page images.
+            std::vector<RoutingDescriptor> plan;
+            for (const auto& d : descriptors) {
+                if (d.opcode == RoutingOpcode::WeightTable) {
+                    const auto& table = d.weight_table;
+                    for (std::size_t i = 0; i < table.segments; ++i) {
+                        const auto seg = expert_weight_segment(table, i);
+                        if (seg.ddr_address < previous_end)
+                            throw std::invalid_argument("routed weight pages must be disjoint and ordered");
+                        previous_end = seg.ddr_address + std::uint64_t(seg.vector_count) * hw::kPhysicalVectorBytes;
+                    }
+                } else if (d.opcode == RoutingOpcode::ExpertTemplate) {
+                    if (!partial) partial = d.expert_template.output;
+                    else if (d.expert_template.output != *partial)
+                        throw std::invalid_argument("routed expert partial layout changed");
+                } else if (d.opcode != RoutingOpcode::Combine) {
+                    plan.push_back(d);
+                }
+            }
+            const auto encoded = encode_routing_descriptors(plan);
+            if (routing_plan.empty()) routing_plan = encoded;
+            else if (routing_plan != encoded)
+                throw std::invalid_argument("routing plan changed across expert pages");
+        }
         remaining -= block.max_cycle;
         std::set<std::uint32_t> inputs;
         for (const auto& use : block.weight_page_uses) {

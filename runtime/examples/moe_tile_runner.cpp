@@ -73,7 +73,8 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
                    const std::vector<std::uint16_t> &routed_gate_up,
                    const std::vector<std::uint16_t> &routed_down,
                    const std::vector<std::uint16_t> &shared_gate_up,
-                   const std::vector<std::uint16_t> &shared_down) {
+                   const std::vector<std::uint16_t> &shared_down,
+                   unsigned first, unsigned columns) {
   const auto intermediate = shared_down.size() / width;
   for (unsigned expert = 0; expert < table.experts; ++expert) {
     const auto base = table.words.at(2 * expert);
@@ -88,12 +89,16 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
     for (unsigned index = 0; index < count; ++index) {
       const auto segment = expert_weight_segment(table, base + index);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-      if (index < 6 && segment.vector_count != intermediate)
+      const bool restore = first && (index == 4 || index == 5);
+      if (index < 6 && segment.vector_count != columns + (restore ? width : 0))
         throw std::invalid_argument("inconsistent NMX2 expert panel count");
       rt::stage_native_expert_segment(system, segment, index,
           [&](unsigned projection, unsigned output, unsigned input) {
-            return projection < 2 ? gate_up[(projection * intermediate + output) * width + input]
-                                  : down[output * intermediate + input];
+            if (projection < 2)
+              return gate_up[(projection * intermediate + first + output) * width + input];
+            if (input >= columns)
+              return std::uint16_t(input - columns == output ? 0x3f80 : 0); // BF16 identity
+            return down[output * intermediate + first + input];
           });
 #else
       if (segment.vector_count != (index < 16 ? 12u : 1u))
@@ -117,12 +122,14 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
   }
 }
 
+struct PageStats {
+  std::uint64_t bytes{}, hits{}, wait{}, gathered{}, start{};
+};
+
 void dump(const std::filesystem::path &out, C2cDmaSystem &system, rt::CModelRuntime &runtime,
-          const RouteSelectDescriptor &select) {
+          const RouteSelectDescriptor &select, const PageStats &totals, std::size_t pages) {
   const auto &chip = system.chip();
   const auto &routing = chip.routing();
-  const auto &stats = routing.statistics();
-  const auto weights = chip.expert_weights().statistics();
   auto output = runtime.download_output(0);
   std::ofstream raw(out / "output.bf16", std::ios::binary);
   raw.write(reinterpret_cast<const char *>(output.data()), output.size());
@@ -151,12 +158,13 @@ void dump(const std::filesystem::path &out, C2cDmaSystem &system, rt::CModelRunt
     tasks << t.task.expert_id << ',' << t.task.assignment_base << ',' << t.task.valid_rows
           << ',' << t.start_cycle << ',' << t.finish_cycle + 1 << '\n';
   stats_out << "{\"physical_cycles\":" << runtime.physical_cycles()
-            << ",\"program_start\":" << runtime.program_load_statistics().program_start.value_or(0)
-            << ",\"gathered_vectors\":" << stats.gathered_vectors
+            << ",\"program_start\":" << totals.start
+            << ",\"weight_pages\":" << pages
+            << ",\"gathered_vectors\":" << totals.gathered
             << ",\"combine_contributions\":" << chip.routing_combine().statistics().contributions
-            << ",\"weight_c2c_bytes\":" << weights.committed_vectors * hw::kPhysicalVectorBytes
-            << ",\"weight_wait_cycles\":" << weights.wait_cycles
-            << ",\"weight_residency_hits\":" << weights.residency_hits
+            << ",\"weight_c2c_bytes\":" << totals.bytes
+            << ",\"weight_wait_cycles\":" << totals.wait
+            << ",\"weight_residency_hits\":" << totals.hits
             << ",\"mxm_gate_weight_hits\":" << chip.expert_macros().gate_weight_hits()
             << "}\n";
   runtime.write_execution_trace_csv(out / "pipeline.csv");
@@ -169,23 +177,36 @@ int main(int argc, char **argv) try {
   if (argc != 4)
     throw std::invalid_argument("usage: ftlpu-moe-run program.ftlpu operands.bf16 output-directory");
   const auto program = rt::read_binary_program(argv[1]);
-  const auto &select = find(program, RoutingOpcode::SelectVxm).select;
-  const auto &plan = find(program, RoutingOpcode::Plan).plan;
-  const auto &table = find(program, RoutingOpcode::WeightTable).weight_table;
-  const auto &combine = find(program, RoutingOpcode::Combine).combine;
-  if (!plan.softmax_selected || !plan.shared_gate_logits.present() ||
-      table.experts != select.experts + 1 || combine.destination.columns != width)
-    throw std::invalid_argument("expected a compiled Qwen3-Next BF16 MoE tile");
-
+  const auto pages = std::max<std::size_t>(1, program.native_blocks.size());
+  const auto page = [&](std::size_t i) -> const rt::BinaryProgram& {
+    return program.native_blocks.empty() ? program : program.native_blocks.at(i);
+  };
+  const auto &select = find(page(0), RoutingOpcode::SelectVxm).select;
+  const auto task_rows = find(page(0), RoutingOpcode::Dispatch).dispatch.block_rows;
+  const auto &combine = find(page(pages - 1), RoutingOpcode::Combine).combine;
+  std::vector<unsigned> widths;
+  unsigned intermediate = 0;
+  for (std::size_t i = 0; i < pages; ++i) {
+    const auto &block = page(i);
+    const auto &route = find(block, RoutingOpcode::SelectVxm).select;
+    const auto &plan = find(block, RoutingOpcode::Plan).plan;
+    const auto &table = find(block, RoutingOpcode::WeightTable).weight_table;
+    if (!plan.softmax_selected || !plan.shared_gate_logits.present() ||
+        route.tokens != select.tokens || route.k != select.k || route.experts != select.experts ||
+        find(block, RoutingOpcode::Dispatch).dispatch.block_rows != task_rows ||
+        table.experts != select.experts + 1 || combine.destination.columns != width)
+      throw std::invalid_argument("expected compatible Qwen3-Next BF16 MoE pages");
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-  const auto intermediate = expert_weight_segment(table, table.words.at(0)).vector_count;
-  const auto task_rows = find(program, RoutingOpcode::Dispatch).dispatch.block_rows;
-  if (!intermediate || intermediate % width || intermediate > 8 * width)
-    throw std::invalid_argument("invalid NMX2 expert width");
+    const auto columns = expert_weight_segment(table, table.words.at(0)).vector_count;
+    if (!columns || columns % width || columns > 8 * width)
+      throw std::invalid_argument("invalid NMX2 expert page width");
 #else
-  constexpr auto intermediate = width;
-  constexpr auto task_rows = rt::kMoeTileRows;
+    constexpr auto columns = width;
 #endif
+    widths.push_back(columns);
+    intermediate += columns;
+  }
+
   std::ifstream operands(argv[2], std::ios::binary);
   const auto hidden = read_bytes(operands, select.tokens * width * 2);
   const auto router = read_words(operands, select.experts * width);
@@ -206,6 +227,8 @@ int main(int argc, char **argv) try {
   // it can be overwritten, in actual expert execution order.
   std::ofstream swiglu(out / "expert_swiglu.bf16", std::ios::binary);
   std::uint64_t last_finish = 0;
+  unsigned first = 0, columns = 0, captured = 0;
+  PageStats totals;
   rt::CModelRuntime runtime(*system, [&](TspSliceSystem::LogSinks sinks) {
     system->tick(sinks);
     const auto &chip = system->chip();
@@ -218,23 +241,47 @@ int main(int argc, char **argv) try {
 #else
     const auto &mem = chip.mem_array(Hemisphere::East);
 #endif
-    for (unsigned row = 0; row < trace.back().task.valid_rows; ++row)
-      for (unsigned column = 0; column < intermediate; ++column)
+    for (unsigned row = 0; row < trace.back().task.valid_rows; ++row) {
+      // Reassemble only the diagnostic file. The actual partial sums stay
+      // in device SRAM, keyed by assignment_base, between timed launches.
+      swiglu.seekp(2 * (std::uint64_t(captured++) * intermediate + first));
+      for (unsigned column = 0; column < columns; ++column)
         for (unsigned byte = 0; byte < 2; ++byte)
-          swiglu.put(static_cast<char>(mem.sram_byte(48 + byte, 0, 220 + (column / width) * task_rows + row, column % width)));
+          swiglu.put(static_cast<char>(mem.sram_byte(48 + byte, 0,
+              220 + (column / width) * task_rows + row, column % width)));
+    }
   });
   runtime.enable_execution_trace();
-  runtime.load_timed(program);
-  runtime.upload_input(0, hidden);
-  runtime.upload_input(1, hidden);
-  stage_router(*system, router, shared_gate);
-  stage_experts(*system, table, gate_up, down, shared_gate_up, shared_down);
-  if (!runtime.run_until_complete(300000 * (intermediate / width)) || !runtime.can_load_program())
-    throw std::runtime_error("MoE program did not drain");
-  if (!swiglu)
-    throw std::runtime_error("could not write expert SwiGLU output");
-
-  dump(out, *system, runtime, select);
+  // Stage every page once. Only the RCU selects which experts to transfer.
+  for (std::size_t i = 0; i < pages; ++i) {
+    const auto &table = find(page(i), RoutingOpcode::WeightTable).weight_table;
+    stage_experts(*system, table, gate_up, down, shared_gate_up, shared_down, first, widths[i]);
+    first += widths[i];
+  }
+  first = 0;
+  for (std::size_t i = 0; i < pages; ++i) {
+    auto block = page(i);
+    block.bindings = program.bindings;
+    columns = widths[i];
+    captured = 0;
+    runtime.configure_execution_trace_segment(0, i != 0);
+    runtime.load_timed(block);
+    runtime.upload_input(0, hidden);
+    runtime.upload_input(1, hidden);
+    stage_router(*system, router, shared_gate);
+    if (!runtime.run_until_complete(300000 * (columns / width)) || !runtime.can_load_program())
+      throw std::runtime_error("MoE page did not drain");
+    if (!swiglu || captured != select.tokens * (select.k + 1))
+      throw std::runtime_error("incomplete expert SwiGLU page");
+    if (!i) totals.start = runtime.program_load_statistics().program_start.value_or(0);
+    const auto &weights = system->chip().expert_weights().statistics();
+    totals.bytes += weights.committed_vectors * hw::kPhysicalVectorBytes;
+    totals.wait += weights.wait_cycles;
+    totals.hits += weights.residency_hits;
+    totals.gathered += system->chip().routing().statistics().gathered_vectors;
+    first += columns;
+  }
+  dump(out, *system, runtime, select, totals, pages);
   return 0;
 } catch (const std::exception &error) {
   std::cerr << error.what() << '\n';

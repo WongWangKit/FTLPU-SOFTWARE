@@ -270,7 +270,7 @@ U append_swiglu(BinaryProgram& program, VxmProgram& vxm, bool bf16,
         write(west, hidden.slice + b, b, c + cast_latency);
     return cast + rows * slot;
 }
-constexpr U swiglu_rows = 4096 / 2; // one NVX1 activation and one cast per vector
+using nmx2::swiglu_rows;
 constexpr U depth = hw::kSramDepthRows;
 
 U weight_rows(const NativeProjection& p)
@@ -280,15 +280,7 @@ U weight_rows(const NativeProjection& p)
 
 U page_size(const NativeProjection& p, U swiglu_m = 0)
 {
-    // Keep whole output groups together whenever one reduction fits.
-    const U k = static_cast<U>(p.k);
-    if (k > depth) return depth;
-    U groups = depth / k;
-    // Split output groups before M so each weight page is read only once
-    // when a complete row stripe fits in the accumulator and NVX1.
-    if (swiglu_m)
-        groups = std::min(groups, std::max<U>(1, swiglu_rows / swiglu_m));
-    return std::min(weight_rows(p), groups * k);
+    return nmx2::weight_page_rows(weight_rows(p), static_cast<U>(p.k), swiglu_m);
 }
 
 void finish_block(BinaryProgram& parent, BinaryProgram& block, U cycles,

@@ -458,8 +458,8 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         experts >= ftlpu::ExpertWeightTableDescriptor::max_segments /
                        ftlpu::software::runtime::kMoeTileSegments)
         throw std::runtime_error("MoE requires BF16 H=32, T<=32, equal routed/shared F and a resident weight table");
-    if (intermediate <= 0 || intermediate % width || intermediate > 8 * width)
-        throw std::runtime_error("NMX2 expert F must be 1..8 full 32-column panels");
+    if (intermediate <= 0 || intermediate % width || intermediate > UINT32_MAX)
+        throw std::runtime_error("NMX2 expert F requires full 32-column panels");
     if (intermediate != width && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
         throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
 
@@ -521,6 +521,11 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     tile.program.hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
     tile.program.target_name = profile->name();
     tile.program.target_abi = ftlpu::software::runtime::executable_target_abi(tile.program.hardware);
+    for (auto& block : tile.program.native_blocks) {
+        block.hardware = tile.program.hardware;
+        block.target_name = tile.program.target_name;
+        block.target_abi = tile.program.target_abi;
+    }
 #endif
     ftlpu::software::runtime::write_binary_program(tile.program, args.output);
     return true;
