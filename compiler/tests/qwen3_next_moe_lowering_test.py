@@ -81,7 +81,12 @@ def compare(reference, observed):
     expected_weights = np.array([record[3] for record in expected_records])
     np.testing.assert_allclose(weights, expected_weights, rtol=0.008, atol=0)
 
-    active = list(dict.fromkeys(int(expert) for row in ids for expert in (*row, experts)))
+    cycles = json.loads((observed / "cycles.json").read_text(encoding="utf-8"))
+    active = [int(expert) for row in ids for expert in (*row, experts)]
+    if cycles.get("expert_groups", 1) == 1:
+        active = list(dict.fromkeys(active))
+    else:
+        assert cycles["expert_groups"] == tokens
     covered = []
     task_experts = []
     for task in rows(observed / "tasks.csv"):
@@ -101,7 +106,6 @@ def compare(reference, observed):
     relative_l2 = float(np.linalg.norm(error) / np.linalg.norm(expected))
     assert peak > 0 and relative_l2 < 0.025, relative_l2
     assert error.max() < 0.03 * peak, error.max()
-    cycles = json.loads((observed / "cycles.json").read_text(encoding="utf-8"))
     assert cycles["program_start"] > 0
     panels = expected.shape[-1] // 32
     assert cycles["gathered_vectors"] == 2 * panels * len(expected_records) * cycles.get("weight_pages", 1)

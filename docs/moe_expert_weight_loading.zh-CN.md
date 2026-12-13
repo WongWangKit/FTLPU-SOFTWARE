@@ -52,3 +52,21 @@ WEIGHT_READY 是设备消费者端口的任务级通知，不是可被下一块�
 新增三组权重用例，共享已有 [3,3,1] 专家任务和工具：驻留复用、真实两段 DDR/RX/MEM 搬运及最后提交、旧任务身份/非法表/忙时程序切换。预期三次 WEIGHT_READY、四次段 DMA、六个物理向量写入、一次驻留命中。只运行受影响的定向回归。
 
 2026-11-04，Windows / MSVC / Release 验证通过：routing_runtime_test（包含新增三组、第一部分三组和原有直接/定时装载用例）、subsystem.routing.control、unit.mem.array、subsystem.c2c.dma_ddr4、binary_queue_control_test、program_load_runtime_test。新增权重用例使用直接装载，最终数据逐字节一致；均记录四次段加载、六个已提交向量、一次驻留命中、68 次描述符字读取。第二组还通过真实 MEM Read 验证就绪后的读访问，并确认覆盖写入被拒绝。未重跑全部算子数值回归，未接入实际专家计算。
+
+## NMX2 的 Qwen3-Next 分组执行
+
+LPU32（cmodel 274d4c4）每个 BF16 专家占用 10 个物理段。单表可容纳 24 个路由专家和 1 个共享专家。超过该容量时，编译器生成带有全局路由前缀和驻留专家页的 v44 容器。每次启动仍使用一张物理表。
+
+1. NMX2 每次投影最多 32 列路由权重，将所有分块写入同一个分数张量。最后一块完成后，RCU 对全部专家执行一次 SELECT。
+2. `ftlpu-moe-run` 为每个 token 创建一组驻留槽位。它按全局 ID 升序映射入选的 K 个专家，再追加共享专家。这样并列分数仍按全局 ID 决定顺序。运行器通过文件偏移读取该组的 Gate/Up 和 Down，共享权重只读一次。不同 token 选中相同专家时仍会重复读取路由专家权重。
+3. 每页在设备上重算入选分数并执行 SelectVxm、归一化、共享门控和专家调度。运行器逐页核对全局 ID 和分数。Down 部分和保留在设备 SRAM，最后一页执行 Combine。主机仅在启动之间组织数据，通用 ModelSession 尚不支持这种分组装载。
+
+该路径要求归一化 softmax、sigmoid 共享专家、相同的路由和共享 F，且 H、F 为 32 的倍数。每个 tile 至多 32 个 token。全局 SELECT 可使用全部 1024 个路由专家编号。局部 PLAN 为共享专家预留一个 Top-K 槽，限制为 K ≤ 15，实际每页宽度还受 SRAM 和描述符容量约束。
+
+完整尺寸单 token 测试使用确定性合成 BF16 权重，参数为 H=2048、F=512、E=512、K=10。准备一个尚不存在的输出目录，预留约 3.3 GB 空间。从软件仓库根目录运行以下命令，将路径替换为对应的 Release 构建和硬件配置。
+
+```text
+python compiler/tests/native_moe_tile_test.py --compile <ftlpu-compile> --runner <ftlpu-moe-run> --target-config <ftlpu-lpu32.json> --full-qwen <output-dir>
+```
+
+`verification.json` 中的 `expert_operand_bytes` 统计从文件读取的专家矩阵字节数，不含输入、路由矩阵和共享门控向量。该用例预期为 11 × 6 × H × F = 69,206,016 字节。`weight_c2c_bytes` 单独统计设备权重传输，包含跨页恢复和零平面。`physical_cycles` 不含主机文件读取时间。

@@ -69,6 +69,22 @@ unsigned memq(unsigned side, unsigned slice, unsigned bank) {
       static_cast<Hemisphere>(side), slice, bank));
 }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
+BinaryProgram router_projection(unsigned tokens, unsigned hidden, unsigned experts,
+                                bool bf16_logits, unsigned panel = 0) {
+  NativeProjection spec{tokens, hidden, experts};
+  spec.activation = {50, 0, 300};
+  spec.weight = {0, 1, 128};
+  // BF16 logits occupy the upper bytes of zero-initialized FP32 planes.
+  spec.result = {bf16_logits ? 42u : 40u, 0, 500 + panel * tokens};
+  spec.bf16_output = bf16_logits;
+  // The native projection implementation is linked only for LPU32.
+  if constexpr (hw::kTileRows == 4 && hw::kLanesPerTile == 8 &&
+                hw::kMemBytesPerLane == 1 && hw::kMemSliceColumns >= 52)
+    return build_native_projection(spec, false);
+  else
+    throw std::invalid_argument("native MoE requires LPU32");
+}
+
 constexpr unsigned panel_limit = 8; // 32 RCU bindings, four per Gate/Up input panel
 void append_expert_page(BinaryProgram&, ExpertMacroTemplateDescriptor&, unsigned, unsigned, bool);
 #endif
@@ -474,18 +490,7 @@ struct TileEmitter {
   }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
   void build_router(bool bf16_logits) {
-    NativeProjection spec{T, input.columns, E};
-    spec.activation = {50, 0, 300};
-    spec.weight = {0, 1, 128};
-    // BF16 logits occupy the upper bytes of zero-initialized FP32 planes.
-    spec.result = {bf16_logits ? 42u : 40u, 0, 500};
-    spec.bf16_output = bf16_logits;
-    // The native projection implementation is linked only for LPU32.
-    if constexpr (hw::kTileRows == 4 && hw::kLanesPerTile == 8 &&
-                  hw::kMemBytesPerLane == 1 && hw::kMemSliceColumns >= 52)
-      program = build_native_projection(spec, false);
-    else
-      throw std::invalid_argument("native MoE requires LPU32");
+    program = router_projection(T, input.columns, E, bf16_logits);
   }
 #else
   void build_router(bool bf16_logits) {
@@ -817,6 +822,66 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
 } // namespace
 #endif
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+namespace {
+// The RCU can rank more experts than its weight descriptors can hold.
+// Project all router columns first. After global SELECT drains, each token
+// uses the same K+1 resident slots (including its sigmoid shared expert).
+MoeTileProgram grouped_moe(const MoeTileConfig &config) {
+  // Global SELECT has no shared candidate. Only the resident PLAN needs
+  // the extra expert ID and one free Top-K slot.
+  if (!config.normalize_selected_logits || !config.vxm_topk || !config.shared_sigmoid_gate ||
+      config.experts > RoutingConfig::max_experts || config.k >= RoutingConfig::max_k)
+    throw std::invalid_argument("grouped MoE requires normalized Qwen routing within RCU capacity");
+  auto local = config;
+  local.tokens = local.task_rows = 1;
+  local.experts = config.k;
+  auto tile = build_moe_tile_program(local);
+  auto &resident = tile.program;
+  BinaryProgram parent;
+  parent.hardware = resident.hardware;
+  parent.target_name = resident.target_name;
+  parent.target_abi = resident.target_abi;
+  parent.bindings = std::move(resident.bindings);
+  // The global projection uses a single SRAM panel of router weights.
+  // Consecutive launches write distinct columns of the same score tensor.
+  for (unsigned first = 0; first < config.experts; first += kMoeTileWidth) {
+    const auto n = std::min(kMoeTileWidth, config.experts - first);
+    auto projection = router_projection(config.tokens, config.hidden_width, n, true,
+                                        first / kMoeTileWidth);
+    projection.hardware = parent.hardware;
+    projection.target_abi = parent.target_abi;
+    projection.target_name = parent.target_name;
+    if (first + n == config.experts) {
+      RoutingProgramBuilder builder(projection);
+      RouteSelectDescriptor select;
+      select.tokens = config.tokens;
+      select.experts = config.experts;
+      select.k = config.k;
+      select.choice_scores = view(RoutingElement::F32, config.tokens, config.experts, MoeTilePorts::scores);
+      builder.select(select, 1);
+      builder.completion_event(77, {1});
+      builder.wait_for(QueueKind::Mem, static_cast<std::uint16_t>(memq(1, 30, 0)), 77);
+      for (auto &q : projection.queues)
+        if (q.kind == QueueKind::Routing)
+          q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(projection.max_cycle)});
+    }
+    parent.max_cycle += projection.max_cycle;
+    parent.native_blocks.push_back(std::move(projection));
+  }
+  parent.max_cycle += resident.max_cycle;
+  if (resident.native_blocks.empty()) {
+    resident.bindings.clear();
+    parent.native_blocks.push_back(std::move(resident));
+  } else {
+    for (auto &block : resident.native_blocks)
+      parent.native_blocks.push_back(std::move(block));
+  }
+  return {std::move(parent), std::move(tile.segments)};
+}
+} // namespace
+#endif
+
 MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
   auto config = request;
 #if __has_include("ftlpu/sxm/native_packet.hpp")
@@ -828,9 +893,15 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
 #endif
   const auto total_experts = std::uint64_t(config.experts) + config.shared_sigmoid_gate;
   if (!config.tokens || config.tokens > kMoeTileWidth || !config.experts ||
-      !config.k || config.k > config.experts ||
-      total_experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments)
-    throw std::invalid_argument("MoE tile exceeds token, Top-K or DMA segment capacity");
+      !config.k || config.k > config.experts)
+    throw std::invalid_argument("MoE tile exceeds token or Top-K capacity");
+  if (total_experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    return grouped_moe(config);
+#else
+    throw std::invalid_argument("legacy MoE exceeds DMA segment capacity");
+#endif
+  }
   if ((config.gate_direct || config.gate_weight_reuse) &&
       (!config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate))
     throw std::invalid_argument("Triton expert schedule requires normalized VXM TopK and a sigmoid shared expert");

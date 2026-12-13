@@ -2703,6 +2703,10 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       std::getenv("FTLPU_SESSION_EXECUTE_LINKED_IMAGE"))
     throw std::invalid_argument("native blocks require C2C and complete native launches");
   validate_native_blocks(program);
+  for (const auto& block : program.native_blocks)
+    if (block.routing_descriptors.size() == 1 &&
+        block.routing_descriptors.front().opcode == RoutingOpcode::Select)
+      throw std::invalid_argument("grouped MoE needs the expert operand loader (ftlpu-moe-run)");
   last_linked_program_ = std::move(program);
   const auto& blocks = last_linked_program_->native_blocks;
   if (const char *path = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))

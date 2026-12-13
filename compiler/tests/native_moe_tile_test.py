@@ -50,13 +50,13 @@ def fixture(work, intermediate, h=32, tokens=5):
     return np.stack([expert(i)[1] for i in range(experts + 1)])
 
 
-def kernel(intermediate, experts=4, h=32, tokens=5):
+def kernel(intermediate, experts=4, h=32, tokens=5, k=2):
     return f"""module {{
   func.func @moe(%x: tensor<{tokens}x{h}xbf16>, %r: tensor<{experts}x{h}xbf16>, %gu: tensor<{experts}x{2 * intermediate}x{h}xbf16>,
                  %d: tensor<{experts}x{h}x{intermediate}xbf16>, %sgu: tensor<{2 * intermediate}x{h}xbf16>, %sd: tensor<{h}x{intermediate}xbf16>,
                  %s: tensor<1x{h}xbf16>) -> tensor<{tokens}x{h}xbf16> {{
     %y = "ftlpu.kernel.moe"(%x, %r, %gu, %d, %sgu, %sd, %s) {{
-      k = 2 : i64, score_function = "softmax", group_reduce = "none",
+      k = {k} : i64, score_function = "softmax", group_reduce = "none",
       groups = 1 : i64, top_groups = 1 : i64, choice_bias = false, normalize = true,
       routed_scale = 1.0 : f32, shared_expert = "sigmoid"
     }} : (tensor<{tokens}x{h}xbf16>, tensor<{experts}x{h}xbf16>, tensor<{experts}x{2 * intermediate}x{h}xbf16>, tensor<{experts}x{h}x{intermediate}xbf16>,
@@ -67,12 +67,92 @@ def kernel(intermediate, experts=4, h=32, tokens=5):
 """
 
 
+def grouped_fixture(work, experts, k, h, f, tokens):
+    # Distinct winners from different router panels, with a tie across
+    # panels. Non-selected rows are zero. Only the live FFNs are needed
+    # to build the independent dense reference, even for a 3 GiB operand.
+    rng = np.random.default_rng(116)
+    x = bf16(rng.normal(0, 0.1, (tokens, h)))
+    x[:, :tokens] = np.eye(tokens, dtype="<f4")
+    router = np.zeros((experts, h), dtype="<f4")
+    for token in range(tokens):
+        winners = (np.linspace(experts - 1, 1, k, dtype=int) - token * 13) % experts
+        router[winners, token] = np.arange(k, 0, -1) / 8
+        router[winners[1], token] = router[winners[0], token]
+    scores = bf16(x @ router.T)
+    ids = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+    logits = np.take_along_axis(scores, ids, axis=1)
+    weights = np.exp(logits - logits.max(axis=1, keepdims=True))
+    weights /= weights.sum(axis=1, keepdims=True)
+    shared_gate = bf16(rng.normal(0, 0.05, h))
+    shared = 1 / (1 + np.exp(-bf16(x @ shared_gate)))
+    output = np.zeros_like(x)
+    mid = {}
+    with (work / "operands.bf16").open("wb") as stream:
+        def put(word, tensor):
+            stream.seek(2 * word)
+            (tensor.view("<u4") >> 16).astype("<u2").tofile(stream)
+        put(0, x)
+        put(tokens * h, router)
+        base = (tokens + experts) * h
+        matrix = h * f
+        for e in [*map(int, np.unique(ids)), experts]:
+            gate_up = bf16(rng.normal(0, 0.04, (2 * f, h)))
+            down = bf16(rng.normal(0, 0.04, (h, f)))
+            gu_pos = 2 * e if e < experts else 3 * experts
+            d_pos = 2 * experts + e if e < experts else 3 * experts + 2
+            put(base + gu_pos * matrix, gate_up)
+            put(base + d_pos * matrix, down)
+            gate, up = np.split(bf16(x @ gate_up.T), 2, axis=1)
+            mid[e] = bf16(gate / (1 + np.exp(-gate)) * up)
+            scale = shared if e == experts else ((ids == e) * weights).sum(axis=1)
+            output += scale[:, None] * bf16(mid[e] @ down.T)
+        put(base + 3 * (experts + 1) * matrix, shared_gate)
+    np.savez(work / "reference.npz", ids=ids, logits=logits, weights=weights,
+             shared=shared, experts=experts, output=bf16(output))
+    return np.stack([mid[e][t] for t in range(tokens) for e in (*ids[t], experts)])
+
+
+def run_grouped(args, work, experts, k, h, f, tokens):
+    result = compile_case(args, work, f, experts, h, tokens, k)
+    assert result.returncode == 0, result.stderr
+    expected = grouped_fixture(work, experts, k, h, f, tokens)
+    subprocess.run([args.runner, work / "moe.ftlpu", work / "operands.bf16", work], check=True)
+    compare(work / "reference.npz", work)
+    stats = json.loads((work / "cycles.json").read_text())
+    assert stats["expert_groups"] == tokens
+    assert stats["expert_operand_bytes"] == (tokens * k + 1) * 6 * h * f
+    pages = stats["weight_pages"]
+    vectors = 6 * f * (h // 32) + 4 * pages + 64 * (pages - 1)
+    assert stats["weight_c2c_bytes"] == tokens * (k + 1) * vectors * 32
+    bits = np.fromfile(work / "expert_swiglu.bf16", dtype="<u2")
+    actual = (bits.astype("<u4") << 16).view("<f4").reshape(-1, f)
+    np.testing.assert_allclose(actual, expected, rtol=0.01, atol=1e-6)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compile", required=True)
     parser.add_argument("--runner", required=True)
     parser.add_argument("--target-config", required=True)
+    parser.add_argument("--full-qwen", type=Path, help="run a full-size Qwen3-Next decode MoE in this directory")
     args = parser.parse_args()
+    if args.full_qwen:
+        args.full_qwen.mkdir(parents=True, exist_ok=False)
+        run_grouped(args, args.full_qwen, 512, 10, 2048, 512, 1)
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        run_grouped(args, Path(tmp), 65, 2, 32, 32, 2)
+        # Exercise the full router and compact table with a cheap FFN.
+        run_grouped(args, Path(tmp), 512, 10, 32, 32, 1)
+        result = compile_case(args, Path(tmp), 512, 512, 2048, 1, 10)
+        assert result.returncode == 0, result.stderr
+        # Only the local PLAN adds a shared slot. Global SELECT can
+        # address the last RCU expert, but K must leave one slot free.
+        assert compile_case(args, Path(tmp), 32, 1024, 32, 1, 15).returncode == 0
+        for experts, k in ((1025, 10), (512, 16)):
+            result = compile_case(args, Path(tmp), 32, experts, 32, 1, k)
+            assert result.returncode and "RCU capacity" in result.stderr
     # Single panel, multi-panel, >4 KiB, then full page + one-panel tail.
     for intermediate in (32, 96, 160, 288):
         run_case(args, intermediate)
@@ -107,9 +187,9 @@ def main():
         assert binary.read_bytes().count(b"NMX2") > 3
 
 
-def compile_case(args, work, intermediate, experts=4, h=32, tokens=5):
+def compile_case(args, work, intermediate, experts=4, h=32, tokens=5, k=2):
     source = work / "moe.mlir"
-    source.write_text(kernel(intermediate, experts, h, tokens), encoding="utf-8")
+    source.write_text(kernel(intermediate, experts, h, tokens, k), encoding="utf-8")
     return subprocess.run([args.compile, "--input-stage", "kernel", "--input", source,
                            "--target-config", args.target_config, "--output", work / "moe.ftlpu"],
                           capture_output=True, text=True)

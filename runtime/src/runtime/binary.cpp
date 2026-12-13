@@ -1930,17 +1930,38 @@ void validate_native_blocks(const BinaryProgram& program)
         throw std::invalid_argument("invalid native block container");
     // A routed page owns its C2C weight table and QCTL completion fence.
     // Never mix it with ordinary FFN prefetches or static launch blocks.
-    const bool routed = !program.native_blocks.front().routing_descriptors.empty();
+    // A grouped MoE starts with one native projection per 32 router
+    // columns. Only the last projection issues global SELECT. All later
+    // blocks must form one complete, ordered resident expert program.
+    const bool routed = !program.native_blocks.back().routing_descriptors.empty();
+    const auto global = std::ranges::find_if(program.native_blocks, [](const BinaryProgram& block) {
+        return block.routing_descriptors.size() == 1 &&
+               block.routing_descriptors.front().opcode == RoutingOpcode::Select;
+    });
+    const bool grouped = global != program.native_blocks.end();
+    if (grouped) {
+        const auto& select = global->routing_descriptors.front().select;
+        if (!routed || global + 1 == program.native_blocks.end() ||
+            std::size_t(global - program.native_blocks.begin() + 1) !=
+                (select.experts + hw::kPhysicalVectorBytes - 1) / hw::kPhysicalVectorBytes)
+            throw std::invalid_argument("invalid global MoE router projection count");
+    }
     std::vector<std::uint32_t> routing_plan;
     std::uint64_t previous_end = 0;
     std::optional<RoutingTensorView> partial;
     auto remaining = program.max_cycle;
     for (const auto& block : program.native_blocks) {
-        if (!block.native_blocks.empty() || !block.bindings.empty() || incompatible(block, routed) ||
+        const bool router = grouped && &block <= &*global;
+        if (!block.native_blocks.empty() || !block.bindings.empty() ||
+            incompatible(block, router ? &block == &*global : routed) ||
             block.target_abi != program.target_abi || block.target_name != program.target_name ||
             block.native_compute_images.empty() || !block.max_cycle || block.max_cycle > remaining)
             throw std::invalid_argument("invalid native launch block");
-        if (routed) {
+        if (router) {
+            if (!block.weight_page_uses.empty() || block.native_compute_images.size() != 1 ||
+                block.native_compute_images.front().kind != NativeComputeImage::Kind::Mxm)
+                throw std::invalid_argument("invalid global router block");
+        } else if (routed) {
             const auto& descriptors = block.routing_descriptors;
             const auto count = [&](RoutingOpcode op) {
                 return std::ranges::count_if(descriptors, [op](const auto& d) { return d.opcode == op; });
@@ -1951,6 +1972,14 @@ void validate_native_blocks(const BinaryProgram& program)
                 count(RoutingOpcode::Dispatch) != 1 || count(RoutingOpcode::ExpertTemplate) != 1 ||
                 count(RoutingOpcode::Combine) != (last ? 1 : 0))
                 throw std::invalid_argument("invalid routed native block sequence");
+            if (grouped) {
+                const auto& local = std::ranges::find_if(descriptors, [](const auto& d) {
+                    return d.opcode == RoutingOpcode::SelectVxm;
+                })->select;
+                const auto& select = global->routing_descriptors.front().select;
+                if (local.tokens != 1 || local.experts != select.k || local.k != select.k)
+                    throw std::invalid_argument("grouped expert slots do not match global Top-K");
+            }
             // AssignmentBase identifies the same SRAM partial on every page.
             // Reject a changed routing plan or overlapping DDR page images.
             std::vector<RoutingDescriptor> plan;

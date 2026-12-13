@@ -456,9 +456,9 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     const auto h = hidden.getDimSize(1);
     if (!hidden.getElementType().isBF16() || h <= 0 || h % width || h > UINT32_MAX ||
         hidden.getDimSize(0) > width || sharedDown.getDimSize(1) != intermediate ||
-        experts >= ftlpu::ExpertWeightTableDescriptor::max_segments /
-                       ftlpu::software::runtime::kMoeTileSegments)
-        throw std::runtime_error("MoE requires BF16 H in full 32-column panels, T<=32, equal routed/shared F and a resident weight table");
+        experts <= 0 || experts > std::int64_t(ftlpu::RoutingConfig::max_experts) ||
+        k <= 0 || k >= std::int64_t(ftlpu::RoutingConfig::max_k))
+        throw std::runtime_error("MoE requires BF16 H in full 32-column panels, T<=32, equal routed/shared F, E within RCU capacity and one free Top-K slot for the shared expert");
     if (intermediate <= 0 || intermediate % width || intermediate > UINT32_MAX)
         throw std::runtime_error("NMX2 expert F requires full 32-column panels");
     if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
