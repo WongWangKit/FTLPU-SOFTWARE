@@ -82,18 +82,19 @@ struct TileEmitter {
   explicit TileEmitter(const MoeTileConfig &config, unsigned page = 0, bool last = true)
       : T(config.tokens), E(config.experts + config.shared_sigmoid_gate),
         K(config.k),
-        input(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::hidden)),
+        input(view(RoutingElement::BF16, T, config.hidden_width, MoeTilePorts::hidden)),
         scores(view(RoutingElement::F32, T, config.experts, MoeTilePorts::scores)),
-        packed(view(RoutingElement::BF16, config.task_rows, kMoeTileWidth, MoeTilePorts::packed)),
+        packed(view(RoutingElement::BF16, config.task_rows, config.hidden_width, MoeTilePorts::packed)),
         expert_output(view(RoutingElement::BF16,
-                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, MoeTilePorts::expert)),
-        output(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::result)) {
+                           T * (K + config.shared_sigmoid_gate), config.hidden_width, MoeTilePorts::expert)),
+        output(view(RoutingElement::BF16, T, config.hidden_width, MoeTilePorts::result)) {
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    segments = native_expert_segments(E, config.expert_width);
+    segments = native_expert_segments(E, config.expert_width, config.hidden_width);
     if (page || !last) {
       // Each page has distinct DDR backing, but reuses the same two SRAM
       // banks. Reserve one extra Down panel to reload the preceding sum.
-      constexpr auto pitch = (panel_limit + 1ull) * kMoeTileWidth * hw::kPhysicalVectorBytes;
+      const auto pitch = (panel_limit * std::uint64_t(config.hidden_width) + kMoeTileWidth) *
+                         hw::kPhysicalVectorBytes;
       for (std::size_t i = 0; i < segments.size(); ++i) {
         auto &segment = segments[i];
         segment.ddr_address = 0x200000ull + (page * segments.size() + i) * pitch;
@@ -473,7 +474,7 @@ struct TileEmitter {
   }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
   void build_router(bool bf16_logits) {
-    NativeProjection spec{T, kMoeTileWidth, E};
+    NativeProjection spec{T, input.columns, E};
     spec.activation = {50, 0, 300};
     spec.weight = {0, 1, 128};
     // BF16 logits occupy the upper bytes of zero-initialized FP32 planes.
@@ -566,7 +567,7 @@ BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,
   result.byte_size = std::uint64_t(view.rows) * view.columns * 2;
   result.shape = {view.rows, view.columns};
   result.base_row = view.planes[0].base_row;
-  result.instruction_count = view.rows;
+  result.instruction_count = view.rows * ((view.columns + kMoeTileWidth - 1) / kMoeTileWidth);
   result.address_stride = 1;
   result.bank = static_cast<std::uint16_t>(view.planes[0].bank);
   result.hemisphere_mask = static_cast<std::uint16_t>(1u << view.planes[0].hemisphere);
@@ -577,17 +578,21 @@ BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,
 } // namespace
 
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-std::vector<ExpertWeightSegment> native_expert_segments(unsigned experts, unsigned width) {
+std::vector<ExpertWeightSegment> native_expert_segments(unsigned experts, unsigned width, unsigned hidden) {
   if (!experts || experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments ||
       !width || width % kMoeTileWidth || width > panel_limit * kMoeTileWidth)
     throw std::invalid_argument("invalid NMX2 expert weight table dimensions");
   std::vector<ExpertWeightSegment> segments;
-  const auto pitch = std::max<std::size_t>(0x1000, width * hw::kPhysicalVectorBytes);
+  if (!hidden || hidden % kMoeTileWidth ||
+      hidden > (hw::kSramDepthRows - 64) / (width / kMoeTileWidth))
+    throw std::invalid_argument("NMX2 hidden stripe exceeds expert weight SRAM");
+  const auto vectors = hidden * (width / kMoeTileWidth);
+  const auto pitch = std::max<std::size_t>(0x1000, vectors * hw::kPhysicalVectorBytes);
   for (unsigned expert = 0; expert < experts; ++expert)
     for (unsigned i = 0; i < kMoeTileSegments; ++i) {
       const auto address = 0x200000ull + segments.size() * pitch;
       if (i < 6)
-        segments.push_back({address, width, unsigned(i >= 4), i, 1, 64, 30});
+        segments.push_back({address, vectors, unsigned(i >= 4), i, 1, 64, 30});
       else
         segments.push_back({address, 1, 1, i + 4, 1, 64, 30});
     }
@@ -600,18 +605,66 @@ void append_native_expert(BinaryProgram &program, ExpertMacroTemplateDescriptor 
 }
 
 namespace {
+// A single-row task has no variable repeat count. Encode the H stripe as
+// affine runs so even a wide expert fits the shared RCU descriptor RAM.
+nmx2::PanelTiming append_single_row_stripe(MxmProgram &mxm, unsigned load, unsigned step,
+    unsigned blocks, bool down, rtl::BackendOperation down_op, bool emit) {
+  using Op = rtl::BackendOperation;
+  const auto first = nmx2::append_panel(mxm, load, 1, 32, rtl::WeightFormat::Bf16Direct,
+                                        down ? down_op : Op::Store, down && emit, true);
+  auto &runs = mxm.runs;
+  const auto base = runs.size() - 4;
+  runs[base].count = blocks;
+  runs[base].interval = step;
+  auto &compute = runs[base + 2];
+  compute.per_token = false;
+  compute.count = blocks;
+  compute.interval = step;
+  auto &backend = runs[base + 3];
+  backend.per_token = false;
+  if (down) {
+    backend.count = blocks;
+    backend.interval = step;
+    backend.address_step = 1;
+  } else {
+    if (blocks > 2)
+      runs.push_back({MxmStream::Backend, first.backend + step, blocks - 2, step,
+                      rtl::BackendInstruction{Op::AccStore, 0, false}.encode({})});
+    runs.push_back({MxmStream::Backend, first.backend + (blocks - 1) * step, 1, 1,
+                    rtl::BackendInstruction{Op::AccOut, 0, true}.encode({})});
+  }
+  // The 32 dequant beats can repeat along either axis. Use the smaller
+  // number of descriptors, bounded by the available active contexts.
+  const auto dequant = runs[base + 1];
+  if (blocks <= kMoeTileWidth) {
+    for (unsigned i = 1; i < blocks; ++i)
+      runs.push_back({MxmStream::Dequant, load + i * step, kMoeTileWidth, 1, dequant.word});
+  } else {
+    runs[base + 1].count = blocks;
+    runs[base + 1].interval = step;
+    for (unsigned i = 1; i < kMoeTileWidth; ++i)
+      runs.push_back({MxmStream::Dequant, load + i, blocks, step, dequant.word});
+  }
+  return first;
+}
+
 void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &descriptor,
                         unsigned width, unsigned task_rows, bool carry) {
   if (!task_rows || task_rows > 32 || !width || width % kMoeTileWidth ||
       width > panel_limit * kMoeTileWidth)
     throw std::invalid_argument("NMX2 expert requires 1..32 rows and 1..8 full panels");
   const auto panels = width / kMoeTileWidth;
+  const auto hidden = descriptor.output.columns;
+  const auto blocks = hidden / kMoeTileWidth;
+  if (!blocks || hidden % kMoeTileWidth || blocks > hw::kMxmAccumulatorRows / task_rows)
+    throw std::invalid_argument("invalid expert output panel count");
   // All queues here are restarted by the RCU. Global router instructions
   // must never occupy these MEM queues.
   const auto mem = [&](unsigned side, unsigned slice, unsigned bank,
                        MemInstruction ins, unsigned cycle, unsigned count,
                        unsigned interval, unsigned stride, bool dynamic = false,
-                       std::optional<MacroTaskParameter> base = {}, unsigned repeats = 1) {
+                       std::optional<MacroTaskParameter> base = {}, unsigned repeats = 1,
+                       unsigned period = nvx1::slot, unsigned outer_stride = 0) {
     const auto index = memq(side, slice, bank);
     auto spec = std::ranges::find_if(descriptor.queues,
         [&](const auto &q) { return q.kind == 0 && q.index == index; });
@@ -632,7 +685,8 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     schedule.inner_interval = interval;
     schedule.inner_stride = stride;
     schedule.outer_count = repeats;
-    schedule.outer_interval = nvx1::slot;
+    schedule.outer_interval = repeats == 1 ? nvx1::slot : period;
+    schedule.outer_stride = repeats == 1 ? 0 : outer_stride;
     schedule.induction_target = IcuInductionTarget::MemAddress;
     q->commands.push_back(macro(ins, schedule));
     if (dynamic)
@@ -644,31 +698,56 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
   constexpr unsigned interval = 32;
   MxmProgram east, west;
   west.unit = hw::kMxmsPerHemisphere;
+  // The odd spacing keeps adjacent dynamic runs distinct even when the
+  // descriptor verifier expands each per-token run to 32 rows.
+  const unsigned step = 112 + task_rows * interval + (blocks > 1);
+  const auto span = blocks * step;
   const auto projection = [&](unsigned side, unsigned weight, unsigned activation,
                               unsigned result, unsigned load, unsigned group, bool down) {
     using Op = rtl::BackendOperation;
     const bool restore = down && group == panels;
-    const bool last = !down || group + 1 == panels;
-    const bool initial = !down || restore || (!group && !carry);
-    const auto op = initial ? (last ? Op::DirectOut : Op::Store)
-                            : (last ? Op::AccOut : Op::AccStore);
-    const auto panel = nmx2::append_panel(side ? west : east, load, 1, interval,
-        rtl::WeightFormat::Bf16Direct, op, last, true);
+    const bool emit = !down || group + 1 == panels;
+    const bool initial = restore || (!group && !carry);
+    const auto down_op = initial ? (emit ? Op::DirectOut : Op::Store)
+                                 : (emit ? Op::AccOut : Op::AccStore);
+    auto &mxm = side ? west : east;
+    // Gate/Up reduce H into one FP32 accumulator per token. Down keeps
+    // distinct (output panel, token) accumulators across F panels.
+    const auto operation = [&](unsigned i) {
+      if (down) return down_op;
+      if (blocks == 1) return Op::DirectOut;
+      return !i ? Op::Store : i + 1 == blocks ? Op::AccOut : Op::AccStore;
+    };
+    nmx2::PanelTiming first{};
+    if (task_rows == 1 && blocks > 1) {
+      first = append_single_row_stripe(mxm, load, step, blocks, down, down_op, emit);
+    } else {
+      for (unsigned i = 0; i < blocks; ++i) {
+        const auto timing = nmx2::append_panel(mxm, load + i * step, 1, interval,
+            rtl::WeightFormat::Bf16Direct, operation(i), down ? emit : i + 1 == blocks,
+            true, static_cast<std::uint16_t>(down ? i * task_rows : 0));
+        if (!i) first = timing;
+      }
+    }
+    const auto out_stride = descriptor.output.feature_stride;
     for (unsigned b = 0; b < 2; ++b) {
       const auto stream = b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
       mem(side, weight + b, 1,
-          MemInstruction::Read(group * kMoeTileWidth, StreamId::East(stream)).with_delay3(),
+          MemInstruction::Read(group * hidden, StreamId::East(stream)).with_delay3(),
           load - nmx2::distance + (weight + b) / hw::kMemSlicesPerGroup,
-          kMoeTileWidth, 1, 1, false, Param::WeightBase);
+          kMoeTileWidth, 1, 1, false, Param::WeightBase, blocks, step, restore ? 0 : kMoeTileWidth);
       mem(side, activation + b, 0,
           MemInstruction::Read(down && !restore ? 220 + group * task_rows : 0, StreamId::East(8 + b)).with_delay3(),
-          panel.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
+          first.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
           task_rows, interval, 1, true, restore ? std::optional{Param::OutputBase} :
-              down ? std::nullopt : std::optional{Param::InputBase});
-      if (last)
+              down ? std::nullopt : std::optional{Param::InputBase},
+          blocks, step, restore ? out_stride : down ? 0 : task_rows);
+      if (emit)
         mem(side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
-            panel.backend + nmx2::result_latency + nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
-            task_rows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt);
+            first.backend + (down ? 0 : span - step) + nmx2::result_latency +
+                nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
+            task_rows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt,
+            down ? blocks : 1, step, down ? out_stride : 0);
     }
   };
 
@@ -692,19 +771,18 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
   // A short task never projects or commits an unused scratch row.
   using nvx1::arrival;
   using nvx1::slot;
-  const auto step = 112 + task_rows * interval;
   unsigned load = 64;
   if (carry) {
     // Assignment order is identical on every page. Read this task's BF16
     // partials through OutputBase and multiply by the appended identity to
     // seed the West accumulator. Only the last Down panel writes them back.
     projection(1, 4, 0, 0, load, panels, true);
-    load += step;
+    load += span;
   }
   for (unsigned group = 0; group < panels; ++group) {
     projection(0, 0, 50, 40, load, group, false);
-    projection(0, 2, 50, 42, load + step, group, false);
-    const auto start = load + 2 * step - 16;
+    projection(0, 2, 50, 42, load + span, group, false);
+    const auto start = load + 2 * span - 16;
     const auto cast = start + task_rows * slot;
     for (unsigned row = 0; row < task_rows; ++row)
       vxm.runs.push_back({start + row * slot, swiglu, false});
@@ -731,7 +809,7 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     projection(1, 4, 48, 0, down, group, true);
     // Native descriptors are validated for the hardware maximum of 32
     // rows before the RCU installs the actual count for each task.
-    load = std::max(down + step, load + step + 32 * interval);
+    load = std::max(down + span, load + 2 * span - step + 32 * interval);
   }
   descriptor.mxm_programs = {std::move(east), std::move(west)};
   descriptor.vxm_program = std::move(vxm);
@@ -739,7 +817,15 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
 } // namespace
 #endif
 
-MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
+MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
+  auto config = request;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  // Above 16 hidden panels, use one-row dispatch for the default schedule.
+  // This lets compact repeats replace the per-token MXM descriptors and
+  // leaves all accumulator rows available for independent output panels.
+  if (config.task_rows == kMoeTileRows && config.hidden_width / kMoeTileWidth > 16)
+    config.task_rows = 1;
+#endif
   const auto total_experts = std::uint64_t(config.experts) + config.shared_sigmoid_gate;
   if (!config.tokens || config.tokens > kMoeTileWidth || !config.experts ||
       !config.k || config.k > config.experts ||
@@ -751,13 +837,13 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
   if (config.retime_gate_reuse && !(config.gate_direct && config.gate_weight_reuse))
     throw std::invalid_argument("Gate reuse retiming requires both Gate direct and weight reuse");
 #if !__has_include("ftlpu/sxm/native_packet.hpp")
-  if (config.expert_width != kMoeTileWidth || config.task_rows != kMoeTileRows)
+  if (config.hidden_width != kMoeTileWidth || config.expert_width != kMoeTileWidth || config.task_rows != kMoeTileRows)
     throw std::invalid_argument("legacy MoE requires one 32-wide panel and two task rows");
 #endif
   const auto build_page = [](const MoeTileConfig &config, unsigned page, bool last) {
     TileEmitter emitter(config, page, last);
     if (config.normalize_selected_logits) {
-      const auto router_input = view(RoutingElement::BF16, config.tokens, kMoeTileWidth,
+      const auto router_input = view(RoutingElement::BF16, config.tokens, config.hidden_width,
                                      MoeTilePorts::routerHidden);
       emitter.program.bindings = {
           binding(emitter.input, BindingAccess::Input, 0, "moe_hidden"),
@@ -777,8 +863,16 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
   if (!config.expert_width || config.expert_width % kMoeTileWidth ||
       !config.task_rows || config.task_rows > 32)
     throw std::invalid_argument("invalid NMX2 expert dimensions");
-  unsigned rows = std::min(panel_limit * kMoeTileWidth,
-      nmx2::weight_page_rows(config.expert_width, kMoeTileWidth, config.task_rows));
+  const unsigned h = config.hidden_width;
+  const unsigned blocks = h / kMoeTileWidth;
+  if (!blocks || h % kMoeTileWidth || blocks > hw::kMxmAccumulatorRows / config.task_rows ||
+      (config.task_rows > 1 && (blocks - 1) * config.task_rows + 32 > hw::kMxmAccumulatorRows))
+    throw std::invalid_argument("NMX2 hidden panels exceed Down accumulator capacity");
+  // Reserve an extra identity tile for a continuation, plus the base row.
+  const auto capacity = unsigned((hw::kSramDepthRows - 64 - kMoeTileWidth) / h);
+  if (!capacity) throw std::invalid_argument("NMX2 hidden stripe exceeds SRAM");
+  const auto groups = std::min({panel_limit, capacity, config.expert_width / kMoeTileWidth});
+  unsigned rows = nmx2::weight_page_rows(groups * h, h, config.task_rows) / blocks;
   // Weight entries and the native template share the RCU descriptor RAM.
   // Let the actual encoder size the largest page (restore plus Combine)
   // instead of duplicating its variable-length instruction format here.

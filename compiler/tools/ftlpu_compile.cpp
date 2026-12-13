@@ -453,20 +453,22 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         moe.getRoutingParameters()[1].getType());
     constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
     const auto intermediate = moe.getDown().getType().getDimSize(2);
-    if (!hidden.getElementType().isBF16() || hidden.getDimSize(1) != width ||
+    const auto h = hidden.getDimSize(1);
+    if (!hidden.getElementType().isBF16() || h <= 0 || h % width || h > UINT32_MAX ||
         hidden.getDimSize(0) > width || sharedDown.getDimSize(1) != intermediate ||
         experts >= ftlpu::ExpertWeightTableDescriptor::max_segments /
                        ftlpu::software::runtime::kMoeTileSegments)
-        throw std::runtime_error("MoE requires BF16 H=32, T<=32, equal routed/shared F and a resident weight table");
+        throw std::runtime_error("MoE requires BF16 H in full 32-column panels, T<=32, equal routed/shared F and a resident weight table");
     if (intermediate <= 0 || intermediate % width || intermediate > UINT32_MAX)
         throw std::runtime_error("NMX2 expert F requires full 32-column panels");
-    if (intermediate != width && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
+    if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
         throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
 
     ftlpu::software::runtime::MoeTileConfig config{
         static_cast<unsigned>(hidden.getDimSize(0)), static_cast<unsigned>(experts),
         static_cast<unsigned>(k), true, true, true};
     config.expert_width = static_cast<unsigned>(intermediate);
+    config.hidden_width = static_cast<unsigned>(h);
     if (!args.triton.manifest.empty()) {
         const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
         const auto* root = json.getAsObject();

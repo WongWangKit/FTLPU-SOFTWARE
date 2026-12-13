@@ -30,7 +30,8 @@ struct PanelTiming {
 // valid_rows and select their weight buffer when the routing engine launches.
 inline PanelTiming append_panel(MxmProgram& mxm, unsigned load, unsigned rows,
                                 unsigned interval, rtl::WeightFormat format,
-                                rtl::BackendOperation op, bool bf16, bool task = false)
+                                rtl::BackendOperation op, bool bf16, bool task = false,
+                                std::uint16_t accumulator = 0)
 {
     const unsigned compute = load + tile + 16;
     const unsigned backend = compute + 4 * hw::kTileRows + 7;
@@ -41,7 +42,7 @@ inline PanelTiming append_panel(MxmProgram& mxm, unsigned load, unsigned rows,
     mxm.runs.push_back({MxmStream::Compute, compute, rows, interval,
                         rtl::ComputeInstruction{8, false}.encode(), 0, task, task});
     mxm.runs.push_back({MxmStream::Backend, backend, rows, interval,
-                        rtl::BackendInstruction{op, 0, bf16}.encode({}),
+                        rtl::BackendInstruction{op, accumulator, bf16}.encode({}),
                         op == rtl::BackendOperation::DirectOut ? 0 : 1, task});
     return {load, compute, backend};
 }

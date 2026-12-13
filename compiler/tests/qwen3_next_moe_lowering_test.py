@@ -103,8 +103,9 @@ def compare(reference, observed):
     assert error.max() < 0.03 * peak, error.max()
     cycles = json.loads((observed / "cycles.json").read_text(encoding="utf-8"))
     assert cycles["program_start"] > 0
-    assert cycles["gathered_vectors"] == 2 * len(expected_records) * cycles.get("weight_pages", 1)
-    assert cycles["combine_contributions"] == len(expected_records)
+    panels = expected.shape[-1] // 32
+    assert cycles["gathered_vectors"] == 2 * panels * len(expected_records) * cycles.get("weight_pages", 1)
+    assert cycles["combine_contributions"] == panels * len(expected_records)
     report = dict(tokens=tokens, experts=experts, k=k, ids_matched=tokens * k,
                   expert_counts=counts.tolist(), active_experts=active, assignment_count=len(expected_records),
                   routed_weight_max_abs=float(np.max(np.abs(weights[:-tokens] -

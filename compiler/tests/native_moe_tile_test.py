@@ -16,16 +16,16 @@ def bf16(values):
     return ((bits + 32767 + ((bits >> 16) & 1)) & np.uint32(0xffff0000)).view("<f4")
 
 
-def fixture(work, intermediate):
+def fixture(work, intermediate, h=32, tokens=5):
     # Nonuniform routing, a tail row, and a shared expert on every token.
-    tokens, experts = 5, 4
+    experts = 4
     rng = np.random.default_rng(37)
-    x = bf16(rng.normal(0, 0.25, (tokens, 32)))
-    x[:, :4] = [[4, 3, 2, 1], [1, 2, 4, 3], [4, 2, 3, 1], [2, 3, 4, 1], [4, 2, 1, 3]]
-    router = np.eye(experts, 32, dtype="<f4") / 8
-    gate_up = bf16(rng.normal(0, 0.0625, (experts + 1, 2 * intermediate, 32)))
-    down = bf16(rng.normal(0, 0.0625, (experts + 1, 32, intermediate)))
-    shared = bf16(rng.normal(0, 0.0625, 32))
+    x = bf16(rng.normal(0, 0.25, (tokens, h)))
+    x[:, h - 32:h - 28] = [[4, 3, 2, 1], [1, 2, 4, 3], [4, 2, 3, 1], [2, 3, 4, 1], [4, 2, 1, 3]][:tokens]
+    router = np.eye(experts, h, k=h - 32, dtype="<f4") / 8
+    gate_up = bf16(rng.normal(0, 0.0625, (experts + 1, 2 * intermediate, h)))
+    down = bf16(rng.normal(0, 0.0625, (experts + 1, h, intermediate)))
+    shared = bf16(rng.normal(0, 0.0625, h))
     with (work / "operands.bf16").open("wb") as stream:
         for tensor in (x, router, gate_up[:-1], down[:-1], gate_up[-1], down[-1], shared):
             (tensor.view("<u4") >> 16).astype("<u2").tofile(stream)
@@ -50,18 +50,18 @@ def fixture(work, intermediate):
     return np.stack([expert(i)[1] for i in range(experts + 1)])
 
 
-def kernel(intermediate, experts=4):
+def kernel(intermediate, experts=4, h=32, tokens=5):
     return f"""module {{
-  func.func @moe(%x: tensor<5x32xbf16>, %r: tensor<{experts}x32xbf16>, %gu: tensor<{experts}x{2 * intermediate}x32xbf16>,
-                 %d: tensor<{experts}x32x{intermediate}xbf16>, %sgu: tensor<{2 * intermediate}x32xbf16>, %sd: tensor<32x{intermediate}xbf16>,
-                 %s: tensor<1x32xbf16>) -> tensor<5x32xbf16> {{
+  func.func @moe(%x: tensor<{tokens}x{h}xbf16>, %r: tensor<{experts}x{h}xbf16>, %gu: tensor<{experts}x{2 * intermediate}x{h}xbf16>,
+                 %d: tensor<{experts}x{h}x{intermediate}xbf16>, %sgu: tensor<{2 * intermediate}x{h}xbf16>, %sd: tensor<{h}x{intermediate}xbf16>,
+                 %s: tensor<1x{h}xbf16>) -> tensor<{tokens}x{h}xbf16> {{
     %y = "ftlpu.kernel.moe"(%x, %r, %gu, %d, %sgu, %sd, %s) {{
       k = 2 : i64, score_function = "softmax", group_reduce = "none",
       groups = 1 : i64, top_groups = 1 : i64, choice_bias = false, normalize = true,
       routed_scale = 1.0 : f32, shared_expert = "sigmoid"
-    }} : (tensor<5x32xbf16>, tensor<{experts}x32xbf16>, tensor<{experts}x{2 * intermediate}x32xbf16>, tensor<{experts}x32x{intermediate}xbf16>,
-         tensor<{2 * intermediate}x32xbf16>, tensor<32x{intermediate}xbf16>, tensor<1x32xbf16>) -> tensor<5x32xbf16>
-    return %y : tensor<5x32xbf16>
+    }} : (tensor<{tokens}x{h}xbf16>, tensor<{experts}x{h}xbf16>, tensor<{experts}x{2 * intermediate}x{h}xbf16>, tensor<{experts}x{h}x{intermediate}xbf16>,
+         tensor<{2 * intermediate}x{h}xbf16>, tensor<{h}x{intermediate}xbf16>, tensor<1x{h}xbf16>) -> tensor<{tokens}x{h}xbf16>
+    return %y : tensor<{tokens}x{h}xbf16>
   }}
 }}
 """
@@ -76,7 +76,14 @@ def main():
     # Single panel, multi-panel, >4 KiB, then full page + one-panel tail.
     for intermediate in (32, 96, 160, 288):
         run_case(args, intermediate)
+    # Route using the last K panel. Check multi-row reductions, then
+    # continuation pages and a single-row stripe with compact MXM repeats.
+    run_case(args, 64, h=96)
+    run_case(args, 288, h=64, tokens=1)
+    run_case(args, 32, h=576, tokens=1)
     with tempfile.TemporaryDirectory() as tmp:
+        result = compile_case(args, Path(tmp), 32, h=48)
+        assert result.returncode and "full 32-column panels" in result.stderr
         result = compile_case(args, Path(tmp), 48)
         assert result.returncode and "full 32-column panels" in result.stderr
         # Full continuation page plus a third launch with a short tail.
@@ -100,29 +107,32 @@ def main():
         assert binary.read_bytes().count(b"NMX2") > 3
 
 
-def compile_case(args, work, intermediate, experts=4):
+def compile_case(args, work, intermediate, experts=4, h=32, tokens=5):
     source = work / "moe.mlir"
-    source.write_text(kernel(intermediate, experts), encoding="utf-8")
+    source.write_text(kernel(intermediate, experts, h, tokens), encoding="utf-8")
     return subprocess.run([args.compile, "--input-stage", "kernel", "--input", source,
                            "--target-config", args.target_config, "--output", work / "moe.ftlpu"],
                           capture_output=True, text=True)
 
 
-def run_case(args, intermediate):
+def run_case(args, intermediate, h=32, tokens=5):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        hidden = fixture(work, intermediate)
-        result = compile_case(args, work, intermediate)
+        hidden = fixture(work, intermediate, h, tokens)
+        result = compile_case(args, work, intermediate, h=h, tokens=tokens)
         assert result.returncode == 0, result.stderr
         binary = work / "moe.ftlpu"
         # Router, East Gate/Up and West Down must all be native images.
         program = binary.read_bytes()
-        pages = (intermediate + 255) // 256
+        pages = program.count(b"NVX1")
+        assert pages >= (intermediate + 255) // 256
+        if h == 32:
+            assert pages == (intermediate + 255) // 256
         assert program.count(b"NMX2") == 3 * pages and program.count(b"NVX1") == pages
         subprocess.run([args.runner, binary, work / "operands.bf16", work], check=True)
         compare(work / "reference.npz", work)
         tasks = rows(work / "tasks.csv")
-        assert {int(t["valid_rows"]) for t in tasks} == {1, 2}
+        assert {int(t["valid_rows"]) for t in tasks} == ({1, 2} if tokens > 1 and h <= 512 else {1})
         assignments = rows(work / "assignments.csv")
         stats = json.loads((work / "cycles.json").read_text())
         active = len({t["expert"] for t in tasks})
@@ -130,7 +140,7 @@ def run_case(args, intermediate):
         assert stats["weight_residency_hits"] == pages * (len(tasks) - active)
         # Six weight planes, four zero broadcasts per page and two BF16
         # byte planes for the identity that restores each previous partial.
-        vectors = 6 * intermediate + 4 * pages + 64 * (pages - 1)
+        vectors = 6 * intermediate * (h // 32) + 4 * pages + 64 * (pages - 1)
         assert stats["weight_c2c_bytes"] == active * vectors * 32
         expected = []
         for task in tasks:

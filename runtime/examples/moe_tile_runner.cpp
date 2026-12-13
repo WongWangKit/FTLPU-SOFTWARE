@@ -45,11 +45,12 @@ const RoutingDescriptor &find(const rt::BinaryProgram &program, RoutingOpcode op
 void stage_router(C2cDmaSystem &system, const std::vector<std::uint16_t> &router,
                   const std::vector<std::uint16_t> &shared_gate) {
 #if __has_include("ftlpu/sxm/native_packet.hpp")
+  const auto h = shared_gate.size();
   rt::stage_native_router(system, [&](unsigned output, unsigned input) -> std::uint16_t {
-    const auto experts = router.size() / width;
-    if (output < experts) return router[output * width + input];
+    const auto experts = router.size() / h;
+    if (output < experts) return router[output * h + input];
     return output == experts ? shared_gate[input] : 0;
-  });
+  }, static_cast<unsigned>(h));
 #else
   auto &mem = system.chip().mem_array(Hemisphere::West);
   const auto experts = router.size() / width;
@@ -74,8 +75,8 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
                    const std::vector<std::uint16_t> &routed_down,
                    const std::vector<std::uint16_t> &shared_gate_up,
                    const std::vector<std::uint16_t> &shared_down,
-                   unsigned first, unsigned columns) {
-  const auto intermediate = shared_down.size() / width;
+                   unsigned first, unsigned columns, unsigned h) {
+  const auto intermediate = shared_down.size() / h;
   for (unsigned expert = 0; expert < table.experts; ++expert) {
     const auto base = table.words.at(2 * expert);
     const auto count = table.words.at(2 * expert + 1);
@@ -83,23 +84,23 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
       throw std::invalid_argument("invalid BF16 tile weight segments");
     const bool shared = expert + 1 == table.experts;
     const auto *gate_up = shared ? shared_gate_up.data()
-                                 : routed_gate_up.data() + expert * 2 * width * intermediate;
+                                 : routed_gate_up.data() + expert * 2 * h * intermediate;
     const auto *down = shared ? shared_down.data()
-                              : routed_down.data() + expert * width * intermediate;
+                              : routed_down.data() + expert * h * intermediate;
     for (unsigned index = 0; index < count; ++index) {
       const auto segment = expert_weight_segment(table, base + index);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
       const bool restore = first && (index == 4 || index == 5);
-      if (index < 6 && segment.vector_count != columns + (restore ? width : 0))
+      if (index < 6 && segment.vector_count != columns * (h / width) + (restore ? width : 0))
         throw std::invalid_argument("inconsistent NMX2 expert panel count");
       rt::stage_native_expert_segment(system, segment, index,
           [&](unsigned projection, unsigned output, unsigned input) {
             if (projection < 2)
-              return gate_up[(projection * intermediate + first + output) * width + input];
+              return gate_up[(projection * intermediate + first + output) * h + input];
             if (input >= columns)
               return std::uint16_t(input - columns == output ? 0x3f80 : 0); // BF16 identity
             return down[output * intermediate + first + input];
-          });
+          }, h);
 #else
       if (segment.vector_count != (index < 16 ? 12u : 1u))
         throw std::invalid_argument("unexpected BF16 tile weight segment size");
@@ -184,6 +185,9 @@ int main(int argc, char **argv) try {
   const auto &select = find(page(0), RoutingOpcode::SelectVxm).select;
   const auto task_rows = find(page(0), RoutingOpcode::Dispatch).dispatch.block_rows;
   const auto &combine = find(page(pages - 1), RoutingOpcode::Combine).combine;
+  const auto h = combine.destination.columns;
+  if (!h || h % width) throw std::invalid_argument("invalid MoE hidden dimension");
+  const auto blocks = h / width;
   std::vector<unsigned> widths;
   unsigned intermediate = 0;
   for (std::size_t i = 0; i < pages; ++i) {
@@ -194,13 +198,15 @@ int main(int argc, char **argv) try {
     if (!plan.softmax_selected || !plan.shared_gate_logits.present() ||
         route.tokens != select.tokens || route.k != select.k || route.experts != select.experts ||
         find(block, RoutingOpcode::Dispatch).dispatch.block_rows != task_rows ||
-        table.experts != select.experts + 1 || combine.destination.columns != width)
+        table.experts != select.experts + 1 || find(block, RoutingOpcode::Address).address.source.columns != h)
       throw std::invalid_argument("expected compatible Qwen3-Next BF16 MoE pages");
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    const auto columns = expert_weight_segment(table, table.words.at(0)).vector_count;
-    if (!columns || columns % width || columns > 8 * width)
+    const auto vectors = expert_weight_segment(table, table.words.at(0)).vector_count;
+    const auto columns = vectors / blocks;
+    if (!columns || vectors % h || columns > 8 * width)
       throw std::invalid_argument("invalid NMX2 expert page width");
 #else
+    if (h != width) throw std::invalid_argument("legacy MoE requires H=32");
     constexpr auto columns = width;
 #endif
     widths.push_back(columns);
@@ -208,13 +214,13 @@ int main(int argc, char **argv) try {
   }
 
   std::ifstream operands(argv[2], std::ios::binary);
-  const auto hidden = read_bytes(operands, select.tokens * width * 2);
-  const auto router = read_words(operands, select.experts * width);
-  const auto gate_up = read_words(operands, select.experts * 2 * width * intermediate);
-  const auto down = read_words(operands, select.experts * width * intermediate);
-  const auto shared_gate_up = read_words(operands, 2 * width * intermediate);
-  const auto shared_down = read_words(operands, width * intermediate);
-  const auto shared_gate = read_words(operands, width);
+  const auto hidden = read_bytes(operands, select.tokens * std::size_t(h) * 2);
+  const auto router = read_words(operands, select.experts * std::size_t(h));
+  const auto gate_up = read_words(operands, select.experts * 2 * std::size_t(h) * intermediate);
+  const auto down = read_words(operands, select.experts * std::size_t(h) * intermediate);
+  const auto shared_gate_up = read_words(operands, 2 * std::size_t(h) * intermediate);
+  const auto shared_down = read_words(operands, std::size_t(h) * intermediate);
+  const auto shared_gate = read_words(operands, std::size_t(h));
   if (operands.peek() != std::char_traits<char>::eof())
     throw std::invalid_argument("extra data in MoE operand payload");
 
@@ -255,7 +261,7 @@ int main(int argc, char **argv) try {
   // Stage every page once. Only the RCU selects which experts to transfer.
   for (std::size_t i = 0; i < pages; ++i) {
     const auto &table = find(page(i), RoutingOpcode::WeightTable).weight_table;
-    stage_experts(*system, table, gate_up, down, shared_gate_up, shared_down, first, widths[i]);
+    stage_experts(*system, table, gate_up, down, shared_gate_up, shared_down, first, widths[i], h);
     first += widths[i];
   }
   first = 0;
@@ -269,7 +275,7 @@ int main(int argc, char **argv) try {
     runtime.upload_input(0, hidden);
     runtime.upload_input(1, hidden);
     stage_router(*system, router, shared_gate);
-    if (!runtime.run_until_complete(300000 * (columns / width)) || !runtime.can_load_program())
+    if (!runtime.run_until_complete(300000ull * blocks * (columns / width)) || !runtime.can_load_program())
       throw std::runtime_error("MoE page did not drain");
     if (!swiglu || captured != select.tokens * (select.k + 1))
       throw std::runtime_error("incomplete expert SwiGLU page");
