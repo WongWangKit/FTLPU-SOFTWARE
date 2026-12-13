@@ -78,25 +78,22 @@ struct TileEmitter {
         K(config.k),
         input(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::hidden)),
         scores(view(RoutingElement::F32, T, config.experts, MoeTilePorts::scores)),
-        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, MoeTilePorts::packed)),
+        packed(view(RoutingElement::BF16, config.task_rows, kMoeTileWidth, MoeTilePorts::packed)),
         expert_output(view(RoutingElement::BF16,
                            T * (K + config.shared_sigmoid_gate), kMoeTileWidth, MoeTilePorts::expert)),
         output(view(RoutingElement::BF16, T, kMoeTileWidth, MoeTilePorts::result)) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    segments = native_expert_segments(E, config.expert_width);
+#else
     for (unsigned expert = 0; expert < E; ++expert)
       for (unsigned index = 0; index < kMoeTileSegments; ++index) {
         const auto address = 0x200000ull + segments.size() * 0x1000ull;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
-        if (index < 6)
-          segments.push_back({address, kMoeTileWidth, unsigned(index >= 4), index, 1, 64, 30});
-        else
-          segments.push_back({address, 1, 1, index + 4, 1, 64, 30});
-#else
         if (index < 16)
           segments.push_back({address, 12, 0, index, 1, 64, 30});
         else
           segments.push_back({address, 1, 1, index - 12, 1, 64, 30});
-#endif
       }
+#endif
     build(config);
   }
 
@@ -135,11 +132,11 @@ struct TileEmitter {
     }
     builder.plan(plan, 2);
     RouteAddressDescriptor address;
-    address.max_rows = kMoeTileRows;
+    address.max_rows = config.task_rows;
     address.source = input;
     address.destination = packed;
     const auto address_id = builder.address_template(address);
-    builder.dispatch({1, address_id, kMoeTileRows}, 3);
+    builder.dispatch({1, address_id, config.task_rows}, 3);
     std::vector<ExpertWeightEntry> entries;
     for (unsigned e = 0; e < E; ++e)
       entries.push_back({e * kMoeTileSegments, kMoeTileSegments});
@@ -147,7 +144,7 @@ struct TileEmitter {
     ExpertMacroTemplateDescriptor descriptor;
     descriptor.output = expert_output;
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    build_native_expert(descriptor);
+    append_native_expert(program, descriptor, config.expert_width, config.task_rows);
 #else
     if (config.normalize_selected_logits || config.shared_sigmoid_gate)
       descriptor.vxm_output_east_mask = 1u << 3;
@@ -457,109 +454,6 @@ struct TileEmitter {
     program.max_cycle = std::max<std::size_t>(program.max_cycle, 600);
   }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-  void build_native_expert(ExpertMacroTemplateDescriptor &descriptor) {
-    // All queues here are restarted by the RCU. Global router instructions
-    // must never occupy these MEM queues.
-    const auto mem = [&](unsigned side, unsigned slice, unsigned bank,
-                         MemInstruction ins, unsigned cycle, unsigned count,
-                         unsigned interval, unsigned stride, bool dynamic = false,
-                         std::optional<MacroTaskParameter> base = {}) {
-      const auto index = memq(side, slice, bank);
-      auto spec = std::ranges::find_if(descriptor.queues,
-          [&](const auto &q) { return q.kind == 0 && q.index == index; });
-      auto q = std::ranges::find_if(program.queues,
-          [&](const auto &q) { return q.kind == QueueKind::Mem && q.index == index; });
-      if (spec == descriptor.queues.end()) {
-        check(q == program.queues.end(), "expert MEM queue conflicts with router");
-        descriptor.queues.push_back({0, index, {}, 64});
-        spec = std::prev(descriptor.queues.end());
-        program.queues.push_back({QueueKind::Mem, static_cast<std::uint16_t>(index), {}});
-        q = std::prev(program.queues.end());
-        q->requires_raw_macro = true;
-      }
-      const auto record = static_cast<unsigned>(q->commands.size());
-      IcuMacroSchedule schedule;
-      schedule.start_cycle = cycle;
-      schedule.inner_count = count;
-      schedule.inner_interval = interval;
-      schedule.inner_stride = stride;
-      schedule.induction_target = IcuInductionTarget::MemAddress;
-      q->commands.push_back(macro(ins, schedule));
-      if (dynamic)
-        spec->bindings.push_back({record, MacroBindingTarget::InnerCount, MacroTaskParameter::Rows});
-      if (base)
-        spec->bindings.push_back({record, MacroBindingTarget::Operand, *base, 1, 0, true});
-    };
-    using Param = MacroTaskParameter;
-    constexpr unsigned interval = 32;
-    MxmProgram east, west;
-    west.unit = hw::kMxmsPerHemisphere;
-    const auto projection = [&](unsigned side, unsigned weight, unsigned activation,
-                                unsigned result, unsigned load, bool down) {
-      const auto panel = nmx2::append_panel(side ? west : east, load, 1, interval,
-          rtl::WeightFormat::Bf16Direct, rtl::BackendOperation::DirectOut, true, true);
-      for (unsigned b = 0; b < 2; ++b) {
-        const auto stream = b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
-        mem(side, weight + b, 1, MemInstruction::Read(0, StreamId::East(stream)).with_delay3(),
-            load - nmx2::distance + (weight + b) / hw::kMemSlicesPerGroup,
-            kMoeTileWidth, 1, 1, false, Param::WeightBase);
-        mem(side, activation + b, 0,
-            MemInstruction::Read(down ? 220 : 0, StreamId::East(8 + b)).with_delay3(),
-            panel.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
-            kMoeTileRows, interval, 1, true, down ? std::nullopt : std::optional{Param::InputBase});
-        mem(side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
-            panel.backend + nmx2::result_latency + nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
-            kMoeTileRows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt);
-      }
-    };
-    projection(0, 0, 50, 40, 64, false);
-    projection(0, 2, 50, 42, 240, false);
-
-    // BF16 Gate and Up enter an eight-stage FP32 chain. Keep both halves
-    // until a second, two-stage chain rounds the product once to BF16.
-    const auto swiglu = nvx1::swiglu(true);
-    const auto narrow = nvx1::narrow_bf16();
-    descriptor.vxm_output_east_mask = 1u << 3;
-    VxmProgram vxm;
-    const auto layout = make_configured_stream_layout();
-    const auto read_at = [&](unsigned slice, unsigned arrival) {
-      return arrival - stream_timing::issue_distance(
-          layout.mem_ports.output_column(slice, StreamDirection::West), layout.vxm_input.column);
-    };
-    const auto write_at = [&](unsigned slice, unsigned ready) {
-      return ready + stream_timing::issue_distance(
-          layout.vxm_output.column, layout.mem_ports.input_column(slice, StreamDirection::East));
-    };
-    // Resident repeats reduce into one final result. Issue one independent
-    // command per scratch row. Only valid rows are projected and committed.
-    using nvx1::arrival;
-    using nvx1::slot;
-    for (unsigned row = 0; row < kMoeTileRows; ++row) {
-      const unsigned start = 400 + row * 2 * slot;
-      const unsigned a = start + arrival, c = a + slot;
-      vxm.runs.push_back({start, swiglu, false});
-      vxm.runs.push_back({start + slot, narrow, false});
-      for (unsigned b = 0; b < 4; ++b) {
-        mem(0, 40 + b, 0, MemInstruction::Read(200 + row, StreamId::West(b)),
-            read_at(40 + b, a), 1, 1, 0);
-        mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
-            read_at(10 + b, a + 1), 1, 1, 0, false, Param::WeightBase);
-        mem(0, 36 + b, 0, MemInstruction::Write(210 + row, StreamId::East(6 + b % 2)),
-            write_at(36 + b, a + nvx1::swiglu_latency(true) + b / 2), 1, 1, 0);
-        mem(0, 36 + b, 0, MemInstruction::Read(210 + row, StreamId::West(b % 2)),
-            read_at(36 + b, c + b / 2), 1, 1, 0);
-      }
-      for (unsigned b = 0; b < 2; ++b) {
-        mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
-            read_at(10 + b, c + 1), 2, 1, 0, false, Param::WeightBase);
-        mem(1, 48 + b, 0, MemInstruction::Write(220 + row, StreamId::East(b)),
-            write_at(48 + b, c + nvx1::cast_latency), 1, 1, 0);
-      }
-    }
-    projection(1, 4, 48, 0, 400 + kMoeTileRows * 2 * slot + 16, true);
-    descriptor.mxm_programs = {std::move(east), std::move(west)};
-    descriptor.vxm_program = std::move(vxm);
-  }
   void build_router(bool bf16_logits) {
     NativeProjection spec{T, kMoeTileWidth, E};
     spec.activation = {50, 0, 300};
@@ -664,6 +558,152 @@ BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,
 }
 } // namespace
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+std::vector<ExpertWeightSegment> native_expert_segments(unsigned experts, unsigned width) {
+  if (!experts || experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments ||
+      !width || width % kMoeTileWidth || width > 8 * kMoeTileWidth)
+    throw std::invalid_argument("invalid NMX2 expert weight table dimensions");
+  std::vector<ExpertWeightSegment> segments;
+  const auto pitch = std::max<std::size_t>(0x1000, width * hw::kPhysicalVectorBytes);
+  for (unsigned expert = 0; expert < experts; ++expert)
+    for (unsigned i = 0; i < kMoeTileSegments; ++i) {
+      const auto address = 0x200000ull + segments.size() * pitch;
+      if (i < 6)
+        segments.push_back({address, width, unsigned(i >= 4), i, 1, 64, 30});
+      else
+        segments.push_back({address, 1, 1, i + 4, 1, 64, 30});
+    }
+  return segments;
+}
+
+void append_native_expert(BinaryProgram &program, ExpertMacroTemplateDescriptor &descriptor,
+                          unsigned width, unsigned task_rows) {
+  if (!task_rows || task_rows > 32 || !width || width % kMoeTileWidth ||
+      width > 8 * kMoeTileWidth)
+    throw std::invalid_argument("NMX2 expert requires 1..32 rows and 1..8 full panels");
+  const auto panels = width / kMoeTileWidth;
+  // All queues here are restarted by the RCU. Global router instructions
+  // must never occupy these MEM queues.
+  const auto mem = [&](unsigned side, unsigned slice, unsigned bank,
+                       MemInstruction ins, unsigned cycle, unsigned count,
+                       unsigned interval, unsigned stride, bool dynamic = false,
+                       std::optional<MacroTaskParameter> base = {}, unsigned repeats = 1) {
+    const auto index = memq(side, slice, bank);
+    auto spec = std::ranges::find_if(descriptor.queues,
+        [&](const auto &q) { return q.kind == 0 && q.index == index; });
+    auto q = std::ranges::find_if(program.queues,
+        [&](const auto &q) { return q.kind == QueueKind::Mem && q.index == index; });
+    if (spec == descriptor.queues.end()) {
+      check(q == program.queues.end(), "expert MEM queue conflicts with router");
+      descriptor.queues.push_back({0, index, {}, 64});
+      spec = std::prev(descriptor.queues.end());
+      program.queues.push_back({QueueKind::Mem, static_cast<std::uint16_t>(index), {}});
+      q = std::prev(program.queues.end());
+      q->requires_raw_macro = true;
+    }
+    const auto record = static_cast<unsigned>(q->commands.size());
+    IcuMacroSchedule schedule;
+    schedule.start_cycle = cycle;
+    schedule.inner_count = count;
+    schedule.inner_interval = interval;
+    schedule.inner_stride = stride;
+    schedule.outer_count = repeats;
+    schedule.outer_interval = nvx1::slot;
+    schedule.induction_target = IcuInductionTarget::MemAddress;
+    q->commands.push_back(macro(ins, schedule));
+    if (dynamic)
+      spec->bindings.push_back({record, MacroBindingTarget::InnerCount, MacroTaskParameter::Rows});
+    if (base)
+      spec->bindings.push_back({record, MacroBindingTarget::Operand, *base, 1, 0, true});
+  };
+  using Param = MacroTaskParameter;
+  constexpr unsigned interval = 32;
+  MxmProgram east, west;
+  west.unit = hw::kMxmsPerHemisphere;
+  const auto projection = [&](unsigned side, unsigned weight, unsigned activation,
+                              unsigned result, unsigned load, unsigned group, bool down) {
+    using Op = rtl::BackendOperation;
+    const bool last = !down || group + 1 == panels;
+    const auto op = !down || !group ? (last ? Op::DirectOut : Op::Store)
+                                   : (last ? Op::AccOut : Op::AccStore);
+    const auto panel = nmx2::append_panel(side ? west : east, load, 1, interval,
+        rtl::WeightFormat::Bf16Direct, op, last, true);
+    for (unsigned b = 0; b < 2; ++b) {
+      const auto stream = b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
+      mem(side, weight + b, 1,
+          MemInstruction::Read(group * kMoeTileWidth, StreamId::East(stream)).with_delay3(),
+          load - nmx2::distance + (weight + b) / hw::kMemSlicesPerGroup,
+          kMoeTileWidth, 1, 1, false, Param::WeightBase);
+      mem(side, activation + b, 0,
+          MemInstruction::Read(down ? 220 + group * task_rows : 0, StreamId::East(8 + b)).with_delay3(),
+          panel.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
+          task_rows, interval, 1, true, down ? std::nullopt : std::optional{Param::InputBase});
+      if (last)
+        mem(side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
+            panel.backend + nmx2::result_latency + nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
+            task_rows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt);
+    }
+  };
+
+  // BF16 Gate and Up enter an eight-stage FP32 chain. Keep both halves
+  // until a second, two-stage chain rounds the product once to BF16.
+  const auto swiglu = nvx1::swiglu(true);
+  const auto narrow = nvx1::narrow_bf16();
+  descriptor.vxm_output_east_mask = 1u << 3;
+  VxmProgram vxm;
+  const auto layout = make_configured_stream_layout();
+  const auto read_at = [&](unsigned slice, unsigned arrival) {
+    return arrival - stream_timing::issue_distance(
+        layout.mem_ports.output_column(slice, StreamDirection::West), layout.vxm_input.column);
+  };
+  const auto write_at = [&](unsigned slice, unsigned ready) {
+    return ready + stream_timing::issue_distance(
+        layout.vxm_output.column, layout.mem_ports.input_column(slice, StreamDirection::East));
+  };
+  // The RCU binds MXM runs and MEM counts to valid_rows. NVX1 repeats
+  // reduce, so use independent commands for the bounded scratch window.
+  // A short task never projects or commits an unused scratch row.
+  using nvx1::arrival;
+  using nvx1::slot;
+  const auto step = 112 + task_rows * interval;
+  unsigned load = 64;
+  for (unsigned group = 0; group < panels; ++group) {
+    projection(0, 0, 50, 40, load, group, false);
+    projection(0, 2, 50, 42, load + step, group, false);
+    const auto start = load + 2 * step - 16;
+    const auto cast = start + task_rows * slot;
+    for (unsigned row = 0; row < task_rows; ++row)
+      vxm.runs.push_back({start + row * slot, swiglu, false});
+    for (unsigned row = 0; row < task_rows; ++row)
+      vxm.runs.push_back({cast + row * slot, narrow, false});
+    const auto a = start + arrival, c = cast + arrival;
+    for (unsigned b = 0; b < 4; ++b) {
+      mem(0, 40 + b, 0, MemInstruction::Read(200, StreamId::West(b)),
+          read_at(40 + b, a), task_rows, slot, 1);
+      mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+          read_at(10 + b, a + 1), task_rows, slot, 0, false, Param::WeightBase);
+      mem(0, 36 + b, 0, MemInstruction::Write(210, StreamId::East(6 + b % 2)),
+          write_at(36 + b, a + nvx1::swiglu_latency(true) + b / 2), task_rows, slot, 1);
+      mem(0, 36 + b, 0, MemInstruction::Read(210, StreamId::West(b % 2)),
+          read_at(36 + b, c + b / 2), task_rows, slot, 1);
+    }
+    for (unsigned b = 0; b < 2; ++b) {
+      mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+          read_at(10 + b, c + 1), 2, 1, 0, false, Param::WeightBase, task_rows);
+      mem(1, 48 + b, 0, MemInstruction::Write(220 + group * task_rows, StreamId::East(b)),
+          write_at(48 + b, c + nvx1::cast_latency), task_rows, slot, 1);
+    }
+    const auto down = cast + task_rows * slot + 16;
+    projection(1, 4, 48, 0, down, group, true);
+    // Native descriptors are validated for the hardware maximum of 32
+    // rows before the RCU installs the actual count for each task.
+    load = std::max(down + step, load + step + 32 * interval);
+  }
+  descriptor.mxm_programs = {std::move(east), std::move(west)};
+  descriptor.vxm_program = std::move(vxm);
+}
+#endif
+
 MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
   const auto total_experts = std::uint64_t(config.experts) + config.shared_sigmoid_gate;
   if (!config.tokens || config.tokens > kMoeTileWidth || !config.experts ||
@@ -675,6 +715,10 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
     throw std::invalid_argument("Triton expert schedule requires normalized VXM TopK and a sigmoid shared expert");
   if (config.retime_gate_reuse && !(config.gate_direct && config.gate_weight_reuse))
     throw std::invalid_argument("Gate reuse retiming requires both Gate direct and weight reuse");
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
+  if (config.expert_width != kMoeTileWidth || config.task_rows != kMoeTileRows)
+    throw std::invalid_argument("legacy MoE requires one 32-wide panel and two task rows");
+#endif
   TileEmitter emitter(config);
   if (config.normalize_selected_logits) {
     const auto router_input = view(RoutingElement::BF16, config.tokens, kMoeTileWidth,

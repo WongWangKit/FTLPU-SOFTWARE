@@ -37,12 +37,22 @@ struct MoeTileConfig {
   bool gate_direct{};
   bool gate_weight_reuse{};
   bool retime_gate_reuse{};
+  unsigned expert_width{kMoeTileWidth};
+  unsigned task_rows{kMoeTileRows};
 };
 
 struct MoeTileProgram {
   BinaryProgram program;
   std::vector<ExpertWeightSegment> segments;
 };
+
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+// RCU dispatch supplies valid_rows, input/output bases and weight bank.
+// H is one physical vector. F consists of consecutive 32-column panels.
+std::vector<ExpertWeightSegment> native_expert_segments(unsigned experts, unsigned width);
+void append_native_expert(BinaryProgram &program, ExpertMacroTemplateDescriptor &descriptor,
+                          unsigned width, unsigned task_rows);
+#endif
 
 MoeTileProgram build_moe_tile_program(const MoeTileConfig &config);
 

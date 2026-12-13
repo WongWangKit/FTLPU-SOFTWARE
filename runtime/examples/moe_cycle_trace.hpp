@@ -25,8 +25,10 @@ public:
     system.program_loader().dma_trace_source().enable_cycle_trace();
     for (unsigned side = 0; side < 2; ++side)
       system.dma(static_cast<ftlpu::Hemisphere>(side)).enable_cycle_trace();
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
     for (unsigned i = 0; i < ftlpu::hw::kMxmCount; ++i)
       system.chip().mxm_unit(i).control().enable_cycle_trace();
+#endif
   }
   void sample(ftlpu::C2cDmaSystem &system) {
     using namespace ftlpu;
@@ -100,6 +102,7 @@ public:
     record_topk("submit", topk.submitted_words, previous_topk_.submitted_words);
     record_topk("output", topk.output_tiles, previous_topk_.output_tiles);
     previous_topk_ = topk;
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
     // Slice control rows advance after execution. Row 1 is the actual compact
     // command accepted at tile 0 in this cycle, including commands from the
     // RCU command-port mux that never pass through a native ICU iMEM queue.
@@ -119,6 +122,7 @@ public:
                  {"repeat", s(d.instruction.repeat_count)}});
         }
       }
+#endif
     if (icu.program_issue_enabled() && !icu.program_loading())
       for (const auto &q : program_.queues) {
         const auto index =
@@ -223,6 +227,29 @@ public:
       dma(system.dma(static_cast<Hemisphere>(side)), "DMA." + prefix, side, &chip.expert_weights());
     }
     dma(system.program_loader().dma_trace_source(), "DMA.ProgramLoader", 2);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    // Sample actual native FU beats. The legacy per-ALU instruction
+    // and supercell control ports no longer exist on this target.
+    for (unsigned index = 0; index < hw::kMxmCount; ++index) {
+      const auto &out = chip.mxm_unit(index).core().output();
+      const auto name = "MXM." + std::string(index < hw::kMxmsPerHemisphere ? "E" : "W") +
+                        s(index % hw::kMxmsPerHemisphere);
+      for (unsigned r = 0; r < out.compute.size(); ++r)
+        if (out.compute[r])
+          write("MXM", name + ".Compute", "execute", "NMX2_COMPUTE", "",
+                "activation consumption", {{"tile", s(r)}, {"stream", s(out.compute[r]->activation_stream)}});
+      for (unsigned c = 0; c < out.result.size(); ++c)
+        if (const auto &result = out.result[c]; result.values)
+          write("MXM", name + ".Result", "result", "NMX2_RESULT", "",
+                "native backend output", {{"column_block", s(c)}, {"bf16", s(result.bf16)},
+                                           {"lane0_bits", hex(result.values->at(0))}});
+    }
+    for (unsigned t = 0; t < hw::kTileRows; ++t)
+      for (const auto &out : chip.vxm_unit().outputs_at(t))
+        write("VXM", "VXM.T" + s(t), "result", "NVX1_RESULT", "",
+              "native output beat", {{"stream", s(out.stream)}, {"bytes", s(out.byte_count)},
+                                     {"lane0", bytes(out.byte_values[0])}});
+#else
     for (unsigned index = 0; index < hw::kMxmCount; ++index) {
       const auto &mxm_unit = chip.mxm_unit(index);
       const auto &control = mxm_unit.control();
@@ -286,6 +313,7 @@ public:
                 "configuration waiting for token", p);
       }
     }
+#endif
     const auto &stats = system.program_loader().statistics();
     if (stats.written_words != imem_words_) {
       write("ICU", "IMEM.Writer", "write_commit", "PROGRAM_WORDS", "",

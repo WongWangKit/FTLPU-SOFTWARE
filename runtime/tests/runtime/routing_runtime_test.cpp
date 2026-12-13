@@ -5,6 +5,10 @@
 #include "ftlpu/software/runtime/schedule_trace.hpp"
 #include "ftlpu/software/runtime/vxm_topk_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+#include "ftlpu/software/runtime/stream_timing.hpp"
+#include "../../examples/moe_native_weights.hpp"
+#endif
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -245,6 +249,37 @@ static void scenario(bool timed) {
 }
 static void vxm_producer() {
   rt::IcuProgram producer;
+  rt::BinaryProgram p;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  // Drive the two mirrored native chains with zero BF16 inputs and add
+  // the same FP32 bias to every lane. FP32 returns in two 16-bit beats.
+  VxmCommand command;
+  auto &cfg = command.resident.config;
+  cfg.global.lhs = cfg.global.rhs = rtl::Format::Bf16;
+  cfg.global.compute = rtl::Format::Fp32;
+  cfg.active[0] = cfg.active[1] = true;
+  cfg.words[0] = unsigned(rtl::VxmOperation::Bypass);
+  cfg.words[1] = unsigned(rtl::VxmOperation::Add) | (2u << 3);
+  command.immediate[1] = std::bit_cast<std::uint32_t>(0.75f);
+  VxmProgram vxm;
+  vxm.runs.push_back({0, command, false});
+  p.native_compute_images.push_back({rt::NativeComputeImage::Kind::Vxm, 0,
+                                     encode_vxm_program_image(vxm)});
+  const auto layout = make_configured_stream_layout();
+  for (unsigned b = 0; b < 4; ++b) {
+    const auto delay = software::stream_timing::issue_distance(
+        layout.mem_ports.output_column(8 + b, StreamDirection::West), layout.vxm_input.column);
+    for (unsigned mirror = 0; mirror < 2; ++mirror)
+      producer.emit_mem(48 + mirror - delay,
+          InstructionControlUnit::mem_queue(static_cast<Hemisphere>(mirror), 8 + b, 0),
+          MemInstruction::Read(0, StreamId::West(16 * mirror + b)));
+    const auto write = software::stream_timing::issue_distance(
+        layout.vxm_output.column, layout.mem_ports.input_column(b, StreamDirection::East));
+    producer.emit_mem(48 + 2 * 2 + b / 2 + write,
+        InstructionControlUnit::mem_queue(Hemisphere::West, b, 0),
+        MemInstruction::Write(400, StreamId::East(b % 2)));
+  }
+#else
   VxmLaneAluInstruction head;
   head.operation = VxmAluOpcode::Bypass;
   head.lhs = VxmLaneOperand::Imm(0.75f);
@@ -263,9 +298,9 @@ static void vxm_producer() {
       producer.emit_mem(
           cycle, InstructionControlUnit::mem_queue(Hemisphere::West, byte, 0),
           MemInstruction::WriteTap(400, StreamId::East(byte)));
-  rt::BinaryProgram p;
+#endif
   p.queues = producer.encode_queues();
-  p.max_cycle = 64;
+  p.max_cycle = 128;
   rt::RoutingProgramBuilder builder(p);
   RouteSelectDescriptor select;
   select.tokens = 1;
@@ -283,7 +318,7 @@ static void vxm_producer() {
       p.queues, [](const auto &v) { return v.kind == rt::QueueKind::Routing; });
   q->commands.insert(
       q->commands.begin(),
-      {isa::encode_icu_nop(64), rt::InstructionKind::None, 0, {}});
+      {isa::encode_icu_nop(p.max_cycle), rt::InstructionKind::None, 0, {}});
   SystemHardwareConfiguration hardware;
   hardware.routing.enabled = true;
   auto system = std::make_unique<C2cDmaSystem>(
@@ -988,15 +1023,15 @@ static void vxm_topk_submission(bool timed, bool pack_on_device = false) {
             << " submit_words=" << stats.submitted_words << '\n';
 }
 
-static void standalone_vxm_topk(bool timed, bool import = false) {
+static void standalone_vxm_topk(bool masked, bool import = false) {
   constexpr std::uint32_t columns = 17, k = 5;
   const std::uint32_t rows = import ? 9 : 35;
   const VxmTopKInstruction instruction{
-      rows, columns, k, static_cast<std::uint16_t>(import ? 0xffff : 0xff00), timed};
+      rows, columns, k, static_cast<std::uint16_t>(import ? 0xffff : 0xff00), masked};
   constexpr auto blocks = (columns + VxmRouteTopK::chains - 1) / VxmRouteTopK::chains;
   rt::VxmTopKWorkspace workspace;
   for (std::size_t i = 0; i < workspace.input.size(); ++i)
-    workspace.input[i] = {import || i >= 16 ? 1u : 0u, static_cast<std::uint32_t>(i), 0, 90};
+    workspace.input[i] = {import || i >= 16 ? 1u : 0u, static_cast<std::uint32_t>(i), 0, 96};
   workspace.input_batch_stride = import ? RouteVxmSelectSchedule::workspace_blocks(columns) : blocks;
   workspace.mask_offset = instruction.has_mask ? (import ? workspace.input_batch_stride : 2 * blocks) : 0;
   const auto indices = view(RoutingElement::U32, k, rows, 32, 200, 1);
@@ -1055,6 +1090,12 @@ static void standalone_vxm_topk(bool timed, bool import = false) {
   check(vxm_queue != loaded.queues.end() &&
         rt::decode_vxm_topk_command(vxm_queue->commands.back()) == instruction,
         "standalone VXM TOPK codec roundtrip");
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  // The standalone TOPK opcode is still supported by direct queue 0
+  // injection. The program loader rejects all compact VXM images. Timed
+  // routing uses SELECT_VXM, exercised with both workspace layouts below.
+  rejects([&] { (void)rt::prepare_program_images(loaded, 0); });
+#else
   const auto images = rt::prepare_program_images(loaded, 0);
   const auto vxm_image = std::ranges::find_if(images, [](const auto& entry) {
     return entry.descriptor.kind == IcuMacroQueueKind::Vxm;
@@ -1062,6 +1103,7 @@ static void standalone_vxm_topk(bool timed, bool import = false) {
   check(vxm_image != images.end() && vxm_image->descriptor.word_count() == 2,
         "VXM TOPK must occupy one physical i-MEM word");
 
+#endif
   SystemHardwareConfiguration hardware;
   hardware.routing.enabled = import;
   auto system = std::make_unique<C2cDmaSystem>(
@@ -1101,8 +1143,12 @@ static void standalone_vxm_topk(bool timed, bool import = false) {
       for (std::size_t feature = 0; feature < 32; ++feature)
         put(chip, activations, row, feature, static_cast<std::uint32_t>(1 + row * 32 + feature));
   }
-  if (timed) runtime.load_timed(loaded);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  runtime.load(loaded);
+#else
+  if (masked) runtime.load_timed(loaded);
   else runtime.load(loaded);
+#endif
   check(runtime.run_until_complete(40000), "standalone VXM TOPK did not drain");
   for (std::size_t row = 0; row < rows; ++row)
     for (std::size_t rank = 0; rank < k; ++rank) {
@@ -1136,7 +1182,7 @@ static void standalone_vxm_topk(bool timed, bool import = false) {
         check(get(chip, gathered, row, feature) == 1 + expert_rows[row] * 32 + feature,
               "imported TOPK Gather payload");
   }
-  std::cout << "standalone VXM TOPK timed=" << timed << " import=" << import
+  std::cout << "standalone VXM TOPK masked=" << instruction.has_mask << " import=" << import
             << " cycles=" << chip.cycle() << '\n';
 }
 
@@ -1149,6 +1195,10 @@ int main() {
     vxm_topk_submission(false);
     vxm_topk_submission(true);
     vxm_topk_submission(false, true);
+    vxm_topk_submission(true, true);
+    macro_case(false);
+    macro_case(true);
+    macro_case(true,true);
     standalone_vxm_topk(false);
     standalone_vxm_topk(true);
     standalone_vxm_topk(true, true);
@@ -1160,9 +1210,6 @@ int main() {
     weight_group(0);   // expert [3,3,1], single-slot residency
     weight_group(1);   // real two-segment DMA/RX/MEM and physical commit
     weight_group(2);   // stale identity, malformed tables and busy switch
-    macro_case(false);
-    macro_case(true);
-    macro_case(true,true);
     std::cout << "routing runtime passed\n";
     return 0;
   } catch (const std::exception &e) {

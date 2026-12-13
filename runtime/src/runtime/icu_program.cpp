@@ -234,6 +234,16 @@ void validate_compute_queue_format(const QueueProgram& queue)
 {
 #if __has_include("ftlpu/sxm/native_packet.hpp")
     if (queue.commands.empty() && !queue.packed_macro_imem) return;
+    // The dedicated TOPK opcode still enters the native Top-K controller
+    // through queue 0. Ordinary ALU packets must be lowered to NVX1.
+    if (queue.kind == QueueKind::Vxm && queue.index == VxmTopKInstruction::queue &&
+        !queue.packed_macro_imem && std::ranges::any_of(queue.commands, is_vxm_topk_command) &&
+        std::ranges::all_of(queue.commands, [](const QueueCommand& cmd) {
+            return is_vxm_topk_command(cmd) ||
+                   (cmd.instruction_kind == InstructionKind::None &&
+                    isa::decode_icu_command_opcode(cmd.command) == isa::IcuCommandOpcode::Nop);
+        }))
+        return;
     if (is_mxm_queue(queue.kind) || queue.kind == QueueKind::Vxm)
         throw std::invalid_argument("legacy " + queue_name(queue.kind, queue.index) +
             " requires lowering to " + (queue.kind == QueueKind::Vxm ? "NVX1" : "NMX2"));

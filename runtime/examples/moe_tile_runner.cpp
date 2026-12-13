@@ -74,6 +74,7 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
                    const std::vector<std::uint16_t> &routed_down,
                    const std::vector<std::uint16_t> &shared_gate_up,
                    const std::vector<std::uint16_t> &shared_down) {
+  const auto intermediate = shared_down.size() / width;
   for (unsigned expert = 0; expert < table.experts; ++expert) {
     const auto base = table.words.at(2 * expert);
     const auto count = table.words.at(2 * expert + 1);
@@ -81,16 +82,18 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
       throw std::invalid_argument("invalid BF16 tile weight segments");
     const bool shared = expert + 1 == table.experts;
     const auto *gate_up = shared ? shared_gate_up.data()
-                                 : routed_gate_up.data() + expert * 2 * width * width;
+                                 : routed_gate_up.data() + expert * 2 * width * intermediate;
     const auto *down = shared ? shared_down.data()
-                              : routed_down.data() + expert * width * width;
+                              : routed_down.data() + expert * width * intermediate;
     for (unsigned index = 0; index < count; ++index) {
       const auto segment = expert_weight_segment(table, base + index);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
+      if (index < 6 && segment.vector_count != intermediate)
+        throw std::invalid_argument("inconsistent NMX2 expert panel count");
       rt::stage_native_expert_segment(system, segment, index,
           [&](unsigned projection, unsigned output, unsigned input) {
-            return projection < 2 ? gate_up[(projection * width + output) * width + input]
-                                  : down[output * width + input];
+            return projection < 2 ? gate_up[(projection * intermediate + output) * width + input]
+                                  : down[output * intermediate + input];
           });
 #else
       if (segment.vector_count != (index < 16 ? 12u : 1u))
@@ -101,8 +104,8 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
           for (unsigned input = 0; input < width; ++input) {
             const auto projection = row / 4;
             const auto output = (row % 4) * 8 + index / 2;
-            const auto bits = projection < 2 ? gate_up[(projection * width + output) * width + input]
-                                             : down[output * width + input];
+            const auto bits = projection < 2 ? gate_up[(projection * intermediate + output) * width + input]
+                                             : down[output * intermediate + input];
             vector.payload[input / hw::kLanesPerTile][input % hw::kLanesPerTile] =
                 std::uint8_t(bits >> (8 * (index % 2)));
           }
@@ -174,13 +177,22 @@ int main(int argc, char **argv) try {
       table.experts != select.experts + 1 || combine.destination.columns != width)
     throw std::invalid_argument("expected a compiled Qwen3-Next BF16 MoE tile");
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  const auto intermediate = expert_weight_segment(table, table.words.at(0)).vector_count;
+  const auto task_rows = find(program, RoutingOpcode::Dispatch).dispatch.block_rows;
+  if (!intermediate || intermediate % width || intermediate > 8 * width)
+    throw std::invalid_argument("invalid NMX2 expert width");
+#else
+  constexpr auto intermediate = width;
+  constexpr auto task_rows = rt::kMoeTileRows;
+#endif
   std::ifstream operands(argv[2], std::ios::binary);
   const auto hidden = read_bytes(operands, select.tokens * width * 2);
   const auto router = read_words(operands, select.experts * width);
-  const auto gate_up = read_words(operands, select.experts * 2 * width * width);
-  const auto down = read_words(operands, select.experts * width * width);
-  const auto shared_gate_up = read_words(operands, 2 * width * width);
-  const auto shared_down = read_words(operands, width * width);
+  const auto gate_up = read_words(operands, select.experts * 2 * width * intermediate);
+  const auto down = read_words(operands, select.experts * width * intermediate);
+  const auto shared_gate_up = read_words(operands, 2 * width * intermediate);
+  const auto shared_down = read_words(operands, width * intermediate);
   const auto shared_gate = read_words(operands, width);
   if (operands.peek() != std::char_traits<char>::eof())
     throw std::invalid_argument("extra data in MoE operand payload");
@@ -207,9 +219,9 @@ int main(int argc, char **argv) try {
     const auto &mem = chip.mem_array(Hemisphere::East);
 #endif
     for (unsigned row = 0; row < trace.back().task.valid_rows; ++row)
-      for (unsigned column = 0; column < width; ++column)
+      for (unsigned column = 0; column < intermediate; ++column)
         for (unsigned byte = 0; byte < 2; ++byte)
-          swiglu.put(static_cast<char>(mem.sram_byte(48 + byte, 0, 220 + row, column)));
+          swiglu.put(static_cast<char>(mem.sram_byte(48 + byte, 0, 220 + (column / width) * task_rows + row, column % width)));
   });
   runtime.enable_execution_trace();
   runtime.load_timed(program);
@@ -217,7 +229,7 @@ int main(int argc, char **argv) try {
   runtime.upload_input(1, hidden);
   stage_router(*system, router, shared_gate);
   stage_experts(*system, table, gate_up, down, shared_gate_up, shared_down);
-  if (!runtime.run_until_complete(300000) || !runtime.can_load_program())
+  if (!runtime.run_until_complete(300000 * (intermediate / width)) || !runtime.can_load_program())
     throw std::runtime_error("MoE program did not drain");
   if (!swiglu)
     throw std::runtime_error("could not write expert SwiGLU output");

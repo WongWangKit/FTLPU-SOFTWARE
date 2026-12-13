@@ -5,9 +5,8 @@
 #include "ftlpu/system/c2c_dma_system.hpp"
 #if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "moe_native_weights.hpp"
-#else
-#include "moe_cycle_trace.hpp"
 #endif
+#include "moe_cycle_trace.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -346,10 +345,8 @@ int main(int argc, char **argv) try {
   chip.expert_weights().set_double_buffered(double_buffered);
   // The SwiGLU chain writes East. The final BF16 result goes West.
   chip.configure_vxm_output_block_destination(3, Hemisphere::East);
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
   MoeCycleTrace instructions(out / "instructions.cycles.csv", program);
   instructions.enable(*system);
-#endif
   struct ObservedRoute {
     RoutingOpcode opcode;
     std::uint64_t start, end;
@@ -358,9 +355,7 @@ int main(int argc, char **argv) try {
   std::size_t route_sequence = 0;
   for (unsigned n = 0; n < 300000 && !runtime.kernel_done(); ++n) {
     runtime.run_until_complete(1);
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
     instructions.sample(*system);
-#endif
     observed_trace(runtime, chip, system->cycle() - 1);
     if (chip.routing().busy() && !chip.routing().trace().empty()) {
       if (route_sequence != chip.routing().trace().size()) {
