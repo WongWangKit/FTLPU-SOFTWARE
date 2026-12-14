@@ -82,11 +82,15 @@ def compare(reference, observed):
     np.testing.assert_allclose(weights, expected_weights, rtol=0.008, atol=0)
 
     cycles = json.loads((observed / "cycles.json").read_text(encoding="utf-8"))
-    active = [int(expert) for row in ids for expert in (*row, experts)]
-    if cycles.get("expert_groups", 1) == 1:
-        active = list(dict.fromkeys(active))
-    else:
-        assert cycles["expert_groups"] == tokens
+    sizes = cycles.get("group_tokens", [tokens])
+    pages = cycles.get("group_pages", [cycles.get("weight_pages", 1)])
+    assert sum(sizes) == tokens and min(sizes) > 0
+    assert len(sizes) == len(pages) == cycles.get("expert_groups", 1)
+    active = []
+    start = 0
+    for size in sizes:
+        active.extend(dict.fromkeys(int(e) for row in ids[start:start + size] for e in (*row, experts)))
+        start += size
     covered = []
     task_experts = []
     for task in rows(observed / "tasks.csv"):
@@ -108,7 +112,7 @@ def compare(reference, observed):
     assert error.max() < 0.03 * peak, error.max()
     assert cycles["program_start"] > 0
     panels = expected.shape[-1] // 32
-    assert cycles["gathered_vectors"] == 2 * panels * len(expected_records) * cycles.get("weight_pages", 1)
+    assert cycles["gathered_vectors"] == 2 * panels * (k + 1) * sum(n * p for n, p in zip(sizes, pages))
     assert cycles["combine_contributions"] == panels * len(expected_records)
     report = dict(tokens=tokens, experts=experts, k=k, ids_matched=tokens * k,
                   expert_counts=counts.tolist(), active_experts=active, assignment_count=len(expected_records),

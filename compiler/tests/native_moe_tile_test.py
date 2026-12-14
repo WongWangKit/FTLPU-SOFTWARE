@@ -77,6 +77,11 @@ def grouped_fixture(work, experts, k, h, f, tokens):
     router = np.zeros((experts, h), dtype="<f4")
     for token in range(tokens):
         winners = (np.linspace(experts - 1, 1, k, dtype=int) - token * 13) % experts
+        if tokens == 32:
+            # Vary the winners and their order inside a hot set. At full H
+            # the partial-sum SRAM forces this set across multiple groups.
+            hot = np.linspace(experts - 1, 1, k + 2, dtype=int)
+            winners = np.roll(hot, token)[:k]
         router[winners, token] = np.arange(k, 0, -1) / 8
         router[winners[1], token] = router[winners[0], token]
     scores = bf16(x @ router.T)
@@ -110,24 +115,77 @@ def grouped_fixture(work, experts, k, h, f, tokens):
         put(base + 3 * (experts + 1) * matrix, shared_gate)
     np.savez(work / "reference.npz", ids=ids, logits=logits, weights=weights,
              shared=shared, experts=experts, output=bf16(output))
-    return np.stack([mid[e][t] for t in range(tokens) for e in (*ids[t], experts)])
+    return mid
 
 
-def run_grouped(args, work, experts, k, h, f, tokens):
+def run_grouped(args, work, experts, k, h, f, tokens, *, session=False):
     result = compile_case(args, work, f, experts, h, tokens, k)
     assert result.returncode == 0, result.stderr
     expected = grouped_fixture(work, experts, k, h, f, tokens)
-    subprocess.run([args.runner, work / "moe.ftlpu", work / "operands.bf16", work], check=True)
+    command = [args.runner, work / "moe.ftlpu", work / "operands.bf16", work]
+    if session:
+        activation = work / "hidden.bf16"
+        with (work / "operands.bf16").open("rb") as stream:
+            activation.write_bytes(stream.read(tokens * h * 2))
+        command.extend(["--session", activation])
+    subprocess.run(command, check=True)
+    check_grouped(work, experts, k, h, f, tokens, expected)
+
+
+def check_grouped(work, experts, k, h, f, tokens, expected):
     compare(work / "reference.npz", work)
     stats = json.loads((work / "cycles.json").read_text())
-    assert stats["expert_groups"] == tokens
-    assert stats["expert_operand_bytes"] == (tokens * k + 1) * 6 * h * f
-    pages = stats["weight_pages"]
-    vectors = 6 * f * (h // 32) + 4 * pages + 64 * (pages - 1)
-    assert stats["weight_c2c_bytes"] == tokens * (k + 1) * vectors * 32
+    ids = np.load(work / "reference.npz")["ids"]
+    start, reads, transfers, hits = 0, 1, 0, 0
+    cached = set()
+    for size, pages in zip(stats["group_tokens"], stats["group_pages"]):
+        active = set(ids[start:start + size].ravel())
+        assert len(active) <= 24
+        reads += len(active - cached)
+        cached = active
+        vectors = 6 * f * (h // 32) + 4 * pages + 64 * (pages - 1)
+        transfers += (len(active) + 1) * vectors * 32
+        hits += (size * (k + 1) - len(active) - 1) * pages
+        start += size
+    assert stats["expert_operand_bytes"] == reads * 6 * h * f
+    assert stats["weight_c2c_bytes"] == transfers
+    assert stats["weight_residency_hits"] == hits
+    if tokens == 32 and experts == 512:
+        assert stats["group_tokens"] == ([11, 11, 10] if h == 2048 else [32])
+        assert reads == 13
+    if tokens == 3 and experts == 512:
+        assert stats["group_tokens"] == [2, 1]
+    if tokens > 1:
+        assert stats["expert_groups"] < tokens and hits > 0
+    assignments = rows(work / "assignments.csv")
+    expected_rows = []
+    for task in rows(work / "tasks.csv"):
+        for i in range(int(task["valid_rows"])):
+            record = assignments[int(task["assignment_base"]) + i]
+            expected_rows.append(expected[int(record["expert"])][int(record["token"])])
+    expected = np.stack(expected_rows)
     bits = np.fromfile(work / "expert_swiglu.bf16", dtype="<u2")
     actual = (bits.astype("<u4") << 16).view("<f4").reshape(-1, f)
     np.testing.assert_allclose(actual, expected, rtol=0.01, atol=1e-6)
+
+
+def check_session(args, work, tokens, h):
+    # A ModelSession must consume the live activation binding. Poison the
+    # copy in a small test operand so falling back to file X is observable.
+    bank = work / "operands.bf16"
+    activation = work / "hidden.bf16"
+    with bank.open("rb") as stream:
+        activation.write_bytes(stream.read(tokens * h * 2))
+    if h == 32:
+        bank = work / "session-bank.bf16"
+        bank.write_bytes(bytes(tokens * h * 2) + (work / "operands.bf16").read_bytes()[tokens * h * 2:])
+    out = work / "session"
+    subprocess.run([args.runner, work / "moe.ftlpu", bank, out, "--session", activation], check=True)
+    assert (work / "output.bf16").read_bytes() == (out / "output.bf16").read_bytes()
+    direct = json.loads((work / "cycles.json").read_text())
+    session = json.loads((out / "cycles.json").read_text())
+    for key in ("expert_groups", "expert_operand_bytes", "weight_c2c_bytes", "weight_residency_hits"):
+        assert session[key] == direct[key], (key, session, direct)
 
 
 def main():
@@ -136,16 +194,25 @@ def main():
     parser.add_argument("--runner", required=True)
     parser.add_argument("--target-config", required=True)
     parser.add_argument("--full-qwen", type=Path, help="run a full-size Qwen3-Next decode MoE in this directory")
+    parser.add_argument("--full-prefill", type=Path, help="run a full-size 32-token Qwen3-Next MoE")
     args = parser.parse_args()
+    if args.full_prefill:
+        args.full_prefill.mkdir(parents=True, exist_ok=False)
+        run_grouped(args, args.full_prefill, 512, 10, 2048, 512, 32, session=True)
+        return
     if args.full_qwen:
         args.full_qwen.mkdir(parents=True, exist_ok=False)
         run_grouped(args, args.full_qwen, 512, 10, 2048, 512, 1)
         return
     with tempfile.TemporaryDirectory() as tmp:
         run_grouped(args, Path(tmp), 65, 2, 32, 32, 2)
+        check_session(args, Path(tmp), 2, 32)
         # Exercise the full router and compact table with a cheap FFN.
-        run_grouped(args, Path(tmp), 512, 10, 32, 32, 1)
-        result = compile_case(args, Path(tmp), 512, 512, 2048, 1, 10)
+        run_grouped(args, Path(tmp), 512, 10, 32, 32, 3)
+        check_session(args, Path(tmp), 3, 32)
+        # More tasks than the cmodel's bounded trace can hold.
+        run_grouped(args, Path(tmp), 512, 10, 32, 32, 32)
+        result = compile_case(args, Path(tmp), 512, 512, 2048, 32, 10)
         assert result.returncode == 0, result.stderr
         # Only the local PLAN adds a shared slot. Global SELECT can
         # address the last RCU expert, but K must leave one slot free.

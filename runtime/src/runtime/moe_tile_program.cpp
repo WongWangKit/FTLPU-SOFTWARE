@@ -843,6 +843,14 @@ MoeTileProgram grouped_moe(const MoeTileConfig &config) {
   parent.target_name = resident.target_name;
   parent.target_abi = resident.target_abi;
   parent.bindings = std::move(resident.bindings);
+  // Expose the full prefill to the session memory planner. The serialized
+  // expert template is still a single-row fallback for a partial window.
+  for (auto &binding : parent.bindings) {
+    if (binding.access == BindingAccess::Internal) continue;
+    binding.shape.at(0) = config.tokens;
+    binding.byte_size *= config.tokens;
+    binding.instruction_count *= config.tokens;
+  }
   // The global projection uses a single SRAM panel of router weights.
   // Consecutive launches write distinct columns of the same score tensor.
   for (unsigned first = 0; first < config.experts; first += kMoeTileWidth) {

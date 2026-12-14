@@ -66,6 +66,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
+    src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp
@@ -143,6 +144,7 @@ add_library(ftlpu_software
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
+    src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp

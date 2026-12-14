@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/common_page_storage.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/software/runtime/moe_tile_execution.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
 
 #include "ftlpu/core/bf16.hpp"
@@ -819,6 +820,8 @@ void ModelSession::configure_external_transport(
       hardware.c2c_bytes_per_stream_per_cycle;
 
   SystemHardwareConfiguration cmodelHardware;
+  // Transport setup must preserve the device's RCU and VXM Top-K capability.
+  cmodelHardware.routing = c2c_system_->chip().hardware_configuration().routing;
   cmodelHardware.sram_depth_rows = hardware.sram_depth_rows;
   cmodelHardware.mxms_per_hemisphere = hardware.mxms_per_hemisphere;
   cmodelHardware.mxm_weight_buffers = hardware.mxm_weight_buffers;
@@ -2377,6 +2380,8 @@ void ModelSession::load(ModelPackage package) {
   host_input_overrides_.clear();
   table_inputs_.clear();
   indexed_weights_.clear();
+  moe_operands_.clear();
+  moe_observer_.reset();
   device_values_.clear();
   state_backing_.clear();
   prefetched_inputs_.clear();
@@ -2538,6 +2543,18 @@ void ModelSession::set_indexed_weight(std::string name, IndexedWeightSource sour
   indexed_weights_[std::move(name)]=std::move(source);
 }
 
+void ModelSession::set_moe_observer(std::shared_ptr<const MoeTileObserver> observer) {
+  moe_observer_ = std::move(observer);
+}
+
+void ModelSession::set_moe_operands(std::size_t index, std::filesystem::path file) {
+  if (!loaded_ || index >= package_.invocations.size())
+    throw std::invalid_argument("MoE operands require a loaded invocation");
+  if (!c2c_system_ || file.empty())
+    throw std::invalid_argument("MoE requires C2C and a BF16 operand file");
+  moe_operands_[index] = std::move(file);
+}
+
 void ModelSession::set_input(std::string name,
                              std::span<const std::uint8_t> data) {
   if (!loaded_)
@@ -2691,6 +2708,52 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   // writing the constants a second time.
   if (weight_pager_)
     runtime_.initialize_internal_data(program);
+  // Only the global router prefix is static. Replaying the container as
+  // ordinary native blocks would execute its decode fallback for every T.
+  const bool grouped = std::ranges::any_of(program.native_blocks, [](const auto &block) {
+    const auto &d = block.routing_descriptors;
+    return d.size() == 1 && d.front().opcode == RoutingOpcode::Select;
+  });
+  const auto source = moe_operands_.find(index);
+  if (grouped || source != moe_operands_.end()) {
+    if (!c2c_system_ || source == moe_operands_.end())
+      throw std::invalid_argument("grouped MoE requires C2C and set_moe_operands");
+    if (!invocation_plan.states.empty() || invocation.weight_page != 0xffffffffu ||
+        finalQueueEncoding || std::getenv("FTLPU_SESSION_STOP_CYCLE") ||
+        std::getenv("FTLPU_SESSION_EXECUTE_LINKED_IMAGE"))
+      throw std::invalid_argument("MoE requires a complete stateless native invocation");
+    const auto activation = std::ranges::find_if(invocation.inputs, [](const auto &v) {
+      return v.binding_index == 0;
+    });
+    if (activation == invocation.inputs.end() || std::ranges::any_of(invocation.inputs,
+        [&](const auto &v) { return v.binding_index > 1 || v.value != activation->value; }))
+      throw std::invalid_argument("MoE requires a single shared hidden activation");
+    last_linked_program_ = std::move(program);
+    const auto &tile = *last_linked_program_;
+    if (const char *path = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
+      write_last_linked_program(path);
+    if (std::getenv("FTLPU_SESSION_LINK_ONLY")) return;
+    const auto hidden = runtime_.download_binding(find_binding(tile, BindingAccess::Input, 0));
+    const auto &output = find_binding(tile, BindingAccess::Output, 0);
+    // Transient expert pages live beyond the session's allocated DDR.
+    const auto scratch = (executable_ddr4_address_ + 4095) & ~std::uint64_t(4095);
+    const auto result = execute_moe_tile(runtime_, *c2c_system_, tile, source->second,
+        hidden, moe_observer_.get(), execution_trace_cycle_cursor_, execution_trace_has_segment_, scratch);
+    runtime_.upload_binding(output, result.output);
+    stats_.moe_groups += result.group_tokens.size();
+    stats_.moe_operand_bytes += result.expert_bytes;
+    stats_.moe_c2c_bytes += result.bytes;
+    stats_.moe_weight_hits += result.hits;
+    stats_.main_logical_cycles += result.logical_cycles;
+    stats_.main_physical_cycles += result.physical_cycles;
+    execution_trace_cycle_cursor_ += result.physical_cycles;
+    execution_trace_has_segment_ = true;
+    completed_invocation_ = true;
+    const auto before = stats_.c2c_egress_cycles;
+    resolve_outputs(index, tile);
+    execution_trace_cycle_cursor_ += stats_.c2c_egress_cycles - before;
+    return;
+  }
   if (program.native_blocks.empty()) {
     execute_launch(index, std::move(program), LaunchKind::Standalone,
                    drain_cycles, await_quiescence, finalQueueEncoding);
@@ -2703,10 +2766,6 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       std::getenv("FTLPU_SESSION_EXECUTE_LINKED_IMAGE"))
     throw std::invalid_argument("native blocks require C2C and complete native launches");
   validate_native_blocks(program);
-  for (const auto& block : program.native_blocks)
-    if (block.routing_descriptors.size() == 1 &&
-        block.routing_descriptors.front().opcode == RoutingOpcode::Select)
-      throw std::invalid_argument("grouped MoE needs the expert operand loader (ftlpu-moe-run)");
   last_linked_program_ = std::move(program);
   const auto& blocks = last_linked_program_->native_blocks;
   if (const char *path = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
@@ -2719,6 +2778,44 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     execute_launch(index, std::move(block),
                    last ? LaunchKind::FinalBlock : LaunchKind::IntermediateBlock,
                    last ? drain_cycles : 0, !last || await_quiescence, false);
+  }
+}
+
+void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &program) {
+  const auto &invocation = package_.invocations.at(index);
+  const auto &invocation_plan = memory_plan_.invocations.at(index);
+  const bool validate_fp16 =
+      std::getenv("FTLPU_SESSION_VALIDATE_FP16") != nullptr;
+  for (const SessionOutputPlan &output : invocation_plan.outputs) {
+    const BinaryBinding &binding =
+        find_binding(program, BindingAccess::Output, output.binding_index);
+    std::optional<std::vector<std::uint8_t>> hostData;
+    if (validate_fp16 || output.download_to_host)
+      hostData = download_binding_through_c2c(binding, program.hardware);
+    if (validate_fp16 && is_16bit_float(binding.element_type)) {
+      const auto &data = *hostData;
+      for (std::size_t element = 0;
+           element < data.size() / sizeof(std::uint16_t); ++element) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, data.data() + element * sizeof(std::uint16_t),
+                    sizeof(bits));
+        if (!std::isfinite(decode_16bit_float(bits, binding.element_type)))
+          throw std::logic_error("model invocation produced non-finite "
+                                 "16-bit float: " +
+                                 invocation.name +
+                                 " element=" + std::to_string(element));
+      }
+    }
+    if (output.retain_on_device) {
+      device_values_[output.value] = DeviceValue{
+          binding,
+          program.target_abi,
+      };
+    }
+    if (output.download_to_host) {
+      values_[output.value] = std::move(*hostData);
+      ++stats_.host_downloads;
+    }
   }
 }
 
@@ -3131,39 +3228,7 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
             " bytes=" + std::to_string(statePageOutBytes));
 
   const std::size_t egressBefore = stats_.c2c_egress_cycles;
-  const bool validate_fp16 =
-      std::getenv("FTLPU_SESSION_VALIDATE_FP16") != nullptr;
-  for (const SessionOutputPlan &output : invocation_plan.outputs) {
-    const BinaryBinding &binding =
-        find_binding(program, BindingAccess::Output, output.binding_index);
-    std::optional<std::vector<std::uint8_t>> hostData;
-    if (validate_fp16 || output.download_to_host)
-      hostData = download_binding_through_c2c(binding, program.hardware);
-    if (validate_fp16 && is_16bit_float(binding.element_type)) {
-      const auto &data = *hostData;
-      for (std::size_t element = 0;
-           element < data.size() / sizeof(std::uint16_t); ++element) {
-        std::uint16_t bits = 0;
-        std::memcpy(&bits, data.data() + element * sizeof(std::uint16_t),
-                    sizeof(bits));
-        if (!std::isfinite(decode_16bit_float(bits, binding.element_type)))
-          throw std::logic_error("model invocation produced non-finite "
-                                 "16-bit float: " +
-                                 invocation.name +
-                                 " element=" + std::to_string(element));
-      }
-    }
-    if (output.retain_on_device) {
-      device_values_[output.value] = DeviceValue{
-          binding,
-          program.target_abi,
-      };
-    }
-    if (output.download_to_host) {
-      values_[output.value] = std::move(*hostData);
-      ++stats_.host_downloads;
-    }
-  }
+  resolve_outputs(index, program);
   const std::size_t outputTransferCycles =
       stats_.c2c_egress_cycles - egressBefore;
   report("outputs resolved");
