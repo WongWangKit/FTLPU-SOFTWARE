@@ -493,13 +493,7 @@ C2cWeightPageIcuProgram lower_c2c_weight_page_to_icu(
                 packetReservation);
         auto load = C2cDmaIcuInstruction::Load(segment.hemisphere, lane,
             segment.ddr4_address, segment.vector_count, segment.ddr_vector_stride, syncTag);
-        [](auto& dma, const C2cWeightSegment::RowIndex& index) {
-            if constexpr (requires { dma.row_index.address; dma.row_index.row_limit; }) {
-                dma.row_index = {index.address, index.row_limit};
-            } else if (index.row_limit || index.address) {
-                throw std::invalid_argument("target DMA does not implement indexed weight reads");
-            }
-        }(load, segment.row_index);
+        set_dma_row_index(load, segment.row_index);
         const auto dma = C2cIcuPacketCodec::encode(load);
         program.segments.push_back(C2cWeightSegmentIcuProgram {
             segment.hemisphere,

@@ -40,7 +40,9 @@ static void macro_case(bool dynamic, bool top2 = false) {
                       rows = top2      ? 2
                              : dynamic ? 32
                                        : 1;
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
   const auto vxm_arrival = 120 + hw::kMxmBoundaryStreamRegisterColumn + 1;
+#endif
   rt::BinaryProgram p;
   rt::RoutingProgramBuilder b(p);
   RouteSelectDescriptor select;
@@ -59,6 +61,11 @@ static void macro_case(bool dynamic, bool top2 = false) {
   a.destination = view(RoutingElement::BF16, rows, 32, 50, 64);
   auto address = b.address_template(a);
   b.dispatch({1, address, rows}, 3);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  const auto segments = rt::native_expert_segments(2, 32);
+  constexpr unsigned count = rt::kMoeTileSegments;
+  b.weight_table(1, {{0, count}, {0, count}, {0, count}, {count, count}}, segments);
+#else
   std::vector<ExpertWeightSegment> segments;
   for (unsigned expert = 0; expert < 2; ++expert) {
     for (unsigned slice = 0; slice < 16; ++slice)
@@ -69,11 +76,18 @@ static void macro_case(bool dynamic, bool top2 = false) {
           {0x200000 + segments.size() * 0x1000, 1, 1, slice, 1, 64, 30});
   }
   b.weight_table(1, {{0, 18}, {0, 18}, {0, 18}, {18, 18}}, segments);
+#endif
   ExpertMacroTemplateDescriptor t;
   t.output = view(RoutingElement::BF16, tokens * select.k, 32, 0, 0, 1);
   RouteCombineDescriptor combine;
   combine.source = t.output;
   combine.destination = view(RoutingElement::BF16, tokens, 32, 8, 0, 1);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  rt::append_native_expert(p, t, 32, rows);
+  check(t.mxm_programs.size() == 2 && t.vxm_program &&
+        std::ranges::all_of(t.queues, [](const auto &q) { return q.kind == 0; }),
+        "expert task requires native MXM/VXM programs and MEM-only macro queues");
+#else
   const auto count_binding = [](unsigned record) {
     return MacroTaskBinding{
         record, MacroBindingTarget::OuterCount, MacroTaskParameter::Rows, 1, 0,
@@ -194,6 +208,7 @@ static void macro_case(bool dynamic, bool top2 = false) {
                                  IcuInductionTarget::MemAddress))},
         bindings);
   }
+#endif
   b.expert_template(t);
   b.combine(combine, 4);
   b.completion_event(77, {4});
@@ -218,9 +233,17 @@ static void macro_case(bool dynamic, bool top2 = false) {
       rt::write_binary_program(invalid, discarded);
     });
     invalid = p;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    for (auto &d : invalid.routing_descriptors)
+      if (d.opcode == RoutingOpcode::ExpertTemplate) {
+        auto &runs = d.expert_template.mxm_programs.front().runs;
+        runs.push_back(runs.front());
+      }
+#else
     for (auto &q : invalid.queues)
       if (q.kind == rt::QueueKind::MxmCompute)
         q.commands[1] = q.commands[0];
+#endif
     rejects([&] {
       std::ostringstream discarded;
       rt::write_binary_program(invalid, discarded);
@@ -237,6 +260,9 @@ static void macro_case(bool dynamic, bool top2 = false) {
       Ddr4Config{}, hw::config::kDmaFifoDepthVectors, cfg);
   auto &chip = system->chip();
   rt::CModelRuntime runtime(*system);
+  const auto input = [](unsigned token, unsigned c) {
+    return c == 31 ? 1.f : static_cast<float>(token + c) / 64;
+  };
   for (unsigned token = 0; token < tokens; ++token) {
     for (unsigned e = 0; e < 4; ++e)
       put(chip, select.choice_scores, token, e,
@@ -251,10 +277,21 @@ static void macro_case(bool dynamic, bool top2 = false) {
     }
     for (unsigned c = 0; c < 32; ++c)
       put(chip, a.source, token, c,
-          Bf16::from_float(static_cast<float>(token + c) / 64).bits());
+          Bf16::from_float(input(token, c)).bits());
   }
   for (std::size_t index = 0; index < segments.size(); ++index) {
     const auto &segment = segments[index];
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    // Gate=16 from the constant last lane, Up=x. SwiGLU rounds to
+    // 16*x at BF16 precision. Down applies the expert's exact scale.
+    const float scale = index < count ? 1.f : 0.5f;
+    rt::stage_native_expert_segment(*system, segment, index % count,
+        [&](unsigned projection, unsigned n, unsigned k) {
+          const float value = projection == 0 ? (k == 31 ? 16.f : 0.f)
+                              : k != n ? 0.f : projection == 1 ? 1.f : scale / 16;
+          return Bf16::from_float(value).bits();
+        });
+#else
     const auto local = index % 18;
     const auto scale = index < 18 ? 2.f : 1.f;
     for (unsigned row = 0; row < segment.vector_count; ++row) {
@@ -272,6 +309,7 @@ static void macro_case(bool dynamic, bool top2 = false) {
       system->ddr4().initialize_vector(
           segment.ddr_address + row * hw::kPhysicalVectorBytes, v);
     }
+#endif
   }
   auto sentinel = t.output;
   sentinel.rows = t.output.rows + 1;
@@ -357,13 +395,13 @@ static void macro_case(bool dynamic, bool top2 = false) {
                               : dynamic ? (expert == 3 ? 5 + token : token - 37)
                                         : 0;
       const auto expected =
-          (static_cast<float>(token + c) / 64) * (expert == 3 ? 0.5f : 1.f);
+          input(token, c) * (expert == 3 ? 0.5f : 1.f);
       check(get(chip, t.output, assignment, c) ==
                 Bf16::from_float(expected).bits(),
             "expert MXM/VXM numeric mismatch");
       auto final_expected = expected;
       if (top2) {
-        const auto x = static_cast<float>(token + c) / 64;
+        const auto x = input(token, c);
         check(get(chip, t.output, token, c) == Bf16::from_float(x).bits(),
               "second expert output mismatch");
         const auto first = Bf16::from_float(x * 0.5f).to_float() * 0.1f;

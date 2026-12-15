@@ -1,4 +1,4 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
@@ -269,10 +269,24 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
             } else if(queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute) {
                 const auto instruction=ftlpu::software::runtime::decode_sxm_command(command);
                 row.opcode=queue.kind==QueueKind::SxmTranspose?"SXM_TRANSPOSE_MACRO":"SXM_PERMUTE_MACRO";
+#if __has_include("ftlpu/sxm/config.hpp")
+                if (instruction.is_stream_operation()) {
+                    const bool rotate = instruction.opcode == ftlpu::SxmOpcode::VectorRotate;
+                    row.opcode = rotate ? "SXM_VECTOR_ROTATE" : "SXM_LOCAL_TRANSPOSE";
+                    row.details += " architecture=mem-buffered output_offset=" + std::to_string(
+                        rotate ? ftlpu::sxm_config::rotate_latency : ftlpu::sxm_config::transpose_latency);
+                } else if (ftlpu::SxmWideTranspose::accepts(instruction)) {
+                    row.details += " architecture=wide-streaming output_offset="
+                        + std::to_string(ftlpu::SxmWideTranspose::output_offset);
+                }
+#else
                 row.details += " architecture=fifo exchange=fixed output_offset="
-                    + std::to_string(ftlpu::sxm_fifo::output_offset)
-                    + " source_stream_base=" + std::to_string(instruction.src_streams[0].stream)
-                    + " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
+                    + std::to_string(ftlpu::software::sxm_timing::wide_tile::output_offset);
+#endif
+                if (!instruction.src_streams.empty())
+                    row.details += " source_stream_base=" + std::to_string(instruction.src_streams[0].stream);
+                if (!instruction.dst_streams.empty())
+                    row.details += " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
             } else if(queue.kind==QueueKind::MxmDequant) {
                 row.opcode="MXM_DEQUANT_MACRO";
                 row.details+=" scale_bf16="+std::to_string(command.words[0]&0xffffU);
@@ -622,8 +636,16 @@ try {
     }
     std::filesystem::create_directories(outputDirectory);
     const auto vxmPath = outputDirectory / "vxm_program.csv";
-    if (program.native_vxm_program) {
-        const auto& [resident, taskRows] = *program.native_vxm_program;
+    std::vector<ftlpu::MxmProgramImage> mxmImages;
+    std::optional<std::pair<ftlpu::VxmProgram, std::uint32_t>> vxmImage;
+    for (const auto& native : program.native_compute_images) {
+        if (native.kind == ftlpu::software::runtime::NativeComputeImage::Kind::Mxm)
+            mxmImages.push_back(ftlpu::decode_mxm_program_image(native.words));
+        else
+            vxmImage = ftlpu::decode_vxm_program_image(native.words);
+    }
+    if (vxmImage) {
+        const auto& [resident, taskRows] = *vxmImage;
         const auto words = ftlpu::encode_vxm_program_image(resident, taskRows);
         constexpr std::size_t headerWords = 3, wordsPerRun = 25;
         if (words.size() != headerWords + wordsPerRun * resident.runs.size())
@@ -644,14 +666,14 @@ try {
         std::filesystem::remove(vxmPath);
     }
     const auto nativePath = outputDirectory / "native_mxm_runs.csv";
-    if (program.native_mxm_programs.empty()) {
+    if (mxmImages.empty()) {
         std::filesystem::remove(nativePath);
     } else {
         std::ofstream native(nativePath, std::ios::trunc);
         native.exceptions(std::ios::badbit | std::ios::failbit);
         native << "unit,run,stream,start,count,interval,command_word,address_step,per_token,"
                   "task_weight_buffer,rows,weight_buffer,result_stream,weight_q_stream\n";
-        for (const auto& image : program.native_mxm_programs) {
+        for (const auto& image : mxmImages) {
             const auto& p = image.program;
             for (std::size_t i = 0; i < p.runs.size(); ++i) {
                 const auto& r = p.runs[i];

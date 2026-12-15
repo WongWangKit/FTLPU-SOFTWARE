@@ -168,6 +168,9 @@ bool same_template(const MacroRecord& a, const MacroRecord& b)
         a.instruction.opcode != b.instruction.opcode ||
         a.instruction.stream != b.instruction.stream ||
         a.instruction.map_stream != b.instruction.map_stream ||
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        a.instruction.delay3 != b.instruction.delay3 ||
+#endif
         a.instruction.preserve_stream != b.instruction.preserve_stream ||
         a.instruction.delay3 != b.instruction.delay3 ||
         a.schedule.induction_target != b.schedule.induction_target)
@@ -402,6 +405,7 @@ bool is_mxm_macro_kind(QueueKind kind)
            kind == QueueKind::MxmDequant || is_sxm_macro_kind(kind);
 }
 
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
 bool is_decode_load(const MxmControlInstruction& instruction)
 {
     return instruction.opcode == MxmControlOpcode::IS
@@ -654,6 +658,8 @@ MxmMacroRecord read_mxm_template(BitReader& reader, QueueKind kind)
     return result;
 }
 
+#endif
+
 bool compact_mxm_delta(const MxmMacroDelta& delta)
 {
     return fits_unsigned(delta.start_cycle, kCompactStartDeltaBits) &&
@@ -702,6 +708,7 @@ MxmMacroDelta read_mxm_delta(BitReader& reader, const MxmMacroBitstream& image)
             static_cast<std::int32_t>(reader.bits(32))};
 }
 
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
 QueueCommand make_mxm_command(const MxmMacroRecord& record, QueueKind kind)
 {
     if (kind == QueueKind::MxmDequant) {
@@ -724,6 +731,8 @@ QueueCommand make_mxm_command(const MxmMacroRecord& record, QueueKind kind)
     };
     return encode_macro_schedule_command(std::move(command), record.schedule);
 }
+
+#endif
 
 MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
 {
@@ -857,6 +866,7 @@ QueueProgram decode_sxm_macro_bitstream(const MxmMacroBitstream& image,std::size
     if(reader.remaining()) throw std::runtime_error("SXM Macro image has trailing bits");
     return queue;
 }
+
 
 } // namespace
 
@@ -1045,6 +1055,11 @@ QueueProgram decode_mem_macro_bitstream(const MemMacroBitstream& image,
 
 MxmMacroBitstream encode_mxm_macro_bitstream(const QueueProgram& queue)
 {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (is_sxm_macro_kind(queue.kind))
+        return encode_sxm_macro_bitstream(queue);
+    throw std::invalid_argument("native MXM requires NMX2 images");
+#else
     if(is_sxm_macro_kind(queue.kind)) return encode_sxm_macro_bitstream(queue);
     if (!is_mxm_macro_kind(queue.kind))
         throw std::invalid_argument(
@@ -1160,11 +1175,17 @@ MxmMacroBitstream encode_mxm_macro_bitstream(const QueueProgram& queue)
     image.stats.stream_bits = image.bit_count;
     image.bytes = writer.take();
     return image;
+#endif
 }
 
 QueueProgram decode_mxm_macro_bitstream(const MxmMacroBitstream& image,
                                         std::size_t queue_index)
 {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (is_sxm_macro_kind(image.kind))
+        return decode_sxm_macro_bitstream(image,queue_index);
+    throw std::invalid_argument("incompatible legacy MXM/SXM macro image");
+#else
     if(is_sxm_macro_kind(image.kind)) return decode_sxm_macro_bitstream(image,queue_index);
     if (image.version != kMxmMacroBitstreamVersion)
         throw std::invalid_argument("unsupported MXM Macro bitstream version");
@@ -1215,6 +1236,7 @@ QueueProgram decode_mxm_macro_bitstream(const MxmMacroBitstream& image,
     if (reader.remaining() != 0)
         throw std::runtime_error("MXM Macro bitstream has trailing bits");
     return queue;
+#endif
 }
 
 namespace {

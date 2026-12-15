@@ -1,4 +1,3 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
 // Generic head scaling and unit-lower forward substitution. No host arithmetic.
 // A single FP32 coefficient row is expanded through two wide-SXM byte tiles.
 mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp op,
@@ -58,8 +57,8 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
             const auto local=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,slice);
             const auto cross=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0)
                 +*target.transport_latency(target::StreamEndpoint::VxmBridgeResult,target::StreamEndpoint::Mem,target::StreamDirection::East,slice);
-            writeOffset[bank][side][plane]=ftlpu::sxm_fifo::output_offset+local;
-            writeOffset[bank][1-side][plane]=ftlpu::sxm_fifo::output_offset+cross;
+            writeOffset[bank][side][plane]=ftlpu::software::sxm_timing::wide_tile::output_offset+local;
+            writeOffset[bank][1-side][plane]=ftlpu::software::sxm_timing::wide_tile::output_offset+cross;
         }
         for(int bank=0;bank<2;++bank)for(int side=0;side<2;++side)for(int b=0;b<4;++b)
             ready=std::max(ready,writeOffset[bank][side][b]+heads+1+id(homes[bank],b)/4);
@@ -178,8 +177,8 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                         const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(out,byte+2));
                         const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(weightTile,byte));
                         mem(out,byte+2,side,capture-rd,"read",block*rows+pair*32,16+byte,32);
-                        mem(weightTile,byte,side,capture+ftlpu::sxm_fifo::output_offset+wr,"write",0,56+byte,32);
-                        transposed=std::max(transposed,capture+ftlpu::sxm_fifo::output_offset+wr+32);
+                        mem(weightTile,byte,side,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,"write",0,56+byte,32);
+                        transposed=std::max(transposed,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+32);
                     }
                 }
                 const auto load=transposed+32,compute=load+32;
@@ -226,7 +225,7 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                 for(int byte=0;byte<4;++byte) {
                     const auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0)
                         +*target.transport_latency(target::StreamEndpoint::VxmBridgeResult,target::StreamEndpoint::Mem,target::StreamDirection::East,id(dst,byte));
-                    capture=std::max(capture,bankFree[row%2]-(byte/2)*32-ftlpu::sxm_fifo::output_offset-wr);
+                    capture=std::max(capture,bankFree[row%2]-(byte/2)*32-ftlpu::software::sxm_timing::wide_tile::output_offset-wr);
                 }
                 int64_t firstRead=capture;
                 for(int pass=0;pass<2;++pass)for(int side=0;side<2;++side) {
@@ -239,10 +238,10 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                             +*target.transport_latency(target::StreamEndpoint::VxmBridgeResult,target::StreamEndpoint::Mem,target::StreamDirection::East,id(dst,byte));
                         firstRead=std::min(firstRead,at-rd);
                         mem(lhs,byte,side,at-rd,"read",(partition(lhs)?pair:side*half+pair)*32+row,16+b,32,0);
-                        mem(dst,byte,1-side,at+ftlpu::sxm_fifo::output_offset+wr+first,"write",0,24+b,row-first);
+                        mem(dst,byte,1-side,at+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+first,"write",0,24+b,row-first);
                         // The whole WRITE3D retires before this bank's READ3D.
-                        ready[row]=std::max(ready[row],at+ftlpu::sxm_fifo::output_offset+wr+row+id(dst,byte)/4+target.throughput().tile_rows-1);
-                        coefficientDrain=std::max(coefficientDrain,at+ftlpu::sxm_fifo::execution_cycles+wr);
+                        ready[row]=std::max(ready[row],at+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+row+id(dst,byte)/4+target.throughput().tile_rows-1);
+                        coefficientDrain=std::max(coefficientDrain,at+ftlpu::software::sxm_timing::wide_tile::execution_cycles+wr);
                     }
                 }
                 nextCapture=capture+64;

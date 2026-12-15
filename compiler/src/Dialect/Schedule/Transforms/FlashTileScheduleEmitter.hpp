@@ -1,4 +1,3 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
 // A 32-key Flash attention tile is one scheduling unit. The transpose of
 // PV, V^T P, keeps query rows in lanes through the FP32 denominator epilogue.
 // No expanded coefficient tensor or intermediate layout-copy kernel exists.
@@ -29,7 +28,7 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
     const bool headMajor=order && order.getValue();
     const int64_t pipeline=target.mxm_first_result_latency();
     const int64_t period=std::max<int64_t>(32,target.throughput().mxm0_accumulator_latency);
-    const int64_t sxmLatency=ftlpu::sxm_fifo::output_offset;
+    const int64_t sxmLatency=ftlpu::software::sxm_timing::wide_tile::output_offset;
     const int64_t toWeight=route(E::SxmResult,E::MxmWeight,D::East);
     const int64_t toSxm=route(E::VxmResult,E::SxmInput,D::East);
     const int64_t returning=route(E::MxmResult,E::Mem,D::West)

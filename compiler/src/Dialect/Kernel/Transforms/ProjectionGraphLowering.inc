@@ -479,6 +479,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       module->push_back(fn); b.setInsertionPointToStart(fn.addEntryBlock());
       mlir::NamedAttrList config(attributes);
       config.erase("planned_page_widths");
+      config.erase("planned_bandwidth_pages");
       if (attributes.get("ftlpu.fp8_scale_parameter"))
         config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
       config.set("m", b.getI64IntegerAttr(rowCount));
@@ -516,6 +517,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       auto value = add(rowName + ".page" + std::to_string(page),
           source, {x, w}, {result})[0];
       nodes.back().projectionPageFamily = families[r];
+      nodes.back().bandwidthPlannedPage = bool(attributes.get("planned_bandwidth_pages"));
       if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
       // Existing INT8 projection barriers and overlap policy are unchanged.
       if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());

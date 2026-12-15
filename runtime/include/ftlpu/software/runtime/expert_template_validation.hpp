@@ -18,6 +18,15 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
                          .address;
       if (!address)
         throw std::invalid_argument("expert template has no dispatch address");
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+      for (const auto &mxm : t.mxm_programs) {
+        if (mxm.unit % hw::kMxmsPerHemisphere >= p.hardware.mxms_per_hemisphere)
+          throw std::invalid_argument("expert MXM unit is disabled on this target");
+        // Validate the alternate weight buffer as well as the initial one.
+        for (auto rows : {1u, std::min<std::uint32_t>(32, address->max_rows)})
+          validate_mxm_program(mxm, rows, true);
+      }
+#endif
       for (const auto &target : t.queues) {
         const QueueProgram *program = nullptr;
         for (const auto &q : p.queues) {

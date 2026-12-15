@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
 
@@ -8,6 +9,12 @@
 #include <utility>
 
 namespace ftlpu::software::runtime {
+
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+inline constexpr unsigned kCommandAbiRevision = 23; // Native SXM, NMX2 and NVX1.
+#else
+inline constexpr unsigned kCommandAbiRevision = 22;
+#endif
 
 inline constexpr std::string_view kLpu32StreamTargetName = hw::kTargetName;
 
@@ -372,7 +379,7 @@ constexpr std::uint64_t lpu_32stream_target_abi(
     config.mxms_per_hemisphere =
         static_cast<std::uint32_t>(mxms_per_hemisphere);
     TargetAbiHasher hash;
-    hash.add(22); // WS/IS: retired Linear1x16 bit now selects IS-vector.
+    hash.add(ftlpu::software::runtime::kCommandAbiRevision);
     hash.add(hw::kMxmIsColumns);
     // i-MEM capacity is a deployment constraint rather than a command-bit ABI
     // change. Keep legacy Schedule attributes valid and validate geometry
@@ -398,7 +405,7 @@ constexpr std::uint64_t executable_target_abi(
     const ExecutableHardwareConfig& config)
 {
     TargetAbiHasher hash;
-    hash.add(22); // WS/IS instruction semantics and configured IS columns.
+    hash.add(ftlpu::software::runtime::kCommandAbiRevision);
     hash.add(hw::kMxmIsColumns);
     config.visit_command_abi([&](std::uint32_t value) { hash.add(value); });
     hash.add(config.common_barrier_encoding_version);

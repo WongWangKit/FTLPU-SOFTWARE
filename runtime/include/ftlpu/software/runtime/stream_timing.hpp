@@ -13,6 +13,7 @@ constexpr std::size_t hops(std::size_t from, std::size_t to) {
 constexpr std::size_t issue_latency(std::size_t from, std::size_t to) {
     return 1 + hops(from, to);
 }
+constexpr auto issue_distance(std::size_t a, std::size_t b) { return issue_latency(a,b); }
 constexpr auto kMemToSxmLatency = hops(topology.mem_boundary_columns.front(),
                                        topology.sxm.forward_input.column);
 constexpr auto kMemToMxmLatency = 1 + hops(topology.mem_boundary_columns.front(),

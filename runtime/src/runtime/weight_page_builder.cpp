@@ -1,4 +1,5 @@
 #include "hemisphere_pair_layout.hpp"
+#include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include "ftlpu/core/hardware_params.hpp"
@@ -204,6 +205,95 @@ std::vector<std::uint8_t> pack_rope_projection_data(
     return packed;
 }
 
+BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width,
+                                 std::uint32_t page)
+{
+    const bool quantized = is_nmx2_int8(binding.layout);
+    const unsigned bytes = quantized ? 1 : 2;
+    if (!is_nmx2_weight(binding.layout) || width != 32 || binding.shape.size() != 2 ||
+        binding.element_type != (quantized ? BindingElementType::I8 : BindingElementType::BF16) ||
+        binding.slices.size() != bytes ||
+        binding.address_stride != 1 || binding.base_row < 0)
+        throw std::invalid_argument("invalid NMX2 weight layout");
+    const bool nk = binding.layout == BindingLayout::Nmx2Bf16WeightNK ||
+                    binding.layout == BindingLayout::Nmx2Int8WeightNK;
+    const auto k = binding.shape[nk ? 1 : 0];
+    const auto n = binding.shape[nk ? 0 : 1];
+    const auto limit = binding.paged_weight ? width * hw::kSramDepthRows : hw::kSramDepthRows;
+    if (!k || !n || k % width || k > limit || n > limit ||
+        binding.byte_size != k * n * bytes || binding.base_row >= hw::kSramDepthRows)
+        throw std::invalid_argument("invalid NMX2 weight dimensions");
+    auto rows = ((n + width - 1) / width) * k;
+    auto physical = binding;
+    if (binding.paged_weight) {
+        const auto placement = resolve_weight_page_placement(binding, page);
+        const auto first = std::size_t(page) * binding.page_rows;
+        if (!binding.page_rows || binding.page_rows % width ||
+            binding.page_rows != binding.instruction_count || first >= rows ||
+            binding.page_count != (rows + binding.page_rows - 1) / binding.page_rows ||
+            placement.row_count != std::min<std::size_t>(rows - first, binding.page_rows) ||
+            placement.bank >= hw::kMemBanksPerSlice || placement.base_row >= hw::kSramDepthRows)
+            throw std::invalid_argument("invalid NMX2 weight page");
+        rows = placement.row_count;
+        physical.instruction_count = placement.row_count;
+        physical.base_row += placement.base_row;
+        physical.bank = placement.bank;
+        physical.paged_weight = false;
+    }
+    if (physical.base_row >= hw::kSramDepthRows || rows > hw::kSramDepthRows - physical.base_row ||
+        rows != physical.instruction_count)
+        throw std::invalid_argument("invalid NMX2 weight footprint");
+    physical.layout = quantized ? BindingLayout::Vector : BindingLayout::Fp16PairPlanar;
+    physical.shape = {rows, width};
+    physical.byte_size = rows * width * bytes;
+    return physical;
+}
+
+std::vector<std::uint8_t> convert_nmx2_weights(const BinaryBinding& binding,
+    std::span<const std::uint8_t> data, bool inverse, std::uint32_t page)
+{
+    constexpr std::size_t tile = 32;
+    const auto physical = nmx2_weight_planes(binding, tile, page);
+    const auto bytes = physical.slices.size();
+    if (data.size() != (inverse ? physical.byte_size : binding.byte_size))
+        throw std::invalid_argument("NMX2 weight byte count mismatch");
+    const bool nk = binding.layout == BindingLayout::Nmx2Bf16WeightNK ||
+                    binding.layout == BindingLayout::Nmx2Int8WeightNK;
+    const auto k = binding.shape[nk ? 1 : 0];
+    const auto n = binding.shape[nk ? 0 : 1];
+    std::vector<std::uint8_t> result(inverse ? binding.byte_size : physical.byte_size, 0);
+    // The load shift register consumes the last output column first.
+    // Unused columns in the final N panel must be zero on every upload.
+    // Walk only the requested physical rows, even if the page cuts K.
+    const auto first = std::size_t(page) * binding.page_rows;
+    for (std::size_t row = 0; row < physical.instruction_count; ++row) {
+        const auto global = first + row;
+        const auto col = (global / k) * tile + tile - 1 - global % tile;
+        if (col >= n) continue;
+        for (std::size_t i = 0; i < tile; ++i) {
+            const auto lane = (global % k / tile) * tile + i;
+            const auto packed = (row * tile + i) * bytes;
+            const auto logical = (nk ? col * k + lane : lane * n + col) * bytes;
+            std::copy_n(data.data() + (inverse ? packed : logical), bytes,
+                        result.data() + (inverse ? logical : packed));
+        }
+    }
+    return result;
+}
+
+BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width)
+{
+    if (binding.paged_weight) throw std::invalid_argument("NMX2 paged weights require page access");
+    return nmx2_weight_planes(binding, width, 0);
+}
+
+std::vector<std::uint8_t> convert_nmx2_weights(const BinaryBinding& binding,
+    std::span<const std::uint8_t> data, bool inverse)
+{
+    if (binding.paged_weight) throw std::invalid_argument("NMX2 paged weights require page access");
+    return convert_nmx2_weights(binding, data, inverse, 0);
+}
+
 // The boundary tensor stays dense. All BF16 words in this binding share a
 // lane rotation chosen by the compiler (e.g. one spatial scanline).
 std::vector<std::uint8_t> rotate_planar_binding_words(const BinaryBinding& binding,
@@ -329,6 +419,10 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
     const std::uint32_t stride =
         static_cast<std::uint32_t>(binding.address_stride);
 
+    if (is_nmx2_weight(binding.layout)) {
+        auto physical = nmx2_weight_planes(binding, hardware.bytes_per_word);
+        return pack_binding_image(physical, convert_nmx2_weights(binding, data, false), hardware);
+    }
     if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
         auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
         return pack_binding_image(physical,rotate_planar_binding_words(binding,data,hardware.bytes_per_word,false),hardware);
@@ -979,6 +1073,10 @@ std::vector<std::uint8_t> unpack_binding_image(
         }
         return result;
     }
+    if (is_nmx2_weight(binding.layout)) {
+        auto physical = nmx2_weight_planes(binding, hardware.bytes_per_word);
+        return convert_nmx2_weights(binding, unpack_binding_image(physical, image, hardware), true);
+    }
     if (binding.layout == BindingLayout::Fp16RotatedWordPlanar) {
         auto physical=binding;physical.layout=BindingLayout::Fp16PairPlanar;
         return rotate_planar_binding_words(binding,unpack_binding_image(physical,image,hardware),hardware.bytes_per_word,true);
@@ -1364,6 +1462,11 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     std::span<const std::uint8_t> data,
     const ExecutableHardwareConfig& hardware)
 {
+    if (is_nmx2_weight(binding.layout)) {
+        if (!binding.paged_weight) throw std::invalid_argument("expected a paged NMX2 weight");
+        const auto physical = nmx2_weight_planes(binding, hardware.bytes_per_word, page_index);
+        return pack_binding_image(physical, convert_nmx2_weights(binding, data, false, page_index), hardware);
+    }
     if (binding.role == "prefetch.input") {
         if (!binding.paged_weight || binding.page_count != 1 || page_index != 0)
             throw std::invalid_argument("prefetched input must describe one complete physical image");

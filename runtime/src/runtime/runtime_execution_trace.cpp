@@ -1,4 +1,6 @@
 #include "ftlpu/software/runtime/runtime_execution_trace.hpp"
+#include "ftlpu/software/runtime/dma_row_index.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 
 #include "ftlpu/system/tsp_slice_system.hpp"
 
@@ -50,6 +52,10 @@ const char* mem_opcode_name(const MemInstruction& instruction)
     case MemOpcode::Write: return "Write";
     case MemOpcode::Gather: return "Gather";
     case MemOpcode::Scatter: return "Scatter";
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    case MemOpcode::DiagonalRead: return "DiagonalRead";
+    case MemOpcode::DiagonalWrite: return "DiagonalWrite";
+#endif
     }
     return "Unknown";
 }
@@ -67,6 +73,11 @@ const char* icu_action_name(IcuQueueAction action)
     case IcuQueueAction::RepeatWait: return "repeat_wait";
     case IcuQueueAction::MacroIssue: return "macro_issue";
     case IcuQueueAction::MacroWait: return "macro_wait";
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    case IcuQueueAction::PacketDecodeWait: return "packet_decode_wait";
+#else
+    case IcuQueueAction::NativeDecodeWait: return "decode3d_wait";
+#endif
     case IcuQueueAction::SynchronizedWait: return "sync_data_wait";
     case IcuQueueAction::SynchronizedDelay: return "sync_transport_delay";
     case IcuQueueAction::SynchronizedIssue: return "sync_issue";
@@ -101,7 +112,7 @@ std::pair<std::string, std::string> describe_mem(
     const std::size_t slice = local / hw::kMemBanksPerSlice;
     const std::size_t bank = local % hw::kMemBanksPerSlice;
     const bool write = instruction.opcode == MemOpcode::Write
-        || instruction.opcode == MemOpcode::Scatter;
+        || instruction.opcode == MemOpcode::Scatter || instruction.opcode == MemOpcode::DiagonalWrite;
     std::ostringstream detail;
     detail << "slice=" << slice << " bank=" << bank
            << " operation=" << (write ? "write" : "read")
@@ -129,7 +140,12 @@ std::pair<std::string, std::string> describe_mxm(std::size_t queue,
                << (instruction.weight_input_mode
                            == MxmWeightInputMode::Int8DequantBf16
                        ? "int8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::Fp8DequantBf16
-                       ? "fp8_dequant_bf16" : "direct16");
+                       ? "fp8_dequant_bf16"
+#if !__has_include("ftlpu/sxm/native_packet.hpp")
+                       : instruction.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0
+                       ? (instruction.weight_load_mode == MxmWeightLoadMode::Block ? "param_ue8m0" : "packed_fp4_e2m1")
+#endif
+                       : "direct16");
     } else if (instruction.opcode == MxmControlOpcode::Compute) {
         detail << "Compute dataflow=ws buffer=" << instruction.weight_buffer
                << " format=" << mxm_data_format_name(instruction.data_format)
@@ -197,9 +213,11 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     }
     cycle_offset_ = cycleOffset;
     native_mxms_.clear();
-    for (const auto& image : program.native_mxm_programs)
-        native_mxms_.push_back(image.program.unit);
-    native_vxm_ = program.native_vxm_program.has_value();
+    native_vxm_ = false;
+    for (const auto& image : program.native_compute_images) {
+        if (image.kind == NativeComputeImage::Kind::Mxm) native_mxms_.push_back(image.unit);
+        else if (image.kind == NativeComputeImage::Kind::Vxm) native_vxm_ = true;
+    }
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
     for (const QueueProgram& queue : program.queues)
@@ -372,7 +390,14 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 record(std::string("MXM.") + (east ? "E" : "W")
                         + std::to_string(ref.index % mxms_per_hemisphere_)
                         + ".Dequant",
+#if __has_include("ftlpu/sxm/native_packet.hpp")
                     with_issue_pc("dequant scale=" + std::to_string(instruction->scale()), queue));
+#else
+                    with_issue_pc(instruction->loads_scale()
+                        ? "load_scale stream="+std::to_string(instruction->scale_bf16-MxmDequantInstruction::kLoadScaleBase)
+                        : instruction->scale_bf16==MxmDequantInstruction::kUseScale
+                            ? "dequant scale_source=register" : "dequant", queue));
+#endif
                 break;
             }
             case QueueKind::Vxm: {
@@ -414,6 +439,14 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                         return;
                     const auto* issued = last_issued(queue);
                     if (issued == nullptr) return;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+                    const bool transpose = ref.kind == QueueKind::SxmTranspose;
+                    const auto duration = transpose ? sxm_timing::transpose_cycles
+                                                    : sxm_timing::rotate_cycles;
+                    record_interval(physicalCycle, physicalCycle + duration,
+                        std::string("SXM.") + (side == Hemisphere::East ? "E." : "W.") + unitName,
+                        with_issue_pc(transpose ? "LocalTranspose" : "VectorRotate", queue), 1, false);
+#else
                     if (ref.kind == QueueKind::SxmTranspose) {
                         std::ostringstream detail;
                         detail << queueName << " architecture=fifo exchange="
@@ -430,6 +463,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                             + (side == Hemisphere::East ? "E." : "W.")
                             + unitName,
                         with_issue_pc(queueName, queue));
+#endif
                 };
                 if (ref.kind == QueueKind::SxmTranspose)
                     recordSxm(icu.sxm_transpose_iq(side),
@@ -468,13 +502,10 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             detail << "stream=" << instruction->stream_index
                    << " vectors=" << instruction->vector_count
                    << " ddr4=" << instruction->ddr4_address;
-            [&](const auto& dma) {
-                if constexpr (requires { dma.row_index.row_limit; }) {
-                    if (dma.row_index.row_limit)
-                        detail << " index_ddr=" << dma.row_index.address
-                               << " row_bytes=512 rows=" << dma.row_index.row_limit;
-                }
-            }(*instruction);
+            const auto index = dma_row_index(*instruction);
+            if (index.row_limit)
+                detail << " index_ddr=" << index.address
+                       << " row_bytes=512 rows=" << index.row_limit;
             record(std::string("C2C.") + sideName + ".DMA",
                 with_issue_pc(detail.str(), dmaQueue));
         }

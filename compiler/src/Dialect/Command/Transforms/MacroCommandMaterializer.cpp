@@ -91,13 +91,18 @@ QueueCommand native_command(const MxmDequantInstruction& instruction)
 QueueCommand induce(const QueueCommand& base, IcuInductionTarget target,
     std::int64_t delta)
 {
+    const auto induced = [&](auto instruction) {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(instruction, target, delta));
+#else
+        return native_command(::ftlpu::detail::apply_macro_induction(instruction, target, delta));
+#endif
+    };
     switch (base.instruction_kind) {
     case InstructionKind::Mem:
-        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(
-            isa::decode_mem_instruction(native_bits(base)), target, delta));
+        return induced(isa::decode_mem_instruction(native_bits(base)));
     case InstructionKind::Mxm:
-        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(
-            isa::decode_mxm_instruction(native_bits(base)), target, delta));
+        return induced(isa::decode_mxm_instruction(native_bits(base)));
     case InstructionKind::Sxm:
     case InstructionKind::MxmDequant:
         if (target == IcuInductionTarget::None && delta == 0) return base;
@@ -118,6 +123,8 @@ void validate_context(const QueueCommand& native,
             pack_initial(schedule, isa::decode_mxm_instruction(native_bits(native))));
     } else if(native.instruction_kind==InstructionKind::Sxm) {
         const auto ins=decode_sxm_command(native);
+        if (!hw::config::kSxmUseFifo || !ins.is_fifo_transpose())
+            throw std::invalid_argument("only FIFO transpose supports packed SXM macros");
         (void)IcuActiveMacroContextCodec256<SxmInstruction>::pack_initial(schedule,ins);
     } else {
         static_cast<void>(IcuActiveMacroContextCodec256<MxmDequantInstruction>::

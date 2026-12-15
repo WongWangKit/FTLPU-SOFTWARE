@@ -24,16 +24,24 @@ try {
     BinaryProgram program;
     program.max_cycle = 17;
     program.memory_floors.push_back({0, 3, 6144});
-    program.bindings = {
-        BinaryBinding {
-            0, BindingAccess::Input, BindingElementType::F16,
-            BindingLayout::Fp16PairPlanar, 8, 12, 1, 1, {2, 2}, {0, 1},
-            "activation", "input", 0, 1},
-        BinaryBinding {
-            0, BindingAccess::Output, BindingElementType::F16,
-            BindingLayout::Fp16PairPlanar, 8, 24, 1, 1, {2, 2},
-            {0, 1, 2, 3}, "result", "output", 17, 1},
-    };
+    BinaryBinding input;
+    input.element_type = BindingElementType::F16;
+    input.layout = BindingLayout::Fp16PairPlanar;
+    input.byte_size = 8;
+    input.base_row = 12;
+    input.instruction_count = input.address_stride = 1;
+    input.shape = {2, 2};
+    input.slices = {0, 1};
+    input.role = "activation";
+    input.name = "input";
+    auto output = input;
+    output.access = BindingAccess::Output;
+    output.base_row = 24;
+    output.slices = {0, 1, 2, 3};
+    output.role = "result";
+    output.name = "output";
+    output.ready_cycle = 17;
+    program.bindings = {input, output};
     BinaryBinding rope;
     rope.index = 2;
     rope.access = BindingAccess::Internal;
@@ -71,6 +79,18 @@ try {
     key_cache.hemisphere_mask = 1;
     key_cache.initializer = BindingInitializer::None;
     program.bindings.push_back(key_cache);
+    BinaryBinding scale;
+    scale.index = 11;
+    scale.access = BindingAccess::Internal;
+    scale.element_type = BindingElementType::F32;
+    scale.layout = BindingLayout::Fp32ScalarBroadcastPlanar;
+    scale.shape = {1, 1};
+    scale.byte_size = 4;
+    scale.slices = {2, 3, 4, 5};
+    scale.instruction_count = scale.address_stride = 1;
+    scale.initializer = BindingInitializer::F32Splat;
+    scale.scalar_f32 = 0.1f;
+    program.bindings.push_back(scale);
     program.scale_relocations.push_back(BinaryScaleRelocation {
         0, 1, QueueKind::Vxm, 7, 11, VxmImmediateOperand::Rhs});
     program.timelines.push_back({"decoder", 0, 17});
@@ -138,7 +158,7 @@ try {
             && decoded.executables[0].program.memory_floors.size() == 1
             && decoded.executables[0].program.memory_floors[0]
                    .first_free_row == 6144
-            && decoded.executables[0].program.bindings.size() == 4
+            && decoded.executables[0].program.bindings.size() == 5
             && decoded.executables[0].program.timelines.size() == 1
             && decoded.executables[0].program.timelines[0].name
                 == "decoder"
@@ -156,6 +176,12 @@ try {
             && lazy.executables[0].program.timelines[0].end_cycle == 17
             && !lazy.executables[0].serialized_program.empty(),
         "lazy executable timeline metadata was not preserved");
+    for (const auto* loaded : {&decoded, &lazy}) {
+        const auto& constant = loaded->executables[0].program.bindings.at(4);
+        require(constant.initializer == BindingInitializer::F32Splat
+                && constant.scalar_f32 == scale.scalar_f32,
+            "NMX2 per-tensor scale was not preserved");
+    }
     require(decoded.embedding_lookups.size() == 1
             && decoded.embedding_lookups[0].token_ids == "token_ids"
             && decoded.embedding_lookups[0].output == "hidden.0",

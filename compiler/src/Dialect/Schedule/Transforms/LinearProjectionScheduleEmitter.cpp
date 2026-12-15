@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 
 #include "AttentionEmitterUtils.hpp"

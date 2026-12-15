@@ -42,7 +42,7 @@ inline void append_native_ws_tile(MxmProgram& program, const NativeW8Tile& tile)
     const auto columns = static_cast<std::uint32_t>(config.columns * config.outputs);
     const auto backend_offset = native_mxm_backend_offset();
     const bool uses_accumulator = tile.backend != rtl::BackendOperation::DirectOut;
-    const bool raw = tile.format == rtl::WeightFormat::RawBf16;
+    const bool raw = tile.format == rtl::WeightFormat::Bf16Direct;
     if (!raw && tile.format != rtl::WeightFormat::Int8 && tile.format != rtl::WeightFormat::Fp8E4M3Fn)
         throw std::invalid_argument("unsupported native WS tile format");
     if (!tile.load_cycle || (!raw && (!tile.parameter_cycle || tile.parameter_cycle >= tile.load_cycle)) || !tile.tokens ||

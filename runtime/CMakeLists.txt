@@ -54,6 +54,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/c2c_weight_pager.cpp
     src/runtime/cmodel_runtime.cpp
     src/runtime/csa2_program.cpp
+    src/runtime/native_projection.cpp
     src/runtime/macro_queue_link.cpp
     src/runtime/icu_program.cpp
     src/runtime/sxm_command.cpp
@@ -66,6 +67,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
+    src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp
@@ -129,7 +131,6 @@ target_include_directories(ftlpu_cmodel_static
         "${FTLPU_CMODEL_DIR}/include")
 
 add_library(ftlpu_software
-    src/runtime/csa2_program.cpp
     src/runtime/binary.cpp
     src/runtime/c2c_weight_pager.cpp
     src/runtime/cmodel_runtime.cpp
@@ -145,12 +146,25 @@ add_library(ftlpu_software
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
     src/runtime/moe_tile_program.cpp
+    src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
     src/runtime/schedule_trace.cpp
     src/runtime/session_memory_planner.cpp
     src/runtime/weight_page_builder.cpp
     src/runtime/weight_prefetch_plan.cpp)
+
+if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/mxm/native_instruction.hpp"
+    AND EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp"
+    AND tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND lane_bytes EQUAL 1
+    AND mem_slices GREATER_EQUAL 52)
+    target_sources(ftlpu_software PRIVATE src/runtime/native_projection.cpp)
+    set(FTLPU_HAS_NMX2_PROJECTION ON PARENT_SCOPE)
+endif()
+
+if(FTLPU_HAS_CSA2_RADIX)
+    target_sources(ftlpu_software PRIVATE src/runtime/csa2_program.cpp)
+endif()
 
 if(FTLPU_ENABLE_ADDRESS_SANITIZER AND MSVC)
     target_compile_options(ftlpu_software PRIVATE /fsanitize=address)
@@ -661,6 +675,13 @@ target_link_libraries(binary_queue_control_test PRIVATE ftlpu_software)
 add_test(NAME binary_queue_control_test COMMAND $<TARGET_FILE:binary_queue_control_test>)
 
 add_executable(routing_runtime_test tests/runtime/routing_runtime_test.cpp)
+if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52 AND
+   mem_banks GREATER_EQUAL 2 AND mem_rows GREATER_EQUAL 816 AND
+   EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp")
+    add_executable(native_score_transpose_test tests/runtime/native_score_transpose_test.cpp)
+    target_link_libraries(native_score_transpose_test PRIVATE ftlpu_software)
+    add_test(NAME native_score_transpose_test COMMAND native_score_transpose_test)
+endif()
 add_executable(routing_select_file_runner tests/runtime/routing_select_file_runner.cpp)
 target_link_libraries(routing_select_file_runner PRIVATE ftlpu_software)
 target_link_libraries(routing_runtime_test PRIVATE ftlpu_software)
@@ -672,27 +693,33 @@ add_test(NAME csa2_top512_test COMMAND csa2_top512_test 513 ties --isolated-merg
 add_executable(csa2_vxm_top512_test tests/runtime/csa2_vxm_top512_test.cpp)
 target_link_libraries(csa2_vxm_top512_test PRIVATE ftlpu_software)
 add_test(NAME csa2_vxm_top512_test COMMAND csa2_vxm_top512_test 512 32 ties)
-add_executable(csa2_radix_select_test tests/runtime/csa2_radix_select_test.cpp)
-target_link_libraries(csa2_radix_select_test PRIVATE ftlpu_software)
-add_test(NAME csa2_radix_select_histogram COMMAND csa2_radix_select_test 8 histogram 128 uniform)
-add_test(NAME csa2_radix_select_signed_zero COMMAND csa2_radix_select_test 4 select 128 signed-zero)
-add_test(NAME csa2_radix_select_pack COMMAND csa2_radix_select_test 4 pack)
-add_test(NAME csa2_radix_select_compact_ties COMMAND csa2_radix_select_test 4 compact 1024 ties)
-add_test(NAME csa2_radix_select_device_bucket COMMAND csa2_radix_select_test 4 compact-device 1024 signed-zero verify)
-add_test(NAME csa2_radix_select_adjacent_bucket COMMAND csa2_radix_select_test 4 compact-adjacent 1024 signed-zero verify)
-add_test(NAME csa2_radix_select_deferred_bucket COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=16)
-add_test(NAME csa2_radix_select_deferred_signed_zero COMMAND csa2_radix_select_test 4 compact-adjacent 1024 signed-zero verify defer=512)
-add_test(NAME csa2_radix_select_mask_only COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=all)
-add_executable(csa2_indexer_radix_test tests/runtime/csa2_indexer_radix_test.cpp)
-target_link_libraries(csa2_indexer_radix_test PRIVATE ftlpu_software)
-add_test(NAME csa2_indexer_radix_test COMMAND csa2_indexer_radix_test 1024 4 32)
-add_test(NAME csa2_indexer_mxm_radix_test COMMAND csa2_indexer_radix_test 512 32 128 mxm)
-add_test(NAME csa2_indexer_timed_radix_test
-    COMMAND csa2_indexer_radix_test 1024 4 32 mxm adjacent-verify defer=16 timed-radix)
-add_test(NAME csa2_indexer_fused_radix_ties
-    COMMAND csa2_indexer_radix_test 1024 4 32 mxm adjacent-verify defer=16 fused-radix)
-add_test(NAME csa2_indexer_fused_radix_singleton
-    COMMAND csa2_indexer_radix_test 1024 8 128 mxm adjacent-verify defer=all fused-radix)
+if(FTLPU_HAS_CSA2_RADIX)
+    add_executable(csa2_radix_select_test tests/runtime/csa2_radix_select_test.cpp)
+    target_link_libraries(csa2_radix_select_test PRIVATE ftlpu_software)
+    add_test(NAME csa2_radix_select_histogram COMMAND csa2_radix_select_test 8 histogram 128 uniform)
+    add_test(NAME csa2_radix_select_signed_zero COMMAND csa2_radix_select_test 4 select 128 signed-zero)
+    add_test(NAME csa2_radix_select_pack COMMAND csa2_radix_select_test 4 pack)
+    add_test(NAME csa2_radix_select_compact_ties COMMAND csa2_radix_select_test 4 compact 1024 ties)
+    add_test(NAME csa2_radix_select_device_bucket COMMAND csa2_radix_select_test 4 compact-device 1024 signed-zero verify)
+    add_test(NAME csa2_radix_select_adjacent_bucket COMMAND csa2_radix_select_test 4 compact-adjacent 1024 signed-zero verify)
+    add_test(NAME csa2_radix_select_deferred_bucket COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=16)
+    add_test(NAME csa2_radix_select_deferred_signed_zero COMMAND csa2_radix_select_test 4 compact-adjacent 1024 signed-zero verify defer=512)
+    add_test(NAME csa2_radix_select_mask_only COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=all)
+    add_executable(csa2_indexer_radix_test tests/runtime/csa2_indexer_radix_test.cpp)
+    target_link_libraries(csa2_indexer_radix_test PRIVATE ftlpu_software)
+    if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp")
+        add_test(NAME native_csa2_indexer_roundtrip COMMAND csa2_indexer_radix_test
+            --indexer-roundtrip "${CMAKE_CURRENT_BINARY_DIR}/native-csa2-indexer.plan")
+    endif()
+    add_test(NAME csa2_indexer_radix_test COMMAND csa2_indexer_radix_test 1024 4 32)
+    add_test(NAME csa2_indexer_mxm_radix_test COMMAND csa2_indexer_radix_test 512 32 128 mxm)
+    add_test(NAME csa2_indexer_timed_radix_test
+        COMMAND csa2_indexer_radix_test 1024 4 32 mxm adjacent-verify defer=16 timed-radix)
+    add_test(NAME csa2_indexer_fused_radix_ties
+        COMMAND csa2_indexer_radix_test 1024 4 32 mxm adjacent-verify defer=16 fused-radix)
+    add_test(NAME csa2_indexer_fused_radix_singleton
+        COMMAND csa2_indexer_radix_test 1024 8 128 mxm adjacent-verify defer=all fused-radix)
+endif()
 add_executable(moe_ffn_demo examples/moe_ffn_demo.cpp)
 target_link_libraries(moe_ffn_demo PRIVATE ftlpu_software)
 add_test(NAME moe_ffn_demo COMMAND moe_ffn_demo "${CMAKE_CURRENT_BINARY_DIR}/moe_ffn_demo_output")

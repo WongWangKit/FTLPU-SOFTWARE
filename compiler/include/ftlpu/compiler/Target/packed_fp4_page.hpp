@@ -1,7 +1,12 @@
 #pragma once
-#include "ftlpu/system/icu.hpp"
-#include "ftlpu/rtl/config.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
+#include "ftlpu/system/icu.hpp"
+#if __has_include("ftlpu/core/port_config.hpp")
+#include "ftlpu/core/port_config.hpp"
+#else
+#include "ftlpu/rtl/config.hpp"
+#endif
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/sxm/fifo_timing.hpp"
 #include <algorithm>
 #include <array>
@@ -22,6 +27,9 @@ struct PackedFp4Placement {
 };
 inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool compact, bool bindings=false,
         bool bf16=false, const PackedFp4Placement* region=nullptr) {
+#if __has_include("ftlpu/core/port_config.hpp")
+    throw std::invalid_argument("packed FP4 projection requires native MXM quantization lowering");
+#else
     constexpr std::size_t width=32, lanes=hw::kLanesPerTile;
     const PackedFp4Placement location=region?*region:PackedFp4Placement{};
     const auto side=location.side;
@@ -106,7 +114,7 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
         ir << "], weight_layout = \"vector_columns\", repeat_count = " << blocks
            << " : i64, repeat_interval = " << width << " : i64}\n";
         for (std::size_t slice=0;slice<2;++slice) {
-            const auto first=capture+sxm_fifo::output_offset+sxm.reverse_output.column-slice/hw::kMemSlicesPerGroup;
+            const auto first=capture+software::sxm_timing::wide_tile::output_offset+sxm.reverse_output.column-slice/hw::kMemSlicesPerGroup;
             read(slice,32+slice,first,0,width*blocks,1,1,1,1,0,true);
             start=std::max(start,first+width*blocks+hw::kTileRows+slot);
         }
@@ -153,6 +161,7 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
     if (!region || bindings) ir << "    return\n  }\n}\n";
     if (!ir) throw std::runtime_error("cannot write Command IR");
     return drain;
+#endif
 }
 
 } // namespace ftlpu::compiler::target

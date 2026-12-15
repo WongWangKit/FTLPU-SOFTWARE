@@ -16,13 +16,13 @@ int main() try {
     MxmProgram mxm;
     mxm.unit = hw::kMxmCount - 1;
     mxm.runs = {{MxmStream::Parameter, 80, 1, 1, rtl::ParamLoadInstruction{}.encode()}};
-    source.native_mxm_programs.push_back({mxm, 1, false});
+    source.native_compute_images.push_back({rt::NativeComputeImage::Kind::Mxm, mxm.unit, encode_mxm_program_image({mxm,1,false})});
     VxmCommand command;
     command.resident.config.active[0] = command.resident.config.active[1] = true;
     command.resident.config.words[0] = (1u << 3) | (1u << 5);
     command.resident.config.words[1] = 1u | (3u << 3);
     command.immediate[0] = 0x3c00;
-    source.native_vxm_program.emplace(VxmProgram{{{128, command, false}}}, 1);
+    source.native_compute_images.push_back({rt::NativeComputeImage::Kind::Vxm, 0, encode_vxm_program_image(VxmProgram{{{128, command, false}}}, 1)});
     rt::QueueProgram mem{rt::QueueKind::Mem, 0, {}};
     for (const bool delay3 : {false, true}) {
         const auto native = isa::encode_mem_instruction(MemInstruction::Read(0, 2).with_delay3(delay3));
@@ -38,7 +38,7 @@ int main() try {
     const auto from_span = rt::read_binary_program(std::span(
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
     for (const auto* program : {&decoded, &from_span}) {
-        require(program->native_mxm_programs.size() == 1 && program->native_vxm_program.has_value(), "lost native image");
+        require(program->native_compute_images.size() == 2 && program->native_compute_images[0].words == source.native_compute_images[0].words && program->native_compute_images[1].words == source.native_compute_images[1].words, "lost native image");
         auto images = rt::prepare_program_images(*program, 0);
         auto icu = std::make_unique<InstructionControlUnit>();
         require(images.size() == 3, "expected MEM/MXM/VXM images");

@@ -21,7 +21,7 @@ bool allocatePrivateSxmInputs(llvm::ArrayRef<mlir::Operation*> group,I index) {
     return I(fixed.windows.count(sr(base))+fixed.windows.count(sr(base+1)));
   };
   const I streams=s.target.streams().streams_per_direction;
-  const I width=ftlpu::sxm_fifo::width;
+  const I width=ftlpu::software::sxm_timing::wide_tile::width;
   // Return the duration of a completely dense stream of fixed-width
   // chunks. Splits across K or row groups do not change the proof.
   const auto denseBeats=[](mlir::Operation *op,I chunk) -> I {

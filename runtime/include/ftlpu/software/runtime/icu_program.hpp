@@ -18,6 +18,23 @@ namespace ftlpu::software::runtime {
 
 struct BinaryProgram;
 
+inline std::size_t prime_program_frontends(InstructionControlUnit& icu)
+{
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    icu.for_each_program_queue([](auto& queue) {
+        if (queue.imem_occupancy()) queue.launch();
+    });
+    std::size_t cycles = 0;
+    while (!icu.program_frontends_ready()) {
+        icu.tick_program_frontends();
+        ++cycles;
+    }
+    return cycles;
+#else
+    return icu.prime_raw_macro_frontends();
+#endif
+}
+
 enum class QueueKind : std::uint16_t {
     Mem = 0,
     MxmLoad = 1,

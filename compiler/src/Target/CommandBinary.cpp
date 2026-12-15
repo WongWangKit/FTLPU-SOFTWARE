@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 #include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
@@ -537,9 +538,10 @@ StreamReleaseSummary stream_release_cycles(
                 for (auto port : p.parameter_streams) markPacked(port, end);
                 break;
             case MxmStream::Dequant:
-                markPacked(p.weight_q_stream, end);
-                if (rtl::DequantInstruction::decode(run.word).format == rtl::WeightFormat::RawBf16)
-                    markPacked(p.parameter_streams[0], end);
+                if (rtl::DequantInstruction::decode(run.word).format == rtl::WeightFormat::Bf16Direct) {
+                    markPacked(rtl::Config::raw_weight_lo, end);
+                    markPacked(rtl::Config::raw_weight_hi, end);
+                } else markPacked(p.weight_q_stream, end);
                 break;
             case MxmStream::Backend: {
                 const auto cmd = rtl::BackendInstruction::decode(run.word, config);
@@ -638,9 +640,12 @@ StreamReleaseSummary stream_release_cycles(
             const auto ins=isa::decode_mxm_instruction(bits);
             if(kind==QueueKind::MxmLoad) {
                 const bool direct = ins.weight_input_mode == MxmWeightInputMode::Direct16;
-                const auto width = legacy_mxm_is_fp4(ins.weight_input_mode) ? 1
-                    : direct ? target.throughput().mxm_load_streams_per_cycle
-                             : target.throughput().mxm_int8_load_streams_per_cycle;
+                auto width = direct ? target.throughput().mxm_load_streams_per_cycle
+                                    : target.throughput().mxm_int8_load_streams_per_cycle;
+#if !__has_include("ftlpu/core/port_config.hpp")
+                if (ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0)
+                    width = 1;
+#endif
                 markRange(ins.weight_stream_base,width,end);
             } else {
                 if(ins.opcode==MxmControlOpcode::Compute || ins.opcode==MxmControlOpcode::IS)
@@ -948,13 +953,7 @@ void collect_mxm(command::MxmOp op, QueueMap& queues)
     const auto destination = op.getAccumulatorDestination() == "stream"
         ? MxmAccumulatorDestination::Stream : MxmAccumulatorDestination::Sram;
     const auto weightMode = op.getWeightInputMode().value_or("direct16");
-    const auto inputMode = weightMode == "packed_fp4_ue8m0" ? legacy_mxm_fp4_mode()
-        : weightMode == "fp8_dequant_bf16"
-        ? MxmWeightInputMode::Fp8DequantBf16
-        : op.getWeightInputMode().value_or("direct16")
-            == "int8_dequant_bf16"
-        ? MxmWeightInputMode::Int8DequantBf16
-        : MxmWeightInputMode::Direct16;
+    const auto inputMode = mxm_weight_input_mode(weightMode);
     const auto kind = is_load ? QueueKind::MxmLoad : QueueKind::MxmCompute;
     const int64_t waveCount = op.getWaveCount().value_or(1);
     const int64_t waveInterval = op.getWaveInterval().value_or(1);
@@ -1618,7 +1617,7 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     QueueMap queues;
     MacroQueueMap macroQueues;
     std::vector<MxmProgramImage> nativeImages;
-    decltype(software::runtime::BinaryProgram::native_vxm_program) nativeVxm;
+    std::optional<std::pair<VxmProgram, std::uint32_t>> nativeVxm;
     module.walk([&](command::NativeVxmProgramOp op) {
         if (nativeVxm) throw std::runtime_error("duplicate resident VXM program");
         const auto words = op.getWords();
@@ -1823,10 +1822,11 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
             throw std::runtime_error("native MXM unit outside target topology");
         unit = (unit / width) * hw::kMxmsPerHemisphere + unit % width;
     }
-    program.native_mxm_programs = std::move(nativeImages);
+    for (const auto& image : nativeImages)
+        program.native_compute_images.push_back({software::runtime::NativeComputeImage::Kind::Mxm, image.program.unit, encode_mxm_program_image(image)});
     if (nativeVxm) {
         program.max_cycle = nativeVxm->first.runs.back().start;
-        program.native_vxm_program = std::move(nativeVxm);
+        program.native_compute_images.push_back({software::runtime::NativeComputeImage::Kind::Vxm, 0, encode_vxm_program_image(nativeVxm->first, nativeVxm->second)});
     }
     program.target_name = target->name();
     program.target_abi = target->abi_fingerprint();

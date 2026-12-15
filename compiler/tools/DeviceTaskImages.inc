@@ -213,7 +213,12 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
             throw std::runtime_error("device-task issue serialization mismatch");
         images.push_back(llvm::json::Object{{"image",filename},{"schedule_start",int64_t(begin)},
             {"added_launch_cycles",int64_t(launchCycles)},
-            {"vxm_commands",program.native_vxm_program?int64_t(program.native_vxm_program->first.runs.size()):0},
+            {"vxm_commands",[&]() -> int64_t {
+                for(const auto& native:program.native_compute_images)
+                    if(native.kind==ftlpu::software::runtime::NativeComputeImage::Kind::Vxm)
+                        return ftlpu::decode_vxm_program_image(native.words).first.runs.size();
+                return 0;
+            }()},
             {"weight_page_uses",int64_t(program.weight_page_uses.size())}});
     }
     if (!inputList.empty()) writeDeviceTaskPackage(directory,inputList,cutTiles,starts.size());

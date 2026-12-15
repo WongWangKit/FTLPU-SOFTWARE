@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <limits>
 #include <span>
+#include <set>
 #include <stdexcept>
 #include <streambuf>
 #include <type_traits>
@@ -548,6 +550,8 @@ void write_binding(std::ostream& os, const BinaryBinding& binding)
     write_scalar<std::uint16_t>(
         os, static_cast<std::uint16_t>(binding.initializer));
     write_scalar<std::uint16_t>(os, binding.bank);
+    if (binding.initializer == BindingInitializer::F32Splat)
+        write_scalar<float>(os, binding.scalar_f32);
     write_scalar<float>(os, binding.rope_theta);
     write_scalar<std::uint32_t>(os, binding.rope_head_dim);
     write_scalar<std::uint32_t>(os, binding.rope_rotary_dim);
@@ -631,6 +635,8 @@ BinaryBinding read_binding(std::istream& is, std::uint32_t version, bool child =
                 read_scalar<std::uint16_t>(is));
             const auto bank_or_reserved = read_scalar<std::uint16_t>(is);
             binding.bank = version >= 17 ? bank_or_reserved : 0;
+            if (binding.initializer == BindingInitializer::F32Splat)
+                binding.scalar_f32 = read_scalar<float>(is);
             binding.rope_theta = read_scalar<float>(is);
             binding.rope_head_dim = read_scalar<std::uint32_t>(is);
             if (version >= 33) {
@@ -1255,6 +1261,8 @@ BinaryBinding read_binding(ByteReader& reader, std::uint32_t version, bool child
                 reader.read<std::uint16_t>());
             const auto bank_or_reserved = reader.read<std::uint16_t>();
             binding.bank = version >= 17 ? bank_or_reserved : 0;
+            if (binding.initializer == BindingInitializer::F32Splat)
+                binding.scalar_f32 = reader.read<float>();
             binding.rope_theta = reader.read<float>();
             binding.rope_head_dim = reader.read<std::uint32_t>();
             if (version >= 33) {
@@ -1451,53 +1459,6 @@ void write_queue_link_source(std::ostream& os,const BinaryProgram& program)
     }
 }
 
-template<class Reader>
-void read_native_compute_section(Reader& reader, BinaryProgram& program)
-{
-    const auto read_words = [&](std::size_t maximum) {
-        const auto count = read_value<std::uint32_t>(reader);
-        if (count == 0 || count > maximum)
-            throw std::runtime_error("native compute image length exceeds CModel capacity");
-        std::vector<std::uint32_t> words(count);
-        for (auto& word : words) word = read_value<std::uint32_t>(reader);
-        return words;
-    };
-    const auto count = read_value<std::uint32_t>(reader);
-    if (count > hw::kMxmCount) throw std::runtime_error("too many native MXM programs");
-    std::array<bool, hw::kMxmCount> seen{};
-    for (unsigned i = 0; i < count; ++i) {
-        auto image = decode_mxm_program_image(read_words(12 + 7 * 4096));
-        if (seen.at(image.program.unit)) throw std::runtime_error("duplicate native MXM program");
-        seen[image.program.unit] = true;
-        program.native_mxm_programs.push_back(std::move(image));
-    }
-    const auto vxm = read_value<std::uint32_t>(reader);
-    if (vxm > 1) throw std::runtime_error("invalid native VXM presence flag");
-    if (vxm) program.native_vxm_program = decode_vxm_program_image(read_words(3 + 25 * 4096));
-}
-
-void write_native_compute_section(std::ostream& os, const BinaryProgram& program)
-{
-    const auto write_words = [&](const std::vector<std::uint32_t>& words) {
-        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(words.size()));
-        for (auto word : words) write_le<std::uint32_t>(os, word);
-    };
-    if (program.native_mxm_programs.size() > hw::kMxmCount)
-        throw std::invalid_argument("too many native MXM programs");
-    write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_mxm_programs.size()));
-    std::array<bool, hw::kMxmCount> seen{};
-    for (const auto& image : program.native_mxm_programs) {
-        if (seen.at(image.program.unit)) throw std::invalid_argument("duplicate native MXM program");
-        seen[image.program.unit] = true;
-        write_words(encode_mxm_program_image(image));
-    }
-    write_le<std::uint32_t>(os, program.native_vxm_program.has_value());
-    if (program.native_vxm_program) {
-        const auto& [image, rows] = *program.native_vxm_program;
-        write_words(encode_vxm_program_image(image, rows));
-    }
-}
-
 template<class Reader> void read_routing_section(Reader& reader,BinaryProgram& program) {
     program.hardware.routing_isa_version=read_value<std::uint32_t>(reader);
     const auto n=read_value<std::uint32_t>(reader);
@@ -1507,6 +1468,49 @@ template<class Reader> void read_routing_section(Reader& reader,BinaryProgram& p
     validate_routing_descriptor_references(program.routing_descriptors,program.hardware.routing_isa_version);
     if(!program.routing_descriptors.empty() && !program.hardware.routing_isa_version)throw std::runtime_error("Routing descriptors lack capability");
     for(const auto& d:program.routing_descriptors)RoutingControlUnit::validate_descriptor(d,program.hardware.sram_depth_rows);
+}
+
+template<class Reader>
+void read_native_images(Reader& reader, BinaryProgram& program) {
+    const auto count = read_le<std::uint32_t>(reader);
+    if (count > InstructionControlUnit::kMxmQueues + 1)
+        throw std::invalid_argument("too many native compute images");
+    for (std::uint32_t i = 0; i < count; ++i) {
+        NativeComputeImage image{};
+        image.kind = static_cast<NativeComputeImage::Kind>(read_le<std::uint32_t>(reader));
+        image.unit = read_le<std::uint32_t>(reader);
+        const auto size = read_le<std::uint32_t>(reader);
+        if (!size || size > 3 + 25 * 4096)
+            throw std::invalid_argument("invalid native compute image size");
+        image.words.reserve(size);
+        for (std::uint32_t w = 0; w < size; ++w)
+            image.words.push_back(read_le<std::uint32_t>(reader));
+        program.native_compute_images.push_back(std::move(image));
+    }
+    validate_native_compute_images(program);
+}
+
+constexpr std::size_t max_blocks = 65536;
+constexpr std::size_t max_block_bytes = 16 * 1024 * 1024;
+
+template<class Reader>
+void read_native_blocks(Reader& reader, BinaryProgram& program)
+{
+    const auto count = read_le<std::uint32_t>(reader);
+    if (!count || count > max_blocks) throw std::invalid_argument("invalid native block count");
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto size = read_le<std::uint32_t>(reader);
+        if (size < 12 || size > max_block_bytes) throw std::invalid_argument("invalid native block length");
+        std::vector<std::uint8_t> bytes(size);
+        if constexpr (std::is_same_v<Reader, ByteReader>)
+            reader.read_bytes(bytes.data(), size);
+        else if (!reader.read(reinterpret_cast<char*>(bytes.data()), size))
+            throw std::runtime_error("truncated native block");
+        // Require a v43 leaf before calling the ordinary reader. No nesting.
+        if (bytes[8] != 43 || bytes[9] || bytes[10] || bytes[11])
+            throw std::invalid_argument("expected v43 native block");
+        program.native_blocks.push_back(read_binary_program(std::span<const std::uint8_t>(bytes)));
+    }
 }
 
 struct BinaryHeader {
@@ -1688,7 +1692,9 @@ BinaryHeader read_header(ByteReader& reader)
         program.stream_release_cycles.push_back(reader.read<std::uint64_t>());
     if (version >= 37)
         read_barrier_sections(reader, program, barrier_event_count);
-    if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); if(version>=43)read_native_compute_section(reader,program); validate_queue_sync_plan(program, false); }
+    if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); validate_queue_sync_plan(program, false); }
+    if (version >= 43) read_native_images(reader, program);
+    if (version >= 44) read_native_blocks(reader, program);
     return {std::move(program), version, queue_count, relocation_count,
         address_relocation_count, weight_page_use_count,
         stream_release_count, transport_queue_count};
@@ -1911,6 +1917,138 @@ void validate_routing_program(const BinaryProgram& program, bool commands)
         for(auto instance:e.page_use_indices)if(!completions.contains(instance))throw std::runtime_error("Routing event has no device command");
 }
 
+void validate_native_blocks(const BinaryProgram& program)
+{
+    if (program.native_blocks.empty()) return;
+    const auto incompatible = [](const BinaryProgram& p, bool routed = false) {
+        return p.common_barrier_protocol || p.queue_control_protocol != routed || p.transport_overlap_protocol ||
+               !p.transport_queues.empty() || (!p.routing_descriptors.empty()) != routed || p.queue_link_source.required ||
+               !p.address_relocations.empty() || !p.scale_relocations.empty();
+    };
+    if (program.native_blocks.size() > max_blocks || incompatible(program) ||
+        !program.native_compute_images.empty() || !program.queues.empty() || !program.weight_page_uses.empty())
+        throw std::invalid_argument("invalid native block container");
+    // A routed page owns its C2C weight table and QCTL completion fence.
+    // Never mix it with ordinary FFN prefetches or static launch blocks.
+    // A grouped MoE starts with one native projection per 32 router
+    // columns. Only the last projection issues global SELECT. All later
+    // blocks must form one complete, ordered resident expert program.
+    const bool routed = !program.native_blocks.back().routing_descriptors.empty();
+    const auto global = std::ranges::find_if(program.native_blocks, [](const BinaryProgram& block) {
+        return block.routing_descriptors.size() == 1 &&
+               block.routing_descriptors.front().opcode == RoutingOpcode::Select;
+    });
+    const bool grouped = global != program.native_blocks.end();
+    if (grouped) {
+        const auto& select = global->routing_descriptors.front().select;
+        if (!routed || global + 1 == program.native_blocks.end() ||
+            std::size_t(global - program.native_blocks.begin() + 1) !=
+                (select.experts + hw::kPhysicalVectorBytes - 1) / hw::kPhysicalVectorBytes)
+            throw std::invalid_argument("invalid global MoE router projection count");
+    }
+    std::vector<std::uint32_t> routing_plan;
+    std::uint64_t previous_end = 0;
+    std::optional<RoutingTensorView> partial;
+    auto remaining = program.max_cycle;
+    for (const auto& block : program.native_blocks) {
+        const bool router = grouped && &block <= &*global;
+        if (!block.native_blocks.empty() || !block.bindings.empty() ||
+            incompatible(block, router ? &block == &*global : routed) ||
+            block.target_abi != program.target_abi || block.target_name != program.target_name ||
+            block.native_compute_images.empty() || !block.max_cycle || block.max_cycle > remaining)
+            throw std::invalid_argument("invalid native launch block");
+        if (router) {
+            if (!block.weight_page_uses.empty() || block.native_compute_images.size() != 1 ||
+                block.native_compute_images.front().kind != NativeComputeImage::Kind::Mxm)
+                throw std::invalid_argument("invalid global router block");
+        } else if (routed) {
+            const auto& descriptors = block.routing_descriptors;
+            const auto count = [&](RoutingOpcode op) {
+                return std::ranges::count_if(descriptors, [op](const auto& d) { return d.opcode == op; });
+            };
+            const bool last = &block == &program.native_blocks.back();
+            if (!block.weight_page_uses.empty() || count(RoutingOpcode::SelectVxm) != 1 ||
+                count(RoutingOpcode::Plan) != 1 || count(RoutingOpcode::WeightTable) != 1 ||
+                count(RoutingOpcode::Dispatch) != 1 || count(RoutingOpcode::ExpertTemplate) != 1 ||
+                count(RoutingOpcode::Combine) != (last ? 1 : 0))
+                throw std::invalid_argument("invalid routed native block sequence");
+            if (grouped) {
+                const auto& local = std::ranges::find_if(descriptors, [](const auto& d) {
+                    return d.opcode == RoutingOpcode::SelectVxm;
+                })->select;
+                const auto& select = global->routing_descriptors.front().select;
+                if (local.tokens != 1 || local.experts != select.k || local.k != select.k)
+                    throw std::invalid_argument("grouped expert slots do not match global Top-K");
+            }
+            // AssignmentBase identifies the same SRAM partial on every page.
+            // Reject a changed routing plan or overlapping DDR page images.
+            std::vector<RoutingDescriptor> plan;
+            for (const auto& d : descriptors) {
+                if (d.opcode == RoutingOpcode::WeightTable) {
+                    const auto& table = d.weight_table;
+                    for (std::size_t i = 0; i < table.segments; ++i) {
+                        const auto seg = expert_weight_segment(table, i);
+                        if (seg.ddr_address < previous_end)
+                            throw std::invalid_argument("routed weight pages must be disjoint and ordered");
+                        previous_end = seg.ddr_address + std::uint64_t(seg.vector_count) * hw::kPhysicalVectorBytes;
+                    }
+                } else if (d.opcode == RoutingOpcode::ExpertTemplate) {
+                    if (!partial) partial = d.expert_template.output;
+                    else if (d.expert_template.output != *partial)
+                        throw std::invalid_argument("routed expert partial layout changed");
+                } else if (d.opcode != RoutingOpcode::Combine) {
+                    plan.push_back(d);
+                }
+            }
+            const auto encoded = encode_routing_descriptors(plan);
+            if (routing_plan.empty()) routing_plan = encoded;
+            else if (routing_plan != encoded)
+                throw std::invalid_argument("routing plan changed across expert pages");
+        }
+        remaining -= block.max_cycle;
+        std::set<std::uint32_t> inputs;
+        for (const auto& use : block.weight_page_uses) {
+            const auto it = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const auto& b) {
+                return b.access == BindingAccess::Input && b.index == use.binding_index && b.paged_weight;
+            });
+            if (it == program.bindings.end() || use.page_index >= it->page_count ||
+                resolve_weight_page_placement(*it, use.page_index).bank != use.bank ||
+                !inputs.insert(use.binding_index).second || use.runtime_prefetch || use.ready_cycle ||
+                use.release_cycle != block.max_cycle || use.transport_launch_event_id || use.transport_launch_cycle)
+                throw std::invalid_argument("invalid native block weight page");
+        }
+    }
+    if (remaining) throw std::invalid_argument("native block cycle total mismatch");
+}
+
+void validate_native_compute_images(const BinaryProgram& program)
+{
+    if (program.native_compute_images.empty()) return;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    std::set<std::pair<NativeComputeImage::Kind, std::uint32_t>> destinations;
+    for (const auto& image : program.native_compute_images) {
+        if (!destinations.emplace(image.kind, image.unit).second)
+            throw std::invalid_argument("duplicate native compute image");
+        switch (image.kind) {
+        case NativeComputeImage::Kind::Mxm:
+            if (image.unit >= InstructionControlUnit::kMxmQueues ||
+                image.unit % hw::kMxmsPerHemisphere >= program.hardware.mxms_per_hemisphere ||
+                decode_mxm_program_image(image.words).program.unit != image.unit)
+                throw std::invalid_argument("invalid native MXM unit");
+            break;
+        case NativeComputeImage::Kind::Vxm:
+            if (image.unit != 0) throw std::invalid_argument("invalid native VXM unit");
+            (void)decode_vxm_program_image(image.words);
+            break;
+        default:
+            throw std::invalid_argument("unknown native compute image kind");
+        }
+    }
+#else
+    throw std::invalid_argument("this target has no native MXM/VXM program storage");
+#endif
+}
+
 void validate_queue_sync_plan(const BinaryProgram& program, bool bindings)
 {
     validate_routing_program(program,bindings);
@@ -2112,8 +2250,10 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
 {
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_compute_images(program);
+    validate_native_blocks(program);
     os.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-    write_scalar<std::uint32_t>(os, kBinaryFormatVersion);
+    write_scalar<std::uint32_t>(os, !program.native_blocks.empty() ? 44u : program.native_compute_images.empty() ? 42u : 43u);
     if (program.target_name.empty()
         || program.target_name.size() > std::numeric_limits<std::uint16_t>::max()
         || program.target_abi == 0)
@@ -2189,7 +2329,26 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
     const auto routingWords=encode_routing_descriptors(program.routing_descriptors);
     write_le<std::uint32_t>(os,static_cast<std::uint32_t>(routingWords.size()));
     for(auto w:routingWords)write_le<std::uint32_t>(os,w);
-    write_native_compute_section(os, program);
+    if (!program.native_compute_images.empty() || !program.native_blocks.empty()) {
+        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_compute_images.size()));
+        for (const auto& image : program.native_compute_images) {
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.kind));
+            write_le<std::uint32_t>(os, image.unit);
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(image.words.size()));
+            for (auto word : image.words) write_le<std::uint32_t>(os, word);
+        }
+    }
+    if (!program.native_blocks.empty()) {
+        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_blocks.size()));
+        for (const auto& block : program.native_blocks) {
+            std::ostringstream stream(std::ios::binary);
+            write_binary_program(block, stream);
+            const auto bytes = stream.str();
+            if (bytes.size() > max_block_bytes) throw std::invalid_argument("native block too large");
+            write_le<std::uint32_t>(os, static_cast<std::uint32_t>(bytes.size()));
+            os.write(bytes.data(), bytes.size());
+        }
+    }
     for (std::size_t queue_id = 0;
          queue_id < program.queues.size() + program.transport_queues.size(); ++queue_id) {
         const auto& queue = queue_id < program.queues.size()
@@ -2343,7 +2502,9 @@ BinaryProgram read_binary_program(std::istream& is)
             read_scalar<std::uint64_t>(is));
     if (version >= 37)
         read_barrier_sections(is, program, barrier_event_count);
-    if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); if(version>=43)read_native_compute_section(is,program); validate_queue_sync_plan(program, false); }
+    if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); validate_queue_sync_plan(program, false); }
+    if (version >= 43) read_native_images(is, program);
+    if (version >= 44) read_native_blocks(is, program);
     program.queues.reserve(queue_count - transport_queue_count);
 
     for (std::uint32_t queue_id = 0; queue_id < queue_count; ++queue_id) {
@@ -2366,8 +2527,6 @@ BinaryProgram read_binary_program(std::istream& is)
                 || mode == QueueEncodingMode::MacroSchedule))
             throw std::runtime_error("invalid FTLPU transport control queue encoding");
         if (mode == QueueEncodingMode::MacroPacked) {
-            if (version < 43 && (queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute))
-                throw std::runtime_error("legacy packed SXM template layout; recompile for the current FIFO ISA");
             if (!has_macro_packed(version, queue.kind))
                 throw std::runtime_error(
                     "unsupported FTLPU packed Macro queue kind or version");
@@ -2456,6 +2615,7 @@ BinaryProgram read_binary_program(std::istream& is)
 
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_blocks(program);
     return program;
 }
 
@@ -2471,7 +2631,7 @@ BinaryProgram read_binary_program_metadata(std::istream& is)
     if (version >= 39 && version <= kBinaryFormatVersion) {
         is.seekg(start);
         auto metadata=read_binary_program(is);
-        metadata.queues.clear(); metadata.transport_queues.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear(); metadata.native_blocks.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }
@@ -2662,8 +2822,6 @@ BinaryProgram read_binary_program(std::span<const std::uint8_t> data)
                 || mode == QueueEncodingMode::MacroSchedule))
             throw std::runtime_error("invalid FTLPU transport control queue encoding");
         if (mode == QueueEncodingMode::MacroPacked) {
-            if (header.version < 43 && (queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute))
-                throw std::runtime_error("legacy packed SXM template layout; recompile for the current FIFO ISA");
             if (!has_macro_packed(header.version, queue.kind))
                 throw std::runtime_error(
                     "unsupported FTLPU packed Macro queue kind or version");
@@ -2763,6 +2921,7 @@ BinaryProgram read_binary_program(std::span<const std::uint8_t> data)
         throw std::runtime_error("FTLPU binary has trailing data");
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
+    validate_native_blocks(program);
     return std::move(program);
 }
 
@@ -2771,7 +2930,7 @@ BinaryProgram read_binary_program_metadata(
 {
     if (data.size() >= 12 && data[8] >= 39 && data[8] <= kBinaryFormatVersion && data[9] == 0 && data[10] == 0 && data[11] == 0) {
         auto metadata=read_binary_program(data);
-        metadata.queues.clear(); metadata.transport_queues.clear();
+        metadata.queues.clear(); metadata.transport_queues.clear(); metadata.native_compute_images.clear(); metadata.native_blocks.clear();
         metadata.address_relocations.clear(); metadata.scale_relocations.clear();
         return metadata;
     }

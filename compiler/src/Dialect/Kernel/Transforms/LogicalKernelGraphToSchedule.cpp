@@ -3,7 +3,7 @@
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/compiler/Support/rsqrt_bands.hpp"
 #include "ftlpu/compiler/Analysis/depthwise_conv_epoch.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
 #include "ftlpu/core/instruction_codec.hpp"
 #include "ftlpu/compiler/Analysis/memory_resource_attrs.hpp"
@@ -598,6 +598,7 @@ struct Node {
   // partition group above: each operation retains its complete native ABI.
   I projectionSolvePeer = -1;
   I projectionPageFamily = -1;
+  bool bandwidthPlannedPage = false;
   // Same immutable N page, consumed by multiple M tiles of one projection.
   I projectionWeightGroup = -1;
   I residentStripeFirst = -1, residentStripeCount = 0;
@@ -2448,6 +2449,7 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         config.set("unit",b.getStringAttr("MXM"));
         config.set("rhs_scale",b.getF32FloatAttr(1.f));
         config.set("planned_page_columns",planned);
+        if (op->hasAttr("planned_bandwidth_pages")) config.set("planned_bandwidth_pages",b.getUnitAttr());
         if (auto widths=op->getAttr("planned_page_widths")) config.set("planned_page_widths",widths);
         config.set("ftlpu.fp8_scale_parameter",b.getI64IntegerAttr(scales.constant));
         if (!scales.hasUnboundPayload()) config.set("rhs_block_scales",b.getDenseF32ArrayAttr(decoded));
@@ -4141,7 +4143,7 @@ public:
               for(auto [lane,offset]:word.laneOffsets)
                 mem(capture+ftlpu::sxm_fifo::output_offset+wr+lane,dest,plane+byte,"write",field(dest,"base_row")+offset,
                   36+side*2+byte,{1,1,1});
-            end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+32+target.throughput().tile_rows);
+            end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+32+target.throughput().tile_rows);
           }
           cursor=end;
         }
@@ -6358,9 +6360,9 @@ public:
                         fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,ds[plane+byte]);
                     s.mem(capture-rd,from,plane+byte,"read",field(src,"base_row")+address,
                         16+side*2+byte,{32,1,1},{0,0,0});
-                    s.mem(capture+ftlpu::sxm_fifo::output_offset+wr+beats[0],to,plane+byte,"write",field(dst,"base_row")+offsets[0],
+                    s.mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+beats[0],to,plane+byte,"write",field(dst,"base_row")+offsets[0],
                         36+side*2+byte,write.count,write.dst,intervals);
-                    end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+wr+beats.back()+4);
+                    end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+beats.back()+4);
                   }
                 }
                 s.cursor=end;
@@ -10946,9 +10948,9 @@ public:
               const I writeLatency=*s.target.transport_latency(fc::target::StreamEndpoint::SxmResult,
                   fc::target::StreamEndpoint::Mem,fc::target::StreamDirection::West,ds[plane]);
               s.mem(capture-readLatency,from,plane,"read",field(src,"base_row")+sourceRow,16+byte,{32,1,1},{0,0,0},{1,32,32});
-              s.mem(capture+ftlpu::sxm_fifo::output_offset+writeLatency,to,plane,"write",field(dst,"base_row"),32+side*16+byte,
+              s.mem(capture+ftlpu::software::sxm_timing::wide_tile::output_offset+writeLatency,to,plane,"write",field(dst,"base_row"),32+side*16+byte,
                   {heads,1,1},{1,0,0},{1,heads,heads});
-              end=std::max(end,capture+ftlpu::sxm_fifo::output_offset+writeLatency+32);
+              end=std::max(end,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+writeLatency+32);
             }
           }
           s.cursor=end+32;
@@ -11515,7 +11517,7 @@ public:
       // result writeback. Keep the cut there and reserve the full ingress
       // window on the next page. A projection boundary can have additional
       // work (e.g. a retained output or RoPE), so only join siblings.
-      const bool consecutiveFp8Pages = weightPingPong && pageRows && node.parallel < 0 &&
+      const bool consecutiveFp8Pages = node.bandwidthPlannedPage && weightPingPong && pageRows && node.parallel < 0 &&
           node.projectionSolvePeer < 0 && !node.projectionConvReady &&
           node.projectionPageFamily >= 0 && ni + 1 < I(planner.nodes.size()) &&
           planner.nodes[ni + 1].projectionPageFamily == node.projectionPageFamily &&
@@ -11553,7 +11555,7 @@ public:
               return !op.hasAttr("cycle") || llvm::isa<fc::schedule::NativeW8TileOp,
                   fc::schedule::MemTransferOp>(op);
             });
-        s.cursor = end + ((tightSerial || nativePageDrain || consecutiveFp8Pages)
+        s.cursor = end + ((tightSerial || consecutiveFp8Pages || nativePageDrain || consecutiveFp8Pages)
             ? 0 : fc::target::GraphWeightPaging::graph_drain_cycles);
       }
       if(node.projectionConvReady) {
@@ -12459,6 +12461,9 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
         }
         if (auto layout=fp8Pages.find(group); layout!=fp8Pages.end()) {
           clone->setAttr("planned_page_columns",layout->second.get("columns_per_page"));
+          // Preserve the Plan decision on replay, including uniform-width
+          // bandwidth plans. Capacity plans keep their original drain.
+          if (layout->second.get("estimated_pages")) clone->setAttr("planned_bandwidth_pages",b.getUnitAttr());
           if (auto widths=layout->second.get("page_widths")) clone->setAttr("planned_page_widths",widths);
         }
       }

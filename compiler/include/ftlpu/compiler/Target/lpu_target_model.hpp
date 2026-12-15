@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
 

@@ -1,4 +1,3 @@
-#include "ftlpu/sxm/fifo_timing.hpp"
 // Chunk32 polynomial inverse and head-wise matmul. All dynamic arithmetic is
 // emitted as real MXM/VXM instructions; the second inverse operand is immutable I.
 mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
@@ -102,8 +101,8 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(b,byte+2));
                 auto wr=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,id(tile,byte));
                 mem(b,byte+2,side,capture-rd,"read",externalB?address(b,pair,side,block):0,16+byte);
-                mem(tile,byte,side,capture+ftlpu::sxm_fifo::output_offset+wr,"write",0,56+byte);
-                transposed=std::max(transposed,capture+ftlpu::sxm_fifo::output_offset+wr+32);
+                mem(tile,byte,side,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr,"write",0,56+byte);
+                transposed=std::max(transposed,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+32);
             }
         }
         const int64_t load=transposed+32,compute=newWeights?load+32:cursor;
@@ -201,7 +200,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         const int64_t period=std::max<int64_t>(32,target.throughput().mxm0_accumulator_latency);
         const auto iwColumns=rhs.get("mxm_iw_columns")?analysis::decodePlanarRead(rhs):std::nullopt;
         // Native WS consumes one column per edge. The last weight enters
-        // the array on D5. Compute samples its activation one edge after launch.
+        // the array on D3 for raw BF16. Compute samples its activation one edge after launch.
         const bool direct=iwColumns && !epilogue &&
             target.throughput().tile_rows==hw::kTileRows &&
             target.throughput().lanes_per_tile==hw::kLanesPerTile;
@@ -259,7 +258,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                       }
                       emitPlanarReadDomain(r,loc,target,load-(direct?hop(id(rhs,byte)):*delay),
                           side*target.memory().slices_per_hemisphere+id(rhs,byte),
-                          field(rhs,"base_row"),18+byte,field(rhs,"bank"),access,jobs,period);
+                          field(rhs,"base_row"),direct ? rtl::Config::raw_weight_lo+byte : 18+byte,field(rhs,"bank"),access,jobs,period);
                       if(direct)op->getPrevNode()->setAttr("delay3",r.getBoolAttr(true));
                   } else if(auto segments=rhs.getAs<mlir::ArrayAttr>("mxm_rhs_segments")) {
                       for(auto attribute:segments) {
@@ -299,7 +298,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                         state.addAttribute(key,r.getI64IntegerAttr(value));
                     };
                     attr("cycle",load+t*period);attr("load_offset",0);attr("compute_offset",compute-load);
-                    attr("unit_id",side);attr("tokens",32);attr("weight_stream",18);
+                    attr("unit_id",side);attr("tokens",32);attr("weight_stream",rtl::Config::raw_weight_lo);
                     attr("activation_stream",activationBase);attr("result_stream",StreamId::West(resultBase).packed());
                     attr("accumulator_row",0);
                     state.addAttribute("weight_format",r.getStringAttr("raw_bf16"));
@@ -376,7 +375,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         const auto sxmToWeight=target.transport_latency(target::StreamEndpoint::SxmResult,
             target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
         if(!sxmToWeight)return op.emitError("head_matmul requires SXM-to-MXM weight routing");
-        const int64_t capture=96,load=capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32,jobs=half*blocks;
+        const int64_t capture=96,load=capture+ftlpu::software::sxm_timing::wide_tile::output_offset+*sxmToWeight,compute=load+32,jobs=half*blocks;
         const auto domainMem=[&](mlir::DictionaryAttr p,int byte,int side,int64_t at,
                                 llvm::StringRef opcode,int stream,int64_t blockStride,int logicalSide=-1) {
             if(opcode=="read")if(auto source=analysis::decodePlanarRead(p)) {

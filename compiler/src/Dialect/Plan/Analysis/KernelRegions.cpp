@@ -18,6 +18,8 @@
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/Builders.h"
 #include "ftlpu/software/runtime/csa2_geometry.hpp"
+#include <algorithm>
+#include <limits>
 #include <set>
 #include <optional>
 #include <stdexcept>
@@ -1476,6 +1478,9 @@ static DictionaryAttr csa2Geometry(Operation *op, const target::LPUTargetModel &
     auto score = dyn_cast<kernel::IndexerScoreOp>(op);
     auto top = dyn_cast<kernel::Top512IndicesOp>(op);
     if (!score && !top) return {};
+#if !FTLPU_HAS_CSA2_RADIX
+    throw std::runtime_error("CSA2 Plan requires the LPU32 radix runtime for this target");
+#else
     Builder b(op->getContext());
     if (model.to_attribute(b.getContext()) != target::LPUTargetModel{}.to_attribute(b.getContext()))
         throw std::runtime_error("CSA2 fixed ports require the configured LPU32 target");
@@ -1502,6 +1507,7 @@ static DictionaryAttr csa2Geometry(Operation *op, const target::LPUTargetModel &
         geometry.set("roles", b.getStrArrayAttr({"scores","candidate_ids","indices"}));
     }
     return geometry.getDictionary(b.getContext());
+#endif
 }
 
 static ArrayAttr fixedResourceNames(Function f) {

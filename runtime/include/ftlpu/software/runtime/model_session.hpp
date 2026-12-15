@@ -40,6 +40,7 @@ struct IndexedWeightSource {
 };
 
 struct ModelSessionStats {
+    std::size_t moe_groups{}, moe_operand_bytes{}, moe_c2c_bytes{}, moe_weight_hits{};
     std::size_t table_input_rows{0}, table_input_cycles{0}, table_input_physical_bytes{0};
     std::size_t table_address_plan_us{0};
     std::size_t resident_uploads{0};
@@ -86,6 +87,8 @@ struct ModelSessionStats {
     std::vector<QueueExecutionProgress> queue_progress{};
 };
 
+struct MoeTileObserver;
+
 class ModelSession {
 public:
     explicit ModelSession(TspSliceSystem& system);
@@ -108,6 +111,10 @@ public:
     void set_input(std::string name, std::span<const std::uint8_t> data);
     // Execute a linked MEM_READ_SYNC/TX/DMA store and wait for committed DDR writes.
     std::size_t run_ddr_store(const BinaryProgram& program);
+    // Bind a file-backed BF16 expert bank after load(). Input 0 of the
+    // invocation supplies the activation, overriding the file's X prefix.
+    void set_moe_operands(std::size_t invocation, std::filesystem::path file);
+    void set_moe_observer(std::shared_ptr<const MoeTileObserver> observer);
     void set_indexed_weight(std::string name, IndexedWeightSource source);
     void set_table_input(std::string name, RowTableInput table);
     void run(std::size_t drain_cycles = 64);
@@ -139,7 +146,11 @@ public:
         const std::filesystem::path& directory) const;
 
 private:
+    void resolve_outputs(std::size_t index, const BinaryProgram& program);
     void execute_invocation(std::size_t index, std::size_t drain_cycles, bool await_quiescence);
+    enum class LaunchKind { Standalone, IntermediateBlock, FinalBlock };
+    void execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
+                        std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding);
     struct DeviceValue {
         BinaryBinding binding{};
         std::uint64_t target_abi{0};
@@ -251,6 +262,8 @@ private:
     bool completed_invocation_{false};
     std::unordered_map<std::string, std::vector<std::uint8_t>> values_{};
     std::unordered_set<std::string> host_input_overrides_{};
+    std::unordered_map<std::size_t, std::filesystem::path> moe_operands_;
+    std::shared_ptr<const MoeTileObserver> moe_observer_;
     std::unordered_map<std::string, IndexedWeightSource> indexed_weights_;
     std::unordered_map<std::string, RowTableInput> table_inputs_{};
     std::unordered_map<std::string, DeviceValue> device_values_{};

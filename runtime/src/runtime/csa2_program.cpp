@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/software/runtime/csa2_program.hpp"
 
@@ -10,6 +11,16 @@ namespace ftlpu::software::runtime::csa2 {
 
 rt::BinaryProgram mxm_dot_page(U groups, U heads, U blocks) {
   require_indexer_geometry();
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  if (!heads || heads > mxm_dim)
+    throw std::invalid_argument("invalid native CSA2 head count");
+  const auto output = layout::planes(dot_group).front();
+  NativeProjection spec{heads, std::int64_t(blocks) * mxm_dim, std::int64_t(groups) * mxm_dim};
+  spec.activation = {mxm_query_slice, mxm_bank, mxm_input_row};
+  spec.weight = {0, mxm_bank, mxm_input_row};
+  spec.result = {output.slice, output.bank, output.base_row};
+  return build_native_projection(spec, false);
+#else
   const auto topology = make_configured_stream_layout();
   constexpr U columns_per_iw = hw::kMxmSupercellColumns;
   constexpr U iw_per_block = hw::kMxmSupercellsPerPlane;
@@ -91,6 +102,7 @@ rt::BinaryProgram mxm_dot_page(U groups, U heads, U blocks) {
   }
   program.max_cycle = first_read + (groups - 1) * group_period + heads + 64;
   return program;
+#endif
 }
 
 static void vxm_chain(rt::BinaryProgram &program, U terms, U outputs, bool weighted) {
@@ -152,6 +164,70 @@ rt::BinaryProgram score_page(U groups, U heads, U dim, U first_group,
                              bool weighted) {
   require_indexer_geometry();
   const auto topology = make_configured_stream_layout();
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  if (weighted) {
+    // One native mirrored chain computes max(dot,0)*weight and accumulates
+    // across heads. Only the final head writes the candidate vector to SRAM.
+    rt::BinaryProgram page;
+    VxmProgram vxm;
+    VxmCommand command;
+    auto& config = command.resident.config;
+    config.global.chain = 1; // four ALUs per chain
+    config.global.lhs = config.global.rhs = config.global.compute = rtl::Format::Fp32;
+    config.global.lhs_bits = config.global.rhs_bits = 1;
+    for (U q = 0; q < 4; ++q) config.active[q] = true;
+    config.words[0] = unsigned(rtl::VxmOperation::Bypass);
+    config.words[1] = unsigned(rtl::VxmOperation::Max) | (2u << 3); // immediate zero
+    command.immediate[1] = 0;
+    config.words[2] = unsigned(rtl::VxmOperation::Multiply) | (1u << 5); // head RHS
+    config.words[3] = unsigned(rtl::VxmOperation::Add) | (3u << 3); // accumulator
+    constexpr U slot = 96, arrival = 48, latency = 2 * 4 + 1 + 1;
+    for (U g = 0; g < groups; ++g)
+      for (U h = 0; h < heads; ++h) {
+        command.phase = rtl::VxmTile::Phase{h == 0, h + 1 == heads, true, true};
+        vxm.runs.push_back({(g*heads+h)*slot, command, false});
+      }
+    page.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+                                          encode_vxm_program_image(vxm)});
+    // FP32 is carried as low/high 16-bit beats on the same SR pair. Both
+    // mirrored inputs must be driven; only the west result is used.
+    for (U mirror = 0; mirror < 2; ++mirror)
+      for (U rhs = 0; rhs < 2; ++rhs)
+        for (U b = 0; b < 4; ++b) {
+          const auto src = mirror ? RoutingPlane{0, 4*rhs+b, 0, 0}
+                                  : layout::planes(rhs ? weight_group : dot_group)[b];
+          const auto delay = stream_timing::issue_distance(
+              topology.mem_ports.output_column(src.slice, StreamDirection::West), topology.vxm_input.column);
+          IcuMacroSchedule s;
+          s.start_cycle = arrival + mirror + b/2 - delay;
+          s.inner_count = heads;
+          s.inner_interval = slot;
+          s.inner_stride = mirror ? 0 : 1;
+          s.outer_count = groups;
+          s.outer_interval = heads*slot;
+          s.outer_stride = mirror || rhs ? 0 : heads;
+          s.induction_target = IcuInductionTarget::MemAddress;
+          const auto queue = InstructionControlUnit::mem_queue(static_cast<Hemisphere>(src.hemisphere), src.slice, src.bank);
+          layout::emit(page, QueueKind::Mem, queue,
+              layout::mem_cmd(MemInstruction::Read(src.base_row, StreamId::West(16*mirror+2*rhs+b%2))), s);
+        }
+    for (U b = 0; b < 4; ++b) {
+      const auto dst = layout::planes(layout::dense_score, first_group)[b];
+      const auto delay = stream_timing::issue_distance(topology.vxm_output.column,
+          topology.mem_ports.input_column(dst.slice, StreamDirection::East));
+      IcuMacroSchedule s;
+      s.start_cycle = (heads-1)*slot + arrival + latency + delay + b/2;
+      s.inner_count = groups;
+      s.inner_interval = heads*slot;
+      s.inner_stride = 1;
+      s.induction_target = IcuInductionTarget::MemAddress;
+      layout::emit(page, QueueKind::Mem, layout::queue(dst),
+          layout::mem_cmd(MemInstruction::Write(dst.base_row, StreamId::East(2+b%2))), s);
+    }
+    page.max_cycle = groups*heads*slot + arrival;
+    return page;
+  }
+#endif
   const U input_rows = groups * heads * (weighted ? 1 : dim);
   const U terms = weighted ? heads : dim;
   const U outputs = input_rows / terms;

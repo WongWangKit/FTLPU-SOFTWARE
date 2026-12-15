@@ -1,6 +1,6 @@
 #pragma once
 #include "ftlpu/compiler/Target/vector32_triangular_schedule.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/software/runtime/sxm_timing.hpp"
 #include <string>
 #include <tuple>
 #include <optional>
@@ -54,7 +54,7 @@ class GdnNativeLowering {
         const auto rows=MemAddressPattern::Affine(address,{stride,0,0});
         for (std::size_t side=0;side<2;++side) for (std::size_t b=0;b<2;++b) {
             const auto hop=fifoEdge-(pair+b)/hw::kMemSlicesPerGroup;
-            const auto cycle=write?t_+sxm_fifo::output_offset+hop+beat:t_-hop+beat;
+            const auto cycle=write?t_+software::sxm_timing::wide_tile::output_offset+hop+beat:t_-hop+beat;
             p_.mem.push_back({side,pair+b,cycle,write
                 ? MemAddressDomain::Write(loop,rows,StreamId::West(b))
                 : MemAddressDomain::Read(loop,rows,StreamId::East(16+b))});
@@ -120,7 +120,7 @@ public:
             fifoWords(false,26,32,31-lane,lane+1,0);
             // All 32 outputs contain the same basis vector. Store it once.
             fifoWords(true,6,1+lane,1,0,0);
-            t_+=sxm_fifo::execution_cycles+2*fifoEdge;
+            t_+=software::sxm_timing::wide_tile::execution_cycles+2*fifoEdge;
         }
         finish("constants.diagonal");
     }
@@ -170,7 +170,7 @@ public:
                 fifoWords(true,dest,word*32,32,0,1);
                 t_+=32;
             }
-            t_+=sxm_fifo::execution_cycles+fifoEdge;
+            t_+=software::sxm_timing::wide_tile::execution_cycles+fifoEdge;
             finish(name+".words"+std::to_string(first));
         }
     }

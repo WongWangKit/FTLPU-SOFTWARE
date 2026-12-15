@@ -13,7 +13,7 @@
 
 namespace ftlpu::software::runtime {
 
-inline constexpr std::uint32_t kBinaryFormatVersion = 43;
+inline constexpr std::uint32_t kBinaryFormatVersion = 44;
 inline constexpr std::uint32_t kBinaryCommonBarrierMaxCompletionInstances = 65535;
 
 enum class BindingAccess : std::uint16_t {
@@ -99,7 +99,12 @@ enum class BindingLayout : std::uint16_t {
     Ue8m0SxmColumns = 43,
     Fp16RotatedWordPlanar = 44,
     // Paged W8: two N tiles per hemisphere, four private stripes per tile.
-    W8A16MxmWeightPaired = 45,
+    W8A16MxmWeightPaired = 49,
+    // Logical BF16 weights, packed as [N tile, K tile, reversed N, K lane].
+    Nmx2Bf16WeightKN = 45,
+    Nmx2Bf16WeightNK = 46,
+    Nmx2Int8WeightKN = 47,
+    Nmx2Int8WeightNK = 48,
 };
 
 enum class BindingInitializer : std::uint16_t {
@@ -107,6 +112,7 @@ enum class BindingInitializer : std::uint16_t {
     Zero = 1,
     CausalMask = 2,
     RopeTable = 3,
+    F32Splat = 4,
 };
 
 struct BinaryBinding {
@@ -115,6 +121,7 @@ struct BinaryBinding {
     BindingElementType element_type{BindingElementType::I8};
     BindingLayout layout{BindingLayout::Vector};
     std::uint16_t word_lane_rotation{0};
+    float scalar_f32{0}; // Serialized only for F32Splat internal bindings.
     std::uint64_t byte_size{0};
     std::int64_t base_row{0};
     std::int64_t instruction_count{0};
@@ -284,6 +291,14 @@ struct BinaryQueueLinkSource {
     std::vector<BinaryScaleRelocation> scale_relocations{};
 };
 
+// A complete physical NMX2 or NVX1 program. MEM and SXM use QueueProgram.
+struct NativeComputeImage {
+    enum class Kind : std::uint32_t { Mxm = 1, Vxm = 2 };
+    Kind kind;
+    std::uint32_t unit;
+    std::vector<std::uint32_t> words;
+};
+
 struct BinaryProgram {
     std::vector<RoutingDescriptor> routing_descriptors{};
     std::string target_name{std::string(kLpu32StreamTargetName)};
@@ -314,14 +329,17 @@ struct BinaryProgram {
     // hardware stream encoding. Runtime C2C lookahead borrows a contiguous
     // range from the inbound West direction after its release point.
     std::vector<std::uint64_t> stream_release_cycles{};
-    std::vector<MxmProgramImage> native_mxm_programs{};
-    // Second field binds per-token repeat counts for the single VXM.
-    std::optional<std::pair<VxmProgram, std::uint32_t>> native_vxm_program{};
+    std::vector<NativeComputeImage> native_compute_images{};
+    // v44: ordered launches sharing the parent's bindings and SRAM. Each
+    // block has a local timeline, native images and startup page uses.
+    std::vector<BinaryProgram> native_blocks{};
 };
 
 // Checked conversion for linker arithmetic; never truncate a logical cycle.
 BinaryBarrier make_binary_barrier(std::uint64_t stop_cycle, std::uint32_t event_id);
 void validate_binary_barriers(const BinaryProgram& program);
+void validate_native_blocks(const BinaryProgram& program);
+void validate_native_compute_images(const BinaryProgram& program);
 void validate_routing_program(const BinaryProgram& program, bool validate_commands = true);
 void validate_queue_sync_plan(const BinaryProgram& program, bool validate_bindings = true);
 

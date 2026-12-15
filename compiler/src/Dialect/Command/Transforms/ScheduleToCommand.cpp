@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 #include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
 #include "ftlpu/compiler/Target/native_w8_tile.hpp"
@@ -246,15 +247,6 @@ MxmAccumulatorDestination mxm_destination(llvm::StringRef value)
     return value == "stream"
         ? MxmAccumulatorDestination::Stream
         : MxmAccumulatorDestination::Sram;
-}
-
-MxmWeightInputMode mxm_weight_input_mode(llvm::StringRef value)
-{
-    if (value == "fp8_dequant_bf16") return MxmWeightInputMode::Fp8DequantBf16;
-    if (value == "packed_fp4_ue8m0") return legacy_mxm_fp4_mode();
-    return value == "int8_dequant_bf16"
-        ? MxmWeightInputMode::Int8DequantBf16
-        : MxmWeightInputMode::Direct16;
 }
 
 MxmBufferSelection mxm_buffer_mode(llvm::StringRef value)
@@ -574,10 +566,15 @@ void create_mxm_dequant_command(
     mlir::OpBuilder& builder, schedule::MxmDequantOp op)
 {
     auto fu = MxmDequantInstruction::Scale(static_cast<float>(op.getScaleAttr().getValueAsDouble()));
+#if __has_include("ftlpu/core/port_config.hpp")
+    if (op->hasAttr("scale_load_stream") || op->hasAttr("use_scale_register"))
+        throw std::invalid_argument("MXM scale register operations require native parameter lowering");
+#else
     if(auto source=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
         fu=legacy_scale_command(true, as_size(source.getInt(),"MXM scale stream"));
     else if(op->hasAttr("use_scale_register"))
-        fu=legacy_scale_command(false);
+        fu=MxmDequantInstruction::UseScale();
+#endif
     auto instruction = MxmDequantDomain::Dequant(
         loop_3d(op.getCycle(), op.getRepeatCount(), op.getRepeatInterval(),
             op.getWaveCount().value_or(1),
@@ -630,7 +627,7 @@ void lower_native_w8_tiles(mlir::OpBuilder& builder, mlir::Location loc,
         append_native_ws_tile(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
             bounded(op.getTokens(), UINT32_MAX), static_cast<uint8_t>(bounded(op.getActivationStream(), 63)),
             op.getBuffer(), backend, static_cast<uint16_t>(bounded(op.getAccumulatorRow(), UINT16_MAX)),
-            op.getBf16Output(), raw ? rtl::WeightFormat::RawBf16 :
+            op.getBf16Output(), raw ? rtl::WeightFormat::Bf16Direct :
                 format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8});
     }
     for (const auto& [unit, program] : programs) {

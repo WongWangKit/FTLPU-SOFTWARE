@@ -197,7 +197,7 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
   using D = fc::target::StreamDirection;
   const auto fromH = text(src,"hemisphere"), toH = text(dst,"hemisphere");
   const I streams = s.target.streams().streams_per_direction;
-  const I offset = ftlpu::sxm_fifo::first_output_cycle(word, sl);
+  const I offset = ftlpu::software::sxm_timing::wide_tile::first_output_cycle(word, sl);
   for (auto &[key,t] : tiles) {
     const I fromWord = t.srcCol / word * fromShape[0] + t.srcRow;
     const I validCols=std::min(t.cols,fromShape[0]-t.srcRow);
