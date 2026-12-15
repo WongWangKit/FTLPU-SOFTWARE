@@ -189,6 +189,11 @@ def run(args):
 
     save()
     try:
+        if args.compile_only:
+            execute_graph(args.build, args.target, out, "H3 visual decoder " + args.boundary,
+                          progress=True, compile_only=True)
+            summary.update(status="compiled", phase="raw-macro issues verified")
+            return
         runtime = execute_graph(
             args.build, args.target, out, "H3 visual decoder " + args.boundary, progress=True
         )
@@ -238,6 +243,7 @@ if __name__ == "__main__":
     cli.add_argument("--target", type=Path, default=ROOT.parent / "FTLPU-CMODEL/config/ftlpu-max.json")
     cli.add_argument("--build", type=Path, default=ROOT / "build-max")
     cli.add_argument("--out", type=Path)
+    cli.add_argument("--compile-only", action="store_true", help="Compile and verify raw-macro issue streams.")
     args = cli.parse_args()
     if min(args.grid) <= 0:
         cli.error("grid extents must be positive")

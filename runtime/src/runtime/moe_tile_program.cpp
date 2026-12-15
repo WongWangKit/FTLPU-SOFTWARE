@@ -30,6 +30,9 @@ RoutingTensorView view(RoutingElement type, unsigned rows, unsigned columns,
     v.planes[p] = {side, slice + p, bank, base};
   return v;
 }
+RoutingTensorView view(RoutingElement type,unsigned rows,unsigned columns,const MoeTilePort &port) {
+  return view(type,rows,columns,port.side,port.slice,port.bank,port.row);
+}
 template <class Instruction>
 rt::QueueCommand macro(Instruction i, IcuMacroSchedule s) {
   std::uint64_t bits;
@@ -67,15 +70,15 @@ struct TileEmitter {
   RoutingTensorView input, scores, packed, expert_output, output;
   std::vector<ExpertWeightSegment> segments;
 
-  explicit TileEmitter(const MoeTileConfig &config)
+  TileEmitter(const MoeTileConfig &config,const MoeTilePorts &ports)
       : T(config.tokens), E(config.experts + config.shared_sigmoid_gate),
         K(config.k),
-        input(view(RoutingElement::BF16, T, kMoeTileWidth, 0, 44)),
-        scores(view(RoutingElement::F32, T, config.experts, 1, 40, 0, 500)),
-        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, 0, 50, 0, 64)),
+        input(view(RoutingElement::BF16, T, kMoeTileWidth, ports.hidden)),
+        scores(view(RoutingElement::F32, T, config.experts, ports.scores)),
+        packed(view(RoutingElement::BF16, kMoeTileRows, kMoeTileWidth, ports.packed)),
         expert_output(view(RoutingElement::BF16,
-                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, 1, 0)),
-        output(view(RoutingElement::BF16, T, kMoeTileWidth, 1, 8)) {
+                           T * (K + config.shared_sigmoid_gate), kMoeTileWidth, ports.expert)),
+        output(view(RoutingElement::BF16, T, kMoeTileWidth, ports.result)) {
     for (unsigned expert = 0; expert < E; ++expert)
       for (unsigned index = 0; index < kMoeTileSegments; ++index) {
         const auto address = 0x200000ull + segments.size() * 0x1000ull;
@@ -518,6 +521,7 @@ BinaryBinding binding(const RoutingTensorView &view, BindingAccess access,
 } // namespace
 
 MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
+  const MoeTilePorts ports;
   const auto total_experts = std::uint64_t(config.experts) + config.shared_sigmoid_gate;
   if (!config.tokens || config.tokens > kMoeTileWidth || !config.experts ||
       !config.k || config.k > config.experts ||
@@ -528,10 +532,10 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &config) {
     throw std::invalid_argument("Triton expert schedule requires normalized VXM TopK and a sigmoid shared expert");
   if (config.retime_gate_reuse && !(config.gate_direct && config.gate_weight_reuse))
     throw std::invalid_argument("Gate reuse retiming requires both Gate direct and weight reuse");
-  TileEmitter emitter(config);
+  TileEmitter emitter(config,ports);
   if (config.normalize_selected_logits) {
     const auto router_input = view(RoutingElement::BF16, config.tokens, kMoeTileWidth,
-                                   1, 50, 0, 300);
+                                   ports.routerHidden);
     emitter.program.bindings = {
         binding(emitter.input, BindingAccess::Input, 0, "moe_hidden"),
         binding(router_input, BindingAccess::Input, 1, "moe_router_hidden"),

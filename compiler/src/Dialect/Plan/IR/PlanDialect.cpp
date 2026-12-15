@@ -10,7 +10,9 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <array>
+#include <cstdlib>
 #include <map>
+#include <tuple>
 
 using namespace mlir;
 
@@ -102,9 +104,17 @@ LogicalResult PlanBufferOp::verify() {
     if (auto writer=(*this)->getAttr("writer_constrained"))
         if (!llvm::isa<UnitAttr>(writer) ||
             (getHemisphere()!="both" && !((getLayout()=="fp16_pair_planar" ||
+              (getLayout()=="fp16_scalar_broadcast_planar" && getBuffer().getType().getElementType().isBF16()) ||
+              (getLayout()=="fp32_scalar_broadcast_planar" && getBuffer().getType().getRank()==2 &&
+               getBuffer().getType().getDimSize(1)==1 && getBuffer().getType().getElementType().isF32()) ||
               (getLayout()=="fp32_quad_planar" && getBuffer().getType().getElementType().isF32())) &&
               (getHemisphere()=="east" || getHemisphere()=="west"))) ||
             (getLayout()!="fp32_quad_planar" && getLayout()!="fp16_hemisphere_pair_planar" &&
+             !(getLayout()=="mxm_accumulator" && getHemisphere()=="both" &&
+               getBuffer().getType().getRank()==2 && getBuffer().getType().getElementType().isF32() &&
+               getBuffer().use_empty()) &&
+             !(getLayout()=="fp32_hemisphere_pair_planar" && getHemisphere()=="both" &&
+               getBuffer().getType().getRank()==2 && getBuffer().getType().getElementType().isF32()) &&
              getLayout()!="fp16_pair_planar" && getLayout()!="fp32_scalar_broadcast_planar" &&
              !(getLayout()=="column_partition_planar" && getHemisphere()=="both" &&
                (getBuffer().getType().getElementType().isBF16() || getBuffer().getType().getElementType().isF16())) &&
@@ -246,16 +256,54 @@ LogicalResult verifySymbolicPlan(ModuleOp module) {
             if (!members.insert(member).second)
                 return region.emitOpError("Kernel operation belongs to multiple regions");
     }
+    // Each edge proves only its own producer bounds. When several buffers
+    // supply one operand, their destination runs must partition that operand.
+    // Check the saved Plan itself, before consulting a Kernel or assigning MEM.
+    struct OperandRuns {
+        int64_t elements;
+        SmallVector<std::pair<int64_t,int64_t>> intervals;
+        PlanHandoffOp first;
+    };
+    std::map<std::tuple<StringRef,int64_t,int64_t>,OperandRuns> operands;
     using Pair=std::array<PlanHandoffOp,2>;
     std::map<std::pair<StringRef,int64_t>,std::map<int64_t,Pair>> sums;
     for (auto edge:module.getOps<PlanHandoffOp>()) {
         auto kind=edge.getView().getAs<StringAttr>("kind");
+        if (kind && kind.getValue()=="element_runs") {
+            const auto index=edge->getAttrOfType<IntegerAttr>("consumer_index");
+            const auto key=std::make_tuple(edge.getConsumer(),index ? index.getInt() : -1,
+                                           edge.getInputAttr().getInt());
+            const auto elements=edge.getView().getAs<IntegerAttr>("elements").getInt();
+            auto &operand=operands[key];
+            if (!operand.first) {
+                operand.first=edge;
+                operand.elements=elements;
+            } else if (operand.elements!=elements) {
+                return edge.emitOpError("producer views disagree on consumer operand size");
+            }
+            auto runs=edge.getView().getAs<DenseI64ArrayAttr>("runs").asArrayRef();
+            for (size_t j=0;j<runs.size();j+=4)
+                operand.intervals.emplace_back(runs[j],runs[j]+runs[j+2]);
+        }
         if (!kind || kind.getValue()!="fp32_page_sum_pair") continue;
         const auto index=edge->getAttrOfType<IntegerAttr>("consumer_index").getInt();
         const auto group=edge.getView().getAs<IntegerAttr>("consumer_pair").getInt();
         auto &port=sums[{edge.getConsumer(),index}][group][edge.getInputAttr().getInt()];
         if (port) return edge.emitOpError("duplicate partial-sum operand for this word pair");
         port=edge;
+    }
+    for (auto &[port,operand]:operands) {
+        llvm::sort(operand.intervals);
+        int64_t next=0;
+        for (const auto &[begin,end]:operand.intervals) {
+            if (begin!=next)
+                return operand.first.emitOpError("gap or overlap in producer views of ")
+                    << std::get<0>(port) << " input " << std::get<2>(port) << " at element " << std::min(begin,next);
+            next=end;
+        }
+        if (next!=operand.elements)
+            return operand.first.emitOpError("incomplete producer views of ")
+                << std::get<0>(port) << " input " << std::get<2>(port) << " from element " << next;
     }
     for (auto &[consumer,groups]:sums) {
         int64_t expected=0;
@@ -289,13 +337,28 @@ LogicalResult verifyResolvedHandoffs(ModuleOp module) {
         if (tile->hasAttr("ftlpu.plan.legacy_port_probe") && ++probes==1) firstProbe=tile;
     });
     if (!edges && !buffers && !probes) return success();
+    if (std::getenv("FTLPU_GRAPH_PROGRESS")) {
+        module.walk([&](PlanBufferOp buffer) {
+            if (buffer.getLayout()=="existing_lowering")
+                llvm::errs()<<"unresolved Plan buffer "<<buffer.getProducer()<<" output "
+                            <<buffer.getOutputAttr().getInt()<<" "<<buffer.getBuffer().getType()<<"\n";
+        });
+        module.walk([&](PlanHandoffOp edge) {
+            if (edge.getKind()!="existing_lowering") return;
+            auto owner=edge.getBuffer().getDefiningOp<PlanBufferOp>();
+            if (owner) llvm::errs()<<"unresolved Plan handoff "<<owner.getProducer()<<" ["<<owner.getLayout()
+                <<"] -> "<<edge.getConsumer()<<" input "<<edge.getInputAttr().getInt()<<"\n";
+        });
+    }
     auto error=module.emitError("Plan still delegates ");
     error << edges << " handoffs, " << buffers << " buffer layouts and "
           << probes << " native tile port interfaces";
-    if (firstEdge) error.attachNote(firstEdge.getLoc()) << "unresolved handoff at "
-        << firstEdge.getConsumer() << " input " << firstEdge.getInputAttr().getInt();
-    if (firstBuffer) error.attachNote(firstBuffer.getLoc()) << "unresolved output layout at "
-        << firstBuffer.getProducer();
+    if (firstEdge) {
+        auto owner=firstEdge.getBuffer().getDefiningOp<PlanBufferOp>();
+        error << "\nfirst unresolved handoff: " << (owner ? owner.getProducer() : StringRef("unknown"))
+              << " -> " << firstEdge.getConsumer() << " input " << firstEdge.getInputAttr().getInt();
+    }
+    if (firstBuffer) error << "\nfirst unresolved output layout: " << firstBuffer.getProducer();
     if (firstProbe) {
         auto name=firstProbe->getAttrOfType<StringAttr>("ftlpu.plan.tile");
         error.attachNote(firstProbe.getLoc()) << "physical allocation was consulted for port geometry in "
@@ -322,10 +385,53 @@ LogicalResult PlanHandoffOp::verify() {
          getPorts().get("contract")!=StringAttr::get(getContext(),"native_channel_order")))
         return emitOpError("logical channel view requires a native channel order contract");
     auto variant=getView().getAs<StringAttr>("kind");
+    if (auto field=getPorts().get("wide_scalar_pack")) {
+        const auto route=dyn_cast<StringAttr>(field);
+        auto owner=getBuffer().getDefiningOp<PlanBufferOp>();
+        const auto contract=getPorts().getAs<StringAttr>("contract");
+        if (!route || (route.getValue()!="writer_local" && route.getValue()!="writer_then_peer" &&
+            route.getValue()!="writer_then_mirror") || !owner || !contract || !contract.getValue().starts_with("gather_") ||
+            getKind()!="copy" || !variant || variant.getValue()!="element_runs" ||
+            (owner.getHemisphere()!="east" && owner.getHemisphere()!="west") ||
+            (owner.getLayout()!="fp16_scalar_broadcast_planar" && owner.getLayout()!="fp32_scalar_broadcast_planar"))
+            return emitOpError("wide scalar pack requires a local scalar writer and an explicit gather");
+    }
     if (auto contract=getPorts().getAs<StringAttr>("contract")) {
+        if ((contract.getValue()=="gather_aligned_word" || contract.getValue()=="gather_broadcast_word") &&
+            (getKind()!="copy" || !variant || variant.getValue()!="element_runs" ||
+             joinedChannelWord(getBuffer().getDefiningOp<PlanBufferOp>(),getView(),"fp32_quad_planar",32)!=contract.getValue()))
+            return emitOpError("word gather conflicts with its saved FP32 producer lanes");
+        if (contract.getValue()=="gather_scalar_columns" || contract.getValue()=="gather_scalar_word_lanes" ||
+            contract.getValue()=="gather_vector_row_words" ||
+            contract.getValue()=="gather_vector_lane_broadcasts" || contract.getValue()=="read_contiguous_vector_rows") {
+            auto owner=getBuffer().getDefiningOp<PlanBufferOp>();
+            if (!owner || !variant || variant.getValue()!="element_runs")
+                return emitOpError("vector row transfer requires saved source lanes");
+            const bool direct=contract.getValue()=="read_contiguous_vector_rows";
+            const bool scalar=contract.getValue()=="gather_scalar_columns" || contract.getValue()=="gather_scalar_word_lanes";
+            const bool fp32=owner.getBuffer().getType().getElementType().isF32();
+            const auto layout=scalar?(fp32?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar"):
+                                     (fp32?"fp32_quad_planar":"fp16_pair_planar");
+            auto available=vectorRowTransfer(owner,getView(),layout,32);
+            const bool staged=available=="read_contiguous_vector_rows" && contract.getValue()=="gather_vector_row_words";
+            if (getKind()!=(direct?"direct_read":"copy") ||
+                (!staged && available!=contract.getValue()) ||
+                (direct && !getPorts().getAs<DenseI64ArrayAttr>("distinct_from_inputs")))
+                return emitOpError("vector row transfer conflicts with its producer or reader ports");
+        }
         auto name=contract.getValue();
         const int64_t port=getInputAttr().getInt();
         auto owner=getBuffer().getDefiningOp<PlanBufferOp>();
+        if (name=="read_fifo_east_words" || name=="read_fifo_west_words" || name=="gather_fifo_capture_words") {
+            const bool direct=name!="gather_fifo_capture_words";
+            if (!owner || port!=0 || !variant || variant.getValue()!="element_runs" ||
+                getKind()!=(direct?"direct_read":"copy") ||
+                !owner.getBuffer().getType().getElementType().isBF16() ||
+                (direct && (owner.getBuffer().getType().getRank()!=2 ||
+                 (owner.getLayout()!="fp16_pair_planar" && owner.getLayout()!="fp16_hemisphere_pair_planar") ||
+                 (owner.getHemisphere()!="both" && owner.getHemisphere()!=(name=="read_fifo_east_words"?"east":"west")))))
+                return emitOpError("FIFO capture requires BF16 source lanes on its selected side, or an explicit gather");
+        }
         if (name=="read_serial_vector_words" || name=="read_mirrored_matrix_words" || name=="read_mxm_weight_columns") {
             auto geometry=getPorts().getAs<DictionaryAttr>("planar_read");
             if (!geometry || getKind()!="direct_read" || !variant || variant.getValue()!="element_runs" ||

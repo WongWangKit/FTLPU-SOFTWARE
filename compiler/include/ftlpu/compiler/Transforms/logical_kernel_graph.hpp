@@ -17,7 +17,7 @@ void compile_logical_kernel_graph(const std::filesystem::path &input,
                                   const std::filesystem::path &output,
                                   const std::filesystem::path &targetConfig,
                                   const std::filesystem::path &inputsDirectory,
-                                  const std::filesystem::path &inputPlan = {}, bool requireResolved = false);
+                                  const std::filesystem::path &inputPlan = {});
 
 // Import semantic regions/views as a single SSA function. No hardware lowering
 // is performed by this entry; the result can be inspected and compiled through
@@ -26,13 +26,13 @@ void import_logical_kernel_graph(const std::filesystem::path &input,
                                 const std::filesystem::path &output);
 void plan_logical_kernel_graph(const std::filesystem::path &input,
                                const std::filesystem::path &output,
-                               const std::filesystem::path &targetConfig, bool requireResolved = false);
+                               const std::filesystem::path &targetConfig);
 mlir::LogicalResult expand_kernel_vector_semantics(mlir::func::FuncOp function);
 mlir::OwningOpRef<mlir::ModuleOp> plan_connected_kernel(
-    mlir::ModuleOp kernel, const std::filesystem::path &planOutput, bool requireResolved = false);
+    mlir::ModuleOp kernel, const std::filesystem::path &planOutput);
 mlir::OwningOpRef<mlir::ModuleOp> allocate_connected_plan(
     mlir::ModuleOp kernel, mlir::ModuleOp plan, const std::filesystem::path &directory,
-    bool returnToPlannerOnConflict, bool requireResolved = false);
+    bool returnToPlannerOnConflict);
 mlir::OwningOpRef<mlir::ModuleOp> schedule_bound_tensor(
     mlir::func::FuncOp tensor, mlir::ModuleOp sourceKernel, mlir::ModuleOp selectedPlan,
     const std::filesystem::path &directory);

@@ -48,6 +48,14 @@ bool tokenWordWriter(const Node &node) const {
       node.outputs.size()>1 && node.outputs.front().dtype=="bf16";
 }
 std::map<Key,std::set<I>> projectionWordReaders;
+// A native BF16 pointwise drain already materializes identical planar words
+// on both sides. Unlike a one-sided norm output it needs no peer fill.
+bool mirroredActivationWord(Key key) const {
+  const auto &node=planner.nodes.at(key.first);
+  return node.residentActivationTileCommands && key.second==0 &&
+      node.outputs[0].dtype=="bf16" && fixedNativeDrain(key) &&
+      fixedDrainLayout(key)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"));
+}
 bool readsProjectionWords(I n, I i) const {
   const auto &node=planner.nodes[n];
   const I word=s.target.memory().bytes_per_word;
@@ -71,7 +79,12 @@ bool readsProjectionWords(I n, I i) const {
     const auto ref=x.refs[col];
     if(ref.node<0 || ref.index!=0) return false;
     const auto &producer=planner.nodes.at(ref.node);
-    if(!tokenWordWriter(producer) || producer.outputs.at(ref.output).shape!=V{word,word}) return false;
+    // A completed FIFO transpose with local tap and peer write has the
+    // same two-sided BF16 word ABI, including an explicitly padded tail.
+    const bool mirroredFifo=producer.gatheredFifo && producer.mirroredJoin &&
+        producer.outputs.at(ref.output).dtype=="bf16";
+    if((!tokenWordWriter(producer) && !mirroredFifo && !mirroredActivationWord({ref.node,ref.output})) ||
+       producer.outputs.at(ref.output).shape!=V{word,word}) return false;
     for(I row=0;row<word;++row) for(I lane=0;lane<word;++lane) {
       const auto r=x.refs[row*x.shape[1]+col+lane];
       if(r.node!=ref.node || r.output!=ref.output || r.index!=row*word+lane) return false;
@@ -211,7 +224,8 @@ llvm::StringRef kTileDrain(Key key) const {
     if (!n.module || n.outputs.size()!=1 ||
         n.inputs.size()<2 || n.outputSlots.empty() || n.inputSlots[0].size()!=1) return {};
     auto drain=llvm::dyn_cast<fc::kernel::VectorAluOp>(n.outputSlots[0].op);
-    if (n.outputs[0].dtype!="f32") {
+    if (n.outputs[0].dtype!="f32" && !(drain && drain.getKind()=="head_matmul" &&
+        n.outputs[0].dtype=="bf16" && n.inputs.size()==2)) {
       if (!drain || n.outputs[0].dtype!="bf16") return {};
       auto sum=drain.getLhs().getDefiningOp<fc::kernel::VectorAluOp>();
       if (!isNativeMatmulCast(sum,drain)) return {};
@@ -240,7 +254,7 @@ llvm::StringRef kTileDrain(Key key) const {
       const auto &rhs=n.inputs[1];
       const auto first=rhs.refs.front();
       if (first.index || planner.nodes[first.node].outputs[first.output].shape!=rhs.shape ||
-          !rhs.refs.isWholeProducer(first,rhs.size())) return {};
+          (!rhs.refs.isWholeProducer(first,rhs.size()) && !serialMxmColumns(rhs,k))) return {};
     }
     if (n.inputs.size()==2 && n.outputSlots[0].op==op.getOperation())
       return flipped?"token_partition_east_first_planar":"token_partition_planar";
@@ -331,11 +345,28 @@ void indexPackedUpdate(I n) {
     return I((row<source.shape[0]/2)!=(layout=="token_partition_east_first_planar"));
   };
   if (auto sides=fc::plan::packedUpdateDrainSides(x.shape[0],x.shape[1],32,scale,
-      [&](I port,I at,bool scalar){return wordOwner(node.inputs[port],at,scalar);}))
+      [&](I port,I at,bool scalar){return wordOwner(node.inputs[port],at,scalar);})) {
+    if (out.dtype=="bf16" && planner.policies.get("ftlpu.vxm_rne_boundaries"))
+      for (auto &side:*sides) side=1-side;
     packedResultSides.emplace(n,std::move(*sides));
+  }
+}
+
+bool retainsMxmAccumulator(Key key) const {
+  const auto &n=planner.nodes.at(key.first);
+  if (key.second!=0 || n.outputSlots.empty() || !n.outputSlots[0].op) return false;
+  auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(n.outputSlots[0].op);
+  if (!task) return false;
+  auto cfg=task.getConfig();
+  auto reduction=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+  return reduction && field(reduction,"first_k")+field(cfg,"k")<field(reduction,"total_k");
 }
 
 std::pair<std::string,std::string> fixedDrainLayout(Key key) const {
+  const auto &producer=planner.nodes.at(key.first);
+  if (producer.planarBf16Product)
+    return {producer.outputs.at(key.second).dtype=="f32"?"fp32_quad_planar":"fp16_pair_planar","east"};
+  if (retainsMxmAccumulator(key)) return {"mxm_accumulator","both"};
   if (packedResultSides.count(key.first)) return {"token_partition_planar","both"};
   if (shortPairedProduct(planner.nodes[key.first])) return {"token_partition_planar","both"};
   if (auto layout=kTileDrain(key); !layout.empty()) return {layout.str(),"both"};
@@ -363,7 +394,9 @@ bool packedPointwiseDrain(const Node &n,I index) const {
 // They retain that ABI even when the allocator reuses dead State rows. Wide
 // linear projections and streaming RMSNorm also have native fixed drains.
 bool fixedNativeDrain(Key key) const {
+  if (retainsMxmAccumulator(key)) return true;
   const auto &n=planner.nodes.at(key.first);
+  if (n.planarBf16Product) return true;
   const I index=key.second;
   if (!n.module || index>=I(n.out.size()) || !n.out[index] ||
       index>=I(n.outputSlots.size()) || !n.outputSlots[index].op) return false;
@@ -376,6 +409,18 @@ bool fixedNativeDrain(Key key) const {
   if (llvm::isa<fc::kernel::DepthwiseConv1DOp,fc::tensor::DepthwiseConv1DTaskOp>(op))
     return layout=="fp16_pair_planar" && (side=="east" || side=="west");
   if (packedResultSides.count(key.first) || shortPairedProduct(n) || mirroredProductDrain(n) || writesPartitionedMatrix(key) || !kTileDrain(key).empty()) return true;
+  // A serial vector tile owns its local scalar drain, including a row
+  // reduction whose FP32 result is consumed in pieces by other regions.
+  if (auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(op);
+      alu && n.parallel<0 && n.pointwiseGroup<0 && (side=="west" || side=="east") &&
+      !n.function->hasAttr("ftlpu.vector_token_partition") &&
+      !n.function->hasAttr("ftlpu.vector_native_partition_outputs")) {
+    if (layout=="fp16_scalar_broadcast_planar" && n.outputs[index].dtype=="bf16" &&
+        wordPlaneCount(n.out[index])==2) return true;
+    if (alu.getReduce() && layout=="fp32_scalar_broadcast_planar" && n.outputs[index].dtype=="f32" &&
+        n.outputs[index].shape.size()==2 && n.outputs[index].shape[1]==1 &&
+        wordPlaneCount(n.out[index])==4) return true;
+  }
   if (side!="both") return false;
   if (llvm::isa<fc::kernel::AttentionCoreOp>(op)) {
     auto role=n.out[index].getAs<mlir::StringAttr>("dense_attention_role");
@@ -387,10 +432,21 @@ bool fixedNativeDrain(Key key) const {
     return true;
   if (llvm::isa<fc::kernel::ScaledMatvecOp>(op)) return layout=="fp32_quad_planar";
   if (auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(op)) {
+    if (s.target.throughput().native_vxm_activations && alu.getKind()=="silu" &&
+        alu.getLhs().getType().getElementType().isBF16() && alu.getResult().getType().getElementType().isF32() &&
+        layout=="fp32_quad_planar" && wordPlaneCount(n.out[index])==4) return true;
     // Two-plane pointwise results have no archive layout. The grouped and
     // token-partitioned kernels below have a different result-port contract.
     const auto halves=n.function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_token_halves");
     const auto kind=alu.getKind();
+    if (kind=="head_cross_product" && layout=="token_partition_planar" &&
+        wordPlaneCount(n.out[index])==4 && alu.getResult().getType().getElementType().isF32()) {
+      // The paired scale/product streams one half of the heads to each
+      // hemisphere. This same drain feeds the public State and any K/V views.
+      auto scale=alu.getLhs().getDefiningOp<fc::kernel::VectorAluOp>();
+      if (scale && scale.getKind()=="head_last_row_scale_transpose" &&
+          scale.getResult().hasOneUse()) return true;
+    }
     if ((kind=="unit_lower_solve" || kind=="unit_lower_solve_blocked" || kind=="unit_lower_inverse" ||
          kind=="head_scale" || (kind=="head_matmul" && alu.getLhs().getType().getElementType().isF32())) &&
         (layout=="token_partition_planar" || layout=="token_partition_east_first_planar")) return true;
@@ -436,15 +492,22 @@ bool fixedNativeDrain(Key key) const {
            n.outputs.at(index).dtype=="bf16" &&
            (kind=="add" || kind=="multiply" || kind=="bypass");
   }
-  if (auto projection=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(op))
+  if (auto projection=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(op)) {
+    // A W8 page exports its FP32 partial before either a cast or a
+    // cross-page sum. The same four byte planes also serve public outputs.
+    if (projection.getKind()=="linear" && projection.getResult().getType().getElementType().isF32() &&
+        layout=="fp32_hemisphere_pair_planar" && wordPlaneCount(n.out[index])==4)
+      return true;
     return projection.getKind()=="linear" && layout=="fp16_hemisphere_pair_planar" &&
            n.outputs.at(index).shape.size()==2 &&
-           (n.outputs.at(index).shape[1]>2*s.target.memory().bytes_per_word ||
+           (projection.getConfig().contains("acc_reduction") ||
+            n.outputs.at(index).shape[1]>2*s.target.memory().bytes_per_word ||
             // A terminal page with exactly one output word on each side
             // keeps its native drain through the public concatenation.
             (n.outputs[index].shape[1]==2*s.target.memory().bytes_per_word &&
              !tileReaders.count(key) && publicTileSources.count(key)) ||
             llvm::isa<mlir::Float8E4M3FNType>(projection.getWeight().getType().getElementType()));
+  }
   if (llvm::isa<fc::tensor::L2NormTaskOp,fc::kernel::L2NormOp>(op))
     return !n.localNormalizationRows && !consumersByValue.count(key) && layout=="fp16_pair_planar" &&
            n.outputs[index].dtype=="bf16" && wordPlaneCount(n.out[index])==2;
@@ -473,6 +536,35 @@ bool needsMirroredAssembly(const Node &n) const {
   if (n.module || !n.mirroredJoin || n.inputs.size()!=1 || n.outputs.size()!=1) return false;
   const auto &v=n.inputs.front();
   const I lanes=s.target.memory().bytes_per_word;
+  // A striped projection owns each whole channel word on one hemisphere.
+  // Native activations and decomposed pointwise chains both need a copy
+  // when a striped projection feeds their mirrored BF16 operand.
+  if (v.dtype=="bf16" &&
+      v.shape.size()==2 && v.shape[1]>0 && v.shape[1]<=lanes && !v.refs.empty() &&
+      !n.outputs[0].refs.empty() && !v.external()) {
+    const auto uses=tileReaders.find({n.outputs[0].refs.front().node,0});
+    if (uses!=tileReaders.end() && llvm::any_of(uses->second,[&](auto use) {
+          auto &reader=planner.nodes.at(use.first);
+          if (!reader.module) return false;
+          if (reader.function->hasAttr("ftlpu.tight_serial_schedule") &&
+              reader.function->hasAttr("ftlpu.vector_bf16_spill") &&
+              use.second<I(reader.in.size()) && reader.in[use.second] &&
+              text(reader.in[use.second],"kind")=="fp16_pair_planar" &&
+              text(reader.in[use.second],"hemisphere")=="both") return true;
+          if (!s.target.throughput().native_vxm_activations) return false;
+          if (reader.function->hasAttr("ftlpu.resident_narrow_product")) return true;
+          // A word-aligned gate bypasses FIFO realignment. Like the product's
+          // up operand, both native SiLU heads need the striped word.
+          auto ops=reader.function.getOps<fc::kernel::VectorAluOp>();
+          return llvm::hasSingleElement(ops) && (*ops.begin()).getKind()=="silu" &&
+              (*ops.begin()).getResult().getType().getElementType().isF32();
+        }) && llvm::all_of(v.refs.producers(),[&](Key producer) {
+          if(producer.first<0)return false;
+          const auto &source=planner.nodes.at(producer.first);
+          return source.module && source.out.at(producer.second) &&
+              text(source.out[producer.second],"kind")=="fp16_hemisphere_pair_planar";
+        })) return true;
+  }
   // Both MXMs consume one matrix assembled from these producer regions.
   // No single producer address describes rows selected from several buffers.
   if (n.pairedMatrixRows && v.dtype=="bf16" && v.shape.size()==2 &&
@@ -541,6 +633,45 @@ llvm::StringRef serialMatrixJoin(const Node &node) const {
   // A column tile of a mirrored row matrix can keep its parent's storage.
   // A returned tile or a reader without strided READ3D needs its own words.
   const auto &input=node.inputs.front();
+  // A single-sided materialized matrix may be consumed as two transposed
+  // tiles (e.g. a padded probability tile feeding PV). A row offset cannot
+  // express this lane permutation. Select the mirrored assembly in Plan.
+  const I tile=s.target.throughput().mxm_rows;
+  // A time-major [K,2*M] producer supplies two [M,K] MXM operands.
+  // Verify the full lane permutation, including every K tile. A plain
+  // strided row view cannot express the transpose across the word lanes.
+  if (node.matmulLhsJoin && node.pairedMatrixRows && tile==s.target.memory().bytes_per_word &&
+      input.shape.size()==2 && input.shape[0]==2*tile && input.shape[1]>tile &&
+      input.shape[1]%tile==0 && input.refs.producers().size()==1 && I(input.refs.size())==input.size()) {
+    const auto first=input.refs.front();
+    const I keys=input.shape[1];
+    if (planner.nodes.at(first.node).outputs.at(first.output).shape==V{keys,2*tile} &&
+        it!=tileReaders.end() && !it->second.empty() &&
+        llvm::all_of(it->second,[&](Key port){return port.second==0 &&
+            planner.nodes[port.first].function->hasAttr("ftlpu.tight_serial_schedule");})) {
+      bool transpose=true;
+      for(I row=0;row<2*tile && transpose;++row)
+        for(I t=0;t<keys && transpose;++t)
+          transpose=input.refs[row*keys+t].index==t*2*tile+row;
+      if(transpose)return "gather_compact_mirrored_region";
+    }
+  }
+  if (node.matmulLhsJoin && node.pairedMatrixRows && tile==s.target.memory().bytes_per_word &&
+      input.shape==V{2*tile,tile} && input.refs.producers().size()==1) {
+    const auto origin=input.refs.front();
+    const auto &source=planner.nodes.at(origin.node);
+    if (materializesRegion(source) && source.outputs.at(origin.output).shape==input.shape) {
+      bool transposed=true;
+      for (I side=0;side<2 && transposed;++side) {
+        const I base=input.refs[side*tile*tile].index;
+        transposed=base==0 || base==tile*tile;
+        for (I row=0;row<tile && transposed;++row)
+          for (I lane=0;lane<tile && transposed;++lane)
+            transposed=input.refs[(side*tile+row)*tile+lane].index==base+lane*tile+row;
+      }
+      if (transposed) return "gather_compact_mirrored_region";
+    }
+  }
   if (node.pairedMatrixRows && !node.matmulLhsJoin && input.refs.producers().size()==1 &&
       input.shape.size()==2 && input.shape[0]==2*s.target.throughput().mxm_rows &&
       input.shape[1]%s.target.memory().bytes_per_word==0) {
@@ -601,6 +732,11 @@ JoinHomes plannedJoinHomes() const {
   size_t singleSideCount=0;
   for (I ni=0;ni<I(planner.nodes.size());++ni) {
     const auto &n=planner.nodes[ni];
+    if (n.gatheredFifo) {
+      for (I out=0;out<I(n.outputs.size());++out)
+        homes.emplace(Key{ni,out},std::make_pair("fp16_pair_planar",n.mirroredJoin?"both":"east"));
+      continue;
+    }
     if (plannedMirroredMatrix(n)) {
       homes.emplace(Key{ni,0},std::make_pair("fp16_pair_planar","both"));
       continue;
@@ -626,7 +762,8 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
   if (key.second || node.module || node.videoGather || node.inputs.empty()) return {};
   const auto &value=node.inputs.front();
   const I word=s.target.memory().bytes_per_word;
-  if (!value.external() || value.shape.size()!=2 || value.shape[1]%word) return {};
+  if (!value.external() || value.shape.size()!=2 ||
+      (value.shape[1]%word && !(value.shape[1]<word && node.mirroredJoin))) return {};
   // An immutable mirrored FP32 table has one four-plane word per group.
   // A one-row table can select a single-side capacity fallback.
   const bool fp32Table=value.dtype=="f32" && (value.shape[0]>1 || node.mirroredJoin) && !node.partitionQueryIngress &&
@@ -641,8 +778,9 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
       if (owners.size()>1 && llvm::is_contained(owners,key)) { retained=true; break; }
     }
   const auto shape=fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
-      node.mirroredJoin?"both":node.headIngressArgument>=0 && !node.headIngressWest?"east":"west",1,value.size()/word} :
-      fc::plan::planBf16Ingress(value.shape[0],value.shape[1],word,s.target.memory().sram_depth_rows,
+      node.mirroredJoin?"both":node.headIngressArgument>=0 && !node.headIngressWest?"east":"west",
+      1,value.shape[0]*((value.shape[1]+word-1)/word)} :
+      fc::plan::planBf16Ingress(value.shape[0],std::max<I>(word,value.shape[1]),word,s.target.memory().sram_depth_rows,
       node.mirroredJoin,node.headIngressArgument>=0 && !node.headIngressWest,node.partitionQueryIngress,retained);
   mlir::Builder b(&s.context);
   return b.getDictionaryAttr({b.getNamedAttr("layout",b.getStringAttr(shape.layout)),
@@ -660,6 +798,124 @@ bool rotaryResult(Key key) const {
 // roles determine the addressing rule independently of any concrete MEM home.
 std::map<Key,std::vector<Key>> tileReaders;
 std::set<Key> publicTileSources;
+// A public row scale can partition the channel tiles among independent
+// depth-two chains. The second pass rotates the partition onto row stripes.
+struct PackedChains {
+  I count;
+  Key scalar;
+  std::map<Key,I> columns;
+};
+std::map<I,PackedChains> packedChains;
+std::map<Key,I> packedChainUsers;
+void indexPackedChains(I n) {
+  const auto &node=planner.nodes[n];
+  const auto &x=node.inputs[0],&y=node.inputs[1];
+  const I w=s.target.memory().bytes_per_word, rows=x.shape[0];
+  const auto stream=planner.policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
+  if(!stream || !stream.getValue() || !planner.policies.get("ftlpu.vxm_rne_boundaries") ||
+     w!=32 || node.outputs[0].dtype!="bf16" || y.shape!=V{rows,1} ||
+     tileReaders.count({n,0}) || !publicTileSources.count({n,0}) ||
+     y.refs.producers().size()!=1 || x.refs.producers().size()<2)return;
+  const auto scalar=y.refs.front();
+  const Key coeff{scalar.node,scalar.output};
+  const auto &writer=planner.nodes.at(scalar.node);
+  if(!writer.module || !writer.function->hasAttr("ftlpu.vector_scalar_layout") ||
+     writer.outputs.size()!=1 || writer.outputs[0].shape!=y.shape ||
+     tileReaders.at(coeff).size()!=1 || publicTileSources.count(coeff))return;
+  auto func=writer.function;
+  auto ops=func.getOps<fc::kernel::VectorAluOp>();
+  if(!llvm::hasSingleElement(ops))return;
+  auto broadcast=*ops.begin();
+  if(broadcast.getReduce() || !broadcast.getUseImmediate() ||
+     broadcast.getKind()!="multiply" || broadcast.getImmediate().convertToFloat()!=1.f)return;
+  for(I i=0;i<rows;++i)if(y.refs[i].index!=i)return;
+  const I blocks=x.shape[1]/w;
+  for(I lanes:{4,2}) {
+    if(blocks%lanes || rows%(2*lanes) || rows/2/lanes<4 ||
+       rows/2*blocks/lanes>1023 || s.target.memory().slices_per_hemisphere<12*lanes)continue;
+    PackedChains spec{lanes,coeff,{}};
+    bool valid=true;
+    for(I b=0;b<blocks && valid;++b)for(I r=0;r<rows;++r) {
+      auto ref=x.refs[r*x.shape[1]+w*b];
+      Key key{ref.node,ref.output};
+      const I lane=b/(blocks/lanes);
+      auto it=spec.columns.emplace(key,lane).first;
+      if(it->second!=lane || tileReaders.at(key).size()!=1 || publicTileSources.count(key) ||
+         planner.nodes.at(ref.node).outputs[ref.output].shape!=V{rows,w}) {valid=false;break;}
+    }
+    if(!valid || spec.columns.size()!=size_t(blocks))continue;
+    for(auto [key,lane]:spec.columns)packedChainUsers[key]=n;
+    packedChainUsers[coeff]=n;
+    packedChains.emplace(n,std::move(spec));
+    break;
+  }
+}
+
+std::map<I,fc::plan::PairedWindow> pairedWindows;
+std::map<I,I> windowOwner;
+std::map<I,I> windowAuxiliary;
+std::map<Key,I> scoreStripe;
+std::map<I,std::vector<mlir::DictionaryAttr>> windowHomes;
+
+void indexPairedWindows() {
+  auto each=planner.policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
+  if(!each || !each.getValue() || !planner.policies.get("ftlpu.vxm_rne_boundaries") ||
+     s.target.memory().slices_per_hemisphere<48 || s.target.throughput().vxm_alus!=16)return;
+  for(I n=0;n<I(planner.nodes.size());++n) {
+    auto match=fc::plan::analyzePairedWindow(planner.nodes,tileReaders,publicTileSources,n,
+                                          s.target.memory().bytes_per_word);
+    if(!match)continue;
+    auto &p=*match;
+    bool native=true;
+    for(auto key:p.scores) {
+      auto [layout,side]=fixedDrainLayout(key);
+      native &= key.second==0 && layout=="token_partition_planar" && side=="both";
+    }
+    for(auto [user,port]:tileReaders.at({p.transpose,0})) {
+      auto &reader=planner.nodes[user];
+      if(reader.inputSlots.size()!=2 || reader.inputSlots[1].size()!=1) {native=false;break;}
+      auto op=llvm::dyn_cast<fc::kernel::VectorAluOp>(reader.inputSlots[1][0].op);
+      if(!op || op.getKind()!="head_matmul")native=false;
+    }
+    if(!native)continue;
+    for(auto [i,key]:llvm::enumerate(p.scores))scoreStripe[key]=I(i);
+    for(I i:{p.scale,p.maximum,p.shifted,p.sum,p.cast}) {
+      auto &v=planner.nodes[i];
+      // MXM deposits column zero on west. Each VXM pass crosses the centre.
+      v.pairedColumnReader^=1;
+      v.function->setAttr("ftlpu.paired_column_reader",s.b.getI64IntegerAttr(v.pairedColumnReader));
+      windowOwner[i]=n;
+    }
+    planner.nodes[p.cast].replicateColumns=false;
+    windowOwner[p.peak]=windowOwner[p.transpose]=n;
+    for(I parent:{p.peak,p.sum})
+      if(auto users=tileReaders.find({parent,0});users!=tileReaders.end())
+        for(auto [reader,port]:users->second)
+          if(!windowOwner.count(reader))windowAuxiliary[reader]=n;
+    pairedWindows.emplace(n,std::move(p));
+  }
+}
+
+mlir::DictionaryAttr windowPort(I node) {
+  if(!windowOwner.count(node))return {};
+  const auto &p=pairedWindows.at(windowOwner.at(node));
+  mlir::NamedAttrList attrs;
+  // A lookahead score group can run while the previous context still
+  // drains FP32 on the upper SRs. Keep the upper VXM input ports free.
+  const bool lookahead=node==p.scale && p.scores.size()==4 && p.scores.back().first+1<node;
+  const I lanes=node==p.shifted || lookahead ? 2 :
+      node==p.scale || node==p.cast ? I(p.scores.size()) : 1;
+  if(node==p.maximum)attrs.set("max_inputs_per_issue",s.b.getI64IntegerAttr(2));
+  attrs.set("stripes",s.b.getI64IntegerAttr(p.scores.size()));
+  attrs.set("chains",s.b.getI64IntegerAttr(lanes));
+  attrs.set("stripe_rows",s.b.getI64IntegerAttr(s.target.memory().bytes_per_word));
+  attrs.set("role",s.b.getStringAttr(node==p.transpose?"local_transpose":
+    node==p.peak?"broadcast_tap":node==p.shifted?"staggered_exp":
+    node==p.scale?"direct_score_scale":node==p.cast?"local_rne":
+    node==p.maximum?"pair_max_feedback":"ordered_reduction"));
+  return attrs.getDictionary(&s.context);
+}
+
 void indexTileReaders() {
   for (I n=0;n<I(planner.nodes.size());++n) indexPackedUpdate(n);
   for (I n=0;n<I(planner.nodes.size());++n)
@@ -667,6 +923,8 @@ void indexTileReaders() {
       for (auto src:operand.refs.producers()) tileReaders[src].emplace_back(n,I(i));
   for (I i:externalOutputs)
     for (auto src:finals[i].refs.producers()) publicTileSources.insert(src);
+  for(auto &[n,sides]:packedResultSides)indexPackedChains(n);
+  indexPairedWindows();
 }
 
 llvm::StringRef mirroredIdentityContract(const Node &node) const {
@@ -690,11 +948,86 @@ llvm::StringRef mirroredIdentityContract(const Node &node) const {
   return "read_mirrored_region_view";
 }
 
+// A matrix assembled from complete transposed tiles can use one FIFO train.
+// Check every logical element before asking for independent MEM queues.
+// A mirrored join may omit its unused half only if every reader is the
+// local IW port of a paired contraction, with identical row ownership.
+bool pairedFifoRows(const Node &node) const {
+  const I w=ftlpu::sxm_fifo::width;
+  if(!node.pairedMatrixRows || node.matmulLhsJoin || node.outputs.size()!=1 ||
+     node.outputs[0].refs.empty() || pairedWindows.empty())return false;
+  const auto &shape=node.outputs[0].shape;
+  const Key self{node.outputs[0].refs.front().node,0};
+  auto uses=tileReaders.find(self);
+  if(shape.size()!=2 || shape[0]!=2*w || shape[1]<=w || shape[1]%w ||
+     uses==tileReaders.end() || uses->second.empty() || publicTileSources.count(self))return false;
+  const I depth=shape[1];
+  for(auto [reader,operand]:uses->second) {
+    const auto &op=planner.nodes.at(reader);
+    if(operand!=1 || op.inputs.size()!=2 || op.inputs[0].refs.empty() ||
+       op.inputs[0].shape!=shape || op.inputs[1].shape!=V{2*depth,w} ||
+       op.inputs[1].dtype!="bf16" || kTileDrain({reader,0}).empty())return false;
+    auto lhs=op.inputs[0].refs.front().node;
+    auto owner=windowOwner.find(lhs);
+    if(owner==windowOwner.end() || pairedWindows.at(owner->second).transpose!=lhs)return false;
+    const auto &rhs=op.inputs[1];
+    if(!serialMxmColumns(rhs,depth))return false;
+    for(I i=0;i<rhs.size();++i) {
+      auto ref=rhs.refs[i];
+      if(ref.node!=self.first || ref.output!=0 ||
+         ref.index!=(i/(depth*w)*w+i%w)*depth+i/w%depth)return false;
+    }
+  }
+  return true;
+}
+
+bool mirroredFifoTiles(const Tensor &v) const {
+  const auto wide=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
+  const auto resident=planner.policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
+  const I w=ftlpu::sxm_fifo::width;
+  if(!wide || !wide.getValue() || !resident || !resident.getValue() ||
+     s.target.memory().bytes_per_word!=w || w!=32 || v.dtype!="bf16" ||
+     v.shape.size()!=2 || v.shape[1]%w || v.shape[0]%w || v.size()<=w*w ||
+     I(v.refs.size())!=v.size() || v.refs.producers().size()<2)return false;
+  for(I row=0;row<v.shape[0];row+=w)for(I col=0;col<v.shape[1];col+=w) {
+    const I base=row*v.shape[1]+col;
+    const auto a=v.refs[base];
+    if(a.node<0 || a.index<0 || a.index%w)return false;
+    const auto &source=planner.nodes.at(a.node);
+    const auto &x=source.outputs.at(a.output);
+    if(!source.mirroredJoin || !needsMirroredAssembly(source) ||
+       x.shape.size()!=2 || x.dtype!="bf16" || x.shape[1]<=0 || x.shape[1]%w ||
+       x.shape[0]%w || a.index/x.shape[1]+w>x.shape[0])return false;
+    for(I i=0;i<w*w;++i) {
+      const auto ref=v.refs[base+(i/w)*v.shape[1]+i%w];
+      if(ref.node!=a.node || ref.output!=a.output ||
+         ref.index!=a.index+(i%w)*x.shape[1]+i/w)return false;
+    }
+  }
+  return true;
+}
+
 llvm::StringRef graphNativeReadPort(const Node &node, I input) const {
   if (node.module) return {};
+  if (node.gatheredFifo && input==1) return "read_fifo_padding_row";
+  if (node.planarBf16Product) {
+    const auto &v=node.inputs.at(input);
+    const I width=s.target.memory().bytes_per_word;
+    if (v.shape.size()==2 && v.shape[1]==width && v.dtype=="bf16" && !v.refs.empty() &&
+        llvm::all_of(v.refs.producers(),[&](Key src) {
+          return src.first>=0 && planner.nodes.at(src.first).gatheredFifo &&
+                 planner.nodes.at(src.first).outputs.at(src.second).shape[1]==width;
+        }) && fc::plan::selectsCompleteProducerWords(v.refs,width))
+      return "read_mxm_fifo_words";
+    return "gather_mxm_operand_words";
+  }
   if (auto contract=serialMatrixJoin(node); !contract.empty()) return contract;
   if (auto contract=mirroredIdentityContract(node); !contract.empty()) return contract;
-  if (needsMirroredAssembly(node)) return "gather_mirrored_word_matrix";
+  if (needsMirroredAssembly(node)) {
+    if(mirroredFifoTiles(node.inputs[0]))
+      return pairedFifoRows(node)?"gather_paired_fifo_rows":"gather_mirrored_fifo_tiles";
+    return "gather_mirrored_word_matrix";
+  }
   if (materializesRegion(node)) return "gather_logical_region";
   // The rotary kernel reads each complete BF16 word from the producer at its
   // saved relative offset. Its second port reads the shared coefficient table.
@@ -811,7 +1144,10 @@ std::optional<ReadPlan> partitionedMxmColumns(const Tensor &matrix,Ref first,I k
   return fc::plan::partitionedWeightColumns(matrix.refs,k,32,producer.shape[0],producer.shape[1],words);
 }
 std::optional<ReadPlan> serialMxmColumns(const Tensor &rhs,I k) const {
-  if (rhs.shape!=V{2*k,32} || k<=32 || k%32 || rhs.refs.producers().size()!=1) return {};
+  if (rhs.refs.producers().size()!=1) return {};
+  if (k==32 && (rhs.shape==V{64,32} || rhs.shape==V{64,64}))
+    return serialWordView(planner.columnWords32(rhs),32);
+  if (rhs.shape!=V{2*k,32} || k<=32 || k%32) return {};
   V indices;
   indices.reserve(rhs.size());
   for(I h=0;h<2;++h) for(I c=0;c<32;++c) for(I row=0;row<k;++row)
@@ -827,11 +1163,16 @@ std::optional<ReadPlan> serialMxmColumns(const Tensor &rhs,I k) const {
   return columns;
 }
 mlir::DictionaryAttr serialVectorQueueContract(const Node &node,I operand,llvm::StringRef contract) const {
-  if (!tightFitMemory || contract!="read_serial_vector_words") return {};
+  if (contract!="read_serial_vector_words") return {};
   mlir::Builder b(&s.context);
   V peers;
   for (I i=0;i<I(node.inputs.size());++i)
     if (separatePlanarPorts(node,operand,i)) peers.push_back(i);
+  // The reader cannot move an immutable external operand after ingress.
+  // Reserve its queue when placing the producer, even if the graph fits
+  // without a tight-memory retry. Disjoint rows do not add a read port.
+  if (!tightFitMemory && !llvm::any_of(peers,[&](I i){return node.inputs[i].external();}))
+    return {};
   return b.getDictionaryAttr({
     b.getNamedAttr("distinct_from_inputs",b.getDenseI64ArrayAttr(peers)),
     b.getNamedAttr("exclude_chain_temporaries",b.getUnitAttr())});
@@ -852,9 +1193,47 @@ mlir::DictionaryAttr serialReadGeometry(const Node &node,I i,llvm::StringRef con
   mlir::Builder b(&s.context);
   return fc::analysis::encodePlanarRead(b,*view);
 }
-llvm::StringRef tilePortContract(I n,I i) const {
+// A capture uses one SXM for the whole rectangle. Each beat reads a
+// contiguous word from one producer, with all non-mirrored words on the
+// same side. Resolve the side from logical ownership before MEM placement.
+int fifoReadSide(const Tensor &value) const {
+  const I word=s.target.memory().bytes_per_word;
+  if (value.shape.size()!=2 || value.dtype!="bf16" || value.refs.empty()) return -1;
+  const I cols=value.shape[1];
+  int side=-1;
+  for (I row=0;row<value.shape[0];++row) {
+    const auto first=value.refs[row*cols];
+    if (first.node<0) return -1;
+    const Key source{first.node,first.output};
+    const auto &writer=planner.nodes.at(first.node);
+    const auto &shape=writer.outputs.at(first.output).shape;
+    if (shape.size()!=2) return -1;
+    std::pair<std::string,std::string> home;
+    if (writer.pairedPageSum) home={"fp16_hemisphere_pair_planar","both"};
+    else if (writer.gatheredFifo) home={"fp16_pair_planar",writer.mirroredJoin?"both":"east"};
+    else if (auto ingress=symbolicIngress(source); ingress && field(ingress,"word_groups")==1)
+      home={text(ingress,"layout"),text(ingress,"hemisphere")};
+    else if (fixedNativeDrain(source)) home=fixedDrainLayout(source);
+    else return -1;
+    const bool paired=home.first=="fp16_hemisphere_pair_planar";
+    if ((!paired && home.first!="fp16_pair_planar") ||
+        (home.second!="both" && home.second!="east" && home.second!="west")) return -1;
+    auto capture=fc::plan::fifoWordView(value.refs,row*cols,cols,shape[0],shape[1],word,
+        paired,home.second=="both"?-1:int(home.second=="west"));
+    if (!capture || (side>=0 && capture->side>=0 && capture->side!=side)) return -1;
+    if (capture->side>=0) side=capture->side;
+  }
+  return std::max(0,side);
+}
+std::map<I,int> savedFifoReadSides;
+llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool allowFifoIdentity=true) const {
+  if(i==0 && pairedWindows.count(n))return "read_local_score_stripes";
+  if (i==0 && planner.nodes[n].gatheredFifo) {
+    const auto side=fifoReadSide(planner.nodes[n].inputs[i]);
+    return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
+  }
   if (packedResultSides.count(n)) return "read_local_packed_update";
-  auto selected=specializedTilePort(n,i);
+  auto selected=specializedTilePort(n,i,allowProjectionDirect);
   if (!selected.empty()) return selected;
   const auto &node=planner.nodes[n];
   if (!node.module || !node.function->hasAttr("ftlpu.tight_serial_schedule") || !node.in[i] ||
@@ -869,6 +1248,19 @@ llvm::StringRef tilePortContract(I n,I i) const {
   const bool scalar=wanted=="fp16_scalar_broadcast_planar" || wanted=="fp32_scalar_broadcast_planar";
   const bool packed=wanted=="fp16_pair_planar" || wanted=="fp32_quad_planar";
   if (!packed && !scalar) return {};
+  // A mirrored FIFO capture or a materialized word has already written
+  // both hemispheres. Exact elementwise consumers preserve even a short
+  // final word: no padding lane can flow into a live result lane.
+  const bool gate=node.inputs.size()==1 &&
+      llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op).getKind()=="silu";
+  const bool product=i==1 && node.function->hasAttr("ftlpu.resident_narrow_product");
+  if (allowFifoIdentity && (gate || product) && source.mirroredJoin &&
+      (source.gatheredFifo || needsMirroredAssembly(source)) &&
+      wanted=="fp16_pair_planar" && text(node.in[i],"hemisphere")=="both" &&
+      value.dtype=="bf16" && shape==value.shape && shape[1]>0 &&
+      shape[1]<=s.target.memory().bytes_per_word && r.index==0 &&
+      value.refs.isWholeProducer(r,value.size()))
+    return "read_serial_identity";
   const bool compatible=source.module ? fixedNativeDrain({r.node,r.output}) &&
       fixedDrainLayout({r.node,r.output})==std::make_pair(wanted,std::string("both")) :
       wanted=="fp16_pair_planar" && !serialMatrixJoin(source).empty();
@@ -906,7 +1298,7 @@ mlir::DictionaryAttr scalarTableGeometry(const Node &node,I i) const {
       b.getNamedAttr("head_stride",b.getI64IntegerAttr(v->stride)),
       b.getNamedAttr("row_repeat",b.getI64IntegerAttr(v->repeat))});
 }
-llvm::StringRef specializedTilePort(I n,I i) const {
+llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true) const {
   if (auto role=graphNativeReadPort(planner.nodes[n],i); !role.empty()) return role;
   if (sameStreamingFp32Source(planner.nodes[n],i)) return "gather_simultaneous_fp32_rows";
   if (stateFeedbackPort(n,i)) return "read_updated_state";
@@ -914,8 +1306,89 @@ llvm::StringRef specializedTilePort(I n,I i) const {
   const auto &node=planner.nodes[n];
   const auto &v=node.inputs[i];
   if (v.external() || v.refs.empty() || !node.module || node.inputSlots[i].empty()) return {};
+  if (node.in[i] && v.dtype=="f32" && v.shape.size()==2 &&
+      text(node.in[i],"kind")=="fp32_quad_planar" &&
+      llvm::all_of(node.inputSlots[i],[](const auto &slot) {
+        auto op=llvm::dyn_cast<fc::kernel::VectorAluOp>(slot.op);
+        if (!op || !op.getReduce()) return false;
+        auto axis=op->template getAttrOfType<mlir::IntegerAttr>("reduction_axis");
+        return axis && axis.getInt()==0;
+      })) return "gather_fp32_reduction_rows";
   if (auto rows=packedScalarPort(node,i))
     return rows->singleTable ? "gather_shared_scalar_table" : "gather_scalar_rows";
+  // A scalar VXM port needs one replicated element per MEM word. If
+  // packed channel words cannot provide that replication by address alone.
+  if (v.dtype=="bf16" && node.in[i] && text(node.in[i],"kind")=="fp16_scalar_broadcast_planar" &&
+      llvm::all_of(node.inputSlots[i],[](const auto &slot) { return llvm::isa<fc::kernel::VectorAluOp>(slot.op); })) {
+    const auto sources=v.refs.producers();
+    const I lanes=s.target.memory().bytes_per_word;
+    if (v.shape.size()==2 && lanes>0 && v.shape[1]%lanes==0 &&
+        llvm::all_of(sources,[&](Key key) {
+          const auto &shape=planner.nodes[key.first].outputs[key.second].shape;
+          if (shape.size()!=2 || shape[1]%lanes || !fixedNativeDrain(key)) return false;
+          const auto layout=fixedDrainLayout(key).first;
+          return (sources.size()>1 && layout=="fp16_pair_planar") ||
+                 (layout=="fp16_hemisphere_pair_planar" && shape[1]%(2*lanes)==0);
+        }) && llvm::all_of(llvm::seq<I>(0,v.size()/lanes),[&](I word) {
+          return fc::plan::isAlignedChannelWord(v.refs,word*lanes,lanes);
+        }))
+      return "gather_scalar_vxm_channels";
+  }
+  // A row reduction can read scattered destinations of complete producer
+  // words with its local SXM. Repeated captures keep their distinct output
+  // positions. Partial words and strided lanes need a different contract.
+  const auto widePort=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
+  if (widePort && widePort.getValue() && i<I(node.in.size()) && node.in[i] &&
+      v.shape.size()==2 && node.inputSlots[i].size()==1) {
+    auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op);
+    const auto side=text(node.in[i],"hemisphere");
+    const auto kind=text(node.in[i],"kind");
+    const bool fp32=v.dtype=="f32" && kind=="fp32_scalar_broadcast_planar";
+    const bool bf16=v.dtype=="bf16" && kind=="fp16_scalar_broadcast_planar";
+    const I lanes=s.target.memory().bytes_per_word;
+    if (alu && alu.getReduce() && (side=="east" || side=="west") && (fp32 || bf16) &&
+        lanes==32 && llvm::all_of(v.refs.producers(),[&](Key key) {
+          const auto &source=planner.nodes[key.first].outputs[key.second];
+          if (source.dtype!=v.dtype || source.shape.size()!=2 || source.shape[1]%lanes ||
+              !fixedNativeDrain(key)) return false;
+          const auto [layout,owner]=fixedDrainLayout(key);
+          return owner=="both" && layout==(fp32?"fp32_quad_planar":"fp16_pair_planar");
+        }) && fc::plan::selectsCompleteProducerWords(v.refs,lanes))
+      return "gather_reduction_word_lanes";
+  }
+  // Both MXM activations and VXM channel operands can join scalar tiles
+  // at word boundaries. Preserve every scalar's precision and lane order.
+  if (v.shape.size()==2 && node.in[i]) {
+    const auto portLayout=text(node.in[i],"kind");
+    const bool projection=v.dtype=="bf16" && portLayout=="fp16_pair_planar" &&
+        node.inputSlots[i].size()==1 && llvm::isa<fc::tensor::ProjectionTaskOp>(node.inputSlots[i][0].op);
+    const bool vector=v.dtype=="f32" && portLayout=="fp32_quad_planar" &&
+        llvm::all_of(node.inputSlots[i],[](const auto &slot){return llvm::isa<fc::kernel::VectorAluOp>(slot.op);});
+    if ((projection || vector) && fc::plan::joinsScalarTilesByRow(
+        v.refs,v.shape[1],s.target.memory().bytes_per_word,[&](Ref r)->I {
+          const Key key{r.node,r.output};
+          if (!fixedNativeDrain(key)) return 0;
+          const auto layout=fixedDrainLayout(key).first;
+          if (layout!=(vector?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar")) return 0;
+          return planner.nodes[r.node].outputs[r.output].size();
+        })) return projection?"gather_scalar_projection_rows":"gather_scalar_vector_rows";
+  }
+  // A scalar stored in lane 0 of a packed FP32 word does not become a
+  // channel vector by repeating its MEM address. Preserve its exact source
+  // row in the Plan; the transport supplies all lanes of the VXM operand.
+  if (v.dtype=="f32" && v.shape.size()==2 && v.shape[1]>1 && node.in[i] &&
+      text(node.in[i],"kind")=="fp32_quad_planar" && wordPlaneCount(node.in[i])==4 &&
+      llvm::all_of(node.inputSlots[i],[](const auto &slot) {
+        return llvm::isa<fc::kernel::VectorAluOp>(slot.op);
+      })) {
+    const auto r=v.refs.front();
+    const Key key{r.node,r.output};
+    const auto &shape=planner.nodes[r.node].outputs[r.output].shape;
+    if (shape.size()==2 && shape[1]==1 && fixedNativeDrain(key) &&
+        fixedDrainLayout(key)==std::make_pair(std::string("fp32_quad_planar"),std::string("both")) &&
+        fc::plan::scalarBroadcastRows(v.refs,v.shape[0],v.shape[1],shape[0],1,s.target.memory().bytes_per_word))
+      return "gather_scalar_rows";
+  }
   if (llvm::isa<fc::kernel::GatedDeltaRuleOp,fc::tensor::GatedDeltaRuleTaskOp>(node.inputSlots[i][0].op)) {
     auto src=v.refs.front();
     const Key key{src.node,src.output};
@@ -946,13 +1419,16 @@ llvm::StringRef specializedTilePort(I n,I i) const {
       }
     }
   }
-  if (i==1 && node.inputs[0].shape==V{64,32} && !kTileDrain({n,0}).empty())
-    return "read_mirrored_product_operand";
-  if (i==1 && !kTileDrain({n,0}).empty() && node.function->hasAttr("ftlpu.tight_serial_schedule") &&
-      v.refs.producers().size()==1) {
+  if (i<2 && node.inputs[0].shape==V{64,32} && !kTileDrain({n,0}).empty()) {
+    if (serialMxmColumns(node.inputs[1],32))
+      return i==1 ? "read_mxm_weight_columns" : "read_mirrored_product_operand";
+    if (i==1) return "read_mirrored_product_operand";
+  }
+  if (i==1 && !kTileDrain({n,0}).empty() && v.refs.producers().size()==1) {
     const auto r=v.refs.front();
     const auto &source=planner.nodes[r.node];
-    if (source.mirroredJoin && (source.partitionQueryIngress || source.outputs[r.output].shape==node.inputs[0].shape) &&
+    if ((node.function->hasAttr("ftlpu.tight_serial_schedule") || source.pairedMatrixRows) &&
+        source.mirroredJoin && (source.partitionQueryIngress || source.outputs[r.output].shape==node.inputs[0].shape) &&
         serialMxmColumns(v,node.inputs[0].shape[1])) return "read_mxm_weight_columns";
   }
   if (readsMxmRhsSegments(node,i)) return "read_segmented_mxm_rhs";
@@ -1096,6 +1572,11 @@ llvm::StringRef specializedTilePort(I n,I i) const {
           text(home,"kind")=="fp32_quad_planar" && text(home,"hemisphere")=="both" &&
           !home.get("storage_shape") && !home.get("storage_offset") && wordPlaneCount(home)==4) {
         if (alu.getKind()=="add" && !alu.getUseImmediate() && !alu.getReduce()) return "read_fp32_matrix";
+        // Each lane of a row scan owns its column through the entire scan.
+        // A unary reader on the same complete FP32 rows can read this drain.
+        if (writer.getKind()=="cumsum_rows" && alu.getKind()=="exp" &&
+            alu.getUseImmediate() && !alu.getReduce() && i==0 && wordPlaneCount(wanted)==4)
+          return "read_fp32_matrix";
       }
     }
   }
@@ -1164,8 +1645,16 @@ llvm::StringRef specializedTilePort(I n,I i) const {
       return "gather_single_side_projection_input";
   }
   if (usesStripedProjectionWords(node,i)) return "gather_projection_peer_words";
-  if (readsProjectionWords(n,i)) return "read_projection_words";
+  if (allowProjectionDirect && readsProjectionWords(n,i)) return "read_projection_words";
   if (canRepeatPackedProjectionRow(node,i)) return "read_repeated_projection_row";
+  if (auto projection=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(reader);
+      projection && i==0 && projection.getKind()=="linear" && keys.size()>1 &&
+      v.dtype=="bf16" && v.shape.size()==2 && node.inputSlots[i].size()==1 &&
+      (projection.getWeight().getType().getElementType().isInteger(8) ||
+       llvm::isa<mlir::Float8E4M3FNType>(projection.getWeight().getType().getElementType())) &&
+      projection.getConfig().get("rhs_block_scales") &&
+      text(node.in[i],"hemisphere")=="both")
+    return "gather_projection_activation_words";
   // A multi-source K tile whose producer words cannot drive the dual MXM
   // ports directly must be assembled in the projection activation layout.
   if (i==0 && keys.size()>1 && v.dtype=="bf16" && v.shape.size()==2 &&
@@ -1174,7 +1663,7 @@ llvm::StringRef specializedTilePort(I n,I i) const {
       node.projectionConvGroup<0 && llvm::isa<fc::tensor::ProjectionTaskOp>(reader) &&
       llvm::isa<mlir::Float8E4M3FNType>(llvm::cast<fc::tensor::ProjectionTaskOp>(reader)
           .getWeight().getType().getElementType()) &&
-      llvm::any_of(keys,[&](Key key){return rotaryResult(key);}))
+      llvm::any_of(keys,[&](Key key){return rotaryResult(key) || planner.nodes.at(key.first).gatheredFifo;}))
     return "gather_projection_activation_words";
   if (keys.size()>1 && v.dtype=="bf16") {
     // The norm port consumes one contiguous row. A gate may consume many
@@ -1349,13 +1838,56 @@ llvm::StringRef specializedTilePort(I n,I i) const {
     return "read_fp32_matrix";
   return {};
 }
+llvm::StringRef joinedWordContract(fc::plan::PlanHandoffOp edge,const Node &node,I i) const {
+  const auto wide=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
+  if (!wide || !wide.getValue() || i<0 || i>=I(node.in.size()) || !node.in[i] ||
+      i>=I(node.inputSlots.size()) || node.inputSlots[i].empty() ||
+      !llvm::all_of(node.inputSlots[i],[&](const auto &slot) {
+        return slot.op==node.inputSlots[i].front().op && llvm::isa<fc::kernel::VectorAluOp>(slot.op);
+      })) return {};
+  const auto &v=node.inputs[i];
+  const I lanes=s.target.memory().bytes_per_word;
+  if (lanes!=32 || v.shape.size()!=2 || v.shape[1]%lanes || text(node.in[i],"hemisphere")!="both") return {};
+  auto owner=edge.getBuffer().getDefiningOp<fc::plan::PlanBufferOp>();
+  const auto layout=text(node.in[i],"kind");
+  if (v.size()>lanes) {
+    auto choice=fc::plan::joinedChannelWord(owner,edge.getView(),layout,lanes);
+    if (!choice.empty()) return choice;
+  }
+  auto choice=fc::plan::vectorRowTransfer(owner,edge.getView(),layout,lanes);
+  if (choice=="read_contiguous_vector_rows") {
+    const auto producers=v.refs.producers();
+    if (v.shape[1]!=lanes || producers.size()!=1) return "gather_vector_row_words";
+    for (I j=0;j<i;++j) {
+      if (!separatePlanarPorts(node,i,j) || node.inputs[j].external()) continue;
+      if (llvm::is_contained(node.inputs[j].refs.producers(),producers.front()))
+        return "gather_vector_row_words";
+    }
+  }
+  return choice;
+}
+
+// A scalar drain may exist on only one side. Select the SXM and the
+// destination(s) from symbolic ports, before binding relay rows.
+llvm::StringRef scalarPackRoute(Key source,const Node &reader,I operand,llvm::StringRef contract) const {
+  auto wide=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
+  if (!wide || !wide.getValue() || !contract.starts_with("gather_") ||
+      operand<0 || operand>=I(reader.in.size()) || !reader.in[operand] ||
+      !fixedNativeDrain(source)) return {};
+  const auto [layout,side]=fixedDrainLayout(source);
+  return fc::plan::localScalarPackRoute(layout,side,text(reader.in[operand],"kind"),
+                                        text(reader.in[operand],"hemisphere"));
+}
+std::map<std::pair<Key,Key>,std::string> selectedPackRoutes;
 struct RecurrenceRead { Key source; bool tokenRow; };
 std::map<Key,RecurrenceRead> stateFeedbackReads;
+std::map<Key,std::pair<Key,I>> contiguousRowReads;
 std::map<Key,Key> independentMatrixPorts;
 std::map<Key,std::set<Key>> independentMatrixPeers;
 // Physical owners whose saved views are read through independent MEM ports.
 std::map<Key,std::set<Key>> directReadQueuePeers;
 std::set<Key> explicitGathers;
+std::set<std::pair<Key,Key>> scalarColumnGathers;
 std::map<Key,bool> convWindowReads;
 std::set<Key> pairedProjectionReads;
 
@@ -1363,9 +1895,17 @@ bool canOverlapExternalScale(Node &node,I input) {
   if (input!=0 || !node.module || node.inputSlots.empty() ||
       node.inputSlots[0].size()!=1 || !planner.mxmBufferOverlap ||
       !s.target.supports_mxm_weight_activation_overlap()) return false;
+  // At Kernel -> Plan the scale values may be unbound. The block FP8
+  // projection still uses the same physical parameter route on every K32.
+  if(node.inputs.size()>=2 && node.inputs[1].dtype=="f8E4M3FN" &&
+     node.inputs[0].shape.size()==2 && node.inputs[0].dtype=="bf16" &&
+     node.inputs[0].shape[0]>1 && node.inputs[0].shape[1]>s.target.throughput().mxm_rows)
+    return true;
   auto op=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(node.inputSlots[0][0].op);
   return op && op.getKind()=="linear" && op.getInput()==node.function.getArgument(0) &&
-      op.getConfig().get("rhs_block_scales") && op.getWeight().getType().getElementType().isInteger(8) &&
+      op.getConfig().get("rhs_block_scales") &&
+      (op.getWeight().getType().getElementType().isInteger(8) ||
+       llvm::isa<mlir::Float8E4M3FNType>(op.getWeight().getType().getElementType())) &&
       field(op.getConfig(),"m")>1 && field(op.getConfig(),"k")>s.target.throughput().mxm_rows;
 }
 
@@ -1434,9 +1974,15 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
     externalRegions.emplace(std::move(region),value);
     return value;
   };
+  // The owner and its handoff must agree. A mirrored product port reads
+  // both physical copies, even when its logical row view is affine.
+  const auto usesAffineView=[&](Key port) {
+    return graphNativeReadPort(planner.nodes[port.first],port.second).empty() &&
+        tilePortContract(port.first,port.second)!="read_mirrored_product_operand";
+  };
   std::set<Key> affineSources;
   for (const auto &[port,edge]:planarHandoffs)
-    if (graphNativeReadPort(planner.nodes[port.first],port.second).empty())
+    if (usesAffineView(port))
       affineSources.insert(edge.source);
   const I pairWidth=2*s.target.memory().bytes_per_word;
   std::set<Key> pairedSources;
@@ -1500,7 +2046,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
           use(buffers.at(src),node.name,port,"direct_read","source word is local to the consuming SXM",
               normalizationWordView(b,v,src),ports);
       } else if (auto it=planarHandoffs.find(port);
-                 it!=planarHandoffs.end() && graphNativeReadPort(node,i).empty()) {
+                 it!=planarHandoffs.end() && usesAffineView(port)) {
         llvm::SmallVector<mlir::Attribute> independent;
         for (I other=0;other<I(node.inputs.size());++other)
           if (separatePlanarPorts(node,i,other)) independent.push_back(b.getI64IntegerAttr(other));
@@ -1519,6 +2065,19 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
           if (!contract.empty()) {
             mlir::NamedAttrList ports;
             ports.set("contract",b.getStringAttr(contract));
+            if(contract=="read_local_score_stripes")
+              ports.set("stripe",b.getI64IntegerAttr(scoreStripe.at(src)));
+            if(contract=="read_local_packed_update" && packedChains.count(n)) {
+              const auto &spec=packedChains.at(n);
+              if(i==0)ports.set("column_chain",b.getI64IntegerAttr(spec.columns.at(src)));
+              else ports.set("coefficient_taps",b.getI64IntegerAttr(spec.count));
+            }
+            if(contract=="gather_paired_fifo_rows")
+              ports.set("east_first_rows",b.getI64IntegerAttr(ftlpu::sxm_fifo::width));
+            if(contract=="gather_mirrored_fifo_tiles" || contract=="gather_paired_fifo_rows")
+              ports.set("distinct_destination_queues",b.getBoolAttr(true));
+            if (auto route=scalarPackRoute(src,node,i,contract); !route.empty())
+              ports.set("wide_scalar_pack",b.getStringAttr(route));
             if (contract=="gather_shared_scalar_table") ports.set("scalar_table",scalarTableGeometry(node,i));
             if (auto queues=serialVectorQueueContract(node,i,contract)) ports.set("read_queues",queues);
             if (auto geometry=serialReadGeometry(node,i,contract)) ports.set("planar_read",geometry);
@@ -1545,11 +2104,19 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
               ports.set("distinct_from_inputs",b.getArrayAttr({b.getI64IntegerAttr(1-i)}));
             bool gather=contract.starts_with("gather_");
             use(buffers.at(src),node.name,port,gather?"copy":contract=="stream_transpose_words"?"sr_forward":"direct_read",
+                contract=="read_local_score_stripes" ? "read the native MXM drain on its local hemisphere, one queue pair per chain" :
                 contract=="gather_single_side_projection_input" ? "stage single-sided activation words on the two native MXM read ports" :
                 contract=="read_flash_query_words" ? "read aligned channel words at their producers using queues independent of the other Flash ports" :
                 contract=="read_resident_flash_kv" ? "the preceding Flash tile consumed the same logical K/V view on the same port" :
                 contract=="gather_flash_kv_tile" ? "prepare head-partitioned K/V words in the lane order required by the Flash port" :
                 contract=="gather_projection_peer_words" ? "read each native MXM word locally and copy only its missing peer once per page family" :
+                contract=="gather_scalar_rows" ? "broadcast the selected FP32 scalar to every channel lane of the consumer row" :
+                contract=="gather_scalar_vxm_channels" ? "unpack channel words from the saved producers into the scalar VXM input port" :
+                contract=="gather_reduction_word_lanes" ? "transpose complete mirrored words on the reader side and drain the lanes at the saved scalar offsets" :
+                contract=="gather_scalar_vector_rows" ? "pack complete FP32 reduction rows into the VXM channel-word port" :
+                contract=="gather_scalar_projection_rows" ? "pack complete rows of scalar BF16 tile results into the MXM channel-word port" :
+                contract=="gather_paired_fifo_rows" ? "all paired MXM weight readers consume local rows only, transpose each row tile once on its owning hemisphere" :
+                contract=="gather_mirrored_fifo_tiles" ? "stream complete BF16 transpose tiles across source boundaries using independent MEM read and write queues" :
                 gather?"assemble the saved producer ranges at the consumer port":"read the saved view of the native producer result",
                 view,ports.getDictionary(&s.context));
           } else use(buffers.at(src),node.name,port,"existing_lowering","specialized reader of this logical region",view,empty);
@@ -1575,6 +2142,12 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
     if (allReadPageSumPairs(value) && canWriteStripedProjection(planner.nodes[key.first],key.second))
       value.getDefiningOp()->setAttr("mxm_write_ports",b.getStringAttr("alternate_column_pair_banks"));
     const auto &writer=planner.nodes[key.first];
+    if(auto port=windowPort(key.first))value.getDefiningOp()->setAttr("paired_window",port);
+    if (writer.pairedColumnReader>=0) {
+      value.getDefiningOp()->setAttr("paired_column_reader",b.getI64IntegerAttr(writer.pairedColumnReader));
+      value.getDefiningOp()->setAttr("paired_column_drain",b.getStringAttr(
+          writer.replicateColumns?"copy_missing_peer_columns":"opposite_local_reader"));
+    }
     if ((!writer.normFeaturesInRows && !tokenWordWriter(writer)) || writer.planarNormEpsilon<=0) continue;
     auto owner=value.getDefiningOp<plan::PlanBufferOp>();
     auto reuse=plan::analyzePlanarPeerReuse(owner,s.target.memory().bytes_per_word);
@@ -1596,7 +2169,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
   const auto joins=plannedJoinHomes();
   for (const auto &[key, value] : buffers) {
     auto owner=value.getDefiningOp<plan::PlanBufferOp>();
-    if (plannedMirroredMatrix(planner.nodes[key.first])) {
+    if (planner.nodes[key.first].gatheredFifo || plannedMirroredMatrix(planner.nodes[key.first])) {
       const auto &home=joins.at(key);
       owner->setAttr("layout",b.getStringAttr(home.first));
       owner->setAttr("hemisphere",b.getStringAttr(home.second));
@@ -1641,9 +2214,44 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
       owner->setAttr("layout",b.getStringAttr(layout));
       owner->setAttr("hemisphere",b.getStringAttr(side));
       owner->setAttr("writer_constrained",b.getUnitAttr());
-      if (auto it=packedResultSides.find(key.first);it!=packedResultSides.end())
+      if (auto it=packedResultSides.find(key.first);it!=packedResultSides.end()) {
         owner->setAttr("packed_result_sides",b.getDenseI64ArrayAttr(it->second));
+        if(auto spec=packedChains.find(key.first);spec!=packedChains.end()) {
+          owner->setAttr("packed_scale_chains",b.getI64IntegerAttr(spec->second.count));
+          owner->setAttr("packed_scale_layout",b.getStringAttr("independent_columns_to_row_stripes"));
+        }
+        const auto &result=planner.nodes[key.first].outputs[0];
+        if (result.dtype=="bf16" && planner.policies.get("ftlpu.vxm_rne_boundaries"))
+          owner->setAttr("packed_rne_fp32_words_per_side",b.getI64IntegerAttr(result.size()/64));
+      }
     }
+  }
+  // Reader-constrained layouts are known only after considering all uses.
+  // Now a remaining edge may be proven to supply a whole destination word.
+  for (auto edge:(*module).getOps<plan::PlanHandoffOp>()) {
+    if (edge.getKind()!="existing_lowering") continue;
+    const I ni=field(edge->getAttrDictionary(),"consumer_index",-1);
+    if (ni<0) continue;
+    auto contract=joinedWordContract(edge,planner.nodes.at(ni),edge.getInputAttr().getInt());
+    if (contract.empty()) continue;
+    const bool direct=contract=="read_contiguous_vector_rows";
+    edge->setAttr("kind",b.getStringAttr(direct?"direct_read":"copy"));
+    mlir::NamedAttrList ports;
+    ports.set("contract",b.getStringAttr(contract));
+    if (direct) {
+      const auto &reader=planner.nodes.at(ni);
+      V peers;
+      for (I j=0;j<I(reader.inputs.size());++j)
+        if (separatePlanarPorts(reader,edge.getInputAttr().getInt(),j)) peers.push_back(j);
+      ports.set("distinct_from_inputs",b.getDenseI64ArrayAttr(peers));
+    }
+    edge->setAttr("ports",ports.getDictionary(&s.context));
+    const auto reason=direct?"read contiguous producer rows through independent MEM queues":
+        contract=="gather_scalar_columns"?"transpose packed producer columns to the scalar VXM input":
+        contract=="gather_scalar_word_lanes"?"drain complete producer words to the saved scalar offsets":
+        contract.contains("broadcast")?"broadcast the selected producer lanes into complete reader words":
+        "assemble aligned producer words at the saved reader offsets";
+    edge->setAttr("reason",b.getStringAttr(reason));
   }
   if (auto wide=planner.policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide"); wide && wide.getValue())
     (*module)->setAttr("ftlpu.plan.peer_relay",plan::peerRelayContract(b));
@@ -1714,7 +2322,7 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
     const auto rowRule=buffer->getAttrOfType<mlir::StringAttr>("row_ownership");
     if (bool(rowRule)!=localNorm || (rowRule && rowRule.getValue()!="opposite_local_sxm_reader"))
       throw std::runtime_error("invalid saved normalization result ownership at "+buffer.getProducer().str());
-    const bool mirrored=plannedMirroredMatrix(planner.nodes[key.first]);
+    const bool mirrored=planner.nodes[key.first].gatheredFifo || plannedMirroredMatrix(planner.nodes[key.first]);
     if (mirrored && (paired || localNorm || (required->has_value() && **required!="fp16_pair_planar")))
       throw std::runtime_error("incompatible reader of a mirrored word matrix at "+buffer.getProducer().str());
     const bool pinned=!mirrored && !paired && !affine && !localNorm && required->has_value();
@@ -1732,6 +2340,15 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
     auto ingress=unpinned ? symbolicIngress(key) : mlir::DictionaryAttr{};
     if (buffer->getAttr("c2c_ingress")!=ingress)
       throw std::runtime_error("invalid saved C2C ingress geometry at "+buffer.getProducer().str());
+    const auto &producerNode=planner.nodes.at(key.first);
+    if(buffer->getAttr("paired_window")!=windowPort(key.first))
+      throw std::runtime_error("Plan -> Tensor requires replanning: inconsistent paired window at "+buffer.getProducer().str());
+    const auto columnReader=buffer->getAttrOfType<mlir::IntegerAttr>("paired_column_reader");
+    const auto columnDrain=buffer->getAttrOfType<mlir::StringAttr>("paired_column_drain");
+    if (bool(columnReader)!=(producerNode.pairedColumnReader>=0) || bool(columnDrain)!=bool(columnReader) ||
+        (columnReader && (columnReader.getInt()!=producerNode.pairedColumnReader ||
+         columnDrain.getValue()!=(producerNode.replicateColumns?"copy_missing_peer_columns":"opposite_local_reader"))))
+      throw std::runtime_error("Plan -> Tensor requires replanning: inconsistent paired VXM columns at "+buffer.getProducer().str());
     const bool rotary=unpinned && rotaryResult(key);
     auto rotaryWord=buffer->getAttrOfType<mlir::IntegerAttr>("rotary_source_word");
     if (bool(rotaryWord)!=rotary || (rotary && rotaryWord.getInt()!=key.second))
@@ -1744,6 +2361,12 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
     if (buffer->hasAttr("writer_constrained")!=writer)
       throw std::runtime_error("missing or unexpected fixed writer contract at "+buffer.getProducer().str());
     auto packed=packedResultSides.find(key.first);
+    const auto spec=packedChains.find(key.first);
+    const auto chainCount=buffer->getAttrOfType<mlir::IntegerAttr>("packed_scale_chains");
+    if(bool(chainCount)!=(spec!=packedChains.end()) || (chainCount &&
+        (chainCount.getInt()!=spec->second.count ||
+         buffer->getAttr("packed_scale_layout")!=s.b.getStringAttr("independent_columns_to_row_stripes"))))
+      throw std::runtime_error("invalid packed scale chain layout at "+buffer.getProducer().str());
     auto sides=buffer->getAttrOfType<mlir::DenseI64ArrayAttr>("packed_result_sides");
     if (bool(sides)!=(packed!=packedResultSides.end()) ||
         (sides && !llvm::equal(sides.asArrayRef(),packed->second)))
@@ -1809,8 +2432,16 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
         // All contributing edges share one reader and the same complete
         // operand. Check its geometry once, then verify every saved edge.
         auto [selected,inserted]=verifiedPortContracts.try_emplace(port);
-        if (inserted) selected->second=tilePortContract(port.first,port.second);
+        if (inserted) {
+          // Older Plans explicitly materialize the entire activation port.
+          // Recheck gather legality and bind all sources to the same choice.
+          auto requested=edge.getPorts().getAs<mlir::StringAttr>("contract");
+          const bool gather=requested && requested.getValue()=="gather_projection_activation_words";
+          const bool staged=requested && requested.getValue()=="gather_serial_vector_operand";
+          selected->second=tilePortContract(port.first,port.second,!gather,!staged);
+        }
         auto contract=sourceReadContract(selected->second,source);
+        if (contract.empty()) contract=joinedWordContract(edge,planner.nodes[port.first],port.second);
         auto saved=edge.getPorts().getAs<mlir::StringAttr>("contract");
         // Direct reads require a lane-preserving Q layout or a live K/V
         // predecessor. A saved Plan may choose to prepare the port instead.
@@ -1829,6 +2460,23 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
             (!saved || saved.getValue()!=contract ||
              edge.getKind()!=(contract.starts_with("gather_") ? "copy" : contract=="stream_transpose_words" ? "sr_forward" : "direct_read")))
           throw std::runtime_error("invalid saved tile operand at "+edge.getConsumer().str()+" input "+std::to_string(port.second));
+        if(contract=="read_local_score_stripes" && field(edge.getPorts(),"stripe",-1)!=scoreStripe.at(source))
+          throw std::runtime_error("invalid score stripe in paired window");
+        if(contract=="gather_paired_fifo_rows" &&
+           field(edge.getPorts(),"east_first_rows",-1)!=ftlpu::sxm_fifo::width)
+          throw std::runtime_error("paired FIFO row ownership mismatch at "+edge.getConsumer().str());
+        if((contract=="gather_mirrored_fifo_tiles" || contract=="gather_paired_fifo_rows") &&
+            edge.getPorts().get("distinct_destination_queues")!=s.b.getBoolAttr(true))
+          throw std::runtime_error("FIFO transpose requires disjoint MEM queues at "+edge.getConsumer().str());
+        if(contract=="read_local_packed_update" && packedChains.count(port.first)) {
+          const auto &spec=packedChains.at(port.first);
+          if(port.second==0 ? field(edge.getPorts(),"column_chain",-1)!=spec.columns.at(source)
+                            : field(edge.getPorts(),"coefficient_taps",-1)!=spec.count)
+            throw std::runtime_error("invalid packed scale port at "+edge.getConsumer().str());
+        }
+        auto packRoute=scalarPackRoute(source,planner.nodes[port.first],port.second,contract);
+        if (edge.getPorts().get("wide_scalar_pack")!=(packRoute.empty()?mlir::StringAttr{}:s.b.getStringAttr(packRoute)))
+          throw std::runtime_error("invalid scalar pack route at "+edge.getConsumer().str());
         if (edge.getPorts().get("read_queues")!=serialVectorQueueContract(planner.nodes[port.first],port.second,contract))
           throw std::runtime_error("saved serial read queues disagree with Kernel at "+edge.getConsumer().str());
         if (contract=="gather_shared_scalar_table" &&
@@ -1910,16 +2558,20 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
       localNormResults.insert(key);
       constrainedHomes[key]={"token_partition_planar","both"};
     } else {
+      if (retainsMxmAccumulator(key)) continue;
       constrainedHomes[key]={buffer.getLayout().str(),buffer.getHemisphere().str()};
       if (!buffer->hasAttr("writer_constrained")) continue;
       auto &node=planner.nodes[key.first];
+      if (node.planarBf16Product) continue; // Physical MXM drains are bound by planWideBf16Product.
       auto &drain=node.out[key.second];
       drain=s.change(drain,J{{"kind",buffer.getLayout().str()},{"hemisphere",buffer.getHemisphere().str()}});
       node.outputSlots[key.second].set(drain);
     }
   }
   stateFeedbackReads.clear();
+  contiguousRowReads.clear();
   graphNativeReadPorts.clear();
+  selectedPackRoutes.clear();
   independentMatrixPorts.clear();
   independentMatrixPeers.clear();
   repeatedProjectionRows.clear();
@@ -1936,6 +2588,8 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
   pairedProjectionReads.clear();
   projectionWordReaders.clear();
   explicitGathers.clear();
+  savedFifoReadSides.clear();
+  scalarColumnGathers.clear();
   planarHandoffs.clear();
   sharedPlanarResults.clear();
   peerAlternatives.clear();
@@ -1971,6 +2625,15 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
     if (edge.getView().getAs<mlir::StringAttr>("kind")==b.getStringAttr("element_runs")) {
       const Key port{integer(edge,"consumer_index"),edge.getInputAttr().getInt()};
       auto contract=edge.getPorts().getAs<mlir::StringAttr>("contract");
+      if (contract && (contract.getValue()=="gather_fifo_capture_words" ||
+          contract.getValue()=="read_fifo_east_words" || contract.getValue()=="read_fifo_west_words"))
+        savedFifoReadSides[port.first]=contract.getValue()=="gather_fifo_capture_words"?-1:
+                                       int(contract.getValue()=="read_fifo_west_words");
+      if (contract && (contract.getValue()=="gather_scalar_columns" || contract.getValue()=="gather_scalar_word_lanes" ||
+                       contract.getValue()=="gather_reduction_word_lanes"))
+        scalarColumnGathers.insert({port,source});
+      if (auto route=edge.getPorts().getAs<mlir::StringAttr>("wide_scalar_pack"))
+        selectedPackRoutes[{port,source}]=route.getValue().str();
       if (contract && port.first>=0 &&
           contract.getValue()==graphNativeReadPort(planner.nodes[port.first],port.second))
       {
@@ -1982,6 +2645,18 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
                             contract.getValue()=="read_mirrored_solve_matrix"))
         serialMatrixReads[port]={contract.getValue().str(),edge.getPorts().getAs<mlir::DictionaryAttr>("planar_read"),
                                  edge.getPorts().getAs<mlir::DictionaryAttr>("read_queues")};
+      else if (contract && contract.getValue()=="read_contiguous_vector_rows") {
+        auto runs=edge.getView().getAs<mlir::DenseI64ArrayAttr>("runs");
+        const auto &reader=planner.nodes.at(port.first);
+        V peers;
+        for (I j=0;j<I(reader.inputs.size());++j) if (separatePlanarPorts(reader,port.second,j)) {
+          peers.push_back(j);
+          competingReadPorts[source].insert({port.first,j});
+        }
+        if (edge.getPorts().get("distinct_from_inputs")!=b.getDenseI64ArrayAttr(peers))
+          throw std::runtime_error("saved contiguous row read lost its independent ports at "+reader.name);
+        contiguousRowReads[port]={source,runs.asArrayRef()[1]/s.target.memory().bytes_per_word};
+      }
       else if (contract && contract.getValue()=="read_local_packed_update") boundPackedUpdates.insert(port.first);
       else if (contract && contract.getValue()=="read_mirrored_mxm_lhs") mxmWholeLhsReads.insert(port);
       else if (contract && contract.getValue()=="gather_shared_scalar_table")
@@ -2108,6 +2783,14 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
     return value;
   };
   directReadQueuePeers.clear();
+  for (const auto &[port,read]:contiguousRowReads) {
+    for (auto other:competingReadPorts[read.first]) {
+      auto peer=contiguousRowReads.find(other);
+      if (peer==contiguousRowReads.end()) continue;
+      directReadQueuePeers[read.first].insert(peer->second.first);
+      directReadQueuePeers[peer->second.first].insert(read.first);
+    }
+  }
   for (const auto &[value,ports]:competingReadPorts) {
     for (Key port:ports) {
       auto reader=serialMatrixReads.find(port);
@@ -2131,10 +2814,18 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
     const auto &node=planner.nodes[port.first];
     for (I i=0;i<I(node.inputs.size());++i) {
       const Key reader{port.first,i};
-      if (!mxmWholeLhsReads.count(reader) && !mxmPartialReads.count(reader)) continue;
+      const auto saved=serialMatrixReads.find(reader);
+      const bool mirrored=saved!=serialMatrixReads.end() &&
+                          saved->second.contract=="read_mirrored_product_operand";
+      if (!mxmWholeLhsReads.count(reader) && !mxmPartialReads.count(reader) && !mirrored) continue;
       for (Key peer:node.inputs[i].refs.producers()) {
         independentMatrixPeers[weight].insert(peer);
         independentMatrixPeers[peer].insert(weight);
+        if (mirrored) {
+          const auto owner=matrixOwner(peer);
+          directReadQueuePeers[owner].insert(weight);
+          directReadQueuePeers[weight].insert(owner);
+        }
       }
     }
   };

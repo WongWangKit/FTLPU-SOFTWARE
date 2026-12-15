@@ -48,10 +48,29 @@ def main() -> None:
 
     tensor = lower(args.tool, args.input, args.output_dir / "ffn.tensor.mlir",
                    "ftlpu-stablehlo-to-tensor")
+    kernel_file = args.output_dir / "ffn.kernel.mlir"
+    plan_file = args.output_dir / "ffn.plan.mlir"
+    plan = lower(args.tool, kernel_file, plan_file, "ftlpu-kernel-to-plan")
+    require(plan, ["ffn_interface =", "down_wave_columns =", "activation =", "result ="], "Plan")
+    split_file = args.output_dir / "ffn.split.tensor.mlir"
+    bind = [str(args.tool), "--pipeline", "ftlpu-plan-to-tensor", "--kernel-input",
+            str(kernel_file), "--output", str(split_file), "--input"]
+    subprocess.run([*bind, str(plan_file)], check=True)
+    if lower(args.tool, kernel_file, args.output_dir / "ffn.one.tensor.mlir",
+             "ftlpu-kernel-to-tensor").strip() != split_file.read_text(encoding="utf-8").strip():
+        raise AssertionError("FFN physical Tensor differs after independent Plan replay")
+    changed = args.output_dir / "ffn.invalid.plan.mlir"
+    changed.write_text(re.sub(r"down_wave_columns = \d+", "down_wave_columns = 0", plan, count=1),
+                       encoding="utf-8")
+    result = subprocess.run([*bind, str(changed)], capture_output=True, text=True)
+    if result.returncode == 0 or "saved FFN interface conflicts" not in result.stderr:
+        raise AssertionError("FFN binding accepted a changed wave width or failed for another reason")
     down_weight_kind = 'kind = "w8a16_mxm_weight_wave_striped"'
+    gate_weight_kind = 'kind = "w8a16_mxm_weight_replicated"'
+    require(plan, [gate_weight_kind, down_weight_kind, "gate_weight =", "up_weight =", "down_weight ="], "Plan")
     require(tensor, ["ftlpu.tensor.matmul_task", "ftlpu.tensor.swish_task",
                      "ftlpu.tensor.elementwise_task",
-                     'kind = "w8a16_mxm_weight_striped"',
+                     gate_weight_kind,
                      down_weight_kind,
                      'hemisphere = "both"'], "Tensor")
     if "ftlpu.tensor.ffn" in tensor:
@@ -63,7 +82,7 @@ def main() -> None:
                      "ftlpu.stream.elementwise_task",
                      'kind = "multiply"', 'kind = "add_quant"',
                      'destination = "MXM.weight"',
-                     "stream_count = 16 : i64",
+                     "stream_count = 8 : i64",
                      "result_stream_counts = [4]"], "Stream")
     if not bf16:
         require(stream, ["ftlpu.stream.dequantize",
@@ -81,7 +100,7 @@ def main() -> None:
          "ftlpu.schedule.mxm_compute", "ftlpu.schedule.vxm",
          "ftlpu.schedule.mem_write"]
     )
-    require(schedule, schedule_ops + ["weight_buffer = 1 : i64"],
+    require(schedule, schedule_ops + ['weight_buffer_mode = "toggle_dim2"' if bf16 else "weight_buffer = 1 : i64"],
             "Schedule")
     if bf16:
         require(schedule, ['data_format = "bf16"',
@@ -89,12 +108,28 @@ def main() -> None:
 
     command = lower(args.tool, args.input, args.output_dir / "ffn.command.mlir",
                     "ftlpu-stablehlo-to-commands")
+    if bf16:
+        # This fixture uses the replicated multi-MXM profile. In block mode the
+        # four columns load in descending order and the next group toggles buffer.
+        require(schedule, ['weight_load_mode = "block"', 'weight_input_mode = "int8_dequant_bf16"'], "Schedule")
+        require(command, ["ftlpu.command.binding", "ftlpu.command.vxm", 'element_type = "bf16"',
+                          'cast_target = "bf16"'], "Command")
+        macros = [line for line in command.splitlines() if "ftlpu.command.macro " in line]
+        for queue_kind in (0, 1, 2, 3):  # MEM, MXM Load, Compute, Dequant
+            assert any(f", kind = {queue_kind} : i64" in line for line in macros), queue_kind
+        load = next(line for line in macros if ", kind = 1 : i64" in line and "queue = 0 : i64" in line)
+        payload = list(map(int, re.search(r"payload = \[([^\]]+)\]", load)[1].split(",")))
+        word = int(re.search(r"words = \[(\d+)", load)[1])
+        # The hardware affine macro stores the inner count and a signed stride
+        # in 32-bit words. The native IW base column occupies bits 3 and 4.
+        count, stride = payload[2], payload[4]
+        stride = stride - (1 << 32) if stride >= (1 << 31) else stride
+        first = (word >> 3) & 3
+        assert payload[-1] == 2 and [first + i * stride for i in range(count)] == [3, 2, 1, 0]
+        return
+
     require(command, ["ftlpu.command.binding", "ftlpu.command.mem",
                       "ftlpu.command.mxm", "ftlpu.command.vxm"], "Command")
-    if bf16:
-        require(command, ['element_type = "bf16"',
-                          'data_format = "bf16"',
-                          'cast_target = "bf16"'], "BF16 Command")
     iw_columns = []
     for line in command.splitlines():
         if 'opcode = "iw"' not in line:
@@ -111,7 +146,7 @@ def main() -> None:
             int(column.group(1)) + wave * stride for wave in range(count))
         if len(iw_columns) >= 4:
             break
-    expected_columns = [0, 1, 2, 3] if bf16 else [3, 2, 1, 0]
+    expected_columns = [3, 2, 1, 0]
     if iw_columns[:4] != expected_columns:
         raise AssertionError(
             "MXM IW pulses do not follow the selected load mode's physical "

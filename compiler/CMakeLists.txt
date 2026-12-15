@@ -876,6 +876,37 @@ if(Python3_Interpreter_FOUND)
                 --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
                 --runner $<TARGET_FILE:compiled_stage_file_runner> --target-config ${FTLPU_HARDWARE_CONFIG}
                 --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/flash_port_plan)
+        add_test(NAME plan_scalar_column_reduction_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/plan_scalar_column_reduction_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --target ${FTLPU_HARDWARE_CONFIG}
+                --out ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/scalar_column_reduction)
+        add_test(NAME scalar_pack_projection_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_pack_projection_replay_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --exporter $<TARGET_FILE:ftlpu_icu_program_export>
+                --target ${FTLPU_HARDWARE_CONFIG}
+                --out ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/scalar_pack_projection)
+        add_test(NAME scalar_rsqrt_projection_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_pack_projection_replay_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --exporter $<TARGET_FILE:ftlpu_icu_program_export>
+                --target ${FTLPU_HARDWARE_CONFIG} --normalize
+                --out ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/scalar_rsqrt_projection)
+        add_test(NAME plan_joined_words_replay_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/plan_scalar_row_replay_test.py
+                --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                --runner $<TARGET_FILE:compiled_stage_file_runner> --exporter $<TARGET_FILE:ftlpu_icu_program_export>
+                --target ${FTLPU_HARDWARE_CONFIG} --joined-words
+                --out ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/plan_joined_words)
+        foreach(operation IN ITEMS multiply subtract)
+            add_test(NAME plan_scalar_row_${operation}_replay_test
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/plan_scalar_row_replay_test.py
+                    --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
+                    --runner $<TARGET_FILE:compiled_stage_file_runner> --exporter $<TARGET_FILE:ftlpu_icu_program_export>
+                    --target ${FTLPU_HARDWARE_CONFIG} --operation ${operation}
+                    --out ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/scalar_row_${operation})
+        endforeach()
         add_test(NAME native_plan_replay_test
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_plan_replay_test.py
                 --opt $<TARGET_FILE:ftlpu_opt>

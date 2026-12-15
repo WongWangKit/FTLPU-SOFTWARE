@@ -1,4 +1,5 @@
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
+#include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
 #include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/software/runtime/raw_macro_layout.hpp"
@@ -456,7 +457,8 @@ struct StreamReleaseSummary {
 
 StreamReleaseSummary stream_release_cycles(
     mlir::ModuleOp module, const LPUTargetModel& target,
-    std::optional<std::uint64_t> lastPagedConsumer)
+    std::optional<std::uint64_t> lastPagedConsumer,
+    const std::vector<MxmProgramImage>& nativeImages)
 {
     const int64_t streamCount = target.streams().streams_per_direction;
     const int64_t encodedStreamCount = target.streams().encoded_streams;
@@ -520,6 +522,35 @@ StreamReleaseSummary stream_release_cycles(
                 "Command IR packed stream is outside the target encoding");
         mark(packed, endCycle);
     };
+    for (const auto& image : nativeImages) {
+        const auto& p = image.program;
+        const auto config = mxm_program_config(p);
+        for (const auto& run : p.runs) {
+            if (lastPagedConsumer && run.start >= *lastPagedConsumer) continue;
+            const int64_t count = int64_t(run.count) * (run.per_token ? image.rows : 1);
+            const int64_t end = run.start + (count - 1) * run.interval;
+            switch (run.stream) {
+            case MxmStream::Compute:
+                markRange(rtl::ComputeInstruction::decode(run.word).activation_stream, 2, end);
+                break;
+            case MxmStream::Parameter:
+                for (auto port : p.parameter_streams) markPacked(port, end);
+                break;
+            case MxmStream::Dequant:
+                markPacked(p.weight_q_stream, end);
+                if (rtl::DequantInstruction::decode(run.word).format == rtl::WeightFormat::RawBf16)
+                    markPacked(p.parameter_streams[0], end);
+                break;
+            case MxmStream::Backend: {
+                const auto cmd = rtl::BackendInstruction::decode(run.word, config);
+                if (cmd.operation == rtl::BackendOperation::DirectOut || cmd.operation == rtl::BackendOperation::AccOut)
+                    markRange(p.result_stream, cmd.bf16 ? 2 : 4, end + config.backend_latency);
+                break;
+            }
+            case MxmStream::Load: break;
+            }
+        }
+    }
 
     module.walk([&](command::MemOp op) {
         if (afterWeightIngress(op)) return;
@@ -607,7 +638,7 @@ StreamReleaseSummary stream_release_cycles(
             const auto ins=isa::decode_mxm_instruction(bits);
             if(kind==QueueKind::MxmLoad) {
                 const bool direct = ins.weight_input_mode == MxmWeightInputMode::Direct16;
-                const auto width = ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0 ? 1
+                const auto width = legacy_mxm_is_fp4(ins.weight_input_mode) ? 1
                     : direct ? target.throughput().mxm_load_streams_per_cycle
                              : target.throughput().mxm_int8_load_streams_per_cycle;
                 markRange(ins.weight_stream_base,width,end);
@@ -716,6 +747,11 @@ BinaryBinding translate_binding(command::BindingOp op)
         : BindingElementType::I32;
     binding.byte_size = static_cast<std::uint64_t>(op.getBytes());
     binding.layout = parse_layout(op.getPlacement().getAs<mlir::StringAttr>("kind").getValue());
+    if (op.getPlacement().contains("paired_w8_stripes")) {
+        if (binding.layout != BindingLayout::W8A16MxmWeightStriped)
+            throw std::invalid_argument("paired stripes require striped W8 weights");
+        binding.layout = BindingLayout::W8A16MxmWeightPaired;
+    }
     if (binding.layout == BindingLayout::Fp16RotatedWordPlanar)
         binding.word_lane_rotation = op.getPlacement().getAs<mlir::IntegerAttr>("word_lane_rotation").getInt();
     if(auto stripe=op.getPlacement().getAs<mlir::IntegerAttr>("bank_tile_rows")) {
@@ -912,7 +948,7 @@ void collect_mxm(command::MxmOp op, QueueMap& queues)
     const auto destination = op.getAccumulatorDestination() == "stream"
         ? MxmAccumulatorDestination::Stream : MxmAccumulatorDestination::Sram;
     const auto weightMode = op.getWeightInputMode().value_or("direct16");
-    const auto inputMode = weightMode == "packed_fp4_ue8m0" ? MxmWeightInputMode::PackedFp4Ue8m0
+    const auto inputMode = weightMode == "packed_fp4_ue8m0" ? legacy_mxm_fp4_mode()
         : weightMode == "fp8_dequant_bf16"
         ? MxmWeightInputMode::Fp8DequantBf16
         : op.getWeightInputMode().value_or("direct16")
@@ -1581,6 +1617,21 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     }
     QueueMap queues;
     MacroQueueMap macroQueues;
+    std::vector<MxmProgramImage> nativeImages;
+    decltype(software::runtime::BinaryProgram::native_vxm_program) nativeVxm;
+    module.walk([&](command::NativeVxmProgramOp op) {
+        if (nativeVxm) throw std::runtime_error("duplicate resident VXM program");
+        const auto words = op.getWords();
+        nativeVxm = decode_vxm_program_image({words.begin(), words.end()});
+    });
+    std::unordered_set<uint32_t> nativeUnits;
+    module.walk([&](command::NativeMxmProgramOp op) {
+        const auto words = op.getWords();
+        auto image = decode_mxm_program_image({words.begin(), words.end()});
+        if (!nativeUnits.insert(image.program.unit).second)
+            throw std::runtime_error("duplicate native MXM program for one unit");
+        nativeImages.push_back(std::move(image));
+    });
     std::vector<BinaryBinding> bindings;
     std::vector<BinaryTimeline> timelines;
     std::vector<BinaryWeightPageUse> weightPageUses;
@@ -1619,7 +1670,7 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
                 lastPagedConsumer.value_or(0), use.ready_cycle);
     if(progress)llvm::errs()<<"encode: collecting stream release cycles\n";
     auto streamReleaseSummary = stream_release_cycles(
-        module, *target, lastPagedConsumer);
+        module, *target, lastPagedConsumer, nativeImages);
     if(progress)llvm::errs()<<"encode: collecting queue domains\n";
     module.walk([&](command::MemOp op) { collect_mem(op, queues); });
     module.walk([&](command::MemBundleOp op) {
@@ -1645,8 +1696,59 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         macroQueues[{static_cast<QueueKind>(op.getKind()),op.getQueue()}].push_back({schedule.start_cycle,final,
             {std::move(encoded)},static_cast<int64_t>(op.getAddressBinding().value_or(-1)),address_binding_access(op),static_cast<int64_t>(op.getScaleBinding().value_or(-1))});
     });
-    if (queues.empty() && macroQueues.empty())
-        throw std::runtime_error("Command IR module has no queue commands");
+    for (const auto unit : nativeUnits)
+        for (const auto kind : {QueueKind::MxmLoad, QueueKind::MxmCompute, QueueKind::MxmDequant})
+            if (queues.contains({kind, unit}) || macroQueues.contains({kind, unit}))
+                throw std::runtime_error("a native MXM unit cannot also receive legacy MXM packets");
+    if (nativeVxm) {
+        for (unsigned q = 0; q < 8; ++q)
+            if (queues.contains({QueueKind::Vxm,q}) || macroQueues.contains({QueueKind::Vxm,q}))
+                throw std::runtime_error("a native VXM cannot also receive compact VXM packets");
+    }
+    if (queues.empty() && macroQueues.empty() && nativeImages.empty() && !nativeVxm) {
+        // A pure word view needs only ingress and egress. The raw-macro
+        // transport linker below emits these queues from the saved bindings.
+        // Accept only full planar words demonstrably covered by a live input.
+        const auto lanes = target->memory().bytes_per_word;
+        auto containsWord = [&](const BinaryBinding& in, const BinaryBinding& piece, int64_t row) {
+            if (in.access != BindingAccess::Input || in.paged_weight ||
+                in.layout != BindingLayout::Fp16PairPlanar || piece.layout != in.layout ||
+                in.slices.size() != 2 || in.slices != piece.slices || in.bank != piece.bank ||
+                !piece.hemisphere_mask || (piece.hemisphere_mask & ~in.hemisphere_mask) ||
+                in.element_type != piece.element_type || in.address_stride != 1 ||
+                in.base_row < 0 || row < in.base_row || in.instruction_count < 1)
+                return false;
+            const auto bytes = uint64_t(lanes) * 2;
+            return in.byte_size % bytes == 0 && in.byte_size / bytes == uint64_t(in.instruction_count) &&
+                row - in.base_row < in.instruction_count;
+        };
+        bool hasOutput = false;
+        for (const auto& binding : bindings) {
+            if (binding.access != BindingAccess::Output) continue;
+            hasOutput = true;
+            uint64_t remaining = binding.byte_size;
+            for (const auto& piece : binding.pieces) {
+                const int64_t depth = target->memory().words_per_bank;
+                const auto bytes = uint64_t(lanes) * 2;
+                if (piece.byte_size > remaining || piece.byte_size % bytes ||
+                    piece.byte_size / bytes != uint64_t(piece.instruction_count) ||
+                    piece.base_row < 0 || piece.base_row >= depth || piece.address_stride < 1 ||
+                    piece.instruction_count < 1 || piece.instruction_count-1 >
+                        (depth-1-piece.base_row)/piece.address_stride)
+                    throw std::runtime_error("transport-only output is outside its input words");
+                for (int64_t word=0; word<piece.instruction_count; ++word) {
+                    const auto row = piece.base_row + word * piece.address_stride;
+                    if (!std::ranges::any_of(bindings, [&](const auto& in) { return containsWord(in, piece, row); }))
+                        throw std::runtime_error("transport-only output references an uninitialized word");
+                }
+                remaining -= piece.byte_size;
+            }
+            if (binding.pieces.empty() || remaining)
+                throw std::runtime_error("Command IR module has no queue commands for output");
+        }
+        if (!requiresDirectLowering || compressionMode != IcuCompressionMode::RawMacro || !hasOutput)
+            throw std::runtime_error("Command IR module has no queue commands");
+    }
     // A raw FU packet owns the physical queue i-MEM image. Mixing it with
     // legacy CommandSequence output would require an explicit packet-order
     // model and must not silently route the raw instruction through the
@@ -1674,7 +1776,7 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     // Raw FU operations retain their compiler schedule relative to program
     // cycle zero. CommandBinary materializes that initial delay as an ICU NOP;
     // no absolute cycle is stored in the hardware packet itself.
-    if (requiresDirectLowering || !macroQueues.empty()) cycle_origin = 0;
+    if (requiresDirectLowering || !macroQueues.empty() || !nativeImages.empty() || nativeVxm) cycle_origin = 0;
     if (cycle_origin > 0) {
         for (auto& [key, sequences] : queues) {
             (void)key;
@@ -1712,6 +1814,20 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         return std::tie(lhs.access, lhs.index) < std::tie(rhs.access, rhs.index);
     });
     software::runtime::BinaryProgram program;
+    // Schedule and legacy IQ keys are dense logical units. Native images
+    // address physical units, including disabled slots between hemispheres.
+    for (auto& image : nativeImages) {
+        const auto width = target->throughput().mxms_per_hemisphere;
+        auto& unit = image.program.unit;
+        if (width <= 0 || width > hw::kMxmsPerHemisphere || unit / width >= hw::kHemispheres)
+            throw std::runtime_error("native MXM unit outside target topology");
+        unit = (unit / width) * hw::kMxmsPerHemisphere + unit % width;
+    }
+    program.native_mxm_programs = std::move(nativeImages);
+    if (nativeVxm) {
+        program.max_cycle = nativeVxm->first.runs.back().start;
+        program.native_vxm_program = std::move(nativeVxm);
+    }
     program.target_name = target->name();
     program.target_abi = target->abi_fingerprint();
     auto& hardware = program.hardware;
@@ -1909,12 +2025,33 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         });
     const auto commonBarrierAttr = module->getAttrOfType<mlir::BoolAttr>(
         "ftlpu.common_barrier_protocol");
+    // VXM uses one physical iMEM word per native command. Reloading an
+    // oversized queue at compiler-declared drains uses the common protocol.
+    const bool needsVxmReload = program.hardware.common_barrier_encoding_version == 1
+        && std::ranges::any_of(program.timelines, [](const auto& interval) {
+            return interval.name.starts_with("imem.drain.");
+        })
+        && std::ranges::any_of(program.queues, [&](const QueueProgram& queue) {
+            return queue.kind == software::runtime::QueueKind::Vxm
+                && queue.commands.size() > program.hardware.icu_vxm_imem_depth;
+        });
+    if (needsVxmReload && compressionMode == IcuCompressionMode::RawMacro
+        && std::ranges::any_of(program.timelines, [](const auto& interval) {
+            return interval.name.starts_with("imem.drain.reduction_tile.");
+        })) {
+        // The scalar broadcast can finish its stores while its last SR word
+        // is still crossing the fabric. Reload the reduction at a drained
+        // accumulator instead. Independent operators retain their own cuts.
+        std::erase_if(program.timelines, [](const auto& interval) {
+            return interval.name == "imem.drain.scalar_broadcast";
+        });
+    }
     // Paged Macro programs use the common-barrier linker directly. The retired
     // Native loop linker must not be used to manufacture a paging recipe.
     if (compressionMode == IcuCompressionMode::RawMacro && requiresDirectLowering
         && program.weight_page_uses.empty()
         && program.hardware.queue_control_version == 1
-        && !(commonBarrierAttr && commonBarrierAttr.getValue())) {
+        && !(commonBarrierAttr && commonBarrierAttr.getValue()) && !needsVxmReload) {
         // Keep the compact unpacked plan and its
         // coarse domains for a checked final paging link after relocation.
         emit_compiled_mem_write_sync(program);

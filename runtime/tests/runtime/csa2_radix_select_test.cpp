@@ -131,6 +131,37 @@ void verify_packing(Device &device) {
   std::cout << "checked " << output_count << " packed FP32 words in " << cycles
             << " cycles\n";
 }
+
+void verify_fifo_buckets(Device &device) {
+  namespace bucket = r::device_bucket;
+  constexpr U rows = 7, base = 43;
+  const auto element = [](U row, U lane) { return 0x1200 + row * 61 + lane; };
+  for (U row = 0; row < rows; ++row)
+    for (U lane = 0; lane < r::lanes; ++lane)
+      device.write(r::count, base + row, lane, element(row, lane));
+  auto cycles = device.run(bucket::transpose_counts(r::count, base, rows));
+  for (U column = 0; column < r::lanes; ++column)
+    for (U lane = 0; lane < r::lanes; ++lane) {
+      const auto group = bucket::transposed[column / hw::kLanesPerTile];
+      const auto row = bucket::scratch + column % hw::kLanesPerTile;
+      if (device.read(group, row, lane) != (lane < rows ? element(lane, column) : 0))
+        throw std::runtime_error("FIFO histogram routing mismatch");
+    }
+  const std::array outputs{bucket::TileOutput{1, bucket::before, base},
+                           bucket::TileOutput{7, bucket::through, base + 1}};
+  for (bool broadcast : {false, true}) {
+    cycles += device.run(bucket::route_tile0(r::count, base, broadcast ? 1 : rows,
+                                             broadcast, outputs));
+    for (auto [column, group, row] : outputs)
+      for (U lane = 0; lane < r::lanes; ++lane) {
+        const auto expected = lane < (broadcast ? hw::kLanesPerTile : rows)
+                                  ? element(broadcast ? 0 : lane, column) : 0;
+        if (device.read(group, row, lane) != expected)
+          throw std::runtime_error("FIFO bucket boundary mismatch");
+      }
+  }
+  std::cout << "checked FIFO histogram and bucket routing in " << cycles << " cycles\n";
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -146,6 +177,7 @@ int main(int argc, char **argv) try {
   Device device;
   if (mode == "pack") {
     verify_packing(device);
+    verify_fifo_buckets(device);
     return 0;
   }
   r::RadixRun run(device, n, bits);

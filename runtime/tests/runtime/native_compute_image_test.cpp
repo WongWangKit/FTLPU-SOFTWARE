@@ -1,0 +1,72 @@
+#include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/macro_bitstream.hpp"
+#include <iostream>
+#include <sstream>
+
+using namespace ftlpu;
+namespace rt = ftlpu::software::runtime;
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+int main() try {
+    rt::BinaryProgram source;
+    source.target_abi = rt::executable_target_abi(source.hardware);
+    MxmProgram mxm;
+    mxm.unit = hw::kMxmCount - 1;
+    mxm.runs = {{MxmStream::Parameter, 80, 1, 1, rtl::ParamLoadInstruction{}.encode()}};
+    source.native_mxm_programs.push_back({mxm, 1, false});
+    VxmCommand command;
+    command.resident.config.active[0] = command.resident.config.active[1] = true;
+    command.resident.config.words[0] = (1u << 3) | (1u << 5);
+    command.resident.config.words[1] = 1u | (3u << 3);
+    command.immediate[0] = 0x3c00;
+    source.native_vxm_program.emplace(VxmProgram{{{128, command, false}}}, 1);
+    rt::QueueProgram mem{rt::QueueKind::Mem, 0, {}};
+    for (const bool delay3 : {false, true}) {
+        const auto native = isa::encode_mem_instruction(MemInstruction::Read(0, 2).with_delay3(delay3));
+        rt::QueueCommand op{0, rt::InstructionKind::Mem, 1, {std::uint32_t(native)}};
+        mem.commands.push_back(rt::encode_macro_schedule_command(std::move(op),
+            {delay3 ? 96u : 64u, 1, 1, 0, 1, 1, 0, IcuInductionTarget::MemAddress}));
+    }
+    source.queues.push_back(mem);
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    rt::write_binary_program(source, stream);
+    const auto bytes = stream.str();
+    const auto decoded = rt::read_binary_program(stream);
+    const auto from_span = rt::read_binary_program(std::span(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+    for (const auto* program : {&decoded, &from_span}) {
+        require(program->native_mxm_programs.size() == 1 && program->native_vxm_program.has_value(), "lost native image");
+        auto images = rt::prepare_program_images(*program, 0);
+        auto icu = std::make_unique<InstructionControlUnit>();
+        require(images.size() == 3, "expected MEM/MXM/VXM images");
+        require(images[0].descriptor.mode == ftlpu::IcuQueueMode::Macro
+                    && images[0].descriptor.storage == ProgramStorage::Imem
+                    && images[1].descriptor.storage == ProgramStorage::NativeMxm
+                    && images[2].descriptor.storage == ProgramStorage::NativeVxm,
+                "incorrect native image destinations or MEM encoding");
+        for (const auto& image : images) {
+            auto& desc = image.descriptor;
+            icu->validate_program_image(desc);
+            for (std::size_t w = 0; w < desc.word_count(); ++w)
+                icu->write_program_word(desc, w, image.bytes.data() + w * desc.word_bytes());
+            icu->seal_program_image(desc);
+        }
+        require(!icu->native_mxm_iq(mxm.unit).done() && !icu->native_vxm_iq().done(), "native programs did not launch");
+        auto& queue = icu->mem_iq(0);
+        unsigned count = 0;
+        for (unsigned cycle = 0; cycle < 128; ++cycle) {
+            if (const auto issued = queue.tick()) {
+                require(cycle == (count ? 96u : 64u) && issued->delay3 == bool(count), "incorrect MEM delay3 or cycle");
+                ++count;
+            }
+        }
+        require(count == 2, "MEM issues missing");
+    }
+    std::cout << "PASS binary -> MEM raw + native MXM/VXM physical images, current CModel loader and MEM delay3\n";
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

@@ -1,6 +1,7 @@
 #pragma once
 #include "ftlpu/compiler/Target/packed_fp4_page.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
+#include "ftlpu/software/runtime/csa2_program.hpp"
 #include "mlir/IR/Builders.h"
 
 namespace ftlpu::compiler::tensor {
@@ -24,5 +25,24 @@ inline mlir::DictionaryAttr expertTilePorts(mlir::Builder &b) {
     };
     return b.getDictionaryAttr({named("hidden",p.hidden),named("router_hidden",p.routerHidden),
         named("scores",p.scores),named("packed",p.packed),named("expert",p.expert),named("output",p.result)});
+}
+inline mlir::DictionaryAttr csa2Ports(mlir::Builder &b, bool indexer) {
+    namespace c = software::runtime::csa2;
+    auto planar = [&](unsigned group) {
+        const auto first = c::layout::planes(group).front();
+        return fixedPort(b, 1, first.slice, first.bank, first.base_row);
+    };
+    mlir::NamedAttrList ports;
+    ports.set("scores", planar(c::radix::dense_score));
+    if (indexer) {
+        ports.set("query", fixedPort(b,1,c::mxm_query_slice,c::mxm_bank,c::mxm_input_row));
+        ports.set("keys", fixedPort(b,1,0,c::mxm_bank,c::mxm_input_row));
+        ports.set("head_weights", planar(c::weight_group));
+        ports.set("dots", planar(c::dot_group));
+    } else {
+        ports.set("indices", planar(c::radix::output));
+        ports.set("candidate_ids", planar(c::layout::dense_id));
+    }
+    return ports.getDictionary(b.getContext());
 }
 } // namespace ftlpu::compiler::tensor

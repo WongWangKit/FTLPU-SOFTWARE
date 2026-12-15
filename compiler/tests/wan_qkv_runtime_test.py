@@ -127,7 +127,8 @@ def prepare(weights, reference, out, endpoint, branch="self_qkv"):
                 limit_relative_l2=0.001, rtol=0.008, atol=0.00002)
 
 
-def execute_graph(build, target, out, title, *, progress=False, connected=False, compile_only=False):
+def execute_graph(build, target, out, title, *, progress=False, connected=False, compile_only=False, input_plan=None,
+                  direct_compile=False):
     env = {k:v for k,v in os.environ.items() if not k.startswith("FTLPU_")}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo")
     if progress:
@@ -136,20 +137,30 @@ def execute_graph(build, target, out, title, *, progress=False, connected=False,
         exe = build.resolve() / area / (name + (".exe" if os.name == "nt" else ""))
         with (out / ((log_name or name) + ".log")).open("wb") as log:
             subprocess.run([exe, *argv], cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    if (input_plan is not None or direct_compile) and not connected:
+        raise ValueError("direct compilation or Plan replay requires the connected Kernel compiler")
     if connected:
         run("compiler", "ftlpu-graph-compile", "--input", "graph.json", "--output", out/"kernel.mlir",
             "--emit-kernel")
-        run("compiler", "ftlpu_opt", "--input", "kernel.mlir", "--output", "schedule.mlir",
-            "--target-config", target.resolve(), "--pipeline", "ftlpu-kernel-to-schedule",
-            "--icu-compression", "raw-macro", "--sxm-architecture", "fifo", log_name="kernel-to-schedule")
+        if input_plan is not None or direct_compile:
+            plan_args = ["--input-plan", Path(input_plan).resolve()] if input_plan is not None else []
+            run("compiler", "ftlpu-compile", "--input", "kernel.mlir", "--output", out/"test.ftlpu",
+                "--input-stage", "kernel", *plan_args, "--target-config", target.resolve(),
+                "--icu-compression", "raw-macro", "--sxm-architecture", "fifo", "--verify-icu-issues",
+                log_name="plan-to-executable")
+        else:
+            run("compiler", "ftlpu_opt", "--input", "kernel.mlir", "--output", "schedule.mlir",
+                "--target-config", target.resolve(), "--pipeline", "ftlpu-kernel-to-schedule",
+                "--icu-compression", "raw-macro", "--sxm-architecture", "fifo", log_name="kernel-to-schedule")
     else:
         run("compiler", "ftlpu-graph-compile", "--input", "graph.json", "--output", "schedule.mlir",
             "--target-config", target.resolve(), "--inputs-dir", out)
-    run("compiler", "ftlpu_opt", "--input", "schedule.mlir", "--output", "command.mlir",
-        "--target-config", target.resolve(), "--pipeline", "ftlpu-schedule-to-commands",
-        "--icu-compression", "raw-macro", "--sxm-architecture", "fifo")
-    run("compiler", "ftlpu-translate", "--input", "command.mlir", "--output", "test.ftlpu",
-        "--icu-compression", "raw-macro", "--verify-icu-issues")
+    if input_plan is None and not direct_compile:
+        run("compiler", "ftlpu_opt", "--input", "schedule.mlir", "--output", "command.mlir",
+            "--target-config", target.resolve(), "--pipeline", "ftlpu-schedule-to-commands",
+            "--icu-compression", "raw-macro", "--sxm-architecture", "fifo")
+        run("compiler", "ftlpu-translate", "--input", "command.mlir", "--output", "test.ftlpu",
+            "--icu-compression", "raw-macro", "--verify-icu-issues")
     if compile_only:
         return
     run("runtime", "compiled_stage_file_runner", "test.ftlpu", "inputs.txt", "actual", "runtime.pipeline.csv")

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 import numpy as np
@@ -65,6 +66,40 @@ def main():
         source.write_text(source.read_text().replace('module attributes {', 'module attributes {'+attrs, 1))
         run([exe('compiler', 'ftlpu-compile'), '--input', source, '--input-stage', 'kernel',
              '--target-config', args.target_config.resolve(), '--icu-compression', 'raw-macro', '--output', out/'program.ftlpu'], out/'compile.log', env)
+        if mode == 'overlap':
+            flags = ['--target-config', args.target_config.resolve(), '--icu-compression', 'raw-macro']
+            opt = exe('compiler', 'ftlpu_opt')
+            symbolic = out / 'plan.mlir'
+            run([opt, '--pipeline', 'ftlpu-kernel-to-plan', '--input', source, '--output', symbolic, *flags],
+                out/'plan.log', env)
+            plan_text = symbolic.read_text(encoding='utf-8')
+            x_read = next(line for line in plan_text.splitlines()
+                          if '.page_statistics", input = 0 : i64, kind = "direct_read"' in line)
+            ports = re.search(r'distinct_from_inputs = \[([^\]]*)\]', x_read).group(1)
+            assert set(map(int, re.findall(r'-?\d+', ports))) == {1, 2, 3}, ports
+            k_reads = [line for line in plan_text.splitlines() if '.page_statistics", input = 1 : i64' in line]
+            assert k_reads and all('kind = "copy"' in line and 'gather_token_lane_transpose' in line for line in k_reads)
+            verify = [opt, '--pipeline', 'ftlpu-verify-plan', '--output', out/'checked.mlir', *flags]
+            run([*verify, '--input', symbolic], out/'verify.log', env)
+            bad_port = out / 'duplicate_port.mlir'
+            bad_port.write_text(plan_text.replace(x_read, x_read.replace('[' + ports + ']', '[1, 2, 2]'), 1),
+                                encoding='utf-8')
+            duplicate = subprocess.run([*verify, '--input', bad_port], env=env, capture_output=True)
+            assert duplicate.returncode and b'invalid independent read port' in duplicate.stderr
+            # Keep both live coefficient inputs in the Kernel but drop one
+            # from the exported Plan. Replay must reject the incomplete set.
+            bad = out / 'missing_coefficient_port.mlir'
+            bad.write_text(plan_text.replace(x_read, x_read.replace('[' + ports + ']', '[1, 2]'), 1), encoding='utf-8')
+            bind = [opt, '--pipeline', 'ftlpu-plan-to-tensor', '--kernel-input', source, *flags]
+            rejected = subprocess.run([*bind, '--input', bad, '--output', out/'invalid.tensor.mlir'],
+                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert rejected.returncode and b'omits an independent read port' in rejected.stdout, rejected.stdout[-1024:]
+            run([*bind, '--input', symbolic, '--output', out/'bound.tensor.mlir'], out/'bind.log', env)
+            run([opt, '--pipeline', 'ftlpu-tensor-to-schedule', '--input', out/'bound.tensor.mlir',
+                 '--output', out/'replayed.schedule.mlir', *flags], out/'schedule.log', env)
+            run([exe('compiler', 'ftlpu-compile'), '--input-stage', 'schedule', '--input', out/'replayed.schedule.mlir',
+                 '--output', out/'replayed.ftlpu', *flags], out/'assemble.log', env)
+            assert (out/'replayed.ftlpu').read_bytes() == (out/'program.ftlpu').read_bytes()
         plan = json.loads((out/'graph_plan.json').read_text())
         groups = plan['projection_vector_overlap']
         if mode == 'overlap':

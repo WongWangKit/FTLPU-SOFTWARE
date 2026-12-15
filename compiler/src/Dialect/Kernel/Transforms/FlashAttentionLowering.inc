@@ -42,17 +42,18 @@ Tensor flashTimeOp(const std::string &name, const Tensor &x, const std::string &
   const auto ty=[&](const Tensor &t){std::string s;llvm::raw_string_ostream os(s);type(&context,t).print(os);return s;};
   std::string literal;llvm::raw_string_ostream os(literal);
   mlir::FloatAttr::get(mlir::Float32Type::get(&context),imm).print(os);
+  const bool secondInput=rhs && rhs!=&x;
   const auto xt=ty(x),rt=rhs?ty(*rhs):xt,ot=ty(out);
   const std::string reduceAttrs=!reduction?"":std::string(", reduction_axis = 0 : i64, reduction_kind = \"")+reduction+
       (llvm::StringRef(reduction)=="max"?"\", reduction_seed_first = true":"\"");
-  const auto source="module { func.func @stage(%x: "+xt+(rhs?", %y: "+rt:"")+") -> "+ot+
+  const auto source="module { func.func @stage(%x: "+xt+(secondInput?", %y: "+rt:"")+") -> "+ot+
       " attributes {ftlpu.vector_bf16_spill = "+(reduction?"false":"true")+
-      (rhs?", ftlpu.vector_independent_ports = true":"")+"} { %r = ftlpu.kernel.vector_alu %x, "+
-      (rhs?"%y":"%x")+" {kind = \""+kind+"\", use_immediate = "+(rhs?"false":"true")+
+      (secondInput?", ftlpu.vector_independent_ports = true":"")+"} { %r = ftlpu.kernel.vector_alu %x, "+
+      (secondInput?"%y":"%x")+" {kind = \""+kind+"\", use_immediate = "+(rhs?"false":"true")+
       ", immediate = "+literal+", reduce = "+(reduction?"true":"false")+reduceAttrs+
       (reduction && x.dtype=="f32"?", ftlpu.vector_require_fp32":"")+
       "} : ("+xt+", "+rt+") -> "+ot+" return %r : "+ot+" } }";
-  return add(name,source,rhs?std::vector<Tensor>{x,*rhs}:std::vector<Tensor>{x},{out})[0];
+  return add(name,source,secondInput?std::vector<Tensor>{x,*rhs}:std::vector<Tensor>{x},{out})[0];
 }
 
 // Both operations retain FP32 results. The public vector chain selects
@@ -153,6 +154,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
       k.refs.size()==v.refs.size() && std::equal(k.refs.begin(),k.refs.end(),v.refs.begin(),
           [](const Ref &a,const Ref &b){return a.node==b.node && a.output==b.output && a.index==b.index;});
   std::vector<std::vector<Tensor>> grouped(groups);
+  bool residentAttention=true;
   for(I pair=0;pair<groups;pair+=2) {
     // Query blocks revisit the same K/V tile. Retain its prepared planar
     // words, bounded by one mirrored slice-pair's capacity; tensor references
@@ -161,6 +163,29 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     std::map<I,ActivationLhsTiles> sharedKeys;
     std::map<I,ActivationRhsTiles> sharedValues;
     std::map<I,Tensor> sharedKvRows;
+    // A complete decode window fits in one resident reduction domain.
+    // Keep score words across KQ tiles, then do one global softmax and
+    // one FP32 MXM contraction per V column. Longer windows retain the
+    // online recurrence with explicit partial-sum boundaries.
+    const bool residentWindow=qt==1 && !causal && pair+1<groups &&
+        queryRows%tile==0 && kt>tile && kt%tile==0 && kt<=1023 &&
+        retainKv && sameKv && kt<=target.memory().words_per_bank/4 &&
+        target.throughput().mxms_per_hemisphere==1 &&
+        target.throughput().mxm_weight_buffers>=2 && target.supports_mxm_weight_activation_overlap() &&
+        policies.get("ftlpu.vxm_rne_boundaries") && policies.get("ftlpu.vxm_output_each");
+    // Per physical MXM, a raw BF16 tile uses Load, Dequant, Compute and
+    // Backend. Keep whole pairs together; only durable, fully drained
+    // boundaries may be selected by the device-task image writer.
+    const auto overlap=policies.getAs<mlir::BoolAttr>("ftlpu.graph_schedule_overlap");
+    const bool pipeline=residentWindow && sinks && (!overlap || overlap.getValue()) &&
+        policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each").getValue() &&
+        kd%tile==0 && vd%tile==0 && (kt/tile==2 || kt/tile==4);
+    residentAttention &= pipeline;
+    const I runsPerPair=pipeline ? 4*(queryRows/tile)*(kt/tile)*((kd+vd)/tile) : 0;
+    const I pairsPerImage=runsPerPair ? ftlpu::kMxmProgramMaxRuns/runsPerPair : 0;
+    const bool overlapPairs=pairsPerImage>1 && pair+3<groups &&
+        ((pair/2+1)%pairsPerImage)!=0;
+    ActivationRhsTiles windowValues;
     // The first accumulator is scaled once before adding the second PV.
     // The fixed VXM writes that scale to the opposite hemisphere. Give the
     // initial PV the reverse ownership so both addends meet there. Later
@@ -190,6 +215,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
       // Keep its lifetime explicit so the memory planner protects the home.
       ActivationRhsTiles sharedQuery;
       Tensor maximum, denominator, numerator, inverse;
+      std::vector<Tensor> scoreTiles;
       Tensor sink;
       if(sinks) {
         std::vector<float> values;
@@ -240,22 +266,46 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
           keyTile=valueTile=it->second;
         }
         auto dots=lowerActivationBatchMatmul(prefix+".kqt",keyTile,
-            query,scoreType,true,retainKv?&sharedKeys[first]:nullptr,&sharedQuery,true);
+            query,scoreType,true,retainKv?&sharedKeys[first]:nullptr,&sharedQuery,true,
+            false,false,residentWindow);
         V timeOrder;
         for(I t=0;t<keys;++t)for(I side=0;side<2;++side)for(I r=0;r<tile;++r) {
           timeOrder.push_back((side*tile+t)*tile+r);
           const I queryToken=queryRow(side,r)/group;
           mask.push_back(!causal || first+t<=position+queryToken?0.f:-1.e30f);
         }
-        auto score=flashTimeOp(prefix+".scale",view(dots,timeOrder,{keys,2*tile}),"multiply","bf16",nullptr,scale);
+        auto scores=view(dots,timeOrder,{keys,2*tile});
+        if(residentWindow) {
+          // Materialize one scaled window shared by max and shift-exp.
+          // Assembling the scaled tiles twice would duplicate both reads.
+          scoreTiles.push_back(std::move(scores));
+          if(first+tile<kt) continue;
+          scores=concat(scoreTiles);
+        }
+        auto score=flashTimeOp(prefix+".scale",scores,"multiply","bf16",nullptr,scale);
         if(llvm::any_of(mask,[](float x){return x!=0.f;})) {
           const auto m=deltaConstant(score.shape,mask);
           score=flashTimeOp(prefix+".mask",score,"add","bf16",&m);
         }
+        const bool update=first && !residentWindow;
+        // Each time-major column is one independent group of queries.
+        // scale -> max and scale -> shift have a common reader. The result
+        // of shift is read on the opposite side by both sum and conversion.
+        const auto pairColumns=[&](I reader,bool mirror) {
+          if(!residentWindow || !sinks) return;
+          auto &node=nodes.back();
+          node.pairedColumnReader=reader;
+          node.replicateColumns=mirror;
+          node.function->setAttr("ftlpu.paired_column_reader",mlir::IntegerAttr::get(
+              mlir::IntegerType::get(&context,64),reader));
+        };
+        pairColumns(0,false);
         auto blockMax=flashTimeOp(prefix+".row_max",score,"multiply","f32",nullptr,1.f,"max");
-        auto nextMax=first?flashTimeOp(prefix+".max_update",maximum,"max","f32",&blockMax):blockMax;
-        if(!first && sinks)nextMax=flashTimeOp(prefix+".sink_max",nextMax,"max","f32",&sink);
+        pairColumns(1,true);
+        auto nextMax=update?flashTimeOp(prefix+".max_update",maximum,"max","f32",&blockMax):blockMax;
+        if(!update && sinks)nextMax=flashTimeOp(prefix+".sink_max",nextMax,"max","f32",&sink);
         auto probability=flashExpDifference(prefix+".shift_exp",score,nextMax);
+        pairColumns(1,false);
         // A one-key tile already is its FP32 column sum; reuse the producer.
         const bool singleBlock=first==0 && (first+tile>=kt ||
             (causal && first+tile>position+(qr+live-1)/group));
@@ -264,7 +314,8 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
           inverse=flashSumInverse(prefix+".row_sum_inverse",probability);
         else blockSum=keys==1?probability:
             flashTimeOp(prefix+".row_sum",probability,"multiply","f32",nullptr,1.f,"add");
-        if(!first && sinks) {
+        pairColumns(0,true);
+        if(!update && sinks) {
           auto sinkProbability=flashExpDifference(prefix+".sink_exp",sink,nextMax);
           blockSum=flashTimeOp(prefix+".sink_sum",blockSum,"add","f32",&sinkProbability);
         }
@@ -286,21 +337,44 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
                               "multiply","f32",true);
         } else {
           auto packed=flashTimeOp(prefix+".probability_bf16",probability,"multiply","bf16",nullptr,1.f);
+          pairColumns(0,true);
           if(keys<tile) {
             // Only PV needs padding; do not feed padded keys into m or l.
             auto zero=flashTimeOp(prefix+".zero_probability",sliceRows(packed,0,1),"multiply","bf16",nullptr,0.f);
             V indices;for(I t=keys;t<tile;++t)for(I c=0;c<2*tile;++c)indices.push_back(c);
             packed=concat({packed,view(zero,indices,{tile-keys,2*tile})});
           }
-          V pt; for(I s=0;s<2;++s)for(I key=0;key<tile;++key)for(I row=0;row<tile;++row)
-            pt.push_back(key*2*tile+s*tile+row);
           Tensor productType;productType.shape={2,live,vd};productType.dtype="f32";
-          product=lowerTimeMajorProbabilityValue(prefix+".pv",view(packed,pt,{2,tile,tile}),
-              valueTile,live,productType,retainKv?&sharedValues[first]:nullptr,
-              reverseInitialPv && first==0);
+          if(residentWindow) {
+            V order;
+            std::vector<Tensor> values;
+            for(I s=0;s<2;++s) {
+              for(I r=0;r<tile;++r)for(I t=0;t<kt;++t)
+                order.push_back(t*2*tile+s*tile+r);
+              for(const auto &entry:sharedKvRows) {
+                auto rows=entry.second;rows.shape={2*tile,vd};
+                values.push_back(sliceRows(rows,s*tile,tile));
+              }
+            }
+            // Expose V columns to the same native weight-column planner
+            // as Q. The shared RHS keeps this transpose across head tiles.
+            V columns;
+            for(I s=0;s<2;++s)for(I d=0;d<vd;++d)for(I t=0;t<kt;++t)
+              columns.push_back((s*kt+t)*vd+d);
+            auto window=view(concat(values),columns,{2,vd,kt});
+            ActivationLhsTiles probabilities;
+            product=lowerActivationBatchMatmul(prefix+".pv",view(packed,order,{2,tile,kt}),
+                window,productType,true,&probabilities,&windowValues,true);
+          } else {
+            V pt; for(I s=0;s<2;++s)for(I key=0;key<tile;++key)for(I row=0;row<tile;++row)
+              pt.push_back(key*2*tile+s*tile+row);
+            product=lowerTimeMajorProbabilityValue(prefix+".pv",view(packed,pt,{2,tile,tile}),
+                valueTile,live,productType,retainKv?&sharedValues[first]:nullptr,
+                reverseInitialPv && first==0);
+          }
           product.shape={2*live,vd};
         }
-        if(first) {
+        if(update) {
           auto alpha=flashExpDifference(prefix+".rescale",maximum,nextMax);
           denominator=flashTimeOp(prefix+".denominator_scale",denominator,"multiply","f32",&alpha);
           const bool last=first+tile>=kt || (causal && first+tile>position+(qr+live-1)/group);
@@ -314,15 +388,22 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
           numerator=flashBinary(prefix+".numerator_add",numerator,product,"add","f32",true);
         } else { denominator=blockSum; numerator=product; }
         maximum=nextMax;
-        // FP32 m/l/U are materialized; no live FU context crosses a reload.
-        nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
+        // Independent inverse and coefficient packing can occupy the PV
+        // window. The normalized result still depends on every FP32 column.
+        // Keep the terminal PV cut as well: the following pair's MEM
+        // preparation can extend back across the normalization marker.
+        if(!pipeline || !pairsPerImage || (!overlapPairs && qr+tile>=queryRows))
+          nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
       }
       const auto prefix=name+".group"+std::to_string(pair)+".q"+std::to_string(qr);
       if(inverse.shape.empty())inverse=flashTimeOp(prefix+".inverse",denominator,"reciprocal","f32");
       // Normalize in the same value-lane layout and write final BF16 words
       // directly. This also applies when a single KV tile supplied U.
       auto result=flashBinary(prefix+".normalize",numerator,flashRowCoefficients(prefix+".inverse_rows",inverse,live,tile),"multiply","bf16",true);
-      nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
+      // Reserve the reload point at the last head of a complete image.
+      // Otherwise independent KV gathers may start under the context tail.
+      if(!residentWindow || (qr+tile>=queryRows && !overlapPairs))
+        nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
       const I liveSides=pairHeads?2:std::min<I>(2,groups-pair);
       for(I side=0;side<liveSides;++side)
         grouped[pair+(pairHeads?0:side)].push_back(sliceRows(result,side*live,live));
@@ -335,5 +416,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
   for(I ni=firstNode;ni<I(nodes.size());++ni)
     if(nodes[ni].module)
       nodes[ni].function->setAttr("ftlpu.tight_serial_schedule",mlir::UnitAttr::get(&context));
+  if(residentAttention)
+    for(I ni=firstNode;ni<I(nodes.size());++ni)nodes[ni].residentAttention=true;
   return view(groupedOutput,order,out.shape);
 }

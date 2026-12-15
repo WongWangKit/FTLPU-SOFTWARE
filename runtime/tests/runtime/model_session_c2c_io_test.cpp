@@ -169,12 +169,27 @@ void test_mixed_bank_output_pieces()
     }
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
-    session.load(std::move(package));
+    session.load(package);
+    session.retain_output_in_ddr("output");
     session.set_input("left",a);
     session.set_input("right",b);
     session.run();
     if (session.value("output") != expected || session.stats().c2c_egress_cycles == 0)
         throw std::runtime_error("mixed-bank output did not read both physical banks through C2C");
+
+    // Source pieces alternate banks. Rebind two complete, adjacent logical
+    // row ranges and verify both calls use the same physical DDR device.
+    ModelSession consumer(*system);
+    consumer.load(std::move(package), session.first_free_ddr_address());
+    const auto state = session.stored_output("output");
+    consumer.bind_ddr_input("left", state, 0);
+    consumer.bind_ddr_input("right", state, a.size());
+    consumer.run();
+    auto secondExpected = a;
+    secondExpected.insert(secondExpected.end(), b.begin(), b.end());
+    if (consumer.value("output") != secondExpected || consumer.stats().host_uploads != 0 ||
+        consumer.stats().c2c_ingress_bytes != secondExpected.size())
+        throw std::runtime_error("stored DDR pieces did not reach their consumer through DMA");
 }
 
 void test_coalesced_output_piece_readback()

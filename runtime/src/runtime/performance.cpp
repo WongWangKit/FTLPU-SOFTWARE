@@ -1,3 +1,4 @@
+#include <bit>
 #include "ftlpu/software/runtime/performance.hpp"
 
 #include "ftlpu/core/instruction_codec.hpp"
@@ -170,13 +171,7 @@ void DatapathPerformanceMonitor::sample(const TspSliceSystem& system,
         for (std::size_t local = 0; local < mxms_per_hemisphere; ++local) {
             const std::size_t physical =
                 hemisphere * hw::kMxmsPerHemisphere + local;
-            std::size_t active = 0;
-            for (std::size_t tile = 0;
-                 tile < hw::kMxmSupercellsPerPlane; ++tile)
-                for (std::size_t column = 0;
-                     column < hw::kMxmSupercellsPerPlane; ++column)
-                    active += system.mxm_unit(physical).computing_cell(
-                        tile, column) ? 1 : 0;
+            const auto active = system.mxm_unit(physical).core().output().computing_cells;
             auto& stats = mxm_[physical];
             stats.active_slots += active;
             stats.non_idle_cycles += active != 0 ? 1 : 0;
@@ -200,10 +195,8 @@ void DatapathPerformanceMonitor::sample(const TspSliceSystem& system,
     std::size_t active_rows = 0;
     std::size_t useful_rows = 0;
     for (std::size_t tile = 0; tile < VxmSlice::kTileCount; ++tile) {
-        const auto& timeline = vxm.superlane(tile).lane(0).statistics().timeline;
-        if (timeline.empty()) continue;
-        active_rows += timeline.back().active_slots();
-        useful_rows += timeline.back().useful_slots();
+        active_rows += std::popcount(vxm.issued_stages(tile));
+        useful_rows += std::popcount(vxm.arithmetic_stages(tile));
     }
     const std::size_t vxm_active = active_rows * hw::kLanesPerTile;
     const std::size_t vxm_useful = useful_rows * hw::kLanesPerTile;

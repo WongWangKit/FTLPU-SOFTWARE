@@ -88,6 +88,7 @@ struct MemAddressDomain {
     MemAddressPattern address{};
     std::size_t stream{0};
     std::size_t map_stream{0};
+    bool delay3{false};
 
     static MemAddressDomain Read(
         AffineLoopDomain loop,
@@ -717,13 +718,13 @@ inline MemInstruction mem_domain_instruction(
     const auto address = mem_domain_address(instruction, coordinate);
     switch (instruction.opcode) {
     case MemDomainOperation::Read:
-        return MemInstruction::Read(address, instruction.stream);
+        return MemInstruction::Read(address, instruction.stream).with_delay3(instruction.delay3);
     case MemDomainOperation::Write:
-        return MemInstruction::Write(address, instruction.stream);
+        return MemInstruction::Write(address, instruction.stream).with_delay3(instruction.delay3);
     case MemDomainOperation::WriteTap:
-        return MemInstruction::WriteTap(address, instruction.stream);
+        return MemInstruction::WriteTap(address, instruction.stream).with_delay3(instruction.delay3);
     case MemDomainOperation::Gather:
-        return MemInstruction::Gather(instruction.stream, instruction.map_stream);
+        return MemInstruction::Gather(instruction.stream, instruction.map_stream).with_delay3(instruction.delay3);
     }
     throw std::logic_error("MEM ICU 3-D opcode is invalid");
 }

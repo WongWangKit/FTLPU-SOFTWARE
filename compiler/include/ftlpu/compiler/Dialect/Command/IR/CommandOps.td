@@ -9,6 +9,18 @@ def CommandDialect : Dialect {
 class FTLPU_Command_Op<string mnemonic, list<Trait> traits = []>
     : Op<CommandDialect, mnemonic, traits>;
 
+def NativeMxmProgramOp : FTLPU_Command_Op<"native_mxm_program", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Validated ProgramLoader image for the five queues of one native MXM";
+  let arguments = (ins DenseI32ArrayAttr:$words);
+  let assemblyFormat = "attr-dict";
+}
+
+def NativeVxmProgramOp : FTLPU_Command_Op<"native_vxm_program", [MemoryEffects<[MemWrite]>]> {
+  let summary = "ProgramLoader image for the native resident VXM controller";
+  let arguments = (ins DenseI32ArrayAttr:$words);
+  let assemblyFormat = "attr-dict";
+}
+
 def BindingOp : FTLPU_Command_Op<"binding"> {
   let summary = "Runtime-visible tensor binding and physical MEM placement";
   let arguments = (ins I64Attr:$index, StrAttr:$access, StrAttr:$role,

@@ -3,7 +3,9 @@
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "table_input_fixture.hpp"
+#include "ddr_store_replay.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cmath>
 #include <optional>
@@ -12,16 +14,44 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 
+using namespace ftlpu::software::runtime;
+
+struct HandoffContext {
+    std::unique_ptr<ftlpu::C2cDmaSystem> dma;
+    std::uint64_t next_address{};
+    std::set<std::uint32_t> requested;
+    std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>> stored;
+};
+
+// An input line "@ddr:output:byte_offset" references a compiler layout from
+// the preceding stage. The consumer never opens a diagnostic output file.
+static std::pair<std::uint32_t,std::uint64_t> parse_ddr_reference(std::string_view ref) {
+    if (!ref.starts_with("@ddr:")) throw std::invalid_argument("invalid DDR reference");
+    ref.remove_prefix(5);
+    const auto colon = ref.find(':');
+    if (colon == ref.npos) throw std::invalid_argument("missing DDR byte offset");
+    std::uint32_t output{};
+    std::uint64_t offset{};
+    const auto split = ref.data() + colon;
+    const auto end = ref.data() + ref.size();
+    const auto a = std::from_chars(ref.data(), split, output);
+    const auto b = std::from_chars(split + 1, end, offset);
+    if (a.ec != std::errc{} || b.ec != std::errc{} || a.ptr != split || b.ptr != end)
+        throw std::invalid_argument("invalid DDR output index or byte offset");
+    return {output,offset};
+}
+
 // Generic harness: no model arithmetic, shape transforms or reference outputs.
 // Each compiled stage executes its actual ICU program against C2C-uploaded bindings.
-int main(int argc, char** argv)
-try {
+static int run_stage(int argc, char** argv, HandoffContext* handoff) {
     using namespace ftlpu::software::runtime;
     const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
-    std::cout << "sxm_architecture=fifo\n";
+    std::cout << "sxm_architecture="
+              << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
     if (argc != 4 && argc != 5) throw std::runtime_error("usage: compiled_stage_file_runner program.ftlpu inputs.txt output-prefix [runtime-pipeline.csv]");
 #ifdef FTLPU_FILE_RUNNER_LINK_CHECK
 #ifdef _WIN32
@@ -37,7 +67,7 @@ try {
             std::cerr << "iMEM overflow kind=" << static_cast<int>(queue.kind)
                       << " queue=" << queue.index << " slots=" << queue.physical_slots
                       << " depth=" << queue.depth << '\n';
-    if (!program.weight_page_uses.empty()
+    if (handoff || !program.weight_page_uses.empty()
         || std::getenv("FTLPU_FILE_RUNNER_MODEL_SESSION") != nullptr) {
         // Use the generic executable session for paging, or explicitly for
         // C2C I/O of a resident program. Paged compiler images already carry
@@ -50,6 +80,7 @@ try {
         invocation.name = "layer";
         std::vector<std::pair<std::string,std::vector<std::uint8_t>>> initialInputs;
         std::vector<std::pair<std::string,TableInputFixture>> tableInputs;
+        std::map<std::string,std::pair<std::uint32_t,std::uint64_t>> ddrInputs;
         std::ifstream listing(argv[2]);
         if (!listing) throw std::runtime_error("cannot read input list");
         std::string path;
@@ -70,6 +101,15 @@ try {
             const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(),
                 [&](const auto& b) { return b.access == BindingAccess::Input && b.index == index; });
             if (binding == program.bindings.end()) throw std::runtime_error("missing input binding");
+            if (path.starts_with("@ddr:")) {
+                if (!handoff || scale || binding->paged_weight)
+                    throw std::runtime_error("DDR reference requires a physical handoff activation binding");
+                const auto name = "input" + std::to_string(index);
+                ddrInputs.emplace(name,parse_ddr_reference(path));
+                package.values.push_back({name,binding->element_type,binding->shape,true,false});
+                invocation.inputs.push_back({index++,name});
+                continue;
+            }
             if(path.starts_with("@table:")) {
                 if(binding->paged_weight || scale)throw std::runtime_error("row table is an unquantized activation input");
                 const auto name="input"+std::to_string(index);
@@ -107,11 +147,25 @@ try {
             invocation.outputs.push_back({b.index, name});
         }
         package.invocations.push_back(invocation);
-        auto dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{}, 16,
+        std::unique_ptr<ftlpu::C2cDmaSystem> localDma;
+        auto& dma = handoff ? handoff->dma : localDma;
+        if (!dma) dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{}, 16,
             ftlpu::SystemHardwareConfiguration{}, sxmArchitecture);
         ModelSession session(*dma);
         if (argc == 5) session.enable_execution_trace();
-        session.load(std::move(package));
+        session.load(std::move(package), handoff ? handoff->next_address : 0);
+        std::ofstream storeImem;
+        if (handoff) {
+            for (const auto index : handoff->requested)
+                session.retain_output_in_ddr("output" + std::to_string(index));
+            if (!handoff->requested.empty() && std::getenv("FTLPU_FILE_RUNNER_TRACE_DDR_STORE_IMEM")) {
+                storeImem.open(std::string(argv[3]) + ".ddr_store_icu.tsv");
+                if (!storeImem) throw std::runtime_error("cannot open DDR store iMEM trace");
+                session.trace_ddr_store_imem(storeImem);
+            }
+            for (const auto& [name,ref] : ddrInputs)
+                session.bind_ddr_input(name,handoff->stored.at(ref.first),ref.second);
+        }
         for (const auto& [name,bytes] : initialInputs) session.set_input(name,bytes);
         for(const auto& [name,fixture]:tableInputs) {
             fixture.initialize(*dma);
@@ -210,6 +264,28 @@ try {
             std::ofstream file(std::string(argv[3]) + "." + std::to_string(b.index) + ".bin", std::ios::binary);
             file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
+        if (handoff) {
+            handoff->next_address = session.first_free_ddr_address();
+            std::ofstream spans(std::string(argv[3]) + ".ddr_handoff.tsv");
+            spans << "direction\tbinding\tbank\themisphere\tslice\trow\twords\tddr_address\n";
+            for (const auto index : handoff->requested) {
+                auto source = session.stored_output("output" + std::to_string(index));
+                for (auto it = source->words.begin(); it != source->words.end();) {
+                    const auto [bank,side,slice,row] = it->first;
+                    const auto address = it++->second;
+                    std::size_t count = 1;
+                    while (it != source->words.end() && it->first == StoredDdrBinding::Word{bank,side,slice,row+count}
+                           && it->second == address+count*ftlpu::hw::kPhysicalVectorBytes) { ++it; ++count; }
+                    spans << "store\t" << index << '\t' << bank << '\t' << side << '\t' << slice << '\t'
+                          << row << '\t' << count << '\t' << address << '\n';
+                }
+                handoff->stored.emplace(index,std::move(source));
+            }
+            for (const auto& [index,s] : session.ddr_input_segments())
+                spans << "load\t" << index << '\t' << s.bank << '\t' << unsigned(s.hemisphere) << '\t'
+                      << s.slice << '\t' << s.base_row << '\t' << s.vector_count << '\t' << s.ddr4_address << '\n';
+            if (!spans) throw std::runtime_error("cannot save DDR handoff evidence");
+        }
         const auto& stats = session.stats();
         const auto& ddr = dma->ddr4().config();
         std::cout << "ddr_peak_bytes_per_second=" << ddr.peak_bandwidth_bytes_per_second
@@ -280,6 +356,25 @@ try {
     if (!outputs) throw std::runtime_error("program has no output bindings");
     std::cout << "cycles=" << cycleOffset << " outputs=" << outputs << " imem_segments=" << segments.size() << '\n';
     return 0;
+}
+
+int main(int argc, char** argv) try {
+    if (argc >= 2 && std::string_view(argv[1]) == "--replay-ddr-store")
+        return replay_ddr_store(argc,argv);
+    if (argc < 2 || std::string_view(argv[1]) != "--handoff") return run_stage(argc,argv,nullptr);
+    if (argc != 10)
+        throw std::invalid_argument("--handoff requires program inputs output-prefix pipeline.csv for each of two stages");
+    HandoffContext handoff;
+    std::ifstream listing(argv[7]);
+    if (!listing) throw std::runtime_error("cannot open second-stage input list");
+    for (std::string line; std::getline(listing,line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with("@ddr:")) handoff.requested.insert(parse_ddr_reference(line).first);
+    }
+    if (handoff.requested.empty()) throw std::runtime_error("handoff requires at least one stored DDR reference");
+    if (const auto rc = run_stage(5,argv+1,&handoff)) return rc;
+    handoff.requested.clear();
+    return run_stage(5,argv+5,&handoff);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -8,6 +8,7 @@
 #include "ftlpu/system/c2c_dma_system.hpp"
 
 #include <bit>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -100,9 +101,18 @@ private:
         }
       }};
   rt::CModelRuntime timed_runtime_{*c2c_};
+  std::filesystem::path radix_trace_;
+  std::ofstream submission_log_;
+  std::size_t traced_submissions_{}, trace_origin_{};
 
   std::uint64_t run_timed(const rt::BinaryProgram &program, bool arithmetic) {
     const auto begin = c2c_->cycle();
+    if (!radix_trace_.empty()) {
+      if (!traced_submissions_)
+        trace_origin_ = begin;
+      timed_runtime_.configure_execution_trace_segment(begin - trace_origin_,
+                                                        traced_submissions_ != 0);
+    }
     timed_runtime_.load_timed(program);
     configure_arithmetic(arithmetic);
     if (!timed_runtime_.run_until_complete(program.max_cycle + 1'000'000))
@@ -110,6 +120,17 @@ private:
     const auto &stats = timed_runtime_.program_load_statistics();
     if (!stats.program_start || !stats.kernel_done_cycle || !stats.dma_bytes)
       throw std::runtime_error("missing timed instruction DMA completion");
+    if (!radix_trace_.empty()) {
+      timed_runtime_.record_execution_trace_interval(0, *stats.program_start - begin,
+          "C2C.ProgramLoad", "radix ICU image");
+      timed_runtime_.record_execution_trace_interval(*stats.program_start - begin,
+          *stats.kernel_done_cycle - begin, "Session.Invocation", "radix device submission");
+      const auto file = "submission_" + std::to_string(traced_submissions_++) + ".bin";
+      rt::write_binary_program(program, radix_trace_ / file);
+      submission_log_ << file << ',' << begin - trace_origin_ << ','
+                      << *stats.program_start - trace_origin_ << ','
+                      << *stats.kernel_done_cycle - trace_origin_ << '\n';
+    }
     round_trip.program_load.cycles += *stats.program_start - begin;
     round_trip.program_load.ddr_bytes += stats.dma_bytes;
     ++round_trip.program_load.calls;
@@ -128,6 +149,18 @@ private:
   void flush_parameters();
 
 public:
+  void trace_radix(const std::filesystem::path &directory) {
+    std::filesystem::create_directories(directory);
+    radix_trace_ = directory;
+    submission_log_.exceptions(std::ios::failbit | std::ios::badbit);
+    submission_log_.open(directory / "submissions.csv");
+    submission_log_ << "program,load_start,program_start,kernel_done\n";
+    timed_runtime_.enable_execution_trace();
+  }
+  void finish_radix_trace() const {
+    if (traced_submissions_)
+      timed_runtime_.write_execution_trace_csv(radix_trace_ / "runtime.pipeline.csv");
+  }
   void begin_timed_radix(bool fused) {
     timed_ = true;
     fused_ = fused;
@@ -580,6 +613,11 @@ void Device::flush_parameters() {
 } // namespace
 
 int main(int argc, char **argv) try {
+  std::optional<std::filesystem::path> trace_directory;
+  if (argc >= 3 && std::string_view(argv[argc - 2]) == "--radix-trace-dir") {
+    trace_directory = argv[argc - 1];
+    argc -= 2;
+  }
   std::optional<ExecutionPlan> compiled;
   if (argc > 1 && std::string_view(argv[1]) == "--compiled") {
     if (argc != 3)
@@ -642,6 +680,11 @@ int main(int argc, char **argv) try {
   if (fused_radix && !adjacent)
     throw std::invalid_argument(
         "fused-radix requires adjacent bucket selection");
+  if (trace_directory) {
+    if (!timed_radix)
+      throw std::invalid_argument("radix trace requires timed or fused radix");
+    device.trace_radix(*trace_directory);
+  }
   std::mt19937 rng(51219);
   constexpr std::array e2m1{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
   const auto decode = [e2m1](U code, float scale) {
@@ -914,6 +957,7 @@ int main(int argc, char **argv) try {
   std::cout << ",\"indices\":[";
   for (U i = 0; i < k; ++i)
     std::cout << (i ? "," : "") << actual[i];
+  device.finish_radix_trace();
   std::cout << "]}\n";
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

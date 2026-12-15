@@ -45,7 +45,8 @@ def execute(args, enabled):
     assert len(pages) == 3
     metrics = trace_metrics(out / 'runtime.pipeline.csv')
     run([exe('runtime', 'ftlpu_icu_program_export'), out / 'actual.runtime.ftlpu',
-         out / 'runtime_icu_programs', '--pre-execution-dir', out / 'actual.pre_execution'],
+         out / 'runtime_icu_programs', '--pre-execution-dir', out / 'actual.pre_execution',
+         '--compute-imem-segments'],
         out / 'export.log', env)
     return paths, dict(errors=errors, runtime=metrics)
 

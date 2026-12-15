@@ -302,7 +302,7 @@ try {
     if (args.pipeline == "ftlpu-verify-plan") {
         if (mlir::failed(ftlpu::compiler::plan::verifySymbolicPlan(*module)))
             throw std::runtime_error("expected a verified symbolic graph plan");
-        if (args.require_resolved_handoffs && mlir::failed(ftlpu::compiler::plan::verifyResolvedHandoffs(*module)))
+        if (mlir::failed(ftlpu::compiler::plan::verifyResolvedHandoffs(*module)))
             return 1;
         if (!args.kernel_input.empty()) {
             auto kernel = mlir::parseSourceFile<mlir::ModuleOp>(args.kernel_input.string(), &context);
@@ -404,7 +404,7 @@ try {
             throw std::runtime_error("stage output would overwrite an input");
         mlir::PassManager pm(&context);
         if (args.pipeline=="ftlpu-kernel-to-plan") {
-            pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),args.require_resolved_handoffs));
+            pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass(args.output.string()));
             return mlir::failed(pm.run(*module)) ? 1 : 0;
         }
         if ((*funcs.begin())->hasAttr("ftlpu.logical_inputs") || (*funcs.begin())->hasAttr("ftlpu.bound_tensor_graph")) {
@@ -413,7 +413,7 @@ try {
             if (!current || std::filesystem::absolute(current.getValue().str()).lexically_normal()!=directory.lexically_normal())
                 (*funcs.begin())->setAttr("ftlpu.artifact_directory",mlir::StringAttr::get(&context,directory.string()));
         }
-        if (replayTensor) pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input.string(),args.weight_bank,args.require_resolved_handoffs));
+        if (replayTensor) pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input.string(),args.weight_bank));
         else {
             auto function=*funcs.begin();
             if (function->hasAttr("ftlpu.bound_tensor_graph")) {
@@ -468,8 +468,8 @@ try {
             ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
     if (args.pipeline == "ftlpu-stablehlo-to-tensor" || args.pipeline == "ftlpu-stablehlo-to-stream"
         || args.pipeline == "ftlpu-stablehlo-to-schedule" || args.pipeline == "ftlpu-stablehlo-to-commands") {
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,args.require_resolved_handoffs));
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank));
         if (args.pipeline!="ftlpu-stablehlo-to-tensor")
             pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
     }

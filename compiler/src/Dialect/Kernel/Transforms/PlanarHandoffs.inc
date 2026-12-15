@@ -5,9 +5,8 @@ struct PlanarHandoff {
   ReadPlan view;
 };
 
-// W8 page sums can narrow to BF16 in place while retaining alternating
-// hemisphere storage. A vector input that requires a mirrored planar word
-// must gather that word before execution.
+// A vector port requiring mirrored words must gather an alternating
+// hemisphere result, including a BF16 drain from the final MXM K page.
 bool needsPairedWordGather(const Node &consumer,I operand) const {
   const auto &v=consumer.inputs[operand];
   if(v.external() || v.dtype!="bf16" || v.refs.empty() || !consumer.module ||
@@ -19,7 +18,11 @@ bool needsPairedWordGather(const Node &consumer,I operand) const {
       }))return false;
   const auto sources=v.refs.producers();
   return llvm::any_of(sources,[&](Key source) {
-    return source.first>=0 && planner.nodes[source.first].pairedPageSum;
+    if (source.first<0) return false;
+    const auto &writer=planner.nodes[source.first];
+    return writer.pairedPageSum ||
+        (source.second>=0 && source.second<I(writer.out.size()) && writer.out[source.second] &&
+         text(writer.out[source.second],"kind")=="fp16_hemisphere_pair_planar");
   });
 }
 

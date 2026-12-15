@@ -1,3 +1,5 @@
+#include "mlir/IR/IRMapping.h"
+#include "ftlpu/compiler/Analysis/csa2_graph.hpp"
 // BinaryProgram crosses this tool/library ABI boundary by value.
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
@@ -6,13 +8,16 @@
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp"
 #include "ftlpu/compiler/Target/command_binary.hpp"
+#include "ftlpu/compiler/Target/graph_weight_paging.hpp"
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
+#include "ftlpu/compiler/Target/native_w8_tile.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Target/packed_fp4_page.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/model_package.hpp"
 #include "ftlpu/software/runtime/csa2_program.hpp"
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
@@ -36,6 +41,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <sstream>
 #include <sstream>
 #include <stdexcept>
@@ -43,6 +50,9 @@
 #include <vector>
 
 namespace {
+
+#include "DeviceTaskPackage.inc"
+#include "DeviceTaskImages.inc"
 
 enum class InputStage {
     StableHlo,
@@ -54,6 +64,9 @@ enum class InputStage {
 };
 
 struct Args {
+    bool emitDeviceTasks=false;
+    std::filesystem::path deviceTaskInputs;
+    std::string projection_paging;
     std::filesystem::path input;
     std::filesystem::path output;
     std::filesystem::path logical_inputs;
@@ -109,6 +122,8 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--input-plan") args.input_plan = next();
         else if (argument == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
         else if (argument == "--emit-plan") args.emit_plan = true;
+        else if (argument == "--emit-device-tasks") args.emitDeviceTasks = true;
+        else if (argument == "--device-task-inputs") args.deviceTaskInputs=next();
         else if (argument == "--logical-inputs") args.logical_inputs = next();
         else if (argument == "--input-stage")
             args.input_stage = parse_input_stage(next());
@@ -187,6 +202,11 @@ Args parse_args(int argc, char** argv)
             else
                 throw std::runtime_error(
                     "unknown Attention schedule strategy: " + value);
+        } else if (argument == "--projection-paging") {
+            args.projection_paging = next();
+            if (args.projection_paging != "capacity" && args.projection_paging != "bandwidth" &&
+                args.projection_paging != "bandwidth-uniform" && args.projection_paging != "bandwidth-local")
+                throw std::runtime_error("--projection-paging expects capacity, bandwidth-uniform, bandwidth-local or bandwidth");
         } else if (argument == "--projection-rope-overlap") {
             args.projection_rope_overlap_specified = true;
             const std::string value = next();
@@ -209,12 +229,16 @@ Args parse_args(int argc, char** argv)
             throw std::runtime_error("unknown argument: " + argument);
         }
     }
+    if (!args.deviceTaskInputs.empty() && !args.emitDeviceTasks)
+        throw std::runtime_error("--device-task-inputs requires --emit-device-tasks");
     if (args.input.empty() || args.output.empty())
         throw std::runtime_error(
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
             "[--logical-inputs logical-tensor-files.txt (kernel input)] "
             "[--emit-plan (write symbolic Plan IR for a connected Kernel graph)] "
+            "[--emit-device-tasks (output a manifest of images at planned drains)] "
+            "[--device-task-inputs inputs.txt (also build a model package with SRAM handoffs)] "
             "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
             "[--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
@@ -227,7 +251,7 @@ Args parse_args(int argc, char** argv)
             "[--direct-ffn-up-3d (standalone, SRAM-preloaded)] "
             "[--ffn-schedule tail|fused] "
             "[--attention-schedule tail|fused] "
-            "[--projection-rope-overlap on|off] "
+            "[--projection-rope-overlap on|off] [--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
             "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
             "[--triton-attention-projections q|k|v|qkv] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
@@ -344,40 +368,22 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
                bool configured_target)
 {
     namespace csa2 = ftlpu::software::runtime::csa2;
-    using namespace ftlpu::compiler::kernel;
-    IndexerScoreOp score;
-    Top512IndicesOp top;
-    unsigned score_count = 0, top_count = 0;
-    module.walk([&](IndexerScoreOp op) { score = op; ++score_count; });
-    module.walk([&](Top512IndicesOp op) { top = op; ++top_count; });
-    if (!score_count && !top_count) return false;
-    if (score_count > 1 || top_count > 1 || !configured_target ||
+    using namespace ftlpu::compiler::tensor;
+    const auto functions = module.getOps<mlir::func::FuncOp>();
+    if (!llvm::hasSingleElement(functions))
+        throw std::runtime_error("CSA2 emission requires one bound Tensor function");
+    auto [score, top] = ftlpu::compiler::csa2Tasks<IndexerScoreTaskOp,Top512TaskOp>(*functions.begin());
+    mlir::Builder builder(module.getContext());
+    if ((score && score.getPhysicalPorts() != csa2Ports(builder, true)) ||
+        (top && top.getPhysicalPorts() != csa2Ports(builder, false)))
+        throw std::runtime_error("CSA2 Tensor ports conflict with the executable ABI");
+    if (!configured_target ||
         args.weight_bank >= 0 || args.direct_ffn_up_3d ||
         args.verify_icu_issues || args.common_barrier ||
-        args.sxm_architecture == "wide" || !args.triton.manifest.empty())
-        throw std::runtime_error("CSA2 requires its configured LPU32 local-SXM target and placement");
+        !args.triton.manifest.empty())
+        throw std::runtime_error("CSA2 requires its configured LPU32 FIFO SXM target and placement");
     if (mlir::failed(mlir::verify(module)))
-        throw std::runtime_error("invalid CSA2 Kernel IR");
-    auto root = score ? score.getOperation() : top.getOperation();
-    auto function = root->getParentOfType<mlir::func::FuncOp>();
-    auto functions = module.getOps<mlir::func::FuncOp>();
-    if (!function || !function.getBody().hasOneBlock() ||
-        std::distance(functions.begin(), functions.end()) != 1)
-        throw std::runtime_error("CSA2 lowering expects one standalone function");
-    auto& body = function.getBody().front();
-    auto result = llvm::dyn_cast<mlir::func::ReturnOp>(body.getTerminator());
-    const auto output = top ? mlir::Value(top.getIndices()) : mlir::Value(score.getScores());
-    if (&body.front() != root || !result || result.getNumOperands() != 1 ||
-        result.getOperand(0) != output ||
-        (top ? top->getNextNode() : score->getNextNode()) != result.getOperation() ||
-        (score && top && (score->getNextNode() != top.getOperation() ||
-                         top.getScores() != score.getScores())))
-        throw std::runtime_error("CSA2 expects a standalone kernel or the connected Indexer-to-Top512 result");
-    const auto operands = root->getOperands();
-    if (operands.size() != body.getNumArguments() ||
-        !std::equal(operands.begin(), operands.end(), body.args_begin()))
-        throw std::runtime_error("CSA2 input order is query, keys, head weights or standalone scores");
-
+        throw std::runtime_error("invalid CSA2 Tensor IR");
     const auto scores = score ? score.getScores().getType() : top.getScores().getType();
     const auto count = scores.getDimSize(0);
     if (count < 512 || count > 16384 || (top && top.getIndices().getType().getDimSize(0) != 512))
@@ -390,9 +396,9 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
         if (heads > 32 || dimension > 128)
             throw std::runtime_error("CSA2 Indexer exceeds the Direct16 head or dimension limit");
         plan.indexer = csa2::lower_indexer({plan.candidates,
-            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)});
+            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)}, score.getGroupsPerPage());
     }
-    if (top) plan.top512 = csa2::lower_top512(plan.candidates, 64);
+    if (top) plan.top512 = csa2::lower_top512(plan.candidates, top.getPackLimit());
     if (args.output.has_parent_path())
         std::filesystem::create_directories(args.output.parent_path());
     csa2::write_csa2_plan(plan, args.output);
@@ -602,15 +608,17 @@ try {
         args.input.string(), &context);
     if (!module) return 1;
     if (!args.logical_inputs.empty()) bind_logical_inputs(*module, args);
-    if (!args.input_plan.empty()) {
-        auto funcs = module->getOps<mlir::func::FuncOp>();
+    auto funcs = module->getOps<mlir::func::FuncOp>();
+    const bool connectedKernel = args.input_stage == InputStage::Kernel && !args.emit_plan &&
+        llvm::hasSingleElement(funcs) && (*funcs.begin())->hasAttr("ftlpu.logical_inputs");
+    if (!args.input_plan.empty() || connectedKernel) {
         if (!llvm::hasSingleElement(funcs))
             throw std::runtime_error("--input-plan requires one Kernel function");
         const auto dir = std::filesystem::absolute(args.output).parent_path();
         std::filesystem::create_directories(dir);
         const auto outputs = connected_outputs(args, dir);
         protect_connected_input(args.input, outputs);
-        protect_connected_input(args.input_plan, outputs);
+        if (!args.input_plan.empty()) protect_connected_input(args.input_plan, outputs);
         if (auto bindings=(*funcs.begin())->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs"))
         for (auto binding : bindings) {
             auto file = mlir::dyn_cast<mlir::StringAttr>(binding);
@@ -619,6 +627,8 @@ try {
         }
         (*funcs.begin())->setAttr("ftlpu.artifact_directory", mlir::StringAttr::get(&context,dir.string()));
     }
+    if (!args.projection_paging.empty())
+        (*module)->setAttr("ftlpu.projection_paging", mlir::StringAttr::get(&context,args.projection_paging));
     if (args.emit_plan) {
         auto functions = module->getOps<mlir::func::FuncOp>();
         if (!llvm::hasSingleElement(functions) || (*functions.begin()).isDeclaration())
@@ -655,11 +665,10 @@ try {
     if (args.input_stage == InputStage::StableHlo)
         for (auto function : module->getOps<mlir::func::FuncOp>())
             ftlpu::compiler::recognize_csa2_kernels(function);
-    if ((args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) &&
-        !args.emit_plan && args.input_plan.empty() && !args.require_resolved_handoffs &&
-        lower_csa2(*module, args, args.target_config.empty() ||
-            target.to_attribute(&context) == load_target({}).to_attribute(&context)))
-        return 0;
+    const bool hasCsa2 = module->walk([](mlir::Operation *op) {
+        return llvm::isa<ftlpu::compiler::kernel::IndexerScoreOp,ftlpu::compiler::kernel::Top512IndicesOp>(op)
+            ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
+    }).wasInterrupted();
     if (args.direct_ffn_up_3d
         && args.input_stage != InputStage::Stream)
         throw std::runtime_error(
@@ -734,7 +743,7 @@ try {
         (*module)->setAttr("ftlpu.external_sram_preload",
             mlir::BoolAttr::get(&context, true));
 
-    if (args.input_stage==InputStage::StableHlo && (args.emit_plan || !args.input_plan.empty())) {
+    if (args.input_stage==InputStage::StableHlo && (hasCsa2 || args.emit_plan || !args.input_plan.empty())) {
         mlir::PassManager frontend(&context);
         frontend.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
         if (mlir::failed(frontend.run(*module))) return 1;
@@ -745,18 +754,20 @@ try {
         if (!args.triton.manifest.empty())
             passes.addPass(ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),args.require_resolved_handoffs));
+            ftlpu::compiler::create_kernel_to_plan_pass(args.output.string()));
         return mlir::failed(passes.run(*module)) ? 1 : 0;
     }
     if (args.input_stage == InputStage::Kernel &&
-        module->walk([](mlir::Operation *op) {
+        (hasCsa2 || module->walk([](mlir::Operation *op) {
             return llvm::isa<ftlpu::compiler::kernel::PackedFp4ProjectionOp,ftlpu::compiler::kernel::MoeOp>(op)
                 ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
-        }).wasInterrupted()) {
+        }).wasInterrupted())) {
         mlir::PassManager fixed(&context);
-        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
-        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,args.require_resolved_handoffs));
+        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
+        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank));
         if (mlir::failed(fixed.run(*module))) return 1;
+        if (hasCsa2)
+            return lower_csa2(*module, args, target.to_attribute(&context) == load_target({}).to_attribute(&context)) ? 0 : 1;
         using PackedFp4ProjectionOp=ftlpu::compiler::tensor::PackedFp4PageTaskOp;
         PackedFp4ProjectionOp packed;
         module->walk([&](PackedFp4ProjectionOp op) { packed=op; });
@@ -829,9 +840,9 @@ try {
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         if (args.input_plan.empty())
-            passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},args.require_resolved_handoffs));
+            passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
         passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,args.require_resolved_handoffs));
+            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank));
         passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
@@ -857,6 +868,14 @@ try {
         && args.input_stage != InputStage::Command)
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_verify_schedule_pass());
+    if (args.emitDeviceTasks) {
+        if (args.direct_ffn_up_3d || args.input_stage==InputStage::Command)
+            throw std::invalid_argument("device-task emission requires a physical Schedule");
+        if (mlir::failed(passes.run(loweringModule)))
+            throw std::runtime_error("device-task Schedule lowering failed");
+        writeDeviceTaskImages(loweringModule,args.output,args.verify_icu_issues,args.deviceTaskInputs);
+        return ftlpu::software::runtime::BinaryProgram{};
+    }
     if (!args.direct_ffn_up_3d
         && args.input_stage != InputStage::Command)
         passes.addNestedPass<mlir::func::FuncOp>(
@@ -879,6 +898,7 @@ try {
     int64_t selectedCompactQueryGroups=-1;
     try {
         program=lowerProgram(*module);
+        if (args.emitDeviceTasks) return 0;
     } catch(const ftlpu::compiler::target::IcuImemCapacityError& capacity) {
         const auto inherited=sourceModule
             ? (*sourceModule)->getAttrOfType<mlir::BoolAttr>("ftlpu.mxm_compact_serial_kv")

@@ -10,9 +10,14 @@ struct GraphRegionMark {
   mlir::Operation *preparationEnd=nullptr;
   mlir::Operation *nativeEnd=nullptr;
   std::string barrier;
+  // Half-open capture windows, one per logical column. MEM issue and
+  // delayed writeback are reserved for the entire train as a single region.
+  struct Column { I node,first,end; };
+  std::vector<Column> fifoColumns;
 };
 std::optional<GraphRegionMark> graphRegion;
 bool graphScheduleEnabled=false;
+bool inResidentAttention=false;
 std::string graphScheduleBoundary;
 I lastPrefetchConsumer=-1;
 std::set<I> dynamicPageSlices;
@@ -39,7 +44,7 @@ void beginGraphRegion(I index) {
                                       nodeRanges.size(),s.transportDomains.size(),s.transferRegions.size()});
   if(node.activationWindow!=activeActivationPage || node.activationWindow<0)
     activeActivationPage=-1;
-  if(index<=lastPrefetchConsumer && activeActivationPage<0 && !node.residentComputeRegion)
+  if(!inResidentAttention && index<=lastPrefetchConsumer && activeActivationPage<0 && !node.residentComputeRegion)
     graphRegion->barrier="dynamic_prefetch";
   else if(node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvReady ||
           (node.planarBf16Product && (wideProductLanes.at(index).slot ||
@@ -55,7 +60,7 @@ bool finishGraphRegion() {
   for(auto *op=mark.before->getNextNode();op;op=op->getNextNode())ops.push_back(op);
   const auto all=llvm::ArrayRef<mlir::Operation*>(ops);
   const auto &stripe=planner.nodes[mark.node];
-  auto whole=describePhysicalRegion(all,false,stripe.pairedPageSum);
+  auto whole=describePhysicalRegion(all,false,stripe.pairedPageSum,stripe.fifoTileTrain);
   if(stripe.residentStripeFirst>=0 &&
      planner.nodes[stripe.residentStripeFirst+stripe.residentStripeCount-1].opensActivationWindow) {
     // A resident WS wave has several planar input/output bindings but one
@@ -120,9 +125,22 @@ bool finishGraphRegion() {
         if(key.first.starts_with("mem."+std::to_string(side)+"."+std::to_string(slice)+".bank"))
           mark.barrier="dynamic_weight_queue";
     const I streams=s.target.streams().streams_per_direction;
-    for(I id=streams-s.target.streams().c2c_streams_per_direction;id<streams;++id)
-      if(whole.windows.count("sr."+std::to_string(id)) || whole.windows.count("sr."+std::to_string(id+streams)))
-        mark.barrier="dynamic_weight_stream";
+    const I lanes=s.target.streams().c2c_streams_per_direction;
+    if (activeActivationPage>=0 && residentPageRoute(planner.nodes[activeActivationPage])
+        && whole.usesVxmState) {
+      // CommonOverlapCalendar proves actual reverse SR leases from the
+      // linked image. Require enough free full routes in this window too.
+      I free=0;
+      for(I id=streams;id<2*streams;++id) {
+        const auto key="sr."+std::to_string(id);
+        if(!physicalCalendar.count(key) && !whole.windows.count(key))++free;
+      }
+      if(free<lanes)mark.barrier="dynamic_weight_stream";
+    } else {
+      for(I id=streams-lanes;id<streams;++id)
+        if(whole.windows.count("sr."+std::to_string(id)) || whole.windows.count("sr."+std::to_string(id+streams)))
+          mark.barrier="dynamic_weight_stream";
+    }
   }
   const std::string barrier=mark.barrier.empty()?whole.fenceReason:mark.barrier;
   if(!barrier.empty()) {
@@ -157,7 +175,7 @@ bool finishGraphRegion() {
   size_t begin=0;
   const auto append=[&](size_t end) {
     if(end==begin)return;
-    auto region=describePhysicalRegion(all.slice(begin,end-begin),false,stripe.pairedPageSum);
+    auto region=describePhysicalRegion(all.slice(begin,end-begin),false,stripe.pairedPageSum,stripe.fifoTileTrain);
     if(!region.empty())parts.push_back({begin,end,std::move(region)});
     begin=end;
   };
@@ -199,7 +217,7 @@ bool finishGraphRegion() {
     });
     // A direct gathered FIFO consumes SRAM rows and commits all its outputs
     // to SRAM. Its input and delayed output streams have separate lifetimes.
-    const bool directFifo=node.gatheredFifo && node.in.empty() && parts.size()==1;
+    const bool directFifo=(node.gatheredFifo || node.fifoTileTrain) && node.in.empty() && parts.size()==1;
     const bool planarPageSum=node.pairedPageSum && parts.size()==1;
     region.closed=passive || ((native || directFifo || planarPageSum) && reads && writes);
     if(native && region.closed && allocatePrivateSxmInputs(group,mark.node)) {
@@ -223,7 +241,16 @@ bool finishGraphRegion() {
     latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,end);
     latest=std::max(latest,end);
     commitPhysicalRegion(region,delta);
-    physicalPlacements.push_back(J{{"node",mark.node},{"role",passive?"transfer":"kernel"},{"sram_closed",region.closed},
+    if(mark.fifoColumns.size()>1) {
+      for(const auto &column:mark.fifoColumns) {
+        publishGraphReady(column.node,end);
+        physicalPlacements.push_back(J{{"node",column.node},{"role","fifo_column"},
+            {"sram_closed",region.closed},{"serial_start",column.first},
+            {"start",column.first+delta},{"end",column.end+delta},
+            {"train_first_issue",start},{"train_writeback_end",end},
+            {"advanced_by",-delta},{"limiting_resource",limiter}});
+      }
+    } else physicalPlacements.push_back(J{{"node",mark.node},{"role",passive?"transfer":"kernel"},{"sram_closed",region.closed},
         {"serial_start",region.first},{"start",start},{"end",end},
         {"advanced_by",-delta},{"limiting_resource",limiter}});
   }

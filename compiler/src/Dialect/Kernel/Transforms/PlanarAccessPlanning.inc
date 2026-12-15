@@ -136,8 +136,9 @@ bool planMxmWeightColumns(I ni,I operand) {
   if(!op || op.getKind()!="head_matmul")return false;
   const I k=op.getLhs().getType().getDimSize(1);
   const auto &rhs=node.inputs[operand];
-  if(k<=32 || k%32 || op.getLhs().getType().getDimSize(0)!=64 ||
-     rhs.dtype!="bf16" || rhs.shape!=V{2*k,32} || I(rhs.refs.size())!=rhs.size())return false;
+  if(k<32 || k%32 || op.getLhs().getType().getDimSize(0)!=64 ||
+     rhs.dtype!="bf16" || (rhs.shape!=V{2*k,32} && !(k==32 && rhs.shape==V{64,64})) ||
+     I(rhs.refs.size())!=rhs.size())return false;
   const auto first=rhs.refs.front();
   const auto home=cache.at({first.node,first.output});
   const bool partitioned=text(home,"kind")=="token_partition_east_first_planar";
@@ -154,7 +155,7 @@ bool planMxmWeightColumns(I ni,I operand) {
   for(I side=0;side<2;++side)for(I column=0;column<32;++column)for(I i=0;i<k;++i)
     indices.push_back((side*k+i)*32+column);
   std::string reason;
-  auto matrix=view(rhs,indices,{64,k});
+  auto matrix=k==32?planner.columnWords32(rhs):view(rhs,indices,{64,k});
   std::optional<fc::analysis::PlanarReadPlan> columns;
   if(partitioned) {
     const auto &producer=planner.nodes[first.node].outputs[first.output];

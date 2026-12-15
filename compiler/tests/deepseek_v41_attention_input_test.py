@@ -28,7 +28,7 @@ def metrics(actual, expected):
                 finite=bool(np.isfinite(a).all()),max_absolute_error=float(np.max(np.abs(a-b))))
 
 
-def check_icu_export(directory):
+def check_icu_export(directory, *, require_mxm=True):
     """Validate every loaded image, including the MEM transport store."""
     counts = {}
     images = {}
@@ -63,8 +63,20 @@ def check_icu_export(directory):
             images[name] = dict(bytes=len(image), physical_words=words,
                                 decoded_domains=len(groups.get(name, [])))
         assert loaded_words == int(entry['imem_words']), (entry, loaded_words)
-    assert counts.get('MXM_LOAD_MACRO', 0) > 0 and counts.get('MXM_COMPUTE_MACRO', 0) > 0
-    result = dict(status='passed', opcode_domains=counts, physical_images=images)
+    streams = {}
+    native = directory / 'native_mxm_runs.csv'
+    if native.is_file():
+        with native.open(newline='') as stream:
+            for row in csv.DictReader(stream):
+                unit = int(row['unit'])
+                assert int(row['start']) > 0 and int(row['count']) > 0 and int(row['interval']) > 0
+                streams.setdefault(unit, set()).add(row['stream'])
+        assert streams and all({'load', 'compute', 'backend'} <= s for s in streams.values())
+    assert images or streams, 'no loaded ICU images'
+    if require_mxm:
+        assert streams or (counts.get('MXM_LOAD_MACRO', 0) > 0 and counts.get('MXM_COMPUTE_MACRO', 0) > 0)
+    result = dict(status='passed', opcode_domains=counts, physical_images=images,
+                  native_mxm_streams={k: sorted(v) for k,v in streams.items()})
     (directory / 'macro_export_validation.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 

@@ -1451,6 +1451,53 @@ void write_queue_link_source(std::ostream& os,const BinaryProgram& program)
     }
 }
 
+template<class Reader>
+void read_native_compute_section(Reader& reader, BinaryProgram& program)
+{
+    const auto read_words = [&](std::size_t maximum) {
+        const auto count = read_value<std::uint32_t>(reader);
+        if (count == 0 || count > maximum)
+            throw std::runtime_error("native compute image length exceeds CModel capacity");
+        std::vector<std::uint32_t> words(count);
+        for (auto& word : words) word = read_value<std::uint32_t>(reader);
+        return words;
+    };
+    const auto count = read_value<std::uint32_t>(reader);
+    if (count > hw::kMxmCount) throw std::runtime_error("too many native MXM programs");
+    std::array<bool, hw::kMxmCount> seen{};
+    for (unsigned i = 0; i < count; ++i) {
+        auto image = decode_mxm_program_image(read_words(12 + 7 * 4096));
+        if (seen.at(image.program.unit)) throw std::runtime_error("duplicate native MXM program");
+        seen[image.program.unit] = true;
+        program.native_mxm_programs.push_back(std::move(image));
+    }
+    const auto vxm = read_value<std::uint32_t>(reader);
+    if (vxm > 1) throw std::runtime_error("invalid native VXM presence flag");
+    if (vxm) program.native_vxm_program = decode_vxm_program_image(read_words(3 + 25 * 4096));
+}
+
+void write_native_compute_section(std::ostream& os, const BinaryProgram& program)
+{
+    const auto write_words = [&](const std::vector<std::uint32_t>& words) {
+        write_le<std::uint32_t>(os, static_cast<std::uint32_t>(words.size()));
+        for (auto word : words) write_le<std::uint32_t>(os, word);
+    };
+    if (program.native_mxm_programs.size() > hw::kMxmCount)
+        throw std::invalid_argument("too many native MXM programs");
+    write_le<std::uint32_t>(os, static_cast<std::uint32_t>(program.native_mxm_programs.size()));
+    std::array<bool, hw::kMxmCount> seen{};
+    for (const auto& image : program.native_mxm_programs) {
+        if (seen.at(image.program.unit)) throw std::invalid_argument("duplicate native MXM program");
+        seen[image.program.unit] = true;
+        write_words(encode_mxm_program_image(image));
+    }
+    write_le<std::uint32_t>(os, program.native_vxm_program.has_value());
+    if (program.native_vxm_program) {
+        const auto& [image, rows] = *program.native_vxm_program;
+        write_words(encode_vxm_program_image(image, rows));
+    }
+}
+
 template<class Reader> void read_routing_section(Reader& reader,BinaryProgram& program) {
     program.hardware.routing_isa_version=read_value<std::uint32_t>(reader);
     const auto n=read_value<std::uint32_t>(reader);
@@ -1641,7 +1688,7 @@ BinaryHeader read_header(ByteReader& reader)
         program.stream_release_cycles.push_back(reader.read<std::uint64_t>());
     if (version >= 37)
         read_barrier_sections(reader, program, barrier_event_count);
-    if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); validate_queue_sync_plan(program, false); }
+    if (version >= 39) { read_queue_controls(reader, program);read_queue_link_source(reader,program); if(version>=42)read_routing_section(reader,program); if(version>=43)read_native_compute_section(reader,program); validate_queue_sync_plan(program, false); }
     return {std::move(program), version, queue_count, relocation_count,
         address_relocation_count, weight_page_use_count,
         stream_release_count, transport_queue_count};
@@ -2142,6 +2189,7 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
     const auto routingWords=encode_routing_descriptors(program.routing_descriptors);
     write_le<std::uint32_t>(os,static_cast<std::uint32_t>(routingWords.size()));
     for(auto w:routingWords)write_le<std::uint32_t>(os,w);
+    write_native_compute_section(os, program);
     for (std::size_t queue_id = 0;
          queue_id < program.queues.size() + program.transport_queues.size(); ++queue_id) {
         const auto& queue = queue_id < program.queues.size()
@@ -2295,7 +2343,7 @@ BinaryProgram read_binary_program(std::istream& is)
             read_scalar<std::uint64_t>(is));
     if (version >= 37)
         read_barrier_sections(is, program, barrier_event_count);
-    if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); validate_queue_sync_plan(program, false); }
+    if (version >= 39) { read_queue_controls(is, program);read_queue_link_source(is,program); if(version>=42)read_routing_section(is,program); if(version>=43)read_native_compute_section(is,program); validate_queue_sync_plan(program, false); }
     program.queues.reserve(queue_count - transport_queue_count);
 
     for (std::uint32_t queue_id = 0; queue_id < queue_count; ++queue_id) {
@@ -2318,6 +2366,8 @@ BinaryProgram read_binary_program(std::istream& is)
                 || mode == QueueEncodingMode::MacroSchedule))
             throw std::runtime_error("invalid FTLPU transport control queue encoding");
         if (mode == QueueEncodingMode::MacroPacked) {
+            if (version < 43 && (queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute))
+                throw std::runtime_error("legacy packed SXM template layout; recompile for the current FIFO ISA");
             if (!has_macro_packed(version, queue.kind))
                 throw std::runtime_error(
                     "unsupported FTLPU packed Macro queue kind or version");
@@ -2612,6 +2662,8 @@ BinaryProgram read_binary_program(std::span<const std::uint8_t> data)
                 || mode == QueueEncodingMode::MacroSchedule))
             throw std::runtime_error("invalid FTLPU transport control queue encoding");
         if (mode == QueueEncodingMode::MacroPacked) {
+            if (header.version < 43 && (queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute))
+                throw std::runtime_error("legacy packed SXM template layout; recompile for the current FIFO ISA");
             if (!has_macro_packed(header.version, queue.kind))
                 throw std::runtime_error(
                     "unsupported FTLPU packed Macro queue kind or version");

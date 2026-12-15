@@ -6,7 +6,9 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
                         Key key, mlir::DictionaryAttr prototype) {
   const I index=key.first,output=key.second;
-  if(index>=0 && index<I(planner.nodes.size()) && output>=0) {
+  if(index>=0 && index<I(planner.nodes.size()) &&
+     (output>=0 || (output<=-100 && output>=-103 &&
+                    planner.nodes[index].activationWindow>=0))) {
     const auto &current=planner.nodes[index];
     std::set<I> occupied;
     const auto reserve=[&](mlir::DictionaryAttr placement) {
@@ -23,6 +25,24 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       for(auto p:page.in)reserve(p);
       for(auto p:page.out)reserve(p);
       occupied.insert(weightSlotSlices.begin(),weightSlotSlices.end());
+      // A FIFO gather or mirror can overlap its sibling activation only
+      // if the earlier result is not sitting on the gather's read port.
+      // Prefer distinct groups of slices, including future operands whose
+      // producers have already been bound. The calendar is authoritative
+      // when a crowded target requires sharing and serial execution.
+      if (residentPageRoute(planner.nodes[current.activationWindow])) {
+        for(I j=current.activationWindow+1;j<I(planner.nodes.size());++j) {
+          const auto &peer=planner.nodes[j];
+          if(peer.activationWindow!=current.activationWindow)break;
+          if(j==index)continue;
+          for(const auto &input:peer.inputs)for(auto source:input.refs.producers())
+            if(source.first<index)if(auto it=cache.find(source);it!=cache.end())reserve(it->second);
+          if(j<index) {
+            for(auto home:peer.out)reserve(home);
+            for(auto home:peer.workspaces)reserve(home);
+          }
+        }
+      }
     }
     if(!occupied.empty()) {
       auto trial=request;

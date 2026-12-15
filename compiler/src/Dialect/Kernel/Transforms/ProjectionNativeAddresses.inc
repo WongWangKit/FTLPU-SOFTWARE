@@ -20,7 +20,10 @@ void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy
   auto users=tileReaders.find(source);
   if (users==tileReaders.end()) return;
   for (Key port:users->second)
-    if (stripedProjectionPorts.count(port)) excludeProjectionReadQueues(planner.nodes[port.first],busy);
+    if (stripedProjectionPorts.count(port) ||
+        (planner.nodes[source.first].residentActivationTileCommands &&
+         projectionWordReaders.count(source) && projectionWordReaders.at(source).count(port.first)))
+      excludeProjectionReadQueues(planner.nodes[port.first],busy);
 }
 
 // A K-page partial is interleaved across the two hemispheres by N word.
@@ -78,7 +81,10 @@ bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,cons
   for (I col=0;col<k;col+=tile) {
     const auto first=value.refs[col];
     const auto &src=planner.nodes[first.node];
-    if ((!(src.gatheredFifo && src.mirroredJoin) && !sharedPlanarResults.count({first.node,first.output})) ||
+    const Key key{first.node,first.output};
+    const bool mirrored=src.residentActivationTileCommands && projectionWordReaders.count(key) &&
+        llvm::any_of(projectionWordReaders.at(key),[&](I i){return &planner.nodes[i]==&node;});
+    if ((!(src.gatheredFifo && src.mirroredJoin) && !sharedPlanarResults.count(key) && !mirrored) ||
         first.index!=0 || src.outputs[first.output].shape!=V{m,tile})
       return false;
     auto home=cache.at({first.node,first.output});

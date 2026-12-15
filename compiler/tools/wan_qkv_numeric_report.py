@@ -35,6 +35,8 @@ def projection_k_page_width(plan, name):
     """Read the reduction boundaries only. The CPU computes every partial independently."""
     for choice in plan.get("strategy_selections", []):
         if choice.get("selected") == "projection_k_pages" and choice.get("node") == name:
+            if choice.get("partial_sum_home") == "mxm_accumulator":
+                return None
             return choice["reduction_page_width"]
     # Older recorded plans carry the same boundaries in the page node names.
     page = re.compile(re.escape(name) + r"\.kpage(\d+)\.page\d+$")

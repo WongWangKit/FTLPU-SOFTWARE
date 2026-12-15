@@ -33,6 +33,21 @@ def PackedFp4PageTaskOp : FTLPU_Tensor_Op<"packed_fp4_projection_task", [Pure]> 
   let assemblyFormat = "$input `,` $weights `,` $scales attr-dict `:` functional-type(operands, results)";
 }
 
+def IndexerScoreTaskOp : FTLPU_Tensor_Op<"indexer_score_task", [Pure]> {
+  let summary = "Physically bound Direct16 Indexer score tiles";
+  let arguments = (ins AnyRankedTensor:$query, AnyRankedTensor:$keys, AnyRankedTensor:$head_weights,
+                       DictionaryAttr:$physical_ports, I64Attr:$groups_per_page);
+  let results = (outs AnyRankedTensor:$scores);
+  let assemblyFormat = "$query `,` $keys `,` $head_weights attr-dict `:` functional-type(operands, results)";
+}
+
+def Top512TaskOp : FTLPU_Tensor_Op<"top512_task", [Pure]> {
+  let summary = "Physically bound FIFO radix selection over resident FP32 scores";
+  let arguments = (ins AnyRankedTensor:$scores, DictionaryAttr:$physical_ports, I64Attr:$pack_limit);
+  let results = (outs AnyRankedTensor:$indices);
+  let assemblyFormat = "$scores attr-dict `:` functional-type(operands, results)";
+}
+
 def MoeTileTaskOp : FTLPU_Tensor_Op<"moe_task", [Pure]> {
   let summary = "Inference routing, expert dispatch, and token-major merge";
   let arguments = (ins AnyRankedTensor:$hidden, AnyRankedTensor:$router,

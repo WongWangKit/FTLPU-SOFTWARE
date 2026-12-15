@@ -13,7 +13,7 @@
 
 namespace ftlpu::software::runtime {
 
-inline constexpr std::uint32_t kBinaryFormatVersion = 42;
+inline constexpr std::uint32_t kBinaryFormatVersion = 43;
 inline constexpr std::uint32_t kBinaryCommonBarrierMaxCompletionInstances = 65535;
 
 enum class BindingAccess : std::uint16_t {
@@ -98,6 +98,8 @@ enum class BindingLayout : std::uint16_t {
     PackedE2m1SxmColumns = 42,
     Ue8m0SxmColumns = 43,
     Fp16RotatedWordPlanar = 44,
+    // Paged W8: two N tiles per hemisphere, four private stripes per tile.
+    W8A16MxmWeightPaired = 45,
 };
 
 enum class BindingInitializer : std::uint16_t {
@@ -312,6 +314,9 @@ struct BinaryProgram {
     // hardware stream encoding. Runtime C2C lookahead borrows a contiguous
     // range from the inbound West direction after its release point.
     std::vector<std::uint64_t> stream_release_cycles{};
+    std::vector<MxmProgramImage> native_mxm_programs{};
+    // Second field binds per-token repeat counts for the single VXM.
+    std::optional<std::pair<VxmProgram, std::uint32_t>> native_vxm_program{};
 };
 
 // Checked conversion for linker arithmetic; never truncate a logical cycle.

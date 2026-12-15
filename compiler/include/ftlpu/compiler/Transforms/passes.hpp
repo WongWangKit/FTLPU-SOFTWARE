@@ -21,9 +21,7 @@ enum class AttentionScheduleStrategy {
 
 std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass();
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output = {});
-std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output, bool requireResolved);
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input = {}, std::int64_t weight_bank = -1);
-std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input, std::int64_t weight_bank, bool requireResolved);
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass();
 void register_plan_passes();
 void recognize_csa2_kernels(mlir::func::FuncOp function);

@@ -1,0 +1,149 @@
+#include "ftlpu/software/runtime/model_session.hpp"
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <memory>
+
+using namespace ftlpu::software::runtime;
+namespace fs = std::filesystem;
+
+static int runPackage(const fs::path& executable,const fs::path& inputList,const fs::path& dir) {
+    auto package=read_model_package(executable);
+    if (package.executables.empty()) throw std::invalid_argument("empty model package");
+    auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
+        ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
+    const auto count=package.invocations.size();
+    std::vector<std::string> paths;
+    std::ifstream listing(inputList);
+    for (std::string line;std::getline(listing,line);) {
+        if (!line.empty() && line.back()=='\r') line.pop_back();
+        if (!line.empty()) paths.push_back(std::move(line));
+    }
+    std::map<std::string,std::string> inputs;
+    for (const auto& value:package.values) if (value.external_input) {
+        const auto& first=package.invocations.front().inputs;
+        auto ref=std::find_if(first.begin(),first.end(),[&](const auto& entry){return entry.value==value.name;});
+        if (ref==first.end()) throw std::logic_error("missing first-task external input");
+        inputs.emplace(value.name,paths.at(ref->binding_index));
+    }
+    ModelSession session(*chip);
+    session.enable_execution_trace();
+    session.load(std::move(package));
+    for (const auto& [name,path]:inputs) {
+        std::ifstream file(path,std::ios::binary);
+        if (!file) throw std::runtime_error("missing input "+path);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),{});
+        session.set_input(name,bytes);
+    }
+    for (size_t i=0;i<count;++i) {
+        auto stage=dir/("task"+std::to_string(i));
+        fs::create_directories(stage);
+        std::cout<<"starting task "<<i<<std::endl;
+        try { session.run_invocation_to_completion(i); }
+        catch (const std::exception& e) {
+            std::cerr<<"task "<<i<<" failed: "<<e.what()<<std::endl;
+            session.write_execution_trace_csv(dir/"partial.pipeline.csv");
+            throw;
+        }
+        session.write_last_linked_program(stage/"actual.runtime.ftlpu");
+        session.write_pre_execution_icu_programs(stage/"actual.pre_execution");
+        const auto& stats=session.stats();
+        std::cout<<"completed task "<<i<<" device_aliases="<<stats.device_aliases
+                 <<" device_copies="<<stats.device_copies<<" host_uploads="<<stats.host_uploads
+                 <<" host_downloads="<<stats.host_downloads<<" host_operations="<<stats.host_operations<<std::endl;
+        if (stats.device_copies || stats.host_operations || (i+1<count && stats.host_downloads))
+            throw std::runtime_error("unexpected data transfer or host operation");
+    }
+    // This trace contains all invocations. Rewriting every previous event
+    // after each image makes large resident runs quadratic in trace I/O.
+    // On failure the catch above still publishes the partial trace.
+    session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
+    for (const auto& v:session.package().values) if (v.external_output) {
+        auto& data=session.value(v.name);
+        std::ofstream out(dir/(v.name+".bin"),std::ios::binary);
+        out.exceptions(std::ios::badbit|std::ios::failbit);
+        out.write(reinterpret_cast<const char*>(data.data()),data.size());
+    }
+    return 0;
+}
+
+// Regression for f(x) -> g(f(x), y). Both functions run on the same physical
+// chip. Only the public inputs and final result may pass through the host.
+int main(int argc, char** argv) try {
+    if (argc == 4 && std::string_view(argv[1]) == "--probe-launch") {
+        const auto program = read_binary_program(argv[2]);
+        if (!program.weight_page_uses.empty())
+            throw std::invalid_argument("a standalone launch probe requires a resident image");
+        const auto cycles = std::stoull(argv[3]);
+        if (!cycles || cycles > program.max_cycle)
+            throw std::invalid_argument("invalid launch probe interval");
+        auto chip = std::make_unique<ftlpu::TspSliceSystem>(
+            ftlpu::SystemHardwareConfiguration{}, ftlpu::SxmTransposeArchitecture::Fifo);
+        CModelRuntime runtime(*chip);
+        runtime.load(program);
+        runtime.run_cycles(cycles);
+        std::cout << "resident launch probe cycles=" << cycles << '\n';
+        return 0;
+    }
+    if (argc==5 && std::string_view(argv[1])=="--package") return runPackage(argv[2],argv[3],argv[4]);
+    if (argc != 6) throw std::invalid_argument("expected producer consumer x y result-directory");
+    ModelPackage package;
+    package.model_name = "resident_pair";
+    package.architecture = "native_icu";
+    package.executables = {{"producer",read_binary_program(argv[1])},
+                           {"consumer",read_binary_program(argv[2])}};
+    package.invocations = {{"producer",0,{{0,"x"}},{{0,"mid"}}},
+                           {"consumer",1,{{0,"mid"},{1,"y"}},{{0,"out"}}}};
+    for (const auto& inv : package.invocations) {
+        const auto& p = package.executables[inv.executable_index].program;
+        for (const auto& b : p.bindings) {
+            if (b.access == BindingAccess::Internal) continue;
+            const bool input = b.access == BindingAccess::Input;
+            const auto& ref = (input ? inv.inputs : inv.outputs).at(b.index);
+            if (input && ref.value == "mid") continue;
+            package.values.push_back({ref.value,b.element_type,b.shape,input,ref.value=="out"});
+        }
+    }
+    const fs::path dir(argv[5]);
+    fs::create_directories(dir);
+    write_model_package(package,dir/"pair.ftlpum");
+    auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
+        ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
+    ModelSession session(*chip);
+    session.enable_execution_trace();
+    session.load(read_model_package(dir/"pair.ftlpum"));
+    const auto& link=session.memory_plan().invocations.at(1).inputs.at(0);
+    if (link.transfer!=SessionTransferKind::DeviceAlias)
+        throw std::logic_error("two compiled physical bindings do not alias");
+    for (const auto& [name,path] : {std::pair{"x",argv[3]},std::pair{"y",argv[4]}}) {
+        std::ifstream src(path,std::ios::binary);
+        if (!src) throw std::runtime_error("missing input file");
+        std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(src)),{});
+        session.set_input(name,data);
+    }
+    for (unsigned i=0;i<2;++i) {
+        session.run_invocation_to_completion(i);
+        auto stage=dir/(i==0?"producer":"consumer");
+        fs::create_directories(stage);
+        session.write_last_linked_program(stage/"actual.runtime.ftlpu");
+        session.write_pre_execution_icu_programs(stage/"actual.pre_execution");
+        if (i==0 && session.stats().host_downloads!=0)
+            throw std::logic_error("intermediate value downloaded");
+    }
+    session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
+    const auto& s=session.stats();
+    if (s.host_uploads!=2 || s.host_downloads!=1 || s.device_aliases!=1 ||
+        s.device_copies || s.host_operations) throw std::logic_error("unexpected handoff transfers");
+    const auto& bytes=session.value("out");
+    std::ofstream out(dir/"actual.0.bin",std::ios::binary);
+    out.exceptions(std::ios::badbit|std::ios::failbit);
+    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+    std::cout<<"device_aliases="<<s.device_aliases<<" device_copies="<<s.device_copies
+             <<" host_uploads="<<s.host_uploads<<" host_downloads="<<s.host_downloads
+             <<" host_operations="<<s.host_operations<<'\n';
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr<<e.what()<<'\n';
+    return 1;
+}

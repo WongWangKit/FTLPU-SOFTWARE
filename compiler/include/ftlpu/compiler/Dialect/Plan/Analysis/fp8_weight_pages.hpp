@@ -4,6 +4,7 @@
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
 #include "ftlpu/compiler/Target/weight_page_plan.hpp"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "ftlpu/mxm/program.hpp"
 
 namespace ftlpu::compiler::plan {
 
@@ -45,36 +46,18 @@ inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
     const auto tile=model.throughput().mxm_rows;
     const int64_t stripes=model.attention_output_weight_slices().size();
     if (tile!=32 || stripes<=0 || tile%stripes || k<=0 || k%tile) return 0;
-    return target::weight_pages::itemsPerGroup({slotRows,model.memory().banks_per_slice,1},
-                                               {(k/tile)*(tile/stripes)});
+    // Each native WS tile occupies one run on each of the five streams.
+    // Keep a whole K reduction in a single executable image per MXM.
+    const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/5)/(k/tile)
+        * model.throughput().mxms_per_hemisphere;
+    return std::min<int64_t>(imageItems,target::weight_pages::itemsPerGroup({slotRows,model.memory().banks_per_slice,1},
+                                               {(k/tile)*(tile/stripes)}));
 }
 
 inline mlir::RankedTensorType fp8PageWeights(mlir::Operation *op) {
     if (auto product=llvm::dyn_cast<kernel::BlockFp8MatmulOp>(op)) return product.getWeights().getType();
     if (auto projection=llvm::dyn_cast<kernel::BlockFp8ProjectionOp>(op)) return projection.getWeights().getType();
     return {};
-}
-
-inline mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
-        const target::LPUTargetModel &model, int64_t slotRows) {
-    auto w=fp8PageWeights(op);
-    if (!w) return {};
-    const auto groups=op->getAttrOfType<mlir::IntegerAttr>("groups");
-    const int64_t groupCount=groups?groups.getInt():1;
-    const int64_t n=w.getDimSize(0)/groupCount, k=w.getDimSize(1);
-    const int64_t item=model.memory().hemispheres*model.throughput().mxm_rows;
-    const int64_t capacity=fp8PageItemCapacity(model,k,slotRows);
-    if (!capacity || item<=0) throw std::runtime_error("FP8 weight slot cannot hold a complete K reduction");
-    const int64_t columns=std::min(capacity,(n-1)/item+1)*item;
-    mlir::Builder b(op->getContext());
-    return b.getDictionaryAttr({
-        b.getNamedAttr("groups",b.getI64IntegerAttr(groupCount)),
-        b.getNamedAttr("group_columns",b.getI64IntegerAttr(n)),
-        b.getNamedAttr("k",b.getI64IntegerAttr(k)),
-        b.getNamedAttr("columns_per_page",b.getI64IntegerAttr(columns)),
-        b.getNamedAttr("pages_per_group",b.getI64IntegerAttr((n-1)/columns+1)),
-        b.getNamedAttr("weight_row_bytes",b.getI64IntegerAttr(k)),
-        b.getNamedAttr("scale_row_bytes",b.getI64IntegerAttr(k/32))});
 }
 
 inline bool validFp8PageShape(mlir::DictionaryAttr page) {
@@ -85,8 +68,18 @@ inline bool validFp8PageShape(mlir::DictionaryAttr page) {
         if (!value || !value.getType().isInteger(64) || value.getInt()<=0) return false;
     }
     const auto get=[&](const char *key){return page.getAs<mlir::IntegerAttr>(key).getInt();};
-    return get("k")%32==0 && get("group_columns")%32==0 && get("columns_per_page")%32==0 &&
-        get("weight_row_bytes")==get("k") && get("scale_row_bytes")==get("k")/32 &&
-        get("pages_per_group")==1+(get("group_columns")-1)/get("columns_per_page");
+    if (get("k")%32 || get("group_columns")%32 || get("columns_per_page")%32 ||
+        get("weight_row_bytes")!=get("k") || get("scale_row_bytes")!=get("k")/32) return false;
+    if (auto attr=page.get("page_widths")) {
+        auto widths=llvm::dyn_cast<mlir::DenseI64ArrayAttr>(attr);
+        if (!widths || widths.size()!=get("pages_per_group")) return false;
+        auto remaining=get("group_columns");
+        for (auto w:widths.asArrayRef()) {
+            if (w<=0 || w%32 || w>remaining || w>get("columns_per_page")) return false;
+            remaining-=w;
+        }
+        return remaining==0;
+    }
+    return get("pages_per_group")==1+(get("group_columns")-1)/get("columns_per_page");
 }
 } // namespace ftlpu::compiler::plan

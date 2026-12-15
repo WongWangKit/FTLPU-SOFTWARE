@@ -72,9 +72,16 @@ class Model:
             +(f',position_offset={position}:i64' if position else '')
             +(f',position_stride={position_stride}:i64' if position_stride!=1 else ''))
 
-    def write(self,outputs,rope_tile_overlap=False):
+    def write(self,outputs,rope_tile_overlap=False,*,vxm_output_each=False,vxm_rne_boundaries=False,
+              native_output_pieces=False):
         outtypes=','.join(self.types[n] for n in outputs)
         source='module attributes {ftlpu.sxm_wide=true,ftlpu.vector_fp32_ingress=true,ftlpu.vector_bf16_rne_spill=false,ftlpu.common_barrier_protocol=true,'
+        if vxm_output_each:
+            source+='ftlpu.vxm_output_each=true,'
+        if vxm_rne_boundaries:
+            source+='ftlpu.vxm_rne_boundaries=true,'
+        if native_output_pieces:
+            source+='ftlpu.native_output_pieces=true,'
         source+='ftlpu.rope_tile_overlap='+str(rope_tile_overlap).lower()+'} {\n'
         source+='func.func @deepseek_swa('+','.join(self.args)+') -> ('+outtypes+') attributes {'
         source+='ftlpu.logical_inputs='+json.dumps(self.files)+',ftlpu.artifact_directory='+json.dumps(self.folder.as_posix())+'} {\n'

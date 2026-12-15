@@ -1,3 +1,58 @@
+// The native resident VXM cannot consume the old every-cycle feedback
+// schedule. Make reduction ranges, conversions and transpose tiles visible
+// to Plan so that their SRAM and queue requirements are checked together.
+Tensor lowerResidentRmsNorm(const std::string &name,const Tensor &x,
+                            const Tensor &gain,float epsilon) {
+  const I tile=target.throughput().mxm_rows;
+  std::vector<Tensor> tiles;
+  const I hidden=x.shape[1];
+  for(I r=0;r<x.shape[0];r+=tile) {
+    const auto prefix=name+".rows"+std::to_string(r);
+    auto rows=sliceRows(x,r,tile);
+    if(rows.external()) rows=join(rows,prefix+".ingress",true);
+    std::vector<Tensor> inputs,blocks;
+    std::optional<Tensor> sum;
+    // The resident repeat count is ten bits. Keep complete FIFO tiles.
+    const I chunk=(1023/tile)*tile;
+    for(I first=0;first<hidden;first+=chunk) {
+      const I n=std::min(chunk,hidden-first);
+      const auto label=prefix+".c"+std::to_string(first);
+      std::vector<Tensor> local;
+      for(I c=0;c<n;c+=tile)
+        local.push_back(planarGatherTranspose(label+".terms"+std::to_string(c),
+            sliceColumns(rows,first+c,tile),tile,true));
+      auto v=concat(local);
+      inputs.push_back(v);
+      auto squares=flashTimeOp(label+".squares",v,"multiply","f32",&v);
+      auto partial=flashTimeOp(label+".partial",squares,"multiply","f32",nullptr,1.f,"add");
+      sum=sum?flashTimeOp(label+".sum",*sum,"add","f32",&partial):partial;
+    }
+    auto mean=flashTimeOp(prefix+".mean",*sum,"multiply","f32",nullptr,1.f/hidden);
+    auto variance=flashTimeOp(prefix+".epsilon",mean,"add","f32",nullptr,epsilon);
+    auto factor=flashTimeOp(prefix+".factor",variance,"rsqrt","f32");
+    I first=0;
+    for(auto &v:inputs) {
+      const I n=v.shape[0];
+      const auto label=prefix+".c"+std::to_string(first);
+      V indices;
+      for(I c=0;c<n;++c) for(I lane=0;lane<tile;++lane) indices.push_back(first+c);
+      auto gamma=view(gain,indices,{n,tile});
+      auto unit=flashTimeOp(label+".unit",v,"multiply","f32",&factor);
+      auto scaled=flashTimeOp(label+".scaled",unit,"multiply","f32",&gamma);
+      // An identity scale to BF16 selects the RNE ingress conversion.
+      auto rounded=flashTimeOp(label+".round",scaled,"multiply","bf16",nullptr,1.f);
+      std::vector<Tensor> restored;
+      for(I c=0;c<n;c+=tile)
+        restored.push_back(planarGatherTranspose(label+".restore"+std::to_string(c),
+            sliceRows(rounded,c,tile),tile,true));
+      blocks.push_back(concat(restored,1));
+      first+=n;
+    }
+    tiles.push_back(concat(blocks,1));
+  }
+  return concat(tiles);
+}
+
 // A residual can reread the original activation directly from the same
 // planar pages captured for its pre-norm. A complete immutable tensor and
 // a contiguous slice have distinct keys even when their shapes match.

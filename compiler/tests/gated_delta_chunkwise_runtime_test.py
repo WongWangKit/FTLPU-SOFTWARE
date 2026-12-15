@@ -1,6 +1,7 @@
 """Chunkwise compiler bring-up; Python provides fixtures/references only."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,15 +52,15 @@ def lowered_chunkwise(q, k, v, a, b, state, chunk=32):
     for start in range(0, len(q), chunk):
         qs, ks, vs = q[start:start+chunk], k[start:start+chunk], v[start:start+chunk]
         alpha, beta = a[start:start+chunk], b[start:start+chunk]
-        row = np.zeros(64, dtype=q.dtype)
-        row[0] = 1
+        row = np.zeros(2 * chunk, dtype=q.dtype)
+        row[chunk] = 1
         rows = []
         for i in range(chunk):
             row = row * alpha[i, 0]
-            row[i+1] += 1
+            row[i] += 1
             rows.append(row.copy())
         rows = np.asarray(rows)
-        gamma, decay = rows[:, :1], rows[:, 1:chunk+1]
+        gamma, decay = rows[:, chunk:chunk+1], rows[:, :chunk]
         lower = (ks @ ks.T) * decay * beta
         rhs = (vs - (ks @ state) * gamma) * beta
         solved = []
@@ -81,6 +82,7 @@ def main():
     p.add_argument('--head-dim', type=int, choices=(32,128), default=32)
     p.add_argument('--reference-only', action='store_true')
     p.add_argument('--compile-only', action='store_true')
+    p.add_argument('--opt', type=Path, help='also replay the strict on-disk Plan in separate processes')
     a = p.parse_args()
     out = a.output_dir.resolve(); out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(2364)
@@ -136,13 +138,31 @@ def main():
     subprocess.run([str(a.graph_compile.resolve()),'--input',str(source),'--output',str(kernel),
                     '--emit-kernel',*common],check=True)
     subprocess.run([str(a.compile.resolve()),'--input',str(kernel),'--input-stage','kernel',
-                    '--output',str(binary),*common],check=True)
+                    '--output',str(binary),'--icu-compression','raw-macro',
+                    *(['--require-resolved-handoffs'] if a.opt else []),*common],check=True)
+    if a.opt:
+        opt = str(a.opt.resolve())
+        plan, tensor = out/'strict.plan.mlir', out/'strict.tensor.mlir'
+        schedule, replay = out/'strict.schedule.mlir', out/'replay.ftlpu'
+        subprocess.run([opt, '--pipeline', 'ftlpu-kernel-to-plan', '--input', kernel,
+                        '--output', plan, '--require-resolved-handoffs', *common], check=True)
+        subprocess.run([opt, '--pipeline', 'ftlpu-plan-to-tensor', '--input', plan,
+                        '--kernel-input', kernel, '--output', tensor,
+                        '--require-resolved-handoffs', *common], check=True)
+        subprocess.run([opt, '--pipeline', 'ftlpu-tensor-to-schedule',
+                        '--input', tensor, '--output', schedule, *common], check=True)
+        subprocess.run([str(a.compile.resolve()), '--input-stage', 'schedule', '--input', schedule,
+                        '--output', replay, '--icu-compression', 'raw-macro', *common], check=True)
+        if replay.read_bytes() != binary.read_bytes():
+            raise AssertionError('saved chunkwise Plan and one-shot raw-macro differ')
     if a.compile_only:
         print('connected kernel -> schedule -> command compilation passed')
         return
     with (out/'execution.log').open('w') as log:
         subprocess.run([str(a.runner.resolve()),str(binary),str(out/'inputs.txt'),
-                        str(out/'actual'),str(out/'runtime.pipeline.csv')],stdout=log,stderr=subprocess.STDOUT,check=True)
+                        str(out/'actual'),str(out/'runtime.pipeline.csv')],
+                       env=dict(os.environ, FTLPU_FILE_RUNNER_MODEL_SESSION='1'),
+                       stdout=log,stderr=subprocess.STDOUT,check=True)
     actual = [(np.fromfile(out/'actual.0.bin','<u2').astype(np.uint32)<<16).view(np.float32).reshape(q.shape),
               np.fromfile(out/'actual.1.bin','<f4').reshape(state.shape)]
     # The native contract is BF16 ingress/storage with FP32 accumulation.
@@ -169,6 +189,16 @@ def main():
                    original_fp32_reference_nrmse=full_precision_errors,
                    scope='GDN recurrence through original whole-graph lowering; excludes surrounding decoder operators',
                    host_intermediate_transfers=0,errors=errors)
+    if a.opt:
+        from deepseek_v41_qkv_norm_test import trace_times
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+        from lpu32_trace_utilization import measure_trace
+        exporter = a.runner.resolve().with_name('ftlpu_icu_program_export' + a.runner.suffix)
+        subprocess.run([exporter, out/'actual.runtime.ftlpu', out/'runtime_icu_programs',
+                        '--pre-execution-dir', out/'actual.pre_execution', '--compute-imem-segments'], check=True)
+        summary['runtime'] = trace_times(out/'runtime.pipeline.csv')
+        summary['utilization'] = measure_trace(out, summary['runtime']['cold_cycles_through_compute'],
+                                               cold_duration=True)
     (out/'summary.json').write_text(json.dumps(summary,indent=2))
     print(json.dumps(summary,indent=2))
     assert summary['status']=='passed'

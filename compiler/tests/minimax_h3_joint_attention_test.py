@@ -7,7 +7,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from minimax_h3_attention_input_test import ROOT, file_hash, fixture, record_h3_utilization
+from minimax_h3_attention_input_test import (ROOT, export_projection_plan, file_hash, fixture,
+                                            record_h3_utilization, verify_connected_replay)
 from wan_pre_ffn_test import (Graph, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_gemm,
                               ordered_projection, projection_k_page_width, recorded_metrics)
 from wan_hardware_reference import normalized, probabilities
@@ -46,19 +47,28 @@ def rotate(x, pos, freq_dim, theta, narrow):
     return torch.cat((rotated,a[...,cos.shape[-1]:]),dim=-1).float().numpy()
 
 
-def context(q,k,v,word,hardware,narrow_prob=False):
+def context(q,k,v,word,hardware,narrow_prob=False,*,causal=False,query_position=0):
     result = []
+    if q.shape[1] % k.shape[1] or k.shape[:2] != v.shape[:2]:
+        raise ValueError("invalid grouped query attention geometry")
+    if causal:
+        future = np.arange(len(k))[None,:] > query_position + np.arange(len(q))[:,None]
     for h in range(q.shape[1]):
+        kv = h // (q.shape[1] // k.shape[1])
         if hardware:
-            dot = ordered_gemm(q[:,h],k[:,h].T,word)
+            dot = ordered_gemm(q[:,h],k[:,kv].T,word)
+            if causal:
+                dot[future] = -1e30
             prob = bf16(probabilities(dot,q.shape[-1]**-.5,word))
-            result.append(ordered_gemm(prob,v[:,h],word))
+            result.append(ordered_gemm(prob,v[:,kv],word))
         else:
-            logits = torch.from_numpy(q[:,h]) @ torch.from_numpy(k[:,h]).T
+            logits = torch.from_numpy(q[:,h]) @ torch.from_numpy(k[:,kv]).T
+            if causal:
+                logits.masked_fill_(torch.from_numpy(future), -torch.inf)
             p = (logits * q.shape[-1]**-.5).softmax(-1)
             if narrow_prob:
                 p = p.bfloat16().float()
-            result.append((p @ torch.from_numpy(v[:,h])).numpy())
+            result.append((p @ torch.from_numpy(v[:,kv])).numpy())
     return np.stack(result,axis=1)
 
 
@@ -67,6 +77,8 @@ def main():
     cli.add_argument("--endpoint",choices=("rope","context","output"),default="output")
     cli.add_argument("--heads",type=int)
     cli.add_argument("--from-hidden",action="store_true",help="execute Q/K/V and attention in one raw-macro program")
+    cli.add_argument("--connected",action="store_true",help="export the symbolic Kernel Plan and bind it in a separate invocation")
+    cli.add_argument("--input-plan",type=Path,help="replay a previously selected public Plan for this graph")
     cli.add_argument("--seed",type=int,default=20261126,help="BF16 hidden input seed for --from-hidden")
     cli.add_argument("--packed-shape",type=int,nargs=5,default=(2,1,1,2,2),
                      metavar=("TEXT","STEREO_STEPS","FRAMES","PATCH_H","PATCH_W"))
@@ -207,12 +219,24 @@ def main():
         graph.save(outputs)
         report["phase"]="compile / CModel";save()
         title=f"H3 {args.endpoint}, {tokens} tokens, {heads} heads"
+        compile_args = {}
+        if args.input_plan:
+            report["plan"] = dict(file=str(args.input_plan.resolve()),sha256=file_hash(args.input_plan))
+            compile_args = dict(connected=True,input_plan=args.input_plan)
+        elif args.connected:
+            if not args.score_existing:
+                report["plan"] = export_projection_plan(args.build,args.target,out,len(outputs),True,
+                                                        select_feasible=True)
+            compile_args = dict(connected=True,input_plan=out/"plan.mlir")
         if args.compile_only:
-            execute_graph(args.build,args.target,out,title,progress=True,compile_only=True)
+            execute_graph(args.build,args.target,out,title,progress=True,compile_only=True,**compile_args)
+            verify_connected_replay(out, report.get("plan"))
             report.update(status="compiled",phase="raw-macro issues verified")
             return
         report["runtime"]=(recorded_metrics(args.target,out,title) if args.score_existing else
-                           execute_graph(args.build,args.target,out,title,progress=True))
+                           execute_graph(args.build,args.target,out,title,progress=True,**compile_args))
+        if not args.score_existing:
+            verify_connected_replay(out, report.get("plan"))
         plan=json.loads((out/"graph_plan.json").read_bytes())
         if args.from_hidden:
             for tag in ("q","k","v"):

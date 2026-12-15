@@ -1,3 +1,4 @@
+#include "hemisphere_pair_layout.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include "ftlpu/core/hardware_params.hpp"
@@ -34,26 +35,6 @@ void validate_binding_pieces(const BinaryBinding& binding)
         throw std::invalid_argument("binding pieces must cover the complete output");
 }
 
-template<class Visit>
-void visit_hemisphere_pair_bytes(const BinaryBinding& binding, std::size_t rows,
-    std::size_t columns, std::size_t width, Visit visit)
-{
-    const bool fp32 = binding.layout == BindingLayout::Fp32HemispherePairPlanar;
-    const std::size_t bytes = fp32 ? 4 : 2;
-    if (binding.slices.size() != bytes || binding.hemisphere_mask != 3
-        || (fp32 ? binding.element_type != BindingElementType::F32
-                 : (binding.element_type != BindingElementType::BF16
-                    && binding.element_type != BindingElementType::F16)))
-        throw std::invalid_argument("invalid hemisphere-pair planar binding");
-    for (std::size_t r = 0; r < rows; ++r)
-        for (std::size_t c = 0; c < columns; ++c) {
-            const auto block = c / width;
-            const auto address = binding.base_row + (block / 2 * rows + r) * binding.address_stride;
-            for (std::size_t byte = 0; byte < bytes; ++byte)
-                visit((r * columns + c) * bytes + byte, block % 2,
-                    binding.slices[byte], address, c % width);
-        }
-}
 
 class ImageWriter {
 public:
@@ -1459,6 +1440,7 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
         || (binding.layout != BindingLayout::W8A16MxmWeightWaveStriped
             && binding.layout != BindingLayout::W8A16MxmWeightWaveSplitDense
             && binding.layout != BindingLayout::W8A16MxmWeightStriped
+            && binding.layout != BindingLayout::W8A16MxmWeightPaired
             && binding.layout != BindingLayout::W8A16MxmWeightReplicated
             && binding.layout
                 != BindingLayout::W8A16AttentionWeightStriped)
@@ -1477,7 +1459,8 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     const bool attention = binding.layout
         == BindingLayout::W8A16AttentionWeightStriped;
     const std::size_t reductionWidth = hardware.mxm_rows;
-    const bool denseStriped = binding.layout == BindingLayout::W8A16MxmWeightStriped;
+    const bool paired = binding.layout == BindingLayout::W8A16MxmWeightPaired;
+    const bool denseStriped = paired || binding.layout == BindingLayout::W8A16MxmWeightStriped;
     if ((!denseStriped && reductionWidth != 16 && reductionWidth != 32 && reductionWidth != 64)
         || !reductionWidth || reductionWidth % 8
         || hardware.bytes_per_word != reductionWidth
@@ -1494,8 +1477,12 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
         (columns / (2 * reductionWidth) + binding.page_granularity - 1)
         / binding.page_granularity;
     const bool twoWidthStriped =
-        binding.layout == BindingLayout::W8A16MxmWeightStriped
+        denseStriped
         && binding.page_count == twoWidthPages;
+    if (paired && (!twoWidthStriped || columns != 4*reductionWidth ||
+            binding.page_count != 1 || binding.page_items_per_slice_group != 2 ||
+            binding.page_granularity != 2 || binding.page_rows != rows/4))
+        throw std::invalid_argument("invalid dual MXM W8 stripe geometry");
     const std::size_t itemColumns =
         binding.layout == BindingLayout::W8A16MxmWeightReplicated
             ? reductionWidth
@@ -1608,7 +1595,8 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     }
 
     if (!ffnWave) {
-        const std::size_t slotRows = reductionWidth / 8;
+        const std::size_t stripes = paired ? 4 : 8;
+        const std::size_t slotRows = reductionWidth / stripes;
         const std::size_t rowsPerItem = attention ? 2 * slotRows
             : denseStriped ? slotRows : rowsPerLoad;
         for (std::size_t k = 0; k < rows; ++k) {
@@ -1627,8 +1615,8 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
                     + itemInPage / binding.page_items_per_slice_group;
                 const std::size_t local = n % reductionWidth;
                 const std::size_t pulse =
-                    reductionWidth / 8 - 1 - local / 8;
-                const std::size_t stream = local % 8;
+                    slotRows - 1 - local / stripes;
+                const std::size_t stream = (paired ? localItem * stripes : 0) + local % stripes;
                 if (sliceGroup >= pagePlacement.slice_group_base
                         + pagePlacement.slice_group_count
                     || sliceGroup * loadSlices + stream
@@ -1642,7 +1630,7 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
                 const std::size_t slot = attention
                     ? (n % (2 * reductionWidth)) / reductionWidth : 0;
                 const std::size_t address = pagePlacement.base_row
-                    + (localItem * reductionBlocks + reduction)
+                    + ((paired ? 0 : localItem * reductionBlocks) + reduction)
                         * rowsPerItem
                     + slot * (attention ? slotRows : rowsPerLoad) + pulse;
                 image.write(hemisphere,

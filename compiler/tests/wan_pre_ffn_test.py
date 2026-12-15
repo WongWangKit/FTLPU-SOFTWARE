@@ -47,13 +47,13 @@ class Graph:
     def reshape(self,name,a,shape):
         return self.op(name,"reshape",[a],"",shape,a["dtype"])
 
-    def binary(self,name,a,b,kind):
+    def binary(self,name,a,b,kind,dtype="f32"):
         return self.op(name,"vector_alu",[a,b],f'kind="{kind}",use_immediate=false,immediate=0.0:f32,reduce=false,ftlpu.vector_require_fp32',
-                       a["shape"],"f32")
+                       a["shape"],dtype)
 
-    def attention(self,name,q,k,v,dtype):
+    def attention(self,name,q,k,v,dtype,*,causal=False,query_position=0):
         shape=q["shape"]
-        return self.op(name,"flash_attention",[q,k,v],f'scale={shape[-1]**-.5:.9e}:f32,causal=false,query_position=0:i64,operand_precision="bf16_qkp"',
+        return self.op(name,"flash_attention",[q,k,v],f'scale={shape[-1]**-.5:.9e}:f32,causal={str(causal).lower()},query_position={query_position}:i64,operand_precision="bf16_qkp"',
                        [*shape[:-1],v["shape"][-1]],dtype)
 
     def linear(self,name,x,parameters):

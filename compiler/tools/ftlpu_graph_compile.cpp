@@ -35,8 +35,8 @@ int main(int argc, char **argv) try {
         "usage: ftlpu-graph-compile --input graph.json --output schedule.mlir "
         "[--inputs-dir dir | --emit-kernel | --emit-plan] [--target-config target.json] [--require-resolved-handoffs]");
   if (emitKernel) ftlpu::compiler::import_logical_kernel_graph(input, output);
-  else if (emitPlan) ftlpu::compiler::plan_logical_kernel_graph(input, output, config,requireResolved);
-  else ftlpu::compiler::compile_logical_kernel_graph(input, output, config, directory,savedPlan,requireResolved);
+  else if (emitPlan) ftlpu::compiler::plan_logical_kernel_graph(input, output, config);
+  else ftlpu::compiler::compile_logical_kernel_graph(input, output, config, directory,savedPlan);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << "ftlpu-graph-compile: " << e.what() << "\n";

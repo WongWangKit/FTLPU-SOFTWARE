@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ftlpu/software/runtime/csa2_geometry.hpp"
 #include "ftlpu/software/runtime/radix_select_program.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 
@@ -14,7 +15,6 @@ using radix::U;
 // Other groups serve as scratch before the selector acquires them.
 constexpr U key_group = radix::packed_scores, query_group = key_group + 1;
 constexpr U dot_group = 7, weight_group = 8;
-constexpr U lanes = radix::lanes;
 constexpr U first_input = 64;
 constexpr U groups_per_page = 32;
 constexpr U mxm_unit =
@@ -22,14 +22,14 @@ constexpr U mxm_unit =
 constexpr U mxm_bank = 1, mxm_input_row = 4096, mxm_query_slice = 50;
 constexpr U mxm_dim = hw::kMxmRows;
 constexpr U mxm_key_stream = 16;
-static_assert(lanes == hw::kMxmColumns && mxm_dim == 32);
+inline void require_indexer_geometry() {
+    if constexpr (lanes != hw::kMxmColumns || mxm_dim != 32 ||
+                  mxm_input_row >= hw::kSramDepthRows || mxm_query_slice >= hw::kMemSliceColumns)
+        throw std::invalid_argument("CSA2 indexer requires its LPU32 MXM and MEM layout");
+}
 
 BinaryProgram mxm_dot_page(U groups, U heads, U blocks);
 BinaryProgram score_page(U groups, U heads, U dim, U first_group, bool weighted);
-
-struct IndexerShape {
-    U candidates, heads, dimension;
-};
 
 struct IndexerTile {
     U first_group, groups;
@@ -53,7 +53,8 @@ struct ExecutionPlan {
     std::optional<Top512Program> top512;
 };
 
-IndexerProgram lower_indexer(IndexerShape shape);
+IndexerProgram lower_indexer(IndexerShape shape, U groups_per_page);
+inline IndexerProgram lower_indexer(IndexerShape shape) { return lower_indexer(shape, indexer_page_groups(shape)); }
 Top512Program lower_top512(U candidates, U pack_limit);
 void write_csa2_plan(const ExecutionPlan& plan, const std::filesystem::path& path);
 ExecutionPlan read_csa2_plan(const std::filesystem::path& path);

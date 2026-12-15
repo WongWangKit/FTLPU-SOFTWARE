@@ -9,12 +9,12 @@ void emitLocalBankTranspose(mlir::DictionaryAttr source, mlir::DictionaryAttr de
   // descriptor rate by the ICU decoder as well as the FU capture interval.
   // Allow the run/template prefixes, template decode, record/delta and
   // admission, plus payload windows and a full-width schedule delta.
-  const auto descriptorPeriod=[](bool transpose) -> I {
+  const auto descriptorPeriod=[]() -> I {
     constexpr I window=ftlpu::hw::kIcuMacroDecodeWindowBits;
-    return 6+(ftlpu::isa::sxm_macro_native_bits(transpose)+window-1)/window+(64+window-1)/window;
+    return 6+(ftlpu::isa::kSxmStreamOperandBits+window-1)/window+(64+window-1)/window;
   };
-  const I capturePeriod=descriptorPeriod(true);
-  const I permutePeriod=std::max<I>(sl,descriptorPeriod(false));
+  const I capturePeriod=descriptorPeriod();
+  const I permutePeriod=std::max<I>(sl,descriptorPeriod());
   using BitOrder=std::array<unsigned,5>;
   // Order specifies which old bit supplies each new bit, low bit first.
   const std::array<BitOrder,3> timeOrder{{{3,0,1,2,4},{0,1,4,2,3},{0,1,4,3,2}}};

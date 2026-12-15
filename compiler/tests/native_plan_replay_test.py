@@ -271,6 +271,50 @@ def ffn_weight_ports(opt, root, target):
         assert physical.read_bytes().rstrip() == one.read_bytes().rstrip(), label
 
 
+def gdn_scan_and_weighted_product(opt, root):
+    scan = """func.func @scan(%x: tensor<32x16xf32>) -> tensor<32x16xf32>
+      attributes {ftlpu.vector_bf16_spill = true} {
+      %y = ftlpu.kernel.vector_alu %x, %x {kind = "cumsum_rows", use_immediate = true,
+        immediate = 0.0 : f32, reduce = false} : (tensor<32x16xf32>, tensor<32x16xf32>) -> tensor<32x16xf32>
+      return %y : tensor<32x16xf32>
+    }"""
+    product = """func.func @product(%k: tensor<32x64xbf16>, %r: tensor<64x32xbf16>,
+      %d: tensor<64x64xf32>) -> tensor<64x64xf32> {
+      %a = ftlpu.kernel.vector_alu %k, %r {kind = "head_last_row_scale_transpose", use_immediate = false,
+        immediate = 0.0 : f32, reduce = false} : (tensor<32x64xbf16>, tensor<64x32xbf16>) -> tensor<64x32xbf16>
+      %s = ftlpu.kernel.vector_alu %a, %d {kind = "head_cross_product", use_immediate = false,
+        immediate = 0.0 : f32, reduce = false} : (tensor<64x32xbf16>, tensor<64x64xf32>) -> tensor<64x64xf32>
+      return %s : tensor<64x64xf32>
+    }"""
+    for name, body in (("scan", scan), ("product", product)):
+        folder = root / name
+        folder.mkdir()
+        kernel, plan, split, one = (folder / (s + ".mlir") for s in ("kernel", "plan", "split", "one"))
+        kernel.write_text("module attributes {ftlpu.sxm_wide = true, ftlpu.vector_fp32_ingress = true} {\n" + body + "\n}")
+        strict = "--require-resolved-handoffs"
+        run(opt, "ftlpu-kernel-to-plan", kernel, plan, strict)
+        symbolic = plan.read_text()
+        assert "base_row" not in symbolic
+        if name == "product":
+            assert 'kind = "sr_forward"' in symbolic and 'destination = "mxm_activation"' in symbolic
+            assert 'kind = "token_partition_east_first_planar"' in symbolic
+            assert 'columns = array<i64: 0, 1>' in symbolic
+            changed = symbolic.replace('columns = array<i64: 0, 1>', 'columns = array<i64: 0>', 1)
+            diagnostic = "saved VXM chain stages conflict"
+        else:
+            assert 'ftlpu.plan.vector_ports' in symbolic and 'kind = "fp32_quad_planar"' in symbolic
+            changed = symbolic.replace('words = 32 : i64', 'words = 31 : i64', 1)
+            diagnostic = "saved VXM port geometry"
+        assert changed != symbolic
+        run(opt, "ftlpu-plan-to-tensor", plan, split, "--kernel-input", kernel, strict)
+        run(opt, "ftlpu-kernel-to-tensor", kernel, one, strict)
+        assert split.read_bytes().rstrip() == one.read_bytes().rstrip()
+        run(opt, "ftlpu-tensor-to-schedule", split, folder / "schedule.mlir")
+        invalid = folder / "invalid.mlir"
+        invalid.write_text(changed)
+        run(opt, "ftlpu-plan-to-tensor", invalid, split, "--kernel-input", kernel, strict, reject=diagnostic)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for argument in ("opt", "kernel"):
@@ -281,6 +325,7 @@ if __name__ == "__main__":
         test(args.opt.resolve(), args.kernel.resolve(), Path(directory))
         fixed_ports(args.opt.resolve(), Path(directory))
         native_vector_stages(args.opt.resolve(), Path(directory))
+        gdn_scan_and_weighted_product(args.opt.resolve(), Path(directory))
         if args.target:
             native_flash_stages(args.opt.resolve(), Path(directory), args.target.resolve())
             bf16_row_max_ports(args.opt.resolve(), Path(directory), args.target.resolve())

@@ -18,6 +18,8 @@ Tensor paddedWordTranspose(const std::string &name, Tensor matrix, bool zeroPad)
     }
     matrix=join(concat({matrix,attentionZeroRows.at(key)}),name+".with_zero",true);
   }
+  if (matrix.dtype=="bf16" && matrix.shape[0]<=word && cols<=word)
+    return planarGatherTranspose(name,std::move(matrix),word,true);
   V order;order.reserve(cols*word);
   for (I c=0; c<cols; ++c)
     for (I r=0; r<word; ++r) order.push_back(std::min(matrix.shape[0]-1,r)*cols+c);
@@ -35,7 +37,7 @@ Tensor wideProduct(const std::string &name,const std::vector<Tensor> &a,
 }
 
 Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v,
-                              const Tensor &out,float scale) {
+                              const Tensor &out,float scale,bool causal,I position) {
   const I word=target.memory().bytes_per_word;
   const I batch=q.shape[0],qt=q.shape[1],heads=q.shape[2],dk=q.shape[3],
           kt=k.shape[1],kvHeads=k.shape[2],dv=v.shape[3];
@@ -65,7 +67,8 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
   attr.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
   // A multiword head may need compute iMEM reloads even with all inputs
   // resident. Select the drain-aware link protocol independently of C2C paging.
-  if ((dk>word || dv>word) && target.icu_memory().common_barrier_encoding_version==1 &&
+  if ((dk>word || dv>word || kt>word || qt>word) &&
+      target.icu_memory().common_barrier_encoding_version==1 &&
       target.icu_memory().common_barrier_capacity>0)
     attr.set("ftlpu.common_barrier_protocol",mlir::BoolAttr::get(&context,true));
   policies=attr.getDictionary(&context);
@@ -114,6 +117,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
           tile=join(std::move(tile),part+".rows",true);
         auto features=padTokens && tile.dtype=="bf16"?planarGatherTranspose(part,tile,word,mirrorValues,localSpan,c):
                       padTokens?paddedWordTranspose(part,tile,false):
+                      tile.dtype=="bf16"?planarGatherTranspose(part,tile,rows,true):
                       transposeRectangle(part,tile,0,rows,0,tile.shape[1]);
         if (features.dtype=="f32") features=planarImmediate(part+".bf16",features,"multiply",1.f,"bf16");
         columns.push_back(features);
@@ -160,6 +164,25 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     return rows;
   };
   const bool directQ=hasReductionWords(q),directK=hasReductionWords(k);
+  // Each score tile has the same causal frontier for every head and batch.
+  // Keep a single planar mask per distinct frontier, in the MXM output order.
+  std::map<std::tuple<I,I,I,bool>,Tensor> causalMasks;
+  auto maskScores=[&](const std::string &label,Tensor score,I queryTile,I keyTile,bool keyMajor) {
+    const I keyStart=keyTile*word, queryStart=queryTile*word;
+    const I keys=score.shape[keyMajor?0:1], queries=score.shape[keyMajor?1:0];
+    if (!causal || keyStart+keys-1-queryStart<=position) return score;
+    const I frontier=std::max(-queries,position+queryStart-keyStart);
+    const auto key=std::make_tuple(frontier,queries,keys,keyMajor);
+    auto &mask=causalMasks[key];
+    if (mask.shape.empty()) {
+      std::vector<float> values(queries*keys,0.f);
+      for (I row=0;row<queries;++row)
+        for (I col=std::max<I>(0,frontier+row+1);col<keys;++col)
+          values[keyMajor?col*queries+row:row*keys+col]=-1.e30f;
+      mask=join(deltaConstant(score.shape,values),label+".mask_words",true);
+    }
+    return planarAlu(label+".causal",score,mask,"add");
+  };
   const I firstAttentionNode=nodes.size();
   std::vector<Tensor> batches;
   for (I b=0; b<batch; ++b) {
@@ -203,7 +226,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     const bool fullWave=mirrorValues && qt==word && kt==word && directQ && directK;
     const I headGroup=fullWave?std::min({heads,residentHeads,I(target.memory().hemispheres*
                                       target.throughput().mxms_per_hemisphere)}):
-        kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
+        !causal && kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
     for (I first=0;first<heads;first+=headGroup) {
       const I count=std::min(headGroup,heads-first);
       std::vector<Pages> valueByHead(count),keysByHead(count);
@@ -219,7 +242,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
           auto tile=head+".kv"+std::to_string(t);
           if (directK) keyWords[t].push_back(reductionRows(k,b,kv,t*word));
           else for (I f=0; f<dk; f+=word) {
-            auto kPart=headRows(keys[t],kv*dk+f,std::min(word,dk-f),featureName(tile+".k",f,dk));
+            auto kPart=headRows(keys[t],kv*dk+f,std::min(word,dk-f),featureName(tile+".k",f,dk),true);
             keyWords[t].push_back(paddedWordTranspose(featureName(tile+".weights",f,dk),kPart,true));
           }
           for (I f=0; f<dv; f+=word)
@@ -240,17 +263,17 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
           std::vector<Tensor> queryWords;
           if (directQ) queryWords.push_back(reductionRows(q,b,h,t*word));
           else for (I f=0; f<dk; f+=word) {
-            auto part=headRows(queries[t],h*dk+f,std::min(word,dk-f),featureName(tile+".q",f,dk));
+            auto part=headRows(queries[t],h*dk+f,std::min(word,dk-f),featureName(tile+".q",f,dk),true);
             queryWords.push_back(paddedWordTranspose(featureName(tile+".activation",f,dk),part,false));
           }
           std::vector<Tensor> scores;
           for (I j=0; j<I(keyWords.size()); ++j) {
             const auto label=tile+".qk"+std::to_string(j);
             if (keyMajor) {
-              auto result=wideProduct(label,keyWords[j],queryWords,"f32");
+              auto result=maskScores(label,wideProduct(label,keyWords[j],queryWords,"f32"),t,j,true);
               keyMajorTiles.push_back(result);
               scores.push_back(deltaTranspose(result));
-            } else scores.push_back(wideProduct(label,queryWords,keyWords[j],"f32"));
+            } else scores.push_back(maskScores(label,wideProduct(label,queryWords,keyWords[j],"f32"),t,j,false));
           }
           groupScores.push_back(concat(scores,1));
         }

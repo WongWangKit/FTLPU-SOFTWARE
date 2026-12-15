@@ -1,3 +1,5 @@
+#include "hemisphere_pair_layout.hpp"
+#include "ftlpu/vxm/default_lut.hpp"
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
@@ -105,48 +107,22 @@ bool is_16bit_float(BindingElementType type)
         || type == BindingElementType::BF16;
 }
 
-template <typename Fn>
-std::vector<VxmLutEntry> make_vxm_lut(
-    float input_min, float segment_width, std::size_t count, Fn fn)
-{
-    std::vector<VxmLutEntry> entries;
-    entries.reserve(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        const float x0 = input_min
-            + static_cast<float>(index) * segment_width;
-        const float y0 = fn(x0);
-        entries.push_back(VxmLutEntry::from_float(
-            (fn(x0 + segment_width) - y0) / segment_width, y0));
-    }
-    return entries;
+template<class Loader>
+constexpr bool supports_continuation = requires(Loader& loader, std::vector<ProgramImage> images) {
+    loader.set_continuation_pending(true);
+    loader.submit(std::move(images), 0, true);
+};
+
+template<class Loader>
+void set_continuation(Loader& loader, bool pending) {
+    if constexpr (supports_continuation<Loader>) loader.set_continuation_pending(pending);
+    else if (pending) throw std::logic_error("target loader cannot preserve a live program across an iMEM reload");
 }
 
-void initialize_vxm_luts(TspSliceSystem& system)
-{
-    constexpr std::size_t entries = 256;
-    constexpr float ln2 = 0.6931471805599453f;
-    const float expWidth = ln2 / static_cast<float>(entries);
-    system.initialize_vxm_lut(VxmSpecialAluOpcode::Exp,
-        {-ln2 / 2.0f, expWidth},
-        make_vxm_lut(-ln2 / 2.0f, expWidth, entries,
-            [](float x) { return std::exp(x); }));
-
-    const float reciprocalWidth = 1.0f / static_cast<float>(entries);
-    system.initialize_vxm_lut(VxmSpecialAluOpcode::Reciprocal,
-        {1.0f, reciprocalWidth},
-        make_vxm_lut(1.0f, reciprocalWidth, entries,
-            [](float x) { return 1.0f / x; }));
-
-    system.initialize_vxm_lut(VxmSpecialAluOpcode::Log,
-        {1.0f, reciprocalWidth},
-        make_vxm_lut(1.0f, reciprocalWidth, entries,
-            [](float x) { return std::log(x); }));
-
-    const float rsqrtWidth = 3.0f / static_cast<float>(entries);
-    system.initialize_vxm_lut(VxmSpecialAluOpcode::Rsqrt,
-        {1.0f, rsqrtWidth},
-        make_vxm_lut(1.0f, rsqrtWidth, entries,
-            [](float x) { return 1.0f / std::sqrt(x); }));
+template<class Loader>
+void submit_continuation(Loader& loader, std::vector<ProgramImage> images, std::size_t cycle) {
+    if constexpr (supports_continuation<Loader>) loader.submit(std::move(images), cycle, true);
+    else throw std::logic_error("target loader cannot reload iMEM before kernel completion");
 }
 
 void validate_cmodel_hardware_config(const BinaryProgram& program)
@@ -501,7 +477,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     if (!imem.fits()) {
         // Reload overflowing compute queues at compiler drains. Transport
         // and global common-barrier state stay resident across all segments.
-        const bool supported=!timed && program.common_barrier_protocol &&
+        const bool supported=!timed && (!c2c_system_ || supports_continuation<ProgramLoader>) && program.common_barrier_protocol &&
             std::all_of(imem.queues.begin(),imem.queues.end(),[](const auto& q) {
                 return !q.deployment_overflow() ||
                     (q.physical_overflow()
@@ -605,10 +581,6 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     compute_imem_segment_=0;compute_imem_boundary_=preparedBoundary;
     compute_imem_reloading_=false;compute_imem_reload_begin_.reset();
     imem_reload_cycles_=imem_reload_count_=imem_reload_bytes_=0;
-    for (std::size_t tile=0;tile<VxmSlice::kTileCount;++tile)
-        for (std::size_t lane=0;lane<hw::kLanesPerTile;++lane)
-            system_.vxm_unit().superlane(tile).lane(lane).set_statistics_timeline_retention(false);
-
     queue_control_protocol_ = program.queue_control_protocol;
     queue_progress_.clear();
     if(queue_control_protocol_)
@@ -628,7 +600,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
                 local / hw::kMemBanksPerSlice, local % hw::kMemBanksPerSlice, count);
         }
     }
-    initialize_vxm_luts(system_);
+    initialize_native_vxm_lut_defaults(system_);
     for (std::size_t group = 0; group < 16; ++group)
         system_.configure_vxm_input_group_source(group,
             group < 8 ? Hemisphere::East : Hemisphere::West);
@@ -700,7 +672,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
         if(c2c_system_) {
             auto& loader=c2c_system_->program_loader();
             loader.begin_direct_program(system_.cycle(),newGeneration);
-            loader.set_continuation_pending(compute_imem_segments_.size()>1);
+            set_continuation(loader, compute_imem_segments_.size()>1);
         }
     }
     uploaded_inputs_.clear();
@@ -1145,20 +1117,12 @@ void CModelRuntime::upload_binding_impl(
         }
         return;
     }
-    if (((binding.layout == BindingLayout::Fp16HemispherePairPlanar
-          && is_16bit_float(binding.element_type) && binding.slices.size() == 2)
-        || (binding.layout == BindingLayout::Fp32HemispherePairPlanar
-            && binding.element_type == BindingElementType::F32 && binding.slices.size() == 4))
-        && (binding.hemisphere_mask & 3) == 3) {
-        const std::size_t bytes = binding.element_type == BindingElementType::F32 ? 4 : 2;
-        for (std::size_t r = 0; r < rows; ++r)
-            for (std::size_t c = 0; c < columns; ++c) {
-                const auto hemisphere = static_cast<Hemisphere>((c / 32) % 2);
-                const std::size_t address = binding.base_row + (c / 64) * rows + r;
-                for (std::size_t byte = 0; byte < bytes; ++byte)
-                    write_binding_sram_byte(system_, binding, hemisphere,
-                        binding.slices[byte], address, c % 32, data[(r * columns + c) * bytes + byte]);
-            }
+    if (binding.layout == BindingLayout::Fp16HemispherePairPlanar ||
+        binding.layout == BindingLayout::Fp32HemispherePairPlanar) {
+        visit_hemisphere_pair_bytes(binding, rows, columns, hardware_.bytes_per_word,
+            [&](auto offset, auto side, auto slice, auto address, auto lane) {
+                write_binding_sram_byte(system_, binding, static_cast<Hemisphere>(side), slice, address, lane, data[offset]);
+            });
         return;
     }
     if (binding.layout == BindingLayout::Fp16PairPlanar
@@ -1714,21 +1678,13 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
         }
         return result;
     }
-    if (((binding.layout == BindingLayout::Fp16HemispherePairPlanar
-          && is_16bit_float(binding.element_type) && binding.slices.size() == 2)
-        || (binding.layout == BindingLayout::Fp32HemispherePairPlanar
-            && binding.element_type == BindingElementType::F32 && binding.slices.size() == 4))
-        && (binding.hemisphere_mask & 3) == 3) {
-        const std::size_t bytes = binding.element_type == BindingElementType::F32 ? 4 : 2;
-        std::vector<std::uint8_t> result(static_cast<std::size_t>(binding.byte_size));
-        for (std::size_t r = 0; r < rows; ++r)
-            for (std::size_t c = 0; c < columns; ++c) {
-                const auto hemisphere = static_cast<Hemisphere>((c / 32) % 2);
-                const std::size_t address = binding.base_row + (c / 64) * rows + r;
-                for (std::size_t byte = 0; byte < bytes; ++byte)
-                    result[(r * columns + c) * bytes + byte] = read_binding_sram_byte(
-                        system_, binding, hemisphere, binding.slices[byte], address, c % 32);
-            }
+    if (binding.layout == BindingLayout::Fp16HemispherePairPlanar ||
+        binding.layout == BindingLayout::Fp32HemispherePairPlanar) {
+        std::vector<std::uint8_t> result(binding.byte_size);
+        visit_hemisphere_pair_bytes(binding, rows, columns, hardware_.bytes_per_word,
+            [&](auto offset, auto side, auto slice, auto address, auto lane) {
+                result[offset] = read_binding_sram_byte(system_, binding, static_cast<Hemisphere>(side), slice, address, lane);
+            });
         return result;
     }
     if (binding.layout == BindingLayout::Fp16PairPlanar
@@ -2464,11 +2420,11 @@ void CModelRuntime::reload_drained_compute_imem()
             descriptors.push_back(image.descriptor);
         }
         auto& loader=c2c_system_->program_loader();
-        loader.submit(std::move(descriptors),system_.cycle(),true);
+        submit_continuation(loader, std::move(descriptors), system_.cycle());
         loader.set_dependencies_ready(true);loader.start();
         compute_imem_reloading_=true;
         ++compute_imem_segment_;compute_imem_boundary_+=part.max_cycle;
-        loader.set_continuation_pending(compute_imem_segment_+1<compute_imem_segments_.size());
+        set_continuation(loader, compute_imem_segment_+1<compute_imem_segments_.size());
         return;
     }
     if(!system_.common_compute_resources_drained())

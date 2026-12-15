@@ -17,15 +17,11 @@ std::optional<FifoCaptureWord> fifoCaptureWord(const Tensor &value,I row) {
   if (src.shape.size()!=2 || (!pair && text(home,"kind")!="fp16_pair_planar") ||
       slices(home).size()!=2 || field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
       home.get("planar_read") || home.get("storage_shape") || home.get("storage_offset") ||
-      (pair && (hemisphere!="both" || src.shape[1]%(2*word)))) return {};
-  const I column=first.index%src.shape[1],block=column/word;
-  const I offset=first.index/src.shape[1]+(pair?block/2:block)*src.shape[0];
-  if (column%word || column+cols>src.shape[1] || offset>=field(home,"instruction_count")) return {};
-  for (I c=1;c<cols;++c) {
-    const auto ref=value.refs[row*cols+c];
-    if (ref.node!=first.node || ref.output!=first.output || ref.index!=first.index+c) return {};
-  }
-  return FifoCaptureWord{home,offset,pair?block%2:(hemisphere=="both"?-1:I(hemisphere=="west"))};
+      (hemisphere!="both" && hemisphere!="east" && hemisphere!="west")) return {};
+  auto capture=fc::plan::fifoWordView(value.refs,row*cols,cols,src.shape[0],src.shape[1],word,
+      pair,hemisphere=="both"?-1:int(hemisphere=="west"));
+  if (!capture || capture->offset>=field(home,"instruction_count")) return {};
+  return FifoCaptureWord{home,capture->offset,capture->side};
 }
 
 void planGatheredFifo(I ni) {
@@ -37,13 +33,17 @@ void planGatheredFifo(I ni) {
   if (rows<1 || rows>word || cols<1 || cols>word || features!=cols ||
       node.outputs[0].shape[1]<rows || node.outputs[0].shape[1]>word)
     throw std::runtime_error("invalid planar FIFO rectangle");
-  bool direct=true;
+  const auto selected=savedFifoReadSides.find(ni);
+  bool direct=selected==savedFifoReadSides.end() || selected->second>=0;
+  if (selected!=savedFifoReadSides.end()) node.fifoCaptureSide=selected->second;
   for (I row=0;direct && row<rows;++row) {
     auto capture=fifoCaptureWord(value,row);
     direct=capture && (capture->side<0 || node.fifoCaptureSide<0 || node.fifoCaptureSide==capture->side);
     if (direct && capture->side>=0) node.fifoCaptureSide=capture->side;
   }
   if (!direct) {
+    if (selected!=savedFifoReadSides.end() && selected->second>=0)
+      throw GraphSramAllocationFailure("cannot bind the selected FIFO capture side and source words at "+node.name);
     node.fifoCaptureSide=0;
     const Key scratch{ni,-1};last[scratch]=ni;
     node.in.push_back(allocate(scratch,value,"both",1));
@@ -53,6 +53,11 @@ void planGatheredFifo(I ni) {
     if (auto found=consumersByValue.find({ni,0});found!=consumersByValue.end()) {
       for (I user:found->second) {
         const auto &consumer=planner.nodes[user];
+        const auto planned=projectionWordReaders.find({ni,0});
+        if(planned!=projectionWordReaders.end() && planned->second.count(user)) {
+          excludeProjectionReadQueues(consumer,concurrent);
+          continue;
+        }
         if (!consumer.causalWindowProjection || consumer.projectionPageFamily<0) continue;
         concurrent.insert(concurrent.end(),consumer.out.begin(),consumer.out.end());
         concurrent.insert(concurrent.end(),consumer.workspaces.begin(),consumer.workspaces.end());
@@ -108,16 +113,23 @@ void emitGatheredFifo(I ni) {
   for (const auto &run:runs) for (I slice:slices(run.home))
     capture=std::max(capture,s.cursor+1+s.target.transport_latency(E::Mem,E::SxmInput,D::East,slice).value()-run.beat);
   const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
-  const I port=4;
+  // In a multi-engine window, leave the two product heads on SR
+  // 0..3 and 16..19, passive transfers on 20..21 and MXM on 24..31.
+  const bool activation=node.activationWindow>=0 &&
+      residentPageRoute(planner.nodes[node.activationWindow]);
+  const bool duringGate=activation &&
+      !planner.nodes[node.activationWindow+1].residentActivationTileCommands;
+  const I port=activation?(duringGate?20:6):node.activationWindow>=0?2:4;
+  const I inputPort=activation?22:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
-      {"source_streams",s.array({16,17})},{"destination_streams",s.array({streams+port,streams+port+1})},
+      {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});
   for (const auto &run:runs) {
     auto from=s.change(run.home,J{{"hemisphere",sourceSide?"west":"east"}});
     const auto ids=slices(from);
     for (I b=0;b<2;++b) {
       const I rd=capture+run.beat-s.target.transport_latency(E::Mem,E::SxmInput,D::East,ids[b]).value();
-      s.mem(rd,from,b,"read",run.addr,16+b,{run.count,1,1},{run.stride,0,0});
+      s.mem(rd,from,b,"read",run.addr,inputPort+b,{run.count,1,1},{run.stride,0,0});
     }
   }
   // Intermediate features stay local. Tap the same inward result stream

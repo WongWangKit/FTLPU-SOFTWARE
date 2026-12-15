@@ -397,8 +397,16 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                 + " instance=" + std::to_string(instruction.completion);
         }
         row.raw = raw_words(queue, pc, 1);
-        if (queue.kind == QueueKind::Vxm
-            && opcode == ftlpu::isa::IcuCommandOpcode::Instruction) {
+        if (queue.kind == QueueKind::Vxm && is_vxm_topk_command(command)) {
+            const auto top = decode_vxm_topk_command(command);
+            row.opcode = "TOPK";
+            row.details = "rows=" + std::to_string(top.rows)
+                + " columns=" + std::to_string(top.columns)
+                + " k=" + std::to_string(top.k)
+                + " mask=" + std::to_string(top.has_mask)
+                + " west_input_groups=" + std::to_string(top.west_input_groups);
+        } else if (queue.kind == QueueKind::Vxm
+                   && opcode == ftlpu::isa::IcuCommandOpcode::Instruction) {
             if (command.word_count != 3 || !command.extension_words.empty())
                 throw std::invalid_argument("invalid sequential VXM configuration");
             const auto decoded = ftlpu::isa::decode_vxm_instruction(queue.index, {
@@ -613,6 +621,57 @@ try {
         }
     }
     std::filesystem::create_directories(outputDirectory);
+    const auto vxmPath = outputDirectory / "vxm_program.csv";
+    if (program.native_vxm_program) {
+        const auto& [resident, taskRows] = *program.native_vxm_program;
+        const auto words = ftlpu::encode_vxm_program_image(resident, taskRows);
+        constexpr std::size_t headerWords = 3, wordsPerRun = 25;
+        if (words.size() != headerWords + wordsPerRun * resident.runs.size())
+            throw std::logic_error("native VXM image fields changed");
+        std::ofstream csv(vxmPath, std::ios::trunc);
+        csv.exceptions(std::ios::badbit | std::ios::failbit);
+        csv << "pc,accept_cycle,per_token,global,active_mask,repeat,interval,flags,immediate_mask";
+        for (unsigned q = 0; q < 8; ++q) csv << ",Q" << q;
+        for (unsigned q = 0; q < 8; ++q) csv << ",immediate" << q;
+        csv << ",phase,task_rows\n";
+        for (std::size_t pc = 0; pc < resident.runs.size(); ++pc) {
+            csv << pc;
+            for (std::size_t field = 0; field < wordsPerRun; ++field)
+                csv << ',' << words[headerWords + pc * wordsPerRun + field];
+            csv << ',' << taskRows << '\n';
+        }
+    } else {
+        std::filesystem::remove(vxmPath);
+    }
+    const auto nativePath = outputDirectory / "native_mxm_runs.csv";
+    if (program.native_mxm_programs.empty()) {
+        std::filesystem::remove(nativePath);
+    } else {
+        std::ofstream native(nativePath, std::ios::trunc);
+        native.exceptions(std::ios::badbit | std::ios::failbit);
+        native << "unit,run,stream,start,count,interval,command_word,address_step,per_token,"
+                  "task_weight_buffer,rows,weight_buffer,result_stream,weight_q_stream\n";
+        for (const auto& image : program.native_mxm_programs) {
+            const auto& p = image.program;
+            for (std::size_t i = 0; i < p.runs.size(); ++i) {
+                const auto& r = p.runs[i];
+                const char* stream = nullptr;
+                switch (r.stream) {
+                case ftlpu::MxmStream::Parameter: stream = "parameter"; break;
+                case ftlpu::MxmStream::Load: stream = "load"; break;
+                case ftlpu::MxmStream::Dequant: stream = "dequant"; break;
+                case ftlpu::MxmStream::Compute: stream = "compute"; break;
+                case ftlpu::MxmStream::Backend: stream = "backend"; break;
+                default: throw std::logic_error("unrecognized native MXM stream");
+                }
+                native << p.unit << ',' << i << ',' << stream << ',' << r.start << ',' << r.count
+                       << ',' << r.interval << ',' << r.word << ',' << r.address_step << ','
+                       << r.per_token << ',' << r.task_weight_buffer << ',' << image.rows << ','
+                       << image.weight_buffer << ',' << p.result_stream << ',' << p.weight_q_stream << '\n';
+            }
+        }
+        native.close();
+    }
 
     // Reproduce the exact segmentation/relative waits used by CModelRuntime.
     // This is an export of the linked image, not a new lowering or schedule.

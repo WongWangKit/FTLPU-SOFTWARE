@@ -345,6 +345,61 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
   const bool native=wide && wide.getValue() && input.dtype=="bf16" && rotaryDim>0 && rotaryDim<=256
       && rotaryDim%64==0 && rotaryOffset%32==0 && width%32==0;
   if(resident.external()) {resident.shape={tokens,heads*width};resident=join(resident,name+".input",native);resident.shape=input.shape;}
+  auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
+  auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
+  if(native && each && each.getValue() && rne && rne.getValue() && positionStride==0 &&
+     target.memory().bytes_per_word==32 && target.throughput().mxm_rows==32) {
+    // One position for all rows: x[d] cos + x[d xor 1] signed_sin.
+    // Consecutive lane pairs become complete MEM words after the transpose.
+    // A view exchanges adjacent words, without an ALU lane shuffle.
+    std::vector<Tensor> batches;
+    resident.shape={tokens,heads*width};
+    for(I t=0;t<tokens;t+=32) {
+      const auto label=name+".t"+std::to_string(t);
+      auto row=sliceRows(resident,t,32);
+      std::vector<Tensor> pieces;
+      for(I first=0;first<heads;first+=1023/rotaryDim) {
+        const I count=std::min<I>(heads-first,1023/rotaryDim);
+        const auto prefix=label+".h"+std::to_string(first);
+        std::vector<Tensor> tiles;
+        for(I h=first;h<first+count;++h)
+          for(I d=0;d<rotaryDim;d+=32)
+            tiles.push_back(planarGatherTranspose(prefix+".x"+std::to_string(tiles.size()),
+                sliceColumns(row,h*width+rotaryOffset+d,32),32,true));
+        auto x=concat(tiles);
+        V order;
+        std::vector<float> c,s;
+        for(I d=0;d<count*rotaryDim;++d) {
+          const float angle=float(position)*frequency((d%rotaryDim)/2);
+          for(I lane=0;lane<32;++lane) {
+            order.push_back((d^1)*32+lane);
+            c.push_back(std::cos(angle));
+            s.push_back(((d%2?1.f:-1.f)*(inverse?-1.f:1.f))*std::sin(angle));
+          }
+        }
+        auto cos=deltaConstant(x.shape,c),sin=deltaConstant(x.shape,s);
+        auto peer=view(x,order,x.shape);
+        auto a=flashTimeOp(prefix+".cos",x,"multiply","f32",&cos);
+        auto b=flashTimeOp(prefix+".sin",peer,"multiply","f32",&sin);
+        auto both=flashTimeOp(prefix+".add",a,"add","f32",&b);
+        auto rotated=flashTimeOp(prefix+".rne",both,"multiply","bf16",nullptr,1.f);
+        for(I h=first;h<first+count;++h) {
+          if(rotaryOffset) pieces.push_back(sliceColumns(row,h*width,rotaryOffset));
+          for(I d=0;d<rotaryDim;d+=32) {
+            const I offset=(h-first)*rotaryDim+d;
+            pieces.push_back(planarGatherTranspose(prefix+".y"+std::to_string(offset),
+                sliceRows(rotated,offset,32),32,true));
+          }
+          if(rotaryOffset+rotaryDim<width)
+            pieces.push_back(sliceColumns(row,h*width+rotaryOffset+rotaryDim,width-rotaryOffset-rotaryDim));
+        }
+      }
+      batches.push_back(concat(pieces,1));
+    }
+    auto result=concat(batches);
+    result.shape=input.shape;
+    return result;
+  }
   if(native) {
     // Within each 32-feature tile, compute even outputs and then odd outputs.
     // Both halves read X in ascending pair order. Arrange the immutable

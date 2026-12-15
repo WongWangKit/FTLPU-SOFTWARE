@@ -2,6 +2,7 @@
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
 #include "BlockFp8ActivationLowering.hpp"
+#include "ftlpu/compiler/Support/rsqrt_bands.hpp"
 #include "llvm/Support/raw_ostream.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -9,16 +10,38 @@
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/STLExtras.h"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace ftlpu::compiler {
+// A positive epsilon after a scaled sum of squares proves the minimum
+// input to this lookup. The port converts to FP16 and flushes subnormals.
+static float normLookupMinimum(kernel::VectorAluOp op) {
+    if (op.getKind() != "rsqrt" || op.getReduce() || !op.getResult().getType().getElementType().isF32()) return 0;
+    auto offset = op.getLhs().getDefiningOp<kernel::VectorAluOp>();
+    if (!offset || offset.getKind() != "add" || !offset.getUseImmediate() || offset.getReduce() ||
+        !offset.getResult().getType().getElementType().isF32()) return 0;
+    const auto epsilon = offset.getImmediate().convertToFloat();
+    if (!(epsilon > 0) || !std::isfinite(epsilon)) return 0;
+    auto scale = offset.getLhs().getDefiningOp<kernel::VectorAluOp>();
+    if (!scale || scale.getKind() != "multiply" || !scale.getUseImmediate() || scale.getReduce() ||
+        !scale.getResult().getType().getElementType().isF32()) return 0;
+    const auto factor = scale.getImmediate().convertToFloat();
+    if (!(factor > 0) || !std::isfinite(factor)) return 0;
+    auto square = scale.getLhs().getDefiningOp<kernel::VectorAluOp>();
+    if (!square || !square.getReduce() || square.getKind() != "multiply" || square.getUseImmediate() ||
+        square.getLhs() != square.getRhs() || square->hasAttr("reduction_kind")) return 0;
+    return epsilon;
+}
+
 mlir::LogicalResult expand_kernel_vector_semantics(mlir::func::FuncOp function) {
     // Expand mathematical unary operators before storage planning. Importers
     // supply sigmoid/softplus semantics, never a hardware approximation or
     // instruction sequence. Every generated value is executed by VXM.
     llvm::SmallVector<kernel::VectorAluOp> semantic;
     function.walk([&](kernel::VectorAluOp op) {
-        if (op.getKind() == "sigmoid" || op.getKind() == "softplus" || op.getKind() == "sqrtsoftplus")
+        if (op.getKind() == "sigmoid" || op.getKind() == "softplus" || op.getKind() == "sqrtsoftplus" ||
+            normLookupMinimum(op) > 0)
             semantic.push_back(op);
     });
     mlir::IRRewriter expansion(function.getContext());
@@ -41,7 +64,15 @@ mlir::LogicalResult expand_kernel_vector_semantics(mlir::func::FuncOp function) 
         };
         auto x = op.getLhs();
         mlir::Value result;
-        if (op.getKind() == "sqrtsoftplus") {
+        if (op.getKind() == "rsqrt") {
+            for (const auto &band : rsqrtBands(normLookupMinimum(op))) {
+                auto y = alu("max", x, {}, band.minimum());
+                y = alu("multiply", y, {}, band.scale());
+                if (band.exponent > 126) y = alu("multiply", y, {}, band.extraScale());
+                auto estimate = alu("multiply", alu("rsqrt", y), {}, band.correction());
+                result = result ? alu("max", result, estimate) : estimate;
+            }
+        } else if (op.getKind() == "sqrtsoftplus") {
             // Evaluate exp(-|x|) with FP32 multiplies. Range reduction keeps
             // the Taylor argument in [-1/2,0]; below exp(-64) even its square
             // root is < 1.3e-14. This avoids FP16 LUT rounding near Top-K ties.

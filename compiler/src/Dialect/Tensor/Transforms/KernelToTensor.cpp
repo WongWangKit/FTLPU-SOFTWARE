@@ -128,6 +128,41 @@ public:
             core->setAttr("memory_plan", *memory);
             return;
         }
+        if (!function.getOps<kernel::IndexerScoreOp>().empty() ||
+            !function.getOps<kernel::Top512IndicesOp>().empty()) {
+            llvm::SmallVector<mlir::Operation *> operations;
+            for (auto &op : function.front()) operations.push_back(&op);
+            for (auto region : plan_.getOps<plan::PlanRegionOp>()) {
+                auto *op = operations[region.getIdAttr().getInt()];
+                auto geometry = region->getAttrOfType<mlir::DictionaryAttr>("csa2");
+                if (!geometry) {
+                    op->emitError("CSA2 requires an isolated Indexer, selector, or their direct connection");
+                    signalPassFailure(); return;
+                }
+                const bool indexer = llvm::isa<kernel::IndexerScoreOp>(op);
+                mlir::OpBuilder b(op);
+                auto abi = tensor::csa2Ports(b, indexer);
+                mlir::NamedAttrList ports;
+                for (auto role : geometry.getAs<mlir::ArrayAttr>("roles").getAsRange<mlir::StringAttr>()) {
+                    auto physical = abi.getAs<mlir::DictionaryAttr>(role.getValue());
+                    if (!physical) {
+                        op->emitError("Plan -> Tensor cannot bind CSA2 port ") << role;
+                        signalPassFailure(); return;
+                    }
+                    ports.set(role.getValue(), physical);
+                }
+                mlir::OperationState state(op->getLoc(), indexer ?
+                    tensor::IndexerScoreTaskOp::getOperationName() : tensor::Top512TaskOp::getOperationName());
+                state.addOperands(op->getOperands());
+                state.addTypes(op->getResultTypes());
+                state.addAttribute("physical_ports", ports.getDictionary(b.getContext()));
+                const auto key = indexer ? "groups_per_page" : "pack_limit";
+                state.addAttribute(key, geometry.get(key));
+                op->replaceAllUsesWith(b.create(state));
+                op->erase();
+            }
+            return;
+        }
         for (auto &op : llvm::make_early_inc_range(function.front())) {
             bool page=llvm::isa<kernel::PackedFp4ProjectionOp>(op);
             if (!page && !llvm::isa<kernel::MoeOp>(op)) continue;

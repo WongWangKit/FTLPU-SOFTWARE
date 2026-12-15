@@ -11,7 +11,7 @@ BF16 seq32/KV32 with equal D32/D64/D128, even KV-head count, position zero,
 wide SXM and two MXM weight buffers can now retain Flash as one native
 `attention_core` scheduling unit with `attention_strategy="flash_tile"`.
 `FlashTileLowering.inc` owns graph selection/request indexing,
-`FlashTileMemory.inc` owns bounded planar allocations, and
+`AttentionCoreBinding.inc` owns bounded planar allocations, and
 `FlashTileScheduleEmitter.hpp` emits closed ICU domains directly. The public
 Flash operator and its general multi-KV-tile online-softmax fallback remain.
 

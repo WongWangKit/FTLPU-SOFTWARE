@@ -7,6 +7,104 @@
 
 namespace ftlpu::compiler::plan {
 
+// A local scalar writer can pack words with its own SXM before sending
+// whole words to any peer required by the reader. All four arguments
+// describe symbolic ports and are independent of physical MEM addresses.
+inline llvm::StringRef localScalarPackRoute(llvm::StringRef writerLayout, llvm::StringRef writerSide,
+                                            llvm::StringRef readerLayout, llvm::StringRef readerSide) {
+    if (writerSide != "east" && writerSide != "west") return {};
+    if (!((writerLayout == "fp16_scalar_broadcast_planar" && readerLayout == "fp16_pair_planar") ||
+          (writerLayout == "fp32_scalar_broadcast_planar" && readerLayout == "fp32_quad_planar")))
+        return {};
+    if (readerSide == "both") return "writer_then_mirror";
+    if (readerSide != "east" && readerSide != "west") return {};
+    return readerSide == writerSide ? "writer_local" : "writer_then_peer";
+}
+
+// One disjoint word of a multi-producer channel operand. A copied word
+// preserves its lanes. A broadcast captures the packed source and drains
+// the selected lane into all positions of the destination word.
+inline llvm::StringRef joinedChannelWord(PlanBufferOp owner, mlir::DictionaryAttr view,
+                                         llvm::StringRef readerLayout, int64_t lanes) {
+    auto runs = view.getAs<mlir::DenseI64ArrayAttr>("runs");
+    if (!owner || !runs || runs.size() == 0 || runs.size() % 4 || lanes != 32 || owner.getHemisphere() != "both" ||
+        owner.getLayout() != readerLayout || readerLayout != "fp32_quad_planar")
+        return {};
+    const auto type = owner.getBuffer().getType();
+    if (!type.getElementType().isF32() || type.getRank() != 2 ||
+        type.getDimSize(1) <= 0 || type.getDimSize(1) % lanes) return {};
+    const auto values = runs.asArrayRef();
+    if (values.size() == 4 && values[0] >= 0 && values[0] % lanes == 0 &&
+        values[1] >= 0 && values[1] % lanes == 0 && values[2] == lanes && values[3] == 1)
+        return "gather_aligned_word";
+
+    // One SXM capture of a packed row supplies one selected scalar to a
+    // full destination word. Repeating the same lane across source rows
+    // always needs just one drain position per capture, even on a strided
+    // triangular-solve view.
+    for (size_t i = 0; i < values.size(); i += 4) {
+        auto run = values.slice(i, 4);
+        if (run[0] < 0 || run[0] % lanes || run[1] < 0 || run[1] % lanes != values[1] % lanes ||
+            run[2] != lanes || run[3] != 0) return {};
+    }
+    return "gather_broadcast_word";
+}
+
+// Classify the row views accepted by ordinary VXM ports. All offsets are
+// logical elements; placement checks the physical queues during replay.
+inline llvm::StringRef vectorRowTransfer(PlanBufferOp owner, mlir::DictionaryAttr view,
+                                         llvm::StringRef readerLayout, int64_t lanes) {
+    if (!owner || lanes != 32 || owner.getHemisphere() != "both") return {};
+    const auto type = owner.getBuffer().getType();
+    if (type.getRank() != 2 || type.getDimSize(1) <= 0 || type.getDimSize(1) % lanes) return {};
+    const bool fp32 = type.getElementType().isF32();
+    if (!fp32 && !type.getElementType().isBF16()) return {};
+    const auto packed = fp32 ? "fp32_quad_planar" : "fp16_pair_planar";
+    if (owner.getLayout() != packed) return {};
+    auto runs = view.getAs<mlir::DenseI64ArrayAttr>("runs");
+    if (!runs || !runs.size() || runs.size()%4) return {};
+    auto values = runs.asArrayRef();
+    if (!type.hasStaticShape()) return {};
+    const auto elementsInSource=type.getNumElements();
+    for (size_t i=0;i<values.size();i+=4) {
+        auto r=values.slice(i,4);
+        if (r[1]<0 || r[1]>=elementsInSource || r[2]<=0 || r[3]<0 ||
+            (r[3] && r[2]-1>(elementsInSource-1-r[1])/r[3])) return {};
+    }
+    if (readerLayout == (fp32 ? "fp32_scalar_broadcast_planar" : "fp16_scalar_broadcast_planar")) {
+        bool columns=true, words=true;
+        int64_t nextLane=0, wordBase=0;
+        for (size_t i=0; i<values.size(); i+=4) {
+            auto r=values.slice(i,4);
+            if (r[0]<0 || r[1]<0 || r[2]<=0) return {};
+            columns &= r[0]%lanes==0 && r[2]==lanes && r[3]==type.getDimSize(1);
+            if (!words) continue;
+            if (r[2]>1 && r[3]!=1) { words=false; continue; }
+            if (!nextLane) wordBase=r[1];
+            words=wordBase%lanes==0 && r[1]-wordBase==nextLane;
+            nextLane=(r[1]%lanes+r[2]%lanes)%lanes;
+            if (nextLane) wordBase=r[1]+r[2]-nextLane;
+        }
+        if (columns) return "gather_scalar_columns";
+        if (words && !nextLane) return "gather_scalar_word_lanes";
+        return {};
+    }
+    if (readerLayout != packed) return {};
+    auto elements = view.getAs<mlir::IntegerAttr>("elements");
+    if (values.size()==4 && elements && type.getDimSize(1)==lanes &&
+        values[0]==0 && values[1]>=0 && values[1]%lanes==0 && values[2]==elements.getInt() &&
+        values[2]>0 && values[2]%lanes==0 && values[3]==1)
+        return "read_contiguous_vector_rows";
+    const int64_t stride = values[3];
+    if (stride != 0 && stride != 1) return {};
+    for (size_t i=0; i<values.size(); i+=4) {
+        auto r=values.slice(i,4);
+        if (r[0]<0 || r[0]%lanes || r[1]<0 || r[2]<=0 || r[2]%lanes ||
+            r[3]!=stride || (stride==1 && r[1]%lanes)) return {};
+    }
+    return stride==1 ? "gather_vector_row_words" : "gather_vector_lane_broadcasts";
+}
+
 // A BF16 RHS segment is issued in complete K tiles. The relative element
 // runs are serialized on the handoff. The binder splits a run at the head
 // boundary even if both halves happen to share a producer.

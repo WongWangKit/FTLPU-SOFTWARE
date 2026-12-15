@@ -90,7 +90,8 @@ int main(int argc, char** argv) try {
         package.invocations.push_back(std::move(invocation));
     }
     const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
-    std::cout << "sxm_architecture=fifo\n";
+    std::cout << "sxm_architecture="
+              << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
     auto dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
         ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{}, sxmArchitecture);
     ModelSession session(*dma);

@@ -1,6 +1,7 @@
 #pragma once
 #include "ftlpu/system/icu.hpp"
 #include "ftlpu/rtl/config.hpp"
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/sxm/fifo_timing.hpp"
 #include <algorithm>
 #include <array>
@@ -77,11 +78,11 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
     // Each MEM group injects forward at boundary g+1. Each unique IW needs
     // a run header, a template and a delta. Reserve a full shape payload.
     const auto latency = [](std::size_t slice, std::size_t destination) {
-        return hw::stream_issue_latency(1+slice/hw::kMemSlicesPerGroup,destination);
+        return software::stream_timing::issue_latency(1+slice/hw::kMemSlicesPerGroup,destination);
     };
     const auto& ports=hw::config::kStreamTopology.mxm;
     constexpr auto window=hw::kIcuMacroDecodeWindowBits;
-    constexpr auto fields=isa::MxmEncodingLayout::kWsTemplateBits+6*32+2;
+    constexpr auto fields=isa::MxmMacroWireLayout::kWsTemplateBits+6*32+2;
     constexpr auto slot=2+(fields+window-1)/window+
         hw::kIcuMacroImemRequestInitiationIntervalCycles+hw::kIcuFetchLatencyCycles;
     const auto rowInterval=2*slot;
@@ -89,7 +90,7 @@ inline std::size_t emitPackedFp4Page(std::ostream& ir, std::size_t blocks, bool 
     if (compact) {
         const auto& sxm=hw::config::kStreamTopology.sxm;
         constexpr auto bytesPerTile=lanes/2;
-        const auto capture=hw::kMemToSxmLatency;
+        const auto capture=software::stream_timing::kMemToSxmLatency;
         // Four independent byte planes share one SR in successive clocks.
         // The upper four lanes are don't-care at the RTL quant port.
         for (std::size_t byte=0;byte<bytesPerTile;++byte) {

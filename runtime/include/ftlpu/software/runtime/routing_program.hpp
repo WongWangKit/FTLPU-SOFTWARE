@@ -1,4 +1,5 @@
 #pragma once
+#include <numeric>
 #include "ftlpu/routing/control_unit.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
@@ -108,7 +109,8 @@ public:
             }
             cycle += hw::kTileRows;
             for (std::size_t src_tile = 0; src_tile < hw::kTileRows; ++src_tile) {
-              auto map = SxmInstruction::identity_map();
+              SxmInstruction::PermuteMap map{};
+              std::iota(map.begin(), map.end(), std::size_t{0});
               for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
                 std::swap(map[tile * hw::kLanesPerTile + lane],
                           map[src_tile * hw::kLanesPerTile + lane]);

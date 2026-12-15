@@ -1,6 +1,9 @@
 #pragma once
 
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/software/runtime/vxm_top512_program.hpp"
+
+#include "ftlpu/sxm/fifo_timing.hpp"
 
 #include <bit>
 #include <initializer_list>
@@ -22,6 +25,9 @@ constexpr U pack_batch = 64;
 constexpr U lanes = hw::kPhysicalVectorBytes;
 constexpr U dense_score = vxm512::dense_score;
 constexpr float unit = std::numeric_limits<float>::denorm_min();
+namespace device_bucket {
+constexpr U scratch = 6144;
+}
 
 struct Stage {
   VxmAluOpcode operation;
@@ -31,6 +37,8 @@ struct Stage {
 inline void append_chain(BinaryProgram &program, std::array<Stage, 8> stages,
                          Planes lhs, Planes rhs, Planes dest, U rows,
                          bool accumulate, bool broadcast_rhs = false) {
+  if constexpr (device_bucket::scratch + 31 >= hw::kSramDepthRows)
+    throw std::invalid_argument("radix selector scratch exceeds MEM bank depth");
   constexpr U first = 64, interval = 1;
   const auto layout = make_configured_stream_layout();
   auto read_direction = layout.vxm_input.direction,
@@ -199,157 +207,117 @@ inline BinaryProgram sign_page(U rows, bool negative) {
   return program;
 }
 
-// Extract one source lane per record and replicate it across an SRAM row.
+// The FIFO consumes one complete matrix on a byte-stream pair. A column
+// becomes a vector at a known beat, with the normal SR skew at every MEM.
+namespace fifo_pair {
+constexpr U first = 64;
+constexpr U padding_row = device_bucket::scratch + 31;
+inline void transpose(BinaryProgram &p, U issue) {
+  IcuMacroSchedule op;
+  op.start_cycle = issue;
+  vxm512::emit(p, QueueKind::SxmTranspose, 1,
+      encode_sxm_command(SxmInstruction::Transpose(
+          {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
+          {{StreamId::West(0).packed()}, {StreamId::West(1).packed()}})), op);
+  p.max_cycle = std::max<std::size_t>(p.max_cycle, issue + sxm_fifo::execution_cycles);
+}
+
+inline void read(BinaryProgram &p, Planes source, U pair, U row, U beat,
+                 U count, U stride) {
+  if (!count) return;
+  const auto layout = make_configured_stream_layout();
+  constexpr auto east = StreamDirection::East;
+  for (U b = 0; b < 2; ++b) {
+    const auto plane = source[pair + b];
+    IcuMacroSchedule s;
+    s.start_cycle = beat - ftlpu::software::stream_timing::issue_latency(
+        layout.mem_ports.output_column(plane.slice, east),
+        layout.sxm_ports.input_column(east));
+    s.induction_target = IcuInductionTarget::MemAddress;
+    s.inner_count = count;
+    s.inner_stride = stride;
+    vxm512::emit(p, QueueKind::Mem, vxm512::queue(plane),
+                 vxm512::mem_cmd(MemInstruction::Read(plane.base_row + row,
+                                                      StreamId::East(b))), s);
+  }
+}
+
+inline void write(BinaryProgram &p, Planes dest, U pair, U row, U column_beat,
+                  U count = 1, U interval = 1) {
+  const auto layout = make_configured_stream_layout();
+  constexpr auto west = StreamDirection::West;
+  for (U b = 0; b < 2; ++b) {
+    const auto plane = dest[pair + b];
+    IcuMacroSchedule s;
+    s.start_cycle = column_beat + sxm_fifo::output_offset +
+        ftlpu::software::stream_timing::issue_latency(layout.sxm_ports.output_column(west),
+                                 layout.mem_ports.input_column(plane.slice, west));
+    s.induction_target = IcuInductionTarget::MemAddress;
+    s.inner_count = count;
+    s.inner_interval = interval;
+    s.inner_stride = 1;
+    vxm512::emit(p, QueueKind::Mem, vxm512::queue(plane),
+                 vxm512::mem_cmd(MemInstruction::Write(plane.base_row + row,
+                                                       StreamId::West(b))), s);
+    p.max_cycle = std::max(p.max_cycle, s.start_cycle + (count - 1) * interval + lanes);
+  }
+}
+} // namespace fifo_pair
+
+// Repeating a source address on every input beat broadcasts each column
+// across a complete output vector. Coalesce ranks with an affine lane step.
 inline BinaryProgram extract_pair_page(std::span<const U> selected,
                                        Planes source, Planes dest, U first_rank,
-                                       U byte_pair, U interval) {
-  auto layout = make_configured_stream_layout();
-  auto east = StreamDirection::East, west = StreamDirection::West;
-  SxmInstruction::StreamList intermediate, destination;
-  for (U i = 0; i < 16; ++i) {
-    intermediate.push_back({StreamId::East(16 + i).packed()});
-    destination.push_back({StreamId::West(i).packed()});
-  }
-  auto tr = SxmInstruction::Transpose(
-      {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-      intermediate);
-  tr.input_row = SxmInstruction::kBroadcastInputRows;
+                                       U byte_pair, U min_issue_interval = lanes) {
   BinaryProgram p;
-  for (U rank = 0; rank < selected.size(); ++rank) {
-    const U id = selected[rank], lane = id % lanes;
-    const U issue = 64 + rank * interval;
-    IcuMacroSchedule schedule;
-    schedule.start_cycle = issue;
-    const auto tile = lane / hw::kLanesPerTile;
-    // Select the source tile before selecting one row from the transpose.
-    auto map = vxm512::identity_permutation();
-    for (U i = 0; i < lanes; ++i)
-      map[i] = tile * hw::kLanesPerTile + i % hw::kLanesPerTile;
-    auto perm = SxmInstruction::Permute(intermediate, destination, map);
-    const U row = lane % hw::kLanesPerTile;
-    perm.output_row = row == hw::kLanesPerTile - 1
-                          ? row
-                          : SxmInstruction::kConsumeOutputRowBase + row;
-    vxm512::emit(p, QueueKind::SxmTranspose, 1, encode_sxm_command(tr),
-                 schedule);
-    schedule.start_cycle = issue + 5;
-    vxm512::emit(p, QueueKind::SxmPermute, 1, encode_sxm_command(perm),
-                 schedule);
-    schedule.induction_target = IcuInductionTarget::MemAddress;
-    for (U b = 0; b < 2; ++b) {
-      const auto src = source[byte_pair + b];
-      schedule.start_cycle =
-          issue -
-          vxm512::distance(layout.mem_ports.output_column(src.slice, east),
-                           layout.sxm_ports.input_column(east)) -
-          1;
-      vxm512::emit(
-          p, QueueKind::Mem, vxm512::queue(src),
-          vxm512::mem_cmd(MemInstruction::Read(id / lanes, StreamId::East(b))),
-          schedule);
-      const auto dst = dest[byte_pair + b];
-      schedule.start_cycle =
-          issue + 5 +
-          vxm512::distance(layout.sxm_ports.output_column(west),
-                           layout.mem_ports.input_column(dst.slice, west)) +
-          1;
-      vxm512::emit(p, QueueKind::Mem, vxm512::queue(dst),
-                   vxm512::mem_cmd(MemInstruction::WriteTap(
-                       first_rank + rank, StreamId::West(2 * row + b))),
-                   schedule);
+  U issue = fifo_pair::first;
+  for (U rank = 0; rank < selected.size();) {
+    const U id = selected[rank], row = id / lanes, column = id % lanes;
+    U count = 1, step = 1;
+    if (rank + 1 < selected.size() && selected[rank + 1] / lanes == row &&
+        selected[rank + 1] > id) {
+      step = selected[rank + 1] - id;
+      while (rank + count < selected.size() &&
+             selected[rank + count] / lanes == row &&
+             selected[rank + count] == id + count * step)
+        ++count;
     }
+    fifo_pair::transpose(p, issue);
+    fifo_pair::read(p, source, byte_pair, row, issue, lanes, 0);
+    fifo_pair::write(p, dest, byte_pair, first_rank + rank, issue + column,
+                     count, step);
+    rank += count;
+    issue += std::max(lanes, min_issue_interval);
   }
-  p.max_cycle = 128 + selected.size() * interval;
   return p;
 }
 
 inline BinaryProgram collect_page(std::span<const U> selected, U first_rank) {
   return extract_pair_page(selected, vxm512::planes(vxm512::dense_id),
-                           vxm512::planes(output), first_rank, 0, 32);
+                           vxm512::planes(output), first_rank, 0);
 }
 
-// Eight scalar rows become one 8-lane tile by transposing. An identity
-// Permute emits all four tiles together. The normal tile skew of WriteTap
-// then commits just the destination tile at the corresponding edge.
+// Each caller owns whole destination words. Lane zero of each scalar row
+// supplies the next packed value; unused lanes in the last word are padding.
 inline BinaryProgram pack_pair_page(U entries, U first_candidate, U dest_group,
                                     U byte_pair,
                                     U source_group = replicated_scores,
                                     U source_row = 0) {
-  const auto layout = make_configured_stream_layout();
-  constexpr auto east = StreamDirection::East, west = StreamDirection::West;
-  constexpr U tile_lanes = hw::kLanesPerTile;
-  constexpr U transpose_interval = 5;
-  constexpr U tile_interval = 56;
-  SxmInstruction::StreamList intermediate, output_streams;
-  for (U i = 0; i < 2 * tile_lanes; ++i) {
-    intermediate.push_back({StreamId::East(16 + i).packed()});
-    output_streams.push_back({StreamId::West(i).packed()});
+  if (first_candidate % lanes)
+    throw std::invalid_argument("radix packing requires a word-aligned destination");
+  BinaryProgram p;
+  const auto source = vxm512::planes(source_group);
+  for (U base = 0; base < entries; base += lanes) {
+    const U count = std::min(lanes, entries - base);
+    const U issue = fifo_pair::first + base;
+    fifo_pair::transpose(p, issue);
+    fifo_pair::read(p, source, byte_pair, source_row + base, issue, count, 1);
+    fifo_pair::read(p, source, byte_pair, fifo_pair::padding_row, issue + count,
+                    lanes - count, 0);
+    fifo_pair::write(p, vxm512::planes(dest_group), byte_pair,
+                     (first_candidate + base) / lanes, issue);
   }
-  auto transpose = SxmInstruction::Transpose(
-      {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-      intermediate);
-  auto permute = SxmInstruction::Permute(intermediate, output_streams,
-                                         vxm512::identity_permutation());
-  permute.output_row = tile_lanes - 1;
-  BinaryProgram program;
-  for (U base = 0; base < entries; base += tile_lanes) {
-    const U issue = 64 + (base / tile_lanes) * tile_interval;
-    const U position = first_candidate + base;
-    const U tile = (position % lanes) / tile_lanes;
-    for (U row = 0; row < tile_lanes; ++row) {
-      transpose.input_row = row;
-      IcuMacroSchedule schedule;
-      schedule.start_cycle = issue + transpose_interval * row;
-      vxm512::emit(program, QueueKind::SxmTranspose, 1,
-                   encode_sxm_command(transpose), schedule);
-    }
-    constexpr U permute_delay =
-        transpose_interval * (tile_lanes - 1) + hw::kTileRows + 1;
-    IcuMacroSchedule schedule;
-    schedule.start_cycle = issue + permute_delay;
-    vxm512::emit(program, QueueKind::SxmPermute, 1, encode_sxm_command(permute),
-                 schedule);
-    schedule.induction_target = IcuInductionTarget::MemAddress;
-    for (U b = 0; b < 2; ++b) {
-      const auto src = vxm512::planes(source_group)[byte_pair + b];
-      const auto latency =
-          vxm512::distance(layout.mem_ports.output_column(src.slice, east),
-                           layout.sxm_ports.input_column(east)) +
-          1;
-      IcuMacroSchedule reads;
-      reads.start_cycle = issue - latency;
-      reads.inner_count = std::min(tile_lanes, entries - base);
-      reads.inner_interval = transpose_interval;
-      reads.inner_stride = 1;
-      reads.induction_target = IcuInductionTarget::MemAddress;
-      vxm512::emit(program, QueueKind::Mem, vxm512::queue(src),
-                   vxm512::mem_cmd(MemInstruction::Read(source_row + base,
-                                                        StreamId::East(b))),
-                   reads);
-      if (reads.inner_count < tile_lanes) {
-        reads.start_cycle += reads.inner_count * transpose_interval;
-        reads.inner_count = tile_lanes - reads.inner_count;
-        reads.inner_stride = 0;
-        vxm512::emit(program, QueueKind::Mem, vxm512::queue(src),
-                     vxm512::mem_cmd(MemInstruction::Read(
-                         source_row + entries - 1, StreamId::East(b))),
-                     reads);
-      }
-      const auto dst = vxm512::planes(dest_group)[byte_pair + b];
-      schedule.start_cycle =
-          issue + permute_delay +
-          vxm512::distance(layout.sxm_ports.output_column(west),
-                           layout.mem_ports.input_column(dst.slice, west)) +
-          1 - tile;
-      vxm512::emit(
-          program, QueueKind::Mem, vxm512::queue(dst),
-          vxm512::mem_cmd(MemInstruction::WriteTap(
-              position / lanes, StreamId::West(2 * permute.output_row + b))),
-          schedule);
-    }
-    program.max_cycle = issue + 96;
-  }
-  return program;
+  return p;
 }
 
 struct ScorePackingCycles {
@@ -368,7 +336,7 @@ std::uint64_t copy_packed_scores(Device &device, std::span<const U> selected,
     for (U byte_pair : {0u, 2u}) {
       cycles.extract += device.run(extract_pair_page(
           batch, vxm512::planes(source), vxm512::planes(replicated_scores), 0,
-          byte_pair, 16));
+          byte_pair));
       cycles.repack +=
           device.run(pack_pair_page(entries, first, destination, byte_pair));
     }
@@ -381,8 +349,7 @@ std::uint64_t copy_packed_scores(Device &device, std::span<const U> selected,
 // Scratch rows above the score, candidate and Indexer input arenas. Keep the
 // two inputs of a VXM program on distinct MEM slices.
 namespace device_bucket {
-constexpr U scratch = 6144;
-static_assert(scratch + 31 < hw::kSramDepthRows);
+
 constexpr U total_group = 13, record = scratch + 4;
 constexpr std::array<U, 4> transposed{7, 8, 9, 10};
 constexpr U pair0 = 11, pair1 = 12;
@@ -434,78 +401,24 @@ std::uint64_t run_page(Device &device, const BinaryProgram &program,
   return device.run(program, arithmetic);
 }
 
-// Transpose up to eight histogram rows inside each of the four source tiles.
-// Route a row from each transposed tile to the same eight destination lanes,
-// in distinct banks, so the VXM can add two source tiles on each beat.
+// Histogram row r enters on beat r. FIFO column tile*8+j contains the
+// histogram values for that lane in its first eight elements.
 inline BinaryProgram transpose_counts(U source, U first_row, U row_count) {
-  constexpr U tile_lanes = hw::kLanesPerTile;
-  static_assert(hw::kTileRows == 4 && tile_lanes == 8 && lanes == 32);
-  const auto layout = make_configured_stream_layout();
-  constexpr auto east = StreamDirection::East, west = StreamDirection::West;
-  constexpr U first_capture = 64, capture_interval = 5;
-  constexpr U first_permute =
-      first_capture + capture_interval * (tile_lanes - 1) + 9;
-  // Leave time for the packed SXM macro decoder to admit each tile map.
-  constexpr U permute_interval = 8;
-  SxmInstruction::StreamList intermediate, output_streams;
-  for (U i = 0; i < 2 * tile_lanes; ++i) {
-    intermediate.push_back({StreamId::East(16 + i).packed()});
-    output_streams.push_back({StreamId::West(i).packed()});
-  }
-  auto trans = SxmInstruction::Transpose(
-      {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-      intermediate);
-  BinaryProgram program;
-  for (U row = 0; row < tile_lanes; ++row) {
-    IcuMacroSchedule schedule;
-    schedule.start_cycle = first_capture + capture_interval * row;
-    trans.input_row = row;
-    vxm512::emit(program, QueueKind::SxmTranspose, 1, encode_sxm_command(trans),
-                 schedule);
-    for (U byte = 0; byte < 2; ++byte) {
-      const auto plane = vxm512::planes(
-          source, row < row_count ? first_row + row : scratch + 31)[byte];
-      auto read = schedule;
-      read.induction_target = IcuInductionTarget::MemAddress;
-      read.start_cycle -= hw::stream_issue_latency(
-          layout.mem_ports.output_column(plane.slice, east),
-          layout.sxm_ports.input_column(east));
-      vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
-                   vxm512::mem_cmd(MemInstruction::Read(plane.base_row,
-                                                        StreamId::East(byte))),
-                   read);
-    }
-  }
-  for (U row = 0; row < tile_lanes; ++row) {
-    for (U tile = 0; tile < hw::kTileRows; ++tile) {
-      auto map = vxm512::identity_permutation();
-      for (U lane = 0; lane < lanes; ++lane)
-        map[lane] = tile * tile_lanes + lane % tile_lanes;
-      auto perm = SxmInstruction::Permute(intermediate, output_streams, map);
-      perm.output_row = row;
-      perm.output_tile = 0;
-      IcuMacroSchedule schedule;
-      schedule.start_cycle =
-          first_permute + permute_interval * (row * hw::kTileRows + tile);
-      vxm512::emit(program, QueueKind::SxmPermute, 1, encode_sxm_command(perm),
-                   schedule);
-      for (U byte = 0; byte < 2; ++byte) {
-        const auto plane =
-            vxm512::planes(transposed[tile], scratch + row)[byte];
-        auto write = schedule;
-        write.induction_target = IcuInductionTarget::MemAddress;
-        write.start_cycle += hw::stream_issue_latency(
-            layout.sxm_ports.output_column(west),
-            layout.mem_ports.input_column(plane.slice, west));
-        vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
-                     vxm512::mem_cmd(MemInstruction::WriteTap(
-                         plane.base_row, StreamId::West(2 * row + byte))),
-                     write);
-        program.max_cycle = std::max(program.max_cycle, write.start_cycle + 32);
-      }
-    }
-  }
-  return program;
+  constexpr U width = hw::kLanesPerTile;
+  if constexpr (hw::kTileRows != 4 || width != 8 || lanes != 32)
+    throw std::invalid_argument("radix count transpose requires the 4x8 layout");
+  if (!row_count || row_count > width)
+    throw std::invalid_argument("invalid histogram row count");
+  BinaryProgram p;
+  const U issue = fifo_pair::first;
+  fifo_pair::transpose(p, issue);
+  fifo_pair::read(p, vxm512::planes(source), 0, first_row, issue, row_count, 1);
+  fifo_pair::read(p, vxm512::planes(source), 0, scratch + 31, issue + row_count,
+                  lanes - row_count, 0);
+  for (U tile = 0; tile < hw::kTileRows; ++tile)
+    fifo_pair::write(p, vxm512::planes(transposed[tile]), 0, scratch,
+                     issue + tile * width, width);
+  return p;
 }
 
 template <class Device>
@@ -576,7 +489,7 @@ std::uint64_t select(Device &device, U k, U eligible, bool first,
     cycles +=
         run_page(device,
                  extract_pair_page(positions, vxm512::planes(total_group),
-                                   vxm512::planes(replicated_scores), 0, 0, 16),
+                                   vxm512::planes(replicated_scores), 0, 0),
                  false, SelectPhase::ExtractBoundaries);
     cycles += run_page(
         device, pack_pair_page(U(positions.size()), scratch * lanes, group, 0),
@@ -589,7 +502,7 @@ std::uint64_t select(Device &device, U k, U eligible, bool first,
     cycles +=
         run_page(device,
                  extract_pair_page(one, vxm512::planes(total_group),
-                                   vxm512::planes(sign_count), scratch, 0, 16),
+                                   vxm512::planes(sign_count), scratch, 0),
                  false, SelectPhase::BroadcastSignCount);
   }
 
@@ -654,69 +567,31 @@ struct TileOutput {
   U column, group, row;
 };
 
-// Only tile 0 contains the eight live values. The last Permute releases all
-// four transpose blocks; the WriteTap calendar commits only tile 0.
+// The first eight input beats map to tile zero. Padding the remaining
+// beats isolates that tile even when the source has live values elsewhere.
 inline BinaryProgram route_tile0(U source, U source_row, U rows, bool broadcast,
                                  std::span<const TileOutput> outputs) {
-  const auto layout = make_configured_stream_layout();
-  constexpr auto east = StreamDirection::East, west = StreamDirection::West;
-  SxmInstruction::StreamList intermediate, streams;
-  for (U i = 0; i < 16; ++i) {
-    intermediate.push_back({StreamId::East(16 + i).packed()});
-    streams.push_back({StreamId::West(i).packed()});
-  }
-  auto transpose = SxmInstruction::Transpose(
-      {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-      intermediate);
-  BinaryProgram program;
-  for (U row = 0; row < (broadcast ? 1u : 8u); ++row) {
-    IcuMacroSchedule issue;
-    issue.start_cycle = 64 + 5 * row;
-    transpose.input_row = broadcast ? SxmInstruction::kBroadcastInputRows : row;
-    vxm512::emit(program, QueueKind::SxmTranspose, 1,
-                 encode_sxm_command(transpose), issue);
-    for (U b = 0; b < 2; ++b) {
-      const auto plane = vxm512::planes(source, row < rows ? source_row + row
-                                                           : scratch + 31)[b];
-      auto read = issue;
-      read.induction_target = IcuInductionTarget::MemAddress;
-      read.start_cycle -= hw::stream_issue_latency(
-          layout.mem_ports.output_column(plane.slice, east),
-          layout.sxm_ports.input_column(east));
-      vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
-                   vxm512::mem_cmd(
-                       MemInstruction::Read(plane.base_row, StreamId::East(b))),
-                   read);
-    }
-  }
-  for (U i = 0; i < outputs.size(); ++i) {
+  BinaryProgram p;
+  const U issue = fifo_pair::first, width = hw::kLanesPerTile;
+  if (!rows || rows > width || (broadcast && rows != 1))
+    throw std::invalid_argument("invalid radix tile input");
+  const U live = broadcast ? width : rows;
+  fifo_pair::transpose(p, issue);
+  fifo_pair::read(p, vxm512::planes(source), 0, source_row, issue, live,
+                  broadcast ? 0 : 1);
+  fifo_pair::read(p, vxm512::planes(source), 0, scratch + 31, issue + live,
+                  lanes - live, 0);
+  for (U i = 0; i < outputs.size();) {
     const auto [column, group, row] = outputs[i];
-    const bool last = i + 1 == outputs.size();
-    auto permute = SxmInstruction::Permute(intermediate, streams,
-                                           vxm512::identity_permutation());
-    permute.output_tile = last ? SxmInstruction::kAllOutputTiles : 0;
-    permute.output_row = last && column < 7
-                             ? SxmInstruction::kConsumeOutputRowBase + column
-                             : column;
-    IcuMacroSchedule issue;
-    issue.start_cycle = (broadcast ? 73 : 108) + 8 * i;
-    vxm512::emit(program, QueueKind::SxmPermute, 1, encode_sxm_command(permute),
-                 issue);
-    for (U b = 0; b < 2; ++b) {
-      const auto plane = vxm512::planes(group, row)[b];
-      auto write = issue;
-      write.induction_target = IcuInductionTarget::MemAddress;
-      write.start_cycle += hw::stream_issue_latency(
-          layout.sxm_ports.output_column(west),
-          layout.mem_ports.input_column(plane.slice, west));
-      vxm512::emit(program, QueueKind::Mem, vxm512::queue(plane),
-                   vxm512::mem_cmd(MemInstruction::WriteTap(
-                       plane.base_row, StreamId::West(2 * column + b))),
-                   write);
-      program.max_cycle = std::max(program.max_cycle, write.start_cycle + 32);
-    }
+    U count = 1;
+    while (i + count < outputs.size() && outputs[i + count].group == group &&
+           outputs[i + count].row == row + count &&
+           outputs[i + count].column == column + count)
+      ++count;
+    fifo_pair::write(p, vxm512::planes(group), 0, row, issue + column, count);
+    i += count;
   }
-  return program;
+  return p;
 }
 
 template <class Device>
@@ -782,7 +657,7 @@ std::uint64_t select_adjacent(Device &device, U k, U eligible, bool first,
     cycles +=
         run_page(device,
                  extract_pair_page(one, vxm512::planes(total_group),
-                                   vxm512::planes(sign_count), scratch, 0, 16),
+                                   vxm512::planes(sign_count), scratch, 0),
                  false, P::PrepareDirectRank);
     op(P::PrepareDirectRank, sign_count, positive, positive_cap,
        {{Add, Operand::Imm((int(k) - int(eligible)) * unit)},

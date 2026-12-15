@@ -81,7 +81,10 @@ void planWideBf16Product(I ni) {
   }
   for (I i=0;i<I(node.inputs.size());++i) {
     const auto &input=node.inputs[i];
-    auto reads=wideWordReads(input,hemisphere);
+    auto role=graphNativeReadPorts.at({ni,i});
+    auto reads=role=="read_mxm_fifo_words"?wideWordReads(input,hemisphere):WideWordReads{};
+    if (reads.empty() && role=="read_mxm_fifo_words")
+      throw GraphSramAllocationFailure("cannot bind planned MXM FIFO word reads at "+node.name);
     if (reads.empty()) {
       const Key scratch{ni,-1-i};last[scratch]=ni;
       auto home=allocate(scratch,input,"east",1);

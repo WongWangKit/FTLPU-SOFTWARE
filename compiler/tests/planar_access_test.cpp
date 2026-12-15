@@ -46,6 +46,18 @@ int main() {
   repeated.back().output=1;
   check(!ftlpu::compiler::plan::compactMxmRows(repeated),
         "non-affine last row accepted after changing one lane's producer output");
+  std::vector<Lane> interleaved;
+  for (int repeat=0; repeat<2; ++repeat)
+    for (int lane=0; lane<32; ++lane) {
+      interleaved.push_back({0,1,lane});
+      interleaved.push_back({1,0,64+lane});
+    }
+  using ftlpu::compiler::plan::selectsCompleteProducerWords;
+  check(selectsCompleteProducerWords(interleaved,32),"complete repeated words with interleaved producers");
+  interleaved.pop_back();
+  check(!selectsCompleteProducerWords(interleaved,32),"incomplete last producer word accepted");
+  interleaved.push_back({1,0,94});
+  check(!selectsCompleteProducerWords(interleaved,32),"duplicate lane in a producer word accepted");
   std::vector<Lane> broadcast;
   for(int row=0;row<8;++row)
     for(int lane=0;lane<64;++lane) broadcast.push_back({2,0,17+(row/2)*2});
@@ -58,5 +70,31 @@ int main() {
   broadcast.back().output=1;
   check(!ftlpu::compiler::plan::scalarBroadcastRows(broadcast,8,64,4,16,32),
         "a mixed producer word cannot be broadcast");
+  std::vector<Lane> tiles;
+  for(int node:{5,3}) for(int j=0;j<128;++j) tiles.push_back({node,0,j});
+  const auto tileSize=[](Lane){return 128;};
+  check(ftlpu::compiler::plan::joinsScalarTilesByRow(tiles,64,32,tileSize),
+        "rectangular scalar tiles rejected");
+  check(!ftlpu::compiler::plan::joinsScalarTilesByRow(tiles,96,32,tileSize),
+        "partial destination rows accepted");
+  std::swap(tiles[128],tiles[129]);
+  check(!ftlpu::compiler::plan::joinsScalarTilesByRow(tiles,64,32,tileSize),
+        "permuted scalars accepted as a contiguous producer");
+  // The second word of row 2 is west on a paired writer, and row 2
+  // (not row 2 + matrix height) on that local MEM port.
+  for (int word : {32,320}) {
+    std::vector<Lane> row;
+    for (int lane=0;lane<word;++lane) row.push_back({1,0,5*word+lane});
+    auto capture=[&](bool paired,int side,int start,int count) {
+      return ftlpu::compiler::plan::fifoWordView(row,start,count,3,2*word,word,paired,side);
+    };
+    auto west=capture(true,-1,0,word);
+    check(west && west->side==1 && west->offset==2,"wrong paired FIFO source");
+    auto local=capture(false,0,0,word-1);
+    check(local && local->side==0 && local->offset==5,"wrong partial local FIFO word");
+    check(!capture(true,-1,1,word-1),"unaligned FIFO read accepted");
+    row.back().output=1;
+    check(!capture(false,0,0,word),"mixed FIFO word accepted");
+  }
   std::cout<<"planar access contracts passed\n";
 }

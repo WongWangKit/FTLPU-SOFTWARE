@@ -1,5 +1,5 @@
 """FP32 unit-lower solve through compiler-generated raw ICU and real SRAM."""
-import argparse, csv, json, os, re, sys
+import argparse, csv, json, os, re, subprocess, sys
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
@@ -51,6 +51,34 @@ def source(heads,dim,kind='unit_lower_solve'):
       return %o : {o}
     }} }}'''
 
+def replay_produced_rhs(exe, kernel, original, out, target):
+    flags = ['--target-config', target, '--icu-compression', 'raw-macro']
+    opt = exe('compiler', 'ftlpu_opt')
+    saved = out / 'solve.plan.mlir'
+    tensor = out / 'solve.tensor.mlir'
+    schedule = out / 'solve.schedule.mlir'
+    strict = ['--require-resolved-handoffs']
+    run([opt, '--pipeline', 'ftlpu-kernel-to-plan', '--input', kernel, '--output', saved,
+         *flags, *strict], out / 'plan.log')
+    ir = saved.read_text()
+    assert 'contract = "read_mirrored_solve_matrix"' in ir
+    assert 'solve.feedback = {' in ir
+    bind = [opt, '--pipeline', 'ftlpu-plan-to-tensor', '--kernel-input', kernel,
+            '--output', tensor, *flags, *strict]
+    invalid = out / 'missing_feedback.plan.mlir'
+    invalid.write_text(ir.replace('solve.feedback = {', 'unknown_feedback = {', 1))
+    rejected = subprocess.run([*bind, '--input', invalid], capture_output=True)
+    assert rejected.returncode and b'saved VXM port geometry conflicts' in rejected.stderr, rejected.stderr[-2000:]
+    run([*bind, '--input', saved], out / 'bind.log')
+    run([opt, '--pipeline', 'ftlpu-tensor-to-schedule', '--input', tensor,
+         '--output', schedule, *flags], out / 'schedule.log')
+    split = out / 'solve.split.ftlpu'
+    run([exe('compiler', 'ftlpu-compile'), '--input-stage', 'schedule', '--input', schedule,
+         '--output', split, *flags], out / 'split.log')
+    assert split.read_bytes() == original.read_bytes()
+    return split
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for k in ('build-dir','target-config','output-dir'):p.add_argument('--'+k,type=Path,required=True)
@@ -73,6 +101,7 @@ def main():
     kernel.write_text(kernel.read_text().replace('module {','module attributes {ftlpu.sxm_wide = true, ftlpu.common_barrier_protocol = true, ftlpu.vector_bf16_spill = true, ftlpu.vector_fp32_ingress = true} {',1))
     run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config.resolve(),'--icu-compression','raw-macro'],out/'compile.log')
     if a.produced_rhs:
+        binary = replay_produced_rhs(exe, kernel, binary, out, a.target_config.resolve())
         plan=json.loads((out/'graph_plan.json').read_text())
         producer=next(node for node in plan['nodes'] if node['name']=='corrected_rhs')
         assert producer['direct_output_layouts'][0]['kind']=='fp32_quad_planar',producer

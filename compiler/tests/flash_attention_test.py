@@ -13,7 +13,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('build-dir','target-config','output-dir'):
         p.add_argument('--'+name,type=Path,required=True)
-    p.add_argument('--case',choices=('negative','gqa','causal','query_tiles','causal_offset','single_tile','wide_reduction','flattened_q','odd_reduction','single_key','masked_singleton_tail','prefill_streaming'),default='negative')
+    p.add_argument('--case',choices=('negative','gqa','causal','query_tiles','causal_offset','single_tile','wide_reduction','flattened_q','odd_reduction','single_key','masked_singleton_tail','prefill_streaming','paired_head_tiles','paired_query_ingress'),default='negative')
     a=p.parse_args(); rng=np.random.default_rng(5731)
     batch,qt,kt,qh,kh,dim,dv,causal,position = {
         'negative':(1,1,33,2,1,32,32,False,0),
@@ -41,6 +41,12 @@ def main():
         # its existing outer-product path. Multiple queries, batches and GQA
         # groups expose wrong transpose order or shared online m/l/U state.
         'prefill_streaming':(2,33,65,4,2,64,96,True,32),
+        # Two requests already form a pair. For the third, the two sides
+        # own different heads of the same token on either side of a KV cutoff.
+        'paired_head_tiles':(3,2,33,64,1,32,32,True,31),
+        # Two request pairs, two head tiles per request and three K32 waves
+        # distinguish the source request, row offset and column stride.
+        'paired_query_ingress':(4,1,35,64,1,96,64,False,0),
     }[a.case]
     random=lambda shape:bf16(rng.normal(0,.4,shape).astype('f4'))
     q=random((batch,qt,qh,dim)); k=random((batch,kt,kh,dim)); v=random((batch,kt,kh,dv))
@@ -89,6 +95,27 @@ def main():
         assert np.array_equal(actual,np.broadcast_to(values,actual.shape))
     record=dict(status='passed',case=a.case,relative_l2=relative,shape=dict(batch=batch,q=qt,kv=kt,qh=qh,kh=kh,d=dim,dv=dv),
         precision='BF16 Q/K/V, QK score, scaled score and P; FP32 matmul accumulation and online m/l/U',icu_encoding='raw-macro')
+    if a.case=='paired_query_ingress':
+        nodes=json.loads((folder/'graph_plan.json').read_text())['nodes']
+        pairs=[n for n in nodes if '.query_pair' in n['name']]
+        scores=[n for n in nodes if '.kqt.batch' in n['name'] and n.get('access_plans')]
+        assert len(pairs)==batch//2 and len(scores)==batch//2*(qh//32)*((kt+31)//32)
+        assert all(any(plan['decision']=='direct_mxm_weight_columns' and
+                       plan['source_node'] in {n['node'] for n in pairs} for plan in score['access_plans'])
+                   for score in scores)
+        errors=np.linalg.norm(actual-expected,axis=-1)/np.linalg.norm(expected,axis=-1)
+        record['worst_head_relative_l2']=float(errors.max())
+        assert errors.max()<.03
+    if a.case=='paired_head_tiles':
+        plan=json.loads((folder/'graph_plan.json').read_text())
+        names={n['name'] for n in plan['nodes']}
+        for group,starts in [(0,[0,32,64,96]),(2,[0,64])]:
+            executed=[r for r in range(0,qt*qh,32)
+                      if any(f'.group{group}.q{r}.kv0.kqt' in name for name in names)]
+            assert executed==starts,(group,executed)
+        head_errors=np.linalg.norm(actual-expected,axis=-1)/np.linalg.norm(expected,axis=-1)
+        record['worst_head_relative_l2']=float(head_errors.max())
+        assert head_errors.max()<.03
     if a.case=='wide_reduction':
         sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
         from analyze_runtime_pipeline import trace_series

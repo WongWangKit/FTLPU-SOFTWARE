@@ -4,10 +4,32 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <set>
 #include <tuple>
 #include <string>
 
 namespace ftlpu::compiler::plan {
+
+// One FIFO capture beat reads contiguous lanes of one producer word.
+// Paired layouts alternate whole words across hemispheres. A mirrored
+// ordinary word can be captured on either side (side == -1).
+struct FifoWordView { int64_t offset; int side; };
+template<class Refs>
+std::optional<FifoWordView> fifoWordView(const Refs &refs,int64_t begin,int64_t count,
+    int64_t rows,int64_t width,int64_t lanes,bool paired,int side) {
+  if (rows<=0 || width<=0 || lanes<=0 || count<=0 || count>lanes || begin<0 ||
+      uint64_t(begin)>refs.size() || uint64_t(count)>refs.size()-uint64_t(begin) ||
+      (paired && (side!=-1 || width%lanes || (width/lanes)%2))) return {};
+  const auto first=refs[begin];
+  if (first.index<0 || first.index/width>=rows) return {};
+  const int64_t col=first.index%width, block=col/lanes;
+  if (col%lanes || count>width-col) return {};
+  for (int64_t i=1;i<count;++i) {
+    const auto ref=refs[begin+i];
+    if (ref.node!=first.node || ref.output!=first.output || ref.index!=first.index+i) return {};
+  }
+  return FifoWordView{first.index/width+(paired?block/2:block)*rows,paired?int(block%2):side};
+}
 
 // References identify logical elements of producer outputs. All addresses
 // below are word offsets relative to one symbolic buffer.
@@ -131,6 +153,28 @@ bool isAlignedChannelWord(const Refs &refs, int64_t at, int64_t lanes) {
   return true;
 }
 
+// The scalar-to-channel packer accepts rectangular destination regions.
+// A run of complete destination rows is rectangular even if its producer
+// had a different row width. Keep the producer's scalar order in that run.
+template<class Refs, class TileSize>
+bool joinsScalarTilesByRow(const Refs &refs, int64_t columns, int64_t lanes, TileSize tileSize) {
+  if (columns<=0 || lanes<=0 || columns%lanes || refs.empty()) return false;
+  std::set<std::pair<int64_t,int64_t>> seen;
+  int64_t offset=0, total=refs.size();
+  while (offset<total) {
+    const auto first=refs[offset];
+    if (!seen.emplace(first.node,first.output).second) return false;
+    const int64_t count=tileSize(first);
+    if (count<=0 || count>total-offset || count%columns) return false;
+    for (int64_t j=0;j<count;++j) {
+      const auto ref=refs[offset+j];
+      if (ref.node!=first.node || ref.output!=first.output || ref.index!=j) return false;
+    }
+    offset+=count;
+  }
+  return seen.size()>1;
+}
+
 // Both fixed VXM ports read locally. A mirrored word (-1) can feed either
 // side. A missing word, opposing owners or an unbalanced drain needs staging.
 template<class WordOwner>
@@ -174,6 +218,27 @@ std::optional<analysis::PlanarReadPlan> partitionedWeightColumns(
     }
   }
   return analysis::planPlanarRead(2 * lanes, k / lanes, addresses);
+}
+
+// The binder visits one producer at a time. A transpose of a packed word
+// can supply all of its scalar lanes in order even when several producers
+// are interleaved in the reader or when the same word is requested again.
+template<class Refs>
+bool selectsCompleteProducerWords(const Refs &refs, int64_t lanes) {
+    if (lanes <= 0 || refs.empty()) return false;
+    struct Word { int64_t base = 0, nextLane = 0; };
+    std::map<std::pair<int64_t, int64_t>, Word> words;
+    for (int64_t i = 0; i < static_cast<int64_t>(refs.size()); ++i) {
+        const auto ref = refs[i];
+        auto &word = words[{ref.node, ref.output}];
+        if (word.nextLane == 0) {
+            if (ref.index < 0 || ref.index % lanes) return false;
+            word.base = ref.index;
+        }
+        if (ref.index - word.base != word.nextLane) return false;
+        if (++word.nextLane == lanes) word.nextLane = 0;
+    }
+    return std::all_of(words.begin(), words.end(), [](const auto &entry) { return entry.second.nextLane == 0; });
 }
 
 } // namespace ftlpu::compiler::plan

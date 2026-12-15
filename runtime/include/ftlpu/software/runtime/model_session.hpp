@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <span>
 #include <memory>
+#include <map>
+#include <iosfwd>
+#include <tuple>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -18,6 +21,16 @@
 #include <vector>
 
 namespace ftlpu::software::runtime {
+
+// The addresses refer to vectors committed by DMA.Store on this C2C system.
+// Each key identifies one physical producer (bank, hemisphere, slice, row).
+struct StoredDdrBinding {
+    BinaryBinding binding;
+    ExecutableHardwareConfig hardware;
+    const C2cDmaSystem* system{};
+    using Word = std::tuple<std::uint16_t, std::uint16_t, std::uint16_t, std::uint32_t>;
+    std::map<Word, std::uint64_t> words;
+};
 
 // Each 512-byte stripe is laid out as [table row][512 bytes] in DDR.
 struct IndexedWeightSource {
@@ -83,6 +96,14 @@ public:
     }
 
     void load(ModelPackage package);
+    void load(ModelPackage package, std::uint64_t first_free_ddr_address);
+    std::uint64_t first_free_ddr_address() const { return executable_ddr4_address_; }
+    void retain_output_in_ddr(const std::string& name);
+    std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
+    void bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
+                        std::uint64_t logical_byte_offset);
+    const auto& ddr_input_segments() const { return ddr_input_segments_; }
+    void trace_ddr_store_imem(std::ostream& output);
     void load_file(const std::filesystem::path& path);
     void set_input(std::string name, std::span<const std::uint8_t> data);
     // Execute a linked MEM_READ_SYNC/TX/DMA store and wait for committed DDR writes.
@@ -183,13 +204,14 @@ private:
     void upload_binding_through_c2c(
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,
-        std::string trace_resource, std::string trace_detail);
+        std::string trace_resource, std::string trace_detail,
+        const StoredDdrBinding* source = nullptr, std::uint64_t logical_byte_offset = 0);
     void upload_table_input(const BinaryBinding&, const RowTableInput&,
                             const ExecutableHardwareConfig&);
     std::vector<std::uint8_t> download_binding_through_c2c(
         const BinaryBinding& binding,
         const ExecutableHardwareConfig& hardware,
-        const BinaryProgram* compiler_program = nullptr);
+        const BinaryProgram* compiler_program = nullptr, StoredDdrBinding* retained = nullptr);
 
     CModelRuntime runtime_;
     C2cDmaSystem* c2c_system_{nullptr};
@@ -206,6 +228,10 @@ private:
     std::optional<std::size_t> lookahead_invocation_index_{};
     std::uint64_t executable_cycle_{0};
     std::uint64_t executable_ddr4_address_{0};
+    std::unordered_map<std::string, std::shared_ptr<StoredDdrBinding>> ddr_outputs_;
+    std::unordered_map<std::string,
+        std::pair<std::shared_ptr<const StoredDdrBinding>, std::uint64_t>> ddr_inputs_;
+    std::vector<std::pair<std::uint32_t,C2cWeightSegment>> ddr_input_segments_;
     std::size_t c2c_bytes_per_stream_per_cycle_{0};
     std::optional<std::uint32_t>
         ddr_peak_bandwidth_mbytes_per_second_override_{};
@@ -233,6 +259,7 @@ private:
     // Logical persistent states live in DDR-facing session storage. Each
     // invocation pages its executable-sized window through C2C into SRAM.
     std::unordered_map<std::string, std::vector<std::uint8_t>> state_backing_{};
+    std::ostream* ddr_store_imem_trace_{nullptr};
 };
 
 } // namespace ftlpu::software::runtime

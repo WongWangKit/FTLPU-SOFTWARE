@@ -80,8 +80,9 @@ bool planNativePackedUpdate(Node &node) {
     // Fully mirrored words keep the ordinary affine lowering. Opposite
     // owners cannot simultaneously feed this chain's fixed local ports.
     if(side<0 || (rhs->owner>=0 && rhs->owner!=side))return false;
-    if(block==0) {rowSides.push_back(1-side);rowIndices.push_back(localRows[side]++);}
-    else if(rowSides[row]!=1-side)return false;
+    const I drain=result.dtype=="bf16" && planner.policies.get("ftlpu.vxm_rne_boundaries")?side:1-side;
+    if(block==0) {rowSides.push_back(drain);rowIndices.push_back(localRows[side]++);}
+    else if(rowSides[row]!=drain)return false;
     for(I input=0;input<2;++input) {
       const auto &source=input?*rhs:*lhs;
       auto physical=s.change(source.home,J{{"kind","fp32_quad_planar"},{"hemisphere",side?"west":"east"}});

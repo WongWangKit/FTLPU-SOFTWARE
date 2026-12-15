@@ -9,6 +9,23 @@ def ScheduleDialect : Dialect {
 class FTLPU_Schedule_Op<string mnemonic, list<Trait> traits = []>
     : Op<ScheduleDialect, mnemonic, traits>;
 
+def NativeW8TileOp : FTLPU_Schedule_Op<"native_w8_tile", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Native BF16 x block-W8 WS tile with physical stream bindings";
+  let arguments = (ins I64Attr:$unit_id, I64Attr:$cycle, I64Attr:$load_offset,
+      I64Attr:$compute_offset, I64Attr:$tokens, I64Attr:$activation_stream,
+      I64Attr:$result_stream, I64Attr:$weight_stream, DenseI32ArrayAttr:$parameter_streams,
+      BoolAttr:$buffer, StrAttr:$backend, I64Attr:$accumulator_row, BoolAttr:$bf16_output);
+  let assemblyFormat = "attr-dict";
+}
+
+def NativeVxmFramesOp : FTLPU_Schedule_Op<"native_vxm_frames", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Independent VXM output frames using one resident configuration per frame";
+  let arguments = (ins I64Attr:$cycle, I64Attr:$frames, I64Attr:$frame_interval,
+      I64Attr:$global_word, I64Attr:$active_mask, DenseI32ArrayAttr:$local_words,
+      OptionalAttr<DenseI32ArrayAttr>:$immediate_bits, DefaultValuedAttr<I64Attr, "0">:$immediate_mask);
+  let assemblyFormat = "attr-dict";
+}
+
 def MemTransferOp : FTLPU_Schedule_Op<"mem_transfer", [MemoryEffects<[MemWrite]>]> {
   let summary = "Cycle-accurate transfer through a physical MEM slice";
   let arguments = (ins I64Attr:$cycle, I64Attr:$hemisphere, I64Attr:$slice,
@@ -16,6 +33,7 @@ def MemTransferOp : FTLPU_Schedule_Op<"mem_transfer", [MemoryEffects<[MemWrite]>
       I64Attr:$address, I64Attr:$packed_stream, I64Attr:$repeat_count,
       I64Attr:$repeat_interval, I64Attr:$address_stride,
       OptionalAttr<I64Attr>:$bank,
+      OptionalAttr<BoolAttr>:$delay3,
       OptionalAttr<I64Attr>:$wave_count,
       OptionalAttr<I64Attr>:$wave_interval,
       OptionalAttr<I64Attr>:$wave_address_stride,

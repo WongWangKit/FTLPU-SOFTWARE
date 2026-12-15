@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from lpu32_trace_utilization import measure
+from lpu32_trace_utilization import measure, vxm_bypass
 
 UNITS = ['MXM.E0.Compute', 'MXM.W0.Compute'] + [f'VXM.C{i}' for i in range(8)]
 FLAGS = {k: 1 << i for i, k in enumerate((
@@ -21,12 +21,8 @@ PRIORITY = ['between_invocations', 'page_wait', 'imem', 'sxm', 'mxm_aux',
 
 def resource(name, detail):
     if name in UNITS:
-        if name.startswith('VXM.'):
-            op, marker, _ = detail.partition(' chain_depth=')
-            if not marker:
-                raise ValueError(f'Missing VXM opcode in {detail!r}')
-            if op.split()[-1].lower() in ('bypass', 'nop', 'noop'):
-                return 'vxm_bypass'
+        if name.startswith('VXM.') and vxm_bypass(detail):
+            return 'vxm_bypass'
         return name
     if name.startswith(('MXM.', 'VXM.')):
         if name.endswith(('.Load', '.Dequant')):
@@ -270,12 +266,22 @@ def write_matrix(root):
     """Write comparable cold and observed end-to-end windows without hiding handoffs."""
     cases, stages, longest, comparisons, boundaries, drain, updated = [], [], [], [], [], [], []
     stage_comparisons = []
+    head_pairs = []
     for audit_path in sorted(root.glob('L*/*/baseline/audit.json')):
         case = audit_path.parent.parent
         ident = dict(layer=case.parent.name, phase=case.name)
         core = core_comparison(case)
         if core is not None:
             drain.append(core)
+        head_pair_path=case/'core_heads_result.json'
+        if head_pair_path.is_file():
+            record=json.loads(head_pair_path.read_bytes())
+            if record['same_toolchain_control']:
+                previous=json.loads((Path(record['control'])/'audit/audit.json').read_bytes())['stage']['program']
+            else:
+                previous=json.loads(audit_path.read_bytes())['stage']['core']
+            latest=json.loads((Path(record['candidate'])/'audit/audit.json').read_bytes())['stage']['program']
+            head_pairs.append(dict(**record,before_final_readback=previous['diagnostic'],after_final_readback=latest['diagnostic']))
         audit_data = json.loads(audit_path.read_bytes())
         data = audit_data['stage']
         src = Path(audit_data['source'])
@@ -434,7 +440,8 @@ def write_matrix(root):
             min_cosine=min(after['metrics'][n]['cosine'] for n in common)))
     for name,rows in [('cases',cases),('stages',stages),('longest_gaps',longest),
                       ('boundary_evidence',boundaries),('tail_comparison',comparisons),('core_drain_comparison',drain),
-                      ('case_comparison',updated),('stage_comparison',stage_comparisons)]:
+                      ('case_comparison',updated),('stage_comparison',stage_comparisons),
+                      ('core_head_pair_comparison',head_pairs)]:
         if rows:
             with (root/(name+'.csv')).open('w',newline='',encoding='utf-8-sig') as f:
                 w = csv.DictWriter(f,list(rows[0]))

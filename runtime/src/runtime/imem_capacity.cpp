@@ -149,8 +149,8 @@ std::uint32_t macro_context_bits_for(QueueKind kind,
         return hardware.icu_mxm_macro_context_bits;
     case QueueKind::Vxm:
         return 0;
-    case QueueKind::SxmTranspose: return IcuSxmActiveMacroContextCodec<true>::bit_count;
-    case QueueKind::SxmPermute: return IcuSxmActiveMacroContextCodec<false>::bit_count;
+    case QueueKind::SxmTranspose:
+    case QueueKind::SxmPermute: return IcuActiveMacroContextCodec256<SxmInstruction>::bit_count;
     case QueueKind::C2cDma:
     case QueueKind::C2cTx:
     case QueueKind::Routing:

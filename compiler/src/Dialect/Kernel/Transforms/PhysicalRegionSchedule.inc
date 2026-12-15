@@ -67,10 +67,31 @@ I physicalFence=0;
 bool separatePlanarStreamDirections=false;
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
-                                      bool anchoredWeightPage=false,bool knownPlanarRoutes=false) {
+                                      bool anchoredWeightPage=false,bool knownPlanarRoutes=false,
+                                      bool localFifo=false) {
   PhysicalRegion region;
   const auto &topology=s.target.streams();
   const auto &units=s.target.throughput();
+  // Mirrored FIFO gathers only use local MEM -> SXM -> MEM routes.
+  // Their outward capture IDs and inward VXM inputs are independent.
+  knownPlanarRoutes |= localFifo;
+  // Only closed raw-macro regions with concrete MEM reads and writes
+  // can advance. Their transfer domains reserve the SR endpoints below.
+  const bool residentStreams=planner.policies.get("ftlpu.vxm_output_each") && (!weightPingPong || inResidentAttention);
+  const bool resident=residentStreams && !anchoredWeightPage &&
+      llvm::any_of(operations,[](mlir::Operation *op) {
+        auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op);
+        return m && m.getOpcode()=="read";
+      }) && llvm::any_of(operations,[](mlir::Operation *op) {
+        auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op);
+        return m && m.getOpcode()=="write";
+      });
+  const bool productWindow=activeActivationPage>=0 && llvm::any_of(operations,[](auto *op){
+    return llvm::isa<fc::schedule::NativeVxmFramesOp>(op);
+  });
+  const bool nativeResident=(resident || productWindow || anchoredWeightPage) && llvm::any_of(operations,[](mlir::Operation *op){
+    return llvm::isa<fc::schedule::NativeW8TileOp,fc::schedule::NativeVxmFramesOp>(op);
+  });
   // A byte stream may be forwarded across the hemisphere boundary. Folding
   // directions and charging both fabrics is conservative for local traffic.
   const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
@@ -82,11 +103,16 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       region.reserve(key,start,end+flight);
       PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+flight);
     };
-    if(!separatePlanarStreamDirections) {reserve(0);return;}
+    // A page, its VXM frames and all sibling transfers share one
+    // calendar. Never fold a passive copy onto forward SR alone while
+    // the native regions reserve the reverse SR separately. A tap can
+    // still be forwarding when the next local MEM read starts.
+    if(!separatePlanarStreamDirections && !residentStreams &&
+       activeActivationPage<0 && !anchoredWeightPage) {reserve(0);return;}
     // Both fabrics remain reserved for every region without a proved
     // endpoint direction. Local MEM/WS and the mirrored add use packed SRs.
-    if(!knownPlanarRoutes || route!=Direction::Reverse)reserve(0);
-    if(!knownPlanarRoutes || route!=Direction::Forward)reserve(1);
+    if((!knownPlanarRoutes && !nativeResident) || route!=Direction::Reverse)reserve(0);
+    if((!knownPlanarRoutes && !nativeResident) || route!=Direction::Forward)reserve(1);
   };
   const auto allStreams=[&](I start,I end) {
     for(I id=0;id<topology.streams_per_direction;++id)stream(id,start,end);
@@ -104,10 +130,28 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
   const I refill=ftlpu::hw::kIcuFetchLatencyCycles+
       ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles+
       ftlpu::hw::kIcuMacroAdmissionLookahead;
+  // A K-tiled raw BF16 domain has independent load/compute queues.
+  // The encoder and the ICU still check admission at every boundary.
+  // A whole tile is long enough to fetch the successor while issuing.
+  const bool tiledWs=nativeResident && resident && !pairedWindows.empty() &&
+      units.mxm_rows>=refill && units.mxm_weight_buffers>=2 &&
+      s.target.supports_mxm_weight_activation_overlap() &&
+      llvm::any_of(operations,[&](mlir::Operation *op) {
+        if(!llvm::isa<fc::schedule::NativeW8TileOp>(op))return false;
+        auto fmt=op->getAttrOfType<mlir::StringAttr>("weight_format");
+        return fmt && fmt.getValue()=="raw_bf16" && !integer(op,"load_offset") &&
+               integer(op,"tokens")==units.mxm_rows;
+      });
   const auto mem=[&](I side,I slice,I bank,I start,I end,I lo,I hi,bool reading,bool writing) {
     const auto prefix="mem."+std::to_string(side)+"."+std::to_string(slice);
     const auto queue=prefix+".bank"+std::to_string(bank);
-    region.reserve(queue,start,end+refill);
+    const bool longRead=tiledWs && reading && !writing && end-start>=4*units.mxm_rows;
+    // Even with the next macro prefetched, a short instruction cannot
+    // catch a delay3 read still crossing the tile rows (3 vs 1 per hop).
+    const I skew=(3-1)*(units.tile_rows-1);
+    region.reserve(queue,start,longRead?end:end+refill);
+    if(!pairedWindows.empty() && skew>0)
+      region.reserve(queue+".drain",longRead?end:start,longRead?end+skew:end);
     // Separate bank ICUs can still contend for the slice datapath.
     region.reserve(prefix+".port",start,end);
     const I depth=s.target.memory().sram_depth_rows;
@@ -190,7 +234,52 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       if(transfer.getAddressBinding().has_value())lo=hi=-1;
       const bool read=transfer.getOpcode()=="read";
       mem(transfer.getHemisphere(),transfer.getSlice(),transfer.getBank().value_or(0),start,end,lo,hi,read,!read);
-      stream(transfer.getPackedStream(),start,end,transfer.getPackedStream()>=topology.streams_per_direction
+      // A local weight-stationary train retires these SR bytes at its
+      // MXM input. Require every group to line up with a matching capture
+      // on this hemisphere. Keep the full fabric flight for other routes.
+      const I id=transfer.getPackedStream();
+      auto direct=op->getAttrOfType<mlir::BoolAttr>("delay3");
+      if (anchoredWeightPage && direct && direct.getValue()) {
+        // An activation uses one-cycle relays. Even a single parameter
+        // read using three-cycle relays can be overtaken at the last
+        // superlane. Reserve the full differential skew on its MEM port
+        // and bank before admitting any independent short domain.
+        const I release=end+(3-1)*(units.tile_rows-1);
+        const auto port="mem."+std::to_string(transfer.getHemisphere())+"."+
+            std::to_string(transfer.getSlice());
+        region.reserve(port+".port",start,release);
+        region.reserve(port+".bank"+std::to_string(transfer.getBank().value_or(0)),start,release);
+      }
+      bool local=false;
+      if(read && direct && direct.getValue() && resident && nativeResident &&
+         !pairedWindows.empty() && id>=0 && id<topology.streams_per_direction &&
+         integer(op,"wave_count",1)==1 && transfer.getRepeatCount()==units.mxm_rows &&
+         integer(op,"repeat_interval",1)==1 && integer(op,"group_interval")==units.mxm_rows &&
+         units.mxm_weight_buffers>=2 && s.target.supports_mxm_weight_activation_overlap()) {
+        const I hop=ftlpu::hw::kMemGroups+ftlpu::hw::kC2cToSxmStreamRegisterColumns
+                    -transfer.getSlice()/ftlpu::hw::kMemSlicesPerGroup;
+        const I groups=integer(op,"group_count",1);
+        std::set<I> captures;
+        for(auto *tile:operations) {
+          if(!llvm::isa<fc::schedule::NativeW8TileOp>(tile) ||
+             integer(tile,"unit_id")!=I(transfer.getHemisphere()) ||
+             integer(tile,"load_offset") || integer(tile,"tokens")!=units.mxm_rows)continue;
+          auto fmt=tile->getAttrOfType<mlir::StringAttr>("weight_format");
+          if(!fmt || fmt.getValue()!="raw_bf16")continue;
+          const I wt=integer(tile,"weight_stream"),act=integer(tile,"activation_stream");
+          if(id==wt || id==wt+1)captures.insert(integer(tile,"cycle"));
+          if(id==act || id==act+1)captures.insert(integer(tile,"cycle")+integer(tile,"compute_offset"));
+        }
+        local=groups>0 && groups<=I(captures.size());
+        for(I g=0;local && g<groups;++g)
+          local=captures.count(start+hop+g*units.mxm_rows)!=0;
+        if(local) {
+          const auto key="sr."+std::to_string(id);
+          region.reserve(key,start,end+hop);
+          PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+hop);
+        }
+      }
+      if(!local)stream(id,start,end,id>=topology.streams_per_direction
           ? Direction::Reverse : Direction::Forward);
     } else if(llvm::isa<fc::schedule::MemReadOp,fc::schedule::MemWriteOp>(op)) {
       // ScheduleToCommand issues one domain per physical slice; for reads
@@ -241,6 +330,73 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         mem(side,ids[i],bank,launch,launch+span,lo,hi,reading,!reading);
         stream((west?topology.streams_per_direction:0)+integer(op,"stream_base")+I(i),launch,launch+span);
         end=std::max(end,launch+span);
+      }
+    } else if(nativeResident && llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+      // The frame includes capture, all repeats and the final SR drain.
+      // Never fill an apparent hole between micros of the same command.
+      const I frames=integer(op,"frames"), period=integer(op,"frame_interval");
+      if(frames<1 || period<1) {region.fenceReason="unbounded_native_vxm";continue;}
+      end=start+frames*period;
+      region.usesVxmState=true;
+      region.reserve("vxm.chain",start,end+refill);
+    } else if(nativeResident && llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+      const auto fmt=op->getAttrOfType<mlir::StringAttr>("weight_format");
+      if(!fmt || fmt.getValue()!="raw_bf16") {
+        auto params=op->getAttrOfType<mlir::DenseI32ArrayAttr>("parameter_streams");
+        const I activation=integer(op,"activation_stream");
+        if(!anchoredWeightPage || !params || params.size()!=5 || (activation!=14 && activation!=30)) {
+          region.fenceReason="native_weight_parameters";continue;
+        }
+        for(I id:params.asArrayRef())stream(id,start,start+1,Direction::Forward);
+      }
+      const I tokens=integer(op,"tokens"), compute=start+integer(op,"compute_offset");
+      const I tail=units.mxm_pipeline_rows+std::max(units.mxm0_accumulator_latency,units.mxm1_accumulator_latency);
+      end=compute+tokens+tail;
+      const auto unit=std::to_string(integer(op,"unit_id"));
+      const bool ws=resident && !pairedWindows.empty() && integer(op,"load_offset")==0 &&
+        fmt && fmt.getValue()=="raw_bf16" && tokens==units.mxm_rows &&
+        units.mxm_weight_buffers>=2 && s.target.supports_mxm_weight_activation_overlap();
+      // Dequant stages are downstream of the load issue port. Keep
+      // result flight, buffer lifetimes and the last write as dependencies.
+      region.reserve("mxm.load."+unit,start,ws && tiledWs?start+tokens:(ws?compute:end)+refill);
+      region.reserve("mxm."+unit,ws?compute:start,ws && tiledWs?compute+tokens:end+refill);
+      if(ws) {
+        // Reusing the same buffer still serializes its load with the prior
+        // read. Only the other buffer may be filled during computation.
+        auto buffer=op->getAttrOfType<mlir::BoolAttr>("buffer");
+        region.reserve("mxm.buffer."+unit+(buffer && buffer.getValue()?".1":".0"),
+                       start,compute+tokens);
+        // Input SR flight is reserved at the MEM read. At the MXM this is a sink.
+        for(I b=0;b<2;++b) {
+          auto sink=[&](I id,I at,I last) {
+            auto key="sr."+std::to_string(id+b);
+            region.reserve(key,at,last);
+            PhysicalRegion::insertInterval(region.streamIntervals[key],at,last);
+          };
+          sink(integer(op,"weight_stream"),start,tiledWs?start+tokens:compute);
+          sink(integer(op,"activation_stream"),compute,compute+tokens);
+        }
+      } else {
+        streamRange(integer(op,"weight_stream"),2,start,compute,Direction::Forward);
+        streamRange(integer(op,"activation_stream"),2,compute,compute+tokens,Direction::Forward);
+      }
+      // Store and AccStore retire into the local accumulator. They own the
+      // MXM pipeline above, but put no bytes on the result stream.
+      const auto backend=op->getAttrOfType<mlir::StringAttr>("backend");
+      if(!backend || (backend.getValue()!="store" && backend.getValue()!="acc_store")) {
+        const auto narrow=op->getAttrOfType<mlir::BoolAttr>("bf16_output");
+        // The FP32 return traverses both SR directions. Its high ports
+        // cannot be reclaimed by a VXM input before the MEM drain.
+        const I width=narrow && narrow.getValue()?2:4;
+        I release=end;
+        if(tiledWs && width==4)for(auto *other:operations) {
+          auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(other);
+          if(!m || m.getOpcode()!="write" || I(m.getHemisphere())!=integer(op,"unit_id"))continue;
+          const I offset=I(m.getPackedStream())-integer(op,"result_stream")%topology.streams_per_direction;
+          if(offset>=0 && offset<width)
+            release=std::max<I>(release,integer(other,"cycle")+m.getRepeatCount());
+        }
+        streamRange(integer(op,"result_stream"),width,compute,release,Direction::Reverse);
       }
     } else if(auto vxm=llvm::dyn_cast<fc::schedule::VxmOp>(op)) {
       // Configuration time precedes lane execution. Hold both chains and
@@ -378,8 +534,10 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       } else {
         const I tail=ftlpu::sxm_fifo::execution_cycles;
         region.reserve(port,start,end+tail+refill);
-        for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
-        for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail);
+        for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail,
+            localFifo?Direction::Forward:Direction::Either);
+        for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail,
+            localFifo?Direction::Reverse:Direction::Either);
       }
     } else region.fenceReason="unmodeled_operation";
     region.first=std::min(region.first,start);

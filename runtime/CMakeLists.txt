@@ -56,6 +56,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/csa2_program.cpp
     src/runtime/macro_queue_link.cpp
     src/runtime/icu_program.cpp
+    src/runtime/sxm_command.cpp
     src/runtime/issue_inspector.cpp
     src/runtime/imem_capacity.cpp
     src/runtime/macro_bitstream.cpp
@@ -134,6 +135,7 @@ add_library(ftlpu_software
     src/runtime/cmodel_runtime.cpp
     src/runtime/macro_queue_link.cpp
     src/runtime/icu_program.cpp
+    src/runtime/sxm_command.cpp
     src/runtime/issue_inspector.cpp
     src/runtime/imem_capacity.cpp
     src/runtime/macro_bitstream.cpp
@@ -190,6 +192,14 @@ target_link_libraries(common_overlap_link_test PRIVATE ftlpu_software)
 add_executable(binary_barrier_test tests/runtime/binary_barrier_test.cpp)
 target_link_libraries(binary_barrier_test PRIVATE ftlpu_software)
 add_test(NAME binary_barrier_test COMMAND $<TARGET_FILE:binary_barrier_test>)
+
+add_executable(native_compute_image_test tests/runtime/native_compute_image_test.cpp)
+target_link_libraries(native_compute_image_test PRIVATE ftlpu_software)
+add_test(NAME native_compute_image_test COMMAND $<TARGET_FILE:native_compute_image_test>)
+
+add_executable(sxm_macro_bitstream_test tests/runtime/sxm_macro_bitstream_test.cpp)
+target_link_libraries(sxm_macro_bitstream_test PRIVATE ftlpu_software)
+add_test(NAME sxm_macro_bitstream_test COMMAND $<TARGET_FILE:sxm_macro_bitstream_test>)
 
 add_executable(macro_bitstream_test
     tests/runtime/macro_bitstream_test.cpp)
@@ -625,6 +635,8 @@ target_link_libraries(hf_decoder_stack_checkpoint_test
     PRIVATE ftlpu_software)
 
 add_executable(compiled_stage_file_runner tests/runtime/compiled_stage_file_runner.cpp)
+add_executable(resident_stage_pair_runner tests/runtime/resident_stage_pair_runner.cpp)
+target_link_libraries(resident_stage_pair_runner PRIVATE ftlpu_software)
 add_executable(model_session_row_table_test tests/runtime/model_session_row_table_test.cpp)
 target_link_libraries(model_session_row_table_test PRIVATE ftlpu_software)
 add_test(NAME model_session_row_table_test COMMAND model_session_row_table_test)

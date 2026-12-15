@@ -109,8 +109,11 @@ def main():
         path=a.weights/entry['file'];raw=path.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=entry['sha256']:raise ValueError('BF16 weight checksum')
         params[role]=read_bf16(path,entry['shape'])
-        raw=(a.weights/entry['original_file']).read_bytes()
-        if hashlib.sha256(raw).hexdigest()!=entry['original_sha256']:raise ValueError('original weight checksum')
+        prefix='original' if 'original_file' in entry else 'source'
+        if prefix=='source' and entry.get('source_dtype')!='F32':
+            raise ValueError('expected original FP32 mHC parameters')
+        raw=(a.weights/entry[prefix+'_file']).read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=entry[prefix+'_sha256']:raise ValueError('original weight checksum')
         original[role]=np.frombuffer(raw,dtype='<f4').reshape(entry['shape'])
     for collection in (params,original):collection['fn']=collection['fn'].reshape(24,4,5120)[:,:,:a.hidden].reshape(24,4*a.hidden)
     rng=np.random.default_rng(a.seed)

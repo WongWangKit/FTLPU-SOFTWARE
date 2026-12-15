@@ -14,7 +14,9 @@ inline bool reducesRowsToFp32Words(kernel::VectorAluOp op, int64_t lanes) {
   auto axis = op->getAttrOfType<mlir::IntegerAttr>("reduction_axis");
   auto input = op.getLhs().getType(), result = op.getResult().getType();
   return axis && axis.getInt() == 0 && input.getRank() == 2 && result.getRank() == 2 &&
-      input.getDimSize(0) > 0 && input.getDimSize(1) > 0 && input.getDimSize(1) % lanes == 0 &&
+      input.getDimSize(0) > 0 && input.getDimSize(1) > 0 &&
+      // A short final query tile still drains one physical four-plane word.
+      (input.getDimSize(1) <= lanes || input.getDimSize(1) % lanes == 0) &&
       result.getDimSize(0) == 1 && result.getDimSize(1) == input.getDimSize(1) && result.getElementType().isF32();
 }
 
@@ -49,19 +51,20 @@ inline bool hasChannelWordResult(kernel::VectorAluOp op, int64_t lanes) {
   if (!function || !isPlanarArithmeticType(result) || result.getDimSize(1)%lanes ||
       !(function->hasAttr("ftlpu.vector_fixed_ports") || hasPlanarArithmeticContract(op))) return false;
   return llvm::StringSwitch<bool>(op.getKind())
-      .Case("multiply",true).Case("add",true).Case("min",true).Case("max",true)
+      .Case("multiply",true).Case("add",true).Case("subtract",true).Case("min",true).Case("max",true)
       .Case("bypass",true).Case("reciprocal",true).Case("sigmoid",true).Case("exp",true).Default(false);
 }
 
-// A row-broadcast coefficient changes the read port but leaves the result's
-// channel order intact. Each short FP32 row still drains one padded word.
+// A same-shape operand or a row reused across tokens preserves channel
+// order. Each short FP32 result row drains one padded word.
 inline bool writesShortFp32ChannelRow(kernel::VectorAluOp op, int64_t lanes) {
   if (!op || op.getReduce() || !hasPlanarArithmeticContract(op) ||
       (op.getKind()!="multiply" && op.getKind()!="add")) return false;
   auto out=op.getResult().getType(), rhs=op.getRhs().getType();
   return isPlanarArithmeticType(out) && out.getElementType().isF32() &&
       out.getDimSize(1)<lanes && op.getLhs().getType().getShape()==out.getShape() &&
-      isPlanarArithmeticType(rhs) && rhs.getDimSize(0)==1 && rhs.getDimSize(1)==out.getDimSize(1);
+      isPlanarArithmeticType(rhs) && rhs.getDimSize(1)==out.getDimSize(1) &&
+      (rhs.getDimSize(0)==1 || rhs.getDimSize(0)==out.getDimSize(0));
 }
 
 // A matrix word stays packed when only its per-row FP32 coefficient broadcasts.

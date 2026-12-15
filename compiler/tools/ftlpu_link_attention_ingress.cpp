@@ -127,12 +127,14 @@ int main(int argc, char** argv) try {
         }
         throw std::invalid_argument("missing producer output");
     }
+    const bool shared=argc==6 && std::string_view(argv[1])=="--shared-prefill";
+    if(shared) { --argc; ++argv; }
     if (argc < 5)
         throw std::invalid_argument("usage: ftlpu_link_attention_ingress geometry ddr_base output consumer_program...");
     std::ifstream geometry(argv[1]);
     std::uint64_t tokens, width, window_rows, global_rows, position, window, ratio, keep;
     if (!(geometry >> tokens >> width >> window_rows >> global_rows >> position >> window >> ratio >> keep)
-        || tokens != static_cast<std::size_t>(argc - 4) || !width || !window || !ratio || !keep
+        || !tokens || (!shared && tokens != static_cast<std::size_t>(argc - 4)) || !width || !window || !ratio || !keep
         || position > UINT64_MAX - tokens
         || (window_rows < position + tokens && !(tokens==1 && window_rows==window))
         || global_rows > UINT64_MAX - window_rows || width > UINT64_MAX / 2)
@@ -141,6 +143,8 @@ int main(int argc, char** argv) try {
     std::ofstream out(argv[3]);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     const bool fixed = std::min(global_rows, (position + tokens) / ratio) <= keep;
+    if(shared && (!fixed || position || window_rows!=tokens || global_rows!=tokens/ratio))
+        throw std::invalid_argument("shared prefill requires all cold window and global rows");
     if(window_rows+global_rows>(UINT64_MAX-base)/(width*2))
         throw std::invalid_argument("KV address range overflow");
     const auto ids=base+(window_rows+global_rows)*width*2;
@@ -148,16 +152,20 @@ int main(int argc, char** argv) try {
     if(!fixed && (width!=512 || ids>=(1ull<<42) || global_rows>1024 || tokens>32))
         throw std::invalid_argument("indexed KV supports BF16 D512, C1..1024, T1..32");
     out << "causal_kv_v2 " << (fixed ? "static" : "dynamic") << ' ' << base << ' ' << ids << '\n';
-    for (std::size_t t = 0; t < tokens; ++t) {
+    for (std::size_t t = 0; t < (shared?1:tokens); ++t) {
         const auto end = position + t + 1;
         RowTableInput table{base, window_rows + global_rows, width, width * 2, {}};
-        for (auto i = end - std::min(window, end); i < end; ++i) table.indices.push_back(i % window_rows);
-        for (std::uint64_t i = 0; i < std::min({global_rows, end / ratio, keep}); ++i)
-            table.indices.push_back(window_rows + i);
+        if(shared) {
+            for(std::uint64_t i=0;i<table.table_rows;++i)table.indices.push_back(i);
+        } else {
+            for (auto i = end - std::min(window, end); i < end; ++i) table.indices.push_back(i % window_rows);
+            for (std::uint64_t i = 0; i < std::min({global_rows, end / ratio, keep}); ++i)
+                table.indices.push_back(window_rows + i);
+        }
         const auto program = read_binary_program(argv[t + 4]);
         const BinaryBinding* binding = nullptr;
         for (const auto& b : program.bindings) {
-            if (b.access != BindingAccess::Input || !b.name.ends_with(".key_ingress")) continue;
+            if (b.access != BindingAccess::Input || !b.name.ends_with(shared?".shared_key":".key_ingress")) continue;
             if (binding) throw std::invalid_argument("ambiguous KV consumer binding");
             binding = &b;
         }

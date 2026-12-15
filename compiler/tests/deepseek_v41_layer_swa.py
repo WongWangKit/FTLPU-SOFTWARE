@@ -70,6 +70,7 @@ def build_swa(model, qb, kn, parameter, gold, prior=None, position=0):
                        model.reshape('context_heads', context, (t, 64, 512)), 64, True, **rotary_args)
     flat = model.reshape('context_flat', inv, (t, 32768))
     iref = rotate_ref(cref, inverse=True).reshape(t, 32768)
+    gold['context'] = cref.reshape(t, 32768)
     gold['context_flat'] = iref
     return flat, iref, kref
 

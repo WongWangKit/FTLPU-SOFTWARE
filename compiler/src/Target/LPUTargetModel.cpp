@@ -254,9 +254,10 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             error = "c2c must be a JSON object";
             return mlir::failure();
         }
+        // Native MXM uses separate ProgramLoader images. A 16-lane
+        // superlane does not by itself change the raw MEM/SXM ABI.
         model.icu_memory_.macro_encoding_version =
-            model.throughput_.lanes_per_tile > 8 ? 3 :
-            model.memory_.bytes_per_word > 32
+            model.memory_.bytes_per_word > 32 || model.throughput_.tile_rows > 4
                 || model.throughput_.mxm_accumulator_blocks * model.memory_.bytes_per_word > 8192 ? 2 : 1;
         const auto* streamBindings = streamTopology->getObject("bindings");
         const auto* memBinding = streamBindings ? streamBindings->getObject("mem") : nullptr;
@@ -295,6 +296,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
         model.throughput_.mxm_pipeline_rows =
             model.throughput_.tile_rows;
         model.throughput_.vxm_alus = vxm_columns;
+        model.throughput_.native_vxm_activations = vxm->getBoolean("native_activations").value_or(false);
         model.throughput_.mxm_block_compute_enabled = 0;
         model.throughput_.mem_to_sxm_latency =
             model.streams_.system_register_columns - 2;
@@ -413,6 +415,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
     READ_THROUGHPUT(mxm_weight_buffers);
     READ_THROUGHPUT(mxm_accumulator_blocks);
     READ_THROUGHPUT(vxm_alus);
+    READ_THROUGHPUT(native_vxm_activations);
     READ_THROUGHPUT(vxm_cross_hemisphere_streams_enabled);
     READ_THROUGHPUT(vxm_weight_to_iw_latency);
     READ_THROUGHPUT(mem_to_sxm_latency);
@@ -427,6 +430,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
 #define READ_EXTERNAL(field) \
     read_json_integer(externalMemory, #field, &ExternalMemoryModel::field, \
         model.external_memory_)
+    READ_EXTERNAL(dma_fifo_depth_vectors);
     READ_EXTERNAL(lpu_clock_mhz);
     READ_EXTERNAL(ddr_peak_bandwidth_mbytes_per_second);
     READ_EXTERNAL(ddr_scheduling_efficiency_percent);
@@ -661,6 +665,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_operation(
     READ_THROUGHPUT(mxm_weight_buffers);
     READ_THROUGHPUT(mxm_accumulator_blocks);
     READ_THROUGHPUT(vxm_alus);
+    READ_THROUGHPUT(native_vxm_activations);
     READ_THROUGHPUT(vxm_cross_hemisphere_streams_enabled);
     READ_THROUGHPUT(vxm_weight_to_iw_latency);
     READ_THROUGHPUT(mem_to_sxm_latency);
@@ -674,6 +679,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_operation(
 #define READ_EXTERNAL(field) \
     read_attr_integer(externalMemory, #field, &ExternalMemoryModel::field, \
         model.external_memory_)
+    READ_EXTERNAL(dma_fifo_depth_vectors);
     READ_EXTERNAL(lpu_clock_mhz);
     READ_EXTERNAL(ddr_peak_bandwidth_mbytes_per_second);
     READ_EXTERNAL(ddr_scheduling_efficiency_percent);
@@ -817,6 +823,7 @@ mlir::DictionaryAttr LPUTargetModel::to_attribute(
         I64(throughput_, mxm_weight_buffers),
         I64(throughput_, mxm_accumulator_blocks),
         I64(throughput_, vxm_alus),
+        I64(throughput_, native_vxm_activations),
         I64(throughput_, vxm_cross_hemisphere_streams_enabled),
         I64(throughput_, vxm_weight_to_iw_latency),
         I64(throughput_, mem_to_sxm_latency),
@@ -833,6 +840,7 @@ mlir::DictionaryAttr LPUTargetModel::to_attribute(
         I64(external_memory_, ddr_scheduling_efficiency_percent),
         I64(external_memory_, ddr_read_latency_cycles),
         I64(external_memory_, ddr_write_latency_cycles),
+        I64(external_memory_, dma_fifo_depth_vectors),
         I64(external_memory_, ddr_read_latency_jitter_cycles),
         I64(external_memory_, ddr_write_latency_jitter_cycles),
         I64(external_memory_, ddr_request_queue_depth),
@@ -913,7 +921,7 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
             external_memory_.ddr_scheduling_efficiency_percent,
             external_memory_.ddr_read_latency_cycles,
             external_memory_.ddr_write_latency_cycles,
-            external_memory_.ddr_request_queue_depth,
+            external_memory_.ddr_request_queue_depth, external_memory_.dma_fifo_depth_vectors,
             icu_memory_.mem_instruction_bits,
             icu_memory_.mem_imem_depth,
             icu_memory_.mxm_instruction_bits,

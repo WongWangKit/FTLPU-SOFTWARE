@@ -7,6 +7,8 @@
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
 #include "llvm/ADT/SmallVector.h"
@@ -598,32 +600,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         // Block IW needs a complete supercell column on parallel streams.
         // When the configured budget is smaller, schedule native column IW.
         const int64_t stripes = weightSlices.size();
-        const int64_t rowsPerLoad = tile / stripes;
-        const bool columnLoad = target.throughput().mxm_prefill_weight_streams
-            < target.throughput().mxm_int8_load_streams_per_cycle;
-        const int64_t loadIssues = columnLoad ? tile : rowsPerLoad;
-        const int64_t loadLead = std::max(loadIssues,
-            int64_t(target.throughput().mxm_local_load_to_compute_latency));
-        const bool pingPong = m > 1 && target.supports_mxm_weight_activation_overlap()
-            && target.throughput().mxm_weight_buffers == 2;
-        // At each MXM row the weight and activation waves have the same
-        // skew. Reusing a bank after two launches must cover the load lead
-        // and every live activation. Each issue queue must also fit its
-        // entire burst, including column IW on a partially filled token tile.
-        const int64_t bankLifetime = loadLead + m;
-        const int64_t period = pingPong
-            ? std::max({loadIssues, m, accumulatorLatency, int64_t{4}, (bankLifetime + 1) / 2})
-            : std::max<int64_t>(64, maxWeightLatency + loadLead + m);
-        // toggle_dim1 restarts at bank zero. For odd K only the transition
-        // between output groups reuses the bank from the preceding launch.
-        const int64_t groupPeriod = (reductionBlocks - 1) * period
-            + (pingPong && reductionBlocks % 2 ? std::max(period, bankLifetime) : period);
+        const auto timing = target::ProjectionWsTiming::get(
+            target, m, reductionBlocks, stripes, maxWeightLatency);
+        const auto &[columnLoad, pingPong, rowsPerLoad, loadIssues, loadLead, period, groupPeriod] = timing;
         const int64_t weightCycle = stagingEnd + maxWeightLatency;
         const int64_t computeCycle = weightCycle + loadLead;
         // Co-located MXMs can consume one broadcast activation. Time-share
         // the weight slices and the result slices, each with one physical port.
         const int64_t unitsPerSide = target.throughput().mxms_per_hemisphere;
-        if (blockScales && weightType.getElementType().isInteger(8)) {
+        const bool fp8Blocks = llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType());
+        if (blockScales && (weightType.getElementType().isInteger(8) || fp8Blocks)) {
             const auto home=op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home");
             if (!home || slices(home).size()!=2 || replicated || tokenPartition ||
                 solveOverlap || vectorOverlap)
@@ -633,6 +619,189 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             const auto stripeIndexAttr=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_index");
             const int64_t stripeCount=stripeCountAttr?stripeCountAttr.getInt():1;
             const int64_t stripeIndex=stripeIndexAttr?stripeIndexAttr.getInt():0;
+            // Each side of an ordinary striped page owns alternating N tiles.
+            // The native shift loader has no column address: the eight slices
+            // must supply descending logical N, in a single SR, for the whole
+            // physical K tile. Keep the Plan's activation/scale/result homes.
+            const auto weightKind = weightPlacement.getAs<mlir::StringAttr>("kind");
+            if (weightKind && weightKind.getValue() == "w8a16_mxm_weight_striped" &&
+                inputType.getElementType().isBF16() && stripeCount == 1 &&
+                !op.getConfig().contains("yield_before_final_compute") &&
+                tile == hw::kTileRows * hw::kLanesPerTile &&
+                target.throughput().tile_rows == hw::kTileRows &&
+                target.throughput().lanes_per_tile == hw::kLanesPerTile) {
+                const int64_t fabric = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
+                const auto hop = [&](int64_t slice) -> int64_t {
+                    return fabric - slice / static_cast<int64_t>(hw::kMemSlicesPerGroup);
+                };
+                const int64_t weightBank = weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
+                const int64_t scaleBank = home.getAs<mlir::IntegerAttr>("bank").getInt();
+                const int64_t scaleBase = home.getAs<mlir::IntegerAttr>("base_row").getInt();
+                const auto liveColumns = op.getConfig().getAs<mlir::IntegerAttr>("graph_live_output_columns");
+                const int64_t liveTiles = liveColumns && liveColumns.getInt() > 0
+                    ? 1 + (liveColumns.getInt()-1)/tile : n/tile;
+                if (liveColumns && liveColumns.getInt() <= 0)
+                    return op.emitOpError("invalid cropped W8 projection width");
+                const auto reverse = op.getConfig().getAs<mlir::BoolAttr>("graph_pair_order_reversed");
+                const auto resultStripe = resultPlacement.getAs<mlir::IntegerAttr>("bank_tile_rows");
+                if (liveTiles <= 0 || liveTiles > n / tile ||
+                    (resultStripe && resultStripe.getInt() && resultStripe.getInt() != m))
+                    return op.emitOpError("invalid native W8 result tile placement");
+                int64_t cursor = stagingEnd + fabric + 1;
+                int64_t ready = cursor;
+                const auto chain=op.getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
+                const bool startsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()==0;
+                const bool endsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()+k==
+                    chain.getAs<mlir::IntegerAttr>("total_k").getInt();
+                if (chain && (outputGroups>unitsPerSide || groupsPerTile!=1 || (reverse && reverse.getValue())))
+                    return op.emitOpError("ACC handoff requires a fixed output tile per MXM");
+                const bool paired = weightPlacement.contains("paired_w8_stripes");
+                if (paired != op.getConfig().contains("paired_w8_stripes") ||
+                    (paired && (!chain || unitsPerSide != 2 || outputGroups != 2 ||
+                        liveTiles != 4 || stripes != 8 || !pingPong || m != tile)))
+                    return op.emitOpError("paired W8 plan and physical projection ports disagree");
+                // Native W8 reads the next scale on 1/2 and striped weights
+                // on 0 or 6 while consuming the shared BF16 pair on 8/9.
+                // Require distinct MEM slices, even across banks. Segmented
+                // activation views can change their ports between K blocks.
+                const int64_t privateStripes = paired ? stripes/2 : stripes;
+                for (int64_t outer = 0; outer < (paired ? reductionBlocks : outputGroups); ++outer) {
+                    for (int64_t inner = 0; inner < (paired ? outputGroups : reductionBlocks); ++inner) {
+                        const int64_t g = paired ? inner : outer;
+                        const int64_t kb = paired ? outer : inner;
+                        // Test the actual read planes on every live side. A segmented
+                        // view is not by itself a reason to serialize the whole page.
+                        const bool last = endsReduction && kb + 1 == reductionBlocks;
+                        // When this page leaves partials in the local ACC, the
+                        // next output group can fill a different MXM. An actual
+                        // MEM result still requires the normal egress fence.
+                        const bool nextUnit = !last && unitsPerSide > 1 && g + 1 < outputGroups;
+                        // On the final paired K the two MXMs have private weight
+                        // stripes and independent accumulators. Only activation
+                        // and result share a port. Start the second weight sweep
+                        // during the first Compute and issue consecutive row
+                        // bursts on both shared ports. Keep the plane check below.
+                        const bool pairedEgress = paired && last && g + 1 < outputGroups;
+                        bool prefetch = pingPong && (kb + 1 < reductionBlocks || nextUnit || pairedEgress);
+                        // The two scale bytes use the same queues on successive
+                        // cycles. Align both Computes to the later Load; issue
+                        // just one broadcast activation. Drain final outputs
+                        // serially because they still share result ports.
+                        const bool broadcast = paired && !last;
+                        const int64_t parameter = cursor + (broadcast ? g : 0);
+                        const int64_t load = parameter + 1;
+                        const int64_t compute = cursor + 1 + int64_t(broadcast) + tile + rtl::Config::dequant_stages + 1;
+                        // The resident product uses fixed VXM inputs and
+                        // outputs on SR 0..3, 8..9, 16..21 (folded IDs).
+                        const bool productWindow=op.getConfig().contains("resident_product_overlap");
+                        // Four VXM heads occupy low forward SRs. Keep all
+                        // MXM ingress on distinct high forward routes. RX
+                        // independently leases reverse SRs at runtime.
+                        const bool activationWindow=op.getConfig().contains("resident_activation_overlap");
+                        const int64_t weightStream = activationWindow ? (paired && g ? 26 : 24)
+                            : paired && g ? 6 : productWindow ? 4 : 0;
+                        const int64_t activationPort=activationWindow?30:productWindow?14:8;
+                        const int64_t resultPort=productWindow?44:48;
+                        const int64_t result = compute + native_mxm_backend_offset() + rtl::Config::backend_latency;
+                        for (int64_t side = 0; side < 2; ++side) {
+                            if (2*g + (reverse && reverse.getValue() ? 1-side : side) >= liveTiles) continue;
+                            const auto unit = side * unitsPerSide + g % unitsPerSide;
+                            const auto base = side * target.memory().slices_per_hemisphere;
+                            const auto read = [&](int64_t at, int64_t slice, int64_t row, int64_t port,
+                                int64_t count, int64_t interval, int64_t stride, int64_t bank,
+                                int64_t binding = -1, int64_t page = -1) {
+                                emitMem(rewriter,op.getLoc(),at-hop(slice),base+slice,"read",row,port,
+                                    count,interval,stride,"sram",binding,bank,page);
+                                op->getPrevNode()->setAttr("delay3",rewriter.getBoolAttr(true));
+                            };
+                            for (int byte = 0; byte < 2; ++byte) {
+                                read(parameter,planes[byte],scaleBase+(g*2+side)*reductionBlocks+kb,
+                                    (activationWindow?28:productWindow?10:1)+byte,1,1,0,scaleBank);
+                                op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
+                            }
+                            for (int64_t s = 0; s < privateStripes; ++s) {
+                                const auto sweep = native_weight_sweep(tile,privateStripes,s);
+                                read(load+sweep.first_beat,weightSlices[(paired ? g*privateStripes : 0)+s],
+                                    weightBase+((paired ? 0 : g*reductionBlocks)+kb)*sweep.rows,
+                                    weightStream,sweep.rows,sweep.interval,1,weightBank,weightBinding,weightPage);
+                            }
+                            const auto source = nativeInputs ? nativeWordsFor(side)[kb] : inputPlacement;
+                            const auto inputPlanes = slices(source);
+                            for (auto slice : inputPlanes)
+                                if (llvm::is_contained(weightSlices, slice) ||
+                                    llvm::is_contained(planes, slice))
+                                    prefetch = false;
+                            const auto row = nativeInputs ? source.getAs<mlir::IntegerAttr>("base_row").getInt() : inputBase+kb*m;
+                            const auto stride = source.getAs<mlir::IntegerAttr>("logical_row_stride");
+                            if (!broadcast || !g) for (int byte = 0; byte < 2; ++byte)
+                                read(compute,inputPlanes[byte],row,activationPort+byte,m,1,stride?stride.getInt():1,
+                                    source.getAs<mlir::IntegerAttr>("bank").getInt(),nativeInputs?-1:inputBinding);
+                            mlir::OperationState state(op.getLoc(),NativeW8TileOp::getOperationName());
+                            const auto field = [&](llvm::StringRef name,int64_t v) {
+                                state.addAttribute(name,rewriter.getI64IntegerAttr(v));
+                            };
+                            if (fp8Blocks) state.addAttribute("weight_format",rewriter.getStringAttr("fp8_e4m3fn"));
+                            field("cycle",parameter); field("load_offset",load-parameter); field("compute_offset",compute-parameter);
+                            field("unit_id",unit); field("tokens",m); field("weight_stream",weightStream);
+                            field("activation_stream",activationPort); field("result_stream",resultPort); field("accumulator_row",accumulatorBase);
+                            state.addAttribute("parameter_streams",activationWindow?
+                                rewriter.getDenseI32ArrayAttr({28,29,16,17,18}):productWindow?
+                                rewriter.getDenseI32ArrayAttr({10,11,12,13,5}):rewriter.getDenseI32ArrayAttr({1,2,3,4,5}));
+                            state.addAttribute("buffer",rewriter.getBoolAttr(kb % target.throughput().mxm_weight_buffers));
+                            state.addAttribute("bf16_output",rewriter.getBoolAttr(last && !fp32Partial));
+                            state.addAttribute("backend",rewriter.getStringAttr(startsReduction && kb==0 ?
+                                (last?"direct_out":"store") : (last?"acc_out":"acc_store")));
+                            rewriter.create(state);
+                            if (last) {
+                                const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
+                                for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
+                                    const auto slice = resultSlices[b];
+                                    const auto write = result+hop(slice)+1;
+                                    emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+g*m,
+                                        resultPort+b,m,1,1,"sram",-1,bank);
+                                    ready = std::max(ready,write+m);
+                                }
+                            }
+                        }
+                        ready = std::max(ready,result+m);
+                        if (broadcast && g == 0) continue;
+                        const int64_t drained = ready + fabric + 1;
+                        if (prefetch) {
+                            // Compute and Backend shift by the same amount on
+                            // successive tiles. It is the next Backend read,
+                            // not the next Compute launch, that needs ACC data.
+                            // Leave a writeback gap after m sequential rows to
+                            // avoid both same-row hazards and parity conflicts.
+                            // The previous load has finished at compute, and
+                            // the next load uses an alternate buffer or unit.
+                            const int64_t accPeriod = m + rtl::Config::read_to_write;
+                            if (pairedEgress)
+                                cursor += m; // different unit, no same-ACC dependency
+                            else if (fp8Blocks && !paired && !nextUnit) {
+                                // Independent parameter, load and compute streams.
+                                // Reuse the same weight bank only after the previous
+                                // compute burst. The outstanding dequant stages of
+                                // the other bank need not block a parameter read.
+                                const int64_t bankLifetime = compute - cursor + m;
+                                const int64_t bankPeriod = (bankLifetime + 1) / 2;
+                                cursor += std::max({period, accPeriod, bankPeriod, tile});
+                            }
+                            else
+                                cursor = std::max(compute, cursor + std::max(period, accPeriod));
+                        } else {
+                            cursor = drained;
+                        }
+                    }
+                }
+                mlir::OperationState timeline(op.getLoc(),TimelineOp::getOperationName());
+                timeline.addAttribute("name",rewriter.getStringAttr("linear_projection"));
+                timeline.addAttribute("start",rewriter.getI64IntegerAttr(0));
+                timeline.addAttribute("end",rewriter.getI64IntegerAttr(ready));
+                rewriter.create(timeline);
+                return createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",resultType,resultPlacement).getValue();
+            }
+            if (op.getConfig().contains("acc_reduction"))
+                return op.emitOpError("planned ACC handoff requires native striped W8 execution");
             if (stripeCount<1 || stripeIndex<0 || stripeIndex>=stripeCount ||
                 stripeCount>accumulatorRows/m || (stripeCount>1 &&
                 (!pingPong || outputGroups!=unitsPerSide || stagingEnd || !fp32Partial)))
@@ -1049,7 +1218,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         mlir::OperationState timeline(op.getLoc(), TimelineOp::getOperationName());
         timeline.addAttributes({rewriter.getNamedAttr("name", rewriter.getStringAttr("linear_projection")),
             rewriter.getNamedAttr("start", rewriter.getI64IntegerAttr(0)),
-            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(computeCycle + outputGroups * groupPeriod + 64))});
+            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(timing.drainedEnd(weightCycle, outputGroups)))});
         rewriter.create(timeline);
         return createBinding(rewriter, op.getLoc(), {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
     }

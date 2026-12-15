@@ -51,7 +51,7 @@ def main():
     kernel, plan, tensor, sched = [out/(name+'.mlir') for name in ('kernel','plan','tensor','schedule')]
     run([opt, '--pipeline','ftlpu-kernel-to-plan','--require-resolved-handoffs','--input',kernel,'--output',plan,*flags],out/'plan.log',env)
     ir = plan.read_text()
-    verify = [opt, '--pipeline', 'ftlpu-verify-plan', '--require-resolved-handoffs']
+    verify = [opt, '--pipeline', 'ftlpu-verify-plan']
     run([*verify, '--input', plan, '--kernel-input', kernel, '--output', out/'checked.mlir', *flags],
         out/'verify.log', env)
     # A named reader can still hide a physical probe in its native tile.
@@ -62,7 +62,7 @@ def main():
     rejected = subprocess.run([*verify, '--input', probe, '--output', out/'invalid.checked.mlir', *flags],
                               capture_output=True, env=env)
     assert rejected.returncode and b'1 native tile port interfaces' in rejected.stderr
-    rejected = subprocess.run([opt, '--pipeline', 'ftlpu-plan-to-tensor', '--require-resolved-handoffs',
+    rejected = subprocess.run([opt, '--pipeline', 'ftlpu-plan-to-tensor',
                                '--input', probe, '--kernel-input', kernel, '--output', out/'rejected.tensor.mlir',
                                *flags], capture_output=True, env=env)
     assert rejected.returncode and b'1 native tile port interfaces' in rejected.stderr
@@ -80,10 +80,18 @@ def main():
         assert proc.returncode and b'Flash' in proc.stderr, field
     run([opt,'--pipeline','ftlpu-plan-to-tensor','--require-resolved-handoffs','--input',plan,'--kernel-input',kernel,
          '--output',tensor,*flags],out/'bind.log',env)
+    physical = tensor.read_text()
+    marked = physical.replace('ftlpu.plan.tile = ', 'ftlpu.plan.legacy_port_probe, ftlpu.plan.tile = ', 1)
+    assert marked != physical
+    forged = out/'unresolved.tensor.mlir'
+    forged.write_text(marked)
+    rejected = subprocess.run([opt, '--pipeline', 'ftlpu-tensor-to-schedule', '--input', forged,
+                               '--output', out/'rejected.schedule.mlir', *flags], capture_output=True, env=env)
+    assert rejected.returncode and b'1 native tile port interfaces' in rejected.stderr
     run([opt,'--pipeline','ftlpu-tensor-to-schedule','--input',tensor,'--output',sched,*flags],out/'schedule.log',env)
     raw = out/'program.ftlpu'
     run([compiler,'--input-stage','schedule','--input',sched,'--output',raw,*flags],out/'assemble.log',env)
-    run([compiler,'--input-stage','kernel','--require-resolved-handoffs','--input',kernel,'--output',out/'one.ftlpu',*flags],out/'one.log',env)
+    run([compiler,'--input-stage','kernel','--input',kernel,'--output',out/'one.ftlpu',*flags],out/'one.log',env)
     assert raw.read_bytes()==(out/'one.ftlpu').read_bytes()
     run([args.runner.resolve(),raw,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'runtime.log',env)
     results = []

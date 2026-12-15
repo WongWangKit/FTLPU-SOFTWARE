@@ -93,10 +93,10 @@ QueueCommand induce(const QueueCommand& base, IcuInductionTarget target,
 {
     switch (base.instruction_kind) {
     case InstructionKind::Mem:
-        return native_command(::ftlpu::detail::apply_macro_induction(
+        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(
             isa::decode_mem_instruction(native_bits(base)), target, delta));
     case InstructionKind::Mxm:
-        return native_command(::ftlpu::detail::apply_macro_induction(
+        return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(
             isa::decode_mxm_instruction(native_bits(base)), target, delta));
     case InstructionKind::Sxm:
     case InstructionKind::MxmDequant:
@@ -118,8 +118,7 @@ void validate_context(const QueueCommand& native,
             pack_initial(schedule, isa::decode_mxm_instruction(native_bits(native))));
     } else if(native.instruction_kind==InstructionKind::Sxm) {
         const auto ins=decode_sxm_command(native);
-        if(ins.opcode==SxmOpcode::Transpose) (void)IcuSxmActiveMacroContextCodec<true>::pack_initial(schedule,ins);
-        else (void)IcuSxmActiveMacroContextCodec<false>::pack_initial(schedule,ins);
+        (void)IcuActiveMacroContextCodec256<SxmInstruction>::pack_initial(schedule,ins);
     } else {
         static_cast<void>(IcuActiveMacroContextCodec256<MxmDequantInstruction>::
             pack_initial(schedule, isa::decode_mxm_dequant_instruction(native.words[0])));

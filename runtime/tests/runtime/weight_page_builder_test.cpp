@@ -88,6 +88,36 @@ void test_native_output_pieces()
     }
 }
 
+void test_native_pair_direct_binding()
+{
+    auto system=std::make_unique<ftlpu::TspSliceSystem>();
+    CModelRuntime runtime(*system);
+    const std::size_t width=ftlpu::hw::kSramRowBytes;
+    for (unsigned bytes : {2u,4u}) {
+        BinaryBinding b;
+        b.layout=bytes==2 ? BindingLayout::Fp16HemispherePairPlanar : BindingLayout::Fp32HemispherePairPlanar;
+        b.element_type=bytes==2 ? BindingElementType::BF16 : BindingElementType::F32;
+        const std::size_t columns=2*width+1;
+        b.shape={2,columns}; b.byte_size=2*columns*bytes;
+        b.base_row=5; b.address_stride=3; b.bank=1; b.hemisphere_mask=3;
+        for(unsigned plane=0;plane<bytes;++plane)b.slices.push_back(plane);
+        std::vector<std::uint8_t> data(b.byte_size);
+        for(std::size_t i=0;i<data.size();++i)data[i]=1+(i%251);
+        runtime.upload_binding(b,data);
+        for(std::size_t c : {width-1,width,2*width}) {
+            const auto h=c==width ? ftlpu::Hemisphere::West : ftlpu::Hemisphere::East;
+            const auto address=c==2*width ? 14u : 8u;
+            const auto lane=c%width;
+            for(unsigned plane=0;plane<bytes;++plane) {
+                auto v=system->read_mem_sram_lane_byte(h,plane,b.bank,lane/ftlpu::hw::kLanesPerTile,
+                    address,lane%ftlpu::hw::kLanesPerTile);
+                require(v==data[(columns+c)*bytes+plane],"incorrect physical hemisphere/row/lane");
+            }
+        }
+        require(runtime.download_binding(b)==data,"native hemisphere pair direct readback");
+    }
+}
+
 void test_strided_output_pieces()
 {
     BinaryBinding prefix;
@@ -1000,6 +1030,11 @@ void test_partial_rope_bias()
 
 int main(int argc, char** argv)
 try {
+    test_native_pair_direct_binding();
+    if (argc==2 && std::string(argv[1])=="--native-pair-direct") {
+        std::cout << "Native pair direct SRAM addresses and readback passed\n";
+        return 0;
+    }
     test_native_output_pieces();
     test_strided_output_pieces();
     test_physically_contiguous_output_pieces();

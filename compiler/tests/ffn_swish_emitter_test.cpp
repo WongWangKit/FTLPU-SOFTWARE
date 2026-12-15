@@ -1,4 +1,5 @@
 #include "FfnEmitterUtils.hpp"
+#include "SiluMultiplyChain.hpp"
 
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 
@@ -94,6 +95,47 @@ int main() try {
     });
     require(tailOutput != nullptr && tailOutput.getOutputHemisphere() == "west",
         "west Swish chain must descend from C15 to C8 and continue westward");
+
+    auto gate = entry->getArgument(0);
+    auto up = entry->getArgument(1);
+    auto compact = schedule::ffn_detail::emitRetainedSiluMultiply(
+        rewriter, rewriter.getUnknownLoc(), target, tensor, gate, {}, 31, 5, 2,
+        4, 6, "bf16", std::nullopt);
+    require(compact.getQueue() == 7 && compact.getOutputHemisphere() == "west",
+        "the native paired chain emits from its west output port");
+    schedule::ffn_detail::emitReplayedSiluMultiply(
+        rewriter, rewriter.getUnknownLoc(), target, tensor, gate, gate, up,
+        50, 5, 1, 8, "bf16");
+    int compactStages = 0, replayStages = 0;
+    function.walk([&](schedule::VxmOp op) {
+        if (op.getCycle() == 31) {
+            ++compactStages;
+            const auto stage = op.getQueue();
+            require(op.getRepeatCount() == 5 && op.getRepeatInterval() == 2,
+                "the native chain preserves every issue of its input domain");
+            if (stage == 0)
+                require(op.getLhsIndex() == 4 && op.getRhsIndex() == 6,
+                    "the native chain accepts both inputs at its head");
+            if (stage == 4 || stage == 5)
+                require(op.getRhsKind() == (stage == 4 ? "original" : "auxiliary"),
+                    "the native chain reuses its retained gate and up");
+        }
+        if (op.getCycle() == 50) {
+            ++replayStages;
+            const auto stage = tailColumnBase - op.getQueue();
+            require(op.getRepeatCount() == 5 && op.getRepeatInterval() == 1,
+                "each replay stage issues for five consecutive cycles");
+            if (stage == 4 || stage == 5)
+                require(op.getRhsKind() == "stream_bf16" &&
+                        op.getRhsIndex() == (stage == 4 ? 12 : 10),
+                    "replay must reread gate then up from their designated ports");
+            require(op.getCastTarget() == (stage == 5 ? "bf16" : "fp32") &&
+                    op.getOutputStream() == (stage == 5 ? 14 : -1),
+                "only the replay chain tail rounds and publishes the result");
+        }
+    });
+    require(compactStages == 8 && replayStages == 6,
+        "the native and replay chains must preserve their physical lengths");
 
     auto placement = schedule::ffn_detail::schedule_placement(rewriter,
         {31}, 8192 + 3 * 128 + 64, 1, 1, "east",

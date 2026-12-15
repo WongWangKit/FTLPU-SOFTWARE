@@ -180,6 +180,12 @@ def accept(root, entry, weights, model_config=None, extra_weights=None, engram=N
                   metrics=metrics,stage_intervals=intervals,timing=dict(trace_end_exclusive=offset),
                   timings={s:r['timing'] for s,r in summaries.items()},
                   icu={s:str(d/'runtime_icu_programs') for s,d in folders.items()})
+    core = summaries['core']
+    if core.get('program_kind') == 'shared_prefill':
+        binary = root/'core/invocation_programs/invocation0.ftlpu'
+        assert core['invocations'] == 1 and sha(binary) == core['signatures'][binary.name]
+        report['attention_core_program'] = dict(kind='shared_prefill', invocations=1,
+            executed_binary=str(binary), global_fp4_difference=core['global_fp4_difference'])
     if owner_inputs is not None:
         core=summaries['core']
         report['indexer_scope']=(f"L{core['global_kv_owner']} publishes KV and L{core['index_owner']} publishes indices. "

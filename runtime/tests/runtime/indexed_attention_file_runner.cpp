@@ -55,9 +55,11 @@ static RowTableInput read_linked_input(std::istream& ingress, const BinaryBindin
 
 int main(int argc,char** argv) try {
     const bool readbackControl=argc==3 && std::string_view(argv[2])=="--index-readback-control";
+    const bool shared=argc==3 && std::string_view(argv[2])=="--shared-prefill";
+    const bool captureScores=argc==3 && std::string_view(argv[2])=="--capture-index-scores";
     const bool produceGlobal=argc==4 && std::string_view(argv[2])=="--global-producer";
-    if(argc!=2 && !readbackControl && !produceGlobal)
-        throw std::runtime_error("usage: indexed_attention_file_runner fixture-directory [--index-readback-control | --global-producer program.ftlpu]");
+    if(argc!=2 && !readbackControl && !produceGlobal && !shared && !captureScores)
+        throw std::runtime_error("usage: indexed_attention_file_runner fixture-directory [--index-readback-control | --global-producer program.ftlpu | --shared-prefill | --capture-index-scores]");
     const std::filesystem::path root(argv[1]);
     std::ifstream config(root/"requests.txt");
     std::size_t tokens,width,windowRows,globalRows,position,window,ratio,keep;
@@ -81,10 +83,15 @@ int main(int argc,char** argv) try {
         throw std::runtime_error("ingress strategy does not match request");
     const bool fixed=mode=="static" && !readbackControl;
     const bool indirect=mode=="dynamic" && !readbackControl;
+    if(captureScores && !indirect)throw std::runtime_error("score diagnostics require indexed DMA");
+    if(shared && (!fixed || position || windowRows!=tokens || globalRows!=tokens/ratio))
+        throw std::runtime_error("shared prefill requires a cold fully visible cache");
+    const auto coreCalls=shared?std::size_t{1}:tokens;
     ModelPackage package;package.model_name="device_indexed_row_consumers";package.architecture="native_icu";
     std::vector<std::pair<std::string,std::vector<std::uint8_t>>> inputs;
     std::vector<std::string> tableNames;
     std::vector<RowTableInput> fixedTables;
+    bool hasScoreBinding=false;
     auto add=[&](const std::string& name,const std::filesystem::path& path,bool indexStage,std::size_t t,bool producer=false) {
         auto program=read_binary_program(path);ModelInvocation invoke;invoke.name=name;
         std::ifstream listing(path.parent_path()/"inputs.txt");std::vector<std::string> files;std::string line;
@@ -93,23 +100,31 @@ int main(int argc,char** argv) try {
         for(const auto& b:program.bindings) {
             const bool in=b.access==BindingAccess::Input,out=b.access==BindingAccess::Output;
             if(!in && !out)continue;
+            if(indirect && indexStage && out && b.index==1) {
+                if(b.element_type!=BindingElementType::BF16 || b.byte_size!=tokens*globalRows*2)
+                    throw std::runtime_error("unexpected diagnostic score geometry");
+                hasScoreBinding=true;
+            }
             const auto n=name+(in?".in":".out")+std::to_string(b.index);
-            package.values.push_back({n,b.element_type,b.shape,in,out && !producer && !(indirect && indexStage)});
+            const bool diagnostic=captureScores && indexStage && out && b.index==1;
+            package.values.push_back({n,b.element_type,b.shape,in,diagnostic || (out && !producer && !(indirect && indexStage))});
             (in?invoke.inputs:invoke.outputs).push_back({b.index,n});
             if(in) {
-                if(!producer && !indexStage && b.name.ends_with(".query_ingress"))inputs.push_back({n,read(root/("query"+std::to_string(t)+".bin"))});
-                else if(!producer && !indexStage && b.name.ends_with(".key_ingress")) {
-                    if(b.byte_size!=lengths[t]*width*2 || b.element_type!=BindingElementType::BF16)
+                if(!producer && !indexStage && !shared && b.name.ends_with(".query_ingress"))inputs.push_back({n,read(root/("query"+std::to_string(t)+".bin"))});
+                else if(!producer && !indexStage && b.name.ends_with(shared?".shared_key":".key_ingress")) {
+                    const auto rows=shared?windowRows+globalRows:lengths[t];
+                    if(b.byte_size!=rows*width*2 || b.element_type!=BindingElementType::BF16)
                         throw std::runtime_error("consumer key ingress must contain selected BF16 rows");
                     tableNames.push_back(n);
                     if (!readbackControl) {
-                        fixedTables.push_back(read_linked_input(ingress,b,t,lengths[t],
+                        fixedTables.push_back(read_linked_input(ingress,b,t,rows,
                             cacheBase,windowRows+globalRows,width));
                     }
                 } else inputs.push_back({n,read(files.at(b.index))});
             }
         }
-        if(!producer && (invoke.outputs.size()!=1 || (!indexStage && invoke.inputs.size()<2)))
+        const auto expectedOutputs=(hasScoreBinding && indexStage)?2u:1u;
+        if(!producer && (invoke.outputs.size()!=expectedOutputs || (!indexStage && invoke.inputs.size()<2)))
             throw std::runtime_error("unexpected staged binding interface");
         package.executables.push_back({name,std::move(program),{}});package.invocations.push_back(std::move(invoke));
     };
@@ -118,13 +133,29 @@ int main(int argc,char** argv) try {
         add("global_kv_producer",argv[3],false,0,true);
     }
     if (!fixed) add("indices",root/"topk/program.ftlpu",true,0);
-    for(std::size_t t=0;t<tokens;++t)add("query"+std::to_string(t),root/("core"+std::to_string(lengths[t]))/"program.ftlpu",false,t);
-    if(tableNames.size()!=tokens)throw std::runtime_error("compiler must provide one complete key ingress per query");
+    for(std::size_t t=0;t<coreCalls;++t)add("query"+std::to_string(t),
+        shared?root/"program.ftlpu":root/("core"+std::to_string(lengths[t]))/"program.ftlpu",false,t);
+    if(tableNames.size()!=coreCalls)throw std::runtime_error("compiler must provide one complete key ingress per invocation");
     auto dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},ftlpu::hw::config::kDmaFifoDepthVectors,
         ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
     std::clog<<"initializing staged ModelSession"<<std::endl;
     ModelSession session(*dma);session.enable_execution_trace();session.load(std::move(package));
     for(const auto& [n,b]:inputs)session.set_input(n,b);
+    if(captureScores) {
+        if(!hasScoreBinding)throw std::runtime_error("missing diagnostic score binding");
+        const auto audit=root/"score_diagnostic";
+        std::filesystem::create_directories(audit);
+        const auto previous=session.stats().c2c_egress_cycles;
+        session.run_invocation_to_completion(0);
+        session.write_last_linked_program(audit/"actual.runtime.ftlpu");
+        write(audit/"actual.scores.bin",session.value("indices.out1"));
+        const auto cycles=session.stats().c2c_egress_cycles-previous;
+        if(!cycles)throw std::runtime_error("missing score diagnostic readback cycles");
+        session.write_execution_trace_csv(audit/"runtime.pipeline.csv");
+        session.write_pre_execution_icu_programs(audit/"actual.pre_execution");
+        std::ofstream(audit/"execution.json")<<"{\"score_diagnostic_readback_cycles\":"<<cycles<<"}\n";
+        return 0;
+    }
     RowTableInput table{cacheBase,windowRows+globalRows,width,width*2,{}};
     auto cache=read(root/"window_kv.bin");
     if(cache.size()!=windowRows*width*2)throw std::runtime_error("window cache extent mismatch");
@@ -197,7 +228,7 @@ int main(int argc,char** argv) try {
     const auto indexReadCycles=session.stats().c2c_egress_cycles-indexStoreCycles-globalStoreCycles;
     std::size_t addressUs=0;
     std::ofstream addresses(root/"selected_addresses.csv");addresses<<"query,slot,row,ddr_address\n";
-    for(std::size_t t=0;t<tokens;++t) {
+    for(std::size_t t=0;t<coreCalls;++t) {
         if (!readbackControl) {
             table=std::move(fixedTables[t]);
         } else {
@@ -215,7 +246,7 @@ int main(int argc,char** argv) try {
             addresses<<t<<','<<s<<','<<table.indices[s]<<','<<table.ddr_base+table.indices[s]*table.row_stride_bytes<<'\n';
         session.set_table_input(tableNames[t],table);
         session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
-        write(root/("actual.context"+std::to_string(t)+".bin"),session.value("query"+std::to_string(t)+".out0"));
+        write(shared?root/"actual.0.bin":root/("actual.context"+std::to_string(t)+".bin"),session.value("query"+std::to_string(t)+".out0"));
         std::cout<<"completed_query="<<t<<std::endl;
     }
     // Post-run oracle only: dump the persistent DDR image after the last query.

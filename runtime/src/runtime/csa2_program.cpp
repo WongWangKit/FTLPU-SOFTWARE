@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/software/runtime/csa2_program.hpp"
 
 #include "ftlpu/software/runtime/imem_capacity.hpp"
@@ -8,6 +9,7 @@
 namespace ftlpu::software::runtime::csa2 {
 
 rt::BinaryProgram mxm_dot_page(U groups, U heads, U blocks) {
+  require_indexer_geometry();
   const auto topology = make_configured_stream_layout();
   constexpr U columns_per_iw = hw::kMxmSupercellColumns;
   constexpr U iw_per_block = hw::kMxmSupercellsPerPlane;
@@ -36,7 +38,7 @@ rt::BinaryProgram mxm_dot_page(U groups, U heads, U blocks) {
   };
   auto mem_read = [&](U slice, U row, U stream, U start, U count,
                       StreamEndpoint target) {
-    const U latency = hw::stream_issue_latency(
+    const U latency = ftlpu::software::stream_timing::issue_latency(
         topology.mem_ports.output_column(slice, target.direction),
         target.column);
     layout::emit(
@@ -77,7 +79,7 @@ rt::BinaryProgram mxm_dot_page(U groups, U heads, U blocks) {
     for (U byte = 0; byte < 4; ++byte) {
       const auto plane = layout::planes(dot_group, group * heads)[byte];
       const auto endpoint = topology.mxm_result_output;
-      const U latency = hw::stream_issue_latency(
+      const U latency = ftlpu::software::stream_timing::issue_latency(
           endpoint.column,
           topology.mem_ports.input_column(plane.slice, endpoint.direction));
       layout::emit(
@@ -148,6 +150,7 @@ static void vxm_chain(rt::BinaryProgram &program, U terms, U outputs, bool weigh
 
 rt::BinaryProgram score_page(U groups, U heads, U dim, U first_group,
                              bool weighted) {
+  require_indexer_geometry();
   const auto topology = make_configured_stream_layout();
   const U input_rows = groups * heads * (weighted ? 1 : dim);
   const U terms = weighted ? heads : dim;
@@ -160,7 +163,7 @@ rt::BinaryProgram score_page(U groups, U heads, U dim, U first_group,
                     U inner, U outer, U outer_interval, U stride,
                     U outer_stride) {
       IcuMacroSchedule s;
-      s.start_cycle = first - hw::stream_issue_latency(
+      s.start_cycle = first - ftlpu::software::stream_timing::issue_latency(
                                   topology.mem_ports.output_column(
                                       source.slice, StreamDirection::West),
                                   topology.vxm_input.column);
@@ -197,7 +200,7 @@ rt::BinaryProgram score_page(U groups, U heads, U dim, U first_group,
     const auto target =
         weighted ? layout::planes(layout::dense_score, first_group)[byte]
                  : layout::planes(dot_group)[byte];
-    const auto latency = hw::stream_issue_latency(
+    const auto latency = ftlpu::software::stream_timing::issue_latency(
         topology.vxm_output.column,
         topology.mem_ports.input_column(target.slice, StreamDirection::East));
     IcuMacroSchedule write;
@@ -256,8 +259,12 @@ struct RadixEmitter {
 };
 } // namespace
 
-IndexerProgram lower_indexer(IndexerShape shape) {
-  const U max_groups = slab_limit(shape);
+U indexer_page_groups(IndexerShape shape) { return slab_limit(shape); }
+
+IndexerProgram lower_indexer(IndexerShape shape, U max_groups) {
+  require_indexer_geometry();
+  if (max_groups != indexer_page_groups(shape))
+    throw std::invalid_argument("CSA2 page groups conflict with the execution image ABI");
   const U total_groups = shape.candidates / lanes;
   IndexerProgram result{shape.heads, shape.dimension, {}};
   for (U first = 0; first < total_groups; first += max_groups) {

@@ -11,6 +11,7 @@
 #include "ftlpu/mem/slice.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
+#include "stored_ddr_binding.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iomanip>
 #include <limits>
 #include <ranges>
 #include <stdexcept>
@@ -709,8 +711,10 @@ private:
   C2cDmaSystem* system_;
 };
 
-void record_indexed_reads(CModelRuntime& runtime, C2cDmaSystem& system,
+template <class DmaSystem>
+void record_indexed_reads(CModelRuntime& runtime, DmaSystem& system,
                           std::size_t cycle, const char* readResource) {
+  if constexpr (requires { system.dma(Hemisphere::East).last_cycle_trace().front().instruction.row_index; })
   for (auto side : {Hemisphere::East, Hemisphere::West}) {
     for (const auto& event : system.dma(side).last_cycle_trace()) {
       if (!event.instruction.row_index.row_limit) continue;
@@ -729,6 +733,9 @@ void record_indexed_reads(CModelRuntime& runtime, C2cDmaSystem& system,
 bool linked_program_done(C2cDmaSystem &system,
                          const BinaryProgram &program) {
   auto &icu = system.chip().icu();
+  if (program.native_vxm_program && !icu.native_vxm_iq().done()) return false;
+  for (const auto& mxm : program.native_mxm_programs)
+    if (!icu.native_mxm_iq(mxm.program.unit).done()) return false;
   return std::ranges::all_of(program.queues, [&](const QueueProgram &queue) {
     return linked_queue_done(icu, queue);
   }) && (!program.common_barrier_protocol || (icu.common_barriers_done()
@@ -860,13 +867,20 @@ void ModelSession::configure_external_transport(
 void ModelSession::upload_binding_through_c2c(
     const BinaryBinding &binding, std::span<const std::uint8_t> data,
     const ExecutableHardwareConfig &hardware, std::string traceResource,
-    std::string traceDetail) {
+    std::string traceDetail, const StoredDdrBinding* stored, std::uint64_t logicalOffset) {
   if (c2c_system_ == nullptr || !weight_pager_)
     throw std::logic_error(
         "LPU input cannot bypass C2C in this ModelSession");
   PackedWeightImage image;
+  std::vector<std::uint64_t> storedAddresses;
   try {
-    image = pack_binding_image(binding, data, hardware);
+    if (stored) {
+      auto plan = resolve_ddr_input(*stored, binding, hardware, logicalOffset);
+      image.segments = std::move(plan.placements);
+      storedAddresses = std::move(plan.addresses);
+    } else {
+      image = pack_binding_image(binding, data, hardware);
+    }
   } catch (const std::exception &error) {
     throw std::runtime_error(
         "failed to pack C2C input binding=" +
@@ -886,7 +900,8 @@ void ModelSession::upload_binding_through_c2c(
              hw::kHemispheres>
       laneLoads{};
   const std::size_t laneCount = hardware.c2c_streams_per_direction;
-  for (const PackedWeightSegment &source : image.segments) {
+  for (std::size_t i = 0; i < image.segments.size(); ++i) {
+    const auto& source = image.segments[i];
     const auto sourceBank=binding.bank ^ (striped?((source.base_row-binding.base_row)/4)%2:0);
     if(sourceBank!=transferBank)continue;
     const auto side = static_cast<std::size_t>(source.hemisphere);
@@ -899,8 +914,8 @@ void ModelSession::upload_binding_through_c2c(
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(source.vector_count) *
         hw::kPhysicalVectorBytes;
-    const std::uint64_t ddrAddress = executable_ddr4_address_;
-    for (std::uint32_t vector = 0; vector < source.vector_count; ++vector) {
+    const std::uint64_t ddrAddress = stored ? storedAddresses[i] : executable_ddr4_address_;
+    if (!stored) for (std::uint32_t vector = 0; vector < source.vector_count; ++vector) {
       C2cVector payload;
       const std::size_t offset =
           static_cast<std::size_t>(source.byte_offset) +
@@ -915,8 +930,9 @@ void ModelSession::upload_binding_through_c2c(
         static_cast<Hemisphere>(source.hemisphere), source.slice,
         transferBank, source.base_row, static_cast<std::uint16_t>(lane),
         ddrAddress, source.vector_count});
+    if (stored) ddr_input_segments_.emplace_back(binding.index,page.segments.back());
     laneLoads[side][lane] += source.vector_count;
-    executable_ddr4_address_ += bytes;
+    if (!stored) executable_ddr4_address_ += bytes;
   }
 
   if (!c2c_system_->can_load_program()) {
@@ -944,7 +960,7 @@ void ModelSession::upload_binding_through_c2c(
       transferDetail += ' ';
     transferDetail += "binding=" + std::to_string(binding.index) +
                    " role=" + binding.role +
-                   " bytes=" + std::to_string(data.size());
+                   " bytes=" + std::to_string(binding.byte_size);
     runtime_.record_execution_trace_interval(
         0, static_cast<std::int64_t>(transferCycles),
         traceResource, std::move(transferDetail));
@@ -958,7 +974,7 @@ void ModelSession::upload_binding_through_c2c(
 std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
     const BinaryBinding &binding,
     const ExecutableHardwareConfig &hardware,
-    const BinaryProgram *compilerProgram) {
+    const BinaryProgram *compilerProgram, StoredDdrBinding* retained) {
   if (c2c_system_ == nullptr)
     throw std::logic_error(
         "LPU output cannot bypass C2C in this ModelSession");
@@ -974,7 +990,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       std::vector<std::uint8_t> result;
       result.reserve(binding.byte_size);
       for (const auto& piece : binding.pieces) {
-        auto data = download_binding_through_c2c(piece, hardware);
+        auto data = download_binding_through_c2c(piece, hardware, nullptr, retained);
         result.insert(result.end(), data.begin(), data.end());
       }
       return result;
@@ -984,7 +1000,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
     // bytes into logical order only after that bank's C2C reads have completed.
     std::vector<std::uint8_t> result(binding.byte_size);
     for (const auto& [bank, group] : groups) {
-      const auto bytes = download_binding_through_c2c(group, hardware);
+      const auto bytes = download_binding_through_c2c(group, hardware, nullptr, retained);
       std::size_t src = 0, dst = 0;
       for (const auto& piece : binding.pieces) {
         if (piece.bank == bank) {
@@ -999,6 +1015,8 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
   const std::vector<std::uint8_t> zero(
       static_cast<std::size_t>(binding.byte_size), 0);
   PackedWeightImage image = pack_binding_image(binding, zero, hardware);
+  const auto retainedBase = executable_ddr4_address_;
+  if (retained) executable_ddr4_address_ += image.data.size();
   const auto segmentBank=[&](const PackedWeightSegment& segment) {
     return binding.bank ^ (binding.layout==BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16 ? ((segment.base_row-binding.base_row)/4)%2 : 0);
   };
@@ -1145,8 +1163,8 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
         if (lane && queueRound[imageIndex] != queueRound[batch.back().image_index]
             && compiledReads.empty())
           break;
-        const std::uint64_t ddrAddress = executable_ddr4_address_;
-        executable_ddr4_address_ +=
+        const std::uint64_t ddrAddress = retained ? retainedBase + segment.byte_offset : executable_ddr4_address_;
+        if (!retained) executable_ddr4_address_ +=
             static_cast<std::uint64_t>(segment.vector_count) *
             hw::kPhysicalVectorBytes;
         std::optional<std::size_t> compiledRead;
@@ -1301,10 +1319,50 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       throw std::runtime_error(detail);
     }
     stats_.c2c_egress_cycles += c2c_system_->cycle() - batchBeginCycle;
+    if (retained && ddr_store_imem_trace_) {
+      // Read the committed on-chip instruction storage after the transport
+      // queues and DDR drain, before the next batch clears local iMEM.
+      auto& out = *ddr_store_imem_trace_;
+      const auto snapshot = [&](const auto& queue, const char* kind, std::size_t index) {
+        if (!queue.done()) throw std::logic_error("capturing an undrained output ICU");
+        for (std::size_t pc = 0; pc < queue.imem_occupancy(); ++pc) {
+          const auto word = queue.read_committed_imem(pc);
+          out << batchBeginCycle << '\t' << c2c_system_->cycle() << '\t' << retained->binding.index
+              << '\t' << kind << '\t' << index << '\t' << pc << '\t' << queue.issued_count()
+              << '\t' << queue.synchronized_completed_count() << '\t';
+          const auto& lanes = [&]() -> const auto& {
+            if constexpr (requires { word.lanes; }) return word.lanes;
+            else return word.words;
+          }();
+          for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (i) out << ' ';
+            out << std::hex << std::setw(8) << std::setfill('0') << lanes[i];
+          }
+          out << std::dec << '\n';
+        }
+      };
+      auto queues = memQueues;
+      std::sort(queues.begin(), queues.end());
+      queues.erase(std::unique(queues.begin(), queues.end()), queues.end());
+      auto& icu = c2c_system_->chip().icu();
+      for (const auto q : queues) snapshot(icu.mem_iq(q), "MEM", q);
+      for (std::size_t side = 0; side < dmaTransfers.size(); ++side) {
+        if (!dmaTransfers[side]) continue;
+        const auto h = static_cast<Hemisphere>(side);
+        snapshot(icu.c2c_tx_iq(h), "C2C.TX", side);
+        snapshot(icu.c2c_dma_iq(h), "C2C.DMA", side);
+      }
+      if (!out) throw std::runtime_error("failed to write committed output ICU words");
+    }
 
     for (const BatchSegment &copy : batch) {
       const PackedWeightSegment &segment = image.segments[copy.image_index];
       for (std::uint32_t vector = 0; vector < segment.vector_count; ++vector) {
+        if (retained) {
+          const StoredDdrBinding::Word word{segmentBank(segment),segment.hemisphere,segment.slice,segment.base_row + vector};
+          if (!retained->words.emplace(word,copy.ddr_address + vector * hw::kPhysicalVectorBytes).second)
+            throw std::logic_error("stored DDR word has multiple producers");
+        }
         const C2cVector payload = c2c_system_->ddr4().read_vector(
             copy.ddr_address + vector * hw::kPhysicalVectorBytes);
         const std::size_t offset =
@@ -1361,14 +1419,13 @@ void ModelSession::prepare_weight_pages() {
   c2c_pages_.clear();
   ready_weight_page_.reset();
   inflight_weight_page_.reset();
-  executable_ddr4_address_ = 0;
   if (package_.weight_pages.empty())
     return;
   if (c2c_system_ == nullptr)
     throw std::logic_error(
         "paged model weights require ModelSession(C2cDmaSystem&)");
 
-  std::uint64_t nextDdrAddress = 0;
+  std::uint64_t nextDdrAddress = executable_ddr4_address_;
   for (const ModelWeightPage &source : package_.weight_pages) {
     C2cWeightPage page;
     page.layer = source.layer;
@@ -2368,10 +2425,19 @@ void ModelSession::ensure_weight_page(std::uint32_t page_index) {
 }
 
 void ModelSession::load(ModelPackage package) {
+  load(std::move(package), 0);
+}
+
+void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress) {
   validate_model_package(package);
   memory_plan_ = SessionMemoryPlanner::plan(package);
   package_ = std::move(package);
   values_.clear();
+  ddr_outputs_.clear();
+  ddr_inputs_.clear();
+  ddr_input_segments_.clear();
+  ddr_store_imem_trace_ = nullptr;
+  executable_ddr4_address_ = firstFreeDdrAddress;
   host_input_overrides_.clear();
   table_inputs_.clear();
   indexed_weights_.clear();
@@ -2467,6 +2533,30 @@ void ModelSession::load(ModelPackage package) {
 
 void ModelSession::load_file(const std::filesystem::path &path) {
   load(read_model_package(path, ModelPackageLoadMode::LazyExecutables));
+}
+
+void ModelSession::retain_output_in_ddr(const std::string& name) {
+  if (!loaded_ || !c2c_system_ || !ddr_outputs_.emplace(name,std::make_shared<StoredDdrBinding>()).second)
+    throw std::logic_error("invalid DDR retention request for " + name);
+}
+
+void ModelSession::trace_ddr_store_imem(std::ostream& out) {
+  out << "batch_start\tbatch_end\tbinding\tqueue\tqueue_index\tpc\tqueue_issued"
+         "\tsync_completed\tword_u32_low_first\n";
+  ddr_store_imem_trace_ = &out;
+}
+
+std::shared_ptr<const StoredDdrBinding> ModelSession::stored_output(const std::string& name) const {
+  const auto& source = ddr_outputs_.at(name);
+  if (!source->system || source->words.empty()) throw std::logic_error("requested DDR output was not stored");
+  return source;
+}
+
+void ModelSession::bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
+    std::uint64_t logicalOffset) {
+  if (!loaded_ || !source || !c2c_system_ || source->system != c2c_system_ ||
+      !ddr_inputs_.emplace(name,std::make_pair(std::move(source),logicalOffset)).second)
+    throw std::logic_error("invalid DDR input reference for " + name);
 }
 
 void ModelSession::set_state(std::string name,
@@ -2631,6 +2721,13 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
 
   for (const SessionInputPlan &input : invocation_plan.inputs) {
     const auto& destinationBinding = find_binding(program, BindingAccess::Input, input.binding_index);
+    if (const auto stored = ddr_inputs_.find(input.value); stored != ddr_inputs_.end()) {
+      if (destinationBinding.paged_weight || destinationBinding.role == "prefetch.input")
+        throw std::logic_error("unsupported paged DDR input " + input.value);
+      upload_binding_through_c2c(destinationBinding, {}, program.hardware, "C2C.StatePageIn",
+          "value=" + input.value, stored->second.first.get(), stored->second.second);
+      continue;
+    }
     if (destinationBinding.role == "prefetch.input") continue;
     // Executable weight paging owns transport for this binding. Its catalog
     // and device index are already in DDR; there is no host tensor to upload.
@@ -3085,8 +3182,23 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     const BinaryBinding &binding =
         find_binding(program, BindingAccess::Output, output.binding_index);
     std::optional<std::vector<std::uint8_t>> hostData;
-    if (validate_fp16 || output.download_to_host)
+    const auto retained = ddr_outputs_.find(output.value);
+    if (retained != ddr_outputs_.end()) {
+      auto& stored = *retained->second;
+      stored.binding = binding;
+      stored.hardware = program.hardware;
+      stored.system = c2c_system_;
+      stored.words.clear();
+      const auto begin = stats_.c2c_egress_cycles - egressBefore;
+      hostData = download_binding_through_c2c(binding, program.hardware, nullptr, &stored);
+      if (execution_trace_enabled_) {
+        const auto start = invocationPhysicalCycles + lookaheadBoundaryCycles + statePageOutCycles;
+        runtime_.record_execution_trace_interval(start + begin, start + stats_.c2c_egress_cycles - egressBefore,
+            "C2C.StatePageOut", "value=" + output.value + " words=" + std::to_string(stored.words.size()));
+      }
+    } else if (validate_fp16 || output.download_to_host) {
       hostData = download_binding_through_c2c(binding, program.hardware);
+    }
     if (validate_fp16 && is_16bit_float(binding.element_type)) {
       const auto &data = *hostData;
       for (std::size_t element = 0;

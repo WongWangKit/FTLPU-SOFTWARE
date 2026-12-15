@@ -488,18 +488,26 @@ residual add，NRMSE 0.2768%，中间主机传输为 0。
 因此 runtime pipeline 的末尾还包含这些诊断输出传输。
 
 ```powershell
-D:/Apps/Anaconda3/python.exe compiler/tests/qwen3_5_prefill_frontend_runtime_test.py `
+python compiler/tests/qwen3_5_prefill_frontend_runtime_test.py `
   --package results/qwen3_5_0_8b_decoder_layer_prefill/package `
-  --opt build-ftlpu-vs2026/compiler/ftlpu_opt.exe `
-  --compile build-ftlpu-vs2026/compiler/ftlpu-compile.exe `
-  --runner build-ftlpu-vs2026/runtime/compiled_stage_file_runner.exe `
-  --output-dir results/qwen3_5_0_8b_prefill_frontend
+  --compile build-ftlpu-vs2026-direct/compiler/ftlpu-compile.exe `
+  --runner build-ftlpu-vs2026-direct/runtime/compiled_stage_file_runner.exe `
+  --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json --entry both `
+  --output-dir results/qwen3_5_prefill_frontend_shared_planner
 ```
 
-同一目录持续更新此递增前端测试。`runtime.pipeline.csv` 是包含初始
-C2C 输入的实际运行轨迹，`frontend.runtime.ftlpu` 是实际装载的程序，
-`runtime_icu_programs/index.csv` 索引每个物理 ICU 的 CSV，包括初始
-输入的执行快照。与原有单算子及整层历史结果分开保存。
+`standalone/` 从三个算子的 Kernel MLIR 开始，`logical/` 用整层所用的图导入器表达同一段计算。
+两个入口分别编译并执行，均由 C++ 整图规划器分配地址、决定分页并生成 raw-macro 程序。
+两处目录中的 `graph_plan.json` 记录物理计划，`runtime.pipeline.csv` 包含初始 C2C 输入和设备执行，
+`frontend.runtime.ftlpu` 与 `runtime_icu_programs/index.csv` 对应实际装载的指令。
+测试返回卷积结果，并导出 RMSNorm 和 QKV 结果做局部数值检查。
+
+进入 `standalone/` 后可用 `ftlpu-compile --input frontend.kernel.mlir --input-stage kernel --logical-inputs logical_inputs/files.txt --mxm-execution ws --icu-compression raw-macro --output frontend.ftlpu` 复编，另传相同的 `--target-config`。
+清单每行一个原始张量文件，依次为激活、gamma、QKV 权重、卷积权重，相对路径以清单目录为基准。运行时使用编译器在输出目录生成的 `inputs.txt`，其绑定顺序包含编译器拆出的物理页。原始张量与打包产物应放在不同路径。
+
+`--projection-conv-overlap on` 在输入模块设置 `ftlpu.projection_conv_overlap`。这个配置使规划器在下一页投影期间尝试卷积前缀，先检验 VXM iMEM、MEM/SR 队列及生产者就绪关系。seq32 的每个候选页按半球分成 128 通道前缀和 896 通道余区，末页保持 1024 通道。在 LPU32 500 MHz、51.2 GB/s 配置上，首输入到卷积输出就绪从 179,525 拍降到 177,109 拍，两个边界均直接按上游地址读取。完整数值、利用率和实际发射区间见[本轮验收](../../results/qwen3_5_prefill_frontend_shared_planner/README.md)。
+
+### 早期专用前端的流水记录（2026 年 10 月）
 
 2026-10-13 双半球卷积修改前运行通过：RMSNorm NRMSE 0.1879%、QKV 0.3546%、
 Conv1D + SiLU 0.3900%，cosine 均大于 0.99999。runtime program
@@ -541,9 +549,9 @@ RMSNorm 到 projection 之间已无 VXM bypass。相同位宽但不同地址布�
 `resident_sr_copy_runtime_test.py` 覆盖同 fabric 双向、同组跨 fabric
 及 FP32 跨 fabric，任意字节（含 NaN 位型）逐位一致，且无 VXM 指令。
 
-### Conv1D + SiLU 双半球镜像并行
+#### Conv1D + SiLU 双半球镜像并行
 
-当前前端把 Q、K、V 各自的 2048 通道分成两个 1024-channel 域。
+这版前端把 Q、K、V 各自的 2048 通道分成两个 1024-channel 域。
 三轮分别处理 Q、K、V，每轮两侧同时执行，共覆盖 6144 通道。
 主链使用 C0..C7 的卷积乘加树、C0..C5 的 SiLU；镜像链使用
 C15..C8 的卷积乘加树、C15..C10 的 SiLU。MEM 激活、权重、历史
@@ -584,7 +592,7 @@ MEM 完成延迟和布局搬运。当时实际装载 program 为 71,196 bytes，
 1024-channel 链同时执行，NRMSE 分别为 0.2392% 和 0.2405%。
 共享 RMSNorm→RMSNorm→residual 回归也通过（NRMSE 0.2768%）。
 
-### 移除 Conv 附近的纯复制 ALU bypass
+#### 移除 Conv 附近的纯复制 ALU bypass
 
 2026-10-14 更新：真实前端 Conv 附近的 VXM bypass 域由 44 降至
 18。移除的 26 个域包括六条通道链各两个输入复制 cast，以及

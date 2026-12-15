@@ -52,6 +52,8 @@ private:
         std::size_t sequence{0};
     };
 
+    std::vector<std::size_t> native_mxms_;
+    bool native_vxm_{};
     std::vector<QueueRef> queues_{};
     std::vector<Event> events_{};
     std::unordered_map<std::string, std::size_t> last_event_by_resource_{};

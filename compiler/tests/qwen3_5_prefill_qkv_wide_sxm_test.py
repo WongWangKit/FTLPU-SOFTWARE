@@ -6,6 +6,7 @@ State update; no RMSNorm or FFN is added.
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from qwen3_5_compiled_layer import load_imported_layer, bf16
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_reference import causal_depthwise_conv1d
 from qwen3_5_qkv_conv_prefill_test import compare
+from qwen3_5_prefill_frontend_runtime_test import measure_projection_frontend
 from qwen3_5_decode_gdn_attention_test import run
 from scaled_matvec_streaming_test import audit_streaming
 from causal_exp_difference_runtime_test import causal_exp_source, check as check_causal_exp, reference as causal_exp_reference, read_transposed
@@ -58,6 +60,45 @@ def physical_node_range(node, offsets, fallback=0):
     return [physical(begin), physical(end - 1) + 1 if end > begin else physical(end)]
 
 
+def compare_norm_handoff(before, after):
+    def evidence(folder):
+        summary = json.loads((folder / 'summary.json').read_text())
+        if summary['status'] != 'passed' or not summary['with_qk_norm'] or summary['with_gates']:
+            raise AssertionError(f'Expected an accepted Q/K/V frontend run in {folder}')
+        plan = json.loads((folder / 'graph_plan.json').read_text())
+        transports = plan['linker_mem_transports']
+        norm_moves = [t for t in transports if t['phase'].split('.')[0] in ('query_l2', 'key_l2')]
+        logical_inputs = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in sorted((folder / 'logical_graph').glob('constant*.bin'))}
+        if not logical_inputs:
+            raise AssertionError(f'Missing logical inputs for the comparison in {folder}')
+        with (folder / 'runtime_icu_programs' / 'index.csv').open(encoding='utf-8-sig', newline='') as stream:
+            queues = list(csv.DictReader(stream))
+        if not queues:
+            raise AssertionError(f'Missing runtime ICU programs in {folder}')
+        return dict(outputs={name: hashlib.sha256((folder / f'actual.{i}.bin').read_bytes()).hexdigest()
+                             for i, name in enumerate(('query', 'key', 'value'))},
+                    logical_inputs=logical_inputs,
+                    mem_imem_words=sum(int(row['imem_words']) for row in queues if row['resource'] == 'mem'),
+                    imem_words=sum(int(row['imem_words']) for row in queues),
+                    fu_issues=sum(int(row['expanded_fu_issues']) for row in queues),
+                    numerical=summary['errors'], utilization=json.loads((folder / 'utilization.json').read_text()),
+                    norm_transfer_domains=len(norm_moves), norm_transfer_vectors=sum(t['vectors'] for t in norm_moves),
+                    other_transfer_vectors=sum(t['vectors'] for t in transports) - sum(t['vectors'] for t in norm_moves))
+    a, b = evidence(before), evidence(after)
+    if a['logical_inputs'] != b['logical_inputs']:
+        raise AssertionError('Different logical inputs in handoff A/B')
+    if a['outputs'] != b['outputs']:
+        raise AssertionError('Q, K or V changed between the two layouts')
+    if b['norm_transfer_vectors'] >= a['norm_transfer_vectors'] or b['other_transfer_vectors'] > a['other_transfer_vectors']:
+        raise AssertionError('The handoff did not remove Q/K staging or shifted staging onto another edge')
+    delta = a['utilization']['input_to_output_ready']['cycles'] - b['utilization']['input_to_output_ready']['cycles']
+    (after / 'handoff_comparison.json').write_text(json.dumps(dict(before=a, after=b,
+            bit_exact=True, input_to_output_ready_cycles_saved=delta), indent=2)+'\n', encoding='utf-8')
+    if delta <= 0:
+        raise AssertionError('Removing Q/K staging did not reduce input-to-output latency')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('package', 'build-dir', 'target-config', 'output-dir'):
@@ -69,6 +110,9 @@ def main():
     parser.add_argument('--projection-conv-overlap', choices=('on', 'off'), default='off',
                         help='Allow C++ to pipeline projection pages with independent depthwise convolution blocks')
     parser.add_argument('--with-qk-norm', action='store_true')
+    parser.add_argument('--planar-norm-handoff', choices=('auto', 'off'), default='auto',
+                        help='Use off to measure the original L2 input layout with the same compiler')
+    parser.add_argument('--compare-with', type=Path, help='Compare this Q/K/V run to an accepted baseline')
     parser.add_argument('--export-qkv', action='store_true', help='Diagnostic intermediate export; adds QKV output traffic')
     parser.add_argument('--validate-only', action='store_true', help='Validate existing CModel outputs and export runtime instructions')
     parser.add_argument('--with-gates', action='store_true', help='Append beta and log-decay using VXM Log Softplus')
@@ -121,11 +165,13 @@ def main():
     args.with_qk_norm |= args.with_gates
     if args.with_qk_norm and args.export_qkv:
         parser.error('--export-qkv is not supported with --with-qk-norm')
+    if args.compare_with and (not args.with_qk_norm or args.with_gates):
+        parser.error('--compare-with requires a Q/K/V-only run with --with-qk-norm')
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     pending_scope = ('complete chunkwise GDN attention through output projection'
                      if args.with_output_projection else 'GDN prefill frontend')
-    summary = dict(status='pending', scope=pending_scope,
+    summary = dict(status='pending', scope=pending_scope, planar_norm_handoff=args.planar_norm_handoff,
                    sxm_architecture=args.sxm_architecture, icu_compression='raw-macro',
                    projection_solve_overlap=args.projection_solve_overlap,
                    projection_conv_overlap=args.projection_conv_overlap)
@@ -270,6 +316,7 @@ def main():
              '--emit-kernel', '--target-config', args.target_config.resolve()], out / 'import.log')
         kernel.write_text(kernel.read_text().replace('module {',
             'module attributes {ftlpu.vector_bf16_spill = true, ftlpu.common_barrier_protocol = true, '
+            + ('ftlpu.planar_norm_handoff = false, ' if args.planar_norm_handoff == 'off' else '')
             + f'ftlpu.projection_solve_overlap = {str(args.projection_solve_overlap == "on").lower()}, '
             + f'ftlpu.projection_conv_overlap = {str(args.projection_conv_overlap == "on").lower()}, '
             + f'ftlpu.vector_fp32_ingress = {str(args.fp32_ingress).lower()}, '
@@ -1059,6 +1106,13 @@ def main():
     precision_limited |= args.with_r and not summary['chunkwise_r']['end_to_end_head_check_passed']
     precision_limited |= args.with_a and not summary['chunkwise_a']['end_to_end_head_check_passed']
     hardware = json.loads(args.target_config.read_text())
+    if args.with_qk_norm and not args.with_gates:
+        usage = measure_projection_frontend(out, args.target_config, x.shape, config.conv_width)
+        summary['utilization_file'] = 'utilization.json'
+        summary['input_to_output_ready_ms'] = (
+            usage['input_to_output_ready']['cycles'] / (hardware['external_memory']['lpu_clock_mhz'] * 1000))
+        summary['output_shapes'] = {'query_l2': [32, config.key_width], 'key_l2': [32, config.key_width],
+                                    'value': [32, config.value_width]}
     summary.update(status=('passed_with_precision_limits' if precision_limited else 'passed') if passed else 'failed', seq_len=32,
         export_qkv=args.export_qkv, with_output_norm=args.with_output_norm,with_output_projection=args.with_output_projection,
         input_shape=list(x.shape), output_shape=[32, config.hidden_size if args.with_output_projection else config.value_width if args.with_output_norm else 6144], input='raw BF16 fixture; no host RMSNorm',
@@ -1085,6 +1139,8 @@ def main():
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     assert passed, errors
+    if args.compare_with:
+        compare_norm_handoff(args.compare_with, out)
 
 
 if __name__ == '__main__':

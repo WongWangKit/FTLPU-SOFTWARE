@@ -1,5 +1,5 @@
 """CSA Q and layer-local window KV via shared projection, norm and YaRN RoPE."""
-import argparse,json,hashlib
+import argparse,csv,json,hashlib,re
 from pathlib import Path
 import numpy as np
 from deepseek_v41_swa_test import Model,check_native_projections
@@ -9,8 +9,39 @@ from import_deepseek_v41_layer0_qkv import REVISION,pinned_config
 from import_deepseek_v41_sparse_attention import SPECS
 from import_hf_decoder_layer import read_bf16,bf16
 
+def write_projection_page_trace(out, graph):
+    # Estimates use a projection-local cold origin; actual timestamps use the
+    # invocation clock. Durations can be compared without aligning the origins.
+    estimates={}
+    for decision in graph['strategy_selections']:
+        if decision.get('selected')=='bandwidth_fp8_weight_pages':
+            for i,event in enumerate(decision['estimated_pages']):
+                estimates[f"{decision['node']}.page{i}"]=event
+    actual={}
+    for line in (out/'execution.log').read_text().splitlines():
+        if 'FTLPU executable page complete:' in line:
+            event={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',line)}
+            actual[event['binding'],event['page']]=event
+    nodes={n['node']:n for n in graph['nodes']}
+    columns=['node','binding','bank','estimated_bytes','estimated_launch_local','estimated_ready_local',
+             'estimated_demand_local','estimated_wait','estimated_compute','scheduled_consumer',
+             'actual_start','actual_ready','actual_transfer_cycles']
+    with (out/'projection_pages.csv').open('w',newline='',encoding='utf-8') as f:
+        writer=csv.writer(f); writer.writerow(columns)
+        for p in sorted(graph['weight_page_placements'],key=lambda p:p['consumer_node']):
+            name=nodes[p['consumer_node']]['name']
+            est=estimates.get(name,{})
+            obs=actual.get((p['binding'],0),{})
+            writer.writerow([name,p['binding'],p['bank'],
+                *(est.get(k) for k in ('transfer_bytes','earliest_launch','ready','consumer_demand','wait','compute_cycles')),
+                obs.get('consumer'),obs.get('actual_start'),obs.get('actual_ready'),
+                obs['actual_ready']-obs['actual_start'] if obs else None])
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--schedule-backend-dir',type=Path,help='Replay the generated Schedule with a matched encoder and runtime build')
+    p.add_argument('--plan-compiler-dir',type=Path,help='Generate Plan IR with this compiler before binding it to the Kernel')
+    p.add_argument('--projection-paging',choices=('capacity','bandwidth-uniform','bandwidth-local','bandwidth'),default='capacity')
     for n in ('build-dir','target-config','weights','output-dir'):p.add_argument('--'+n,type=Path,required=True)
     for n in ('input-run','reference'):p.add_argument('--'+n,type=Path)
     p.add_argument('--normalized-input',type=Path,help='BF16-valued output from the upstream attention RMSNorm')
@@ -107,6 +138,37 @@ def main():
         record,actual=execute(a,m,list(gold),gold,{n:'bf16' for n in gold},
             f'layer{layer} real FP8 weights/BF16 activation Q and layer-local Window KV',metadata,export_columns=False)
         record['projection_structure']=check_native_projections(out,'qkv','bf16-activation',t)
+        graph=json.loads((out/'graph_plan.json').read_text())
+        write_projection_page_trace(out,graph)
+        if a.projection_paging!='capacity' and t==32:
+            plans={p['node']:p for p in graph['strategy_selections']
+                   if p.get('selected')=='bandwidth_fp8_weight_pages'}
+            handoffs=re.findall(r'projection_handoff = \{([^}]*)\}',(out/'plan.mlir').read_text())
+            if a.projection_paging=='bandwidth':
+                assert len(handoffs)==1, 'Only q_b and kv_raw are adjacent projections'
+                timing={k:int(v) for k,v in re.findall(r'(\w+) = (\d+) : i64',handoffs[0])}
+                assert timing['from_region']==plans['q_b']['region']
+                assert timing['selected_cycles']<=timing['independent_widths_cycles']
+                assert timing['serialized_boundary_after']<=timing['serialized_boundary_before']
+                record['projection_handoff_estimate']=timing
+            else:
+                assert not handoffs
+            for role,shape in record['projection_structure']['roles'].items():
+                pages=plans[role]['estimated_pages']
+                assert len(pages)==shape['page_count']
+                assert sum(p['transfer_bytes'] for p in pages)==shape['full_k']*shape['output_columns']
+                actual_widths=[entry['n'] for node in graph['nodes'] if node['name'].startswith(role+'.')
+                               for entry in node.get('native_projections',[])]
+                assert actual_widths==[page['columns'] for page in pages],(role,actual_widths)
+                column=0
+                for idx,page in enumerate(pages):
+                    assert page['first_column']==column
+                    column+=page['columns']
+                    assert page['relative_slot']==idx%2
+                    if idx:
+                        assert page['earliest_launch']>=pages[idx-1]['ready']
+                    if idx>=2:
+                        assert page['earliest_launch']>=pages[idx-2]['slot_reusable']
         for name,value in record['metrics'].items():assert value['finite'] and value['relative_l2']<.01 and value['cosine']>.9999,(name,value)
         if (position and not batch) or a.export_window_cache:
             unchanged=(np.arange(capacity)<slot)|(np.arange(capacity)>=slot+t)

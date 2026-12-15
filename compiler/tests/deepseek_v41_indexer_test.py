@@ -50,13 +50,39 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,col
     for n in outputs:np.save(out/(n+'.expected.npy'),gold[n])
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
-    exe=lambda area,name:a.build_dir.resolve()/area/(name+('.exe' if os.name=='nt' else ''))
+    # Optional two-stage replay keeps the Schedule emitted by the compiler
+    # under test and uses one matched Command encoder / CModel / ICU exporter.
+    backend=getattr(a,'schedule_backend_dir',None)
+    def tool(root, area, name):
+        return root.resolve()/area/(name+('.exe' if os.name=='nt' else ''))
+    def exe(area,name):
+        return tool(backend if backend and area=='runtime' else a.build_dir,area,name)
     sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
     try:
         record['status']='compiling'
         (out/'summary.json').write_text(json.dumps(record,indent=2))
-        run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',out/'target_config.json',
-             '--icu-compression','raw-macro','--output',out/'program.ftlpu'],out/'compile.log',env)
+        paging=['--projection-paging',a.projection_paging] if getattr(a,'projection_paging','capacity')!='capacity' else []
+        plan_build=getattr(a,'plan_compiler_dir',None)
+        if plan_build:
+            planner=tool(plan_build,'compiler','ftlpu-compile')
+            plan_ir=out/'plan.mlir'
+            run([planner,'--input',kernel,'--input-stage','kernel','--target-config',out/'target_config.json',
+                 *paging,'--icu-compression','raw-macro','--emit-plan','--output',plan_ir],out/'emit_plan.log',env)
+            record['plan_replay']=dict(compiler=str(planner),compiler_sha256=sha(planner),plan_sha256=sha(plan_ir))
+            paging.extend(['--input-plan',plan_ir])
+        frontend=out/('frontend.ftlpu' if backend else 'program.ftlpu')
+        run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',out/'target_config.json',*paging,
+             '--icu-compression','raw-macro','--output',frontend],out/'compile.log',env)
+        if plan_build:
+            assert sha(plan_ir)==record['plan_replay']['plan_sha256']
+        if backend:
+            schedule=out/'decoder_layer.schedule.mlir'
+            encoder=tool(backend,'compiler','ftlpu-compile')
+            record['schedule_replay']=dict(compiler=str(encoder),compiler_sha256=sha(encoder),
+                                           schedule_sha256=sha(schedule),frontend_sha256=sha(frontend))
+            run([encoder,'--input',schedule,'--input-stage','schedule','--target-config',out/'target_config.json',
+                 '--icu-compression','raw-macro','--output',out/'program.ftlpu'],out/'schedule_encode.log',env)
+            assert sha(schedule)==record['schedule_replay']['schedule_sha256']
         plan_text=(out/'graph_plan.json').read_text()
         assert all(name not in plan_text for name in ('distributed16','distributed_16'))
         plan=json.loads(plan_text)

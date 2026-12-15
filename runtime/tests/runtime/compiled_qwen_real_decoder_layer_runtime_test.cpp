@@ -968,7 +968,8 @@ int main(int argc, char **argv) try {
                       0});
 
   const auto sxm_architecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE"));
-    std::cout << "sxm_architecture=fifo\n";
+    std::cout << "sxm_architecture="
+              << (sxm_architecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
   ftlpu::C2cDmaSystem system(ftlpu::Ddr4Config{},
       ftlpu::hw::config::kDmaFifoDepthVectors,
       ftlpu::SystemHardwareConfiguration{}, sxm_architecture);

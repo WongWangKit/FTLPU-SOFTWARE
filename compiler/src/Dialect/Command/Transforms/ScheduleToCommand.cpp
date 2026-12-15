@@ -1,4 +1,7 @@
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
+#include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
+#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/vxm/program.hpp"
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Command/Transforms/macro_command_materializer.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
@@ -248,7 +251,7 @@ MxmAccumulatorDestination mxm_destination(llvm::StringRef value)
 MxmWeightInputMode mxm_weight_input_mode(llvm::StringRef value)
 {
     if (value == "fp8_dequant_bf16") return MxmWeightInputMode::Fp8DequantBf16;
-    if (value == "packed_fp4_ue8m0") return MxmWeightInputMode::PackedFp4Ue8m0;
+    if (value == "packed_fp4_ue8m0") return legacy_mxm_fp4_mode();
     return value == "int8_dequant_bf16"
         ? MxmWeightInputMode::Int8DequantBf16
         : MxmWeightInputMode::Direct16;
@@ -391,6 +394,7 @@ void create_mem_transfer_command(mlir::OpBuilder& builder,
         instruction.opcode = MemDomainOperation::Gather;
         instruction.map_stream = op->getAttrOfType<mlir::IntegerAttr>("map_stream").getInt();
     }
+    instruction.delay3 = op.getDelay3().value_or(false);
     std::string error;
     require_materialized(command::materializeMemMacroCommand(builder,
         op.getLoc(), as_size(mem_queue(target, op.getHemisphere(),
@@ -571,9 +575,9 @@ void create_mxm_dequant_command(
 {
     auto fu = MxmDequantInstruction::Scale(static_cast<float>(op.getScaleAttr().getValueAsDouble()));
     if(auto source=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
-        fu=MxmDequantInstruction::LoadScale(as_size(source.getInt(),"MXM scale stream"));
+        fu=legacy_scale_command(true, as_size(source.getInt(),"MXM scale stream"));
     else if(op->hasAttr("use_scale_register"))
-        fu=MxmDequantInstruction::UseScale();
+        fu=legacy_scale_command(false);
     auto instruction = MxmDequantDomain::Dequant(
         loop_3d(op.getCycle(), op.getRepeatCount(), op.getRepeatInterval(),
             op.getWaveCount().value_or(1),
@@ -586,6 +590,110 @@ void create_mxm_dequant_command(
         op.getLoc(), as_size(op.getUnitId(), "MXM dequant queue"),
         instruction, op.getScaleBinding().value_or(-1), &error),
         "MXM dequant", error);
+}
+
+void lower_native_w8_tiles(mlir::OpBuilder& builder, mlir::Location loc,
+    llvm::ArrayRef<schedule::NativeW8TileOp> tiles)
+{
+    std::map<uint32_t, MxmProgram> programs;
+    const auto bounded = [](uint64_t value, uint64_t limit) -> uint32_t {
+        if (value > limit) throw std::invalid_argument("native W8 schedule field out of range");
+        return static_cast<uint32_t>(value);
+    };
+    for (auto op : tiles) {
+        MxmProgram route;
+        route.unit = bounded(op.getUnitId(), hw::kMxmCount - 1);
+        route.result_stream = bounded(op.getResultStream(), 63);
+        route.weight_q_stream = bounded(op.getWeightStream(), 31);
+        const auto params = op.getParameterStreams();
+        if (params.size() != route.parameter_streams.size())
+            throw std::invalid_argument("MXM requires five parameter stream bindings");
+        std::copy(params.begin(), params.end(), route.parameter_streams.begin());
+        auto [it, first] = programs.try_emplace(route.unit, route);
+        auto& program = it->second;
+        if (route.result_stream != program.result_stream || route.weight_q_stream != program.weight_q_stream ||
+            route.parameter_streams != program.parameter_streams)
+            throw std::invalid_argument("MXM stream bindings changed inside one invocation");
+        const auto cycle = bounded(op.getCycle(), UINT32_MAX);
+        const auto edge = [&](uint64_t offset) { return cycle + bounded(offset, UINT32_MAX - cycle); };
+        rtl::BackendOperation backend;
+        if (op.getBackend() == "direct_out") backend = rtl::BackendOperation::DirectOut;
+        else if (op.getBackend() == "store") backend = rtl::BackendOperation::Store;
+        else if (op.getBackend() == "acc_store") backend = rtl::BackendOperation::AccStore;
+        else if (op.getBackend() == "acc_out") backend = rtl::BackendOperation::AccOut;
+        else throw std::invalid_argument("unknown native MXM backend operation");
+        const auto format = op->getAttrOfType<mlir::StringAttr>("weight_format");
+        if (format && format.getValue() != "raw_bf16" && format.getValue() != "int8" &&
+            format.getValue() != "fp8_e4m3fn")
+            throw std::invalid_argument("unknown native WS weight format");
+        const bool raw = format && format.getValue() == "raw_bf16";
+        append_native_ws_tile(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
+            bounded(op.getTokens(), UINT32_MAX), static_cast<uint8_t>(bounded(op.getActivationStream(), 63)),
+            op.getBuffer(), backend, static_cast<uint16_t>(bounded(op.getAccumulatorRow(), UINT16_MAX)),
+            op.getBf16Output(), raw ? rtl::WeightFormat::RawBf16 :
+                format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8});
+    }
+    for (const auto& [unit, program] : programs) {
+        const auto words = encode_mxm_program_image({program, 1, false});
+        llvm::SmallVector<int32_t> payload(words.begin(), words.end());
+        mlir::OperationState state(loc, command::NativeMxmProgramOp::getOperationName());
+        state.addAttribute("words", builder.getDenseI32ArrayAttr(payload));
+        builder.create(state);
+    }
+}
+
+void lower_native_vxm_frames(mlir::OpBuilder& builder, mlir::Location loc,
+    llvm::ArrayRef<schedule::NativeVxmFramesOp> domains)
+{
+    if (domains.empty()) return;
+    VxmProgram program;
+    for (auto op : domains) {
+        auto local = op.getLocalWords();
+        auto immediate = op.getImmediateBits();
+        const auto mask = op.getImmediateMask();
+        if (op.getGlobalWord() > UINT16_MAX || op.getActiveMask() > UINT8_MAX ||
+            mask > UINT8_MAX || local.size() != 8 || (immediate && immediate->size() != 8) ||
+            (mask && !immediate))
+            throw std::invalid_argument("invalid native VXM resident configuration");
+        VxmCommand command;
+        auto& config = command.resident.config;
+        config.global = rtl::VxmGlobalConfig::decode(static_cast<uint16_t>(op.getGlobalWord()));
+        for (unsigned q = 0; q < 8; ++q) {
+            if (static_cast<uint32_t>(local[q]) > UINT8_MAX)
+                throw std::invalid_argument("native VXM local word exceeds one byte");
+            config.active[q] = (op.getActiveMask() >> q) & 1;
+            config.words[q] = static_cast<uint8_t>(local[q]);
+            if ((mask >> q) & 1) command.immediate[q] = static_cast<uint32_t>((*immediate)[q]);
+        }
+        auto repeat = op->getAttrOfType<mlir::IntegerAttr>("resident_count");
+        auto spacing = op->getAttrOfType<mlir::IntegerAttr>("resident_interval");
+        if (repeat || spacing || op->hasAttr("accumulate") || op->hasAttr("output_each")) {
+            const bool reduce = op->hasAttrOfType<mlir::UnitAttr>("accumulate");
+            const bool stream = op->hasAttrOfType<mlir::UnitAttr>("output_each");
+            if (!repeat || !spacing || repeat.getInt()<1 || repeat.getInt()>1023 ||
+                spacing.getInt()<1 || spacing.getInt()>255 || reduce == stream)
+                throw std::invalid_argument("invalid resident VXM repeat domain");
+            command.resident.count = repeat.getInt();
+            command.resident.interval = spacing.getInt();
+            command.resident.accumulate = reduce;
+            command.resident.output_each = stream;
+        }
+        validate_vxm_command(command);
+        const auto frames = op.getFrames(), interval = op.getFrameInterval(), start = op.getCycle();
+        if (!frames || frames > kVxmProgramMaxRuns - program.runs.size())
+            throw std::invalid_argument("independent VXM frames exceed one 4096-command native image; split at a drained boundary");
+        if (!interval || start > UINT32_MAX || (frames - 1) > (UINT32_MAX - start) / interval)
+            throw std::invalid_argument("invalid native VXM frame schedule");
+        // Each outer frame accepts a fresh configuration. The inner domain
+        // streams independent words or reduces them to a single result.
+        for (uint64_t frame = 0; frame < frames; ++frame)
+            program.runs.push_back({static_cast<uint32_t>(start + frame * interval), command, false});
+    }
+    llvm::sort(program.runs, [](const auto& a, const auto& b) { return a.start < b.start; });
+    const auto words = encode_vxm_program_image(program);
+    mlir::OperationState state(loc, command::NativeVxmProgramOp::getOperationName());
+    state.addAttribute("words", builder.getDenseI32ArrayAttr(llvm::SmallVector<int32_t>(words.begin(), words.end())));
+    builder.create(state);
 }
 
 class ScheduleToCommandPass final
@@ -604,6 +712,8 @@ public:
     {
         mlir::func::FuncOp function = getOperation();
         bool has_commands = false;
+        function.walk([&](command::NativeMxmProgramOp) { has_commands = true; });
+        function.walk([&](command::NativeVxmProgramOp) { has_commands = true; });
         function.walk([&](command::MemOp) { has_commands = true; });
         function.walk([&](command::MemBundleOp) {
             has_commands = true;
@@ -630,6 +740,10 @@ public:
         llvm::SmallVector<schedule::MemTransferOp> mem_transfers;
         llvm::SmallVector<schedule::MemWriteRead2DOp> mem_write_reads;
         llvm::SmallVector<schedule::MxmIssueOp> mxm_issues;
+        llvm::SmallVector<schedule::NativeW8TileOp> native_tiles;
+        llvm::SmallVector<schedule::NativeVxmFramesOp> native_frames;
+        function.walk([&](schedule::NativeVxmFramesOp op) { native_frames.push_back(op); });
+        function.walk([&](schedule::NativeW8TileOp op) { native_tiles.push_back(op); });
         llvm::SmallVector<schedule::MxmDequantOp> mxm_dequants;
         llvm::SmallVector<schedule::BindingOp> bindings;
         llvm::SmallVector<schedule::TimelineOp> timelines;
@@ -679,7 +793,7 @@ public:
         });
         if (reads.empty() && loads.empty() && computes.empty()
             && accumulator_reads.empty() && vxms.empty() && sxms.empty()
-            && mem_transfers.empty() && mxm_issues.empty()
+            && mem_transfers.empty() && mxm_issues.empty() && native_tiles.empty() && native_frames.empty()
             && mem_write_reads.empty()
             && mxm_dequants.empty()
             && bindings.empty() && timelines.empty() && writes.empty()
@@ -698,6 +812,18 @@ public:
         const target::LPUTargetModel& target = *target_model;
         mlir::OpBuilder builder(&getContext());
         builder.setInsertionPointToStart(&function.getBody().front());
+        try {
+            if (!native_frames.empty() && !vxms.empty())
+                throw std::invalid_argument("one VXM cannot execute compact and native programs in the same image");
+            lower_native_vxm_frames(builder, function.getLoc(), native_frames);
+            lower_native_w8_tiles(builder, function.getLoc(), native_tiles);
+        } catch (const std::exception& error) {
+            function.emitError(error.what());
+            signalPassFailure();
+            return;
+        }
+        for (auto tile : native_tiles) tile.erase();
+        for (auto frame : native_frames) frame.erase();
         llvm::SmallDenseSet<unsigned> bound_inputs;
         int64_t outputReadyCycle = 0;
         for (schedule::MemWriteOp write : writes)

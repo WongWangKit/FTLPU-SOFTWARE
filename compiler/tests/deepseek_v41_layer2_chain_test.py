@@ -23,6 +23,20 @@ def owner_decode_input(previous, destination, position):
     np.save(destination, np.concatenate((prefix, current)))
 
 
+def owner_prefill_core_options(layer, producer, config):
+    """Use the validated shared DDR table for the cold L20 B1/S32 owner."""
+    tokens = producer['tokens']
+    if (layer != 20 or producer['layer'] != layer or producer.get('batch', 1) != 1
+            or tokens != 32 or producer.get('position', producer.get('start_pos')) != 0):
+        return []
+    ratio = config['compress_ratios'][layer]
+    if (ratio != 1 or config['num_attention_heads'] != 64 or config['head_dim'] != 512
+            or config.get('sliding_window', config.get('window_size', 0)) < tokens
+            or tokens // ratio > config['index_topk']):
+        return []
+    return ['--shared-prefill']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, default=Path('build-ftlpu-vs2026-direct'))
@@ -180,7 +194,10 @@ def main():
                '--compressor', root/'global'])
         branches = ['--indexer', root/'indexer', '--global-kv', root/'global']
         qkv_extra=[];core_extra=['--fixture','csa-owner','--consumer-weights',attention/'weights']
-        if not decoder:
+        if decoder:
+            producer = json.loads((root/'global'/'summary.json').read_text())
+            core_extra.extend(owner_prefill_core_options(args.layer, producer, cfg))
+        else:
             invoke('sparse_attention_reference','reference',['--weights',attention/'weights',*branches])
             qkv_extra=core_extra=['--reference',root/'reference']
         invoke('layer2_qkv_test','qkv',[*common,'--weights',attention/'weights','--input-run',root/'global',*qkv_extra])

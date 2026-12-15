@@ -579,7 +579,7 @@ LogicalResult ProjectionTaskOp::verify()
                 != llvm::ArrayRef<int64_t>({m.getInt(), n.getInt()})
             || !is_lpu_16bit_float(input.getElementType())
             || !weight.getElementType().isInteger(8)
-            || result.getElementType() != input.getElementType())
+            || (result.getElementType() != input.getElementType() && !result.getElementType().isF32()))
             return emitOpError(
                 "requires a valid rank-2 W8A16 linear projection config");
         return success();

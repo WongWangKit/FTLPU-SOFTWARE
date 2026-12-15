@@ -9,6 +9,13 @@ inline constexpr unsigned kMoeTileWidth = 32;
 inline constexpr unsigned kMoeTileRows = 2;
 inline constexpr unsigned kMoeTileSegments = 20;
 
+// Fixed memory ports used by the device expert and routing templates.
+struct MoeTilePort { unsigned side, slice, bank, row; };
+struct MoeTilePorts {
+  MoeTilePort hidden{0,44,0,0}, scores{1,40,0,500}, packed{0,50,0,64},
+      expert{1,0,0,0}, result{1,8,0,0}, routerHidden{1,50,0,300};
+};
+
 struct MoeTileConfig {
   unsigned tokens{}, experts{}, k{};
   bool vxm_topk{true};

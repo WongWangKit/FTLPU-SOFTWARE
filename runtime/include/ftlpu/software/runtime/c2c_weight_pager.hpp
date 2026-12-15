@@ -33,7 +33,10 @@ struct C2cWeightSegment {
     // may use these; overlapped executable paging remains contiguous only.
     std::uint32_t mem_row_stride{1};
     std::uint32_t ddr_vector_stride{hw::kPhysicalVectorBytes};
-    C2cRowIndex row_index{};
+    struct RowIndex {
+        std::uint64_t address{};
+        std::uint32_t row_limit{};
+    } row_index{};
 };
 
 struct C2cWeightPage {

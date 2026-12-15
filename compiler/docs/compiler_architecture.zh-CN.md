@@ -72,7 +72,7 @@ Top‑K 权重归一化沿行对 `[K,32]` 求和，每个 lane 保留一个 toke
 
 对于 GDN 递推，`ftlpu.plan.delta_rule_resources` 保存递推策略、分头方式、State 精度对应的端口，以及每个输入、输出和工作缓冲所需的半球、字节平面和行数。逐 token 路径在固定 VXM 端口上归约。chunk32 原生路径在 MXM 上执行六个矩阵乘，通过 FIFO SXM 展开系数，在 VXM 上完成逐元素计算和前代。独立的 Plan → Tensor 进程读取以上约束并绑定 MEM 地址。同一个 State 还要对外输出或供其他消费者读取时，后续 token 需要独立可写的 State。
 
-对于尚未迁移的图，`existing_lowering` 表示布局或交接策略仍由原有 lowering 选择。部分原生 tile 仍在规划时调用既有端口模板；图输入和内部临时缓冲的分配也需要分别验证。
+出现 `existing_lowering` 表示布局或交接仍待决定。缺少符号端口的 tile 会在规划阶段报错。
 
 在 LPU32 的下三角求解路径中，Kernel → Plan 为系数双缓冲、反馈向量和分块乘积分别记录布局、字平面数和向量字数。若上游生成完整的双半球四平面 FP32 矩阵，求解器通过 `read_mirrored_solve_matrix` 原址读取；逆矩阵的按头分区与后续矩阵乘端口一致时使用 `read_serial_identity`。Plan → Tensor 校验并绑定这些端口及工作区。可用 `unit_lower_solve_runtime_test.py --produced-rhs` 对照分阶段和一次性编译的原始指令，并以 FP64 解检查设备输出。
 
@@ -80,7 +80,7 @@ Top‑K 权重归一化沿行对 `[K,32]` 求和，每个 lane 保留一个 toke
 
 窄 FP32 系数矩阵按行广播时，Plan 以生产者、输出端口、源行标识可共享的 wide SXM 广播表。每个消费者记录起始 head、head 步长和每个 head 的重复行数。表保留至生产者的生命周期结束。需要从多个源行取系数的操作数显式记录 gather。
 
-对本次编译生成的 Plan，可用 `ftlpu_opt --pipeline ftlpu-verify-plan --require-resolved-handoffs --input plan.mlir --kernel-input kernel.mlir --output checked.mlir` 检查迁移覆盖。该检查统计待定交接、待定输出布局，以及调用物理分配器推断端口的 tile。编译和校验使用相同的 `--target-config`。数值和周期由运行生成的 raw-macro 镜像另行验证。 两个独立阶段也接受 `--require-resolved-handoffs`。Kernel → Plan 在缺少符号端口时、调用旧分配器之前报出 tile，并在导出前检查交接和输出。Plan → Tensor 在分配地址前检查读入的 Plan。 `ftlpu-compile` 和 `ftlpu-graph-compile` 的一次性编译、导出 Plan、读盘回放均接受该选项。一次性编译因资源冲突返回规划阶段时，替代 Plan 同样要通过严格检查。
+Kernel → Plan 在导出前校验交接和输出布局，Plan → Tensor 在分配物理地址前检查保存的决策。重新规划以及从已绑定的 Tensor 进入排程也会检查 Plan。独立校验可使用 `ftlpu_opt --pipeline ftlpu-verify-plan --input plan.mlir --kernel-input kernel.mlir --output checked.mlir`，并传入编译时的目标配置。已有脚本可以继续传入 `--require-resolved-handoffs`。
 
 Flash attention 的 Q 端口可直接读取生产者的完整通道字。K、V 分别记录 lane 方向、head 归属和可复用的前一 tile。长 K 的 BF16 分块矩阵乘保存左右输入端口、RHS 的相对读区间以及 FP32 部分和的半球归属。物理分配检查同时活动的队列、容量和复用期限。
 

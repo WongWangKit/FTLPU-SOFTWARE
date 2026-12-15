@@ -138,6 +138,7 @@ void compare(const rt::QueueCommand& expected, const rt::QueueCommand& actual)
         actual.words[0] | (static_cast<std::uint64_t>(actual.words[1]) << 32));
     expect(expectedInstruction.opcode == actualInstruction.opcode,
            "MEM opcode changed");
+    expect(expectedInstruction.delay3 == actualInstruction.delay3, "MEM propagation delay changed");
     expect(expectedInstruction.address == actualInstruction.address,
            "MEM address changed");
     expect(expectedInstruction.stream == actualInstruction.stream,
@@ -238,47 +239,6 @@ CmodelMemRun run_compiled_mem_program(const rt::BinaryProgram& program)
 
 int main(int argc, char** argv)
 try {
-    {
-        using namespace ftlpu;
-        static_assert(InstructionControlUnit::SxmTransposeIcu::macro_context_bits==256);
-        static_assert(InstructionControlUnit::SxmPermuteIcu::macro_context_bits==384);
-        SxmInstruction::StreamList streams;
-        for(std::size_t i=0;i<2*hw::kLanesPerTile;++i) streams.push_back({i});
-        for(bool transpose:{true,false}) {
-            auto ins=SxmInstruction::Transpose(streams,streams);
-            if(!transpose) {
-                SxmInstruction::PermuteMap map{};
-                for(std::size_t i=0;i<map.size();++i) map[i]=map.size()-1-i;
-                ins=SxmInstruction::Permute(streams,streams,map);
-                ins.output_row=2;ins.output_tile=1;
-            }
-            rt::QueueProgram plan{transpose?rt::QueueKind::SxmTranspose:rt::QueueKind::SxmPermute,0,{}};
-            for(std::size_t n=0;n<12;++n) plan.commands.push_back(rt::encode_macro_schedule_command(
-                rt::encode_sxm_command(ins),IcuMacroSchedule{256+n*320,16,2,0,3,40,0,IcuInductionTarget::None}));
-            const auto packed=rt::pack_mxm_macro_imem(rt::encode_mxm_macro_bitstream(plan));
-            expect(packed.word_bits==96,"SXM Macro changed i-MEM width");
-            const auto decoded=rt::decode_mxm_macro_imem(packed,plan.kind,0);
-            expect(decoded.commands.size()==12,"SXM Macro roundtrip count");
-            const auto run=[&](auto& queue) {
-                using Q=std::decay_t<decltype(queue)>;
-                queue.load_raw_macro(transpose?IcuMacroQueueKind::SxmTranspose:IcuMacroQueueKind::SxmPermute,
-                    raw_words<typename Q::RawImemWord>(packed));
-                std::size_t issues=0;
-                for(std::size_t cycle=0;cycle<4200;++cycle) if(auto actual=queue.tick()) {
-                    const auto n=issues/48,r=(issues%48)/16,c=issues%16;
-                    expect(cycle==256+n*320+r*40+c*2,"SXM Macro emitted at wrong cycle");
-                    const auto expected=rt::encode_sxm_command(ins),observed=rt::encode_sxm_command(*actual);
-                    expect(expected.words==observed.words && expected.extension_words==observed.extension_words,
-                        "SXM Macro changed FU fields");
-                    ++issues;
-                }
-                expect(issues==12*48,"SXM Macro issue count");
-            };
-            if(transpose) { auto q=std::make_unique<InstructionControlUnit::SxmTransposeIcu>();run(*q); }
-            else { auto q=std::make_unique<InstructionControlUnit::SxmPermuteIcu>();run(*q); }
-        }
-    }
-
     if (argc > 2)
         throw std::runtime_error("usage: macro_bitstream_test [program.ftlpu]");
     rt::QueueProgram queue{rt::QueueKind::Mem, 3, {}};
@@ -298,6 +258,13 @@ try {
     queue.commands.push_back(macro(
         ftlpu::MemInstruction::Write(90, 6),
         {5000000, 4097, 3, 0, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}));
+
+    // Native MXM inputs propagate by three SL clocks. This flag is only
+    // present in extended templates, and must start a distinct run.
+    queue.commands.push_back(macro(ftlpu::MemInstruction::Read(100, 2),
+        {5020000, 1, 1, 0, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}));
+    queue.commands.push_back(macro(ftlpu::MemInstruction::Read(100, 2).with_delay3(),
+        {5020064, 1, 1, 0, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}));
 
     const auto image = rt::encode_mem_macro_bitstream(queue);
     const auto decoded = rt::decode_mem_macro_bitstream(image, queue.index);

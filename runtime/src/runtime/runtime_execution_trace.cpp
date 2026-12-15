@@ -67,7 +67,6 @@ const char* icu_action_name(IcuQueueAction action)
     case IcuQueueAction::RepeatWait: return "repeat_wait";
     case IcuQueueAction::MacroIssue: return "macro_issue";
     case IcuQueueAction::MacroWait: return "macro_wait";
-    case IcuQueueAction::NativeDecodeWait: return "decode3d_wait";
     case IcuQueueAction::SynchronizedWait: return "sync_data_wait";
     case IcuQueueAction::SynchronizedDelay: return "sync_transport_delay";
     case IcuQueueAction::SynchronizedIssue: return "sync_issue";
@@ -130,8 +129,7 @@ std::pair<std::string, std::string> describe_mxm(std::size_t queue,
                << (instruction.weight_input_mode
                            == MxmWeightInputMode::Int8DequantBf16
                        ? "int8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::Fp8DequantBf16
-                       ? "fp8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0
-                       ? (instruction.weight_load_mode == MxmWeightLoadMode::Block ? "param_ue8m0" : "packed_fp4_e2m1") : "direct16");
+                       ? "fp8_dequant_bf16" : "direct16");
     } else if (instruction.opcode == MxmControlOpcode::Compute) {
         detail << "Compute dataflow=ws buffer=" << instruction.weight_buffer
                << " format=" << mxm_data_format_name(instruction.data_format)
@@ -198,6 +196,10 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
         sequence_ = 0;
     }
     cycle_offset_ = cycleOffset;
+    native_mxms_.clear();
+    for (const auto& image : program.native_mxm_programs)
+        native_mxms_.push_back(image.program.unit);
+    native_vxm_ = program.native_vxm_program.has_value();
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
     for (const QueueProgram& queue : program.queues)
@@ -254,6 +256,26 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             static_cast<std::int64_t>(physicalCycle + duration),
             std::move(resource), std::move(detail));
     };
+    // Sample executed launch edges and accepted ALU operations on SL0.
+    // Per-superlane arithmetic occupancy is collected by the datapath monitor.
+    constexpr std::array nativeNames{"Compute", "Load", "Parameter", "Dequant", "Backend"};
+    for (const auto unit : native_mxms_) {
+        const auto& launched = system.mxm_unit(unit).core().output().launched;
+        for (std::size_t stream = 0; stream < launched.size(); ++stream) {
+            if (!launched[stream]) continue;
+            const auto side = unit < hw::kMxmsPerHemisphere ? "E" : "W";
+            record("MXM." + std::string(side) + std::to_string(unit % hw::kMxmsPerHemisphere)
+                + "." + nativeNames[stream], "native launch");
+        }
+    }
+    if (native_vxm_) {
+        if (!system.vxm_unit().command_ready())
+            record("VXM.CommandBusy", "native command port unavailable after tick");
+        const auto arithmetic = system.vxm_unit().arithmetic_stages(0);
+        for (unsigned stage = 0; stage < hw::kVxmAluCount; ++stage)
+            if (arithmetic & (1u << stage))
+                record("VXM.C" + std::to_string(stage), "native arithmetic SL0");
+    }
     const auto recordEventWait = [&](const auto& queue,
                                      std::string location) {
         if (queue.last_trace().action != IcuQueueAction::EventWait)
@@ -350,10 +372,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 record(std::string("MXM.") + (east ? "E" : "W")
                         + std::to_string(ref.index % mxms_per_hemisphere_)
                         + ".Dequant",
-                    with_issue_pc(instruction->loads_scale()
-                        ? "load_scale stream="+std::to_string(instruction->scale_bf16-MxmDequantInstruction::kLoadScaleBase)
-                        : instruction->scale_bf16==MxmDequantInstruction::kUseScale
-                            ? "dequant scale_source=register" : "dequant", queue));
+                    with_issue_pc("dequant scale=" + std::to_string(instruction->scale()), queue));
                 break;
             }
             case QueueKind::Vxm: {
@@ -449,9 +468,13 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             detail << "stream=" << instruction->stream_index
                    << " vectors=" << instruction->vector_count
                    << " ddr4=" << instruction->ddr4_address;
-            if (instruction->row_index.row_limit)
-                detail << " index_ddr=" << instruction->row_index.address
-                       << " row_bytes=512 rows=" << instruction->row_index.row_limit;
+            [&](const auto& dma) {
+                if constexpr (requires { dma.row_index.row_limit; }) {
+                    if (dma.row_index.row_limit)
+                        detail << " index_ddr=" << dma.row_index.address
+                               << " row_bytes=512 rows=" << dma.row_index.row_limit;
+                }
+            }(*instruction);
             record(std::string("C2C.") + sideName + ".DMA",
                 with_issue_pc(detail.str(), dmaQueue));
         }

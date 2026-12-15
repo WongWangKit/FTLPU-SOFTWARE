@@ -507,8 +507,8 @@ LogicalResult FlashAttentionOp::verify()
     const auto o=getResult().getType();
     auto precision=(*this)->getAttrOfType<StringAttr>("operand_precision");
     if (precision && precision.getValue()!="bf16_qkp") return emitOpError("unknown operand_precision");
-    if (precision && (getCausal() || getQueryPosition()!=0))
-        return emitOpError("bf16_qkp lowering currently supports non-causal full attention");
+    if (precision && !getCausal() && getQueryPosition()!=0)
+        return emitOpError("bf16_qkp query_position requires causal attention");
     for(auto t : {q,k,v,o})
         if(!t.hasStaticShape() || t.getRank()!=4 ||
             !(t.getElementType().isBF16() || (precision && t.getElementType().isF32()))
@@ -738,7 +738,8 @@ LogicalResult VectorAluOp::verify()
         };
         if(!lhs.hasStaticShape() || !rhs.hasStaticShape() || !result.hasStaticShape() ||
            lhs.getRank()!=2 || rhs.getRank()!=2 || result.getRank()!=2 ||
-           getUseImmediate() || getReduce() || !result.getElementType().isF32())
+           getUseImmediate() || getReduce() || (!result.getElementType().isF32() &&
+               !(singleBf16 && result.getElementType().isBF16())))
             return emitOpError("head_scale/solve require static rank-two tensors and FP32 output");
         const int64_t heads=solve?lhs.getDimSize(0)/32:rhs.getDimSize(1);
         const int64_t dim=solve?rhs.getDimSize(1):lhs.getDimSize(1)/std::max<int64_t>(1,heads);
@@ -746,7 +747,8 @@ LogicalResult VectorAluOp::verify()
           const bool nativeContraction=singleBf16 && contraction>32 && heads==2 && dim==32 &&
               contraction%32==0 && lhs.getElementType().isBF16() && rhs.getElementType().isBF16() &&
               rhs.getDimSize(0)==heads*contraction;
-        if(heads<=0 || heads>32 || heads%2 || dim<=0 || dim%32 ||
+        if((result.getElementType().isBF16() && !nativeContraction) ||
+           heads<=0 || heads>32 || heads%2 || dim<=0 || dim%32 ||
            result.getDimSize(0)!=heads*32 || result.getDimSize(1)!=dim ||
            !matrixInput(rhs.getElementType()) ||
              (solve ? (!matrixInput(lhs.getElementType()) || lhs.getDimSize(0)!=heads*32 ||

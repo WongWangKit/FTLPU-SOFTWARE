@@ -40,7 +40,7 @@ QueueCommand canonical_instruction(QueueCommand command,
     switch (command.instruction_kind) {
     case InstructionKind::Mem: {
         auto instruction = isa::decode_mem_instruction(words64(command));
-        instruction = detail::apply_macro_induction(
+        instruction = detail::apply_icu_repeat_2d_stride(
             instruction, target, delta);
         const auto encoded = isa::encode_mem_instruction(instruction);
         command.word_count = 2;
@@ -51,7 +51,7 @@ QueueCommand canonical_instruction(QueueCommand command,
     }
     case InstructionKind::Mxm: {
         auto instruction = isa::decode_mxm_instruction(words64(command));
-        instruction = detail::apply_macro_induction(
+        instruction = detail::apply_icu_repeat_2d_stride(
             instruction, target, delta);
         const auto encoded = isa::encode_mxm_instruction(instruction);
         command.word_count = 2;

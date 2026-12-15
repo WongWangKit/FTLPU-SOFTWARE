@@ -9,6 +9,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
     const bool inverse=op.getKind()=="unit_lower_inverse";
     const auto precision=op->getAttrOfType<mlir::StringAttr>("mxm_precision");
     const bool singleBf16=!inverse && precision && precision.getValue()=="bf16";
+    const bool nativeNarrow=singleBf16 && !epilogue && op.getResult().getType().getElementType().isBF16();
     const int64_t heads=op.getLhs().getType().getDimSize(0)/32,half=heads/2,rows=half*32;
     const int64_t blocks=op.getResult().getType().getDimSize(1)/32;
     auto get=[&](llvm::StringRef n){return op->getAttrOfType<mlir::DictionaryAttr>(n);};
@@ -58,7 +59,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         };
         if(mlir::failed(validPlacement(lhs,"lhs",op.getLhs().getType().getElementType().isBF16()?2:4)) ||
            mlir::failed(validPlacement(rhs,"rhs",op.getRhs().getType().getElementType().isBF16()?2:4)) ||
-           mlir::failed(validPlacement(out,"result",cast?2:4)) ||
+           mlir::failed(validPlacement(out,"result",cast || nativeNarrow?2:4)) ||
            (epilogue && mlir::failed(validPlacement(prior,"prior",4))))
             return mlir::failure();
     }
@@ -85,7 +86,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             "previous",0,0.f,"immediate",0,0.f,"fp32",0,32,1,"east","west",-1,false,false,true,false,2);
     };
     llvm::SmallVector<int64_t> map;for(int i=0;i<32;++i)map.push_back(i);
-    int64_t cursor=64;int drainIndex=0;
+    int64_t cursor=64, timelineStart=32;int drainIndex=0;
     // Matrices are row vectors. A single 32x32 BF16 weight tile is transposed
     // for column-load IW. FP32 workspaces remain intact; MXM explicitly consumes
     // their upper two planes. Six partial products approximate FP32 products
@@ -177,13 +178,14 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         }
         timeline("solve_mxm.compensated_product",begin,cursor-32);
     };
-    if(singleBf16 && op.getLhs().getType().getDimSize(1)>32) {
+    if(singleBf16 && (op.getLhs().getType().getDimSize(1)>32 || rhs.get("mxm_iw_columns"))) {
         // Two native BF16 contractions, one per hemisphere. The K32 tiles
         // share an FP32 ACC block; only the terminal tile drains it. No
         // partial matrix is stored between K tiles, and each ICU completes
         // one closed-form domain before proceeding to its next instruction.
         const int64_t k=op.getLhs().getType().getDimSize(1),tiles=k/32;
-        if(heads!=2 || blocks!=1 || k%32 ||
+        const int64_t jobs=tiles*blocks;
+        if(heads!=2 || (blocks!=1 && !(k==32 && blocks==2)) || k%32 ||
            !op.getLhs().getType().getElementType().isBF16() ||
            !op.getRhs().getType().getElementType().isBF16() ||
            target.throughput().mxm_weight_buffers<2 || !target.supports_mxm_weight_activation_overlap())
@@ -198,10 +200,37 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         if(!sxmToWeight)return op.emitError("native K contraction requires SXM-to-MXM routing");
         const int64_t period=std::max<int64_t>(32,target.throughput().mxm0_accumulator_latency);
         const auto iwColumns=rhs.get("mxm_iw_columns")?analysis::decodePlanarRead(rhs):std::nullopt;
-        const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight,compute=load+32;
+        // Native WS consumes one column per edge. The last weight enters
+        // the array on D5. Compute samples its activation one edge after launch.
+        const bool direct=iwColumns && !epilogue &&
+            target.throughput().tile_rows==hw::kTileRows &&
+            target.throughput().lanes_per_tile==hw::kLanesPerTile;
+        if(k==32 && !direct)return op.emitError("column-word K32 requires native WS without an epilogue");
+        if(nativeNarrow && !direct)return op.emitError("BF16 drain requires native weight columns");
+        // With direct IW columns the SXM input pair is unused. Bind the WS
+        // activation there, outside the fixed VXM drain streams, so a prior
+        // vector result can retire while the next matrix is being computed.
+        const int64_t activationBase=direct ? 16 : 4;
+        // Native tiles share one result base for the entire program. Use
+        // the two free RHS lanes of a unary FP32 -> BF16 VXM conversion
+        // for a narrow drain. A full FP32 drain also occupies the next pair.
+        const int64_t resultBase=direct ? 26 : 24;
+        const int64_t fabric=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
+        const auto hop=[&](int64_t slice) { return fabric-slice/int64_t(hw::kMemSlicesPerGroup); };
+        const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight;
+        const int64_t compute=load+32+(direct?rtl::Config::dequant_stages-1:0);
+        // Native column reads own their load lead. Report the actual
+        // earliest MEM issue, not the setup allowance of the SXM path.
+        if(direct) {
+            timelineStart=load;
+            for(int byte=0;byte<2;++byte)
+                timelineStart=std::min<int64_t>(timelineStart,load-hop(id(rhs,byte)));
+        }
         const auto returning=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)
             +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
-        const int64_t arrival=compute+(tiles-1)*period+target.mxm_first_result_latency()+returning;
+        const auto resultLatency=direct?int64_t(native_mxm_backend_offset()+rtl::Config::backend_latency)
+                                       :target.mxm_first_result_latency();
+        const int64_t arrival=compute+(tiles-1)*period+resultLatency+returning;
         for(int side=0;side<2;++side) {
             const int logicalSide=selectPrior?(inputEastFirst?side:1-side):side;
             const auto columnView=iwColumns?analysis::slicePlanarRows(*iwColumns,logicalSide*32,32):std::nullopt;
@@ -219,8 +248,19 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                       const auto delay=target.transport_latency(target::StreamEndpoint::Mem,
                           target::StreamEndpoint::MxmWeight,target::StreamDirection::East,id(rhs,byte));
                       if(!delay)return op.emitError("column words require a MEM-to-MXM weight route");
-                      emitPlanarReadDomain(r,loc,target,load-*delay,side*target.memory().slices_per_hemisphere+id(rhs,byte),
-                          field(rhs,"base_row"),18+byte,field(rhs,"bank"),*columnView,tiles,period);
+                      auto access=*columnView;
+                      if(direct) {
+                          // Shift register loads N-1 first. Reverse the two
+                          // within-tile indices only, retaining K tile order.
+                          access.offset+=(access.rows/access.rowChunk-1)*access.groupStride+
+                                         (access.rowChunk-1)*access.rowStride;
+                          access.rowStride=-access.rowStride;
+                          access.groupStride=-access.groupStride;
+                      }
+                      emitPlanarReadDomain(r,loc,target,load-(direct?hop(id(rhs,byte)):*delay),
+                          side*target.memory().slices_per_hemisphere+id(rhs,byte),
+                          field(rhs,"base_row"),18+byte,field(rhs,"bank"),access,jobs,period);
+                      if(direct)op->getPrevNode()->setAttr("delay3",r.getBoolAttr(true));
                   } else if(auto segments=rhs.getAs<mlir::ArrayAttr>("mxm_rhs_segments")) {
                       for(auto attribute:segments) {
                           const auto source=llvm::cast<mlir::DictionaryAttr>(attribute);
@@ -240,14 +280,37 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                           32,1,1,tiles,period,32,1,1,0,-1,field(rhs,"bank"));
                   }
                 const int64_t physicalSlice=side*target.memory().slices_per_hemisphere+id(lhs,byte);
-                if(activationView)
-                    emitPlanarReadDomain(r,loc,target,compute-ar,physicalSlice,field(lhs,"base_row"),
-                        4+byte,field(lhs,"bank"),*activationView,tiles,period);
-                else
-                    direct_domain_detail::emitMem3D(r,loc,target,compute-ar,physicalSlice,"read",
-                        field(lhs,"base_row")+(partition(lhs)?0:logicalSide*32),4+byte,
-                        32,1,1,tiles,period,partition(lhs)?32:64,1,1,0,-1,field(lhs,"bank"));
+                const auto activationCycle=compute-(direct?hop(id(lhs,byte)):ar);
+                if(activationView) {
+                    auto read=*activationView;
+                    if(blocks>1)read.columnStride=0;
+                    emitPlanarReadDomain(r,loc,target,activationCycle,physicalSlice,field(lhs,"base_row"),
+                        activationBase+byte,field(lhs,"bank"),read,jobs,period);
+                } else
+                    direct_domain_detail::emitMem3D(r,loc,target,activationCycle,physicalSlice,"read",
+                        field(lhs,"base_row")+(partition(lhs)?0:logicalSide*32),activationBase+byte,
+                        32,1,1,jobs,period,blocks>1?0:(partition(lhs)?32:64),1,1,0,-1,field(lhs,"bank"));
+                if(direct)op->getPrevNode()->setAttr("delay3",r.getBoolAttr(true));
             }
+            if(direct) {
+                for(int64_t t=0;t<jobs;++t) {
+                    mlir::OperationState state(loc,NativeW8TileOp::getOperationName());
+                    const auto attr=[&](llvm::StringRef key,int64_t value) {
+                        state.addAttribute(key,r.getI64IntegerAttr(value));
+                    };
+                    attr("cycle",load+t*period);attr("load_offset",0);attr("compute_offset",compute-load);
+                    attr("unit_id",side);attr("tokens",32);attr("weight_stream",18);
+                    attr("activation_stream",activationBase);attr("result_stream",StreamId::West(resultBase).packed());
+                    attr("accumulator_row",0);
+                    state.addAttribute("weight_format",r.getStringAttr("raw_bf16"));
+                    state.addAttribute("parameter_streams",r.getDenseI32ArrayAttr({19,20,21,22,23}));
+                    state.addAttribute("buffer",r.getBoolAttr(t%2));
+                    state.addAttribute("bf16_output",r.getBoolAttr(nativeNarrow && t+1==jobs));
+                    state.addAttribute("backend",r.getStringAttr(tiles==1?"direct_out":
+                        t==0?"store":t+1==tiles?"acc_out":"acc_store"));
+                    r.create(state);
+                }
+            } else {
             attention_detail::MxmDomain3D iw;
             iw.repeat_count=32;iw.repeat_weight_column_stride=1;
             iw.wave_count=tiles;iw.wave_interval=period;iw.weight_buffer_mode="toggle_dim1";
@@ -257,14 +320,23 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             cm.terminal_accumulator_clear=true;cm.terminal_accumulator_output_format="fp32";
             attention_detail::emitMxm3D(r,loc,compute,side,"compute",0,0,4,epilogue?side*16:24,0,1,
                 "sram",false,"block",0,"bf16","direct16","",cm);
+            }
             for(int byte=0;byte<4;++byte) {
                 if(epilogue)mem(prior,byte,side,arrival-1-id(prior,byte)/4,"read",
                     partition(prior)?0:(inputEastFirst?side:1-side)*32,32+side*16+4+byte);
-                if(cast && byte>=2)continue;
+                if((cast || nativeNarrow) && byte>=2)continue;
                 const auto wr=epilogue?2+int(bool(cast))+id(out,byte)/4:
                     *target.transport_latency(target::StreamEndpoint::VxmBridgeResult,target::StreamEndpoint::Mem,target::StreamDirection::East,id(out,byte));
-                mem(out,byte,1-side,arrival+wr,"write",partition(out)?0:(1-side)*32,epilogue?side*8+byte:24+byte);
-                cursor=std::max(cursor,arrival+wr+64);
+                if(blocks==1)
+                    mem(out,byte,1-side,arrival+wr,"write",partition(out)?0:(1-side)*32,epilogue?side*8+byte:resultBase+byte);
+                else
+                    direct_domain_detail::emitMem3D(r,loc,target,arrival+wr,
+                        (1-side)*target.memory().slices_per_hemisphere+id(out,byte),"write",
+                        field(out,"base_row")+(partition(out)?0:(1-side)*32),resultBase+byte,
+                        32,1,1,blocks,period,partition(out)?32:64,1,1,0,-1,field(out,"bank"));
+                // One complete output tile followed by the last superlane.
+                const int64_t drain=direct?32+target.throughput().tile_rows:64;
+                cursor=std::max(cursor,arrival+wr+(blocks-1)*period+drain);
             }
         }
         if(epilogue) {
@@ -405,10 +477,10 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             product(lhs,rhs,out,pair,block,true,true,true,{},"head_matmul.TB");
         }
     }
-    timeline(inverse?"unit_lower_inverse.mxm":"head_matmul.mxm",32,cursor);
+    timeline(inverse?"unit_lower_inverse.mxm":"head_matmul.mxm",timelineStart,cursor);
     mlir::OperationState binding(loc,BindingOp::getOperationName());binding.addTypes(tail.getResult().getType());
     binding.addAttributes({r.getNamedAttr("index",r.getI64IntegerAttr(0)),r.getNamedAttr("access",r.getStringAttr("output")),
-        r.getNamedAttr("role",r.getStringAttr("result")),r.getNamedAttr("bytes",r.getI64IntegerAttr(tail.getResult().getType().getNumElements()*(cast?2:4))),r.getNamedAttr("placement",out)});
+        r.getNamedAttr("role",r.getStringAttr("result")),r.getNamedAttr("bytes",r.getI64IntegerAttr(tail.getResult().getType().getNumElements()*(cast || nativeNarrow?2:4))),r.getNamedAttr("placement",out)});
     r.replaceOp(tail,llvm::cast<BindingOp>(r.create(binding)).getValue());
     if(cast)r.eraseOp(epilogue);
     if(epilogue)r.eraseOp(op);

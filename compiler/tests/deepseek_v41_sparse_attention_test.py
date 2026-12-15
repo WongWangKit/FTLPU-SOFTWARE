@@ -5,6 +5,7 @@ case changes scores without recompiling, checking data-dependent DDR addresses.
 """
 import argparse,csv,hashlib,json,os,re,sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from shutil import copyfile
@@ -68,24 +69,59 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('build-dir','target-config','output-dir'):p.add_argument('--'+n,type=Path,required=True)
     for n in ('qkv-run','global-kv','indexer','reference'):p.add_argument('--'+n,type=Path)
-    p.add_argument('--fixture',choices=('real','pruning','pruning-one','pruning-k512','producer-handoff','decoder-reuse','layer-reuse','csa-owner'),default='real')
+    p.add_argument('--fixture',choices=('real','pruning','pruning-one','pruning-k512','producer-handoff','decoder-reuse','layer-reuse','csa-owner','l20-long-cache','scoring-dma-smoke'),default='real')
+    p.add_argument('--source-results',type=Path,help='Passed L20 producer results for the long-cache decode probe')
+    p.add_argument('--projected-inputs',type=Path,help='Position-aligned L20 device query and cache fixture')
+    p.add_argument('--indexed-runner',type=Path,help='Override the indexed CModel runner from --build-dir')
+    p.add_argument('--cache-rows',type=int,default=513)
     p.add_argument('--consumer-weights',type=Path,help='Main attention weights of a reuse layer')
     p.add_argument('--link-global-producer',action='store_true',help='Produce and consume global KV in one CModel DDR session')
     p.add_argument('--last-query',action='store_true',help='Check the final reuse query against the entire prefix')
+    p.add_argument('--shared-prefill',action='store_true',
+                   help='Run the complete cold all-visible query sequence in one raw-macro session')
     p.add_argument('--variant',type=int,choices=(0,1),default=0)
     p.add_argument('--reuse-compiled',action='store_true')
+    p.add_argument('--validate-artifacts',action='store_true',
+        help='Independently check existing L20 long-cache runtime artifacts without executing again')
     p.add_argument('--prepare-only',action='store_true')
     p.add_argument('--index-readback-control',action='store_true',
                    help='A/B control: explicitly publish and read the selected indices even when all visible rows fit')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
-    exe=lambda group,name:a.build_dir.resolve()/group/(name+('.exe' if os.name=='nt' else ''))
+    exe=lambda group,name:(a.indexed_runner.resolve() if name=='indexed_attention_file_runner' and a.indexed_runner
+                           else a.build_dir.resolve()/group/(name+('.exe' if os.name=='nt' else '')))
     sha=lambda path:hashlib.sha256(path.read_bytes()).hexdigest()
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')};env.update(FTLPU_SESSION_PROGRESS='1',FTLPU_GRAPH_PROGRESS='1')
     handoff=a.fixture=='producer-handoff'
     reuse=a.fixture in ('decoder-reuse','layer-reuse','csa-owner')
     if (a.last_query or a.link_global_producer) and not reuse:p.error('A checkpoint owner or reuse fixture is required')
+    if a.shared_prefill and (not reuse or a.last_query or a.link_global_producer or a.prepare_only or a.reuse_compiled or a.index_readback_control):
+        p.error('--shared-prefill requires the full cold owner/reuse fixture and its device outputs')
     produce_global=handoff or a.link_global_producer
-    if reuse:
+    long_cache=a.fixture=='l20-long-cache'
+    score_smoke=a.fixture=='scoring-dma-smoke'
+    scored=long_cache or score_smoke
+    replay=bool(a.projected_inputs) or score_smoke
+    if a.projected_inputs and not long_cache:
+        p.error('--projected-inputs requires --fixture l20-long-cache')
+    if a.validate_artifacts and not (long_cache and a.reuse_compiled and a.projected_inputs):
+        p.error('--validate-artifacts requires a position-aligned long-cache fixture and --reuse-compiled')
+    if long_cache:
+        if not a.source_results or a.index_readback_control or a.prepare_only:
+            p.error('Long-cache probe requires --source-results and the device indexed DMA path')
+        from deepseek_v41_long_decode_fixture import prepare
+        q,window,global_kv,sinks,scores,indexer_inputs,history=prepare(a.source_results.resolve(),a.cache_rows,a.variant,a.projected_inputs)
+        position=a.cache_rows-1;window_size=history['window'];keep=history['keep'];ratio=history['ratio']
+        source_scope='L20 B1 projected-input cache probe, on-device Indexer scoring to sparse attention output'
+    elif score_smoke:
+        from deepseek_v41_indexer_test import score_reference
+        rng=np.random.default_rng(411201)
+        def sample(shape):return bf16(rng.normal(0,.2,shape).astype('f4'))
+        indexer_inputs=(sample((1,2,32)),sample((3,32)),sample((1,2)))
+        scores=score_reference(*indexer_inputs)
+        q,window,global_kv=sample((1,2,512)),sample((1,512)),sample((3,512))
+        sinks=np.zeros(2,'f4');position=2;window_size=1;keep=2;ratio=1
+        source_scope='Small synthetic B1 indexed DMA and separate score readback regression'
+    elif reuse:
         from import_deepseek_v41_layer0_qkv import pinned_config,REVISION
         config=json.loads(pinned_config())['text_config']
         meta=json.loads((a.consumer_weights/'provenance.json').read_text())
@@ -166,11 +202,105 @@ def main():
         scores=rng.normal(size=(tokens,candidates)).astype('f4')*(1 if a.variant==0 else -1)
         source_scope=f'synthetic dynamic-pruning core: T{tokens}, C{candidates} > K{keep}, D512, window{window_size}'
     t,h,d=q.shape;c=len(global_kv);w=len(window);slots=min(c,keep)
+    cfg=a.target_config.resolve()
+    def compile_model(m,outputs):
+        m.write(outputs);kernel=m.folder/'kernel.mlir'
+        kernel.write_text(kernel.read_text().replace('module attributes {','module attributes {ftlpu.native_output_pieces=true,',1))
+        run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',cfg,'--icu-compression','raw-macro','--output',m.folder/'program.ftlpu'],m.folder/'compile.log',env)
+        plan=json.loads((m.folder/'graph_plan.json').read_text())
+        assert all(name not in json.dumps(plan) for name in ('distributed16','distributed_16'))
+    if a.shared_prefill:
+        if (position != 0 or t <= 1 or w != t or c != t // ratio or c > keep
+                or any(r.get('batch', 1) != 1 for r in (gs, iq, qp))):
+            p.error('--shared-prefill requires a cold sequence with every visible global row selected')
+        from deepseek_v41_qkv_norm_test import trace_times
+        local=window_indices(t,0,window_size)
+        row = np.arange(c)
+        visible = np.arange(1,t+1)[:,None] // ratio
+        linked_indices = np.where(row < visible, w + row, -1).astype('f4')
+        np.testing.assert_array_equal(linked_indices, published)
+        indices=np.concatenate((local,published.astype('i8')),axis=1)
+        kv=np.concatenate((window,global_kv))
+        oracle=sparse_reference(q,kv,indices,sinks)
+        q_ref=np.load(a.qkv_run/'q.expected.npy').reshape(t,h,d)
+        kv_ref=np.concatenate((np.load(a.qkv_run/'window_kv.expected.npy').reshape(w,d),
+                               np.load(a.global_kv/'global_kv.expected.npy').reshape(c,d)))
+        cumulative=sparse_reference(q_ref,kv_ref,indices,sinks)
+        m=Model(out,False)
+        m.input('query',q.reshape(1,t,h,d))
+        m.input('cache',kv.reshape(1,w+c,1,d))
+        attrs=(f'scale={d**-.5:.9e}:f32,causal=true,query_position=0:i64,sliding_window={window_size}:i64,'
+               f'global_prefix_stride={ratio}:i64,attention_sinks=array<f32:'+','.join(f'{s:.9e}' for s in sinks)+'>')
+        m.op('attention','dense_attention',['query','cache','cache'],(1,t,h,d),attrs)
+        m.reshape('context','attention',(t*h,d))
+        record=dict(scope=source_scope,raw_macro=True,fixture=a.fixture,layer=layer,batch=1,tokens=t,heads=h,width=d,position=position,
+            global_kv_owner=owner,index_owner=index_owner,global_rows=c,topk=keep,
+            logical_kv_rows=w+c,visible_query_key_pairs=int(np.count_nonzero(indices>=0)),revision=REVISION,
+            selection_mode='static_causal_ranges',program_kind='shared_prefill',limits=dict(relative_l2=.01,cosine=.9999),
+            command=[sys.executable,*sys.argv],target_sha256=sha(cfg),
+            device_fixture_sha256={str(p):sha(p) for p in (a.qkv_run/'actual.q.npy',a.qkv_run/window_file,
+                a.global_kv/global_file,a.indexer/'actual.indices.npy',path)})
+        (out/'summary.json').write_text(json.dumps(dict(record,status='compiling'),indent=2))
+        (out/'target_config.json').write_bytes(cfg.read_bytes())
+        compile_model(m,['context'])
+        (out/'requests.txt').write_text(f'{t} {d} {w} {c} {position} {window_size} {ratio} {keep}\n')
+        bf16_bits(window).tofile(out/'window_kv.bin')
+        bf16_bits(global_kv).tofile(out/'global_kv.bin')
+        linker=exe('compiler','ftlpu_link_attention_ingress')
+        runner=exe('runtime','indexed_attention_file_runner')
+        run([linker,'--shared-prefill',out/'requests.txt',str(1<<40),out/'kv_ingress.plan',out/'program.ftlpu'],
+            out/'link_ingress.log',env)
+        (out/'summary.json').write_text(json.dumps(dict(record,status='executing'),indent=2))
+        run([runner,out,'--shared-prefill'],out/'execution.log',env)
+        binary=out/'invocation_programs/invocation0.ftlpu'
+        run([exe('runtime','ftlpu_icu_program_export'),binary,out/'runtime_icu_programs',
+            '--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
+        actual=read_bf16(out/'actual.0.bin',(t,h,d))
+        record['metrics']={'context':metric(actual,oracle)}
+        record['timing']=trace_times(out/'runtime.pipeline.csv')
+        record['runtime']=json.loads((out/'execution.json').read_text())
+        record['signatures']={str(p.name):sha(p) for p in (runner,linker,exe('compiler','ftlpu-compile'),binary)}
+        with (out/'runtime.pipeline.csv').open(newline='') as stream:
+            invocations=sum(int(r['inner_count'])*int(r['outer_count'])-int(r['skip_first'])
+                for r in csv.DictReader(stream) if r['resource']=='Session.Invocation')
+        assert invocations==1 and record['runtime']['host_operations']==0
+        assert record['runtime']['table_input_rows']==w+c and record['runtime']['table_input_physical_bytes']==2*(w+c)*d
+        assert record['runtime']['table_address_plan_us']==0 and record['runtime']['index_readback_cycles']==0
+        with (out/'selected_addresses.csv').open(newline='') as stream:
+            observed=[(int(r['row']),int(r['ddr_address'])) for r in csv.DictReader(stream)]
+        assert observed==[(i,(1<<40)+2*i*d) for i in range(w+c)]
+        record['address_check']=dict(passed=True,requested_rows=len(observed),from_actual_device_indices=False)
+        record['published_index_check']='Shared causal views match the independently published indexer rows for every query.'
+        record['invocations']=invocations
+        record['per_query']=[metric(actual[i],oracle[i]) for i in range(t)]
+        record['metrics']['qkv_global_kv_and_core_accumulated']=metric(actual,cumulative)
+        fp4=sparse_reference(q,np.concatenate((window,official_global_fp4_qdq(global_kv))),indices,sinks)
+        record['global_fp4_difference']=dict(scope='Only Global KV changes from BF16 to group16 FP4 QDQ.',context=metric(oracle,fp4))
+        record['status']='passed' if all(v['finite'] and v['relative_l2']<.01 and v['cosine']>.9999
+            for v in [*record['metrics'].values(),*record['per_query']]) else 'failed'
+        np.save(out/'actual.context.npy',actual)
+        np.save(out/'linked.indices.npy',linked_indices)
+        np.save(out/'context.expected.npy',oracle)
+        (out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')
+        assert record['status']=='passed',record['metrics']
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
+        from lpu32_trace_utilization import measure_model_compute
+        macs=h*d*record['visible_query_key_pairs']
+        usage=measure_model_compute(out,record['timing']['cold_cycles_through_compute'],1,1024,{'QK':macs,'PV':macs})
+        (out/'fu_utilization.json').write_text(json.dumps(usage,indent=2)+'\n')
+        return
     lengths=[min(window_size,position+i+1)+min(keep,c,(position+i+1)//ratio) for i in range(t)]
-    (out/'requests.txt').write_text(f'{t} {d} {w} {c} {position} {window_size} {ratio} {keep}\n')
-    scores.tofile(out/'scores.bin');bf16_bits(window).tofile(out/'window_kv.bin')
-    if not produce_global:bf16_bits(global_kv).tofile(out/'global_kv.bin')
-    for i in range(t):bf16_bits(q[i]).tofile(out/f'query{i}.bin')
+    request=f'{t} {d} {w} {c} {position} {window_size} {ratio} {keep}\n'
+    fixture_files={'scores.bin':scores,'window_kv.bin':bf16_bits(window)}
+    if not produce_global:fixture_files['global_kv.bin']=bf16_bits(global_kv)
+    for i in range(t):fixture_files[f'query{i}.bin']=bf16_bits(q[i])
+    if a.validate_artifacts:
+        assert (out/'requests.txt').read_text()==request
+        for name,value in fixture_files.items():
+            assert (out/name).read_bytes()==value.tobytes(),name
+    else:
+        (out/'requests.txt').write_text(request)
+        for name,value in fixture_files.items():value.tofile(out/name)
     record=dict(status='preparing',scope=source_scope,fixture=a.fixture,variant=a.variant,
         tokens=t,heads=h,width=d,global_rows=c,topk=keep,position=position,raw_macro=True,
         precision='BF16 Q/Window/Global KV and output; FP32 accumulation; existing shared attention BF16 score/probability boundaries',
@@ -182,6 +312,10 @@ def main():
     if handoff:
         record['limitations']=['Q, Window KV and scores are prior device outputs. Global KV is produced and stored in this run.',
                                'Final query only, two heads, test K6; input/output projections and MoE are outside this test.']
+    if long_cache:
+        record.update(layer=history['layer'],revision=history['revision'],history=history,
+            limitations=[history['cache_fixture'],'Cache fixture initialization is outside the measured interval.',
+                'Starts at projected Indexer/main Q and physical caches; excludes previous layers, cache append and output projections.'])
     if a.fixture=='real' or handoff:
         record.update(layer=producer)
     if reuse:
@@ -192,13 +326,6 @@ def main():
     if (a.fixture=='real' or handoff) and qkv_ready:
         record['device_fixture_sha256']={str(path):sha(path) for path in (
             a.qkv_run/'actual.q.npy',a.qkv_run/'actual.window_kv.npy',a.global_kv/'actual.global_kv.npy',a.indexer/'actual.scores.npy')}
-    cfg=a.target_config.resolve()
-    def compile_model(m,outputs):
-        m.write(outputs);kernel=m.folder/'kernel.mlir'
-        kernel.write_text(kernel.read_text().replace('module attributes {','module attributes {ftlpu.native_output_pieces=true,',1))
-        run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',cfg,'--icu-compression','raw-macro','--output',m.folder/'program.ftlpu'],m.folder/'compile.log',env)
-        plan=json.loads((m.folder/'graph_plan.json').read_text())
-        assert all(name not in json.dumps(plan) for name in ('distributed16','distributed_16'))
     try:
         if not a.reuse_compiled:
             for length in sorted(set(lengths)):
@@ -209,8 +336,9 @@ def main():
                 compile_model(m,['context_rows']);print('compiled selected length',length,flush=True)
         consumer_paths=[out/f'core{n}'/'program.ftlpu' for n in lengths]
         link=out/'kv_ingress.plan'
-        run([exe('compiler','ftlpu_link_attention_ingress'),out/'requests.txt',str(1<<40),link,*consumer_paths],
-            out/'link_ingress.log',env)
+        if not a.validate_artifacts:
+            run([exe('compiler','ftlpu_link_attention_ingress'),out/'requests.txt',str(1<<40),link,*consumer_paths],
+                out/'link_ingress.log',env)
         with link.open() as plan:
             version,mode,_,index_base=plan.readline().split()
             assert version=='causal_kv_v2'
@@ -218,7 +346,11 @@ def main():
         indirect=not all_visible and not a.index_readback_control
         fixed=all_visible and not a.index_readback_control
         if not a.reuse_compiled and not fixed:
-            folder=out/'topk';folder.mkdir(exist_ok=True);m=Model(folder,False);m.input('scores',scores,'f32')
+            folder=out/'topk';folder.mkdir(exist_ok=True);m=Model(folder,False)
+            if scored:
+                operands=[m.input(name,value) for name,value in zip(('index_q','index_k','head_weights'),indexer_inputs)]
+                m.op('scores','indexer_scores',operands,(t,c),generic=True)
+            else:m.input('scores',scores,'f32')
             if indirect:
                 exported=m.op('index_bytes','position_topk',['scores'],(((t+7)//8)*slots,32),
                     f'k={keep}:i64,query_position={position}:i64,compress_ratio={ratio}:i64,offset=0:i64,ftlpu.dma_index_bytes',
@@ -230,13 +362,14 @@ def main():
                 if all_visible:
                     exported=m.op('publish_indices','vector_alu',[exported,exported],(slots,t),
                         'kind="multiply",use_immediate=true,immediate=1.0:f32,reduce=false',dtype='f32',generic=True)
-            compile_model(m,[exported])
+            compile_model(m,[exported,'scores'] if replay else [exported])
         used=set(consumer_paths)
         if not fixed:used.add(out/'topk/program.ftlpu')
         index_pages=[]
         if indirect:
-            run([exe('compiler','ftlpu_link_attention_ingress'),'--index-store',out/'topk/program.ftlpu',
-                 index_base,out/'index_store.list'],out/'link_store.log',env)
+            if not a.validate_artifacts:
+                run([exe('compiler','ftlpu_link_attention_ingress'),'--index-store',out/'topk/program.ftlpu',
+                     index_base,out/'index_store.list'],out/'link_store.log',env)
             index_pages=(out/'index_store.list').read_text().splitlines()
             assert index_pages
             used.update(out/name for name in index_pages)
@@ -267,25 +400,47 @@ def main():
             (out/'compiled_manifest.json').write_text(json.dumps(dict(target=sha(cfg),programs=programs,tokens=t,heads=h,width=d,position=position,global_rows=c,keep=keep,window=window_size,sinks=sinks.tolist(),scores_sha256=sha(out/'scores.bin')),indent=2)+'\n')
         manifest=json.loads((out/'compiled_manifest.json').read_text())
         assert manifest['target']==sha(cfg) and manifest['sinks']==sinks.tolist()
+        if scored:
+            for name,value in zip(('index_q','index_k','head_weights'),indexer_inputs):
+                if (out/'topk'/(name+'.bin')).read_bytes()!=bf16_bits(value).astype('<u2').tobytes():
+                    raise ValueError('Index scoring inputs changed; recompile to repack '+name)
         if not fixed:
             assert manifest['scores_sha256']==sha(out/'scores.bin'),'Changed score fixtures must be repacked by the C++ compiler; verify identical instruction hashes across runs'
         assert [manifest[n] for n in ('tokens','heads','width','position','global_rows','keep','window')]==[t,h,d,position,c,keep,window_size]
         programs={str(p.relative_to(out)):sha(p) for p in sorted(used)}
         assert all(manifest['programs'][name]==digest for name,digest in programs.items())
-        manifest.update(programs=programs,ingress_plan_sha256=sha(link))
-        (out/'compiled_manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+        if a.validate_artifacts:
+            assert manifest['ingress_plan_sha256']==sha(link)
+        else:
+            manifest.update(programs=programs,ingress_plan_sha256=sha(link))
+            (out/'compiled_manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
         if fixed:
             record['boundary']='compile-time causal window/global row ranges -> linked C2C DDR ingress -> LPU attention'
         if indirect:record['boundary']='device TopK -> synchronized u32 DDR store -> indexed C2C BF16 half tables -> LPU attention'
+        if long_cache:
+            record['boundary']='Device Indexer scores -> position TopK -> u32 DDR store -> indexed C2C BF16 halves -> shared attention'
         record['selection_mode']='static_causal_ranges' if fixed else 'device_indexed_dma' if indirect else 'device_topk'
         last_invocation=(t-1 if fixed else t+len(index_pages))+int(produce_global)
         record['programs']=manifest['programs'];record['target_sha256']=sha(cfg)
         record['runner_sha256']=sha(exe('runtime','indexed_attention_file_runner'))
         if a.prepare_only:record['status']='compiled_only';return
-        record['status']='executing';(out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')
+        record_path=out/('validated_artifacts.json' if a.validate_artifacts else 'summary.json')
+        record['status']='validating' if a.validate_artifacts else 'executing'
+        record_path.write_text(json.dumps(record,indent=2)+'\n')
         control_args=['--index-readback-control'] if a.index_readback_control else []
         if produce_global:control_args=['--global-producer',producer]
-        run([exe('runtime','indexed_attention_file_runner'),out,*control_args],out/'execution.log',env)
+        runner=exe('runtime','indexed_attention_file_runner')
+        if a.validate_artifacts:
+            record['validation_only']=True
+        elif replay:
+            # Replay the same linked index program for diagnostics in an
+            # independent CModel. Its C2C readback cannot change the timed run.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                audit_run=pool.submit(run,[runner,out,'--capture-index-scores'],out/'score_diagnostic.log',env)
+                run([runner,out,*control_args],out/'execution.log',env)
+                audit_run.result()
+        else:
+            run([runner,out,*control_args],out/'execution.log',env)
         addresses=list(csv.DictReader((out/'selected_addresses.csv').open()))
         if indirect:
             indices=executed_indices(out/'runtime.pipeline.csv',t,slots,d,w,c,keep,position,ratio,int(index_base))
@@ -299,12 +454,39 @@ def main():
         else:
             indices=np.fromfile(out/'actual.indices.bin','<f4').reshape(t,slots)
         record['selection']=check_topk(indices,scores,keep,position,ratio,w)
+        if scored:
+            ranked=np.lexsort((np.arange(c),-scores[0]))
+            cutoff=scores[0,ranked[keep-1]]
+            device_selected=indices[0].astype('i8')-w
+            expected=np.sort(ranked[:keep])
+            record['selection'].update(checked_against='independent BF16 Indexer reference, including deterministic position tie-break',
+                threshold=float(cutoff),strictly_above=int((scores[0]>cutoff).sum()),
+                tied_at_threshold=int((scores[0]==cutoff).sum()),min_selected_score=float(scores[0,device_selected].min()),
+                evicted=np.setdiff1d(np.arange(c),device_selected).tolist())
+            np.testing.assert_array_equal(device_selected,expected)
+            if replay:
+                audit=out/'score_diagnostic'
+                run([exe('runtime','ftlpu_icu_program_export'),audit/'actual.runtime.ftlpu',audit/'runtime_icu_programs',
+                    '--pre-execution-dir',audit/'actual.pre_execution','--compute-imem-segments'],audit/'export.log',env)
+                assert sha(audit/'actual.runtime.ftlpu')==sha(out/'invocation_programs/invocation0.ftlpu')
+                device_scores=read_bf16(audit/'actual.scores.bin',(t,c))
+                np.save(out/'actual.scores.npy',device_scores)
+                np.save(out/'scores.expected.npy',scores)
+                score_metrics=metric(device_scores,scores)
+                assert score_metrics['finite'] and score_metrics['relative_l2']<.01 and score_metrics['cosine']>.9999,score_metrics
+                device_rank=np.lexsort((np.arange(c),-device_scores[0]))
+                np.testing.assert_array_equal(device_selected,np.sort(device_rank[:keep]))
+                record['selection'].update(diagnostic_score_metrics=score_metrics,device_score_cutoff=float(device_scores[0,device_rank[keep-1]]),
+                    different_score_elements=int(np.count_nonzero(device_scores!=scores)),scores_checked=c)
+                record['selection']['score_diagnostic_replay']=dict(
+                    program_sha256=sha(audit/'actual.runtime.ftlpu'),
+                    separate_from_timed_execution=True,**json.loads((audit/'execution.json').read_text()))
         if reuse:
             np.testing.assert_array_equal(indices,published)
             record['published_index_check']='Device-issued fixed ranges equal the independently published owner indices for every token (C<=K).'
         local=window_indices(t,position,window_size)
         # Independent oracle: the input is a physical ring for single-step handoffs.
-        if reuse and incremental:
+        if scored or (reuse and incremental):
             local=np.where(local>=0,local%w,-1)
         combined=np.concatenate((local,indices.astype('i8')),axis=1)
         kv=np.concatenate((window,global_kv));gold=sparse_reference(q,kv,combined,sinks)
@@ -312,6 +494,12 @@ def main():
         actual=np.stack([read_bf16(out/f'actual.context{i}.bin',(h,d)) for i in range(t)])
         np.save(out/'actual.context.npy',actual);np.save(out/('linked.indices.npy' if fixed else 'dma.indices.npy' if indirect else 'actual.indices.npy'),indices);np.save(out/'context.expected.npy',gold)
         record['metrics']=dict(context=metric(actual,gold),block64_reference=metric(actual,blocked))
+        if a.projected_inputs:
+            from deepseek_v41_long_decode_reference import periodic_reference,check_periodic_reference
+            reference=periodic_reference(a.projected_inputs,a.source_results)
+            record['checkpoint_reference']=check_periodic_reference(reference,query=q,window_ring=window,global_kv=global_kv,
+                index_q=indexer_inputs[0],index_k=indexer_inputs[1],index_w=indexer_inputs[2],scores=device_scores,
+                indices=indices,context=actual,scores_source='C2C readback in identical raw-macro Indexer diagnostic replay')
         if a.fixture=='real':
             cumulative=metric(actual,np.load(a.reference/'context_fp64_reference.npy'))
             assert cumulative['finite'] and cumulative['relative_l2']<.01 and cumulative['cosine']>.9999,cumulative
@@ -331,9 +519,13 @@ def main():
             cumulative=metric(actual,sparse_reference(query_gold,kv_gold,full_ids,sinks))
             record['metrics']['qkv_global_kv_and_core_accumulated']=cumulative
             assert cumulative['finite'] and cumulative['relative_l2']<.01 and cumulative['cosine']>.9999,cumulative
-        if a.fixture=='real' or handoff or reuse:
+        if a.fixture=='real' or handoff or reuse or long_cache:
             fp4=sparse_reference(q,np.concatenate((window,official_global_fp4_qdq(global_kv))),combined,sinks)
             record['global_fp4_difference']=dict(scope='same device Q/Window KV and selected indices; only Global KV group16 FP4 QDQ differs; not a model quality metric',context=metric(gold,fp4))
+        if long_cache:
+            from deepseek_v41_long_decode_fixture import index_fp4_comparison
+            record['index_fp4_difference']=index_fp4_comparison(device_scores if a.projected_inputs else scores,
+                indexer_inputs,device_selected,q,window,global_kv,local,sinks,keep)
         per_query=[metric(actual[i],gold[i]) for i in range(t)]
         record['per_query']=per_query
         for m in [record['metrics']['context'],*per_query]:assert m['finite'] and m['relative_l2']<.01 and m['cosine']>.9999,m
@@ -388,9 +580,13 @@ def main():
         if produce_global:
             record['executed_global_stores']=export_global_stores(out,exe('runtime','ftlpu_icu_program_export'),
                 out/'invocation_programs'/f'invocation{last_invocation}.ftlpu',env)
+        if long_cache:
+            from deepseek_v41_long_decode_timing import characterize_execution
+            record['long_decode_timing']=characterize_execution(out)
         record['status']='passed'
     except Exception as e:record.update(status='failed',error=str(e));raise
     finally:
-        (out/'summary.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps({k:record[k] for k in ('status','metrics','timing','error') if k in record},indent=2),flush=True)
+        record_path=out/('validated_artifacts.json' if a.validate_artifacts else 'summary.json')
+        record_path.write_text(json.dumps(record,indent=2)+'\n');print(json.dumps({k:record[k] for k in ('status','metrics','timing','error') if k in record},indent=2),flush=True)
 
 if __name__=='__main__':main()

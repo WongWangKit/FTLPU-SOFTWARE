@@ -22,9 +22,12 @@ void requireKernelInput(Function f) {
         throw std::runtime_error("expected Kernel IR before memory planning");
     auto requireSymbolicField=[](mlir::NamedAttribute field, llvm::StringRef owner) {
         auto key=field.getName().getValue();
+        if (key=="acc_reduction")
+            throw std::runtime_error("MXM accumulator ownership is assigned by Kernel -> Plan");
         if (key=="ftlpu.delta_rule_geometry")
             throw std::runtime_error("generated GDN geometry on Kernel input: "+owner.str());
-        if (key=="ftlpu.fp8_scale_parameter" || key=="ftlpu.fp8_scale_first_row" || key=="planned_page_columns")
+        if (key=="ftlpu.fp8_scale_parameter" || key=="ftlpu.fp8_scale_first_row" ||
+            key=="planned_page_columns" || key=="planned_page_widths")
             throw std::runtime_error("generated FP8 page metadata on Kernel input: "+owner.str()+" "+key.str());
         if (key=="physical_ports" || key=="memory_plan" || key.ends_with("_allocations") ||
             key.ends_with("_placement") || plan::containsPhysicalPlacement(field))
@@ -52,6 +55,7 @@ bool usesLocalPlan(Function f) {
     for (auto m:f.getOps<mlir::ModuleOp>())
         if (auto kind=m->getAttrOfType<mlir::StringAttr>("ftlpu.plan.entry"))
             return kind.getValue()=="native";
+    if (!f.getOps<kernel::IndexerScoreOp>().empty() || !f.getOps<kernel::Top512IndicesOp>().empty()) return true;
     if (!f->hasAttr("ftlpu.logical_inputs")) return !plan::canPlanUnboundProjection(f);
     return f.getBody().hasOneBlock() && f.front().getOperations().size()==2 &&
         llvm::isa<kernel::MoeOp,kernel::PackedFp4ProjectionOp>(f.front().front());
@@ -109,7 +113,7 @@ void normalizePlanningKernel(Function f) {
 struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(KernelToPlan)
     KernelToPlan() = default;
-    KernelToPlan(std::string file,bool strict) : output(std::move(file)),requireResolved(strict) {}
+    KernelToPlan(std::string file) : output(std::move(file)) {}
     llvm::StringRef getArgument() const final { return "ftlpu-kernel-to-plan"; }
     llvm::StringRef getDescription() const final { return "Select symbolic handoffs before MEM allocation"; }
     void runOnOperation() final {
@@ -127,7 +131,7 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
                 if (mlir::failed(prepare_native_kernel(normalized))) { signalPassFailure(); return; }
                 auto plan=plan::planNativeFunction(normalized);
                 if (mlir::failed(plan::verifySymbolicPlan(*plan)) ||
-                    (requireResolved && mlir::failed(plan::verifyResolvedHandoffs(*plan)))) { signalPassFailure(); return; }
+                    mlir::failed(plan::verifyResolvedHandoffs(*plan))) { signalPassFailure(); return; }
                 if (output.empty()) {
                     auto *terminator=f.front().getTerminator();
                     f.front().getOperations().insert(terminator->getIterator(),plan.release().getOperation());
@@ -148,7 +152,7 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
             else if (f->hasAttr("ftlpu.artifact_directory")) path=artifactDirectory(f)/"plan.mlir";
             mlir::OwningOpRef<mlir::ModuleOp> clone=parent.clone();
             normalizePlanningKernel(*clone->getOps<Function>().begin());
-            auto plan=plan_connected_kernel(*clone,path,requireResolved);
+            auto plan=plan_connected_kernel(*clone,path);
             if (output.empty()) {
                 auto *end=f.front().getTerminator();
                 f.front().getOperations().insert(end->getIterator(),plan.release().getOperation());
@@ -156,13 +160,12 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
         } catch (const std::exception &e) { f.emitError(e.what()); signalPassFailure(); }
     }
     std::string output;
-    bool requireResolved=false;
 };
 
 struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PlanToTensor)
     PlanToTensor() = default;
-    PlanToTensor(std::string file,int64_t bank,bool strict) : input(std::move(file)),weightBank(bank),requireResolved(strict) {}
+    PlanToTensor(std::string file,int64_t bank) : input(std::move(file)),weightBank(bank) {}
     llvm::StringRef getArgument() const final { return "ftlpu-plan-to-tensor"; }
     llvm::StringRef getDescription() const final { return "Bind symbolic handoffs to Tensor storage and lower the physical graph"; }
     void runOnOperation() final {
@@ -185,7 +188,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             }
             requireKernelInput(f);
             if (!saved || mlir::failed(plan::verifySymbolicPlan(*saved)) ||
-                (requireResolved && mlir::failed(plan::verifyResolvedHandoffs(*saved))))
+                mlir::failed(plan::verifyResolvedHandoffs(*saved)))
                 throw std::runtime_error("Tensor allocation requires the verified Plan from Kernel planning");
             if (local) {
                 normalizePlanningKernel(f);
@@ -206,7 +209,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             auto parent=f->getParentOfType<mlir::ModuleOp>();
             normalizePlanningKernel(f);
             mlir::OwningOpRef<mlir::ModuleOp> source=parent.clone();
-            auto physical=allocate_connected_plan(parent,*saved,directory,input.empty(),requireResolved);
+            auto physical=allocate_connected_plan(parent,*saved,directory,input.empty());
             auto accepted=physical->getOps<mlir::ModuleOp>();
             if (!llvm::hasSingleElement(accepted)) throw std::runtime_error("allocation lost its accepted Plan");
             auto selected=*accepted.begin();
@@ -231,7 +234,6 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
     }
     std::string input;
     int64_t weightBank=-1;
-    bool requireResolved=false;
 };
 
 struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSchedule,mlir::OperationPass<Function>> {
@@ -252,7 +254,8 @@ struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSche
                 else if (kind.getValue()=="plan" && !saved) saved=m;
                 else throw std::runtime_error("ambiguous bound Tensor replay input");
             }
-            if (!source || !saved || mlir::failed(plan::verifySymbolicPlan(saved)))
+            if (!source || !saved || mlir::failed(plan::verifySymbolicPlan(saved)) ||
+                mlir::failed(plan::verifyResolvedHandoffs(saved)))
                 throw std::runtime_error("bound Tensor requires its verified Plan and Kernel");
             auto parent=f->getParentOfType<mlir::ModuleOp>();
             auto physical=schedule_bound_tensor(f,source,saved,directory);
@@ -275,16 +278,10 @@ struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSche
 };
 } // namespace
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output) {
-    return create_kernel_to_plan_pass(std::move(output),false);
-}
-std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output,bool requireResolved) {
-    return std::make_unique<KernelToPlan>(std::move(output),requireResolved);
+    return std::make_unique<KernelToPlan>(std::move(output));
 }
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank) {
-    return create_plan_to_tensor_pass(std::move(input),weightBank,false);
-}
-std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank,bool requireResolved) {
-    return std::make_unique<PlanToTensor>(std::move(input),weightBank,requireResolved);
+    return std::make_unique<PlanToTensor>(std::move(input),weightBank);
 }
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass() {
     return std::make_unique<TensorToConnectedSchedule>();

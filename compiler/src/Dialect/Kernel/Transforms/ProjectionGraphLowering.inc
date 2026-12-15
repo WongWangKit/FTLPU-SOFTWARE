@@ -104,7 +104,7 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
 Tensor lowerProjection(const std::string &name, const Tensor &input,
                        const Tensor &weight, const Tensor &output,
                        mlir::DictionaryAttr attributes,
-                       bool quantizeActivation = false) {
+                       bool quantizeActivation = false, bool narrowFinalPageSum = false) {
   const I tile = target.throughput().mxm_rows;
   const I m = input.shape[0], k = input.shape[1], n = weight.shape[1];
   if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
@@ -160,11 +160,11 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           if (resident) padded=sliceRows(source,ref.index/tile,live);
         }
         if (!resident) {
-          auto features=transposeRectangle(p+".features",input,t,live,first,tail);
-          V order;
-          for (I r=0; r<live; ++r)
-            for (I c=0; c<tile; ++c) order.push_back(std::min(c,tail-1)*live+r);
-          padded=join(view(features,order,{live,tile}),p+".word",true);
+          auto rectangle=sliceColumns(sliceRows(input,t,live),first,tail);
+          auto features=planarGatherTranspose(p+".features",std::move(rectangle),live,false);
+          // The FIFO repeats its last valid capture row to fill the output
+          // word. Those lanes multiply zero weights in the padded K tile.
+          padded=planarGatherTranspose(p+".word",std::move(features),tile,true);
         }
         if (first) padded=concat({sliceColumns(sliceRows(input,t,live),0,first),padded},1);
         rows.push_back(padded);
@@ -179,7 +179,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I c=0; c<paddedK; ++c) order.push_back(row*k + std::min(c,k-1));
       x = view(input,order,{m,paddedK});
     }
-    return lowerProjection(name,x,w,output,attributes,quantizeActivation);
+    return lowerProjection(name,x,w,output,attributes,quantizeActivation,narrowFinalPageSum);
   }
   // Round the last M tile up with an address view. Scaling and accumulation
   // operate independently per row, so the extra lanes can be discarded.
@@ -247,11 +247,6 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     // A valid full-K page is the fallback when other live graph values
     // prevent the FP32 band partials from being allocated.
     if (useLongBands && columnsPerPage) usedLongProjectionBands=true;
-    strategySelections.push_back(J{{"node",name},{"selected","projection_k_pages"},
-                                   {"reduction_page_width",groupK}});
-    if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
-      strategySelections.push_back(J{{"node",source.str()},{"selected","projection_k_pages"},
-                                     {"reduction_page_width",groupK}});
     // Finish all reduction pages of a column band before opening the
     // next one. Only this band's full-precision partials need be live.
     // Across several row bursts, partial results from every burst remain
@@ -260,7 +255,20 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     const I resultGroups=std::max<I>(localUnits,target.memory().words_per_bank/m);
     // One simultaneous group per MXM keeps fewer partial columns alive
     // across K pages when the allocator reports pressure on paired results.
-    const I bandGroups=pageSumPlacement==PageSumPlacement::WaveColumnPairs
+    // A complete wave owns one output tile on each MXM. Pin that assignment
+    // across K pages only when each page fits a single activation burst.
+    const bool keepAcc=blockScales && useLongBands && m<=tile &&
+        m*groupKTiles<=target.memory().words_per_bank &&
+        throughput.tile_rows==ftlpu::hw::kTileRows && throughput.lanes_per_tile==ftlpu::hw::kLanesPerTile &&
+        tile==ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile;
+    auto recordPaging=[&](const std::string &projection) {
+      strategySelections.push_back(J{{"node",projection},{"selected","projection_k_pages"},
+          {"reduction_page_width",groupK},{"partial_sum_home",keepAcc?"mxm_accumulator":"mem"}});
+    };
+    recordPaging(name);
+    if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
+      recordPaging(source.str());
+    const I bandGroups=keepAcc || pageSumPlacement==PageSumPlacement::WaveColumnPairs
         ? localUnits : std::min(weightGroups,resultGroups);
     const I band=useLongBands ?
         (bandGroups/localUnits)*localUnits*columnsPerItem : n;
@@ -284,12 +292,20 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // An eight-stage VXM drains into the opposite MEM hemisphere. Pack
       // each W8 page (and its scales) in the incoming sum's physical order.
       // Select the first order so the final sum has the ordinary output ABI.
-      bool reversed=((k+groupK-1)/groupK-1)%2!=0;
+      bool reversed=!keepAcc && ((k+groupK-1)/groupK-1)%2!=0;
       Tensor sum;
       for (I first=0;first<k;first+=groupK) {
         const I count=std::min(groupK,k-first);
         const auto label=bandName+".kpage"+std::to_string(first);
         mlir::NamedAttrList pageAttrs(attributes);
+        if (keepAcc) {
+          mlir::Builder b(&context);
+          pageAttrs.set("acc_reduction",b.getDictionaryAttr({
+              b.getNamedAttr("chain",b.getStringAttr(bandName)),
+              b.getNamedAttr("first_k",b.getI64IntegerAttr(first)),
+              b.getNamedAttr("total_k",b.getI64IntegerAttr(k))}));
+          if (narrowFinalPageSum && first+count==k) bandOutput.dtype="bf16";
+        }
         if (bilateral && storedWidth-width>=tile) {
           pageAttrs.set("graph_band_live_columns",mlir::IntegerAttr::get(
               mlir::IntegerType::get(&context,64),width));
@@ -314,7 +330,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         }
         auto partial=lowerProjection(label,sliceColumns(input,first,count),
                                      pageWeight,bandOutput,pageAttrs.getDictionary(&context));
-        if (!first) {sum=partial; continue;}
+        if (keepAcc || !first) {sum=std::move(partial); continue;}
+        const std::string sumDtype=narrowFinalPageSum && first+count==k ? "bf16" : "f32";
         std::vector<Tensor> cols;
         if (paired) {
           std::vector<Tensor> rowBands;
@@ -337,7 +354,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
                                   pageSumPlacement==PageSumPlacement::WaveColumnPairs;
             const I chunk=splitPairs ? pair : paired;
             for (I c=0;c<paired;c+=chunk)
-              merge.outputs.push_back(this->output(nodes.size(),c/chunk,{rows,chunk},"f32"));
+              merge.outputs.push_back(this->output(nodes.size(),c/chunk,{rows,chunk},sumDtype));
             rowBands.push_back(merge.outputs.size()==1 ? merge.outputs.front() : concat(merge.outputs,1));
             nodes.push_back(std::move(merge));
             row+=rows;
@@ -348,7 +365,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I col=paired;col<width;col+=tile) {
           const I live=std::min(tile,width-col);
           cols.push_back(planarAlu(label+".sum"+std::to_string(col),sliceColumns(sum,col,live),
-                                sliceColumns(partial,col,live),"add"));
+                                sliceColumns(partial,col,live),"add",false,0.f,sumDtype));
           nodes.back().projectionPageSum=true;
         }
         sum=cols.size()==1?std::move(cols.front()):concat(cols,1);
@@ -368,7 +385,17 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       ? std::min(tile, target.memory().words_per_bank / (k/tile)) : fullCapacity;
   if (rowCapacity == 0) throw std::runtime_error("one projection input row exceeds activation bank capacity");
   const I rowTiles = (m + rowCapacity - 1) / rowCapacity;
-  const I pages = (n + columnsPerPage - 1) / columnsPerPage;
+  const auto explicitWidths=attributes.getAs<mlir::DenseI64ArrayAttr>("planned_page_widths");
+  V offsets{0};
+  if (explicitWidths) {
+    for (auto width:explicitWidths.asArrayRef()) {
+      if (!fp8 || width<=0 || width%columnsPerItem || width>columnsPerPage || width>n-offsets.back())
+        throw std::runtime_error("invalid explicit projection weight page");
+      offsets.push_back(offsets.back()+width);
+    }
+    if (offsets.back()!=n) throw std::runtime_error("projection pages do not cover the output channels");
+  }
+  const I pages = explicitWidths ? I(offsets.size())-1 : (n + columnsPerPage - 1) / columnsPerPage;
   const auto enabled = [&](llvm::StringRef key) {
     auto flag = policies.getAs<mlir::BoolAttr>(key);
     return flag && flag.getValue();
@@ -401,7 +428,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     for (I inner = 0; inner < (pageFirst ? rowTiles : pages); ++inner) {
       const I r = pageFirst ? inner : outer, page = pageFirst ? outer : inner;
       const I first = r * rowCapacity, rowCount = std::min(rowCapacity, m - first);
-      const I column = page * columnsPerPage;
+      const I column = explicitWidths ? offsets[page] : page * columnsPerPage;
       auto &x = rowInputs[r];
       if (page == 0) {
         x = sliceRows(resident, first, rowCount);
@@ -410,7 +437,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         families[r] = nodes.size();
       }
       if (pageFirst && r == 0) weightGroups[page] = nodes.size();
-      const I width = std::min(columnsPerPage,
+      const I width = explicitWidths ? offsets[page+1]-column : std::min(columnsPerPage,
           ((n - column + columnsPerItem - 1) / columnsPerItem) * columnsPerItem);
       auto w = sliceColumns(weight, column, width, true);
       const I headWidth = pairedHeadWidth(n);
@@ -439,12 +466,19 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         w = view(w, order, w.shape);
       }
       Tensor result = output; result.shape = {rowCount, width};
+      // A full-K page is already the last reduction. Honor the same Plan
+      // decision as a paged ACC chain, never narrowing an exposed FP32 sum.
+      if (narrowFinalPageSum && target.throughput().native_vxm_activations &&
+          blockScales && weight.dtype=="i8" && input.dtype=="bf16" &&
+          !quantizeActivation && output.dtype=="f32")
+        result.dtype="bf16";
       mlir::OpBuilder b(&context); auto loc = b.getUnknownLoc();
       mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
       auto fn = mlir::func::FuncOp::create(loc, "projection", b.getFunctionType(
           {type(&context, x), type(&context, w)}, {type(&context, result)}));
       module->push_back(fn); b.setInsertionPointToStart(fn.addEntryBlock());
       mlir::NamedAttrList config(attributes);
+      config.erase("planned_page_widths");
       if (attributes.get("ftlpu.fp8_scale_parameter"))
         config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
       config.set("m", b.getI64IntegerAttr(rowCount));
@@ -479,7 +513,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       b.create<mlir::func::ReturnOp>(loc, op->getResults());
       std::string source; llvm::raw_string_ostream os(source); module->print(os);
       const auto rowName = m <= rowCapacity ? name : name + ".row" + std::to_string(first);
-      auto value = add(rowName + ".page" + std::to_string(column / columnsPerPage),
+      auto value = add(rowName + ".page" + std::to_string(page),
           source, {x, w}, {result})[0];
       nodes.back().projectionPageFamily = families[r];
       if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
