@@ -1,0 +1,64 @@
+{
+  "sheet": "Qwen2.5",
+  "order": 8,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q25-OFF-P",
+    "model": "Qwen2.5-1.5B",
+    "scope": "decoder 单层 prefill（官方权重，替代 Q25-P 的合成权重）",
+    "shape": "B1 / S32 / H1536",
+    "target": "LPU32 · prefill-1stream",
+    "precision": "官方 W8A16",
+    "result": "未开始",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "替代 Q25-P 的合成权重；走当前 planar 布局",
+    "todo": "官方权重导入，并与 Q25-P 合成权重结果做同条件对比；补当前版本复核",
+    "review": "待执行",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

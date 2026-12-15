@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 33,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-AUD-DEC-WAVE",
+    "model": "Audio VAE Decoder",
+    "scope": "音频解码出口 · 双声道波形重建",
+    "shape": "拟每声道 40 步 → 32000 个采样点",
+    "target": "LPU-MAX（计划）",
+    "precision": "官方权重；拟用分块 W8A16",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "两声道使用可区分输入，保留 latent 反归一化与官方声道次序。",
+    "todo": "分别比较左右波形、首尾样点、输出长度及声道排列。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/FL2VA/audio_vae/dac_bigvgan.py"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

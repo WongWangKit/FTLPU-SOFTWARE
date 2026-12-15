@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 16,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ATTN-HIDDEN-S320",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · hidden → 56 头联合 attention → O",
+    "shape": "B1 / 文本 32 + 音频 32 + 视频 256 / 5376 → 5376",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "分块 W8A16，Q/K/V/P 为 BF16，累加 FP32",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 929395,
+    "mxm": "14.137% / 15.082%",
+    "vxm": "3.822% / 4.078%",
+    "timing": "含外存 929,395 拍。净窗口 871,172 拍，MXM 15.08%，VXM 4.08%。",
+    "container_kib": 1688.296875,
+    "host_ops": 0,
+    "progress": "W8 逐元素通过。有效 MAC 13.34%。诊断回读 30,000 拍。",
+    "todo": "官方前端边界、模态调制、FFN 及完整 block。",
+    "review": "已逐拍核对，MXM/VXM 同时空闲 556,409 拍，共 2,482 段。 当前 CModel 基线复跑的 1,720,320 项 FP32 输出逐字节一致。全程／净 929,395／871,172 拍，MXM 14.137%／15.082%，VXM 3.822%／4.078%。",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/baseline/attention_s320_replay/pipeline.html\",\"S320 基线复跑 · 实际流水图\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 929395,
+    "net_window": 871172
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/hidden_to_o_s320/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

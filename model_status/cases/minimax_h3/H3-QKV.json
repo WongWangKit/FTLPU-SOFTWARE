@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 8,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-QKV",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · 三路完整 Q/K/V 投影",
+    "shape": "B1 / S8 / 5376 → 7168",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "分块 W8A16，FP32 累加",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 185789,
+    "mxm": "1.263% / 1.792%",
+    "vxm": "0.037% / 0.053%",
+    "timing": "首笔输入至输出就绪，含动态等页。S8 有效 MAC 利用率 1.22%，已发 Compute 有效 MAC 占比 96.25%。",
+    "container_kib": 471.1962890625,
+    "host_ops": 0.0,
+    "progress": "S8 官方 Q/K/V 与硬件顺序 W8 参考逐元素一致。四颗 MXM 同时 Compute 1,704 拍，对原权重 FP32 的最大相对 L2 为 2.59%。",
+    "todo": null,
+    "review": "S320 三路 Q/K/V 列对分配数值通过，输出就绪 224,649 拍，整段有效 MAC 40.20%。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 185789,
+    "net_window": 130904
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qkv_s8/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

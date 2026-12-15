@@ -1,0 +1,70 @@
+{
+  "sheet": "Qwen3.5",
+  "order": 12,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q35-G32",
+    "model": "Qwen3.5-0.8B",
+    "scope": "GDN attention decode",
+    "shape": "B32 / step0 / H1024",
+    "target": "LPU32",
+    "precision": "官方权重；BF16/FP32 状态",
+    "result": "历史记录通过",
+    "error": 0.0117605058389282,
+    "cosine": 0.999950426662621,
+    "cycles": 30096279,
+    "mxm": "历史 0.551% / 待核",
+    "vxm": "历史 0.909% / 待核",
+    "timing": "attention/状态IO；请求串行；未标定iMEM重装时延。历史窗口 MXM 0.5512%，VXM 0.9094%。",
+    "container_kib": 238.0517578125,
+    "host_ops": 0,
+    "progress": "RMSNorm + GDN；不含 FFN/residual；请求串行；每步 state/Conv 经 DDR",
+    "todo": "补完整 decoder、多步连续误差；iMEM 重装时延未标定",
+    "review": "待按当前版本复核",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": "待核",
+    "net_window": "待核"
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 27,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-VIS-DEC-ATTN",
+    "model": "Visual VAE Decoder",
+    "scope": "ViT 解码主干 · 代表层 attention",
+    "shape": "拟 [1029,2048]；32 头 × D64",
+    "target": "LPU-MAX（计划）",
+    "precision": "官方权重；拟用分块 W8A16",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "固定一层输入，保留视频与特殊 token 的位置和可见关系。",
+    "todo": "按官方掩码与位置编码核对 attention 输出和残差。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/FL2VA/video_vae/vae_vit.py"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

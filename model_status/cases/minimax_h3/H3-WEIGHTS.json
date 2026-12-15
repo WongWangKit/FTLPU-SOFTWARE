@@ -1,0 +1,70 @@
+{
+  "sheet": "H3",
+  "order": 6,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-WEIGHTS",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · 官方 Q/K/V、O 与归一化权重",
+    "shape": "QKV 3 × [7168,5376]，O [5376,7168]，gamma 2 × [128]",
+    "target": "CPU / 文件",
+    "precision": "官方 BF16",
+    "result": "已通过",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "共 6 个张量，QKV 与 O 的官方仓库、配置及 revision 一致。点击此格查看 O 权重 SHA-256。",
+    "todo": null,
+    "review": "已核验",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "outputs/minimax_h3_fl2va/block0_qkv/provenance.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "url": "outputs/minimax_h3_fl2va/block0_out/provenance.json"
+    }
+  }
+}

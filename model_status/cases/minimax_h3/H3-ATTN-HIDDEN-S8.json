@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 15,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ATTN-HIDDEN-S8",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · hidden → 56 头联合 attention → O",
+    "shape": "B1 / 文本 2 + 音频 2 + 视频 4 / 5376 → 5376",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "分块 W8A16，Q/K/V/P 为 BF16，累加 FP32",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 369204,
+    "mxm": "1.363% / 1.658%",
+    "vxm": "0.160% / 0.194%",
+    "timing": "首笔输入到 O 就绪，含等页。有效 MAC 0.82%，诊断回读另计 1,660 拍。",
+    "container_kib": 709.44140625,
+    "host_ops": 0,
+    "progress": "按头起始通道分组采集，Q/K 各 11 次布局转置，整段 SXM 从 264 降到 128 次。同输入 O 输出与原排程和硬件顺序参考逐元素一致。",
+    "todo": "后续验收同层 SwiGLU FFN；模态调制与残差另列。",
+    "review": "本轮公共 Plan 已复验，43,008 项数值误差为 0。原记录 J 列为 369,204 拍，本轮为 305,335 拍；净窗口 234,358 拍。四颗 MXM 含外存／净 1.648%／2.147%，八个 VXM 槽 0.180%／0.234%。",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/attention_s8/pipeline.html\",\"公共 Plan · 实际流水图\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 369204,
+    "net_window": 303470
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/hidden_to_o_s8/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

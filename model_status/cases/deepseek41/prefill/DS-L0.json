@@ -1,0 +1,88 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 6,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L0",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 0 层用滑动窗口做注意力计算。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。初始输入按模型设置，只选一路。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.0019446154374588667,
+    "cosine": 0.9999981160274172,
+    "cycles": 2823855,
+    "mxm": "71.945% / 78.594%",
+    "vxm": "1.956% / 2.137%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 2,823,855 拍。扣除外存等待后的统计窗口为 2,584,956 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 3971.5615234375,
+    "host_ops": 0,
+    "progress": "按模型的初始设置，只选中一路残差。送入 MoE 的张量与参考结果相比，相对 L2 误差为 0.1945%。",
+    "todo": "用超过滑窗长度的输入，检查旧 KV 的替换和 MoE 输入。",
+    "review": "已用当前版本核对设备输出。",
+    "detail": "一次设备调用完成。",
+    "pipeline": "S32 流水图",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "流水图显示一次完整的设备执行。",
+    "idle": null,
+    "total_window": 2823855,
+    "net_window": 2584956
+  },
+  "meta": {
+    "id": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer0_pre_moe_prefill/runtime.pipeline.csv"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×T32。J 含外存，扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 2,584,956 拍。首输入至最终输出就绪 2,823,855 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "初始残差按模型 one-hot 布置。 MoE 输入相对 L2 0.1945%。证据见 deepseek_v41_flash_layer0_pre_moe_prefill/summary.json。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 570,793 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 566,847。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer0_pre_moe_prefill/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 15,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L39",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 39 层是最后一层，复用上游的全局 KV 和索引，也是 dspark 的目标层之一。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.004534425015291422,
+    "cosine": 0.9999897225905457,
+    "cycles": 3838694,
+    "mxm": "50.820% / 68.040%",
+    "vxm": "1.459% / 1.954%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 4,029,921 拍。扣除外存等待后的统计窗口为 3,009,987 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 6797.0888671875,
+    "host_ops": 0,
+    "progress": "32 个位置的注意力输出和 MoE 输入都通过独立参考检查。另做精度对照，只把全局 KV 按官方 FP4 格式量化后再还原，注意力输出的相对 L2 差异为 8.72%。",
+    "todo": "本行范围已验完。",
+    "review": "11 月 30 日复测入口混合运算（mHC）后，7 项数值检查均通过。MXM 和 VXM 同时没有有效计算的时间从 2,173,746 拍降到 1,522,152 拍。把两组查询头分给两个半球后，注意力核心的有效乘加利用率从 2.17% 提高到 3.89%。",
+    "detail": "分 5 段运行，后一段读取前一段保存的设备输出。",
+    "pipeline": "S32 完整流水",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "共 5 段。重跑了归一化、注意力核心和层尾，其余阶段采用已核对的实测记录。",
+    "idle": "查看空闲标记",
+    "total_window": 4029921,
+    "net_window": 3009987
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×T32。J 含外存，扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 3,009,987 拍。首输入至最终输出就绪 4,029,921 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "32 个位置的 attention context 和 MoE 输入通过独立参考检查。 单独对全局 KV 做官方 FP4 QDQ，context 相对 L2 差 8.72%。 各段通过实际设备输出文件交接。流水和 ICU 见 deepseek_v41_flash_layer39_attention/connected。",
+        "原测试记录"
+      ]
+    },
+    "review": {
+      "comment": [
+        "端到端数值通过\n11-30 双空闲 2,173,746 → 1,522,152 拍。复用入口 mHC，7 项通过原数值阈值，其中 7 项与存档逐位一致。流水见 deepseek_v41_decoder_idle_audit/L39/prefill/optimized。 S32 core 将两组 Q head 分给两侧，对原存档双空闲 1,329,774 → 770,153 拍，有效 MAC 2.17% → 3.89%。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L39/prefill/optimized/runtime.pipeline.csv"
+    },
+    "idle": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L39/prefill/optimized/audit/idle.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

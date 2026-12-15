@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 21,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-OMNI-FFN",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · SwiGLU FFN",
+    "shape": "B1 / S8、S320；5376 → 14336 → 5376",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "官方第 0 层 BF16 权重，320×320 分块 W8，BF16 激活、FP32 累加",
+    "result": "S8、S320 数值通过",
+    "error": 0,
+    "cosine": 1,
+    "cycles": 3486285,
+    "mxm": 0.05266350857718173,
+    "vxm": 0.0030978534457165724,
+    "timing": "S320 含外存 / 净：4 颗 MXM 5.266% / 5.364%，16 个 VXM 槽 0.310% / 0.316%。有效 MAC 5.181%。回读 41,520 拍另计。",
+    "container_kib": 6588.9736328125,
+    "host_ops": 0,
+    "progress": "官方分块 W8，8 段原址交接。1,720,320 个 BF16 输出与硬件顺序参考逐位一致。对原权重 FP32 的相对 L2 为 2.678%。",
+    "todo": "优先缩短 SwiGLU 帧间隔，再提高 MXM 并发。完整 DiT 块还需接入调制和残差。",
+    "review": "S320 从旧版 1,183,757 拍增至 3,486,285 拍。SwiGLU 占 67.43%，纯等页 3,046 拍。",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/native_swiglu_plan/device_handoff/full_ffn/run/pipeline.html\",\"S320 当前流水\")",
+    "segments": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s8/pipeline.html\",\"S8 流水\")",
+    "step2": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/pipeline.html\",\"S320 旧版流水\")",
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 3486285,
+    "net_window": 3422570
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/transformer/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

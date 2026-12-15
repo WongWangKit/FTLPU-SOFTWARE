@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 26,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-VIS-DEC-IN-LG",
+    "model": "Visual VAE Decoder",
+    "scope": "解码输入 · 大尺寸 latent → tokens",
+    "shape": "24×4×16×16 → 1029×2048",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "官方分块 W8A16；BF16 激活、FP32 累加",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 30017,
+    "mxm": "6.823% / 7.272%",
+    "vxm": "2.132% / 2.273%",
+    "timing": "首笔装载至就绪 30,017 拍；斜杠前值按 4 个 MXM、8 个 VXM 槽计。扣除空闲页等待 0 拍后，调用净窗口 28,162 拍，MXM 7.272%、VXM 2.273%。回读另计 28,098 拍。",
+    "container_kib": 1145.0458984375,
+    "host_ops": 0,
+    "progress": "输出就绪由 33,143 降至 30,017 拍。东西侧各自两台 MXM 同算 2,048/1,024 拍，四台同算 1,024 拍。同台 Compute 与 Load 重叠按时间去重为 1,016 拍；输出与基线逐字节相同。 有效 MAC 0.414%。",
+    "todo": "后续验收解码器代表层的 attention 和 FFN。",
+    "review": "三类 token 与 W8 参考逐元素一致。对 FP32 相对 L2 1.040%。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 30017,
+    "net_window": 28162
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/video_vae/input_4x16x16/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

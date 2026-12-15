@@ -1,0 +1,94 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 12,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L21",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 21 层复用第 20 层的全局 KV 和索引，压缩比为 1。相同结构还用于第 22–23、25–27、29–31、33–35、37–39 层。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.005170666311750891,
+    "cosine": 0.9999866337114452,
+    "cycles": 3838694,
+    "mxm": "50.820% / 68.040%",
+    "vxm": "1.459% / 1.954%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 4,029,921 拍。扣除外存等待后的统计窗口为 3,009,987 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": "五段实际 ICU 分别导出",
+    "host_ops": 0,
+    "progress": "用第 21 层真实权重和四路独立的 BF16 输入，读取第 20 层的全局 KV。32 个查询读取的地址都与参考一致。",
+    "todo": "用足够长的输入触发实际筛选，再核对选中的位置。",
+    "review": "11 月 30 日复测入口混合运算（mHC）后，7 项数值检查均通过。MXM 和 VXM 同时没有有效计算的时间从 2,173,746 拍降到 1,522,152 拍。把两组查询头分给两个半球后，注意力核心的有效乘加利用率从 2.17% 提高到 3.89%。",
+    "detail": "分 5 段运行，后一段读取前一段保存的设备输出。",
+    "pipeline": "S32 完整流水",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "共 5 段。重跑了归一化、注意力核心和层尾，其余阶段采用已核对的实测记录。",
+    "idle": "查看空闲标记",
+    "total_window": 4029921,
+    "net_window": 3009987
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×T32。J 含外存，扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 3,009,987 拍。首输入至最终输出就绪 4,029,921 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "使用真实 L21 权重和独立四路 BF16 输入，复用 L20 全局 KV。全部 32 个 query 的因果读地址逐项吻合。结果见 layer21_attention/connected。",
+        "原测试记录"
+      ]
+    },
+    "review": {
+      "comment": [
+        "五段 raw-macro 设备输出与独立端到端参考核对\n11-30 双空闲 2,173,746 → 1,522,152 拍。复用入口 mHC，7 项通过原数值阈值，其中 7 项与存档逐位一致。流水见 deepseek_v41_decoder_idle_audit/L21/prefill/optimized。 S32 core 将两组 Q head 分给两侧，对原存档双空闲 1,329,774 → 770,153 拍，有效 MAC 2.17% → 3.89%。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L21/prefill/optimized/runtime.pipeline.csv"
+    },
+    "idle": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L21/prefill/optimized/audit/idle.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

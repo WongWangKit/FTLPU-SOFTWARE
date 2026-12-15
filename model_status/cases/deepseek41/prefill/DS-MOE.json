@@ -1,0 +1,82 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 16,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-MOE",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "路由器为每个 token 选出 6 个专家。检查分发、专家计算、共享专家和最后的加权合并。",
+    "shape": "1 个请求，32 个 token，隐藏维度 5120。",
+    "target": "LPU32",
+    "precision": "激活用 BF16。已验证无损展开的权重，另测了直接读取官方 FP4（E2M1）权重页，每行每 32 个 K 元素使用一个 E8M0 缩放系数。",
+    "result": "部分专家及结果合并已通过",
+    "error": null,
+    "cosine": null,
+    "cycles": 860253,
+    "mxm": "64.279% / 67.146%",
+    "vxm": "0.094% / 0.098%",
+    "timing": "本行利用率取自单个专家处理两行输入。含外存共 860,253 拍，扣除外存等待后为 823,518 拍。输出就绪后的诊断回读另计。",
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "32 个 token 共选中 97 个不同专家，已验 54 个；192 次专家分派已验 116 次。第 4 号 token 的 6 路 gate、up、down 权重都通过设备索引读取。第 31 号 token 在第 20 层的 186 号专家上，用原生 FP4 连续跑通 5120→2304→5120，Down 输出相对 L2 误差为 0.2145%。",
+    "todo": "把设备选专家、读取权重、专家计算和结果合并接起来，验证一次连续执行。",
+    "review": "已核对各项独立测试的设备输出。",
+    "detail": "已验证第 4 号 token 的 6 路专家、共享专家和结果合并。",
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 860253,
+    "net_window": 823518
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "【占用率】单个 routed expert，两行；J 为冷启动至计算完成，含等待，剔除诊断回读。【计算窗口】斜杠后值为剔除外存等待的利用率。分母 823,518 周期，MXM 67.146%，VXM 0.098%。扣除 invocation 外时间及 MXM/VXM 均空闲的 PageReadyWait，保留预取与计算重叠。含等待口径为 860,253 周期，MXM 64.279%，VXM 0.094%。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "S32 已验 54/97 个选中专家、116/192 个 token/slot。token 4 全宽设备索引读取：gate 6/6, up 6/6, down 6/6。L20 原生 FP4 专家已分项验证。\nL20 专家 186｜S32 的 token 31，原生 FP4，5120→2304→5120 全宽片上连续通过。Down 相对 L2 0.2145%，同输入逐位一致。含外存 11,142,320 周期，净 MXM 0.1732%、VXM 0.00126%。",
+        "原测试记录"
+      ]
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

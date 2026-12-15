@@ -1,0 +1,91 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 6,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L0",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 0 层用滑动窗口做注意力计算。",
+    "shape": "32 个请求，每步各 1 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "连续 3 步的 MoE 输入均通过检查",
+    "error": 0.0018138561015233088,
+    "cosine": 0.9999983654759101,
+    "cycles": 4058664,
+    "mxm": "50.460% / 59.527%",
+    "vxm": "1.613% / 1.903%",
+    "timing": "第 1 步（位置 32）。从开始装载输入到 MoE 输入就绪，共 4,058,664 拍。扣除外存等待后的统计窗口为 3,440,441 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 5172.923828125,
+    "host_ops": 0,
+    "progress": "32 个请求都走完 3 步。第 3 步逐个检查输出，新增 KV 行和保留的历史行都与参考逐位一致。",
+    "todo": "本行计划的连续解码步数已验完。专家计算见 MoE 行。",
+    "review": "12-12｜B32 单步已从独立 Plan 生成 raw-macro。VXM 队列 1 需要 13005 字，容量 2048 字。MoE 输入和 KV 尚待验收。 独立 B2 KV、KQᵀ、PV、VXM 通过。12-15 D5 单步 SWA（RoPE 后至 Context），含外存/净。B32 4 段，369247/261834 拍，MXM 35.50%/50.06%，VXM 1.33%/1.87%。B64 8 段，738491/523878 拍，MXM 35.50%/50.04%，VXM 1.33%/1.87%。KV、位置和数值通过。B32、B64 净 MXM 达到 50% 目标。",
+    "detail": "32 个请求分别核对了位置 32 至 34 的结果。第 2 步使用第 1 步写出的状态。",
+    "pipeline": "B32 第 1 步",
+    "segments": null,
+    "step2": "B32 第 2 步",
+    "step3": "B32 第 3 步",
+    "trace_scope": "流水图显示一次完整的设备执行。",
+    "idle": null,
+    "total_window": 4058664,
+    "net_window": 3440441
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "第 1 步，B32×T1，位置 32。J 含外存，扣除各段诊断回读；斜杠后值为调用内扣除空闲页等待的 3,440,441 拍。首输入至最终输出就绪 4,058,664 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "B2 × T1 的 post-RoPE SWA 已通过。B32 KV RoPE 子项通过。仅该子项 2,706 周期，净窗口 MXM 0.00%、VXM 3.26%。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 1,648,856 / 1,644,328 / 1,646,417 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 1,635,548 / 1,622,828 / 1,624,917。连续被动 SR 搬运复用排空时间，双空闲减少 329,378 周期，含回读节省 329,378 周期，MXM 50.46%、VXM 1.61%（该步冷启动）。L0_decode1 重放program调用内扣除页等待，MXM 59.53%、VXM 1.90%。相对历史通过版本，最终输出就绪延后 40,110 拍，含回读节省 10,131 拍。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L0_decode1_transpose_passive/runtime.pipeline.csv"
+    },
+    "step2": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer0_pre_moe_decode_b32/step2/runtime.pipeline.csv"
+    },
+    "step3": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer0_pre_moe_decode_b32/step3/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}
