@@ -368,7 +368,17 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       ? std::min(tile, target.memory().words_per_bank / (k/tile)) : fullCapacity;
   if (rowCapacity == 0) throw std::runtime_error("one projection input row exceeds activation bank capacity");
   const I rowTiles = (m + rowCapacity - 1) / rowCapacity;
-  const I pages = (n + columnsPerPage - 1) / columnsPerPage;
+  const auto explicitWidths=attributes.getAs<mlir::DenseI64ArrayAttr>("planned_page_widths");
+  V offsets{0};
+  if (explicitWidths) {
+    for (auto width:explicitWidths.asArrayRef()) {
+      if (!fp8 || width<=0 || width%columnsPerItem || width>columnsPerPage || width>n-offsets.back())
+        throw std::runtime_error("invalid explicit projection weight page");
+      offsets.push_back(offsets.back()+width);
+    }
+    if (offsets.back()!=n) throw std::runtime_error("projection pages do not cover the output channels");
+  }
+  const I pages = explicitWidths ? I(offsets.size())-1 : (n + columnsPerPage - 1) / columnsPerPage;
   const auto enabled = [&](llvm::StringRef key) {
     auto flag = policies.getAs<mlir::BoolAttr>(key);
     return flag && flag.getValue();
@@ -401,7 +411,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     for (I inner = 0; inner < (pageFirst ? rowTiles : pages); ++inner) {
       const I r = pageFirst ? inner : outer, page = pageFirst ? outer : inner;
       const I first = r * rowCapacity, rowCount = std::min(rowCapacity, m - first);
-      const I column = page * columnsPerPage;
+      const I column = explicitWidths ? offsets[page] : page * columnsPerPage;
       auto &x = rowInputs[r];
       if (page == 0) {
         x = sliceRows(resident, first, rowCount);
@@ -410,7 +420,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         families[r] = nodes.size();
       }
       if (pageFirst && r == 0) weightGroups[page] = nodes.size();
-      const I width = std::min(columnsPerPage,
+      const I width = explicitWidths ? offsets[page+1]-column : std::min(columnsPerPage,
           ((n - column + columnsPerItem - 1) / columnsPerItem) * columnsPerItem);
       auto w = sliceColumns(weight, column, width, true);
       const I headWidth = pairedHeadWidth(n);
@@ -445,6 +455,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           {type(&context, x), type(&context, w)}, {type(&context, result)}));
       module->push_back(fn); b.setInsertionPointToStart(fn.addEntryBlock());
       mlir::NamedAttrList config(attributes);
+      config.erase("planned_page_widths");
+      config.erase("planned_bandwidth_pages");
       if (attributes.get("ftlpu.fp8_scale_parameter"))
         config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
       config.set("m", b.getI64IntegerAttr(rowCount));
@@ -479,9 +491,10 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       b.create<mlir::func::ReturnOp>(loc, op->getResults());
       std::string source; llvm::raw_string_ostream os(source); module->print(os);
       const auto rowName = m <= rowCapacity ? name : name + ".row" + std::to_string(first);
-      auto value = add(rowName + ".page" + std::to_string(column / columnsPerPage),
+      auto value = add(rowName + ".page" + std::to_string(page),
           source, {x, w}, {result})[0];
       nodes.back().projectionPageFamily = families[r];
+      nodes.back().bandwidthPlannedPage = bool(attributes.get("planned_bandwidth_pages"));
       if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
       // Existing INT8 projection barriers and overlap policy are unchanged.
       if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());

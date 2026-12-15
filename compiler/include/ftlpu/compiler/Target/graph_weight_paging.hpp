@@ -11,6 +11,21 @@ namespace ftlpu::compiler::target {
 // physical weight ABI; they use weight_page_plan.hpp for capacity/residency.
 // No model name, sequence length or test stage participates in this decision.
 struct GraphWeightPaging {
+    // Serial graph schedule allowances shared by physical scheduling and the
+    // projection cost model. FP8 pages also carry an iMEM refill boundary.
+    static constexpr int64_t graph_launch_cycles = 64;
+    static constexpr int64_t graph_drain_cycles = 96;
+    static int64_t ingressDrain(const LPUTargetModel &target) {
+        const auto &h=target.throughput();
+        return target.streams().system_register_columns + target.streams().mem_boundary_register_columns
+            + h.mxm_pipeline_rows + h.tile_rows
+            + std::max({h.mem_to_sxm_latency,h.mem_to_mxm_latency,h.mxm0_accumulator_latency,
+                h.mxm1_accumulator_latency,h.accumulator_to_vxm_latency,h.accumulator_read_to_vxm_latency,
+                h.swiglu_write_latency,h.qk_iw_to_compute_latency,h.vxm_weight_to_iw_latency});
+    }
+    static int64_t pageIngress(const LPUTargetModel &target) {
+        return std::max(graph_launch_cycles, ingressDrain(target));
+    }
     bool overlap{};
     int64_t base_row{}, rows{}, slice_base{}, slice_count{};
 

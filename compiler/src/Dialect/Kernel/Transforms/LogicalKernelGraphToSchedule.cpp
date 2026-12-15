@@ -590,6 +590,7 @@ struct Node {
   // partition group above: each operation retains its complete native ABI.
   I projectionSolvePeer = -1;
   I projectionPageFamily = -1;
+  bool bandwidthPlannedPage = false;
   // Same immutable N page, consumed by multiple M tiles of one projection.
   I projectionWeightGroup = -1;
   I residentStripeFirst = -1, residentStripeCount = 0;
@@ -2342,6 +2343,8 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         config.set("unit",b.getStringAttr("MXM"));
         config.set("rhs_scale",b.getF32FloatAttr(1.f));
         config.set("planned_page_columns",planned);
+        if (op->hasAttr("planned_bandwidth_pages")) config.set("planned_bandwidth_pages",b.getUnitAttr());
+        if (auto widths=op->getAttr("planned_page_widths")) config.set("planned_page_widths",widths);
         config.set("ftlpu.fp8_scale_parameter",b.getI64IntegerAttr(scales.constant));
         if (!scales.hasUnboundPayload()) config.set("rhs_block_scales",b.getDenseF32ArrayAttr(decoded));
         return {lowerProjection(name, input[arg(op.getInput())],
@@ -10394,14 +10397,8 @@ public:
       // insert an estimated page-sized NOP window after the previous kernel.
       if (pageRows && !node.ffn && !weightPingPong) s.cursor += pageRows+32;
       if (pageRows && weightPingPong) {
-        const auto& h=s.target.throughput();
-        const I drain=s.target.streams().system_register_columns
-            +s.target.streams().mem_boundary_register_columns+h.mxm_pipeline_rows+h.tile_rows
-            +std::max({h.mem_to_sxm_latency,h.mem_to_mxm_latency,h.mxm0_accumulator_latency,
-                h.mxm1_accumulator_latency,h.accumulator_to_vxm_latency,
-                h.accumulator_read_to_vxm_latency,h.swiglu_write_latency,
-                h.qk_iw_to_compute_latency,h.vxm_weight_to_iw_latency});
-        s.cursor+=std::max<I>(0,drain-64);
+        s.cursor+=fc::target::GraphWeightPaging::pageIngress(s.target)
+            -fc::target::GraphWeightPaging::graph_launch_cycles;
       }
       // The native emitter's end already includes SR drain. Consecutive
       // norm tiles with no new ingress can start there, without the generic
@@ -10420,7 +10417,7 @@ public:
       }
       if(nativeOrigin==std::numeric_limits<I>::max())nativeOrigin=0;
       I start = node.parallel >= 0 ? parallelStart : tightNorm?normSafeStart:
-          tightSerial?s.cursor-nativeOrigin:s.cursor+64, end = start;
+          tightSerial?s.cursor-nativeOrigin:s.cursor+fc::target::GraphWeightPaging::graph_launch_cycles, end = start;
       if(node.takesResidentWeightHandoff) {
         if(!pageRows || residentWeightStop.first<0)
           throw std::runtime_error("missing resident WS page handoff");
@@ -10668,6 +10665,20 @@ public:
                              {"nominal_end", nativeLast},
                              {"direct_output_layouts", std::move(layouts)}});
       verifyProjectionVectorEmission(ni,vectorWatermark,vectorPreparationEnd);
+      // A serial FP8 WS page publishes its drained end, including the
+      // result writeback. Keep the cut there and reserve the full ingress
+      // window on the next page. A projection boundary can have additional
+      // work (e.g. a retained output or RoPE), so only join siblings.
+      const bool consecutiveFp8Pages = node.bandwidthPlannedPage && weightPingPong && pageRows && node.parallel < 0 &&
+          node.projectionSolvePeer < 0 && !node.projectionConvReady &&
+          node.projectionPageFamily >= 0 && ni + 1 < I(planner.nodes.size()) &&
+          planner.nodes[ni + 1].projectionPageFamily == node.projectionPageFamily &&
+          node.inputs.size() == 2 && node.inputs[1].dtype == "f8E4M3FN" &&
+          node.inputs[0].dtype == "bf16" && node.inputs[0].shape[0] == s.target.throughput().mxm_rows &&
+          node.function->hasAttr("ftlpu.imem_drain_after") &&
+          llvm::any_of(node.function.getOps<fc::schedule::TimelineOp>(), [](auto timeline) {
+            return timeline.getName() == "linear_projection";
+          });
       if(node.projectionSolvePeer>=0) {
         projectionSolveEnd=std::max(projectionSolveEnd,end);
         s.cursor=projectionSolveEnd+96;
@@ -10676,7 +10687,7 @@ public:
         parallelNodes.push_back(ni);
         s.cursor = parallelEnd + 96;
       } else
-        s.cursor = end + (tightSerial?0:96);
+        s.cursor = end + ((tightSerial || consecutiveFp8Pages) ? 0 : fc::target::GraphWeightPaging::graph_drain_cycles);
       if(node.projectionConvReady) {
         if(node.projectionConvGroup==ni) {
           // The concurrent conv groups use their existing bilateral scheduler.
@@ -10716,7 +10727,8 @@ public:
         s.pendingTransportDrain=false;
         // A tight serial emitter already publishes a fully drained end.
         // Keep the reload boundary without adding another launch allowance.
-        if(!tightSerial)s.cursor+=96;
+        if(!tightSerial && !(consecutiveFp8Pages && s.cursor==end))
+          s.cursor+=fc::target::GraphWeightPaging::graph_drain_cycles;
       }
       normSafeStart=nativeRmsNorm && s.cursor==end+96?end:-1;
       normNextCursor=s.cursor;
@@ -11282,8 +11294,23 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   std::map<I,fc::plan::PlanRegionOp> residualRegions;
   for (auto region:selectedPlan.getOps<fc::plan::PlanRegionOp>()) {
     if (region->hasAttr("residual_channel_tile")) residualRegions.emplace(region.getIdAttr().getInt(),region);
-    if (auto pages=region->getAttrOfType<mlir::DictionaryAttr>("fp8_weight_pages"))
-      fp8Pages.emplace(region.getIdAttr().getInt(),pages);
+    if (auto pages=region->getAttrOfType<mlir::DictionaryAttr>("fp8_weight_pages")) {
+      const auto id=region.getIdAttr().getInt();
+      fp8Pages.emplace(id,pages);
+      if (auto events=pages.getAs<mlir::ArrayAttr>("estimated_pages")) {
+        llvm::json::Array estimates;
+        for (auto event:events) {
+          J values;
+          for (auto field:mlir::cast<mlir::DictionaryAttr>(event))
+            values[field.getName().strref()]=mlir::cast<mlir::IntegerAttr>(field.getValue()).getInt();
+          estimates.push_back(std::move(values));
+        }
+        auto name=groups.at(id).front()->getAttrOfType<mlir::StringAttr>("ftlpu.logical_name");
+        planner.strategySelections.push_back(J{{"region",id},{"node",name?name.str():std::to_string(id)},
+          {"selected","bandwidth_fp8_weight_pages"},{"columns_per_page",field(pages,"columns_per_page")},
+          {"estimated_pages",std::move(estimates)}});
+      }
+    }
   }
   if(field(selectedPlan->getAttrDictionary(),"ftlpu.plan.word_lanes")!=target->memory().bytes_per_word)
     throw std::runtime_error("Plan -> Tensor requires replanning: symbolic word width disagrees with the target");
@@ -11466,8 +11493,13 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
           clone->setAttr("planned_residual_channel_tile",entry->second->getAttr("residual_channel_tile"));
           clone->setAttr("planned_residual_lane_axis",entry->second->getAttr("residual_lane_axis"));
         }
-        if (auto layout=fp8Pages.find(group); layout!=fp8Pages.end())
+        if (auto layout=fp8Pages.find(group); layout!=fp8Pages.end()) {
           clone->setAttr("planned_page_columns",layout->second.get("columns_per_page"));
+          // Preserve the Plan decision on replay, including uniform-width
+          // bandwidth plans. Capacity plans keep their original drain.
+          if (layout->second.get("estimated_pages")) clone->setAttr("planned_bandwidth_pages",b.getUnitAttr());
+          if (auto widths=layout->second.get("page_widths")) clone->setAttr("planned_page_widths",widths);
+        }
       }
     }
     llvm::SmallVector<mlir::Value> returns;

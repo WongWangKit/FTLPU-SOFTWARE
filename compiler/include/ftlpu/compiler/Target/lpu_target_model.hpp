@@ -115,6 +115,7 @@ struct ThroughputModel {
 };
 
 struct ExternalMemoryModel {
+    int64_t dma_fifo_depth_vectors = hw::config::kDmaFifoDepthVectors;
     int64_t lpu_clock_mhz = 500;
     int64_t ddr_peak_bandwidth_mbytes_per_second = 51200;
     int64_t ddr_scheduling_efficiency_percent = 90;

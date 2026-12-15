@@ -59,6 +59,7 @@ enum class InputStage {
 };
 
 struct Args {
+    std::string projection_paging;
     std::filesystem::path input;
     std::filesystem::path output;
     std::filesystem::path logical_inputs;
@@ -192,6 +193,11 @@ Args parse_args(int argc, char** argv)
             else
                 throw std::runtime_error(
                     "unknown Attention schedule strategy: " + value);
+        } else if (argument == "--projection-paging") {
+            args.projection_paging = next();
+            if (args.projection_paging != "capacity" && args.projection_paging != "bandwidth" &&
+                args.projection_paging != "bandwidth-uniform" && args.projection_paging != "bandwidth-local")
+                throw std::runtime_error("--projection-paging expects capacity, bandwidth-uniform, bandwidth-local or bandwidth");
         } else if (argument == "--projection-rope-overlap") {
             args.projection_rope_overlap_specified = true;
             const std::string value = next();
@@ -232,7 +238,7 @@ Args parse_args(int argc, char** argv)
             "[--direct-ffn-up-3d (standalone, SRAM-preloaded)] "
             "[--ffn-schedule tail|fused] "
             "[--attention-schedule tail|fused] "
-            "[--projection-rope-overlap on|off] "
+            "[--projection-rope-overlap on|off] [--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
             "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
             "[--triton-attention-projections q|k|v|qkv] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
@@ -655,6 +661,8 @@ try {
         }
         (*funcs.begin())->setAttr("ftlpu.artifact_directory", mlir::StringAttr::get(&context,dir.string()));
     }
+    if (!args.projection_paging.empty())
+        (*module)->setAttr("ftlpu.projection_paging", mlir::StringAttr::get(&context,args.projection_paging));
     if (args.emit_plan) {
         auto functions = module->getOps<mlir::func::FuncOp>();
         if (!llvm::hasSingleElement(functions) || (*functions.begin()).isDeclaration())

@@ -427,6 +427,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
 #define READ_EXTERNAL(field) \
     read_json_integer(externalMemory, #field, &ExternalMemoryModel::field, \
         model.external_memory_)
+    READ_EXTERNAL(dma_fifo_depth_vectors);
     READ_EXTERNAL(lpu_clock_mhz);
     READ_EXTERNAL(ddr_peak_bandwidth_mbytes_per_second);
     READ_EXTERNAL(ddr_scheduling_efficiency_percent);
@@ -674,6 +675,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_operation(
 #define READ_EXTERNAL(field) \
     read_attr_integer(externalMemory, #field, &ExternalMemoryModel::field, \
         model.external_memory_)
+    READ_EXTERNAL(dma_fifo_depth_vectors);
     READ_EXTERNAL(lpu_clock_mhz);
     READ_EXTERNAL(ddr_peak_bandwidth_mbytes_per_second);
     READ_EXTERNAL(ddr_scheduling_efficiency_percent);
@@ -833,6 +835,7 @@ mlir::DictionaryAttr LPUTargetModel::to_attribute(
         I64(external_memory_, ddr_scheduling_efficiency_percent),
         I64(external_memory_, ddr_read_latency_cycles),
         I64(external_memory_, ddr_write_latency_cycles),
+        I64(external_memory_, dma_fifo_depth_vectors),
         I64(external_memory_, ddr_read_latency_jitter_cycles),
         I64(external_memory_, ddr_write_latency_jitter_cycles),
         I64(external_memory_, ddr_request_queue_depth),
@@ -913,7 +916,7 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
             external_memory_.ddr_scheduling_efficiency_percent,
             external_memory_.ddr_read_latency_cycles,
             external_memory_.ddr_write_latency_cycles,
-            external_memory_.ddr_request_queue_depth,
+            external_memory_.ddr_request_queue_depth, external_memory_.dma_fifo_depth_vectors,
             icu_memory_.mem_instruction_bits,
             icu_memory_.mem_imem_depth,
             icu_memory_.mxm_instruction_bits,

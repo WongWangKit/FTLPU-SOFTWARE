@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 
 #include "AttentionEmitterUtils.hpp"
@@ -598,26 +599,9 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         // Block IW needs a complete supercell column on parallel streams.
         // When the configured budget is smaller, schedule native column IW.
         const int64_t stripes = weightSlices.size();
-        const int64_t rowsPerLoad = tile / stripes;
-        const bool columnLoad = target.throughput().mxm_prefill_weight_streams
-            < target.throughput().mxm_int8_load_streams_per_cycle;
-        const int64_t loadIssues = columnLoad ? tile : rowsPerLoad;
-        const int64_t loadLead = std::max(loadIssues,
-            int64_t(target.throughput().mxm_local_load_to_compute_latency));
-        const bool pingPong = m > 1 && target.supports_mxm_weight_activation_overlap()
-            && target.throughput().mxm_weight_buffers == 2;
-        // At each MXM row the weight and activation waves have the same
-        // skew. Reusing a bank after two launches must cover the load lead
-        // and every live activation. Each issue queue must also fit its
-        // entire burst, including column IW on a partially filled token tile.
-        const int64_t bankLifetime = loadLead + m;
-        const int64_t period = pingPong
-            ? std::max({loadIssues, m, accumulatorLatency, int64_t{4}, (bankLifetime + 1) / 2})
-            : std::max<int64_t>(64, maxWeightLatency + loadLead + m);
-        // toggle_dim1 restarts at bank zero. For odd K only the transition
-        // between output groups reuses the bank from the preceding launch.
-        const int64_t groupPeriod = (reductionBlocks - 1) * period
-            + (pingPong && reductionBlocks % 2 ? std::max(period, bankLifetime) : period);
+        const auto timing = target::ProjectionWsTiming::get(
+            target, m, reductionBlocks, stripes, maxWeightLatency);
+        const auto &[columnLoad, pingPong, rowsPerLoad, loadIssues, loadLead, period, groupPeriod] = timing;
         const int64_t weightCycle = stagingEnd + maxWeightLatency;
         const int64_t computeCycle = weightCycle + loadLead;
         // Co-located MXMs can consume one broadcast activation. Time-share
@@ -1049,7 +1033,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         mlir::OperationState timeline(op.getLoc(), TimelineOp::getOperationName());
         timeline.addAttributes({rewriter.getNamedAttr("name", rewriter.getStringAttr("linear_projection")),
             rewriter.getNamedAttr("start", rewriter.getI64IntegerAttr(0)),
-            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(computeCycle + outputGroups * groupPeriod + 64))});
+            rewriter.getNamedAttr("end", rewriter.getI64IntegerAttr(timing.drainedEnd(weightCycle, outputGroups)))});
         rewriter.create(timeline);
         return createBinding(rewriter, op.getLoc(), {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
     }
