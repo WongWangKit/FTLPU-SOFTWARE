@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 20,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ENC-COND-IO",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "图文条件接口 · 视觉合并与条件 hidden 选取",
+    "shape": "拟 B1 / 固定短提示词；纯文本和单图两组",
+    "target": "LPU-MAX（计划）",
+    "precision": "官方权重；拟用分块 W8A16",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "核对 patch 嵌入、视觉 merger、DeepStack 注入和条件层选取。",
+    "todo": "与官方 H3 条件侧逐 token 比较第 50 层特征、有效长度、模态顺序；层边界用固定输入。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

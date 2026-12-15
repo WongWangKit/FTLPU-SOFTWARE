@@ -1,0 +1,88 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 7,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L1",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 1 层先用 Engram 查表，再做滑动窗口注意力。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。四路使用不同的合成输入，混合时有多路参与。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.003623605818024249,
+    "cosine": 0.9999934348701915,
+    "cycles": 6054637,
+    "mxm": "74.145% / 80.202%",
+    "vxm": "1.336% / 1.445%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 6,054,637 拍。扣除外存等待后的统计窗口为 5,597,378 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 7970.646484375,
+    "host_ops": 0,
+    "progress": "四路残差使用不同的合成输入，混合时有多路参与。Engram 查表和窗口缓存均已核对，MoE 输入的相对 L2 误差为 0.3624%。",
+    "todo": "扩大 Engram 表，再检查历史增长时的查表结果。",
+    "review": "已用当前版本核对设备输出。本次优化节省了 3,016,035 拍。",
+    "detail": "一次设备调用完成。",
+    "pipeline": "S32 流水图",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "流水图显示一次完整的设备执行。",
+    "idle": null,
+    "total_window": 6054637,
+    "net_window": 5597378
+  },
+  "meta": {
+    "id": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer1_pre_moe_prefill/runtime.pipeline.csv"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×T32。J 含外存，扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 5,597,378 拍。首输入至最终输出就绪 6,054,637 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "输入为非对称合成四路残差和非 one-hot 混合系数，Engram 与窗口 KV 已核对。 MoE 输入相对 L2 0.3624%。证据见 deepseek_v41_flash_layer1_pre_moe_prefill/summary.json。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 4,340,426 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 4,333,856。L1_prefill 已实测节省 3,016,035 周期。L1_prefill 重放program调用内扣除页等待，MXM 80.20%、VXM 1.44%。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L1_prefill_overlap/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

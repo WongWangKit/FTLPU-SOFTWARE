@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 22,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-OMNI-COND",
+    "model": "H3 Omni Transformer",
+    "scope": "去噪条件与模态接口 · 调制、残差、输出头",
+    "shape": "拟沿用 S8、S320 的音频、视频与文本布局",
+    "target": "LPU-MAX（计划）",
+    "precision": "官方权重；拟用分块 W8A16",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "分别准备 timestep、模态映射和固定边界 hidden；核对 refiner 与主干层型。",
+    "todo": "核对调制广播、模态拆分及音视频预测张量；不同结构的 refiner 各取一层测 attention 和 FFN。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/transformer/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

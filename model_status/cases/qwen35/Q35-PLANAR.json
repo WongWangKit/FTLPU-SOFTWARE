@@ -1,0 +1,64 @@
+{
+  "sheet": "Qwen3.5",
+  "order": 13,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q35-PLANAR",
+    "model": "Qwen3.5-0.8B",
+    "scope": "linear-attention 单层 prefill（当前 planar 布局）",
+    "shape": "layer0 / B1 / S32 / H1024",
+    "target": "LPU32",
+    "precision": "官方 per-tensor W8A16",
+    "result": "未开始",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "现有 Q35-L 走历史 distributed16 路径",
+    "todo": "按当前 planar 布局重跑，并与历史结果同条件对比",
+    "review": "待执行",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

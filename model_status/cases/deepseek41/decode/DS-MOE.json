@@ -1,0 +1,70 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 16,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-MOE",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "路由器为每个 token 选出 6 个专家。检查分发、专家计算、共享专家和最后的加权合并。",
+    "shape": "32 个请求，各 1 个 token，隐藏维度 5120。",
+    "target": "LPU32",
+    "precision": "激活用 BF16。已验证无损展开的权重，另测了直接读取官方 FP4（E2M1）权重页，每行每 32 个 K 元素使用一个 E8M0 缩放系数。",
+    "result": "尚待测试",
+    "error": "待实测",
+    "cosine": "待实测",
+    "cycles": "待实测",
+    "mxm": "待实测 / 待实测",
+    "vxm": "待实测 / 待实测",
+    "timing": "计划从 32 个单步输入开始计时，到 MoE 输出就绪。",
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "尚未登记 32 个请求一起运行 MoE 的结果。",
+    "todo": "运行 32 个请求的单步 MoE，核对输出并测量耗时。",
+    "review": "12-12｜独立 MoE Decode 尚无本版完整数值和流水。",
+    "detail": "等待首轮测试。",
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": "待实测",
+    "net_window": "待实测"
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 9,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L3",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 3 层读取上游生成的 KV 和索引。它代表 15 个同类层。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.0021204442036341815,
+    "cosine": 0.9999977526531558,
+    "cycles": 4491812,
+    "mxm": "44.693% / 60.457%",
+    "vxm": "1.528% / 2.067%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 4,687,776 拍。扣除外存等待后的统计窗口为 3,465,454 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "第 3 层直接读取第 2 层在设备上生成的 KV 和索引。只计第 3 层耗时，MoE 输入的相对 L2 误差为 0.2120%。",
+    "todo": "用长输入检查从上游读取的 KV 和索引。",
+    "review": "11 月 24 日使用真实权重和 raw-macro 指令复测，输出通过数值检查。",
+    "detail": "分 5 段运行，后一段读取前一段保存的设备输出。",
+    "pipeline": "S32 流水图",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "共 5 段，通过设备输出文件衔接。",
+    "idle": null,
+    "total_window": 4687776,
+    "net_window": 3465454
+  },
+  "meta": {
+    "id": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer3_attn_prefill/connected/runtime.pipeline.csv"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×T32。J 含外存，扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 3,465,454 拍。首输入至最终输出就绪 4,687,776 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "使用 L2 设备产出的 KV 和索引文件，周期仅含 L3。 短序列使用静态因果候选范围。 MoE 输入相对 L2 0.2120%。证据见 deepseek_v41_flash_layer3_attn_prefill/connected/summary.json。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 2,048,033 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 2,020,706。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer3_attn_prefill/connected/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

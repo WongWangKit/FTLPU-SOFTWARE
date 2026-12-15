@@ -1,0 +1,94 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 10,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L14",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 14 层用 Engram 查表，同时生成本层的全局 KV 和索引。",
+    "shape": "32 个请求，每步各 1 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "连续 2 步的 MoE 输入均通过检查",
+    "error": 0.003977761939003133,
+    "cosine": 0.9999920898309771,
+    "cycles": 7591393,
+    "mxm": "58.369% / 79.804%",
+    "vxm": "1.149% / 1.572%",
+    "timing": "第 1 步（位置 32）。从开始装载输入到 MoE 输入就绪，共 8,233,214 拍。扣除外存等待后的统计窗口为 6,021,813 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 10781.251953125,
+    "host_ops": 0,
+    "progress": "两步共核对 64 份 MoE 输入，Engram 共查 1,536 行。另用 32 份不同历史单测查表 3 步，主机计算哈希，设备通过 C2C 读取 BF16 数据，2,304 个行号和 1,179,648 字节全部匹配。",
+    "todo": "本行计划的连续解码步数已验完。专家计算见 MoE 行。",
+    "review": "12-12｜仅重编并运行 mHC 入口。FU 指令超出本地 iMEM 容量，整段输出及缓存待验。",
+    "detail": "32 个请求分别核对了位置 32 至 33 的结果。第 2 步使用第 1 步写出的状态。",
+    "pipeline": "B32 第 1 步",
+    "segments": null,
+    "step2": "B32 第 2 步",
+    "step3": null,
+    "trace_scope": "共 8 段，通过设备输出文件衔接。两步都重跑了注意力核心，其余阶段采用已核对的实测记录。",
+    "idle": null,
+    "total_window": 8233214,
+    "net_window": 6021813
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "第 1 步，B32×T1，位置 32。J 含外存，扣除各段诊断回读；斜杠后值为调用内扣除空闲页等待的 6,021,813 拍。首输入至最终输出就绪 8,233,214 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "独立混合历史查表通过：32 请求 × 3 步，2,304 个行号、1,179,648 字节与参考逐位一致；host hash，C2C 读 BF16 行。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 2,501,994 / 2,607,169 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 2,474,987 / 2,579,586。L14_decode1 attention core 原址导出 KV，输出就绪提前 20,644 周期，含回读节省 3,748 周期。L14_decode1 core 相对全页双侧布局再节省 31,578 周期，含回读节省 31,578 周期。L14_decode1 重放core调用内扣除页等待，MXM 13.41%、VXM 1.97%。L14_decode2 attention core 原址导出 KV，输出就绪提前 18,241 周期，含回读节省 833 周期。L14_decode2 core 相对全页双侧布局再节省 43,354 周期，含回读节省 43,354 周期。L14_decode2 重放core调用内扣除页等待，MXM 13.24%、VXM 1.96%。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "todo": {
+      "comment": [
+        "64 次逐请求 MoE 输入检查通过。Engram 共查 1,536 行，本层压缩 KV 为 16 / 17 行。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L14_decode1_passive_cache_output/runtime.pipeline.csv"
+    },
+    "step2": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L14_decode2_passive_cache_output/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

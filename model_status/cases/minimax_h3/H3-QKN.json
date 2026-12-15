@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 7,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-QKN",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · Q/K 逐头 RMSNorm",
+    "shape": "B1 / S8 / 56 头 / D128",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "BF16 输入；官方 BF16 gamma 展开为 FP32，FP32 输出",
+    "result": "已通过",
+    "error": 0.0,
+    "cosine": null,
+    "cycles": 20992.0,
+    "mxm": "0.000% / 0.000%",
+    "vxm": "1.324% / 1.913%",
+    "timing": "初始输入至输出就绪，含等待；斜杠前值按此窗口的平均指令占用率，诊断回读另计",
+    "container_kib": 215.6181640625,
+    "host_ops": 0.0,
+    "progress": "独立算子；固定随机边界输入。 q 超差 0，k 超差 0。相对官方权重 FP32 参考最大 L2 0.0000%。",
+    "todo": null,
+    "review": "本版本验收通过",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 20992.0,
+    "net_window": 14535
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/head_norm_s8/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

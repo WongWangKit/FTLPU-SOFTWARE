@@ -1,0 +1,64 @@
+{
+  "sheet": "H3",
+  "order": 11,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-FULL",
+    "model": "H3 整体集成",
+    "scope": "完整 t2va 生成",
+    "shape": "固定提示词、采样步和种子",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "待验",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "后续整机集成项。本轮跟踪六个模块的边界和代表层。",
+    "todo": "文本前端、50 层、多步去噪、音视频解码。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 11,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L20",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 20 层自己生成全局 KV 和索引，KV 压缩比为 1。",
+    "shape": "32 个请求，每步各 1 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "连续 2 步的 MoE 输入均通过检查",
+    "error": 0.0047292024220547246,
+    "cosine": 0.9999888173821,
+    "cycles": 4505586,
+    "mxm": "46.924% / 66.790%",
+    "vxm": "1.414% / 2.013%",
+    "timing": "第 1 步（位置 32）。从开始装载输入到 MoE 输入就绪，共 4,971,207 拍。扣除外存等待后的统计窗口为 3,492,526 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 7421.3251953125,
+    "host_ops": 0,
+    "progress": "每个请求的 MoE 输入均通过检查，窗口缓存的旧行和新增行逐位匹配。另将全局 KV 单独量化到 FP4 再还原，注意力输出相对 L2 差异为 10.40%。只对索引的 Q、K 做同样处理时，索引得分差异为 17.93%。",
+    "todo": "本行计划的连续解码步数已验完。专家计算见 MoE 行。",
+    "review": "12-12｜仅重编并运行 mHC 入口。FU 指令超出本地 iMEM 容量，整段输出及缓存待验。 独立 RMSNorm 在逻辑周期 124 遇到已退役的 VXM 指令。",
+    "detail": "32 个请求分别核对了位置 32 至 33 的结果。第 2 步使用第 1 步写出的状态。",
+    "pipeline": "B32 第 1 步",
+    "segments": "B1 长缓存 Top512",
+    "step2": "B32 第 2 步",
+    "step3": null,
+    "trace_scope": "两步各有 7 段。每步都重跑了注意力核心，其余阶段采用该位置已核对的实测记录。U 列另测单请求在位置 512 从 513 条 KV 中选 512 条，从加载投影结果计到注意力输出就绪。",
+    "idle": "优化前空闲标记",
+    "total_window": 4971207,
+    "net_window": 3492526
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "第 1 步，B32×T1，位置 32。J 含外存并扣除各段诊断回读。斜杠后值为调用内扣除空闲页等待的 3,492,526 拍。首输入至 MoE 输入就绪 4,971,207 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "局部通过｜Global KV、Index K 与单步打分；本层 Q 与滑窗单步更新；单步 attention core 本轮 B32 验收 共享 S32 前缀，位置 32。32 个独立请求均核对 MoE 输入，窗口历史和新增行逐位吻合。 单独对全局 KV 做官方 FP4 QDQ，context 相对 L2 差 10.40%。 单独对 Indexer Q/K 做官方 FP4 QDQ，score 相对 L2 差 17.93%。 各段通过实际设备输出文件交接。流水和 ICU 见 deepseek_v41_flash_layer20_pre_moe_decode_b32/step1。",
+        "原测试记录"
+      ]
+    },
+    "review": {
+      "comment": [
+        "端到端数值通过\n11-30 双空闲 2,126,644 → 2,034,671 拍。复用入口 mHC，7 项通过原数值阈值，其中 7 项与存档逐位一致。流水见 deepseek_v41_decoder_idle_audit/L20/decode/optimized。\nL20 布局优化：位置 32 同工具链至 MoE 输入实测节省 135,390 拍；位置 33 的缓存交接及两步各 32 请求已复核。\n12-01 Window KV 前缀实验。两步至 MoE 输入共慢 103,936 拍（1.04%），沿用原布局。位置 33 少搬运 32,768 个向量，含输入装载仍慢 2,404 拍。两步 attention core 含首步输出交接共慢 47,379 拍。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_b32_layout_ab/pos32/qpv/pre_moe/runtime.pipeline.csv"
+    },
+    "segments": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_long_decode_position512_b1/runtime.pipeline.csv"
+    },
+    "step2": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_b32_layout_ab/pos33/qpv/pre_moe/runtime.pipeline.csv"
+    },
+    "trace_scope": {
+      "comment": [
+        "T、V 均为七段实际流水，重跑 attention core，其余阶段复用各位置的设备实测；已逐字节核对阶段边界。\n位置 512 的 B1 分支见 U 列和「Decoder 利用率」。周期重复的 32 行 L20 输入，经真实权重和绝对位置 RoPE 生成 513 条全局 KV；测试计时从已投影数据装载至 context 就绪。",
+        "原测试记录"
+      ]
+    },
+    "idle": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/decode/optimized/audit/idle.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

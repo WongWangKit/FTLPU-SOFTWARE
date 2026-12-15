@@ -1,0 +1,91 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 7,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L1",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 1 层先用 Engram 查表，再做滑动窗口注意力。",
+    "shape": "32 个请求，每步各 1 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "连续 3 步的 MoE 输入均通过检查",
+    "error": 0.00333911548934322,
+    "cosine": 0.9999944273346896,
+    "cycles": 7150753,
+    "mxm": "63.009% / 67.982%",
+    "vxm": "1.274% / 1.374%",
+    "timing": "第 1 步（位置 32）。从开始装载输入到 MoE 输入就绪，共 7,150,753 拍。扣除外存等待后的统计窗口为 6,627,597 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 8818.560546875,
+    "host_ops": 0,
+    "progress": "32 个请求各自计算 Engram 哈希，连续查表 3 步。2,304 个行号和读出的 1,179,648 字节全部匹配。第 1 步还检查了权重投影和四路门控，残差相对 L2 误差为 0.1217%。",
+    "todo": "本行计划的连续解码步数已验完。专家计算见 MoE 行。",
+    "review": "12-12｜B32 单步已从独立 Plan 生成 raw-macro。VXM 队列 1 需要 14277 字，容量 2048 字。MoE 输入和 KV 尚待验收。 MXM 队列也超限（93907/65536）。",
+    "detail": "32 个请求分别核对了位置 32 至 34 的结果。第 2 步使用第 1 步写出的状态。",
+    "pipeline": "B32 第 1 步",
+    "segments": null,
+    "step2": "B32 第 2 步",
+    "step3": "B32 第 3 步",
+    "trace_scope": "流水图显示一次完整的设备执行。",
+    "idle": null,
+    "total_window": 7150753,
+    "net_window": 6627597
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "第 1 步，B32×T1，位置 32。J 含外存，扣除各段诊断回读；斜杠后值为调用内扣除空闲页等待的 6,627,597 拍。首输入至最终输出就绪 7,150,753 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "Engram 增量查表子项已通过。 B32 × T1 连续 3 步，Engram 每请求独立哈希和 C2C 索引查表通过。2,304 个行号、1,179,648 字节完全匹配。各步 ingress 周期 76,992、77,181、77,077。此段仅 C2C，MXM/VXM 发射均为 0。 第 1 步的 Wkv、四路门控及 residual 已通过；residual 相对 L2 0.1217%。 该子图含外存 2,848,179 周期，净计算窗口 MXM 95.83%、VXM 1.00%。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 5,313,799 / 5,357,868 / 5,359,869 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 5,297,867 / 5,333,744 / 5,335,745。L1_decode1 已实测节省 3,011,044 周期。L1_decode1 重放program调用内扣除页等待，MXM 67.98%、VXM 1.37%。L1_decode2 已实测节省 3,010,107 周期。L1_decode2 重放program调用内扣除页等待，MXM 67.97%、VXM 1.30%。L1_decode3 已实测节省 3,010,320 周期。L1_decode3 重放program调用内扣除页等待，MXM 67.96%、VXM 1.31%。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L1_decode1_overlap/runtime.pipeline.csv"
+    },
+    "step2": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L1_decode2_overlap/runtime.pipeline.csv"
+    },
+    "step3": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L1_decode3_overlap/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

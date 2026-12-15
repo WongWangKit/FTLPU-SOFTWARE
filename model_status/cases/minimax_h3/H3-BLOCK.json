@@ -1,0 +1,64 @@
+{
+  "sheet": "H3",
+  "order": 10,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-BLOCK",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · 完整 DiT block",
+    "shape": "packed tokens / H5376",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "待验",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "后续集成项。已验收第 0 层 attention；FFN 单列验收。",
+    "todo": "代表层两项通过后，再核对调制、残差和完整 block 输出。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

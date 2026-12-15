@@ -1,0 +1,88 @@
+{
+  "sheet": "DeepSeek4.1 Decode",
+  "order": 9,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L3",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 3 层读取上游生成的 KV 和索引。它代表 15 个同类层。",
+    "shape": "32 个请求，每步各 1 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "连续 2 步的 MoE 输入均通过检查",
+    "error": 0.0022982211626900806,
+    "cosine": 0.9999973592931041,
+    "cycles": 3685956,
+    "mxm": "51.838% / 67.869%",
+    "vxm": "1.680% / 2.200%",
+    "timing": "第 1 步（位置 32）。从开始装载输入到 MoE 输入就绪，共 4,002,145 拍。扣除外存等待后的统计窗口为 3,056,803 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": 5717.3310546875,
+    "host_ops": 0,
+    "progress": "两步分别读取第 2 层的 16 行和 17 行压缩 KV。由于历史较短，所有可见行都被选中。64 份 MoE 输入全部通过检查。",
+    "todo": "本行计划的连续解码步数已验完。专家计算见 MoE 行。",
+    "review": "12-12｜仅重编并运行 mHC 入口。FU 指令超出本地 iMEM 容量，整段输出及缓存待验。",
+    "detail": "32 个请求分别核对了位置 32 至 33 的结果。第 2 步使用第 1 步写出的状态。",
+    "pipeline": "B32 第 1 步",
+    "segments": null,
+    "step2": "B32 第 2 步",
+    "step3": null,
+    "trace_scope": "共 5 段，通过设备输出文件衔接。两步都重跑了注意力核心，其余阶段采用已核对的实测记录。",
+    "idle": null,
+    "total_window": 4002145,
+    "net_window": 3056803
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "第 1 步，B32×T1，位置 32。J 含外存，扣除各段诊断回读；斜杠后值为调用内扣除空闲页等待的 3,056,803 拍。首输入至最终输出就绪 4,002,145 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "单序列 T1 子项已通过（位置 129）：64 头 attention context。 【计算空泡】基线各段输入装载至输出就绪合计，MXM Compute 与有效 VXM 槽同时空闲 1,356,107 / 1,367,496 周期。连 MXM Load/Dequant 和 VXM Bypass 也没有发射的周期为 1,334,092 / 1,345,481。L3_decode1 core 按该层真实输入与原版本相比节省 58,430 周期，含回读节省 41,534 周期。L3_decode1 重放core调用内扣除页等待，MXM 13.41%、VXM 1.97%。L3_decode2 core 按该层真实输入与原版本相比节省 67,803 周期，含回读节省 50,395 周期。L3_decode2 重放core调用内扣除页等待，MXM 13.24%、VXM 1.96%。 逐段明细见 results/deepseek_v41_flash_encoder_idle。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L3_decode1_passive_cache_output/runtime.pipeline.csv"
+    },
+    "step2": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_encoder_idle/L3_decode2_passive_cache_output/runtime.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

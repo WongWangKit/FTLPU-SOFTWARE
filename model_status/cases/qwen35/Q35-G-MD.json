@@ -1,0 +1,64 @@
+{
+  "sheet": "Qwen3.5",
+  "order": 14,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q35-G-MD",
+    "model": "Qwen3.5-0.8B",
+    "scope": "GDN attention 连续 128 步 decode",
+    "shape": "B1 / past32 + 128 / H1024",
+    "target": "LPU32",
+    "precision": "官方权重；BF16/FP32 状态",
+    "result": "未开始",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "现有 Q35-G 仅 step0 单步，状态漂移未知",
+    "todo": "每步 recurrent/Conv state 正确演进；末步误差与首步同量级",
+    "review": "待执行",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

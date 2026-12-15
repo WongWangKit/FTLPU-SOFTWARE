@@ -1,0 +1,106 @@
+{
+  "sheet": "DeepSeek4.1",
+  "order": 11,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "DS-L20",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "scope": "第 20 层自己生成全局 KV 和索引，KV 压缩比为 1。",
+    "shape": "1 个请求，32 个 token，每个 token 有 4 路残差，每路 5120 个值。",
+    "target": "LPU32",
+    "precision": "使用官方 FP8 权重和 E8M0 缩放系数。计算时将权重还原为 BF16，激活也用 BF16。",
+    "result": "32 个 token 的 MoE 输入通过检查",
+    "error": 0.00566454586845521,
+    "cosine": 0.999983957696379,
+    "cycles": 4366484,
+    "mxm": "48.692% / 68.031%",
+    "vxm": "1.306% / 1.825%",
+    "timing": "从开始装载输入到 MoE 输入就绪，共 4,685,548 拍。扣除外存等待后的统计窗口为 3,353,577 拍。J 列按各段统计，输出就绪后的诊断回读另计。",
+    "container_kib": "七段实际 ICU 分别导出",
+    "host_ops": 0,
+    "progress": "注意力输出直接用于输出投影。MoE 输入、四路残差等 7 项均达到原误差要求。全局 KV、窗口 KV 和索引键来自上游的设备运行。",
+    "todo": "本行范围已验完。",
+    "review": "11 月 30 日复测入口混合运算（mHC）后，7 项数值检查均通过。MXM 和 VXM 同时没有有效计算的时间从 2,709,154 拍降到 2,057,841 拍。把两组查询头分给两个半球后，注意力核心的有效乘加利用率从 2.18% 提高到 3.89%。",
+    "detail": "分 7 段运行，后一段读取前一段保存的设备输出。",
+    "pipeline": "S32 完整流水",
+    "segments": "S32 共享 KV core",
+    "step2": null,
+    "step3": null,
+    "trace_scope": "7 段通过设备输出文件衔接。32 个查询共用一次加载的 KV，注意力结果用于输出投影。含外存耗时从 4,894,792 拍降到 4,685,548 拍。",
+    "idle": "查看空闲标记",
+    "total_window": 4685548,
+    "net_window": 3353577
+  },
+  "meta": {
+    "id": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_chain/runtime.pipeline.csv"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "timing": {
+      "comment": [
+        "B1×S32。J 为各段冷启动至就绪之和。首输入至 MoE 输入就绪 4,685,548 拍，含段间交接。K/L 的净窗为 3,353,577 拍。",
+        "原测试记录"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "共享 KV attention core 的实测 context 送入输出投影。按原阈值核对 MoE 输入、四路 residual 等七项。全局及窗口 KV、Index K 沿用本次链引用的上游设备产物。",
+        "原测试记录"
+      ]
+    },
+    "review": {
+      "comment": [
+        "11-25｜七段设备输出与同源端到端参考复核\n11-30 双空闲 2,709,154 → 2,057,841 拍。复用入口 mHC，7 项通过原数值阈值，其中 6 项与存档逐位一致。流水见 deepseek_v41_decoder_idle_audit/L20/prefill/optimized。 S32 attention core 的硬件收尾对照，双空闲 1,322,862 → 1,318,894 拍，32 个 context 逐位一致。 S32 core 将两组 Q head 分给两侧，同工具链对照双空闲 1,315,894 → 770,153 拍，有效 MAC 2.18% → 3.89%。",
+        "原测试记录"
+      ]
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_chain/runtime.pipeline.csv"
+    },
+    "segments": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_ddr/runtime.pipeline.csv"
+    },
+    "trace_scope": {
+      "comment": [
+        "7 段实际 ICU。共享 KV 只装载一次，32 个 query 在一次调用内计算；层尾消费实际 context。段间使用文件交接。含外存从 4,894,792 拍降至 4,685,548 拍。",
+        "原测试记录"
+      ]
+    },
+    "idle": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_chain/audit/idle.pipeline.csv"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

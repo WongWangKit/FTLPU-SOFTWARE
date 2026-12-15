@@ -1,0 +1,94 @@
+{
+  "sheet": "Qwen3.5",
+  "order": 9,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q35-FF32",
+    "model": "Qwen3.5-0.8B",
+    "scope": "独立 FFN decode",
+    "shape": "B32 / 1 token/请求 / H1024",
+    "target": "LPU32（文档配置）",
+    "precision": "官方 W8A16",
+    "result": "历史记录通过",
+    "error": 0.00745425848502511,
+    "cosine": null,
+    "cycles": 235707,
+    "mxm": "历史 72.999% / 待核",
+    "vxm": "历史 0.570% / 待核",
+    "timing": "独立FFN输入至最后trace事件；含输出传输。历史窗口 MXM 72.9991%，VXM 0.5702%。",
+    "container_kib": 65.48046875,
+    "host_ops": 0,
+    "progress": "Gate/Up/SwiGLU/Down；不含 attention/residual",
+    "todo": "不能代替完整 decoder decode 验收",
+    "review": "待按当前版本复核",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": "待核",
+    "net_window": "待核"
+  },
+  "meta": {
+    "id": {
+      "comment": [
+        "原测试记录：E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE/results/qwen3_5_0_8b_decode_ffn/batch32/summary.json\n原记录SHA256：6d2ab1ad08ec829d1142f018f18bf3491050f9d7787c0f5beddf514aa77c983d\n本轮保留原总表数据；不重新执行模型测试。",
+        "作者"
+      ]
+    },
+    "target": {
+      "comment": [
+        "配置型号来源：compiler/docs/qwen3_5_decode_ffn.md（该记录未嵌入完整配置）\n仅标明该历史测试使用的配置型号，不将当前磁盘配置参数反套到旧测试。",
+        "作者"
+      ]
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "mxm": {
+      "comment": [
+        "实际runtime CSV：E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE/results/qwen3_5_0_8b_decode_ffn/batch32/runtime.pipeline.csv\nSHA256：9548ceb9f6411d7cad54faacdcef8bfd6556d044c66dc1d9dccf9ed2333a2447\n窗口：[0, 235707)，与本行“记录周期”一致。trace末周期=235707。\nMXM Compute活跃周期合计=344128；MXM数=2。\n按每单元区间并集去重，均值=344128/(2*235707)。Load/Dequant不计；未校正lane/tile有效数据，不是FLOP利用率。",
+        "作者"
+      ]
+    },
+    "vxm": {
+      "comment": [
+        "实际runtime CSV：E:\\timesintelli\\workspace2\\FTLPU-SOFTWARE/results/qwen3_5_0_8b_decode_ffn/batch32/runtime.pipeline.csv\nSHA256：9548ceb9f6411d7cad54faacdcef8bfd6556d044c66dc1d9dccf9ed2333a2447\n窗口：[0, 235707)，与本行“记录周期”一致。trace末周期=235707。\n8个镜像ALU对（16个物理ALU）；活跃周期合计=10752；统计单元数=8。\n非Bypass/Nop指令按每单元区间并集去重，均值=10752/(8*235707)。未校正有效lane，未推测未记录的FU内部延迟。",
+        "作者"
+      ]
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

@@ -1,0 +1,2283 @@
+{
+  "version": 1,
+  "source": "LPU模型测试状态.xlsx",
+  "sha256": "915b36a39f6cedb0e1ee455f1562fad671cbabf69651b0d7110f5de230131c7b",
+  "sheets": [
+    {
+      "title": "Qwen2.5",
+      "group": "qwen25",
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "Qwen2.5 · 测试关键指标",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "利用率顺序为含外存 / 扣除外存等待。两个窗口的周期数见 Z、AA 列。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "用例ID",
+          "模型",
+          "测试范围",
+          "输入形状",
+          "LPU配置型号",
+          "权重与精度",
+          "记录结论",
+          "主输出相对L2/NRMSE",
+          "主输出 cosine",
+          "记录周期",
+          "MXM 利用率",
+          "VXM 利用率",
+          "计时范围",
+          "runtime容器 KiB",
+          "Host计算操作",
+          "当前进展（文字）",
+          "待补项",
+          "当前版本复核",
+          "阶段状态",
+          "完整流水图",
+          "分段流水图",
+          "第 2 步流水图",
+          "第 3 步流水图",
+          "流水图范围与重跑阶段",
+          "空闲周期流水图",
+          "含外存窗口（拍）",
+          "净窗口（拍）"
+        ]
+      ],
+      "meta": {},
+      "tables": [
+        "TestsQ25"
+      ],
+      "import_ids": [
+        "Q25-P",
+        "Q25-D",
+        "Q25-OFF-P",
+        "Q25-MD128",
+        "Q25-L32K",
+        "Q25-VB",
+        "Q25-FULL"
+      ]
+    },
+    {
+      "title": "Qwen3.5",
+      "group": "qwen35",
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "Qwen3.5 · 测试关键指标",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "利用率顺序为含外存 / 扣除外存等待。两个窗口的周期数见 Z、AA 列。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "用例ID",
+          "模型",
+          "测试范围",
+          "输入形状",
+          "LPU配置型号",
+          "权重与精度",
+          "记录结论",
+          "主输出相对L2/NRMSE",
+          "主输出 cosine",
+          "记录周期",
+          "MXM 利用率",
+          "VXM 利用率",
+          "计时范围",
+          "runtime容器 KiB",
+          "Host计算操作",
+          "当前进展（文字）",
+          "待补项",
+          "当前版本复核",
+          "阶段状态",
+          "完整流水图",
+          "分段流水图",
+          "第 2 步流水图",
+          "第 3 步流水图",
+          "流水图范围与重跑阶段",
+          "空闲周期流水图",
+          "含外存窗口（拍）",
+          "净窗口（拍）"
+        ]
+      ],
+      "meta": {},
+      "tables": [
+        "TestsQ35"
+      ],
+      "import_ids": [
+        "Q35-L",
+        "Q35-F",
+        "Q35-FF1",
+        "Q35-FF32",
+        "Q35-FF64",
+        "Q35-G1",
+        "Q35-G32",
+        "Q35-PLANAR",
+        "Q35-G-MD",
+        "Q35-L32K",
+        "Q35-VB",
+        "Q35-FULL"
+      ]
+    },
+    {
+      "title": "H3",
+      "group": "minimax_h3",
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "MiniMax H3 · 条件编码、音视频 VAE 与联合去噪",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "H3 第 0 层 FFN 更新至 2026-12-13，其余用例沿用原记录。利用率按含外存和扣除纯等页两个窗口统计，对应周期见 Z、AA 列。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "用例ID",
+          "模型",
+          "测试范围",
+          "输入形状",
+          "LPU配置型号",
+          "权重与精度",
+          "记录结论",
+          "主输出相对L2/NRMSE",
+          "主输出 cosine",
+          "记录周期",
+          "MXM 利用率",
+          "VXM 利用率",
+          "计时范围",
+          "runtime容器 KiB",
+          "Host计算操作",
+          "当前进展（文字）",
+          "待补项",
+          "当前版本复核",
+          "阶段状态",
+          "完整流水图",
+          "分段流水图",
+          "第 2 步流水图",
+          "第 3 步流水图",
+          "流水图范围与重跑阶段",
+          "空闲周期流水图",
+          "含外存窗口（拍）",
+          "净窗口（拍）"
+        ]
+      ],
+      "meta": {},
+      "tables": [
+        "TestsH3"
+      ],
+      "import_ids": [
+        "H3-WEIGHTS",
+        "H3-QKN",
+        "H3-QKV",
+        "H3-ATTN",
+        "H3-BLOCK",
+        "H3-FULL",
+        "H3-ROPE",
+        "H3-CTX-H0",
+        "H3-QKV-S320",
+        "H3-ATTN-HIDDEN-S8",
+        "H3-ATTN-HIDDEN-S320",
+        "H3-ENC-LANG-ATTN",
+        "H3-ENC-LANG-FFN",
+        "H3-ENC-VIS-BLOCK",
+        "H3-ENC-COND-IO",
+        "H3-OMNI-FFN",
+        "H3-OMNI-COND",
+        "H3-VIS-ENC-CONV",
+        "H3-VIS-ENC-LATENT",
+        "H3-VIS-DEC-IN-SM",
+        "H3-VIS-DEC-IN-LG",
+        "H3-VIS-DEC-ATTN",
+        "H3-VIS-DEC-FFN",
+        "H3-VIS-DEC-OUT-LG",
+        "H3-AUD-ENC-CONV",
+        "H3-AUD-ENC-LATENT",
+        "H3-AUD-DEC-UP",
+        "H3-AUD-DEC-WAVE"
+      ]
+    },
+    {
+      "title": "DeepSeek4.1",
+      "group": "deepseek41/prefill",
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "DeepSeek V4.1 Flash　处理输入序列（Prefill）",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "1 个请求，一次处理 32 个 token。各代表层都从四路残差算到 MoE 输入；专家计算在最后一行单独列出。利用率按“含外存 / 扣除外存等待”显示，分母见 Z、AA 列。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "用例ID",
+          "模型",
+          "测试范围",
+          "输入形状",
+          "LPU配置型号",
+          "权重与精度",
+          "记录结论",
+          "主输出相对L2/NRMSE",
+          "主输出 cosine",
+          "记录周期",
+          "MXM 利用率",
+          "VXM 利用率",
+          "计时范围",
+          "runtime容器 KiB",
+          "Host计算操作",
+          "当前进展（文字）",
+          "待补项",
+          "当前版本复核",
+          "阶段状态",
+          "完整流水图",
+          "分段流水图",
+          "第 2 步流水图",
+          "第 3 步流水图",
+          "流水图范围与重跑阶段",
+          "空闲周期流水图",
+          "含外存窗口（拍）",
+          "净窗口（拍）"
+        ]
+      ],
+      "meta": {},
+      "tables": [
+        "TestsDS"
+      ],
+      "import_ids": [
+        "DS-L0",
+        "DS-L1",
+        "DS-L2",
+        "DS-L3",
+        "DS-L14",
+        "DS-L20",
+        "DS-L21",
+        "DS-L24",
+        "DS-L36",
+        "DS-L39",
+        "DS-MOE"
+      ]
+    },
+    {
+      "title": "DeepSeek4.1 Decode",
+      "group": "deepseek41/decode",
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "DeepSeek V4.1 Flash　逐步生成（Decode）",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "B32，每步每请求 1 token。R 列记录 12 月 12 日的兼容性复核。H–O、Z–AA 的数值及流水图来自原验收版本。当前版本尚无完整输出，含外存和扣除等待两种口径的利用率均待实测。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "用例ID",
+          "模型",
+          "测试范围",
+          "输入形状",
+          "LPU配置型号",
+          "权重与精度",
+          "历史验收结论",
+          "主输出相对L2/NRMSE",
+          "主输出 cosine",
+          "记录周期",
+          "MXM 利用率",
+          "VXM 利用率",
+          "计时范围",
+          "runtime容器 KiB",
+          "Host计算操作",
+          "历史验证范围",
+          "待补项",
+          "当前版本复核",
+          "历史阶段状态",
+          "完整流水图",
+          "分段流水图",
+          "第 2 步流水图",
+          "第 3 步流水图",
+          "流水图范围与重跑阶段",
+          "空闲周期流水图",
+          "含外存窗口（拍）",
+          "净窗口（拍）"
+        ]
+      ],
+      "meta": {},
+      "tables": [
+        "TestsDSDecode"
+      ],
+      "import_ids": [
+        "DS-L0",
+        "DS-L1",
+        "DS-L2",
+        "DS-L3",
+        "DS-L14",
+        "DS-L20",
+        "DS-L21",
+        "DS-L24",
+        "DS-L36",
+        "DS-L39",
+        "DS-MOE"
+      ]
+    },
+    {
+      "title": "部署就绪度",
+      "group": null,
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "部署就绪度 · 上线前必须补齐的项",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "本表只列部署就绪度缺口，不重复已有算子级结果；状态取值：未开始／部分／阻塞／已通过。优先级 P0＝不补无法声称可部署，P1＝影响性能与稳定性。验收标准须可判定，不接受\"看情况\"。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "编号",
+          "就绪项",
+          "分类",
+          "优先级",
+          "适用模型",
+          "当前状态",
+          "现有证据",
+          "缺口说明",
+          "验收标准",
+          "阻断关系",
+          "备注"
+        ],
+        [
+          "R01",
+          "完整模型端到端（多层 + embedding + LM head + 采样）",
+          "模型完整性",
+          "P0",
+          "Qwen2.5 / Qwen3.5 / DeepSeek4.1",
+          "未开始",
+          "三种语言模型的已记录结果覆盖单层或子模块。",
+          "无 embedding、无 LM head、无多层串联、无采样与停止条件",
+          "至少 Qwen3.5-0.8B 全层跑通 prefill+decode，贪心解码 32 token 与参考逐 token 一致",
+          "阻塞 TTFT/TPOT 与质量评估",
+          "建议先选参数最小的模型打通"
+        ],
+        [
+          "R02",
+          "连续多步 decode 与状态演进",
+          "状态演进",
+          "P0",
+          "Qwen2.5 / Qwen3.5 / DeepSeek4.1",
+          "部分",
+          "DeepSeek 已有 SWA B2 单步和 L2 Global KV 增量子测；Qwen 用例含单步或 step0。",
+          "误差累积、KV 增长、recurrent/Conv state 漂移均未知",
+          "≥128 步连续 decode，末步 relative L2 与首步同量级且 <1%，状态无漂移",
+          "阻塞长对话场景",
+          "Q35-G 每步 state/Conv 经 DDR，需一并观察"
+        ],
+        [
+          "R03",
+          "长序列 prefill（2K / 8K / 32K）",
+          "序列长度",
+          "P0",
+          "Qwen2.5 / Qwen3.5 / DeepSeek4.1",
+          "未开始",
+          "DeepSeek 独立 SWA 核 S128/S160 已通过；长上下文整层待验。Qwen 现有记录以短序列为主。",
+          "DeepSeek 的长序列 attention+mHC 未通过；尚待验证真实 CSA2 剪枝和 GDN 长序列。",
+          "2K/8K/32K 三档各跑通，跨窗与 sink 行为正确，数值仍在原阈值内",
+          "阻塞长上下文产品形态",
+          "现有 runtime 容器仅 38.9~1362 KiB，容量先要评估"
+        ],
+        [
+          "R04",
+          "变长 batch 与连续批处理",
+          "并发",
+          "P0",
+          "Qwen3.5 / DeepSeek4.1",
+          "部分",
+          "固定 B1/B32/B64；Q35-G 的 B32 周期为 B1 的 32.0 倍",
+          "GDN 为纯串行；无变长 batch、无动态加入退出",
+          "变长 batch 混合（1/4/16/32）吞吐随 batch 单调上升；GDN 的 B32 周期 < B1×8",
+          "阻塞服务吞吐",
+          "Q35-FF 的 B32/B1 为 1.08 倍，说明 FFN 已有并行，可作参照"
+        ],
+        [
+          "R05",
+          "当前版本复核",
+          "可信度",
+          "P0",
+          "四个模型",
+          "部分",
+          "DeepSeek encoder 五种代表层的 S32、decoder 五种代表层的 S32 和 B32 单步均已分段验证至 MoE 输入。其他历史用例仍需按当前版本复核。",
+          "语言模型的历史用例仍需复核。",
+          "13 条历史用例按当前编译器与 runtime 重跑并签收。",
+          "阻塞以上全部结论的有效性",
+          "Q25-D 的 K cache 仍有 1 个 mismatch"
+        ],
+        [
+          "R06",
+          "DeepSeek MoE / expert routing",
+          "模型完整性",
+          "P1",
+          "DeepSeek4.1",
+          "部分",
+          "共用 MoE 独立验收。S32 路由与共享专家通过；token 4 六路及共享分支、加权合并和 mHC 接口已分段核对。",
+          "S32 全部路由的连续设备执行、单步 decode 端到端及相应性能仍需验收。",
+          "S32 和单 token 均核对 top-6 专家及权重、各专家输出和最终 residual。",
+          "阻塞 DeepSeek 可部署性",
+          "DeepSeek 专项"
+        ],
+        [
+          "R07",
+          "FP8 激活路径",
+          "精度",
+          "P1",
+          "DeepSeek4.1",
+          "待验",
+          "DeepSeek 代表层使用官方 FP8 投影权重与 BF16 激活。",
+          "仅验证 FP8 权重→BF16 激活；FP8 激活路径未验",
+          "FP8 激活端到端 relative L2 <1%，并给出与 BF16 路径的同条件对比",
+          "官方 FP8 激活精度专项；当前 BF16 激活基线单独验收。",
+          "旧 activation-QDQ 产物不得作为通过证据"
+        ],
+        [
+          "R08",
+          "KV cache 容量与淘汰",
+          "内存",
+          "P1",
+          "Qwen2.5 / Qwen3.5 / DeepSeek4.1",
+          "部分",
+          "Q25-D 声明 cache256",
+          "无 GB 级 KV、无分页管理、无驱逐策略",
+          "长上下文压满 KV 不 OOM，淘汰后输出仍正确",
+          "阻塞 并发×长度 的乘积上限",
+          "真实部署 KV 为 GB 级，当前容器量级差距明显"
+        ],
+        [
+          "R09",
+          "DDR 带宽利用率",
+          "性能",
+          "P1",
+          "四个模型",
+          "未开始",
+          "表中无带宽列",
+          "DeepSeek L1 pre-MoE 有 143 页、283,901,952 字节记录；端到端有效 DDR 带宽仍待测。",
+          "端到端带宽利用率达到目标值，并分阶段列出传输字节数",
+          "阻塞性能定档",
+          "LPU 类架构的第一约束，建议优先补列"
+        ],
+        [
+          "R10",
+          "长稳与并发压力",
+          "稳定性",
+          "P1",
+          "四个模型",
+          "未开始",
+          "无",
+          "无长时间运行、无多请求交织、无热与功耗观测",
+          "连续 24h 或 10 万请求无错误，P99 时延稳定在阈值内",
+          "阻塞上线评审",
+          "—"
+        ],
+        [
+          "R11",
+          "Host 侧时延纳入统计口径",
+          "度量",
+          "P1",
+          "四个模型",
+          "部分",
+          "DeepSeek Engram 查表入口已分列 host 地址规划与设备周期。",
+          "同条件下，host 绝对寻址 176.051 ms、设备索引模式的 host 规划 0.422 ms；入口 42,725 / 77,108 周期。hash、行号上传和整层墙钟另计。",
+          "每次验收同时分列 host 墙钟时间与设备周期，并注明是否已缓存",
+          "阻塞端到端时延结论",
+          "Host计算操作=0 仅表示无算子回退"
+        ],
+        [
+          "R13",
+          "H3 文生音视频端到端",
+          "模型完整性",
+          "P0",
+          "MiniMax-H3 Base FL2VA",
+          "部分",
+          "第 0 层 S8 和 S320 已从固定 BF16 hidden 单次运行到 56 头联合 attention 的 O 输出，按三种模态通过数值验收。",
+          "待验 Qwen3-VL 条件编码、Omni FFN、Visual VAE 编码卷积主干、后验采样和解码主干、Audio VAE 编解码。多步生成另行集成。",
+          "固定提示词和种子，逐步核对音视频 latent，并验收双路解码结果。",
+          "影响整段生成验收",
+          "H3 页按六个模块列用例，同构 Transformer 栈各选一层验收 attention 和 FFN。"
+        ]
+      ],
+      "meta": {},
+      "tables": []
+    },
+    {
+      "title": "覆盖度矩阵",
+      "group": null,
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "覆盖度矩阵 ｜ 各模型的部署验证范围",
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "已覆盖＝相应范围有通过记录；部分＝有证据但范围有限；缺失＝尚无通过用例；不适用＝模型无此项。",
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "覆盖维度",
+          "Qwen2.5",
+          "Qwen3.5",
+          "DeepSeek4.1",
+          "H3",
+          "说明"
+        ],
+        [
+          "算子 / 子模块功能正确性",
+          "已覆盖",
+          "已覆盖",
+          "部分",
+          "部分",
+          "DeepSeek 的 SWA、mHC、Engram、压缩/索引和部分专家已有结果。"
+        ],
+        [
+          "单点性能数据（周期 / 利用率）",
+          "已覆盖",
+          "已覆盖",
+          "已覆盖",
+          "部分",
+          null
+        ],
+        [
+          "部署精度路径一致",
+          "部分",
+          "已覆盖",
+          "部分",
+          "部分",
+          "Qwen2.5 使用合成权重。DeepSeek 覆盖 FP8 权重到 BF16 激活。"
+        ],
+        [
+          "多步 decode / 状态演进",
+          "部分",
+          "缺失",
+          "缺失",
+          "不适用",
+          "Qwen 已有单步或 step0。DeepSeek 有局部单步和 Global KV 增量测试；完整请求的连续生成待验。"
+        ],
+        [
+          "变长 batch / 连续批处理",
+          "缺失",
+          "部分",
+          "缺失",
+          "缺失",
+          "有固定 B32/B64，但无变长与动态进出"
+        ],
+        [
+          "KV cache 容量与淘汰",
+          "部分",
+          "缺失",
+          "缺失",
+          "不适用",
+          "仅声明 cache256，且 K cache 有 1 个 mismatch"
+        ],
+        [
+          "长序列 prefill（>1K）",
+          "缺失",
+          "缺失",
+          "缺失",
+          "缺失",
+          "DeepSeek 已有 S128/S160 独立 SWA 核；>1K 的完整文本 prefill 待验。 H3 条件编码器拟先测 S32，尚无 >1K 文本 prefill 结果。"
+        ],
+        [
+          "完整模型端到端",
+          "缺失",
+          "缺失",
+          "缺失",
+          "缺失",
+          "语言模型多层生成待验。"
+        ],
+        [
+          "MoE / expert routing",
+          "不适用",
+          "不适用",
+          "部分",
+          "不适用",
+          "共用 MoE 独立验收。S32 路由与共享专家、token 4 六路专家及合并已分段通过。连续执行见 DS-MOE。"
+        ],
+        [
+          "端到端 TTFT / TPOT 口径",
+          "缺失",
+          "缺失",
+          "缺失",
+          "不适用",
+          "语言模型缺整模型 TTFT/TPOT。"
+        ],
+        [
+          "当前版本复核",
+          "缺失",
+          "缺失",
+          "部分",
+          "部分",
+          "DeepSeek encoder 五种代表层的 S32、decoder 五种代表层的 S32 和 B32 单步均已分段验证至 MoE 输入。"
+        ],
+        [
+          "长稳 / 带宽 / 并发压力",
+          "缺失",
+          "缺失",
+          "缺失",
+          "缺失",
+          "无长时运行，无带宽列"
+        ]
+      ],
+      "meta": {},
+      "tables": []
+    },
+    {
+      "title": "DeepSeek层型分布",
+      "group": null,
+      "rows": [
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "DeepSeek V4.1 Flash 层型分布 · 40 层主干",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "来源：官方 config.json（revision 1bae0e1088993b9b82de08f59de5be5a34e42170）与 model_inventory.json 的 layer_plan。attention_mode：swa_only＝纯滑窗；full＝本层产出 KV/Index 供下游复用；reuse＝复用 owner 的 KV/Index；reindex＝复用 KV 但重算 Index。compress_ratio=0 为纯 SWA，=1 为不压缩，=2 为 2:1 压缩。主干 40 层之外另有 3 层 nextn 预测层，不在本表。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "层号",
+          "段落",
+          "attention_mode",
+          "compress_ratio",
+          "KV 来源层",
+          "Index 来源层",
+          "Engram",
+          "代表层"
+        ],
+        [
+          "L0",
+          "causal_encoder",
+          "swa_only",
+          0,
+          "—",
+          "—",
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L1",
+          "causal_encoder",
+          "swa_only",
+          0,
+          "—",
+          "—",
+          "是",
+          "★ 代表"
+        ],
+        [
+          "L2",
+          "causal_encoder",
+          "full",
+          2,
+          2,
+          2,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L3",
+          "causal_encoder",
+          "reuse",
+          2,
+          2,
+          2,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L4",
+          "causal_encoder",
+          "reuse",
+          2,
+          2,
+          2,
+          "否",
+          null
+        ],
+        [
+          "L5",
+          "causal_encoder",
+          "reuse",
+          2,
+          2,
+          2,
+          "否",
+          null
+        ],
+        [
+          "L6",
+          "causal_encoder",
+          "reuse",
+          2,
+          2,
+          2,
+          "否",
+          null
+        ],
+        [
+          "L7",
+          "causal_encoder",
+          "reuse",
+          2,
+          2,
+          2,
+          "否",
+          null
+        ],
+        [
+          "L8",
+          "causal_encoder",
+          "full",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L9",
+          "causal_encoder",
+          "reuse",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L10",
+          "causal_encoder",
+          "reuse",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L11",
+          "causal_encoder",
+          "reuse",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L12",
+          "causal_encoder",
+          "reuse",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L13",
+          "causal_encoder",
+          "reuse",
+          2,
+          8,
+          8,
+          "否",
+          null
+        ],
+        [
+          "L14",
+          "causal_encoder",
+          "full",
+          2,
+          14,
+          14,
+          "是",
+          "★ 代表"
+        ],
+        [
+          "L15",
+          "causal_encoder",
+          "reuse",
+          2,
+          14,
+          14,
+          "否",
+          null
+        ],
+        [
+          "L16",
+          "causal_encoder",
+          "reuse",
+          2,
+          14,
+          14,
+          "否",
+          null
+        ],
+        [
+          "L17",
+          "causal_encoder",
+          "reuse",
+          2,
+          14,
+          14,
+          "否",
+          null
+        ],
+        [
+          "L18",
+          "causal_encoder",
+          "reuse",
+          2,
+          14,
+          14,
+          "否",
+          null
+        ],
+        [
+          "L19",
+          "causal_encoder",
+          "reuse",
+          2,
+          14,
+          14,
+          "否",
+          null
+        ],
+        [
+          "L20",
+          "decoder",
+          "full",
+          1,
+          20,
+          20,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L21",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          20,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L22",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          20,
+          "否",
+          null
+        ],
+        [
+          "L23",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          20,
+          "否",
+          null
+        ],
+        [
+          "L24",
+          "decoder",
+          "reindex",
+          1,
+          20,
+          24,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L25",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          24,
+          "否",
+          null
+        ],
+        [
+          "L26",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          24,
+          "否",
+          null
+        ],
+        [
+          "L27",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          24,
+          "否",
+          null
+        ],
+        [
+          "L28",
+          "decoder",
+          "reindex",
+          1,
+          20,
+          28,
+          "否",
+          null
+        ],
+        [
+          "L29",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          28,
+          "否",
+          null
+        ],
+        [
+          "L30",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          28,
+          "否",
+          null
+        ],
+        [
+          "L31",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          28,
+          "否",
+          null
+        ],
+        [
+          "L32",
+          "decoder",
+          "reindex",
+          1,
+          20,
+          32,
+          "否",
+          null
+        ],
+        [
+          "L33",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          32,
+          "否",
+          null
+        ],
+        [
+          "L34",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          32,
+          "否",
+          null
+        ],
+        [
+          "L35",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          32,
+          "否",
+          null
+        ],
+        [
+          "L36",
+          "decoder",
+          "reindex",
+          1,
+          20,
+          36,
+          "否",
+          "★ 代表"
+        ],
+        [
+          "L37",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          36,
+          "否",
+          null
+        ],
+        [
+          "L38",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          36,
+          "否",
+          null
+        ],
+        [
+          "L39",
+          "decoder",
+          "reuse",
+          1,
+          20,
+          36,
+          "否",
+          "★ 代表"
+        ]
+      ],
+      "meta": {},
+      "tables": []
+    },
+    {
+      "title": "Decoder 利用率",
+      "group": null,
+      "rows": [
+        [
+          "DeepSeek V4.1 Flash · Decoder 利用率",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "含外存从首次输入装载计到输出就绪，包含 DDR/C2C 和段间交接。末次诊断回读单列。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "净窗取设备调用区间，扣除 MXM、VXM 均空闲的显式外存页等待。与计算重叠的访存、片上 MEM 操作及调度空泡计入。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "LPU32 配置为 2 个 MXM Compute 单元和 8 个 VXM 有效槽。利用率按含外存 / 扣除外存等待显示。",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          "层",
+          "测试",
+          "含外存（拍）",
+          "MXM 利用率",
+          "VXM 利用率",
+          "净窗（拍）",
+          "末次回读（拍）",
+          "实测流水图"
+        ],
+        [
+          "L20",
+          "S32 prefill",
+          4685548,
+          "48.692% / 68.031%",
+          "1.306% / 1.825%",
+          3353577,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L20",
+          "B32 decode · 第 1 步",
+          4971207,
+          "46.924% / 66.790%",
+          "1.414% / 2.013%",
+          3492526,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L20",
+          "B32 decode · 第 2 步",
+          4989935,
+          "46.789% / 66.351%",
+          "1.421% / 2.015%",
+          3518715,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L20",
+          "S32 core · 逐 query 对照",
+          855421,
+          "5.746% / 9.323%",
+          "0.762% / 1.236%",
+          527223,
+          4835,
+          "打开流水图"
+        ],
+        [
+          "L20",
+          "S32 core · 共享 KV",
+          617148,
+          "7.964% / 9.639%",
+          "1.056% / 1.278%",
+          509917,
+          47632,
+          "打开流水图"
+        ],
+        [
+          "L21",
+          "S32 prefill",
+          4029921,
+          "50.820% / 68.040%",
+          "1.459% / 1.954%",
+          3009987,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L21",
+          "B32 decode · 第 1 步",
+          4131064,
+          "50.765% / 64.532%",
+          "1.631% / 2.073%",
+          3249770,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L21",
+          "B32 decode · 第 2 步",
+          4060528,
+          "51.647% / 66.145%",
+          "1.661% / 2.128%",
+          3170515,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L21",
+          "B1 decode · 位置 32",
+          2924981,
+          "68.442% / 80.328%",
+          "0.744% / 0.873%",
+          2492181,
+          25557,
+          "打开流水图"
+        ],
+        [
+          "L24",
+          "S32 prefill",
+          4481713,
+          "49.969% / 67.709%",
+          "1.353% / 1.834%",
+          3307506,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L24",
+          "B32 decode · 第 1 步",
+          4630092,
+          "49.474% / 63.692%",
+          "1.506% / 1.939%",
+          3596489,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L24",
+          "B32 decode · 第 2 步",
+          4602589,
+          "49.814% / 64.418%",
+          "1.528% / 1.977%",
+          3559137,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L36",
+          "S32 prefill",
+          4481713,
+          "49.969% / 67.709%",
+          "1.353% / 1.834%",
+          3307506,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L36",
+          "B32 decode · 第 1 步",
+          4630092,
+          "49.474% / 63.692%",
+          "1.506% / 1.939%",
+          3596489,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L36",
+          "B32 decode · 第 2 步",
+          4602589,
+          "49.814% / 64.418%",
+          "1.528% / 1.977%",
+          3559137,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L39",
+          "S32 prefill",
+          4029921,
+          "50.820% / 68.040%",
+          "1.459% / 1.954%",
+          3009987,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L39",
+          "B32 decode · 第 1 步",
+          4131064,
+          "50.765% / 64.532%",
+          "1.631% / 2.073%",
+          3249770,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L39",
+          "B32 decode · 第 2 步",
+          4060528,
+          "51.647% / 66.145%",
+          "1.661% / 2.128%",
+          3170515,
+          154584,
+          "打开流水图"
+        ],
+        [
+          "L20",
+          "B1 decode · 513 选 512 至 context",
+          1307097,
+          "4.230% / 5.047%",
+          "1.061% / 1.266%",
+          1095707,
+          4851,
+          "打开流水图"
+        ]
+      ],
+      "meta": {
+        "C6": {
+          "format": "#,##0"
+        },
+        "D6": {
+          "format": "0.00%"
+        },
+        "E6": {
+          "format": "0.00%"
+        },
+        "F6": {
+          "format": "#,##0"
+        },
+        "G6": {
+          "format": "#,##0"
+        },
+        "H6": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_chain/runtime.pipeline.csv"
+        },
+        "C7": {
+          "format": "#,##0"
+        },
+        "D7": {
+          "format": "0.00%"
+        },
+        "E7": {
+          "format": "0.00%"
+        },
+        "F7": {
+          "format": "#,##0"
+        },
+        "G7": {
+          "format": "#,##0"
+        },
+        "H7": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_b32_layout_ab/pos32/qpv/pre_moe/runtime.pipeline.csv"
+        },
+        "C8": {
+          "format": "#,##0"
+        },
+        "D8": {
+          "format": "0.00%"
+        },
+        "E8": {
+          "format": "0.00%"
+        },
+        "F8": {
+          "format": "#,##0"
+        },
+        "G8": {
+          "format": "#,##0"
+        },
+        "H8": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_b32_layout_ab/pos33/qpv/pre_moe/runtime.pipeline.csv"
+        },
+        "C9": {
+          "format": "#,##0"
+        },
+        "D9": {
+          "format": "0.00%"
+        },
+        "E9": {
+          "format": "0.00%"
+        },
+        "F9": {
+          "format": "#,##0"
+        },
+        "G9": {
+          "format": "#,##0"
+        },
+        "H9": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_control/runtime.pipeline.csv"
+        },
+        "C10": {
+          "format": "#,##0"
+        },
+        "D10": {
+          "format": "0.00%"
+        },
+        "E10": {
+          "format": "0.00%"
+        },
+        "F10": {
+          "format": "#,##0"
+        },
+        "G10": {
+          "format": "#,##0"
+        },
+        "H10": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L20/prefill/shared_query_ddr/runtime.pipeline.csv"
+        },
+        "C11": {
+          "format": "#,##0"
+        },
+        "D11": {
+          "format": "0.00%"
+        },
+        "E11": {
+          "format": "0.00%"
+        },
+        "F11": {
+          "format": "#,##0"
+        },
+        "G11": {
+          "format": "#,##0"
+        },
+        "H11": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L21/prefill/optimized/runtime.pipeline.csv"
+        },
+        "C12": {
+          "format": "#,##0"
+        },
+        "D12": {
+          "format": "0.00%"
+        },
+        "E12": {
+          "format": "0.00%"
+        },
+        "F12": {
+          "format": "#,##0"
+        },
+        "G12": {
+          "format": "#,##0"
+        },
+        "H12": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L21/decode/optimized/runtime.pipeline.csv"
+        },
+        "C13": {
+          "format": "#,##0"
+        },
+        "D13": {
+          "format": "0.00%"
+        },
+        "E13": {
+          "format": "0.00%"
+        },
+        "F13": {
+          "format": "#,##0"
+        },
+        "G13": {
+          "format": "#,##0"
+        },
+        "H13": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer21_pre_moe_decode_b32/step2/runtime.pipeline.csv"
+        },
+        "C14": {
+          "format": "#,##0"
+        },
+        "D14": {
+          "format": "0.00%"
+        },
+        "E14": {
+          "format": "0.00%"
+        },
+        "F14": {
+          "format": "#,##0"
+        },
+        "G14": {
+          "format": "#,##0"
+        },
+        "H14": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L21/decode_b1/optimized/runtime.pipeline.csv"
+        },
+        "C15": {
+          "format": "#,##0"
+        },
+        "D15": {
+          "format": "0.00%"
+        },
+        "E15": {
+          "format": "0.00%"
+        },
+        "F15": {
+          "format": "#,##0"
+        },
+        "G15": {
+          "format": "#,##0"
+        },
+        "H15": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L24/prefill/optimized/runtime.pipeline.csv"
+        },
+        "C16": {
+          "format": "#,##0"
+        },
+        "D16": {
+          "format": "0.00%"
+        },
+        "E16": {
+          "format": "0.00%"
+        },
+        "F16": {
+          "format": "#,##0"
+        },
+        "G16": {
+          "format": "#,##0"
+        },
+        "H16": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L24/decode/optimized/runtime.pipeline.csv"
+        },
+        "C17": {
+          "format": "#,##0"
+        },
+        "D17": {
+          "format": "0.00%"
+        },
+        "E17": {
+          "format": "0.00%"
+        },
+        "F17": {
+          "format": "#,##0"
+        },
+        "G17": {
+          "format": "#,##0"
+        },
+        "H17": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer24_pre_moe_decode_b32/step2/runtime.pipeline.csv"
+        },
+        "C18": {
+          "format": "#,##0"
+        },
+        "D18": {
+          "format": "0.00%"
+        },
+        "E18": {
+          "format": "0.00%"
+        },
+        "F18": {
+          "format": "#,##0"
+        },
+        "G18": {
+          "format": "#,##0"
+        },
+        "H18": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L36/prefill/optimized/runtime.pipeline.csv"
+        },
+        "C19": {
+          "format": "#,##0"
+        },
+        "D19": {
+          "format": "0.00%"
+        },
+        "E19": {
+          "format": "0.00%"
+        },
+        "F19": {
+          "format": "#,##0"
+        },
+        "G19": {
+          "format": "#,##0"
+        },
+        "H19": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L36/decode/optimized/runtime.pipeline.csv"
+        },
+        "C20": {
+          "format": "#,##0"
+        },
+        "D20": {
+          "format": "0.00%"
+        },
+        "E20": {
+          "format": "0.00%"
+        },
+        "F20": {
+          "format": "#,##0"
+        },
+        "G20": {
+          "format": "#,##0"
+        },
+        "H20": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer36_pre_moe_decode_b32/step2/runtime.pipeline.csv"
+        },
+        "C21": {
+          "format": "#,##0"
+        },
+        "D21": {
+          "format": "0.00%"
+        },
+        "E21": {
+          "format": "0.00%"
+        },
+        "F21": {
+          "format": "#,##0"
+        },
+        "G21": {
+          "format": "#,##0"
+        },
+        "H21": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L39/prefill/optimized/runtime.pipeline.csv"
+        },
+        "C22": {
+          "format": "#,##0"
+        },
+        "D22": {
+          "format": "0.00%"
+        },
+        "E22": {
+          "format": "0.00%"
+        },
+        "F22": {
+          "format": "#,##0"
+        },
+        "G22": {
+          "format": "#,##0"
+        },
+        "H22": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_decoder_idle_audit/L39/decode/optimized/runtime.pipeline.csv"
+        },
+        "C23": {
+          "format": "#,##0"
+        },
+        "D23": {
+          "format": "0.00%"
+        },
+        "E23": {
+          "format": "0.00%"
+        },
+        "F23": {
+          "format": "#,##0"
+        },
+        "G23": {
+          "format": "#,##0"
+        },
+        "H23": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer39_pre_moe_decode_b32/step2/runtime.pipeline.csv"
+        },
+        "C24": {
+          "format": "#,##0"
+        },
+        "D24": {
+          "format": "0.00%"
+        },
+        "E24": {
+          "format": "0.00%"
+        },
+        "F24": {
+          "format": "#,##0"
+        },
+        "G24": {
+          "format": "#,##0"
+        },
+        "H24": {
+          "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/deepseek_v41_flash_layer20_long_decode_position512_b1/runtime.pipeline.csv"
+        }
+      },
+      "tables": []
+    }
+  ]
+}

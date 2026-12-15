@@ -1,0 +1,64 @@
+{
+  "sheet": "Qwen3.5",
+  "order": 17,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q35-FULL",
+    "model": "Qwen3.5-0.8B",
+    "scope": "完整 decoder 全层 prefill + decode 端到端",
+    "shape": "B1 / S32 → 32 token",
+    "target": "LPU32",
+    "precision": "官方 W8A16",
+    "result": "未开始",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "层数以官方 config 为准；现有全部为单层或子模块",
+    "todo": "贪心解码 32 token 与参考逐 token 一致",
+    "review": "待执行",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

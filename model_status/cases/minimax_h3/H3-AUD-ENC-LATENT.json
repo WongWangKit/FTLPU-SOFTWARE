@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 31,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-AUD-ENC-LATENT",
+    "model": "Audio VAE Encoder",
+    "scope": "音频编码出口 · 因果 attention、GeGLU 与后验",
+    "shape": "拟每声道 40 步 / latent 32 通道",
+    "target": "LPU-MAX（计划）",
+    "precision": "官方权重；拟用分块 W8A16",
+    "result": "待测试",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "使用编码端 attention projection 与后验投影的独立参考。",
+    "todo": "分别核对 attention、GeGLU、均值与对数尺度；使用固定噪声验证采样边界。",
+    "review": "待验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/FL2VA/audio_vae/dac_audio_vae.py"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

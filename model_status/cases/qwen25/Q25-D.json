@@ -1,0 +1,70 @@
+{
+  "sheet": "Qwen2.5",
+  "order": 7,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "Q25-D",
+    "model": "Qwen2.5-1.5B",
+    "scope": "decoder 单层 decode",
+    "shape": "B1 / past32 + 1 / cache256",
+    "target": "LPU32",
+    "precision": "完整尺寸合成 W8A16",
+    "result": "需复核",
+    "error": null,
+    "cosine": null,
+    "cycles": 547635,
+    "mxm": "历史 4.789% / 待核",
+    "vxm": "历史 0.472% / 待核",
+    "timing": "实际trace起止；含已记录IO/可能诊断；非整模型TTFT。历史窗口 MXM 4.7886%，VXM 0.4722%。",
+    "container_kib": 544.8125,
+    "host_ops": null,
+    "progress": "runner=passed；日志 K cache 仍有 1 个 mismatch，需复核",
+    "todo": "核对 K cache 判据与单个异常；补连续多步 decode",
+    "review": "待按当前版本复核",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": "待核",
+    "net_window": "待核"
+  },
+  "meta": {
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

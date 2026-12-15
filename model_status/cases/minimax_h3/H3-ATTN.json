@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 9,
+  "tracking": {
+    "owner": "",
+    "stage": "未登记",
+    "updated": "",
+    "blocker": "",
+    "next_action": "",
+    "reviewer": "",
+    "software": "",
+    "cmodel": "",
+    "evidence": "",
+    "icu": "",
+    "command": "",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ATTN",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层 · 联合 attention 至输出投影累加器",
+    "shape": "B1 / 文本2 + 音频2 + 视频4 / 56头",
+    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
+    "precision": "Q/K/V/P BF16，分数和累加 FP32；输出投影分块 W8",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 158001,
+    "mxm": "1.729% / 2.042%",
+    "vxm": "0.329% / 0.389%",
+    "timing": "首笔输入至输出就绪共 158,001 拍。K 为 4 颗 MXM 的 Compute 占用率，L 为 8 个 VXM 控制槽的有效运算占用率。全程 MXM 有效 MAC 利用率 0.478%。扣除输入和纯等页后，MXM / VXM 槽位占用率为 2.042% / 0.389%。",
+    "container_kib": 378.064453125,
+    "host_ops": 0.0,
+    "progress": "已验 QKV → RMSNorm、MM-RoPE、QK、softmax、PV、O。四颗 MXM 同拍装载投影权重 29,440 拍，同拍 Compute 672 拍。QK、PV 均按头分配至四颗 MXM。输出就绪 186,493 → 158,001 拍。与硬件顺序 W8 参考逐元素一致，原权重 FP32 最大相对 L2 3.439%。",
+    "todo": null,
+    "review": "S8 从同一份 hidden 到 56 头 O 已复验，含输入装载 369,204 拍。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 158001,
+    "net_window": 133783
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/joint_output_s8/summary.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "total_window": {
+      "format": "#,##0"
+    },
+    "net_window": {
+      "format": "#,##0"
+    }
+  }
+}

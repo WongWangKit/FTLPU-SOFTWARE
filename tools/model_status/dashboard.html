@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>模型适配看板 · FTLPU</title>
+<style>
+:root{--ink:#172f43;--muted:#586f81;--line:#dbe4ea;--green:#006c64;--soft:#e3f5f0;color:var(--ink);background:#f4f7f9;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}body,h1,h2,p{margin:0}button,select,input{font:inherit;color:inherit;background:white;border:1px solid #cddbe1;border-radius:7px;padding:7px 11px}button,select,summary{cursor:pointer}button:hover,button:focus-visible{color:var(--green);background:var(--soft)}button:focus-visible,a:focus-visible,input:focus,select:focus{outline:2px solid #049a91;outline-offset:2px}
+header{background:#102c40;color:#fff}header>div,main{width:min(96%,1600px);margin:auto}header>div,.row,nav,.filters,.stats,.footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header>div{height:58px}header b{letter-spacing:2px;font-size:17px}header svg{width:26px}header span{color:#c9d9e6;font-size:13px}header i{background:#456070;width:1px;height:17px}.right{margin-left:auto}
+main{padding:25px 0 32px}h1{font-size:25px;letter-spacing:.5px}h2{font-size:18px}small,.note,.footer,dt{color:var(--muted);font-size:13px}
+.stats{margin:18px 0;gap:14px}.card,.panel{background:white;border:1px solid var(--line);border-radius:12px}.card{flex:1;min-width:135px;padding:14px 19px}.card b{font-size:27px;line-height:1.25;display:block;font-variant-numeric:tabular-nums}.card:first-child{color:white;background:#164860;border-color:#164860}.card:first-child small{color:#d1e7ec}.card:nth-child(2) b{color:var(--green)}
+nav{gap:4px;border-bottom:1px solid var(--line);padding:0 12px}nav button,.plain{border:none}nav button{border-radius:0;border-bottom:3px solid transparent;padding:14px 11px 12px}nav button[aria-pressed=true]{border-color:var(--green);color:var(--green);font-weight:700}nav span{font-size:12px;margin-left:7px;color:var(--muted)}
+.filters,.footer{padding:14px 17px;gap:9px}input{flex:1;min-width:200px}.filters select{max-width:220px}.footer{justify-content:space-between}.scroll{overflow:auto;max-height:58vh;min-height:180px}
+table{border-spacing:0;width:100%;font-size:13px;text-align:left}th,td{border-bottom:1px solid #e7edf1;padding:11px 14px;vertical-align:middle}th{position:sticky;top:0;background:#edf3f6;z-index:2;color:#41596b;font-weight:600;white-space:nowrap}th button{padding:0;border:none;background:transparent;font-weight:600}tr:last-child td{border:none}tbody tr:hover{background:#f3faf9}tbody tr[data-key]{cursor:pointer}
+td{min-width:115px;max-width:300px;overflow-wrap:anywhere}td:first-child{min-width:156px}td small{display:block;font-size:12px}.wide{min-width:215px}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.num small{font-variant-numeric:tabular-nums}
+.id{font:600 13px/1.5 Consolas,monospace;color:#006f71;padding:0;text-align:left;overflow-wrap:anywhere}.pill{display:inline-block;padding:2px 9px;border-radius:5px;background:#edf1f5;color:#526979;font-size:12px}.active{background:var(--soft);color:#00635e}.warn{color:#985100;background:#fff1d8}.bar{height:4px;border-radius:3px;background:#edf1f5;margin-top:5px;overflow:hidden}.bar div{height:100%;background:#11988d}.bar.v div{background:#557fb8}.empty{padding:50px;text-align:center}.aux{margin-top:16px;padding:15px 18px}.aux summary{font-weight:600}.aux table{margin-top:10px}.aux td{min-width:125px}.aux .note{padding:8px 0}
+dialog{margin:0 0 0 auto;width:min(730px,100%);max-width:100%;height:100%;max-height:100%;border:none;padding:0;color:inherit;box-shadow:-10px 0 50px #0a23302b}dialog::backdrop{background:#0c23396b}.dhead{position:sticky;top:0;background:white;padding:20px 24px;border-bottom:1px solid var(--line)}#details{padding:8px 24px 32px}dl{display:grid;grid-template-columns:135px minmax(0,1fr);margin:8px 0 20px}dt,dd{margin:0;padding:9px 5px;border-bottom:1px solid #edf2f6;white-space:pre-wrap;overflow-wrap:anywhere}dd small{display:block;margin-top:6px}a{color:#006e80;text-underline-offset:3px}code{overflow-wrap:anywhere}h3{font-size:15px;margin:18px 0 4px;color:var(--green)}[hidden]{display:none!important}
+@media(max-width:750px){.card{flex-basis:40%;padding:10px 12px}.stats{gap:8px}header .right{display:none}main{width:94%;padding-top:15px}nav{padding:0 5px}nav button{padding:9px 6px;font-size:13px}.filters>*{flex:auto}.filters input{flex-basis:100%}dl{grid-template-columns:99px minmax(0,1fr)}.note{font-size:12px}}
+</style></head>
+<body>
+<header><div><svg viewBox="0 0 28 28" fill="none" stroke="#68e2ce" stroke-width="3"><path d="M2 7h16v14h8M2 14h9v7h-9M21 7h5"/></svg><b>FTLPU</b><i></i><span>SOFTWARE　/　模型工程</span><span class="right">离线快照　·　从 Git 用例生成</span></div></header>
+<main>
+<div class="row"><h1>模型适配看板</h1><span class="right note">记录结论沿用原始测试范围，协作阶段单独登记</span></div>
+<div class="stats" id="stats"></div>
+<section class="panel">
+<nav id="groups" aria-label="选择模型"></nav>
+<div class="filters">
+<input type="search" id="search" placeholder="搜索用例、形状、算子或复核内容" aria-label="关键词">
+<select id="owners" aria-label="负责人"></select><select id="stages" aria-label="阶段"></select>
+<select id="metric" aria-label="数据筛选"><option value="">全部记录</option><option value="dual">双窗口齐全</option><option value="partial">双窗口未齐</option><option value="blocked">已登记阻塞</option><option value="local">含本机链接</option></select>
+<button id="reset">重置</button></div>
+<div class="scroll" id="list"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div>
+<div class="footer"><b id="count" aria-live="polite"></b><span>点击用例查看复核、测试证据和文件路径。数值上行为含外存，下行为净窗口。</span></div>
+</section>
+<details class="panel aux"><summary>辅助工作表　·　迁移快照</summary><div id="aux"></div></details>
+<p class="note" style="margin:15px 4px" id="source"></p>
+</main>
+<dialog id="drawer"><div class="row dhead"><div><h2 id="title"></h2><small id="sub"></small></div><button id="close" class="right">关闭　×</button></div><div id="details"></div></dialog>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+"use strict";
+const {cases,book,fields,labels,stages}=JSON.parse(document.getElementById("data").textContent);
+const $=id=>document.getElementById(id);
+const esc=v=>String(v??"—").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+const fmt=x=>typeof x==="number"?x.toLocaleString("en-US"):esc(x);
+const local=url=>/^https?:\/\/(127\.0\.0\.1|localhost)\b/i.test(url);
+const allGroups=book.sheets.filter(s=>s.group),aux=book.sheets.filter(s=>!s.group);
+const owner=c=>c.tracking.owner||"待认领";
+const active=c=>c.tracking.stage!=="未登记";
+const groupTitle=s=>s==="DeepSeek4.1"?"DeepSeek4.1 Prefill":s;
+const hasLocal=c=>Object.values(c.meta).some(m=>local(m.url));
+const terms=cases.map(c=>JSON.stringify([c.data,c.sheet,c.tracking,c.key]).toLowerCase());
+let group="",sort="",direction=1;
+function options(values){return values.map(x=>'<option>'+esc(x)+'</option>').join("")}
+$("owners").innerHTML='<option value="">全部负责人</option>'+options([...new Set(cases.map(owner))]);
+$("stages").innerHTML='<option value="">全部阶段</option>'+options(stages);
+$("source").textContent="迁移来源　"+book.source+"　·　SHA-256 "+book.sha256.slice(0,12)+"…　·　本机链接依赖对应服务，文件链接依赖本地测试产物。";
+$("stats").innerHTML=[["全部用例",cases.length],["双窗口齐全",cases.filter(c=>c.dual).length],["待认领",cases.filter(c=>!c.tracking.owner).length],["已登记阻塞",cases.filter(c=>c.tracking.blocker).length]].map(([n,v])=>'<div class="card"><small>'+n+'</small><b>'+v+'</b></div>').join("");
+const cols=[["id","用例 / 分组"],["scope","测试范围"],["stage","阶段 / 负责人"],["result","记录结论"],["total_window","窗口（拍）"],["mxm","MXM"],["vxm","VXM"],["todo","阻塞 / 下一步"]];
+function util(v,k){
+ const pair=String(v).split(/\s*\/\s*/);
+ if(!v||pair.length!==2||!pair.every(p=>/^\d+(\.\d+)?%$/.test(p)))return '<small>'+esc(v)+'</small>';
+ return esc(pair[0])+'<small>'+esc(pair[1])+'</small><div class="bar '+k+'"><div style="width:'+Math.min(100,parseFloat(pair[0]))+'%"></div></div>';
+}
+function next(c){return c.tracking.blocker||c.tracking.next_action||c.data.todo}
+function item(c){
+ const d={...c.data,...c.metrics},t=c.tracking;
+ return '<tr data-key="'+esc(c.key)+'"><td><button class="plain id">'+esc(d.id)+'</button><small>'+esc(groupTitle(c.sheet))+'</small></td><td class="wide">'+esc(d.scope)+'<small>'+esc(d.target)+'</small></td><td><span class="pill '+(active(c)?'active':'')+'">'+esc(t.stage)+'</span><small>'+esc(owner(c))+'</small></td><td>'+esc(d.result)+'</td><td class="num">'+fmt(d.total_window)+'<small>'+fmt(d.net_window)+'</small></td><td class="num">'+util(d.mxm,"m")+'</td><td class="num">'+util(d.vxm,"v")+'</td><td class="wide">'+(t.blocker?'<span class="pill warn">阻塞</span> ':'')+esc(next(c))+'</td></tr>';
+}
+function value(c){
+ if(sort==="stage")return stages.indexOf(c.tracking.stage);
+ if(sort==="todo")return next(c);
+ const v=c.metrics[sort]??c.data[sort];
+ if(["mxm","vxm"].includes(sort))return /^\d+(\.\d+)?%/.test(v)?parseFloat(v):null;
+ if(sort==="total_window")return typeof v==="number"?v:null;
+ return v;
+}
+function draw(){
+ $("groups").innerHTML=["",...allGroups.map(s=>s.title)].map(s=>'<button data-group="'+esc(s)+'" aria-pressed="'+(group===s)+'">'+esc(groupTitle(s)||"全部")+'<span>'+cases.filter(c=>!s||c.sheet===s).length+'</span></button>').join("");
+ const q=$("search").value.trim().toLowerCase().split(/\s+/), m=$("metric").value;
+ const shown=cases.filter((c,i)=>(!group||c.sheet===group)&&(!$("owners").value||owner(c)===$("owners").value)&&(!$("stages").value||c.tracking.stage===$("stages").value)&&(!m||({dual:c.dual,partial:!c.dual,blocked:!!c.tracking.blocker,local:hasLocal(c)})[m])&&q.every(x=>terms[i].includes(x)));
+ if(sort)shown.sort((a,b)=>{let x=value(a),y=value(b);if(x==null||y==null)return (x==null)-(y==null);return direction*(typeof x==="number"?x-y:String(x).localeCompare(String(y),"zh-CN",{numeric:true}))});
+ $("head").innerHTML="<tr>"+cols.map(([k,n],i)=>'<th class="'+(i>=4&&i<=6?"num":"")+'"><button data-sort="'+k+'">'+n+(k===sort?(direction>0?" ↑":" ↓"):" ↕")+'</button></th>').join("")+"</tr>";
+ $("rows").innerHTML=shown.map(item).join("")||'<tr><td colspan="8" class="empty">没有匹配记录，请调整筛选条件</td></tr>';
+ $("count").textContent="显示 "+shown.length+" / "+cases.length+" 条";
+ $("list").scrollTop=0;
+}
+function cell(v,meta={}){
+ const formula=/^=HYPERLINK\("([^"]+)","([^"]+)"\)$/i.exec(v);
+ let url=formula?formula[1]:meta.url, text=formula?formula[2]:v;
+ if(typeof v==="number"&&meta.format?.endsWith("%"))text=(v*100).toFixed((meta.format.split(".")[1]||"%").length-1)+"%";
+ let content=esc(text);
+ if(url){
+  const kind=local(url)?"本机":/^https?:/i.test(url)?"网页":"文件";
+  content='<a target="_blank" rel="noopener noreferrer" href="'+esc(url)+'">'+content+'</a> <span class="pill '+(kind==="本机"?"warn":"")+'">'+kind+'</span>';
+ }
+ if(meta.comment)content+='<small>'+esc(meta.comment[0])+'</small>';
+ return content;
+}
+function show(c){
+ const heads=book.sheets.find(s=>s.title===c.sheet).rows[4];
+ $("title").textContent=c.data.id+"　·　"+groupTitle(c.sheet);
+ $("sub").textContent="model_status/cases/"+c.key+".json"+(c.from_note?"　·　列表利用率取自计时说明，明细保留原值":"");
+ const section=(title,keys)=>'<h3>'+title+'</h3><dl>'+keys.split(" ").map(k=>'<dt>'+esc(heads[fields.indexOf(k)])+'</dt><dd>'+cell(c.data[k],c.meta[k])+'</dd>').join("")+'</dl>';
+ $("details").innerHTML=section("测试与复核","scope result review todo progress detail")+
+ '<h3>协作登记</h3><dl>'+Object.entries(labels).map(([k,v])=>'<dt>'+esc(v)+'</dt><dd>'+esc(c.tracking[k]||"—")+'</dd>').join("")+'</dl>'+
+ section("输入与配置","id model shape target precision")+
+ section("数值与性能　·　含外存 / 净窗口","error cosine cycles total_window net_window mxm vxm timing container_kib host_ops")+
+ section("流水图与证据","pipeline segments step2 step3 trace_scope idle");
+ $("drawer").showModal();$("drawer").scrollTop=0;
+}
+$("rows").onclick=e=>{let tr=e.target.closest("[data-key]");if(tr)show(cases.find(c=>c.key===tr.dataset.key))};
+$("close").onclick=()=>$("drawer").close();
+$("drawer").onclick=e=>{if(e.clientX<$("drawer").getBoundingClientRect().left)$("drawer").close()};
+$("groups").onclick=e=>{const b=e.target.closest("button");if(b){group=b.dataset.group;draw()}};
+$("head").onclick=e=>{const k=e.target.dataset.sort;if(k){direction=k===sort?-direction:1;sort=k;draw()}};
+$("search").oninput=draw;
+for(const k of ["owners","stages","metric"])$(k).onchange=draw;
+$("reset").onclick=()=>{group=sort="";for(const k of ["search","owners","stages","metric"])$(k).value="";draw()};
+$("aux").innerHTML=aux.map(s=>'<details><summary>'+esc(s.title)+'</summary><p class="note">'+s.rows.slice(0,4).flat().filter(Boolean).map(esc).join("<br>")+'</p><div class="scroll"><table>'+s.rows.slice(4).map((row,r)=>{const tag=r?"td":"th";return "<tr>"+row.map((v,i)=>"<"+tag+">"+cell(v,s.meta[String.fromCharCode(65+i)+(r+5)])+"</"+tag+">").join("")+"</tr>"}).join("")+'</table></div></details>').join("");
+draw();
+</script>
+</body>
+</html>
