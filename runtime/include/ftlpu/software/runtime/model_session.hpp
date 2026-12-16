@@ -122,6 +122,12 @@ public:
     // Return outputs once the ICU, functional units, and transport are drained.
     void run_invocation_to_completion(std::size_t index);
     void enable_execution_trace(bool enabled = true) noexcept;
+    void enable_instruction_details(bool enabled = true) {
+        runtime_.enable_instruction_details(enabled);
+    }
+    void set_execution_trace_window(std::int64_t begin, std::int64_t end) {
+        runtime_.set_execution_trace_window(begin, end);
+    }
     void write_execution_trace_csv(const std::filesystem::path& path) const;
     void enable_mem_execution_trace(bool enabled = true) noexcept;
     void stream_mem_execution_trace_csv(const std::filesystem::path& path);

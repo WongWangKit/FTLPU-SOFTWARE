@@ -9,7 +9,12 @@ const stageNames={buffered:"FIFO 等待",issue:"指令发射",controller_issue:"
 function load(data){model=MoeCycleModel.prepare(data);el.summary.textContent=`${model.T} token · ${model.E} experts · Top-${model.K} · ${model.count.toLocaleString()} 物理 cycles · ${model.events.length.toLocaleString()} 条实际记录`;
   el.cycle.max=el.slider.max=model.count-1;el.max.textContent=`/ ${model.count-1}`;
   el.scoresHead.innerHTML="<tr><th>token</th>"+Array.from({length:model.E},(_,i)=>`<th>E${i} 分数</th>`).join("")+"<th>Top-K 寄存器</th><th>已写入选择结果</th></tr>";
-  seek(model.jumps.router);
+  const target = new URLSearchParams(location.search).get("cycle");
+  if (target !== null && Number.isSafeInteger(+target) && +target >= 0 && +target < model.count) seek(+target);
+  else {
+    seek(model.jumps.router);
+    if (target !== null) el.summary.textContent += " · 目标周期不在文件范围内";
+  }
   document.getElementById('loadStatus').textContent='交互视图已就绪：可点击总览、逐周期查看，或使用阶段跳转。';
 }
 function seek(value){if(!model)return;cycle=Math.max(0,Math.min(model.count-1,Math.round(Number(value)||0)));el.cycle.value=el.slider.value=cycle;render();}

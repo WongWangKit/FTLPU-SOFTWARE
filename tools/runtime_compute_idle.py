@@ -11,9 +11,13 @@ from lpu32_trace_utilization import vxm_bypass
 
 
 def category(name, detail):
+    # The native viewer also exports occupancy and propagation waves.
+    # Only launch lanes count as issued instructions in this report.
+    if re.fullmatch(r"MXM\.[EW]\d+\.(Busy|MAC|Result|WeightIngress)", name):
+        return None
     if name.startswith("MXM."):
         return "mxm_compute" if name.endswith(".Compute") else "mxm_other"
-    if name.startswith("VXM.C"):
+    if re.fullmatch(r"VXM\.C\d+", name):
         return "vxm_bypass" if vxm_bypass(detail) else "vxm_useful"
     if name.startswith("SXM."):
         return "sxm"

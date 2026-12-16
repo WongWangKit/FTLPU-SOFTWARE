@@ -83,6 +83,7 @@ const dom = {
   familyFilter: document.querySelector("#familyFilter"),
   cursorAButton: document.querySelector("#cursorAButton"),
   cursorBButton: document.querySelector("#cursorBButton"),
+  cursorLockButton: document.querySelector("#cursorLockButton"),
   resourceLabels: document.querySelector("#resourceLabels"),
   canvasViewport: document.querySelector("#canvasViewport"),
   waveCanvas: document.querySelector("#waveCanvas"),
@@ -193,7 +194,7 @@ function csvWorkerMain() {
   const optionalColumns = [
     "pattern", "inner_count", "inner_interval", "inner_stride",
     "outer_count", "outer_interval", "outer_stride", "skip_first",
-    "induction", "base_delta",
+    "induction", "base_delta", "issue_data",
   ];
   let headers = null;
   let positions = null;
@@ -267,6 +268,7 @@ function csvWorkerMain() {
           + (outerCount - 1) * outerInterval,
         resource: value("resource") || "Unknown",
         detail: value("detail"),
+        issueData: value("issue_data"),
         pattern,
         innerCount,
         innerInterval,
@@ -373,11 +375,16 @@ function disposeCsvWorker(worker) {
 }
 
 function resourceFamily(resource) {
+  if (resource === "分析.阶段") return "OPERATOR";
   const family = resource.split(".")[0].toUpperCase();
   return family === "ACC" ? "MXM" : family;
 }
 
 function resourceOrder(resource) {
+  if (resource.startsWith("Operator.")) {
+    const order = ["Router", "Restore", "Gate", "Up", "SwiGLU", "Down", "Matmul"];
+    return [0, order.indexOf(resource.slice(9))];
+  }
   const family = resourceFamily(resource);
   const familyRank = { C2C: 0, MEM: 1, MXM: 2, VXM: 3, SXM: 4 };
   const side = resource.includes(".E") ? 0 : resource.includes(".W") ? 1 : 2;
@@ -399,6 +406,16 @@ function compareTuple(a, b) {
 }
 
 function eventColor(event) {
+  if (diagnostic.data) {
+    const r = event.resource;
+    if (r === "分析.阶段") return {Gate:"#70a0e1", Up:"#86bedc", SwiGLU:"#f3ac6b", Down:"#93a5da"}[NativePipeline.label(event)];
+    if (["ICU.ImemLoadWait", "MoE.WeightPending", "VXM.InputWait", "分析.收尾"].includes(r)
+        && !diagnostic.highlight) return "#c6d2d7";
+    if (NativePipeline.colors[r]) return NativePipeline.colors[r];
+    if (r.endsWith(".MAC")) return "#3777be";
+    if (r.endsWith(".WeightIngress")) return "#72b1d9";
+    if (r === "VXM.TileBusy") return "#66b6a4";
+  }
   const family = resourceFamily(event.resource);
   if (family === "C2C") return event.resource.endsWith("Sync")
     ? palette["MEM.Sync"] : palette["C2C.Prefetch"];
@@ -431,9 +448,464 @@ function eventColor(event) {
   return palette[family] || palette.other;
 }
 
+// The inspector uses the complete source even while the chart is filtered.
+const byId = id => document.getElementById(id);
+const tracks = {
+  enabled:new Set(), folded:new Set(), headers:new Map(), queries:[], toggles:[], mapping:null,
+  reset() {
+    this.mapping = null;
+    this.enabled = new Set(PipelineLevels.names.keys());
+    this.folded.clear();
+    for (const q of this.queries) q.value = "";
+    byId("layerFilters").open = false;
+    byId("mapInfo").textContent = "";
+    byId("clearMap").hidden = true;
+  },
+  refresh(resetScroll = true) {
+    if (resetScroll) state.scrollY = 0;
+    applyFilters();
+  },
+  setMap(mapping) {
+    this.mapping = mapping;
+    byId("clearMap").hidden = !mapping;
+    const info = byId("mapInfo");
+    info.dataset.error = String(!!mapping && (!mapping.matched || mapping.skipped.length > 0));
+    info.title = mapping?.skipped.length ? "未匹配，已跳过 " + mapping.skipped.slice(0,12).join(", ") : "";
+    const n = diagnostic.data.tasks.length;
+    info.textContent = !mapping ? "" : !mapping.matched ? "映射未匹配，已跳过" :
+      (n ? "任务 " + mapping.matchedTasks.size + "/" + n + " · " : "") +
+      mapping.events.length + " 个算子窗口" +
+      (mapping.skipped.length ? " · 跳过 " + mapping.skipped.length + " 段" : "");
+    diagnostic.expandTask();
+    diagnostic.taskInfo();
+    state.selected = state.hover = null;
+    updateInspector(null);
+    this.refresh();
+  }
+};
+PipelineLevels.names.forEach((name, i) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "L" + i + " " + name;
+  button.title = "切换此层显示，保留其他层和筛选条件";
+  button.onclick = () => {
+    if (tracks.enabled.has(i)) tracks.enabled.delete(i);
+    else { tracks.enabled.add(i); tracks.folded.delete(i); }
+    tracks.refresh();
+  };
+  tracks.toggles.push(button);
+  byId("layerToggles").append(button);
+  const row = document.createElement("label");
+  const q = document.createElement("input");
+  q.type = "search";
+  q.placeholder = ["专家、页号", "Gate、Up", "Compute", "MAC、Input", "交接、收尾"][i];
+  q.oninput = () => tracks.refresh();
+  tracks.queries.push(q);
+  const solo = document.createElement("button");
+  solo.type = "button";
+  solo.textContent = "只看";
+  solo.onclick = () => {
+    tracks.enabled = new Set([i]);
+    tracks.folded.delete(i);
+    byId("layerFilters").open = false;
+    tracks.refresh();
+  };
+  row.append(button.textContent, q, solo);
+  byId("layerQueries").append(row);
+});
+byId("allLayers").onclick = () => {
+  tracks.enabled = new Set(PipelineLevels.names.keys());
+  tracks.folded.clear();
+  diagnostic.core = false;
+  tracks.refresh();
+};
+byId("foldLayers").onclick = () => {
+  tracks.folded = new Set(PipelineLevels.names.keys());
+  tracks.refresh();
+};
+byId("clearLayers").onclick = () => {
+  for (const q of tracks.queries) q.value = "";
+  tracks.refresh();
+};
+const linkView = {
+  graph:null, selection:null, map:null, instances:null, version:0,
+  reset() {
+    this.version++;
+    this.members = null;
+    this.map = this.instances = this.selection = this.graph = null;
+    byId("treeSearch").value = "";
+    byId("onlyLinks").checked = false;
+    byId("openInstances").disabled = true;
+    byId("linkTree").hidden = true;
+    byId("linkItems").replaceChildren();
+    byId("linkDetail").replaceChildren();
+  },
+  install(map,instances=null) {
+    const data = diagnostic.data;
+    const scopes = PipelineLevels.parse(map,instances);
+    const mapping = PipelineLevels.match(scopes,data,NativePipeline.fields);
+    const graph = PipelineLinks.build(mapping,data,state.allEvents);
+    this.map = map;
+    this.instances = instances;
+    this.graph = graph;
+    this.members = null;
+    this.selection = null;
+    byId("linkTree").hidden = !graph.frames.length;
+    byId("openInstances").disabled = false;
+    byId("treeSearch").value = "";
+    byId("onlyLinks").checked = false;
+    tracks.setMap(mapping);
+    if (instances) byId("mapInfo").textContent += " · 已载入实例";
+    this.render();
+  },
+  async load(file,isRuntime) {
+    if (!file || !diagnostic.data) return;
+    const id = ++this.version;
+    try {
+      const obj = JSON.parse(await file.text());
+      if (this.version !== id) return;
+      this.install(isRuntime ? this.map : obj,isRuntime ? obj : null);
+    } catch (error) {
+      if (this.version !== id) return;
+      byId("mapInfo").dataset.error = "true";
+      byId("mapInfo").textContent = "未载入 · "+error.message+(this.map ? " · 保留原映射" : "");
+    }
+  },
+  button(label,action,active=false) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = action;
+    b.setAttribute("aria-pressed", String(active));
+    return b;
+  },
+  render() {
+    const box = byId("linkItems"), q = byId("treeSearch").value.trim().toLowerCase();
+    box.replaceChildren();
+    const sel = this.selection;
+    byId("linkSelection").textContent = sel ? sel.frame.title+(sel.g ? " / "+sel.g.op+" #"+sel.g.panel : "") : "选择任务或算子以高亮";
+    byId("onlyLinks").disabled = !sel;
+    let count = 0;
+    for (const f of this.graph?.frames || []) {
+      const groups = [...f.groups.values()].sort((a,b)=>a.start-b.start);
+      const match = (f.title+" "+f.scope+" "+f.window.detail).toLowerCase().includes(q);
+      const children = groups.filter(g=>match || (g.op+" "+g.panel+" "+g.event.detail).toLowerCase().includes(q));
+      if (!match && !children.length && sel?.frame!==f) continue;
+      if (++count > 150 && sel?.frame !== f) continue;
+      const d = document.createElement("details"), h = document.createElement("summary");
+      d.open = sel?.frame === f || !!q && count <= 8;
+      h.append(this.button(f.title,()=>this.focus({frame:f}),sel?.frame===f && !sel.g));
+      d.append(h);
+      for (const g of children)
+        d.append(this.button(g.op+" #"+g.panel+" · "+g.start+"–"+g.end,()=>this.focus({frame:f,g}),sel?.g===g));
+      box.append(d);
+      if (sel?.frame===f) box.scrollTop = d.offsetTop - box.offsetTop;
+    }
+    if (!count) box.textContent = "没有匹配项";
+    if (count > 150) box.append("共 "+count+" 项，显示前 150 项和当前项，请缩小搜索范围");
+  },
+  focus(item) {
+    const wasOnly = byId("onlyLinks").checked;
+    this.selection = item;
+    this.members = item ? this.graph.members(item) : null;
+    const f = item?.frame, g = item?.g;
+    if (!item) byId("onlyLinks").checked = false;
+    const index = f ? diagnostic.data.tasks.indexOf(f.window) : diagnostic.task;
+    if (diagnostic.task !== index) {
+      diagnostic.task = index;
+      diagnostic.expandTask();
+      diagnostic.taskInfo();
+      applyFilters();
+    } else if (wasOnly) applyFilters();
+    this.render();
+    if (f) {
+      const e = g?.event || f.model;
+      const lo = g ? this.members.first?.start ?? g.lo : f.window.start;
+      const hi = g ? Math.max(this.members.last,g.hi) : f.window.pageEnd ?? f.window.end;
+      const pad = Math.max(6,(hi-lo)*0.1);
+      state.viewStart = Math.max(state.fullStart,lo-pad);
+      state.viewEnd = Math.min(state.fullEnd,hi+pad);
+      state.selected = e;
+      state.hover = null;
+      updateInspector(e);
+      const row = state.rows.get(e.resource);
+      if (row != null) state.scrollY = Math.max(0,Math.min(maxScrollY(),row*30-60));
+    }
+    drawAll();
+  },
+  related(e) {
+    if (!this.selection) return true;
+    const sel = this.selection;
+    const m = sel.frame.model;
+    if (e.resource === m.resource && e.start === m.start && e.end === m.end) return true;
+    const hit = this.graph.lookup(e);
+    return hit?.frame === sel.frame && (!sel.g || hit.g === sel.g || PipelineLevels.level(e.resource) === 0);
+  },
+  jumpIssue(g) {
+    this.focus({frame:g.frame,g});
+    const e = this.members.first;
+    if (!e) {
+      byId("linkDetail").append("未找到对应发射记录");
+      return;
+    }
+    state.selected = e;
+    updateInspector(e,e.start);
+    const index = state.rows.get(e.resource);
+    if (index != null) state.scrollY = Math.max(0,Math.min(maxScrollY(),index*30-60));
+    else byId("linkDetail").append("当前筛选隐藏了这条指令");
+    drawAll();
+  },
+  inspect(e,cycle) {
+    const box = byId("linkDetail");
+    box.replaceChildren();
+    if (!e || !this.graph) return;
+    const hit = this.graph.lookup(e,cycle);
+    if (!hit) {
+      if (PipelineLevels.level(e.resource) === 2) box.textContent = "没有可核验的算子映射";
+      return;
+    }
+    const {frame:f,g,b,evidence} = hit;
+    const line = text => {
+      const div = document.createElement("div");
+      div.textContent = text;
+      box.append(div);
+    };
+    line(f.title+(f.rebuilt ? " · 运行时重建" : ""));
+    const t = f.task;
+    if (t) {
+      line("本地专家 "+t.local_expert+" · 有效行 "+t.valid_rows+" · 分配起点 "+t.assignment_base);
+      line("基址 X "+t.input_base+" / Y "+t.output_base+" / W "+t.weight_base+" · 缓冲 "+t.buffer);
+    }
+    if (g) line(g.op+" #"+g.panel+(b?.role ? " · "+b.role : "")+
+      (b?.run != null ? " · run "+b.run : ""));
+    for (const p of f.pages || []) line("权重绑定 "+p.binding+" · 页 "+p.page+" · Bank "+p.bank);
+    const tile = b?.shape ? b : g?.tile;
+    if (tile?.shape) {
+      const dim = tile.shape[2] ? 3 : 2;
+      line((dim===3 ? "M×N×K " : "M×N ")+tile.shape.slice(0,dim).join("×")+(dim===3 ? " · 权重 " : " · 输入 ")+tile.dtype);
+      line("分块 "+tile.begin.slice(0,dim).map((x,i)=>"MNK"[i]+"["+x+","+(x+tile.extent[i])+")").join(" "));
+      if (Number.isFinite(+NativePipeline.fields(f.window.detail).column_begin)) {
+        const offset = +NativePipeline.fields(f.window.detail).column_begin;
+        const axis = g.op === "Down" ? 2 : 1;
+        if (["Gate","Up","Down","SwiGLU"].includes(g.op)) {
+          const start = offset+tile.begin[axis];
+          line("全局 F["+start+","+(start+tile.extent[axis])+")");
+        }
+      }
+    }
+    if (evidence) line(evidence);
+    box.append(this.button("定位任务",()=>this.focus({frame:f})));
+    if (g) box.append(this.button("定位算子",()=>this.focus({frame:f,g})));
+    if (g && (!f.transfer || g.op==="HostInput" || this.members?.first && this.selection?.g===g)) box.append(this.button("首条指令",()=>this.jumpIssue(g)));
+  }
+};
+
+byId("openMap").onclick = () => byId("mapFile").click();
+byId("openInstances").onclick = () => byId("instanceFile").click();
+byId("clearMap").onclick = () => { linkView.reset(); tracks.setMap(null); };
+for (const id of ["mapFile","instanceFile"]) byId(id).onchange = e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  linkView.load(file,id === "instanceFile");
+};
+byId("treeSearch").oninput = () => linkView.render();
+byId("clearLinks").onclick = () => linkView.focus(null);
+byId("onlyLinks").onchange = () => tracks.refresh();
+
+
+const diagnostic = {
+  data: null, extra: [], scope: "full", task: -1, core: true, highlight: true, key: "",
+  reset(events) {
+    tracks.reset();
+    linkView.reset();
+    this.data = NativePipeline.build(events);
+    this.extra = [];
+    this.task = -1;
+    this.key = "";
+    this.core = false;
+    this.highlight = true;
+    byId("nativeBar").hidden = byId("diagnostics").hidden = !this.data;
+    document.body.classList.toggle("native-mode", !!this.data);
+    updateInspector(null);
+    if (!this.data) return;
+    const {tasks, invocations} = this.data;
+    this.scope = invocations.length === 1 ? "inv" : "full";
+    document.querySelector('[data-range="inv"]').disabled = invocations.length !== 1;
+    const list = byId("taskSelect");
+    list.replaceChildren(new Option("选择任务并展开", "-1"));
+    const options = document.createDocumentFragment();
+    tasks.forEach((t, i) => {
+      const f = NativePipeline.fields(t.detail);
+      options.append(new Option("组 " + f.group + " / 页 " + f.page + " / 任务 " + f.task +
+        " · 专家 " + f.expert, String(i)));
+    });
+    list.append(options);
+    list.disabled = !tasks.length;
+    byId("taskCount").textContent = tasks.length + " 个任务";
+    byId("coreToggle").setAttribute("aria-pressed", "false");
+    byId("gapToggle").setAttribute("aria-pressed", "true");
+    this.taskInfo();
+  },
+  expandTask() {
+    const task = this.data.tasks[this.task];
+    this.extra = task ? this.data.expand(task) : [];
+    if (tracks.mapping) this.extra = this.extra.filter(e => e.resource !== "分析.阶段");
+  },
+  taskInfo() {
+    const t = this.data.tasks[this.task];
+    byId("prevTask").disabled = this.task < 1;
+    byId("nextTask").disabled = this.task + 1 >= this.data.tasks.length;
+    byId("taskReturn").hidden = !t;
+    byId("taskSelect").value = String(this.task);
+    const info = byId("taskDescription");
+    byId("handoffs").replaceChildren();
+    if (!t) {
+      info.textContent = this.data.tasks.length ? "双击 MoE.Task 色块或选择任务查看阶段与交接。" : "当前文件没有 MoE.Task 记录。";
+      return;
+    }
+    const f = NativePipeline.fields(t.detail);
+    const stages = this.extra.some(e => e.resource === "分析.阶段");
+    info.textContent = "Token " + f.tokens + " · " + f.valid_rows + " 行 · " + (t.end - t.start) +
+      " 周期。" + (tracks.mapping ? (tracks.mapping.matchedTasks.has(t)
+        ? "算子映射通过发射校验，窗口含间隔。" : "映射与发射不匹配，已跳过此任务。") : stages ? "阶段由模板推断，含等待。" : "阶段特征不完整，仅显示可辨认的信号。");
+    for (const e of this.extra.filter(e => e.resource === "分析.交接").sort((x,y) => x.start - y.start)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = NativePipeline.label(e);
+      button.title = "[" + e.start + ", " + e.end + ") · 仅为时间差";
+      button.onclick = () => {
+        this.jump(e.start, e.end, 0.23);
+        state.selected = e;
+        updateInspector(e);
+        drawAll();
+      };
+      byId("handoffs").append(button);
+    }
+  },
+  jump(start, end, pad = 0.035) {
+    this.scope = "ab";
+    state.cursorA = start;
+    state.cursorB = end;
+    const margin = (end - start) * pad;
+    state.viewStart = start - margin;
+    state.viewEnd = end + margin;
+    drawAll();
+  },
+  selectTask(index) {
+    if (linkView.selection) linkView.focus(null);
+    const task = this.data.tasks[index];
+    this.task = task ? index : -1;
+    this.expandTask();
+    this.taskInfo();
+    state.selected = state.hover = null;
+    state.scrollY = 0;
+    updateInspector(null);
+    applyFilters();
+    if (task) this.jump(task.start, task.end);
+    else {
+      this.scope = this.data.invocations.length === 1 ? "inv" : "full";
+      state.cursorA = Math.round(state.fullStart + (state.fullEnd - state.fullStart) * 0.25);
+      state.cursorB = Math.round(state.fullStart + (state.fullEnd - state.fullStart) * 0.75);
+      fitAll();
+    }
+  },
+  update() {
+    if (!this.data) return;
+    let a = state.fullStart, b = state.fullEnd;
+    if (this.scope === "inv") ({start:a, end:b} = this.data.invocations[0]);
+    if (this.scope === "view") {
+      a = Math.max(a, Math.floor(state.viewStart));
+      b = Math.min(b, Math.ceil(state.viewEnd));
+    }
+    if (this.scope === "ab") {
+      a = Math.round(Math.min(state.cursorA, state.cursorB));
+      b = Math.round(Math.max(state.cursorA, state.cursorB));
+    }
+    const key = this.scope + "/" + a + "/" + b;
+    if (key === this.key) return;
+    this.key = key;
+    for (const el of document.querySelectorAll("[data-range]"))
+      el.setAttribute("aria-pressed", String(el.dataset.range === this.scope));
+    byId("rangeStart").value = a;
+    byId("rangeEnd").value = b;
+    byId("rangeEnd").setCustomValidity("");
+    const s = this.data.stats(a, b);
+    const metrics = byId("metrics");
+    metrics.replaceChildren();
+    byId("sampleCount").textContent = s ? s.sampled.toLocaleString() + " 采样周期" : "无采样";
+    byId("rangeNote").textContent = s ? "左闭右开 · 按全部轨道统计" +
+      (s.sampled < b - a ? " · 已排除未采样周期" : "") : "请选择有采样的非空区间";
+    if (!s) return;
+    const metric = (name, value, color, tip, percent = false) => {
+      const line = document.createElement("div");
+      const label = document.createElement("span");
+      const output = document.createElement("strong");
+      const bar = document.createElement("i");
+      label.textContent = name;
+      output.textContent = percent ? value.toFixed(3) + "%" : value.toLocaleString() + " cy";
+      const pct = percent ? value : 100 * value / s.sampled;
+      line.title = tip + " · " + pct.toFixed(4) + "%";
+      bar.style.background = color;
+      bar.style.width = Math.min(100, pct) + "%";
+      line.append(label, output, bar);
+      metrics.append(line);
+    };
+    metric("MXM 乘加利用率", s.mac, "#3572ba", "各行传播推导的 MAC 数 / 全部启用阵列峰值", true);
+    metric("VXM Tile 占用率", s.vxm, "#138979", "含等待和在途工作，不代表 ALU 利用率", true);
+    metric("程序装载", s.load, "#7792ae", "程序装载与预热");
+    metric("专家权重未就绪", s.weight, "#d89326", "当前任务等待权重就绪，可能包含传输和准备");
+    metric("VXM 等输入", s.wait, "#d96048", "至少一个 Tile 未收齐所需输入");
+    metric("其中全部 Tile 等待", s.allWait, "#b94736", "所有 Tile 均有未满足的输入请求");
+  }
+};
+
+for (const button of document.querySelectorAll("[data-range]")) {
+  button.onclick = () => { diagnostic.scope = button.dataset.range; drawAll(); };
+}
+byId("rangeEnd").oninput = byId("rangeStart").oninput = () => byId("rangeEnd").setCustomValidity("");
+byId("rangeForm").onsubmit = event => {
+  event.preventDefault();
+  const a = byId("rangeStart").valueAsNumber, b = byId("rangeEnd").valueAsNumber;
+  if (!(Number.isSafeInteger(a) && Number.isSafeInteger(b) && b > a && a >= state.fullStart && b <= state.fullEnd)) {
+    byId("rangeEnd").setCustomValidity("周期需在文件范围内，且结束值大于起始值");
+    byId("rangeEnd").reportValidity();
+    return;
+  }
+  diagnostic.key = "";
+  diagnostic.jump(a, b, 0);
+};
+byId("taskSelect").onchange = e => diagnostic.selectTask(Number(e.target.value));
+byId("prevTask").onclick = () => diagnostic.selectTask(diagnostic.task - 1);
+byId("nextTask").onclick = () => diagnostic.selectTask(diagnostic.task + 1);
+byId("taskReturn").onclick = () => diagnostic.selectTask(diagnostic.task);
+byId("coreToggle").onclick = () => {
+  diagnostic.core = !diagnostic.core;
+  byId("coreToggle").setAttribute("aria-pressed", String(diagnostic.core));
+  state.scrollY = 0;
+  applyFilters();
+};
+byId("gapToggle").onclick = () => {
+  diagnostic.highlight = !diagnostic.highlight;
+  byId("gapToggle").setAttribute("aria-pressed", String(diagnostic.highlight));
+  state.overviewDirty = true;
+  drawAll();
+};
+dom.waveCanvas.addEventListener("dblclick", event => {
+  const hit = hitTest(event.clientX, event.clientY);
+  if (diagnostic.data && hit?.resource === "MoE.Task") {
+    const index = diagnostic.data.tasks.findIndex(t => t.start === hit.start && t.end === hit.end);
+    if (index >= 0) diagnostic.selectTask(index);
+  } else if (diagnostic.data && hit) {
+    diagnostic.jump(hit.start, hit.end, 0.15);
+  }
+});
+
 function setTrace(events, fileName) {
   if (!events.length) throw new Error("CSV 中没有 schedule event");
   state.allEvents = events;
+  state.query = dom.searchInput.value = "";
+  state.family = dom.familyFilter.value = "ALL";
+  diagnostic.reset(events);
   state.fullStart = Infinity;
   state.fullEnd = -Infinity;
   for (const event of events) {
@@ -461,20 +933,30 @@ function setTrace(events, fileName) {
 
 function applyFilters() {
   const query = state.query.trim().toLowerCase();
-  state.events = state.family === "ALL" && !query
-    ? state.allEvents
-    : state.allEvents.filter((event) => {
-      const familyMatches = state.family === "ALL"
-        || resourceFamily(event.resource) === state.family;
-      const queryMatches = !query
-        || event.resource.toLowerCase().includes(query)
-        || event.detail.toLowerCase().includes(query)
-        || String(event.start).includes(query)
-        || String(event.end).includes(query);
-      return familyMatches && queryMatches;
-    });
-  state.resources = [...new Set(state.events.map((event) => event.resource))]
-    .sort((a, b) => compareTuple(resourceOrder(a), resourceOrder(b)));
+  const source = state.allEvents.concat(diagnostic.extra, tracks.mapping?.events || []);
+  const queries = tracks.queries.map(q => q.value.trim().toLowerCase());
+  tracks.toggles.forEach((button,i) => {
+    button.setAttribute("aria-pressed", String(tracks.enabled.has(i)));
+    button.dataset.filtered = String(!!queries[i]);
+  });
+  byId("coreToggle").setAttribute("aria-pressed", String(diagnostic.core));
+  const core = diagnostic.data && diagnostic.core && state.family === "ALL" && !query;
+  const matches = (e, q) => !q || e.resource.toLowerCase().includes(q) ||
+    (diagnostic.data && NativePipeline.label(e).toLowerCase().includes(q)) ||
+    e.detail.toLowerCase().includes(q) || String(e.start).includes(q) || String(e.end).includes(q);
+  const filtered = source.filter(e => {
+    const i = PipelineLevels.level(e.resource);
+    if (linkView.members && byId("onlyLinks").checked && !linkView.members.selected.has(e)) return false;
+    return tracks.enabled.has(i) && (state.family === "ALL" || resourceFamily(e.resource) === state.family)
+      && (!core || i === 1 || queries[i] || NativePipeline.isCore(e.resource))
+      && matches(e, query) && matches(e, queries[i]);
+  });
+  const layout = PipelineLevels.layout(filtered, tracks.enabled, tracks.folded,
+    (a,b) => (core && NativePipeline.rank(a) - NativePipeline.rank(b))
+      || compareTuple(resourceOrder(a), resourceOrder(b)));
+  tracks.headers = layout.headers;
+  state.resources = layout.resources;
+  state.events = filtered.filter(e => !tracks.folded.has(PipelineLevels.level(e.resource)));
   state.rows = new Map(state.resources.map((resource, index) => [resource, index]));
   state.groups = new Map(state.resources.map((resource) => [
     resource,
@@ -544,10 +1026,27 @@ function maxScrollY() {
 function buildLabels() {
   dom.resourceLabels.replaceChildren();
   state.resources.forEach((resource, index) => {
-    const label = document.createElement("div");
+    const header = tracks.headers.get(resource);
+    const label = document.createElement(header ? "button" : "div");
     label.className = "resource-label";
     label.style.top = `${index * 30 - state.scrollY}px`;
-    label.textContent = resource;
+    if (header) {
+      const {i, count} = header, closed = tracks.folded.has(i);
+      label.type = "button";
+      label.classList.add("level-header");
+      label.setAttribute("aria-expanded", String(!closed));
+      label.textContent = (closed ? "▸ " : "▾ ") + "L" + i + " " + PipelineLevels.names[i] + " · " + count;
+      label.onclick = () => {
+        if (closed) tracks.folded.delete(i);
+        else tracks.folded.add(i);
+        tracks.refresh(false);
+      };
+      dom.resourceLabels.append(label);
+      return;
+    }
+    label.textContent = resource === "分析.阶段" ? "算子阶段（推断）" : resource;
+    if (diagnostic.data && NativePipeline.colors[resource])
+      label.style.borderLeft = "3px solid " + NativePipeline.colors[resource];
     label.title = resource;
     dom.resourceLabels.append(label);
   });
@@ -601,15 +1100,10 @@ function drawRuler() {
     context.moveTo(x + 0.5, height - 7);
     context.lineTo(x + 0.5, height);
     context.stroke();
-    context.fillText(formatCycle(cycle), x, 12);
+    const tick = (Math.round(cycle) || 0).toLocaleString();
+    const half = context.measureText(tick).width / 2 + 2;
+    if (x >= half && x <= width - half) context.fillText(tick, x, 12);
   }
-}
-
-function formatCycle(value) {
-  const rounded = Math.round(value);
-  if (Math.abs(rounded) >= 1_000_000) return `${(rounded / 1_000_000).toFixed(2)}M`;
-  if (Math.abs(rounded) >= 10_000) return `${(rounded / 1_000).toFixed(1)}k`;
-  return rounded.toLocaleString();
 }
 
 function patternVisibleSegments(pattern, viewStart, viewEnd) {
@@ -671,6 +1165,8 @@ function materializePatternInstance(info, rank) {
     end: start + pattern.end - pattern.start,
     resource: pattern.resource,
     detail: adjustInducedDetail(pattern.detail, pattern.induction, delta),
+    patternRef: pattern,
+    ordinal: segment.outer * pattern.innerCount + inner - (pattern.skipFirst ? 1 : 0),
   };
 }
 
@@ -748,7 +1244,8 @@ function drawWave() {
   const rowCount = Math.ceil(height / 30) + 1;
   for (let local = 0; local < rowCount; local += 1) {
     const y = offset + local * 30;
-    context.fillStyle = (firstRow + local) % 2 ? "#f8fafb" : "#ffffff";
+    context.fillStyle = tracks.headers.has(state.resources[firstRow + local]) ? "#eef4f7" :
+      (firstRow + local) % 2 ? "#f8fafb" : "#ffffff";
     context.fillRect(0, y, width, 30);
     context.strokeStyle = "#e5e9eb";
     context.beginPath();
@@ -756,15 +1253,58 @@ function drawWave() {
     context.lineTo(width, Math.round(y + 29.5));
     context.stroke();
   }
+  if (diagnostic.data && diagnostic.scope === "ab") {
+    const a = cycleToX(state.cursorA, width), b = cycleToX(state.cursorB, width);
+    context.fillStyle = "rgba(26,139,129,.055)";
+    context.fillRect(Math.min(a,b), 0, Math.abs(b-a), height);
+  }
   drawGrid(context, width, height);
   const visible = visibleEvents();
-  for (const event of visible.events) drawEvent(context, width, event);
+  if (diagnostic.data && diagnostic.highlight) {
+    context.save();
+    context.globalAlpha = 0.10;
+    for (const e of visible.events) {
+      if (!["ICU.ImemLoadWait","MoE.WeightPending","VXM.InputWait","分析.收尾"].includes(e.resource)) continue;
+      const x = cycleToX(e.start, width);
+      context.fillStyle = NativePipeline.colors[e.resource];
+      context.fillRect(x, 0, Math.max(1,cycleToX(e.end, width) - x), height);
+    }
+    context.restore();
+  }
+  const selected = state.selected;
+  let top;
+  for (const event of visible.events) {
+    if (selected && (selected.id === event.id || selected.id === event.patternRef?.id ||
+        (!selected.id && selected.resource === event.resource && selected.start === event.start)) &&
+        (!byId("onlyLinks").checked || linkView.related(event))) {
+      top = event;
+      continue;
+    }
+    if (!linkView.selection || linkView.related(event)) drawEvent(context,width,event);
+    else if (!byId("onlyLinks").checked) {
+      context.save();
+      context.globalAlpha = 0.13;
+      const row = state.rows.get(event.resource);
+      context.fillStyle = eventColor(event);
+      context.fillRect(cycleToX(event.start,width),row*30-state.scrollY+5,
+        Math.max(2,cycleToX(event.end,width)-cycleToX(event.start,width)),20);
+      context.restore();
+    }
+  }
+  if (top) drawEvent(context,width,top);
   drawCursor(context, width, height, state.cursorA, "#167a72", "A");
   drawCursor(context, width, height, state.cursorB, "#c45055", "B");
-  dom.visibleReadout.textContent = visible.sampled
+  dom.visibleReadout.textContent = byId("onlyLinks").checked
+    ? "只看关联" + (visible.sampled ? " · LOD" : "") : visible.sampled
     ? `${visible.total.toLocaleString()} visible · LOD ${visible.events.length.toLocaleString()}`
     : `${visible.total.toLocaleString()} visible events`;
-  dom.emptyState.hidden = state.events.length !== 0;
+  dom.emptyState.hidden = state.resources.length !== 0;
+  if (!dom.emptyState.hidden) {
+    dom.emptyState.textContent = diagnostic.data && diagnostic.task < 0 &&
+      (tracks.enabled.has(1) || tracks.enabled.has(4))
+      ? "当前筛选无事件。选择专家任务可查看推断阶段与交接，或导入算子映射。"
+      : "当前筛选条件下没有事件";
+  }
 }
 
 function drawGrid(context, width, height) {
@@ -798,7 +1338,8 @@ function drawEvent(context, width, event) {
   context.lineWidth = selected ? 2 : 1;
   context.strokeRect(x1 + 0.5, y + 0.5, Math.max(1, eventWidth - 1), 19);
   if (eventWidth > 38) {
-    const label = event.detail || event.resource.split(".").at(-1);
+    const label = (diagnostic.data ? NativePipeline.label(event) : event.detail)
+      || event.resource.split(".").at(-1);
     context.save();
     context.beginPath();
     context.rect(x1 + 3, y, eventWidth - 6, 20);
@@ -806,7 +1347,13 @@ function drawEvent(context, width, event) {
     context.fillStyle = "#132127";
     context.font = '10px "Segoe UI", sans-serif';
     context.textAlign = "left";
-    context.fillText(label, x1 + 5, y + 14);
+    const left = Math.max(0, x1) + 4;
+    const room = Math.min(x2, width) - left - 2;
+    if (room > 15) {
+      const short = diagnostic.data && event.resource === "分析.交接" && context.measureText(label).width > room
+        ? (event.end - event.start) + " cy" : label;
+      context.fillText(short, left, y + 14, Math.max(room, context.measureText(short).width * 0.85));
+    }
     context.restore();
   }
 }
@@ -915,7 +1462,9 @@ function updateReadouts() {
     `${Math.round(Math.abs(state.cursorB - state.cursorA)).toLocaleString()} cycles`;
 }
 
-function updateInspector(event) {
+function updateInspector(event, cycle) {
+  linkView.inspect(event,cycle);
+  IssueInspector.inspect(event,cycle);
   if (!event) {
     dom.detailResource.textContent = "选择一个事件";
     dom.detailCycles.textContent = "—";
@@ -927,7 +1476,10 @@ function updateInspector(event) {
   dom.detailResource.textContent = event.resource;
   dom.detailCycles.textContent = `${event.start.toLocaleString()} – ${event.end.toLocaleString()}`;
   dom.detailDuration.textContent = `${(event.end - event.start).toLocaleString()} cycles`;
-  dom.detailText.textContent = event.detail || "—";
+  const owner = linkView.graph ? "" : tracks.mapping?.owner(event);
+  dom.detailText.textContent = (owner ? owner + " · " : "") +
+    (PipelineLevels.level(event.resource) === 2 && event.patternRef
+      ? event.detail.replace(/\s+issues=\d+$/, "") : event.detail || "—");
   dom.eventColor.style.background = eventColor(event);
 }
 
@@ -937,6 +1489,7 @@ function drawAll() {
   drawWave();
   drawOverview();
   updateReadouts();
+  diagnostic.update();
 }
 
 function requestDrawAll() {
@@ -983,13 +1536,18 @@ function hitTest(clientX, clientY) {
     for (let rank = 0; rank < info.total; rank += 1)
       candidates.push(materializePatternInstance(info, rank));
   }
-  return candidates.sort((a, b) => (a.end - a.start) - (b.end - b.start))[0] || null;
+  return candidates.filter(e => e.start <= cycle && cycle < e.end &&
+    (!byId("onlyLinks").checked || linkView.related(e))).sort((a, b) => (a.end - a.start) - (b.end - b.start))[0] || null;
 }
 
 function setActiveCursor(name) {
   state.activeCursor = name;
-  dom.cursorAButton.classList.toggle("active", name === "A");
-  dom.cursorBButton.classList.toggle("active", name === "B");
+  for (const [mode, button] of [["A", dom.cursorAButton], ["B", dom.cursorBButton],
+      ["locked", dom.cursorLockButton]]) {
+    button.classList.toggle("active", name === mode);
+    button.setAttribute("aria-pressed", String(name === mode));
+  }
+  dom.waveCanvas.classList.toggle("cursor-locked", name === "locked");
 }
 
 async function loadFile(file) {
@@ -1033,13 +1591,17 @@ async function loadFile(file) {
 }
 
 dom.fileInput.addEventListener("change", () => loadFile(dom.fileInput.files[0]));
-dom.fitButton.addEventListener("click", fitAll);
+dom.fitButton.addEventListener("click", () => {
+  if (diagnostic.data) diagnostic.selectTask(-1);
+  else fitAll();
+});
 dom.zoomInButton.addEventListener("click", () =>
   zoomAt(0.65, (state.viewStart + state.viewEnd) / 2));
 dom.zoomOutButton.addEventListener("click", () =>
   zoomAt(1.5, (state.viewStart + state.viewEnd) / 2));
 dom.cursorAButton.addEventListener("click", () => setActiveCursor("A"));
 dom.cursorBButton.addEventListener("click", () => setActiveCursor("B"));
+dom.cursorLockButton.addEventListener("click", () => setActiveCursor("locked"));
 dom.familyFilter.addEventListener("change", () => {
   state.family = dom.familyFilter.value;
   state.scrollY = 0;
@@ -1074,7 +1636,19 @@ dom.resourceLabels.addEventListener("wheel", (event) => {
   requestDrawWave();
 }, { passive: false });
 
+dom.waveCanvas.addEventListener("contextmenu", event => {
+  const hit = hitTest(event.clientX,event.clientY);
+  if (!hit || PipelineLevels.level(hit.resource) !== 2) return;
+  event.preventDefault();
+  const rect = dom.waveCanvas.getBoundingClientRect();
+  state.selected = hit;
+  updateInspector(hit,xToCycle(event.clientX - rect.left,rect.width));
+  drawAll();
+  IssueInspector.open();
+});
+
 dom.waveCanvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
   dom.waveCanvas.setPointerCapture(event.pointerId);
   state.drag = {
     x: event.clientX,
@@ -1108,11 +1682,12 @@ dom.waveCanvas.addEventListener("pointermove", (event) => {
 dom.waveCanvas.addEventListener("pointerup", (event) => {
   if (state.drag && !state.drag.moved) {
     const rect = dom.waveCanvas.getBoundingClientRect();
-    const cycle = xToCycle(event.clientX - rect.left, rect.width);
+    const x = xToCycle(event.clientX - rect.left, rect.width);
+    const cycle = Math.max(state.fullStart, Math.min(state.fullEnd, Math.round(x)));
     if (state.activeCursor === "A") state.cursorA = cycle;
-    else state.cursorB = cycle;
+    else if (state.activeCursor === "B") state.cursorB = cycle;
     state.selected = hitTest(event.clientX, event.clientY);
-    updateInspector(state.selected);
+    updateInspector(state.selected, x);
   }
   state.drag = null;
   dom.waveCanvas.classList.remove("panning");
@@ -1213,6 +1788,7 @@ window.addEventListener("resize", () => {
   drawAll();
 });
 
+IssueInspector.setup();
 setTrace(parseCsv(SAMPLE_CSV), "sample_trace.csv");
 
 const pageParams = new URLSearchParams(window.location.search);

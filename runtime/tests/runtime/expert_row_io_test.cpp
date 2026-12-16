@@ -45,7 +45,7 @@ void execute(C2cDmaSystem& system,rt::BinaryProgram& program,const fs::path& dir
         instructions.enable(system);
         for(unsigned n=0;n<5000000 && !runtime.kernel_done();++n) {
             runtime.run_until_complete(1);
-            instructions.sample(system);
+            instructions.sample(system, runtime.native_issues());
         }
         if(!runtime.kernel_done()) throw std::runtime_error("expert dispatch timed out");
     } else if(!runtime.run_until_complete(5000000)) throw std::runtime_error("row IO timed out");

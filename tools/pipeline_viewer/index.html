@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FTLPU Pipeline Viewer</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=links1">
 </head>
 <body>
   <main class="app-shell">
@@ -39,12 +39,20 @@
           <option value="SXM">SXM</option>
           <option value="VXM">VXM</option>
           <option value="MXM">MXM / ACC</option>
+          <option value="MOE">MoE</option>
+          <option value="ICU">ICU</option>
+          <option value="RCU">RCU</option>
+          <option value="SESSION">Session</option>
+          <option value="PAGING">Paging</option>
+          <option value="OPERATOR">算子</option>
+          <option value="分析">性能分析</option>
         </select>
         <a class="viewer-link" href="cycles.html">逐周期 / 指令级</a>
         <a class="viewer-link" href="mem.html">MEM Cycle Viewer</a>
-        <div class="cursor-control" aria-label="Active measurement cursor">
-          <button id="cursorAButton" class="active" type="button" title="放置游标 A">A</button>
-          <button id="cursorBButton" type="button" title="放置游标 B">B</button>
+        <div class="cursor-control" role="group" aria-label="单击波形时的游标操作">
+          <button id="cursorAButton" class="active" type="button" aria-pressed="true" title="放置游标 A">A</button>
+          <button id="cursorBButton" type="button" aria-pressed="false" title="放置游标 B">B</button>
+          <button id="cursorLockButton" type="button" aria-pressed="false" title="单击只选择事件，保持 A、B 不动">锁定</button>
         </div>
       </div>
     </header>
@@ -61,6 +69,33 @@
 
     <section id="workspace" class="workspace">
       <div class="wave-panel">
+        <div class="track-controls">
+          <div id="layerBar" role="group" aria-label="按层级显示轨道">
+            <div id="layerToggles"></div>
+            <button id="allLayers" type="button">全部展开</button>
+            <button id="foldLayers" type="button">全部折叠</button>
+            <details id="layerFilters">
+              <summary>分层筛选</summary>
+              <div id="layerPanel">
+                <strong>各层独立筛选</strong>
+                <div id="layerQueries"></div>
+                <button type="button" id="clearLayers">清空分层条件</button>
+              </div>
+            </details>
+          </div>
+        <div id="nativeBar" hidden>
+          <input type="file" id="mapFile" accept=".json" hidden>
+          <button type="button" id="openMap">导入算子映射</button>
+          <input type="file" id="instanceFile" accept=".json" hidden>
+          <button type="button" id="openInstances" disabled>导入实例</button>
+          <button type="button" id="clearMap" hidden>卸载</button>
+          <output id="mapInfo" aria-live="polite"></output>
+          <button type="button" id="coreToggle" aria-pressed="true">关键轨道</button>
+          <button type="button" id="gapToggle" aria-pressed="true">空泡高亮</button>
+          <span class="hint-load">装载</span><span class="hint-weight">等权重</span>
+          <span class="hint-wait">等输入</span><span class="hint-tail">收尾估计</span>
+        </div>
+        </div>
         <div class="wave-header">
           <div class="resource-heading">RESOURCE</div>
           <canvas id="rulerCanvas" aria-label="Cycle ruler"></canvas>
@@ -81,10 +116,45 @@
       </div>
 
       <aside class="inspector" aria-label="Event inspector">
+        <div id="diagnostics" hidden>
+          <div class="diag-head"><h2>区间分析</h2><span id="sampleCount"></span></div>
+          <div class="scope-buttons" aria-label="统计范围">
+            <button data-range="full" type="button">全程</button>
+            <button data-range="inv" type="button" title="单次 Session.Invocation">主体</button>
+            <button data-range="view" type="button">窗口</button>
+            <button data-range="ab" type="button">A–B</button>
+          </div>
+          <form id="rangeForm" aria-label="自定义周期">
+            <input type="number" id="rangeStart" aria-label="起始周期" required step="1">
+            <span>至</span>
+            <input type="number" id="rangeEnd" aria-label="结束周期，不含" required step="1">
+            <button type="submit" title="将 A、B 和窗口定位到该区间">定位</button>
+          </form>
+          <div id="rangeNote"></div>
+          <div id="metrics"></div>
+          <div class="task-head"><h2>专家任务</h2><span id="taskCount"></span></div>
+          <div id="taskNav">
+            <button id="prevTask" type="button" title="上一个任务">‹</button>
+            <select id="taskSelect" aria-label="展开专家任务"></select>
+            <button id="nextTask" type="button" title="下一个任务">›</button>
+          </div>
+          <div id="taskDescription"></div>
+          <div id="handoffs"></div>
+          <button id="taskReturn" type="button" hidden>返回任务全貌</button>
+        </div>
+        <details id="linkTree" hidden open>
+          <summary>任务与算子</summary>
+          <input type="search" id="treeSearch" placeholder="搜索专家、token、算子…" aria-label="搜索任务与算子">
+          <div id="linkItems"></div>
+          <div id="linkSelection"></div>
+          <label><input type="checkbox" id="onlyLinks" disabled>只看关联</label>
+          <button type="button" id="clearLinks">取消高亮</button>
+        </details>
         <div class="inspector-title">
           <h2>事件详情</h2>
           <span id="eventColor" class="event-swatch"></span>
         </div>
+        <div id="linkDetail"></div>
         <dl>
           <dt>资源</dt>
           <dd id="detailResource">选择一个事件</dd>
@@ -92,9 +162,10 @@
           <dd id="detailCycles">—</dd>
           <dt>持续</dt>
           <dd id="detailDuration">—</dd>
-          <dt>指令</dt>
+          <dt>内容</dt>
           <dd id="detailText">—</dd>
         </dl>
+        <section id="instructionInfo" class="issue-info" hidden></section>
         <div class="legend">
           <h3>功能单元</h3>
           <div><span class="legend-swatch c2c-prefetch"></span>C2C Prefetch</div>
@@ -117,6 +188,39 @@
       <span id="interactionState">Ready</span>
     </footer>
   </main>
-  <script src="app.js?v=runtime-refresh-20261030"></script>
+  <script src="native.js?v=links1"></script>
+  <script src="layers.js?v=links1"></script>
+  <dialog id="issueDialog" aria-labelledby="issueTitle">
+    <header><h2 id="issueTitle">逐次发射</h2><button type="button" id="issueClose">关闭 ×</button></header>
+    <nav>
+      <button id="issueRunMode">当前区间</button>
+      <button id="issueCycleMode">同周期全部队列</button>
+      <button id="issueBefore" title="上一周期">−1</button>
+      <input type="number" id="issueCycle" aria-label="跳到物理周期" step="1">
+      <button id="issueAfter" title="下一周期">+1</button>
+      <button id="issuePrevPC" title="同轨道、同一物理队列的上一次 PC 发射">同 PC 上一次</button>
+      <button id="issueNextPC" title="同轨道、同一物理队列的下一次 PC 发射">同 PC 下一次</button>
+      <button id="issueFocus">定位波形</button>
+    </nav>
+    <div class="issue-grid">
+      <div class="issue-scroll">
+        <table><thead><tr><th>发射周期</th><th>资源</th><th>队列</th><th>PC</th><th>操作</th>
+          <th>行 / ACC</th><th>Stream</th><th>指令字</th></tr></thead>
+          <tbody id="issueBody"></tbody>
+        </table>
+      </div>
+      <section class="issue-info" id="issueDecode"></section>
+    </div>
+    <footer>
+      <button id="issuePrevPage">上一页</button><output id="issuePage"></output><button id="issueNextPage">下一页</button>
+      <span>在新窗口打开并加载同一次运行的配套文件</span>
+      <a id="issueMemLink" target="_blank" rel="noopener">MEM 明细</a>
+      <a id="issueCycleLink" target="_blank" rel="noopener">指令周期</a>
+    </footer>
+  </dialog>
+  <script src="instructions.js?v=1"></script>
+  <script src="issue_inspector.js?v=1"></script>
+  <script src="links.js?v=1"></script>
+  <script src="app.js?v=links1"></script>
 </body>
 </html>

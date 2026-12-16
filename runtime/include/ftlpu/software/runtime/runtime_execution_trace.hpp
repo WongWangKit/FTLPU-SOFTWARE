@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +24,24 @@ namespace ftlpu::software::runtime {
 // stalls, DDR jitter, and event releases are represented in physical cycles.
 class RuntimeExecutionTrace {
 public:
+    struct NativeIssue {
+        std::string resource, stage, opcode, detail;
+    };
+    // Global physical cycles, end exclusive. The window survives segment loads.
+    // Enable before program loading. Summary traces keep the original CSV schema.
+    void enable_instruction_details(bool enabled = true);
+    void set_window(std::int64_t begin, std::int64_t end);
+    bool in_window(std::int64_t local_cycle) const noexcept {
+        const auto cycle = cycle_offset_ + local_cycle;
+        return cycle >= window_begin_ && cycle < window_end_;
+    }
+    // Include one guard edge on either side for backend and NVX1 handshakes.
+    bool sample_native_at(std::int64_t local_cycle) const noexcept {
+        const auto cycle = cycle_offset_ + local_cycle;
+        return cycle >= window_begin_ - 1 && cycle <= window_end_;
+    }
+    std::ostringstream& vxm_log() noexcept { return vxm_log_; }
+    const std::vector<NativeIssue>& native_issues() const noexcept { return native_issues_; }
     void reset(const BinaryProgram& program);
     void begin_segment(const BinaryProgram& program,
         std::int64_t cycle_offset, bool append);
@@ -29,11 +50,14 @@ public:
         const BinaryWeightPageUse* waiting_page = nullptr);
     void record_interval(std::int64_t start_cycle, std::int64_t end_cycle,
         std::string resource, std::string detail,
-        std::size_t issue_count = 1, bool merge_overlaps = true);
+        std::size_t issue_count = 1, bool merge_overlaps = true,
+        std::string issue_data = {});
     void write_csv(const std::filesystem::path& path) const;
     bool empty() const noexcept { return events_.empty(); }
 
 private:
+    struct InstructionDetails;
+    std::shared_ptr<InstructionDetails> details_;
     struct QueueRef {
         QueueKind kind{QueueKind::Mem};
         std::size_t index{0};
@@ -52,8 +76,12 @@ private:
         std::size_t sequence{0};
     };
 
-    std::vector<std::size_t> native_mxms_;
     bool native_vxm_{};
+    void sample_native(TspSliceSystem& system, std::int64_t cycle);
+    std::int64_t window_begin_{0};
+    std::int64_t window_end_{std::numeric_limits<std::int64_t>::max()};
+    std::ostringstream vxm_log_{};
+    std::vector<NativeIssue> native_issues_{};
     std::vector<QueueRef> queues_{};
     std::vector<Event> events_{};
     std::unordered_map<std::string, std::size_t> last_event_by_resource_{};

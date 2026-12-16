@@ -319,6 +319,9 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     }, h);
     if (!runtime.run_until_complete(1000000) || !runtime.can_load_program())
       throw std::runtime_error("global MoE router did not drain");
+    if (runtime.execution_trace_enabled())
+      runtime.record_execution_trace_interval(0, runtime.execution_trace_local_cycle(system.chip().cycle()),
+          "MoE.Router", "block=" + std::to_string(i));
     totals.logical_cycles += runtime.logical_cycles();
     if (!i) totals.start = runtime.program_load_statistics().program_start.value_or(0);
   }
@@ -331,6 +334,7 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
   }
 #endif
   std::vector<std::uint16_t> router;
+  auto *instances = observer && runtime.execution_trace_enabled() ? observer->instances : nullptr;
   for (unsigned token = 0; token < global.tokens;) {
     Window window;
     rt::BinaryProgram resident;
@@ -342,7 +346,10 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
         config.task_rows = task_rows;
         config.hidden_width = h;
         config.expert_width = intermediate;
-        resident = rt::build_moe_tile_program(config).program;
+        // The merged window can change both launch timings and queue PCs.
+        OperatorMap *actual = instances ? &instances->templates.emplace_back(
+            totals.group_tokens.size(), OperatorMap{}).second : nullptr;
+        resident = rt::build_moe_tile_program(config, actual).program;
       }
     } else {
       window.tokens = global.tokens;
@@ -399,12 +406,13 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
       runtime.upload_input(1, hidden);
       stage_router(system, router, operands.shared_gate);
       stage_experts(system, table, weights, first, columns, h);
-      // The cmodel keeps only the newest 256 task records. Snapshot the
-      // final page as it runs, without pausing the simulated clocks or
-      // inserting a host acknowledgement between expert tasks.
+      // Snapshot the bounded 256-entry ring before it wraps. Only the
+      // final page contributes assignments to the legacy validation report.
+      tasks.clear();
       std::size_t budget = 300000ull * blocks * (columns / width) * window.tokens;
       const bool final = i + 1 == count;
-      const bool rolling = final && window.tokens * (select.k + 1) > 256;
+      const bool collect_tasks = final || runtime.execution_trace_enabled();
+      const bool rolling = collect_tasks && window.tokens * (select.k + 1) > 256;
       bool done = false;
       while (!done && budget) {
         const auto step = rolling ? std::min<std::size_t>(budget, 128) : budget;
@@ -417,7 +425,7 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
           done = runtime.run_until_complete(step);
         }
         budget -= step;
-        if (final) {
+        if (collect_tasks) {
           const auto &trace = system.chip().expert_macros().trace();
           const auto last = tasks.empty() ? 0 : tasks.back().finish_cycle;
           auto first_new = trace.end();
@@ -432,6 +440,39 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
       }
       if (!done || !runtime.can_load_program())
         throw std::runtime_error("MoE page did not drain");
+      if (runtime.execution_trace_enabled()) {
+        const auto page_detail = "group=" + std::to_string(totals.group_tokens.size() - 1)
+            + " page=" + std::to_string(i) + " token_begin=" + std::to_string(token)
+            + " token_count=" + std::to_string(window.tokens) + " column_begin="
+            + std::to_string(first) + " columns=" + std::to_string(columns);
+        runtime.record_execution_trace_interval(0, runtime.execution_trace_local_cycle(system.chip().cycle()),
+            "MoE.Page", page_detail);
+        const auto &assignments = system.chip().routing().assignments();
+        for (const auto &t : tasks) {
+          std::string tokens;
+          for (unsigned row = 0; row < t.task.valid_rows; ++row) {
+            if (row) tokens += '|';
+            tokens += std::to_string(token + assignments.at(t.task.assignment_base + row).token);
+          }
+          if (instances) {
+            const auto &input = find(block, RoutingOpcode::Address).address.destination;
+            const auto &desc = find(block, RoutingOpcode::ExpertTemplate).expert_template;
+            const auto &output = desc.output;
+            instances->tasks.push_back({totals.group_tokens.size() - 1, i, t.task.identity.task_id,
+                mapping.at(t.task.expert_id), t.task.expert_id, t.task.valid_rows, t.weight_buffer,
+                t.task.assignment_base, tokens, input.planes[0].base_row,
+                output.planes[0].base_row + std::size_t(t.task.assignment_base) * output.token_stride,
+                desc.queues.at(0).weight_base});
+          }
+          runtime.record_execution_trace_interval(runtime.execution_trace_local_cycle(t.start_cycle),
+              runtime.execution_trace_local_cycle(t.finish_cycle + 1), "MoE.Task",
+              page_detail + " task=" + std::to_string(t.task.identity.task_id)
+                  + " expert=" + std::to_string(mapping.at(t.task.expert_id))
+                  + " local_expert=" + std::to_string(t.task.expert_id)
+                  + " valid_rows=" + std::to_string(t.task.valid_rows)
+                  + " tokens=" + tokens + " buffer=" + std::to_string(t.weight_buffer));
+        }
+      }
       totals.logical_cycles += runtime.logical_cycles();
       if (sample && cursor.captured != window.tokens * (select.k + 1))
         throw std::runtime_error("incomplete expert SwiGLU page");

@@ -151,6 +151,11 @@ function loadEvents(events, name, alreadyNormalized = false) {
   state.cycle=state.minCycle; state.selected=null; els.cycleInput.min=state.minCycle; els.cycleInput.max=state.maxCycle;
   els.fileName.textContent=name; els.traceSummary.textContent=`${name} · ${state.events.length.toLocaleString()} events · cycles ${state.minCycle}–${state.maxCycle}`;
   populateDimensions(); fit(); filterEvents();
+  const target = new URLSearchParams(location.search).get("cycle");
+  if (target !== null && Number.isSafeInteger(+target) && name !== "built-in.mem.csv") {
+    if (+target >= state.minCycle && +target <= state.maxCycle) setCycle(+target);
+    else els.traceSummary.textContent += " · 目标周期不在文件范围内";
+  }
 }
 
 function fit() { state.viewStart=state.minCycle; state.viewSpan=Math.max(8,state.maxCycle-state.minCycle+1); render(); }

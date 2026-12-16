@@ -355,7 +355,7 @@ int main(int argc, char **argv) try {
   std::size_t route_sequence = 0;
   for (unsigned n = 0; n < 300000 && !runtime.kernel_done(); ++n) {
     runtime.run_until_complete(1);
-    instructions.sample(*system);
+    instructions.sample(*system, runtime.native_issues());
     observed_trace(runtime, chip, system->cycle() - 1);
     if (chip.routing().busy() && !chip.routing().trace().empty()) {
       if (route_sequence != chip.routing().trace().size()) {
@@ -366,7 +366,6 @@ int main(int argc, char **argv) try {
         observed_routes.back().end = system->cycle();
     }
   }
-  runtime.write_execution_trace_csv(out / "runtime.pipeline.csv");
   check(runtime.kernel_done() && runtime.can_load_program(),
         "MoE device pipeline timeout");
   std::ofstream tasks(out / "expert_tasks.csv"),
@@ -405,6 +404,9 @@ int main(int argc, char **argv) try {
         "task=" + std::to_string(task.task.identity.task_id) +
             " rows=" + std::to_string(task.task.valid_rows) + " offset=" +
             std::to_string(task.task.row_offset) + " source=runtime");
+  // Preserve the final drain after the last visible instruction.
+  runtime.record_execution_trace_interval(0, system->cycle(), "Session.Invocation",
+                                          "index=0 name=moe_ffn_demo");
   runtime.write_execution_trace_csv(out / "runtime.pipeline.csv");
   check(chip.routing().counts() ==
             std::vector<std::uint32_t>(golden.counts.begin(),

@@ -8,6 +8,7 @@
 #include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
 #include "nmx2_panel.hpp"
+#include "native_operator_map.hpp"
 #include "native_swiglu.hpp"
 #endif
 
@@ -70,7 +71,7 @@ unsigned memq(unsigned side, unsigned slice, unsigned bank) {
 }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
 BinaryProgram router_projection(unsigned tokens, unsigned hidden, unsigned experts,
-                                bool bf16_logits, unsigned panel = 0) {
+                                bool bf16_logits, unsigned panel = 0, OperatorContext ctx = {}) {
   NativeProjection spec{tokens, hidden, experts};
   spec.activation = {50, 0, 300};
   spec.weight = {0, 1, 128};
@@ -80,13 +81,13 @@ BinaryProgram router_projection(unsigned tokens, unsigned hidden, unsigned exper
   // The native projection implementation is linked only for LPU32.
   if constexpr (hw::kTileRows == 4 && hw::kLanesPerTile == 8 &&
                 hw::kMemBytesPerLane == 1 && hw::kMemSliceColumns >= 52)
-    return build_native_projection(spec, false);
+    return build_native_projection(spec, false, ctx);
   else
     throw std::invalid_argument("native MoE requires LPU32");
 }
 
 constexpr unsigned panel_limit = 8; // 32 RCU bindings, four per Gate/Up input panel
-void append_expert_page(BinaryProgram&, ExpertMacroTemplateDescriptor&, unsigned, unsigned, bool);
+void append_expert_page(BinaryProgram&, ExpertMacroTemplateDescriptor&, unsigned, unsigned, bool, OperatorContext = {});
 #endif
 
 struct TileEmitter {
@@ -95,7 +96,8 @@ struct TileEmitter {
   RoutingTensorView input, scores, packed, expert_output, output;
   std::vector<ExpertWeightSegment> segments;
 
-  explicit TileEmitter(const MoeTileConfig &config, unsigned page = 0, bool last = true)
+  OperatorContext context;
+  explicit TileEmitter(const MoeTileConfig &config, unsigned page, bool last, OperatorMap *map)
       : T(config.tokens), E(config.experts + config.shared_sigmoid_gate),
         K(config.k),
         input(view(RoutingElement::BF16, T, config.hidden_width, MoeTilePorts::hidden)),
@@ -103,7 +105,8 @@ struct TileEmitter {
         packed(view(RoutingElement::BF16, config.task_rows, config.hidden_width, MoeTilePorts::packed)),
         expert_output(view(RoutingElement::BF16,
                            T * (K + config.shared_sigmoid_gate), config.hidden_width, MoeTilePorts::expert)),
-        output(view(RoutingElement::BF16, T, config.hidden_width, MoeTilePorts::result)) {
+        output(view(RoutingElement::BF16, T, config.hidden_width, MoeTilePorts::result)),
+        context{map, "task", page} {
 #if __has_include("ftlpu/sxm/native_packet.hpp")
     segments = native_expert_segments(E, config.expert_width, config.hidden_width);
     if (page || !last) {
@@ -179,7 +182,7 @@ struct TileEmitter {
     ExpertMacroTemplateDescriptor descriptor;
     descriptor.output = expert_output;
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    append_expert_page(program, descriptor, config.expert_width, config.task_rows, carry);
+    append_expert_page(program, descriptor, config.expert_width, config.task_rows, carry, context);
 #else
     if (config.normalize_selected_logits || config.shared_sigmoid_gate)
       descriptor.vxm_output_east_mask = 1u << 3;
@@ -487,10 +490,14 @@ struct TileEmitter {
           q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(router_ready)});
     }
     program.max_cycle = std::max<std::size_t>(program.max_cycle, 600);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    record_routing({context.map, "page", context.block}, program);
+#endif
   }
 #if __has_include("ftlpu/sxm/native_packet.hpp")
   void build_router(bool bf16_logits) {
-    program = router_projection(T, input.columns, E, bf16_logits);
+    program = router_projection(T, input.columns, E, bf16_logits, 0,
+                                {context.map, "page", context.block});
   }
 #else
   void build_router(bool bf16_logits) {
@@ -654,7 +661,7 @@ nmx2::PanelTiming append_single_row_stripe(MxmProgram &mxm, unsigned load, unsig
 }
 
 void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &descriptor,
-                        unsigned width, unsigned task_rows, bool carry) {
+                        unsigned width, unsigned task_rows, bool carry, OperatorContext ctx) {
   if (!task_rows || task_rows > 32 || !width || width % kMoeTileWidth ||
       width > panel_limit * kMoeTileWidth)
     throw std::invalid_argument("NMX2 expert requires 1..32 rows and 1..8 full panels");
@@ -665,7 +672,10 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     throw std::invalid_argument("invalid expert output panel count");
   // All queues here are restarted by the RCU. Global router instructions
   // must never occupy these MEM queues.
-  const auto mem = [&](unsigned side, unsigned slice, unsigned bank,
+  const char *op_name = nullptr;
+  unsigned panel = 0;
+  OperatorTile info{};
+  const auto mem = [&](const char *role, unsigned side, unsigned slice, unsigned bank,
                        MemInstruction ins, unsigned cycle, unsigned count,
                        unsigned interval, unsigned stride, bool dynamic = false,
                        std::optional<MacroTaskParameter> base = {}, unsigned repeats = 1,
@@ -694,6 +704,7 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     schedule.outer_stride = repeats == 1 ? 0 : outer_stride;
     schedule.induction_target = IcuInductionTarget::MemAddress;
     q->commands.push_back(macro(ins, schedule));
+    record_access(ctx, op_name, panel, program, index, role, info, base == MacroTaskParameter::WeightBase);
     if (dynamic)
       spec->bindings.push_back({record, MacroBindingTarget::InnerCount, MacroTaskParameter::Rows});
     if (base)
@@ -711,11 +722,17 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
                               unsigned result, unsigned load, unsigned group, bool down) {
     using Op = rtl::BackendOperation;
     const bool restore = down && group == panels;
+    op_name = restore ? "Restore" : down ? "Down" : weight ? "Up" : "Gate";
+    panel = group;
+    info = {task_rows, down ? hidden : width, restore ? 32u : down ? width : hidden,
+            0, down ? 0 : group * 32, down && !restore ? group * 32 : 0,
+            task_rows, down ? hidden : 32u, down ? 32u : hidden};
     const bool emit = !down || group + 1 == panels;
     const bool initial = restore || (!group && !carry);
     const auto down_op = initial ? (emit ? Op::DirectOut : Op::Store)
                                  : (emit ? Op::AccOut : Op::AccStore);
     auto &mxm = side ? west : east;
+    const auto begin = mxm.runs.size();
     // Gate/Up reduce H into one FP32 accumulator per token. Down keeps
     // distinct (output panel, token) accumulators across F panels.
     const auto operation = [&](unsigned i) {
@@ -726,29 +743,36 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     nmx2::PanelTiming first{};
     if (task_rows == 1 && blocks > 1) {
       first = append_single_row_stripe(mxm, load, step, blocks, down, down_op, emit);
+      record_runs(ctx, op_name, group, mxm, begin, info);
     } else {
       for (unsigned i = 0; i < blocks; ++i) {
+        const auto from = mxm.runs.size();
         const auto timing = nmx2::append_panel(mxm, load + i * step, 1, interval,
             rtl::WeightFormat::Bf16Direct, operation(i), down ? emit : i + 1 == blocks,
             true, static_cast<std::uint16_t>(down ? i * task_rows : 0));
+        auto part = info;
+        if (down) part.n_begin = i * 32;
+        else part.k_begin = i * 32;
+        part.columns = part.depth = 32;
+        record_runs(ctx, op_name, group, mxm, from, part);
         if (!i) first = timing;
       }
     }
     const auto out_stride = descriptor.output.feature_stride;
     for (unsigned b = 0; b < 2; ++b) {
       const auto stream = b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
-      mem(side, weight + b, 1,
+      mem("weight", side, weight + b, 1,
           MemInstruction::Read(group * hidden, StreamId::East(stream)).with_delay3(),
           load - nmx2::distance + (weight + b) / hw::kMemSlicesPerGroup,
           kMoeTileWidth, 1, 1, false, Param::WeightBase, blocks, step, restore ? 0 : kMoeTileWidth);
-      mem(side, activation + b, 0,
+      mem(restore ? "partial" : "activation", side, activation + b, 0,
           MemInstruction::Read(down && !restore ? 220 + group * task_rows : 0, StreamId::East(8 + b)).with_delay3(),
           first.compute - nmx2::distance + (activation + b) / hw::kMemSlicesPerGroup,
           task_rows, interval, 1, true, restore ? std::optional{Param::OutputBase} :
               down ? std::nullopt : std::optional{Param::InputBase},
           blocks, step, restore ? out_stride : down ? 0 : task_rows);
       if (emit)
-        mem(side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
+        mem("result", side, result + b, 0, MemInstruction::Write(down ? 0 : 200, StreamId::West(16 + b)),
             first.backend + (down ? 0 : span - step) + nmx2::result_latency +
                 nmx2::distance - (result + b) / hw::kMemSlicesPerGroup,
             task_rows, interval, 1, true, down ? std::optional{Param::OutputBase} : std::nullopt,
@@ -789,25 +813,30 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     projection(0, 2, 50, 42, load + span, group, false);
     const auto start = load + 2 * span - 16;
     const auto cast = start + task_rows * slot;
+    const auto activation = vxm.runs.size();
     for (unsigned row = 0; row < task_rows; ++row)
       vxm.runs.push_back({start + row * slot, swiglu, false});
     for (unsigned row = 0; row < task_rows; ++row)
       vxm.runs.push_back({cast + row * slot, narrow, false});
+    op_name = "SwiGLU";
+    panel = group;
+    info = {task_rows, width, 0, 0, group * 32, 0, task_rows, 32, 0};
+    record_runs(ctx, group, vxm, activation, info);
     const auto a = start + arrival, c = cast + arrival;
     for (unsigned b = 0; b < 4; ++b) {
-      mem(0, 40 + b, 0, MemInstruction::Read(200, StreamId::West(b)),
+      mem(b < 2 ? "gate" : "up", 0, 40 + b, 0, MemInstruction::Read(200, StreamId::West(b)),
           read_at(40 + b, a), task_rows, slot, 1);
-      mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+      mem("zero", 1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
           read_at(10 + b, a + 1), task_rows, slot, 0, false, Param::WeightBase);
-      mem(0, 36 + b, 0, MemInstruction::Write(210, StreamId::East(6 + b % 2)),
+      mem("product", 0, 36 + b, 0, MemInstruction::Write(210, StreamId::East(6 + b % 2)),
           write_at(36 + b, a + nvx1::swiglu_latency(true) + b / 2), task_rows, slot, 1);
-      mem(0, 36 + b, 0, MemInstruction::Read(210, StreamId::West(b % 2)),
+      mem("product", 0, 36 + b, 0, MemInstruction::Read(210, StreamId::West(b % 2)),
           read_at(36 + b, c + b / 2), task_rows, slot, 1);
     }
     for (unsigned b = 0; b < 2; ++b) {
-      mem(1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
+      mem("zero", 1, 10 + b, 1, MemInstruction::Read(0, StreamId::West(16 + b)),
           read_at(10 + b, c + 1), 2, 1, 0, false, Param::WeightBase, task_rows);
-      mem(1, 48 + b, 0, MemInstruction::Write(220 + group * task_rows, StreamId::East(b)),
+      mem("result", 1, 48 + b, 0, MemInstruction::Write(220 + group * task_rows, StreamId::East(b)),
           write_at(48 + b, c + nvx1::cast_latency), task_rows, slot, 1);
     }
     const auto down = cast + task_rows * slot + 16;
@@ -827,7 +856,7 @@ namespace {
 // The RCU can rank more experts than its weight descriptors can hold.
 // Project all router columns first. After global SELECT drains, each token
 // uses the same K+1 resident slots (including its sigmoid shared expert).
-MoeTileProgram grouped_moe(const MoeTileConfig &config) {
+MoeTileProgram grouped_moe(const MoeTileConfig &config, OperatorMap *map) {
   // Global SELECT has no shared candidate. Only the resident PLAN needs
   // the extra expert ID and one free Top-K slot.
   if (!config.normalize_selected_logits || !config.vxm_topk || !config.shared_sigmoid_gate ||
@@ -836,7 +865,7 @@ MoeTileProgram grouped_moe(const MoeTileConfig &config) {
   auto local = config;
   local.tokens = local.task_rows = 1;
   local.experts = config.k;
-  auto tile = build_moe_tile_program(local);
+  auto tile = build_moe_tile_program(local, map);
   auto &resident = tile.program;
   BinaryProgram parent;
   parent.hardware = resident.hardware;
@@ -856,7 +885,7 @@ MoeTileProgram grouped_moe(const MoeTileConfig &config) {
   for (unsigned first = 0; first < config.experts; first += kMoeTileWidth) {
     const auto n = std::min(kMoeTileWidth, config.experts - first);
     auto projection = router_projection(config.tokens, config.hidden_width, n, true,
-                                        first / kMoeTileWidth);
+                                        first / kMoeTileWidth, {map, "router", parent.native_blocks.size()});
     projection.hardware = parent.hardware;
     projection.target_abi = parent.target_abi;
     projection.target_name = parent.target_name;
@@ -874,6 +903,7 @@ MoeTileProgram grouped_moe(const MoeTileConfig &config) {
         if (q.kind == QueueKind::Routing)
           q.commands.insert(q.commands.begin(), {isa::encode_icu_nop(projection.max_cycle)});
     }
+    record_routing({map, "router", parent.native_blocks.size()}, projection);
     parent.max_cycle += projection.max_cycle;
     parent.native_blocks.push_back(std::move(projection));
   }
@@ -890,7 +920,8 @@ MoeTileProgram grouped_moe(const MoeTileConfig &config) {
 } // namespace
 #endif
 
-MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
+MoeTileProgram build_moe_tile_program(const MoeTileConfig &request, OperatorMap *map) {
+  if (map) map->clear();
   auto config = request;
 #if __has_include("ftlpu/sxm/native_packet.hpp")
   // Above 16 hidden panels, use one-row dispatch for the default schedule.
@@ -905,7 +936,7 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
     throw std::invalid_argument("MoE tile exceeds token or Top-K capacity");
   if (total_experts > ExpertWeightTableDescriptor::max_segments / kMoeTileSegments) {
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    return grouped_moe(config);
+    return grouped_moe(config, map);
 #else
     throw std::invalid_argument("legacy MoE exceeds DMA segment capacity");
 #endif
@@ -919,8 +950,8 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
   if (config.hidden_width != kMoeTileWidth || config.expert_width != kMoeTileWidth || config.task_rows != kMoeTileRows)
     throw std::invalid_argument("legacy MoE requires one 32-wide panel and two task rows");
 #endif
-  const auto build_page = [](const MoeTileConfig &config, unsigned page, bool last) {
-    TileEmitter emitter(config, page, last);
+  const auto build_page = [](const MoeTileConfig &config, unsigned page, bool last, OperatorMap *out) {
+    TileEmitter emitter(config, page, last, out);
     if (config.normalize_selected_logits) {
       const auto router_input = view(RoutingElement::BF16, config.tokens, config.hidden_width,
                                      MoeTilePorts::routerHidden);
@@ -957,14 +988,15 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
   // instead of duplicating its variable-length instruction format here.
   for (;;) {
     try {
-      if (config.expert_width == rows) return build_page(config, 0, true);
+      if (config.expert_width == rows) return build_page(config, 0, true, map);
       auto probe = config;
       probe.expert_width = rows;
-      (void)build_page(probe, 1, true);
+      (void)build_page(probe, 1, true, nullptr);
       break;
     } catch (const std::invalid_argument &e) {
       if (rows == kMoeTileWidth || std::string_view(e.what()) != "routing descriptor word capacity")
         throw;
+      if (map) map->clear(); // Discard the failed capacity candidate.
       rows -= kMoeTileWidth;
     }
   }
@@ -977,7 +1009,7 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
   for (unsigned page = 0; page < pages; ++page) {
     auto part = config;
     part.expert_width = std::min(rows, config.expert_width - page * rows);
-    auto block = build_page(part, page, page + 1 == pages);
+    auto block = build_page(part, page, page + 1 == pages, map);
     if (!page) {
       parent.hardware = block.program.hardware;
       parent.target_name = block.program.target_name;
@@ -991,7 +1023,7 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request) {
   }
   return result;
 #else
-  return build_page(config, 0, true);
+  return build_page(config, 0, true, map);
 #endif
 }
 } // namespace ftlpu::software::runtime

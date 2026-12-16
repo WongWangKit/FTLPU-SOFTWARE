@@ -26,6 +26,7 @@
 #endif
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
+#include "ftlpu/software/runtime/operator_map_json.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -74,6 +75,7 @@ struct Args {
     std::string projection_paging;
     std::filesystem::path input;
     std::filesystem::path output;
+    bool emit_operator_map{};
     std::filesystem::path logical_inputs;
     std::filesystem::path target_config;
     std::string sxm_architecture;
@@ -126,6 +128,7 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--output") args.output = next();
         else if (argument == "--input-plan") args.input_plan = next();
         else if (argument == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
+        else if (argument == "--emit-operator-map") args.emit_operator_map = true;
         else if (argument == "--emit-plan") args.emit_plan = true;
         else if (argument == "--emit-device-tasks") args.emitDeviceTasks = true;
         else if (argument == "--device-task-inputs") args.deviceTaskInputs=next();
@@ -245,7 +248,7 @@ Args parse_args(int argc, char** argv)
             "[--emit-device-tasks (output a manifest of images at planned drains)] "
             "[--device-task-inputs inputs.txt (also build a model package with SRAM handoffs)] "
             "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
-            "[--target-config target.json] [--weight-bank 0|1] "
+            "[--emit-operator-map] [--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
             "[--mxm-execution auto|ws|is] "
@@ -416,6 +419,24 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
 
 // MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot
 // expand its expert tasks without evaluating the router at compile time.
+// Native run descriptors have stable identities prior to serialization.
+// Only emit mappings explicitly recorded by the owning lowering.
+void write_operator_map(const Args &args, const ftlpu::software::runtime::OperatorMap &runs,
+                        const ftlpu::software::runtime::BinaryProgram &program)
+{
+    if (!args.emit_operator_map) return;
+    auto path = args.output;
+    path += ".operators.json";
+    std::ofstream out(path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    ftlpu::software::runtime::write_operator_json(
+        out, runs, ftlpu::software::runtime::operator_program_id(args.output), &program);
+    out << '\n';
+    out.close();
+    if (runs.runs.empty() && runs.bindings.empty())
+        llvm::errs() << "warning: no native operator mapping available for this lowering\n";
+}
+
 bool lower_moe(mlir::ModuleOp module, const Args& args)
 {
     using MoeOp=ftlpu::compiler::tensor::MoeTileTaskOp;
@@ -510,11 +531,13 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
             load_target({}).to_attribute(module.getContext()).get("icu_memory"))
         throw std::runtime_error("MoE tile requires the configured LPU32 target");
 #endif
-    auto tile = ftlpu::software::runtime::build_moe_tile_program(config);
+    ftlpu::software::runtime::OperatorMap runs;
+    auto *map = args.emit_operator_map ? &runs : nullptr;
+    auto tile = ftlpu::software::runtime::build_moe_tile_program(config, map);
     if (!args.triton.tuning_table.empty()) {
         select_moe_profile(args.triton.tuning_table, tile.program.target_abi, config);
         if (config.gate_direct || config.gate_weight_reuse)
-            tile = ftlpu::software::runtime::build_moe_tile_program(config);
+            tile = ftlpu::software::runtime::build_moe_tile_program(config, map);
     }
     if (!args.triton.manifest.empty()) {
         llvm::errs() << "Triton BF16 expert Rows=1/2 gate_direct=" << config.gate_direct
@@ -536,6 +559,7 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     }
 #endif
     ftlpu::software::runtime::write_binary_program(tile.program, args.output);
+    write_operator_map(args, runs, tile.program);
     return true;
 }
 
@@ -857,7 +881,9 @@ try {
     mlir::OwningOpRef<mlir::ModuleOp> sourceModule;
     if(canRetrySerialWeights)
         sourceModule=mlir::cast<mlir::ModuleOp>((*module)->clone());
+    ftlpu::software::runtime::OperatorMap runs;
     const auto lowerProgram=[&](mlir::ModuleOp loweringModule) {
+        runs.clear();
     if (args.input_stage == InputStage::StableHlo) {
         mlir::PassManager frontend(&context);
         if (args.pass_timing) frontend.enableTiming();
@@ -874,7 +900,8 @@ try {
         args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
         effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro) {
         auto native = ftlpu::compiler::target::lower_standalone_projection(
-            loweringModule, args.weight_bank < 0 ? 0u : static_cast<std::uint32_t>(args.weight_bank));
+            loweringModule, args.weight_bank < 0 ? 0u : static_cast<std::uint32_t>(args.weight_bank),
+            args.emit_operator_map ? &runs : nullptr);
         if (native) {
             if (!args.output.parent_path().empty())
                 std::filesystem::create_directories(args.output.parent_path());
@@ -1043,6 +1070,7 @@ try {
     }
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
     ftlpu::software::runtime::write_binary_program(program, args.output);
+    write_operator_map(args, runs, program);
     auto resourcePlanPath=args.output;
     resourcePlanPath += ".resource_plan.json";
     std::ofstream resourcePlan(resourcePlanPath);
