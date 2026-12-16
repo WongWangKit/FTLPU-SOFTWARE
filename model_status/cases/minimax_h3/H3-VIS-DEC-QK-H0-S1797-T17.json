@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 35,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-15",
+    "blocker": "",
+    "next_action": "继续验证缩放、softmax 和 PV，未覆盖其他头。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/video_vae/block0_7x16x16/native_qk_head0_tail17_ii1/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/video_vae/block0_7x16x16/native_qk_head0_tail17_ii1/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/minimax_h3_text_qk_native_test.py --visual --query-start 1780 --tokens 17 --source results/minimax_h3_fl2va_lpu_max/video_vae/block0_7x16x16/segmented_plan --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/video_vae/block0_7x16x16/native_qk_head0_tail17_ii1",
+    "mac": "0.028% / 0.103%"
+  },
+  "data": {
+    "id": "H3-VIS-DEC-QK-H0-S1797-T17",
+    "model": "Visual VAE Decoder",
+    "scope": "第 0 层第 0 头 · 缩放前 QKᵀ",
+    "shape": "S1797，Q [17,64]，K [1797,64]，输出 [17,1797]",
+    "target": "LPU-MAX",
+    "precision": "官方分块 W8A16 上游回读，Q/K 为 BF16，QK 累加与输出 FP32",
+    "result": "QK 单头数值通过",
+    "error": 0.0,
+    "cosine": null,
+    "cycles": 17139,
+    "mxm": "0.149% / 0.551%",
+    "vxm": "0.000% / 0.000%",
+    "timing": "1 GHz，1.2 TB/s，输入 12515 拍，调用 4624 拍，页空等 0，诊断回读另计 1582 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "查询 1780–1796，覆盖全部键。发射间隔 32→1，总拍数 20301→17139。与硬件顺序参考逐位一致，同输入 FP32 相对 L2 为 1.05e-07。",
+    "todo": "继续验证缩放、softmax 和 PV，未覆盖其他头。",
+    "review": "待复核",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/video_vae/block0_7x16x16/native_qk_head0_tail17_ii1/pipeline.html\",\"第 0 头 QK 实测\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "单段输入装载至分数就绪，4 MXM / 8 VXM，W0 执行，无持久状态。",
+    "idle": null,
+    "total_window": 17139,
+    "net_window": 4624
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/FL2VA/video_vae/vae_vit.py"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

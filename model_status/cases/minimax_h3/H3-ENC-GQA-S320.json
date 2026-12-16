@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 37,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "算子适配",
+    "updated": "2026-12-15",
+    "blocker": "ftlpu-compile failed: native MXM requires NMX2 images",
+    "next_action": "将 QK 和 PV 接入公共原生 MXM 路径。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/plan_segments/text.attention/summary.json",
+    "icu": "",
+    "command": "python -B compiler/tests/minimax_h3_text_plan_segments_test.py --source results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/plan_segments --only text.attention",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ENC-GQA-S320",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层 · 因果 GQA",
+    "shape": "S320，Q64 / KV8，D128",
+    "target": "LPU-MAX",
+    "precision": "上游官方 W8A16，BF16 Q/K/V 真实回读",
+    "result": "指令生成阻塞",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "独立生成并回读 Plan。256 条旧格式 MXM issue 尚不能生成原生镜像。",
+    "todo": "将 QK 和 PV 接入公共原生 MXM 路径。",
+    "review": "未做数值验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

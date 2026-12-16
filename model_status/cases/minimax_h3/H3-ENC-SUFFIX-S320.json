@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 36,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "算子适配",
+    "updated": "2026-12-15",
+    "blocker": "每个 MXM 的 W8 指令需要 5320 条，硬件上限 4096 条。",
+    "next_action": "已确认 W8 分段满足指令容量。后续需要接入原生 GQA，解决流式 VXM 和残差舍入，再验收段间数据。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/from_plan/capacity.json",
+    "icu": "",
+    "command": "build-max/compiler/ftlpu-compile.exe --input-stage kernel --input results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/kernel.mlir --target-config tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --sxm-architecture fifo --icu-compression raw-macro --emit-plan --output results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/replanned.mlir && build-max/compiler/ftlpu-compile.exe --input-stage kernel --input results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/kernel.mlir --target-config tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --sxm-architecture fifo --icu-compression raw-macro --input-plan results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/replanned.mlir --verify-icu-issues --output results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block/from_plan/test.ftlpu",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ENC-SUFFIX-S320",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层 RoPE 后至 FFN 第二次残差",
+    "shape": "S320，Q64 / KV8，D128，H5120，FFN 25600",
+    "target": "LPU-MAX",
+    "precision": "分块 W8A16，注意力 BF16 输入，FP32 累加",
+    "result": "指令生成阻塞",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "独立 Plan 回读已生成 1934 个物理节点。仅 W8 部分每个 MXM 就超出 1224 条，另有 256 条旧格式 MXM issue。尚未执行。",
+    "todo": "已确认 W8 分段满足指令容量。后续需要接入原生 GQA，解决流式 VXM 和残差舍入，再验收段间数据。",
+    "review": "未完成编译",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

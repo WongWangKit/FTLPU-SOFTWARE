@@ -28,6 +28,8 @@ import time
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import model_evidence as evidence
 sys.path.insert(0, str(ROOT / 'compiler/tools'))
 from model_test_outputs import OutputContract, TestOutput
 
@@ -221,12 +223,12 @@ def runtime_build_evidence(build, binary):
                      'or hash-verified manifest pointing to its original build; use a configured, matching build')
 
 
-def check_runtime_target(a, models, *, check_binaries=True):
+def check_runtime_target(a, models, *, check_binaries=True, required_tools=None):
     """Reject incompatible/stale physical builds before model compilation."""
     if a.suite == 'compile' or not a.target_config.is_file():
         return []  # The compiler supports a dynamically selected target.
-    keys = sorted({key for model in models for key in tool_keys(model, a.suite, not a.no_pipeline)
-                   if TOOL_NAMES[key][0] == 'runtime'})
+    tools = required_tools or {key for model in models for key in tool_keys(model, a.suite, not a.no_pipeline)}
+    keys = sorted(key for key in tools if TOOL_NAMES[key][0] == 'runtime')
     issues, checked = [], set()
     for key in keys:
         binary = executable(a.build_dir, a.config, key)
@@ -290,6 +292,7 @@ def check_environment(a, models, *, check_binaries=True):
 
 def clean_environment(temp):
     environment = os.environ.copy()
+    environment.pop("PYTHONOPTIMIZE", None)
     # Prevent diagnostic flags from turning a numerical run into link-only,
     # partial execution, direct uploads, or disabled validation.
     for key in list(environment):
@@ -433,7 +436,7 @@ def write_json(path, value):
             time.sleep(0.1)
 
 
-def collect_graph_cases(a, out):
+def collect_graph_cases(a, out, since=0):
     """Only accept the requested fresh cases, including runtime artifacts."""
     if a.suite == 'attention-prefill':
         paths = [out/strategy for strategy in ('dense', 'flash')]
@@ -443,12 +446,12 @@ def collect_graph_cases(a, out):
         paths = [out/f'batch{b}' for b in a.batches]
     cases = []
     for directory in paths:
-        record = json.loads((directory/'result.json').read_text())
+        record = json.loads(evidence.checked_file(directory/'result.json', since).read_text())
         if record.get('status') != 'passed':
             raise RuntimeError(f'numerical case failed: {directory}')
         if a.suite in ATTENTION_SUITES:
             runtime = directory if a.suite == 'attention-prefill' else directory/'attention'
-            policy = json.loads((runtime/'output_contract.json').read_text())
+            policy = json.loads(evidence.checked_file(runtime/'output_contract.json', since).read_text())
             if policy['status'] != 'executed' or policy['external_output_indices'] != (
                     [] if a.suite == 'attention-prefill' else [1, 2]):
                 raise RuntimeError(f'required output contract was not executed: {runtime}')
@@ -462,6 +465,18 @@ def collect_graph_cases(a, out):
             for name in ('runtime.pipeline.csv', 'actual.runtime.ftlpu', 'icu_programs/index.csv'):
                 if not (runtime/name).is_file():
                     raise RuntimeError(f'missing actual execution artifact: {runtime/name}')
+            evidence.trace(runtime/'runtime.pipeline.csv', since)
+            evidence.checked_file(runtime/'actual.runtime.ftlpu', since)
+            evidence.icu(runtime/'icu_programs/index.csv', since)
+        if a.suite in ('decode', 'attention-decode'):
+            key = 'cache_append_metrics' if a.suite == 'attention-decode' else 'new_cache_errors'
+            for name in ('key', 'value'):
+                evidence.require(evidence.measured(record.get(key, {}).get(name)), f'missing {name} append evidence')
+            if a.suite == 'attention-decode':
+                evidence.require(record.get('historical_kv_bit_exact') is True, 'unverified KV prefix')
+            else:
+                evidence.require(all(evidence.measured(record.get('cache_errors', {}).get(name))
+                                     for name in ('key','value')), 'unverified full KV')
         cases.append(dict(directory=str(directory.relative_to(out)), metrics=metrics, phase=phase,
             runtime_cycles=record.get('runtime_cycles'),
             pipeline_csv=[str((r/'runtime.pipeline.csv').relative_to(out)) for r in required],
@@ -471,7 +486,7 @@ def collect_graph_cases(a, out):
 
 def run_case(a, model):
     out = result_directory(a, model).resolve()
-    work = (ROOT/'tmp/model_tests'/model).resolve()
+    work = ((a.output_root/'_work'/model/a.suite) if a.output_root else ROOT/'tmp/model_tests'/model).resolve()
     plan = commands(a, model, out, work)
     if a.dry_run:
         print(f'[{model}/{a.suite}] {case_scope(model,a.suite)}\n  results: {out}')
@@ -479,7 +494,8 @@ def run_case(a, model):
         for phase, command in plan: print(f'  [{phase}] '+subprocess.list2cmdline(command))
         return dict(model=model,suite=a.suite,status='planned',results=str(out))
     out.mkdir(parents=True,exist_ok=True); work.mkdir(parents=True,exist_ok=True)
-    temp = ROOT/'tmp/model_tests/_temp'; temp.mkdir(parents=True,exist_ok=True)
+    temp = work/'_temp' if a.output_root else ROOT/'tmp/model_tests/_temp'
+    temp.mkdir(parents=True,exist_ok=True)
     env = clean_environment(temp)
     if model == 'qwen2_5_1_5b':
         env['FTLPU_QWEN_SXM_ARCHITECTURE'] = getattr(a, 'sxm_architecture', 'wide')
@@ -494,7 +510,10 @@ def run_case(a, model):
         sxm_architecture=getattr(a, 'sxm_architecture', 'wide') if model in ('qwen2_5_1_5b','qwen3_5_0_8b') else None,
         entry_sha256=digest(Path(__file__)),
         output_contract_helper_sha256=digest(Path(__file__).resolve().parents[1]/'compiler/tools/model_test_outputs.py'))
+    report['checks'] = dict(numeric='pending', state='pending', pipeline='pending',
+                            icu='pending', performance='not_evaluated')
     path = out/'runner.json'; write_json(path,report)
+    since = path.stat().st_mtime_ns
     write_json(out/'output_contract.json', report['output_contract'])
     for filename in ('runtime.pipeline.csv','pipeline.csv','pipeline.html','linked.ftlpu',
                      'decoder.linked.ftlpu','resident.runtime.ftlpu','summary.json','result.json','run.json',
@@ -541,15 +560,13 @@ def run_case(a, model):
                 hint = ' Rebuild the selected build directory with --build.' if 'unsupported FTLPU binary version' in message else ''
                 raise RuntimeError(f'{phase} exited {code}; see {out/(phase+".runner.log")}.{backend_error}{hint}')
         else:
-            report['runtime_executed'] = a.suite != 'compile'
             log = out/'cmodel.runner.log'
-            if log.is_file():
-                report['metrics'] = {key:float(value) for key,value in re.findall(
-                    r'\b(\w*max_error|mean_error)\s*=\s*([-+\d.eE]+)',log.read_text(encoding='utf-8'))}
+            if log.is_file() and log.stat().st_mtime_ns >= since:
+                report['metrics'] = evidence.log_metrics(log.read_text(encoding='utf-8'))
             for native_name in ('summary.json','result.json'):
                 native = out/native_name
                 if native.is_file():
-                    value=json.loads(native.read_text(encoding='utf-8'))
+                    value=json.loads(evidence.checked_file(native, since).read_text(encoding='utf-8'))
                     report['native_report']=native_name
                     # Preserve the harness's scope, precision, limits, states
                     # and provenance instead of replacing its metric family
@@ -562,20 +579,35 @@ def run_case(a, model):
                         report.setdefault('native_metric_families',{})[native_name]=families
                         report['metrics']=next(iter(families.values()))
                     if value.get('status')!='passed': raise RuntimeError(f'{native_name} did not report numerical success')
-            if model == 'glm4_9b' and (a.suite in ATTENTION_SUITES or a.suite == 'decode'):
-                report['cases'] = collect_graph_cases(a, out)
+            graph = model == 'glm4_9b' and (a.suite in ATTENTION_SUITES or a.suite == 'decode')
+            checks = report['checks']
+            if graph:
+                report['cases'] = collect_graph_cases(a, out, since)
                 report['artifacts']['case_directories'] = [c['directory'] for c in report['cases']]
-            report['numeric_passed'] = report['runtime_executed']
-            report['status'] = 'passed' if report['numeric_passed'] else 'compiled'
-            if not (model == 'glm4_9b' and (a.suite in ATTENTION_SUITES or a.suite == 'decode')) and not a.no_pipeline and a.suite!='compile':
+                checks.update(pipeline='passed', icu='passed')
+            if a.suite == 'compile':
+                report['status'] = 'compiled'
+            else:
+                state = evidence.validate_output(report, out, since)
+                report['runtime_executed'] = True
+                checks.update(numeric='passed', state='passed' if state else 'missing')
+                if a.suite == 'attention-prefill':
+                    checks['state'] = 'not_required'
+                report['numeric_passed'] = state
+                report['status'] = 'numeric_only' if a.no_pipeline and not graph else 'passed'
+            if not graph and not a.no_pipeline and a.suite!='compile':
                 trace=out/('pipeline.csv' if a.suite=='decode' else 'runtime.pipeline.csv')
                 if not trace.is_file(): raise RuntimeError('Runtime succeeded but requested pipeline CSV is missing')
+                evidence.trace(trace, since)
+                checks['pipeline'] = 'passed'
                 from run_dense_pipelines import embedded_viewer
                 if not (out/'pipeline.html').is_file():
                     embedded_viewer(ROOT/'tools/pipeline_viewer',trace,out/'pipeline.html',CATALOG[model]['label'])
                 report['artifacts'].update(pipeline_csv=trace.name,pipeline_html='pipeline.html')
                 linked = next((p for p in (out/'linked.ftlpu',out/'decoder.linked.ftlpu',out/'resident.runtime.ftlpu') if p.is_file()),None)
+                evidence.require(linked, 'missing executed linked program')
                 if linked:
+                    evidence.checked_file(linked, since)
                     export=[str(executable(a.build_dir,a.config,'export')),str(linked),str(out/'icu_programs'),
                             '--compute-imem-segments']
                     pre_execution = next((p for p in (out/'pre_execution_programs',out/'pre_execution',out/'resident.pre_execution') if p.is_dir()),None)
@@ -585,12 +617,19 @@ def run_case(a, model):
                     report['phases'].append(dict(phase='icu_export',command=export,returncode=code,
                         wall_seconds=time.monotonic()-start))
                     if code: raise RuntimeError(f'Actual ICU program export exited {code}; see icu_export.runner.log')
+                    report['active_programs'] = evidence.icu(out/'icu_programs/index.csv', since)
+                    checks['icu'] = 'passed'
                     report['artifacts'].update(linked_program=linked.name,icu_programs='icu_programs')
+            if checks['state'] == 'missing':
+                raise evidence.MissingEvidence('hidden compared, required persistent state evidence missing')
+    except evidence.MissingEvidence as error:
+        report.update(status='incomplete',error=str(error))
+        report = evidence.finite_json(report)
     except Exception as error:
         report.update(status='failed',error=str(error))
     report['finished_at']=datetime.now(timezone.utc).isoformat(); write_json(path,report)
     print(f'[{model}/{a.suite}] {report["status"]}: {out}',flush=True)
-    if report['status']=='failed': print('ERROR: '+report['error'],file=sys.stderr,flush=True)
+    if report['status'] in ('failed','incomplete'): print('ERROR: '+report['error'],file=sys.stderr,flush=True)
     return report
 
 
@@ -651,8 +690,10 @@ def main(argv=None):
         summary.mkdir(parents=True,exist_ok=True)
         write_json(summary/'last_run.json',dict(cases=reports,passed=sum(r['status']=='passed' for r in reports),
             failed=sum(r['status']=='failed' for r in reports),skipped=sum(r['status']=='skipped_access' for r in reports),
+            incomplete=sum(r['status']=='incomplete' for r in reports),
+            numeric_only=sum(r['status']=='numeric_only' for r in reports),
             compiled=sum(r['status']=='compiled' for r in reports)))
-        return 1 if any(r['status']=='failed' for r in reports) else 0
+        return 1 if any(r['status'] in ('failed','incomplete') for r in reports) else 0
     except (ValueError,OSError,subprocess.CalledProcessError) as error:
         print('ERROR: '+str(error),file=sys.stderr); return 2
 

@@ -1,5 +1,7 @@
 # 模型适配状态协作
 
+默认看板与 Excel 展示 Qwen4-35B-A3B、DeepSeek V4.1 Flash 和 MiniMax H3。Qwen4、DS 分别验 LPU32 与 LPU-MAX，H3 只验 LPU-MAX。旧 Qwen2.5、Qwen3.5 的记录仍由校验器检查，默认不显示。矩阵以测试场景为行，按配置分别检查运行证据。[双配置命令与验收范围](../tools/model_status/REGRESSION.md)。
+
 在 FTLPU-SOFTWARE 根目录操作。两台电脑使用同一 Git 分支的最新已合并状态。各自生成的文件在 out/model-status/，不用交换 Excel 或部署服务。版本差异以 Git 提交为准。HTML 在文件生成后可离线打开，无法自动取得另一台机器尚未发布的修改。
 
 ## 第一次使用
@@ -11,7 +13,7 @@ python tools/model_status/status.py validate
 python tools/model_status/status.py build
 ```
 
-打开 `out/model-status/index.html` 或 `out/model-status/LPU模型适配协作表.xlsx`。只要 HTML 可把 build 换成 html。刷新前请关闭正在使用的导出 Excel，生成后刷新浏览器。网页上的数字卡片是全库总数，表底显示筛选命中数。点击用例查看文件路径、复核、计时说明、批注和证据。MXM/VXM 及周期列按含外存值排序，缺失值排在末尾。
+打开 `out/model-status/index.html` 或 `out/model-status/LPU模型适配协作表.xlsx`。只要 HTML 可把 build 换成 html。刷新前请关闭正在使用的导出 Excel，生成后刷新浏览器。矩阵顶部数字随筛选变化，表底显示场景数与适用配置数。点击用例查看文件路径、复核、计时说明、批注和证据。MXM/VXM 及周期列按含外存值排序，缺失值排在末尾。
 
 ## 两个人如何分工
 
@@ -37,13 +39,13 @@ claim 只改指定记录的协作字段和当地日期，检查当前本地文�
 
 ## 新增用例和模型
 
-原有分组为 qwen25、qwen35、minimax_h3、deepseek41/prefill 和 deepseek41/decode。一个用例对应一种配置、形状和精度，变更条件需换 ID，例如追加硬件型号和序列长度。新增命令从空白结果开始，不继承其他用例的历史通过、链接或批注。
+当前分组为 extra/qwen4、minimax_h3、deepseek41/prefill 和 deepseek41/decode。qwen25、qwen35 仅作历史归档。一个用例对应一种配置、形状和精度，变更条件需换 ID，例如追加硬件型号和序列长度。新增命令从空白结果开始，不继承其他用例的历史通过、链接或批注。
 
 ```powershell
-python tools/model_status/status.py new qwen35 Q35-EXAMPLE-S64 --model Qwen3.5 --scope "单层 prefill" --shape "B1 S64" --target LPU32 --precision W8A16
+python tools/model_status/status.py new extra/qwen4 Q4-EXAMPLE-S64-32 --model Qwen4-35B-A3B --scope "单层 prefill" --shape "B1 S64" --target LPU32 --precision W8A16
 ```
 
-新增模型时，在 groups/ 下增加一个 UTF-8 文件，例如 `groups/example-prefill.json`，只写 `{"title":"Example Prefill"}`。标题使用唯一的合法 Excel 表名。将上面命令中的 qwen35 改为 extra/example-prefill，指定实际 ID 和条件。连同组定义一起提交。新记录按 order 和用例键排序，独立新增不会修改总表。
+新增模型时，在 groups/ 下增加一个 UTF-8 文件，例如 `groups/example-prefill.json`，只写 `{"title":"Example Prefill"}`。标题使用唯一的合法 Excel 表名。将上面命令中的 extra/qwen4 改为 extra/example-prefill，指定实际 ID 和条件。连同组定义一起提交。新记录按 order 和用例键排序，独立新增不会修改总表。
 
 ## 数据和口径
 
@@ -70,6 +72,6 @@ python tools/model_status/test_status.py
 node tools/model_status/test_dashboard.cjs
 ```
 
-前者使用临时数据副本，后者是可选的模板逻辑测试，需要先生成 HTML。初次迁移审计可在原始布局下设置环境变量 `LPU_SOURCE_XLSX` 为源文件绝对路径后运行 Python 测试。此项逐格比较仅用于迁移基线，后续真实更新会产生预期差异。
+前者使用临时数据副本，后者是可选的模板逻辑测试，需要先生成 HTML。初次迁移审计可在原始布局下设置环境变量 `LPU_SOURCE_XLSX` 为源文件绝对路径后运行 Python 测试。此项在临时目录重新导入和导出旧表，逐格检查迁移过程。默认看板的在用模型与新记录另行验证。
 
 仅在复查旧格式时才需要 `python tools/model_status/status.py migrate ../LPU模型测试状态.xlsx out/fresh-import`。目标必须是尚不存在的目录。请勿用历史 Excel 反向覆盖已协作的 JSON。导出工作簿重新设计了样式和筛选，保留原表数据、批注、公式及有效链接，不复刻原条件格式和下拉校验。

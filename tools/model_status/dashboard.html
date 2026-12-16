@@ -15,27 +15,81 @@ main{padding:25px 0 32px}h1{font-size:25px;letter-spacing:.5px}h2{font-size:18px
 nav{gap:4px;border-bottom:1px solid var(--line);padding:0 12px}nav button,.plain{border:none}nav button{border-radius:0;border-bottom:3px solid transparent;padding:14px 11px 12px}nav button[aria-pressed=true]{border-color:var(--green);color:var(--green);font-weight:700}nav span{font-size:12px;margin-left:7px;color:var(--muted)}
 .filters,.footer{padding:14px 17px;gap:9px}input{flex:1;min-width:200px}.filters select{max-width:220px}.footer{justify-content:space-between}.scroll{overflow:auto;max-height:58vh;min-height:180px}
 table{border-spacing:0;width:100%;font-size:13px;text-align:left}th,td{border-bottom:1px solid #e7edf1;padding:11px 14px;vertical-align:middle}th{position:sticky;top:0;background:#edf3f6;z-index:2;color:#41596b;font-weight:600;white-space:nowrap}th button{padding:0;border:none;background:transparent;font-weight:600}tr:last-child td{border:none}tbody tr:hover{background:#f3faf9}tbody tr[data-key]{cursor:pointer}
-td{min-width:115px;max-width:300px;overflow-wrap:anywhere}td:first-child{min-width:156px}td small{display:block;font-size:12px}.wide{min-width:215px}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.num small{font-variant-numeric:tabular-nums}
+td{min-width:115px;max-width:300px;overflow-wrap:anywhere}td:first-child{min-width:156px}th small{display:block;white-space:normal;overflow-wrap:anywhere;font-weight:400}td small{display:block;font-size:12px}.wide{min-width:215px}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.num small{font-variant-numeric:tabular-nums}
 .id{font:600 13px/1.5 Consolas,monospace;color:#006f71;padding:0;text-align:left;overflow-wrap:anywhere}.pill{display:inline-block;padding:2px 9px;border-radius:5px;background:#edf1f5;color:#526979;font-size:12px}.active{background:var(--soft);color:#00635e}.warn{color:#985100;background:#fff1d8}.bar{height:4px;border-radius:3px;background:#edf1f5;margin-top:5px;overflow:hidden}.bar div{height:100%;background:#11988d}.bar.v div{background:#557fb8}.empty{padding:50px;text-align:center}.aux{margin-top:16px;padding:15px 18px}.aux summary{font-weight:600}.aux table{margin-top:10px}.aux td{min-width:125px}.aux .note{padding:8px 0}
 dialog{margin:0 0 0 auto;width:min(730px,100%);max-width:100%;height:100%;max-height:100%;border:none;padding:0;color:inherit;box-shadow:-10px 0 50px #0a23302b}dialog::backdrop{background:#0c23396b}.dhead{position:sticky;top:0;background:white;padding:20px 24px;border-bottom:1px solid var(--line)}#details{padding:8px 24px 32px}dl{display:grid;grid-template-columns:135px minmax(0,1fr);margin:8px 0 20px}dt,dd{margin:0;padding:9px 5px;border-bottom:1px solid #edf2f6;white-space:pre-wrap;overflow-wrap:anywhere}dd small{display:block;margin-top:6px}a{color:#006e80;text-underline-offset:3px}code{overflow-wrap:anywhere}h3{font-size:15px;margin:18px 0 4px;color:var(--green)}[hidden]{display:none!important}
 @media(max-width:750px){.card{flex-basis:40%;padding:10px 12px}.stats{gap:8px}header .right{display:none}main{width:94%;padding-top:15px}nav{padding:0 5px}nav button{padding:9px 6px;font-size:13px}.filters>*{flex:auto}.filters input{flex-basis:100%}dl{grid-template-columns:99px minmax(0,1fr)}.note{font-size:12px}}
+#views{background:white;border:1px solid var(--line);border-bottom:0;border-radius:12px 12px 0 0}
+#views:not([hidden])~section{border-radius:0 0 12px 12px}
+#context{margin-top:7px;display:flex;gap:8px 20px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+#context code,.rid{color:#14586d;font:600 13px Consolas,monospace}
+#notice{padding:11px 17px;border-left:4px solid #da9432;color:#754204;background:#fff6e5}
+#core .scroll{max-height:none}#core td{min-width:90px}#core td:first-child{min-width:207px}
+#core td:nth-child(2){min-width:175px}#core td small{margin-top:3px}
+#core .id{font-family:inherit;font-size:14px;color:#153e58}
+.rid{display:inline-block;margin-right:10px;font-weight:bold;color:#027771}
+.danger{color:#a12a35;background:#ffebec}.pass{color:#006b60;background:#e2f7f1}
+.sectionTitle{padding:16px 17px 10px;font-size:16px}.slice{margin:12px 16px 18px;padding:12px;background:#f3f7fa;border-radius:8px;overflow-wrap:anywhere}
+#layers td:first-child{min-width:165px}#layers td:last-child{max-width:580px}
+#layers .scroll{max-height:none}#layers button{margin-right:9px}
+.stats.reg .card:nth-child(2) b{color:#995807}.stats.reg .card:last-child b{color:#126c69}
+.call{padding:9px 12px;background:#f1f6f8;display:block;white-space:pre-wrap}
+@media(max-width:750px){#views button{flex:1;padding:10px 3px}#views span{margin-left:3px}#views{gap:0}#core td:first-child{min-width:168px}}
+#core .scroll{max-height:65vh}#core table{min-width:970px;table-layout:fixed}
+#core th:nth-child(1){width:14%}#core th:nth-child(2){width:25%}#core th:nth-child(3){width:25%}
+#core td:first-child{min-width:0}#core th,#core td{padding:12px 14px}
+#core .targetCell{width:100%;display:block;border:1px solid #dbe7ed;border-radius:8px;text-align:left;padding:9px 11px;background:#fbfdfe}
+#core .targetCell:hover,#core .targetCell:focus-visible{border-color:#0b9187;background:#f0fbf9}
+.targetCell small{font-size:11px;line-height:1.5}.targetCell .pill{margin-right:6px}
+#family{display:flex;gap:4px;flex-wrap:wrap;margin-right:auto}#family button{border:0}
+#family button[aria-pressed=true]{background:#164860;color:white}
+#core .note{font-size:12px}#core .filters{border-bottom:1px solid var(--line)}
+#core .code{font:12px Consolas,monospace;color:#557080}#core strong{font-weight:650;color:#153e58}
+#core .muted{color:#8093a1}#core .foot{font-size:12px;color:#5c7284}
+#coreFilters select{font-size:13px}#core [hidden]{display:none}
+#core td:nth-child(3){font-size:12px;color:#486174}#core tr:hover .targetCell{box-shadow:0 1px 3px #20435209}
+#core .scroll table.single th:nth-child(2){width:30%}#core .scroll table.single th:nth-child(3){width:34%}
+@media(max-width:820px){#family{flex-basis:100%}#core .scroll{max-height:70vh}}
+[hidden]{display:none!important}
 </style></head>
 <body>
 <header><div><svg viewBox="0 0 28 28" fill="none" stroke="#68e2ce" stroke-width="3"><path d="M2 7h16v14h8M2 14h9v7h-9M21 7h5"/></svg><b>FTLPU</b><i></i><span>SOFTWARE　/　模型工程</span><span class="right">离线快照　·　从 Git 用例生成</span></div></header>
 <main>
-<div class="row"><h1>模型适配看板</h1><span class="right note">记录结论沿用原始测试范围，协作阶段单独登记</span></div>
+<div class="row"><h1>模型适配验证</h1><span id="asof" class="right note">本地回归与共享档案分开统计</span></div>
+<div id="context"></div>
 <div class="stats" id="stats"></div>
-<section class="panel">
+<nav id="views" aria-label="选择测试视图" hidden></nav>
+<section class="panel" id="core" hidden>
+<div id="notice" hidden></div>
+<div class="filters" id="coreFilters">
+<div id="family" role="group" aria-label="模型系列"></div>
+<select id="profile" aria-label="硬件配置"><option value="">双配置对照</option><option>LPU32</option><option>LPU-MAX</option></select>
+<select id="level" aria-label="执行层级"><option value="">全部层级</option><option value="L1">L1 · 单算子</option><option value="L2">L2 · 子图</option><option value="L3">L3 · 完整层</option><option value="L4">L4 · 整模型</option></select>
+<select id="priority" aria-label="优先级"><option value="">全部优先级</option><option>P0</option><option>P1</option><option>P2</option></select>
+<select id="progress" aria-label="验收进度"><option value="">全部进度</option><option value="local">本机已尝试</option><option value="verified">本机有通过记录</option><option value="entry">已有入口</option><option value="gap">待接入</option><option value="ready">预检通过</option><option value="passed">本版通过</option><option value="attention">失败或阻塞</option></select>
+<button id="clearCore">重置</button></div>
+<div class="scroll" id="matrixScroll"><table id="comparison"><thead id="matrixHead"></thead><tbody id="matrix"></tbody></table></div>
+<div class="footer"><b id="scopeCount"></b><span class="foot">点击配置单元格查看证据与命令。H3 只验 LPU-MAX，历史记录不计本版通过。</span></div>
+</section>
+<section class="panel" id="layers" hidden>
+<h2 class="sectionTitle">分层验收</h2>
+<div class="scroll"><table><thead><tr><th>层级</th><th>执行范围</th><th>本机状态</th><th>验收要求</th></tr></thead><tbody id="levels"></tbody></table></div>
+<h2 class="sectionTitle">各层测试范围</h2>
+<div class="scroll"><table><thead><tr><th>风险项</th><th>关联档案</th><th>验收原则</th></tr></thead><tbody id="risks"></tbody></table></div>
+<div class="slice note">档案只表示已有登记。单算子、子图和完整层的通过均不能推断整模型已部署。</div>
+</section>
+<section class="panel" id="archive">
+<div id="historyNote" class="footer" hidden>共享用例按原测试范围保留。窗口与利用率取自档案，复核结论见详情。</div>
 <nav id="groups" aria-label="选择模型"></nav>
 <div class="filters">
 <input type="search" id="search" placeholder="搜索用例、形状、算子或复核内容" aria-label="关键词">
-<select id="owners" aria-label="负责人"></select><select id="stages" aria-label="阶段"></select>
+<select id="archiveTarget" aria-label="档案硬件"><option value="">全部配置</option><option>LPU32</option><option>LPU-MAX</option></select><select id="owners" aria-label="负责人"></select><select id="stages" aria-label="阶段"></select>
 <select id="metric" aria-label="数据筛选"><option value="">全部记录</option><option value="dual">双窗口齐全</option><option value="partial">双窗口未齐</option><option value="blocked">已登记阻塞</option><option value="local">含本机链接</option></select>
 <button id="reset">重置</button></div>
 <div class="scroll" id="list"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div>
 <div class="footer"><b id="count" aria-live="polite"></b><span>点击用例查看复核、测试证据和文件路径。数值上行为含外存，下行为净窗口。</span></div>
 </section>
-<details class="panel aux"><summary>辅助工作表　·　迁移快照</summary><div id="aux"></div></details>
+<details id="extra" class="panel aux"><summary>辅助工作表　·　迁移快照</summary><div id="aux"></div></details>
 <p class="note" style="margin:15px 4px" id="source"></p>
 </main>
 <dialog id="drawer"><div class="row dhead"><div><h2 id="title"></h2><small id="sub"></small></div><button id="close" class="right">关闭　×</button></div><div id="details"></div></dialog>
@@ -81,7 +135,7 @@ function value(c){
 function draw(){
  $("groups").innerHTML=["",...allGroups.map(s=>s.title)].map(s=>'<button data-group="'+esc(s)+'" aria-pressed="'+(group===s)+'">'+esc(groupTitle(s)||"全部")+'<span>'+cases.filter(c=>!s||c.sheet===s).length+'</span></button>').join("");
  const q=$("search").value.trim().toLowerCase().split(/\s+/), m=$("metric").value;
- const shown=cases.filter((c,i)=>(!group||c.sheet===group)&&(!$("owners").value||owner(c)===$("owners").value)&&(!$("stages").value||c.tracking.stage===$("stages").value)&&(!m||({dual:c.dual,partial:!c.dual,blocked:!!c.tracking.blocker,local:hasLocal(c)})[m])&&q.every(x=>terms[i].includes(x)));
+ const shown=cases.filter((c,i)=>(!group||c.sheet===group)&&(!$("archiveTarget").value||String(c.data.target).startsWith($("archiveTarget").value))&&(!$("owners").value||owner(c)===$("owners").value)&&(!$("stages").value||c.tracking.stage===$("stages").value)&&(!m||({dual:c.dual,partial:!c.dual,blocked:!!c.tracking.blocker,local:hasLocal(c)})[m])&&q.every(x=>terms[i].includes(x)));
  if(sort)shown.sort((a,b)=>{let x=value(a),y=value(b);if(x==null||y==null)return (x==null)-(y==null);return direction*(typeof x==="number"?x-y:String(x).localeCompare(String(y),"zh-CN",{numeric:true}))});
  $("head").innerHTML="<tr>"+cols.map(([k,n],i)=>'<th class="'+(i>=4&&i<=6?"num":"")+'"><button data-sort="'+k+'">'+n+(k===sort?(direction>0?" ↑":" ↓"):" ↕")+'</button></th>').join("")+"</tr>";
  $("rows").innerHTML=shown.map(item).join("")||'<tr><td colspan="8" class="empty">没有匹配记录，请调整筛选条件</td></tr>';
@@ -105,7 +159,7 @@ function show(c){
  $("title").textContent=c.data.id+"　·　"+groupTitle(c.sheet);
  $("sub").textContent="model_status/cases/"+c.key+".json"+(c.from_note?"　·　列表利用率取自计时说明，明细保留原值":"");
  const section=(title,keys)=>'<h3>'+title+'</h3><dl>'+keys.split(" ").map(k=>'<dt>'+esc(heads[fields.indexOf(k)])+'</dt><dd>'+cell(c.data[k],c.meta[k])+'</dd>').join("")+'</dl>';
- $("details").innerHTML=section("测试与复核","scope result review todo progress detail")+
+  $("details").innerHTML=regressionDetail(c)+section("用例档案　·　测试与复核","scope result review todo progress detail")+
  '<h3>协作登记</h3><dl>'+Object.entries(labels).map(([k,v])=>'<dt>'+esc(v)+'</dt><dd>'+esc(c.tracking[k]||"—")+'</dd>').join("")+'</dl>'+
  section("输入与配置","id model shape target precision")+
  section("数值与性能　·　含外存 / 净窗口","error cosine cycles total_window net_window mxm vxm timing container_kib host_ops")+
@@ -118,9 +172,144 @@ $("drawer").onclick=e=>{if(e.clientX<$("drawer").getBoundingClientRect().left)$(
 $("groups").onclick=e=>{const b=e.target.closest("button");if(b){group=b.dataset.group;draw()}};
 $("head").onclick=e=>{const k=e.target.dataset.sort;if(k){direction=k===sort?-direction:1;sort=k;draw()}};
 $("search").oninput=draw;
-for(const k of ["owners","stages","metric"])$(k).onchange=draw;
-$("reset").onclick=()=>{group=sort="";for(const k of ["search","owners","stages","metric"])$(k).value="";draw()};
+for(const k of ["owners","stages","metric","archiveTarget"])$(k).onchange=draw;
+$("reset").onclick=()=>{group=sort="";for(const k of ["search","owners","stages","metric","archiveTarget"])$(k).value="";draw()};
 $("aux").innerHTML=aux.map(s=>'<details><summary>'+esc(s.title)+'</summary><p class="note">'+s.rows.slice(0,4).flat().filter(Boolean).map(esc).join("<br>")+'</p><div class="scroll"><table>'+s.rows.slice(4).map((row,r)=>{const tag=r?"td":"th";return "<tr>"+row.map((v,i)=>"<"+tag+">"+cell(v,s.meta[String.fromCharCode(65+i)+(r+5)])+"</"+tag+">").join("")+"</tr>"}).join("")+'</table></div></details>').join("");
+const plan=book.regression;
+const states={ready:"预检通过",gap:"待接入",blocked:"阻塞",unchecked:"未预检",stale:"需重检",unrun:"未运行",passed:"通过",failed:"失败",historical:"历史通过",incomplete:"证据不足",numeric_only:"仅数值",not_evaluated:"未评估",missing:"缺失",pending:"待验证",not_required:"不适用"};
+function badge(state){
+ const style=({passed:"pass",ready:"active",failed:"danger",gap:"warn",blocked:"warn",incomplete:"warn",missing:"warn"})[state]||"";
+ return '<span class="pill '+style+'">'+esc(states[state]||state)+'</span>';
+}
+function timeLabel(stamp){
+ return stamp?stamp.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})\d+Z$/,"$1-$2-$3 $4:$5:$6 UTC"):"尚无本机快照";
+}
+const pct=x=>(100*x).toFixed(2)+"%";
+function metrics(r){
+ const p=r.performance;
+ if(!p)return '<p class="note">尚无已核验的双窗口统计。</p>';
+ const m=p.meta;
+ const pair=[["含外存",p.total],["净窗口",p.net]].map(([title,w])=>'<tr><td>'+title+'</td><td>'+fmt(w.cycles)+'</td><td>'+pct(w.mxm)+'</td><td>'+pct(w.vxm)+'</td><td>'+pct(w.mac)+'</td></tr>').join("");
+ const delta=p.delta?'<p>相对 '+esc(p.baseline)+'，含外存周期变化 '+fmt(p.delta.cycles)+' 拍，MXM / VXM 变化 '+(p.delta.mxm*100).toFixed(2)+' / '+(p.delta.vxm*100).toFixed(2)+' 个百分点。</p>':"";
+ return '<div style="overflow:auto"><table><thead><tr><th>窗口</th><th>拍</th><th>MXM</th><th>VXM</th><th>有效 MAC</th></tr></thead><tbody>'+pair+'</tbody></table></div>'+
+ '<p class="note">MXM × '+fmt(2*m.mxm_per_side)+'　VXM 槽 × '+fmt(m.vxm_slots)+'　输出就绪边界 '+fmt(m.ready_exclusive)+'　外存空等 '+fmt(p.net.idle_page_wait_cycles)+' 拍　末次回读 '+fmt(m.readback_cycles)+' 拍</p><p>'+esc(m.source)+'</p>'+delta;
+}
+const localLabels={ok:"实测通过",error:"执行未过",pending:"待复核",deferred:"暂缓"};
+function localSummary(r){
+ const rows=r.local||[], n=rows.filter(x=>x.state==="ok").length, ran=n+rows.filter(x=>x.state==="error").length;
+ return ran?'<small class="'+(n?'active':'warn')+'">本机记录　'+n+' / '+ran+' 通过</small>':rows.length?'<small>本机　'+esc(localLabels[rows[0].state])+'</small>':"";
+}
+function localDetails(r){
+ if(!r.local?.length)return "";
+ return '<h3>本机记录　·　'+esc(plan.batch)+'</h3><p class="note">按下列范围分别判定。子项、对照配置和未提交工作区的结果均不计为本版验收。</p>'+
+ r.local.map(x=>'<details><summary><span class="pill '+({ok:"pass",error:"danger"}[x.state]||"warn")+'">'+esc(localLabels[x.state])+'</span> '+esc(x.name)+'</summary><dl>'+
+ [["实测范围",x.scope],["硬件",x.config],["结果",x.reason],["数值与性能",x.detail],["证据",x.evidence],["ICU",x.icu]].filter(p=>p[1]).map(([k,v])=>'<dt>'+k+'</dt><dd>'+esc(v)+'</dd>').join("")+'</dl>'+
+ (x.pipeline?'<p><a target="_blank" rel="noopener" href="'+esc(x.pipeline)+'">查看本机流水图 ↗</a></p>':"")+
+ (x.command?'<code class="call">'+esc(x.command)+'</code>':"")+'</details>').join("");
+}
+function regressionDetail(c){
+ const r=plan?.core.find(x=>x.key===c.key);
+ if(!r)return "";
+ const issues=[...new Set([...plan.blockers,...r.issues,r.error].filter(Boolean))];
+ const fields=[["验收范围",r.contract],["验收项编号",r.id],["数值 / 状态 / 流水 / ICU",["numeric","state","pipeline","icu"].map(k=>states[r.checks[k]]||"未核验").join(" / ")],["本机预检",states[r.readiness]],["功能验收",states[r.result]],["最近执行",r.run?timeLabel(r.run):"尚无执行记录"],["原因",issues.join("\n")||"—"],["目标配置",r.profile],["配置文件",r.config||"—"],["验收项",r.priority+" · "+r.shape],["精度要求",r.precision]];
+ if(r.run)fields.push(["运行记录","out/model-regression/"+r.run+"/snapshot.json"]);
+ const flags=" --profile "+r.profile+(r.build_dir?' --build-dir "'+r.build_dir+'"':'')+(r.config?' --target-config "'+r.config+'"':'');
+ const cmd=r.gap?"":'<code class="call">python tools/model_status/regression.py '+(r.readiness==="ready"?"run":"check")+' --case '+esc(r.id+flags)+'</code>';
+ const history=r.profiles?.length?'<h3>按配置查看最近一次执行</h3><dl>'+r.profiles.map(x=>
+  '<dt>'+esc(x.config)+'<small>'+esc(x.hash.slice(0,12))+'</small></dt><dd>'+esc(x.stage||states[x.state]||x.state)+'　'+esc(x.reason)+
+  '<small>'+esc(x.build)+'<br>'+esc(timeLabel(x.run))+'</small></dd>').join("")+'</dl>':"";
+ return '<h3>'+esc(r.id+"　"+r.name+"　·　"+r.level)+'</h3><dl>'+fields.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join("")+'</dl>'+cmd+
+ (r.pipeline?'<p><a target="_blank" rel="noopener" href="'+esc(r.pipeline)+'">查看最近执行的本机流水图 ↗</a></p>':"")+
+ (r.metrics?'<details><summary>最近执行的数值和状态</summary><code class="call">'+esc(JSON.stringify(r.metrics,null,2))+'</code></details>':"")+
+ localDetails(r)+history+'<h3>最近执行　·　性能证据</h3>'+metrics(r);
+}
+function view(name){
+ $("stats").hidden=name!=="core";
+ const tabs=[["core","验收矩阵",plan.matrix.length],["archive","共享档案",cases.length],["layers","分层与缺口",plan.levels.length]];
+ $("views").innerHTML=tabs.map(([id,title,n])=>'<button data-view="'+id+'" aria-pressed="'+(id===name)+'">'+title+'<span>'+n+'</span></button>').join("");
+ for(const [id] of tabs)$(id).hidden=id!==name;
+ for(const id of ["extra","source"])$(id).hidden=name!=="archive";
+}
+const families=["","Qwen4","DS","H3"], hardware=["LPU32","LPU-MAX"];
+const familyLabel=f=>({Qwen4:"Qwen4",DS:"DeepSeek V4.1",H3:"MiniMax H3"})[f]||"全部模型";
+let family="";
+function matches(r,filter){
+ return !filter||({entry:!r.gap,gap:!!r.gap,ready:r.readiness==="ready",passed:r.result==="passed",
+ local:r.local?.some(x=>["ok","error"].includes(x.state)),verified:r.local?.some(x=>x.state==="ok"),
+ attention:r.readiness==="blocked"||["failed","incomplete"].includes(r.result)||r.local?.some(x=>x.state==="error")})[filter];
+}
+function targetCell(r){
+ if(!r)return '<td class="muted">不适用</td>';
+ const c=cases.find(x=>x.key===r.key), old=c.data.result;
+ const recent=r.run&&!r.current;
+ const status=r.result==="unrun"?r.readiness:r.result;
+ const hint=r.gap?"待接入统一回归":status==="blocked"?"查看阻塞":status==="ready"?"尚未运行":recent?"未计本版":r.result==="passed"?"本版已核验":"查看详情";
+ const archive=old&&!["未测试","未开始","待验"].includes(old)?"档案 · "+old:"";
+ const perf=r.performance;
+ return '<td><button class="targetCell" data-key="'+esc(r.key)+'" aria-label="'+esc(r.name+" "+r.profile)+'">'+badge(status)+
+ '<span class="code">'+esc(r.id)+'</span><small>'+esc(hint)+(archive?" · "+esc(archive.slice(0,28)):"")+'</small>'+
+ localSummary(r)+(perf?'<small>'+fmt(perf.total.cycles)+' / '+fmt(perf.net.cycles)+' 拍</small>':"")+'</button></td>';
+}
+function drawMatrix(){
+ const byKey=new Map(plan.core.map(r=>[r.key,r]));
+ const profiles=hardware.filter(x=>!$("profile").value||x===$("profile").value);
+ const rows=plan.matrix.filter(x=>(!family||x.family===family)&&(!$("level").value||$("level").value===x.level)&&
+ (!$("priority").value||$("priority").value===x.priority)).map(x=>({x,items:profiles.map(p=>byKey.get(x.keys[p]))}))
+ .filter(({items})=>items.some(r=>r&&matches(r,$("progress").value)))
+ .sort((a,b)=>a.x.priority.localeCompare(b.x.priority)||a.x.level.localeCompare(b.x.level));
+ const items=rows.flatMap(o=>o.items).filter(r=>r&&matches(r,$("progress").value));
+ $("family").innerHTML=families.map(f=>'<button data-family="'+f+'" aria-pressed="'+(family===f)+'">'+familyLabel(f)+'</button>').join("");
+ $("comparison").className=profiles.length===1?"single":"";
+ const profileTitle=p=>{
+   const files=[...new Set(plan.core.filter(r=>r.profile===p&&!r.gap&&r.config).map(r=>r.config.split(/[\\/]/).pop()))];
+   return p+(files.length?'<small>'+files.map(esc).join(" · ")+'</small>':"");
+ };
+ $("matrixHead").innerHTML="<tr><th>模型 / 层级</th><th>测试场景与输入</th><th>验收要求</th>"+profiles.map(p=>"<th>"+profileTitle(p)+"</th>").join("")+"</tr>";
+ $("matrix").innerHTML=rows.map(({x,items})=>'<tr><td><strong>'+familyLabel(x.family)+'</strong><small>'+esc(x.level)+' · '+esc(x.priority)+'</small></td><td><strong>'+esc(x.name)+'</strong><small>'+esc(x.shape)+'</small><small>'+esc(x.precision)+'</small></td><td>'+esc(x.contract)+'</td>'+
+ items.map(r=>r&&!matches(r,$("progress").value)?'<td class="muted">已筛除</td>':targetCell(r)).join("")+'</tr>').join("")||'<tr><td colspan="5" class="empty">当前条件下没有验收项。H3 仅验证 LPU-MAX。</td></tr>';
+ $("matrixScroll").scrollTop=0;
+ $("scopeCount").textContent=rows.length+" 个场景 · "+items.length+" 个硬件验收项"+
+   (plan.batch?"　｜　本机尝试 "+items.filter(r=>matches(r,"local")).length+" 项，其中 "+
+   items.filter(r=>matches(r,"verified")).length+" 项有通过记录（含子项）":"");
+ const n=items.length;
+ const stats=[["本版功能通过",items.filter(r=>r.result==="passed").length+" / "+n],
+ ["已接入 / 有成功记录",items.filter(r=>!r.gap).length+" / "+items.filter(r=>["historical","passed"].includes(r.result)).length],["待接入统一回归",items.filter(r=>r.gap).length],
+ ["预检阻塞或执行异常",items.filter(r=>matches(r,"attention")).length]];
+ $("stats").innerHTML=stats.map(([name,value])=>'<div class="card"><small>'+name+'</small><b>'+value+'</b></div>').join("");
+}
+if(plan){
+ $("asof").textContent="最近快照　"+timeLabel(plan.last);
+ $("context").innerHTML=Object.entries(plan.repositories).map(([k,v])=>'<span>'+esc(k.toUpperCase())+' <code>'+esc(v.head.slice(0,9)||"未知")+'</code> · '+(v.conflicts?fmt(v.conflicts)+' 个冲突':v.dirty?"有改动":"已提交")+'</span>').join("")+'<span>Qwen4、DS 双配置　·　H3 仅 MAX</span>';
+ if(plan.batch)$("context").innerHTML+='<span>'+esc(plan.batch)+' · 本机记录包含子项，点击单元格查看范围</span>';
+ $("stats").className="stats reg";
+ $("family").onclick=e=>{const t=e.target.closest("button");if(t){family=t.dataset.family;drawMatrix()}};
+ const filters=["profile","level","priority","progress"];
+ for(const k of filters)$(k).onchange=drawMatrix;
+ $("clearCore").onclick=()=>{family="";for(const k of filters)$(k).value="";drawMatrix()};
+ drawMatrix();
+ const notes=[...plan.blockers];
+ if(!plan.clean)notes.push("工作区版本未固定，运行记录暂不计入当前版本通过。");
+ if(plan.core.some(r=>["stale","unchecked"].includes(r.readiness)))notes.push("请重新执行预检并生成看板。");
+ $("notice").textContent=notes.join("　");
+ $("notice").hidden=!notes.length;
+
+ $("levels").innerHTML=plan.levels.map(l=>{
+   const rows=plan.core.filter(r=>r.level===l.id);
+   const result=hardware.map(p=>{
+    const info=l.targets[p],group=rows.filter(r=>r.profile===p);
+    const issues=[...(info?.missing||[]),...(info?.issues||[])];
+    return '<div>'+p+'　'+(info||l.id==="L0"?badge(info?.result||"unchecked"):"")+
+     (group.length?" "+group.filter(r=>r.result==="passed").length+" / "+group.length+" 项通过":"")+
+     (issues.length?'<details><summary>阻塞详情</summary><small>'+issues.map(esc).join("<br>")+'</small></details>':"")+"</div>"
+   }).join("");
+   return '<tr><td><span class="rid">'+esc(l.id)+'</span>'+esc(l.name)+'</td><td>'+esc((l.checks||[]).join(" · "))+'<small>'+rows.length+' 个模型验收项</small></td><td>'+result+'</td><td>'+esc(l.contract)+'</td></tr>';
+ }).join("");
+ $("risks").innerHTML=plan.coverage.map(x=>'<tr><td><span class="rid">'+esc(x.level)+'</span>'+esc(x.name)+'</td><td>'+ (x.keys.map(k=>'<button class="plain id" data-key="'+esc(k)+'">'+esc(plan.core.find(r=>r.key===k).id)+'</button>').join(" ")||badge("未登记"))+'</td><td>'+esc(x.need)+'</td></tr>').join("");
+ $("matrix").onclick=$("risks").onclick=$("rows").onclick;
+ $("views").hidden=$("historyNote").hidden=false;
+ $("views").onclick=e=>{const tab=e.target.closest("button");if(tab)view(tab.dataset.view)};
+ view("core");
+}
 draw();
 </script>
 </body>

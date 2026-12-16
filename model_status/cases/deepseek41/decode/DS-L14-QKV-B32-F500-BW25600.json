@@ -5,58 +5,58 @@
     "owner": "Codex（投影分页）",
     "stage": "待复核",
     "updated": "2026-12-15",
-    "blocker": "在 SOFTWARE 95350e8 和 CModel 274d4c4 上合并后，Q/KV 子图生成了 Schedule，但 SXM 转置或旋转队列未按原生格式排程。独立的相邻 FP8 投影也仍在调用旧版 MXM 编码器。",
-    "next_action": "将连接图的 SXM 和 FP8 投影接到原生指令路径，再用 25.6 GB/s 复测 B32 Q/KV 的输出、流水和 ICU 指令。",
+    "blocker": "",
+    "next_action": "把 scale 装载开销和跨 RMSNorm 的预取窗口纳入选页，核对两档带宽的端到端收益。",
     "reviewer": "",
-    "software": "物理排程 1f4dff5 + dirty（bw_steady，SHA256 9101bee43886），最终 Plan 2f3a8c0 + dirty（bw_plan，27b3ac73b4f3）。固定后端 .strict-dec10/build（49a386c0e2ad）。",
-    "cmodel": "4cc75aa6162d8f5e65295ce8f73b302e7164b4ee，.strict-dec10/cmodel 与归档逐文件一致。执行器 SHA256 前缀 3bd16aca18ae。",
-    "evidence": "results/deepseek_v41_b32_projection_paging/p0_p1_report.md，results/deepseek_v41_b32_projection_paging/p0_p1_25600/summary.json，results/deepseek_v41_b32_projection_paging/p0_p1_25600/verified_plan/verification.json，results/deepseek_v41_b32_projection_paging/p0_p1_25600/verified_pages.csv",
-    "icu": "results/deepseek_v41_b32_projection_paging/p0_p1_25600/runtime_icu_programs/，results/deepseek_v41_b32_projection_paging/p0_p1_25600/actual.runtime.ftlpu",
-    "command": "& .\\results\\deepseek_v41_b32_projection_paging\\reproduce_p0_p1.ps1",
-    "mac": "71.774% / 94.981%（1,635,778,560 个逻辑 MAC，峰值 2×32×32 MAC/拍）"
+    "software": "1d7d1b8 + dirty，按 MXM 指令容量选页，按 MEM bank 判断预取冲突。编译器 SHA256 前缀 c8c8cba5d644。",
+    "cmodel": "42fac5e，FIFO SXM。执行器 SHA256 前缀 8658d1e2bd9c。",
+    "evidence": "results/deepseek_v41_b32_projection_paging/bank_aware_25600/summary.json，results/deepseek_v41_b32_projection_paging/bank_aware_25600/page_audit.json，results/deepseek_v41_b32_projection_paging/bank_aware_25600/projection_pages.csv，results/deepseek_v41_b32_projection_paging/bank_aware_25600/runtime.pipeline.csv",
+    "icu": "results/deepseek_v41_b32_projection_paging/bank_aware_25600/icu_tasks.html，results/deepseek_v41_b32_projection_paging/bank_aware_25600/task*/actual.runtime.ftlpu 和 task*/runtime_icu_programs/",
+    "command": "& .\\results\\deepseek_v41_b32_projection_paging\\reproduce_bank_aware.ps1 -Rate 25600",
+    "mac": "48.361% / 61.633%（1,635,778,560 个逻辑 MAC，峰值 2×32×32 MAC/拍）"
   },
   "data": {
     "id": "DS-L14-QKV-B32-F500-BW25600",
     "model": "DeepSeek-V4.1-Flash-1017",
     "scope": "第 14 层单步解码，检查 Q 两次投影、窗口 KV 投影、归一化和旋转位置编码的权重分页。",
     "shape": "B32，每个请求在位置 32 解码 1 个 token。输入 [32,5120]，输出 Q [32,32768] 和当前窗口 KV [32,512]。",
-    "target": "LPU32，500 MHz，DDR 25.6 GB/s",
+    "target": "LPU32，FIFO SXM，500 MHz，DDR 25.6 GB/s",
     "precision": "官方 FP8 E4M3FN 权重，每 32×32 块使用 E8M0 缩放。MXM 将权重还原为 BF16，激活和输出用 BF16，累加用 FP32。",
-    "result": "原有指令集下 Q 和窗口 KV 均通过数值检查，与同配置原排程逐位一致。",
-    "error": 0.002015102325284086,
-    "cosine": 0.999997972707802,
-    "cycles": 1112831,
-    "mxm": "71.774% / 94.981%",
-    "vxm": "0.195% / 0.258%",
-    "timing": "输入开始装载至两份输出就绪共 1,112,831 拍。初始装载 25,344 拍，设备调用中无有效计算的外存等页为 246,565 拍，净窗口 840,922 拍。诊断回读另计 84,520 拍。利用率按含外存 / 净窗口列出，计 2 个 MXM 和 8 个 VXM 槽。",
-    "container_kib": 2278.9970703125,
+    "result": "真实权重的 Q 和本步窗口 KV 均通过数值检查。中间结果留在设备，主机未执行模型计算。",
+    "error": 0.00018534991435546042,
+    "cosine": 0.9999999828227714,
+    "cycles": 1651579,
+    "mxm": "48.361% / 61.633%",
+    "vxm": "0.149% / 0.190%",
+    "timing": "输入装载至输出就绪 1,651,579 拍，含首次输入 209,537 拍、任务间隔 0 拍。设备调用 1,442,042 拍，扣除仅等待外存的 146,108 拍后净窗口 1,295,934 拍。诊断回读另计 100,208 拍。利用率按总窗口 / 净窗口列出，2 个 MXM、16 个 VXM 槽。",
+    "container_kib": 56966.3857421875,
     "host_ops": 0,
-    "progress": "静态页间隔从 362 拍缩到 170 拍。等页时间增加 24,576 拍，抵消了计算排程节省的时间，端到端仍为 1,112,831 拍。",
-    "todo": "原生指令路径打通后复测该子图，再回归引用同一投影的解码链路。整段至 MoE 前的测试见 DS-L14。",
-    "review": "2026-12-15 合并复核。131 页的实际排程宽度与原记录一致，投影内页间隔符合 Plan。原生指令编码未通过，表中数值和性能仍来自原有指令集。",
-    "detail": "共 131 页，传入 51,118,080 字节权重。每页传输耗时预测平均绝对误差从 380.2 拍降至 32.5 拍。Q 相对 L2 为 0.20151%，窗口 KV 为 0.12037%。",
+    "progress": "Q 的第二次投影分成 512 页。三个投影共用 540 个权重页，按片上指令容量分成 32 个任务。与同一原生后端的对照逐位一致。输出就绪从 1,768,162 拍变为 1,651,579 拍，耗时变化 -6.59%。",
+    "todo": "把 scale 装载开销和跨 RMSNorm 的预取窗口纳入选页，核对两档带宽的端到端收益。",
+    "review": "在原生后端执行了全部 32 个任务，预测的任务起始页与实测一致。已核对传输和两个 MXM 的运算周期。代码含未提交的修改，待复核。",
+    "detail": "Q 相对 L2 为 0.01853%，窗口 KV 为 0.00348%。有效 MAC 利用率为 48.361% / 61.633%。",
     "pipeline": "25.6 GB/s 实际流水",
     "segments": null,
     "step2": null,
     "step3": null,
     "trace_scope": "raw-macro，从已归一化的输入到本步 Q 和窗口 KV。历史 KV 缓存写入、注意力核心及 MoE 在本项范围外。",
     "idle": null,
-    "total_window": 1112831,
-    "net_window": 840922
+    "total_window": 1651579,
+    "net_window": 1295934
   },
   "meta": {
     "error": {
       "format": "0.0000%",
       "comment": [
-        "取两个输出中较大的相对 L2。Q 0.20151%，窗口 KV 0.12037%，阈值 1%。",
-        "实测摘要"
+        "两个输出中较大的相对 L2，阈值 1%。Q 相对 L2 为 0.01853%，窗口 KV 为 0.00348%。有效 MAC 利用率为 48.361% / 61.633%。",
+        "实际输出"
       ]
     },
     "cosine": {
       "format": "0.00000000",
       "comment": [
-        "取两个输出中较小的余弦相似度。Q 0.9999979727，窗口 KV 0.9999992921，阈值 0.9999。",
-        "实测摘要"
+        "Q 0.9999999828，窗口 KV 0.9999999994，阈值 0.9999。",
+        "实际输出"
       ]
     },
     "cycles": {
@@ -64,38 +64,34 @@
     },
     "timing": {
       "comment": [
-        "原排程的总窗口为 1,112,831 拍，净窗口为 865,498 拍。MXM 为 71.774% / 92.284%，VXM 为 0.195% / 0.251%。 有效 MAC 利用率与 MXM 相同。",
-        "同配置原排程"
+        "输入装载至输出就绪 1,651,579 拍，含首次输入 209,537 拍、任务间隔 0 拍。设备调用 1,442,042 拍，扣除仅等待外存的 146,108 拍后净窗口 1,295,934 拍。诊断回读另计 100,208 拍。利用率按总窗口 / 净窗口列出，2 个 MXM、16 个 VXM 槽。",
+        "实际流水"
       ]
     },
     "container_kib": {
       "format": "#,##0.0",
       "comment": [
-        "实测执行容器 actual.runtime.ftlpu 长度为 2,333,693 字节。",
-        "实测文件"
+        "32 个实际装载的指令镜像共 58,333,579 字节，含运行元数据。",
+        "实际镜像"
       ]
     },
     "host_ops": {
       "format": "0"
     },
     "progress": {
-      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/p0_p1_report.md"
+      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/bank_aware_25600/projection_pages.csv"
     },
     "review": {
-      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/p0_p1_25600/verified_plan/verification.json",
-      "comment": [
-        "最终编译与实测使用的 program.ftlpu SHA256 前缀为 8453cc8dc1201224。",
-        "编译复核"
-      ]
+      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/bank_aware_25600/page_audit.json"
     },
     "detail": {
-      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/p0_p1_25600/summary.json"
+      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/bank_aware_25600/summary.json"
     },
     "pipeline": {
-      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/p0_p1_25600/runtime.pipeline.html"
+      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/bank_aware_25600/runtime.pipeline.html"
     },
     "trace_scope": {
-      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/p0_p1_25600/runtime_icu_programs/index.csv"
+      "url": "FTLPU-SOFTWARE/results/deepseek_v41_b32_projection_paging/bank_aware_25600/icu_tasks.html"
     },
     "total_window": {
       "format": "#,##0"

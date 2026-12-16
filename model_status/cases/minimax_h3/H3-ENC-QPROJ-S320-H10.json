@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 42,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "性能优化",
+    "updated": "2026-12-15",
+    "blocker": "",
+    "next_action": "把权重预取前移到上游计算窗口，复测从输入到输出的总时延。扩大到全 Q 投影并单独验证尾块。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/resident_k/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/resident_k/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/minimax_h3_text_projection_utilization_test.py --weights D:/ftlpu-h3/weights/text_layer0_s320 --norm results/minimax_h3_fl2va_lpu_max/text_encoder/rmsnorm_comparison/norm_after_s320 --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/resident_k --resident-k --require-target",
+    "mac": "10.698% / 87.357%"
+  },
+  "data": {
+    "id": "H3-ENC-QPROJ-S320-H10",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层 Q 投影 · 前 10 头",
+    "shape": "输入 [320,5120]，输出 [320,1280]，D128",
+    "target": "LPU-MAX",
+    "precision": "官方 320×320 分块 W8A16，FP32 累加，BF16 输出",
+    "result": "Q 前 10 头数值、净 MXM ≥85% 通过；整层待测",
+    "error": 1.1370762877049856e-05,
+    "cosine": null,
+    "cycles": 47861,
+    "mxm": "10.698% / 87.357%",
+    "vxm": "0.000% / 0.000%",
+    "timing": "输入 33558 拍，调用 14303 拍，其中页空等 8442 拍。末次回读另计 8720 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "官方词表 ID 0–319 的 RMSNorm 设备回读，第 0 层 Q 前 10 头。三版逐位一致。同精度超差 0 项。原排程净 MXM 70.816%（7230 拍），并行写回 74.085%（6911 拍）。三页共驻后 87.357%（5861 拍），达标。含外存从 44432 拍增加至 47861 拍，保留按需启用。",
+    "todo": "把权重预取前移到上游计算窗口，复测从输入到输出的总时延。扩大到全 Q 投影并单独验证尾块。",
+    "review": "待复核",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/resident_k/pipeline.html\",\"Q 投影实测\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "首输入至输出就绪。4 颗 MXM，8 个 VXM 控制槽，1 GHz，1.2 TB/s。单算子，无持久状态。",
+    "idle": null,
+    "total_window": 47861,
+    "net_window": 5861
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

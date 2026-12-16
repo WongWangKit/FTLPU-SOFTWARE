@@ -207,6 +207,7 @@ class EntryPointTests(unittest.TestCase):
             with self.subTest(field=field):
                 native=dict(status='passed',scope='attention core only',
                     precision='BF16 operands, FP32 accumulation',limits=dict(relative_l2=.03),
+                    state_metrics=dict(key_cache=dict(max_abs=0),value_cache=dict(max_abs=0)),
                     persistent_state='unchanged external KV',**{field:dict(relative_l2=.002)})
                 def passed(command,log,env):
                     (log.parent/'summary.json').write_text(json.dumps(native))
@@ -275,10 +276,74 @@ class EntryPointTests(unittest.TestCase):
 
     def test_requested_missing_pipeline_is_failure(self):
         self.args.no_pipeline = False
-        report = self.run_with_fake_backend([('cmodel',['fake-runtime'])],lambda *args:0)
+        def measured(command, log, env):
+            (log.parent/'summary.json').write_text(json.dumps(dict(status='passed',
+                metrics=dict(max_error=.001), state_metrics=dict(key_cache=dict(max_abs=0),
+                value_cache=dict(max_abs=0)))))
+            return 0
+        report = self.run_with_fake_backend([('cmodel',['fake-runtime'])],measured)
         self.assertEqual(report['status'],'failed')
         self.assertTrue(report['numeric_passed'])  # Preserve backend success, but fail the requested artifact.
         self.assertIn('pipeline CSV is missing',report['error'])
+
+    def test_empty_execution_is_not_a_numerical_pass(self):
+        self.args.no_pipeline = False
+        def empty(command, log, env):
+            for name in ('runtime.pipeline.csv', 'pipeline.html',log.name):
+                (log.parent/name).write_text('')
+            return 0
+        with patch.object(entry, 'execute', side_effect=empty), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = entry.run_case(self.args, 'qwen2_5_1_5b')
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertFalse(result['numeric_passed'])
+        self.assertFalse(result['runtime_executed'])
+
+    def test_missing_state_and_nonfinite_are_not_passes(self):
+        for values in ({}, {'max_error':0.0}, {'max_error':float('nan')}):
+            def fake(command, log, env):
+                (log.parent/'summary.json').write_text(json.dumps(dict(status='passed',metrics=values)))
+                return 0
+            result = self.run_with_fake_backend([('cmodel',['fake'])], fake)
+            self.assertEqual(result['status'],'incomplete')
+            self.assertFalse(result['numeric_passed'])
+            json.dumps(result,allow_nan=False)
+
+    def test_current_and_prefix_must_be_independent(self):
+        hidden='Qwen decoder numerical summary: values=1536 mismatches=0 max_error=.001\n'
+        kv=''.join('Qwen decode KV prefix summary: name=layers.0.'+k+' tokens=32 byte_mismatches=0\n'
+                   'Qwen KV state summary: name=layers.0.'+k+'.current values=256 mismatches=0 max_error=.01\n'
+                   for k in ['key_cache','value_cache'])
+        self.assertEqual(len(entry.evidence.qwen_evidence(hidden+kv,True)[1]),2)
+        for bad in [kv.replace('byte_mismatches=0','byte_mismatches=1'),
+                    kv.replace('tokens=32','tokens=1'),
+                    kv.replace('256 mismatches=0','256 mismatches=1'),kv.replace('.current',''),
+                    kv.replace('values=256','values=8448'),kv.replace('value_cache','other')]:
+            with self.assertRaises(entry.evidence.MissingEvidence):
+                entry.evidence.qwen_evidence(hidden+bad,True)
+
+    def test_empty_pipeline_and_missing_icu_never_pass(self):
+        self.args.no_pipeline=False
+        for stage in ('empty','missing','comment_only','ok'):
+            def fake(command,log,env):
+                out=log.parent
+                if log.name=='icu_export.runner.log':
+                    if stage in ('ok','comment_only'):
+                        folder=out/'icu_programs'
+                        folder.mkdir(exist_ok=True)
+                        (folder/'index.csv').write_text('file,active\nmxm.icu.csv,1\n')
+                        (folder/'mxm.icu.csv').write_text('# target=fixture\n# resource=mxm\nopcode,cycle\n'
+                                                          + ('compute,2\n' if stage=='ok' else ''))
+                    return 0
+                (out/'summary.json').write_text(json.dumps(dict(status='passed', metrics=dict(max_abs=.01),
+                    state_metrics=dict(key_cache=dict(max_abs=.1),value_cache=dict(max_abs=.01)))))
+                (out/'linked.ftlpu').write_bytes(b'fixture')
+                (out/'runtime.pipeline.csv').write_text('' if stage=='empty' else
+                    'start,end,resource,detail\n0,1,MXM.E0.Compute,source=runtime\n')
+                (out/'pipeline.html').write_text('fixture')
+                return 0
+            result=self.run_with_fake_backend([('cmodel',['fake'])],fake)
+            self.assertEqual(result['status'],'passed' if stage=='ok' else 'incomplete',result)
 
     def test_glm_attention_entry_keeps_primary_and_diagnostic_separate(self):
         self.args.suite = 'attention-prefill'
