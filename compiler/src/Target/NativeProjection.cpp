@@ -10,7 +10,8 @@
 namespace ftlpu::compiler::target {
 
 std::optional<software::runtime::BinaryProgram>
-lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank)
+lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank,
+                            software::runtime::OperatorMap *map)
 {
     namespace rt = ftlpu::software::runtime;
     if (!llvm::hasSingleElement(module.getBody()->getOperations())) return std::nullopt;
@@ -104,7 +105,7 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank)
             ++i;
         }
         if (body.getOperations().size() != expected_ops) return std::nullopt;
-        return finish(rt::build_native_ffn(spec));
+        return finish(rt::build_native_ffn(spec, map));
     }
 
     mlir::Value lhs = op.getLhs(), rhs = op.getRhs();
@@ -130,7 +131,7 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank)
     spec.weight.bank = weight_bank;
     spec.bf16_output = y.getElementType().isBF16();
     spec.rhs_transposed = static_cast<bool>(transpose);
-    return finish(rt::build_native_projection(spec));
+    return finish(rt::build_native_projection(spec, true, {map}));
 }
 
 } // namespace ftlpu::compiler::target

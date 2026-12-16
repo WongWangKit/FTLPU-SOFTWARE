@@ -1186,9 +1186,35 @@ static void standalone_vxm_topk(bool masked, bool import = false) {
             << " cycles=" << chip.cycle() << '\n';
 }
 
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+static void native_parameter_trace() {
+  // Direct BF16 expert weights never exercise the parameter port. Stop at
+  // launch, before the next edge would need the parameter data streams.
+  auto chip = std::make_unique<TspSliceSystem>();
+  rt::RuntimeExecutionTrace trace;
+  trace.reset({});
+  MxmProgram program;
+  program.runs.push_back({MxmStream::Parameter, 1, 1, 1, rtl::ParamLoadInstruction{}.encode()});
+  chip->icu().install_mxm_program(program);
+  chip->icu().launch_mxm_program(0);
+  for (unsigned cycle = 0; cycle < 3; ++cycle) {
+    chip->icu().set_program_issue_enabled(cycle != 1);
+    chip->tick(TspSliceSystem::LogSinks{});
+    trace.sample(*chip, cycle, chip->icu().compute_enabled());
+    if (cycle < 2)
+      check(trace.native_issues().empty(), "enqueue or hold counted as parameter launch");
+  }
+  check(trace.native_issues().size() == 1 &&
+        trace.native_issues()[0].resource == "MXM.E0.Parameter", "missing NMX2 parameter launch");
+}
+#endif
+
 #include "expert_macro_cases.hpp"
 int main() {
   try {
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    native_parameter_trace();
+#endif
     scenario(false);
     scenario(true);
     vxm_producer();

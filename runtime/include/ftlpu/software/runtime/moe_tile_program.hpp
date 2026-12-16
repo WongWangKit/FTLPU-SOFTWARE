@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/operator_map.hpp"
 #include "ftlpu/routing/expert_weight_descriptor.hpp"
 
 namespace ftlpu::software::runtime {
@@ -57,6 +58,6 @@ void append_native_expert(BinaryProgram &program, ExpertMacroTemplateDescriptor 
                           unsigned width, unsigned task_rows);
 #endif
 
-MoeTileProgram build_moe_tile_program(const MoeTileConfig &config);
+MoeTileProgram build_moe_tile_program(const MoeTileConfig &config, OperatorMap *map = nullptr);
 
 } // namespace ftlpu::software::runtime

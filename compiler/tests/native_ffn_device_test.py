@@ -209,7 +209,7 @@ def main():
                       (32, 2048, 768, 2048), (32, 1536, 8960, 1536)]:
             binary = compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0)
             assert int.from_bytes(binary.read_bytes()[8:12], "little") == 44
-        for shape, error in [((1, 32, 33, 32), "K divisible by 32"),
+        for shape, error in [((1, 32, 33, 32), "NMX2 FFN requires tile-aligned input and hidden dimensions"),
                              ((32, 8224, 32, 32), "resident SRAM"),
                              ((32, 32, 32, 8193), "resident SRAM")]:
             compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0, error)

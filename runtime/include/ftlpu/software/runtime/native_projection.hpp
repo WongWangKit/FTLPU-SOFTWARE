@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/operator_map.hpp"
 
 namespace ftlpu::software::runtime {
 
@@ -23,7 +24,8 @@ struct NativeProjection {
 };
 
 // Embedded pages (e.g. CSA2) already have resident operands and own their IO.
-BinaryProgram build_native_projection(const NativeProjection& spec, bool bind_io = true);
+BinaryProgram build_native_projection(const NativeProjection& spec, bool bind_io = true,
+                                      OperatorContext context = {});
 
 inline bool is_nmx2_int8(BindingLayout layout)
 {

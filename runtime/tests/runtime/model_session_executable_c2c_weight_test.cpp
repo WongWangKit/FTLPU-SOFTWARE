@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/mxm/program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include <algorithm>
@@ -512,19 +513,12 @@ try {
     const auto secondPacket=mem_macro(200,56,4,1);
     const auto appendPacket=[](auto& commands,const auto& command){commands.push_back(command);};
     appendPacket(beforeSync.queues[0].commands, secondPacket);
-    // Decode mixes native MXM ND commands with direct MEM domains. This
-    // must still record MEM origins, including zero-wait SYNC boundaries.
-    QueueCommand nativeMxm;
-    nativeMxm.command = static_cast<isa::EncodedIcuCommand>(
-        isa::IcuCommandOpcode::Instruction);
-    nativeMxm.instruction_kind = InstructionKind::Mxm;
-    nativeMxm.word_count = 2;
-    const auto nativeMxmWord = isa::encode_mxm_instruction(
-        MxmControlInstruction::IW(0, 3));
-    nativeMxm.words[0] = static_cast<std::uint32_t>(nativeMxmWord);
-    nativeMxm.words[1] = static_cast<std::uint32_t>(nativeMxmWord >> 32);
-    beforeSync.queues.push_back(QueueProgram {QueueKind::MxmLoad, 0,
-        {encode_macro_schedule_command(nativeMxm,{45,2,4,0,1,1,0,IcuInductionTarget::None})}});
+    // Rebinding the MEM domains must preserve both MXM launch edges in
+    // the native image, including at a zero-wait SYNC boundary.
+    MxmProgram mxm;
+    mxm.runs = {{MxmStream::Load, 45, 2, 4, rtl::LoadInstruction{}.encode()}};
+    beforeSync.native_compute_images.push_back({NativeComputeImage::Kind::Mxm,
+        mxm.unit, encode_mxm_program_image({mxm, 1, false})});
     auto withSync = beforeSync;
     auto& syncCommands = withSync.queues[0].commands;
     syncCommands.clear();
@@ -548,8 +542,10 @@ try {
     std::istringstream phaseInput(phaseBinary.str(), std::ios::in | std::ios::binary);
     const auto restoredPhases = without_compiled_mem_write_sync(read_binary_program(phaseInput));
     const auto& restoredQueue = restoredPhases.queues[0];
-    const auto& restoredMxm = restoredPhases.queues[1];
-    if (decode_macro_schedule_command(restoredMxm.commands.back()).start_cycle != 45)
+    if (restoredPhases.native_compute_images.size() != 1 ||
+        restoredPhases.native_compute_images.front().kind != NativeComputeImage::Kind::Mxm ||
+        restoredPhases.native_compute_images.front().unit != mxm.unit ||
+        restoredPhases.native_compute_images.front().words != beforeSync.native_compute_images.front().words)
         throw std::runtime_error("compiler SYNC rebind changed native MXM timing");
     if (decode_macro_schedule_command(restoredQueue.commands[0]).start_cycle != 40
         || decode_macro_schedule_command(restoredQueue.commands[1]).start_cycle != 56
@@ -719,7 +715,8 @@ try {
     package.weight_pages.push_back(std::move(nextModelPage));
     package.invocations.back().weight_page = 0;
 
-    C2cDmaSystem system;
+    auto device = std::make_unique<C2cDmaSystem>();
+    auto& system = *device;
     ModelSession session(system);
     session.set_ddr_peak_bandwidth_mbytes_per_second(12800);
     session.load(std::move(package));

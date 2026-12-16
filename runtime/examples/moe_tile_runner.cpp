@@ -3,7 +3,11 @@
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 
+#include "ftlpu/software/runtime/operator_map_json.hpp"
 #include <bit>
+#include <charconv>
+#include <limits>
+#include <optional>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -68,9 +72,35 @@ void dump(const std::filesystem::path &out,
     throw std::runtime_error("could not write MoE validation outputs");
 }
 
+struct TraceOptions {
+  std::filesystem::path directory;
+  std::int64_t begin = 0, end = std::numeric_limits<std::int64_t>::max();
+  bool enabled = false, instructions = false;
+
+  void configure(auto &target) const {
+    if (!enabled) return;
+    target.set_execution_trace_window(begin, end);
+    target.enable_instruction_details(instructions);
+    target.enable_execution_trace();
+    std::filesystem::create_directories(directory);
+  }
+  void write(const auto &target) const {
+    if (enabled) target.write_execution_trace_csv(directory / "pipeline.csv");
+  }
+};
+
+std::int64_t parse_cycle(std::string_view text) {
+  std::int64_t value = 0;
+  const auto *end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, value);
+  if (result.ec != std::errc{} || result.ptr != end || value < 0)
+    throw std::invalid_argument("expected a nonnegative physical cycle");
+  return value;
+}
+
 void run_session(C2cDmaSystem &system, const rt::BinaryProgram &program,
                  const std::filesystem::path &operands, const std::filesystem::path &input,
-                 std::shared_ptr<const rt::MoeTileObserver> observer) {
+                 std::shared_ptr<const rt::MoeTileObserver> observer, const TraceOptions &trace) {
   const auto &x = program.bindings.at(0);
   std::vector<std::uint8_t> data(x.byte_size);
   std::ifstream stream(input, std::ios::binary);
@@ -94,7 +124,9 @@ void run_session(C2cDmaSystem &system, const rt::BinaryProgram &program,
     final = report;
   };
   session.set_moe_observer(check);
+  trace.configure(session);
   session.run();
+  trace.write(session);
   const auto &stats = session.stats();
   if (session.value("y") != final.output || stats.moe_groups != final.group_tokens.size() ||
       stats.moe_operand_bytes != final.expert_bytes || stats.moe_c2c_bytes != final.bytes ||
@@ -104,8 +136,43 @@ void run_session(C2cDmaSystem &system, const rt::BinaryProgram &program,
 } // namespace
 
 int main(int argc, char **argv) try {
-  if (argc != 4 && !(argc == 6 && std::string_view(argv[4]) == "--session"))
-    throw std::invalid_argument("usage: ftlpu-moe-run program.ftlpu operands.bf16 output-directory [--session hidden.bf16]");
+  if (argc < 4)
+    throw std::invalid_argument("usage: ftlpu-moe-run program.ftlpu operands.bf16 output-directory "
+                                "[--session hidden.bf16] [--trace-mode off|full|window] "
+                                "[--trace-cycle-begin N --trace-cycle-end N] [--trace-output directory] [--trace-detail summary|instructions]");
+  std::optional<std::filesystem::path> input;
+  std::optional<std::string_view> mode;
+  TraceOptions options{argv[3]};
+  bool have_begin = false, have_end = false;
+  for (int i = 4; i < argc; ++i) {
+    const std::string_view key = argv[i];
+    if (++i == argc) throw std::invalid_argument("missing option value for " + std::string(key));
+    if (key == "--session") input = argv[i];
+    else if (key == "--trace-mode") mode = argv[i];
+    else if (key == "--trace-detail") {
+      const std::string_view detail = argv[i];
+      if (detail != "summary" && detail != "instructions")
+        throw std::invalid_argument("trace detail must be summary or instructions");
+      options.instructions = detail == "instructions";
+    }
+    else if (key == "--trace-output") options.directory = argv[i];
+    else if (key == "--trace-cycle-begin") {
+      options.begin = parse_cycle(argv[i]);
+      have_begin = true;
+    } else if (key == "--trace-cycle-end") {
+      options.end = parse_cycle(argv[i]);
+      have_end = true;
+    } else throw std::invalid_argument("unknown option " + std::string(key));
+  }
+  // Keep direct traces on and large session traces opt-in.
+  if (!mode) mode = input && !options.instructions ? "off" : "full";
+  if (*mode != "off" && *mode != "full" && *mode != "window")
+    throw std::invalid_argument("trace mode must be off, full or window");
+  if (have_begin != (*mode == "window") || have_end != have_begin || options.end <= options.begin)
+    throw std::invalid_argument("window mode requires both cycle bounds with begin < end");
+  options.enabled = *mode != "off";
+  if (!options.enabled && options.instructions)
+    throw std::invalid_argument("instruction detail requires full or window tracing");
   const auto program = rt::read_binary_program(argv[1]);
   SystemHardwareConfiguration config;
   config.routing.enabled = true;
@@ -117,6 +184,8 @@ int main(int argc, char **argv) try {
   std::ofstream swiglu(out / "expert_swiglu.bf16", std::ios::binary);
   std::uint64_t last_finish = 0;
   auto observer = std::make_shared<rt::MoeTileObserver>();
+  rt::MoeInstanceLog instances;
+  if (options.instructions) observer->instances = &instances;
   observer->sample = [&](const TspSliceSystem &chip, rt::MoePageCursor &cursor) {
     const auto &trace = chip.expert_macros().trace();
     if (trace.empty() || trace.back().finish_cycle <= last_finish)
@@ -150,13 +219,41 @@ int main(int argc, char **argv) try {
       dump(prefix, report);
     }
   };
-  if (argc == 6) {
-    run_session(*system, program, argv[2], argv[5], observer);
+  if (input) {
+    run_session(*system, program, argv[2], *input, observer, options);
   } else {
     rt::CModelRuntime runtime(*system, [&](TspSliceSystem::LogSinks sinks) { system->tick(sinks); });
-    runtime.enable_execution_trace();
+    options.configure(runtime);
     rt::execute_moe_tile(runtime, *system, program, argv[2], {}, observer.get());
-    runtime.write_execution_trace_csv(out / "pipeline.csv");
+    options.write(runtime);
+  }
+  if (options.instructions) {
+    std::ofstream out(options.directory / "instances.json");
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out << "{\"schema\":\"ftlpu.instances.v1\",\"program_id\":\"" << rt::operator_program_id(argv[1])
+        << "\",\"templates\":[";
+    bool first = true;
+    for (const auto &[group, map] : instances.templates) {
+      if (!first) out << ',';
+      first = false;
+      out << "{\"group\":" << group << ",\"map\":";
+      rt::write_operator_json(out, map);
+      out << '}';
+    }
+    out << "],\"tasks\":[";
+    first = true;
+    for (const auto &t : instances.tasks) {
+      if (!first) out << ',';
+      first = false;
+      out << "{\"group\":" << t.group << ",\"page\":" << t.page << ",\"task\":" << t.task
+          << ",\"expert\":" << t.expert << ",\"local_expert\":" << t.local
+          << ",\"valid_rows\":" << t.rows << ",\"buffer\":" << t.buffer
+          << ",\"assignment_base\":" << t.assignment << ",\"tokens\":\"" << t.tokens
+          << "\",\"input_base\":" << t.input_base << ",\"output_base\":" << t.output_base
+          << ",\"weight_base\":" << t.weight_base << '}';
+    }
+    out << "]}\n";
+    out.close();
   }
   return 0;
 } catch (const std::exception &error) {

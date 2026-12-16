@@ -56,12 +56,15 @@ int main()
 
     tensor::PhysicalMemoryAllocator rows(target);
     const std::array<int64_t, 2> pair {0, 1};
+    const int64_t gateBase = target.memory().words_per_bank / 2;
+    const int64_t gateRows = target.memory().words_per_bank / 8;
+    const int64_t normStart = gateBase + gateRows * 5 / 8;
     require(mlir::succeeded(rows.reserve({"live_gate", {0,1},
-        4096,1024,0,7,false,1})), "gate reservation failed");
-    auto norm = rows.allocate({"norm",2,4736,33,0,2,pair,false,bank1,{},true});
-    require(mlir::succeeded(norm) && norm->base_row == 5120,
+        gateBase,gateRows,0,7,false,1})), "gate reservation failed");
+    auto norm = rows.allocate({"norm",2,normStart,33,0,2,pair,false,bank1,{},true});
+    require(mlir::succeeded(norm) && norm->base_row == gateBase + gateRows,
         "row search did not preserve the live gate and move norm past it");
-    require(mlir::failed(rows.allocate({"too_large",2,4736,
+    require(mlir::failed(rows.allocate({"too_large",2,normStart,
         target.memory().words_per_bank,0,2,pair,false,bank1,{},true})),
         "row search escaped SRAM capacity");
     tensor::PhysicalMemoryAllocator ports(target);
@@ -218,15 +221,27 @@ int main()
         "bounded tight-fit replan did not preserve the large free interval");
 
     std::string reason;
-    require(analysis::native_gdn_workspace_fits(target,reason),
-        "baseline native GDN arena unexpectedly unavailable");
-    auto compactMemory=target.memory();
+    const auto& mem = target.memory();
+    const bool fits = analysis::native_gdn_workspace_fits(target,reason);
+    if (mem.words_per_bank < 4096)
+        require(!fits && reason.find("arena.0 ") != std::string::npos,
+            "the first GDN arena must not fit a shallow bank");
+    else if (mem.bytes_per_word == 32 && target.throughput().mxm_rows == 32 &&
+             mem.words_per_bank >= 6144 && mem.slices_per_hemisphere >= 52)
+        require(fits, "baseline native GDN arena unexpectedly unavailable");
+    else
+        require(!fits, "an incompatible target selected the fixed GDN arena");
+    // Isolate the two resource limits in synthetic negative cases. The
+    // real target above must retain its own bank depth and word width.
+    auto compactMemory=mem;
+    compactMemory.words_per_bank=compactMemory.sram_depth_rows=4096;
     compactMemory.slices_per_hemisphere=48;
     const target::LPUTargetModel compact(compactMemory,target.streams(),target.throughput());
     require(!analysis::native_gdn_workspace_fits(compact,reason) &&
             reason.find("arena.48")!=std::string::npos,
         "native GDN selected an unavailable beta pair instead of falling back");
     auto shallowMemory=target.memory();
+    shallowMemory.slices_per_hemisphere=52;
     shallowMemory.words_per_bank=shallowMemory.sram_depth_rows=4096;
     const target::LPUTargetModel shallow(shallowMemory,target.streams(),target.throughput());
     require(!analysis::native_gdn_workspace_fits(shallow,reason) &&

@@ -66,7 +66,21 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
         if not result.returncode or error not in result.stderr:
             raise AssertionError(f"expected {error}, got {result.stderr}")
         return
-    subprocess.run(cmd, check=True)
+    subprocess.run([*cmd, "--emit-operator-map"], check=True)
+    mapping = json.loads(Path(str(binary) + ".operators.json").read_text())
+    blocks = set(range(pages or 1))
+    for field in ("runs", "bindings"):
+        entries = mapping[field]
+        if {r["block"] for r in entries} != blocks:
+            raise AssertionError(f"missing projection {field} for a native block")
+        for r in entries:
+            if r["op"] != "Matmul" or r["shape"] != [m, n, k]:
+                raise AssertionError(f"projection mislabeled in operator map: {r}")
+            if any(size <= 0 or start + size > bound
+                   for start, size, bound in zip(r["begin"], r["extent"], r["shape"])):
+                raise AssertionError(f"physical padding leaked into logical tile: {r}")
+    if pages and {p["block"] for p in mapping["weight_pages"]} != blocks:
+        raise AssertionError("missing weight page mapping for a projection block")
     plan = json.loads(Path(str(binary) + ".resource_plan.json").read_text())
     strategy = "native_paged_projection" if pages else "native_compute"
     if plan["strategy"] != strategy or plan["native_blocks"] != pages or b"NMX2" not in binary.read_bytes():
