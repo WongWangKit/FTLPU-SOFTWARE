@@ -449,9 +449,25 @@ BinaryProgram build_native_ffn(const NativeFfn& spec, OperatorMap *map)
             auto g = gate, u = up, d = down;
             g.m = u.m = d.m = std::min(scratch_m, m - first);
             g.activation.row = u.activation.row = d.result.row = first;
+            const auto first_run = map ? map->runs.size() : 0;
+            const auto first_binding = map ? map->bindings.size() : 0;
             gate_up_blocks(program, g, u, gate_page, m, spec.fused, map);
             handoff_cycle = program.max_cycle;
             projection_blocks(program, d, 3, down_page, m, map);
+            // Scratch windows reuse row zero. Keep the logical M coordinate
+            // global in the sidecar so dependencies cannot cross windows.
+            if (map) {
+                const auto rebase = [&](auto &records, std::size_t start) {
+                    for (; start < records.size(); ++start) {
+                        auto &region = records[start].tile;
+                        if (!region.m) continue;
+                        region.m = m;
+                        region.m_begin += first;
+                    }
+                };
+                rebase(map->runs, first_run);
+                rebase(map->bindings, first_binding);
+            }
         }
     } else {
         MxmProgram mxm;

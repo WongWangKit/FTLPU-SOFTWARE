@@ -42,8 +42,8 @@ const PipelineLevels = (() => {
         r.shape.some((x,i) => r.begin[i] + r.extent[i] > x)) throw Error("矩阵分块范围无效");
   }
   function parse(map, instances) {
-    if (!["ftlpu.operator-map.v1","ftlpu.operator-map.v2"].includes(map?.schema) || !Array.isArray(map.runs) || !map.runs.length)
-      throw Error("文件缺少 v1/v2 原生算子映射");
+    if (!["ftlpu.operator-map.v1","ftlpu.operator-map.v2","ftlpu.operator-map.v3"].includes(map?.schema) || !Array.isArray(map.runs) || !map.runs.length)
+      throw Error("文件缺少 v1/v2/v3 原生算子映射");
     const scopes = new Map(), keys = new Set();
     for (const r of map.runs) {
       if (!r || !["task","page","router","block"].includes(r.scope) ||
@@ -70,7 +70,7 @@ const PipelineLevels = (() => {
       if (!scopes.pages.has(k)) scopes.pages.set(k, []);
       scopes.pages.get(k).push(p);
     }
-    if (map.schema === "ftlpu.operator-map.v2") {
+    if (map.schema !== "ftlpu.operator-map.v1") {
       if (!Array.isArray(map.bindings)) throw Error("缺少队列映射");
       map.runs.forEach(validateTile);
       for (const b of map.bindings) {
@@ -88,9 +88,39 @@ const PipelineLevels = (() => {
         scopes.bindings.get(scope).push(b);
       }
     }
+    if (map.schema === "ftlpu.operator-map.v3") {
+      if (!Array.isArray(map.operators) || !Array.isArray(map.dependencies)) throw Error("缺少算子依赖表");
+      const incoming = new Map(), ops = new Map(), instructions = new Set(), used = new Set();
+      for (const op of map.operators) {
+        if (!op || typeof op.operator_id !== "string" || ops.has(op.operator_id) ||
+            ![op.input_tensors,op.output_tensors].every(a => Array.isArray(a) &&
+              a.every(x=>typeof x === "string" && x.length))) throw Error("算子或张量标识无效");
+        ops.set(op.operator_id,op);
+        incoming.set(op.operator_id,[]);
+      }
+      for (const r of [...map.runs,...map.bindings]) {
+        if (r.operator_id !== [scopeKey(r),r.op,r.panel].join("/") || !ops.has(r.operator_id) ||
+            typeof r.instruction_id !== "string" || !r.instruction_id || instructions.has(r.instruction_id))
+          throw Error("指令或算子标识无效");
+        instructions.add(r.instruction_id);
+        used.add(r.operator_id);
+      }
+      const seen = new Set();
+      for (const e of map.dependencies) {
+        const a = ops.get(e?.producer_id), b = ops.get(e?.consumer_id);
+        const key = JSON.stringify([e?.producer_id,e?.consumer_id,e?.type,e?.role]);
+        if (!a || !b || a === b || !used.has(a.operator_id) || !used.has(b.operator_id) ||
+            seen.has(key) || !["RAW","CONTROL"].includes(e.type) || typeof e.role !== "string" ||
+            (e.type === "RAW" && !(a.output_tensors.includes(e.tensor_id) && b.input_tensors.includes(e.tensor_id))))
+          throw Error("依赖端点或张量不匹配");
+        seen.add(key);
+        incoming.get(e.consumer_id).push(e);
+      }
+      scopes.incoming = incoming;
+    }
     if (instances != null) {
       if (!map.program_id || instances.program_id !== map.program_id)
-        throw Error("算子映射与实例的程序标识不一致，请选择同一程序的 v2 映射");
+        throw Error("算子映射与实例的程序标识不一致，请选择同一程序的 v2/v3 映射");
       if (instances.schema !== "ftlpu.instances.v1" ||
           !Array.isArray(instances.templates) || !Array.isArray(instances.tasks)) throw Error("实例文件无效");
       for (const t of instances.templates) {
@@ -121,7 +151,7 @@ const PipelineLevels = (() => {
     }
     function bind(scope, window, rows, fixed) {
       const f = fields(window.detail);
-      const templates = scopes.templates.get(+f.group) || scopes;
+      const templates = scope.startsWith("router/") ? scopes : scopes.templates.get(+f.group) || scopes;
       const runs = templates.get(scope);
       skipped.push(scope);
       if (!runs || !positive(rows)) return;
@@ -174,7 +204,8 @@ const PipelineLevels = (() => {
         if (i !== edges.length) return;
       }
       skipped.pop();
-      frames.push({scope, window, origin, groups, pending, pages:templates.pages.get(scope),
+      frames.push({scope, window, origin, groups, pending, incoming:templates.incoming,
+        globalIncoming:scopes.incoming, pages:templates.pages.get(scope),
         computeHop:templates.computeHop, bindings:templates.bindings.get(scope) || [],
         rebuilt:templates !== scopes, task:fixed ? scopes.tasks.get(taskKey(f)) : null});
       ++matched;

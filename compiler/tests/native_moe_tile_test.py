@@ -237,7 +237,17 @@ def check_trace(args, work, bank, activation, baseline):
                     "--emit-operator-map"], check=True)
     assert mapped.read_bytes() == (work / "moe.ftlpu").read_bytes()
     mapping = json.loads((work / "mapped.ftlpu.operators.json").read_text())
-    assert mapping["schema"] == "ftlpu.operator-map.v2"
+    assert mapping["schema"] == "ftlpu.operator-map.v3"
+    ops = {op["operator_id"]: op for op in mapping["operators"]}
+    instructions = mapping["runs"] + mapping["bindings"]
+    assert len({r["instruction_id"] for r in instructions}) == len(instructions)
+    assert all(r["operator_id"] in ops for r in instructions)
+    for edge in mapping["dependencies"]:
+        a, b = ops[edge["producer_id"]], ops[edge["consumer_id"]]
+        if edge["type"] == "RAW":
+            assert edge["tensor_id"] in a["output_tensors"]
+            assert edge["tensor_id"] in b["input_tensors"]
+    assert {"gate", "up", "activation", "expert_output"} <= {e["role"] for e in mapping["dependencies"]}
     instances = json.loads((detailed / "instances.json").read_text())
     assert instances["schema"] == "ftlpu.instances.v1"
     assert instances["program_id"] == mapping["program_id"]

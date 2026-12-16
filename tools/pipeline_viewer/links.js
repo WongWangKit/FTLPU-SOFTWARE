@@ -44,6 +44,7 @@ const PipelineLinks = (() => {
       }
     }
     const rcus = data.runs("RCU.Command",-Infinity,Infinity);
+    const executions = data.runs("RCU.Execute",-Infinity,Infinity);
     const packets = ["Transpose","Permute"].flatMap(type => ["E","W"].flatMap(side =>
       data.runs("SXM."+side+"."+type,-Infinity,Infinity).map(x => ({...x,type}))));
     function related(a, b, f, apply) {
@@ -102,6 +103,11 @@ const PipelineLinks = (() => {
           const g = groupFor(b,x.start,x.end);
           f.controls.set(x.start,{g,b});
           f.controls.set("instance/"+r.instance,{g,b});
+        });
+        related(executions,endOf(f),f,x=>{
+          const c = f.controls.get("instance/"+fields(x.detail).instance);
+          if (c && x.detail.startsWith("ROUTE_"+(c.g.op==="TopK" ? "SELECT" : c.g.op.toUpperCase())))
+            c.g.execute = x;
         });
         related(packets,w.end,f,x=>{
           const list = f.records.get(x.type+"//"+fields(x.detail).pc);
@@ -228,14 +234,36 @@ const PipelineLinks = (() => {
       return hits.length === 1 ? hits[0] : null;
     }
     frames.sort((a,b)=>a.window.start-b.window.start);
+    // Model containment is independent of data flow. Include enclosing
+    // invocation/page lanes without selecting their other operators.
+    const pages = data.runs("MoE.Page",-Infinity,Infinity);
+    for (const f of frames) {
+      const parents = new Map();
+      const remember = (resource,w)=>parents.set(modelKey({...w,resource}),resource);
+      remember(f.model.resource,f.model);
+      const contains = w=>w.start<=f.window.start && endOf(f)<=w.end;
+      const inv = data.invocations.find(contains);
+      if (inv) remember("Session.Invocation",inv);
+      if (isTask(f)) {
+        const meta = fields(f.window.detail);
+        const page = pages.find(w=>{
+          if (!contains(w)) return false;
+          const p = fields(w.detail);
+          return p.group===meta.group && p.page===meta.page;
+        });
+        if (page) remember("MoE.Page",page);
+      }
+      f.parents = parents;
+    }
     // Only visit repetitions inside the selected execution, on demand.
-    function members({frame,g}) {
+    function members({frame,g,groups}) {
       const selected = new Set();
       const w = frame.window, lo = w.start, hi = endOf(frame);
       let first = null, last = 0;
       for (const p of patterns) {
         if (p.start >= hi || p.patternEnd <= lo) continue;
-        if (p.resource === frame.model.resource && p.start <= lo && p.patternEnd >= hi) {
+        if (PipelineLevels.level(p.resource)===0 && p.start <= lo && p.patternEnd >= hi &&
+            [...frame.parents.values()].includes(p.resource)) {
           selected.add(p);
           continue;
         }
@@ -245,16 +273,18 @@ const PipelineLinks = (() => {
           const e = materializePatternInstance(info,i);
           if (e.start < lo || e.start >= hi) continue;
           const hit = lookup(e);
-          if (hit?.frame !== frame || (g && hit.g !== g)) continue;
+          if (hit?.frame !== frame || (groups ? !groups.has(hit.g) : g && hit.g !== g)) continue;
           selected.add(p);
           if (PipelineLevels.level(p.resource) === 2 && (!first || e.start < first.start)) first = e;
           last = Math.max(last,e.end);
         }
       }
-      for (const child of frame.groups.values()) if (!g || child===g) selected.add(child.event);
+      for (const child of frame.groups.values()) if (groups ? groups.has(child) : !g || child===g) selected.add(child.event);
       return {selected,first,last};
     }
-    return {frames,lookup,members};
+    const deps = typeof PipelineDependencies === "undefined" ? null :
+      PipelineDependencies.build(frames,data,patterns,lookup);
+    return {frames,lookup,members,deps,modelKey};
   }
   return {build};
 })();
