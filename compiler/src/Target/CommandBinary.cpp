@@ -1636,7 +1636,22 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     std::vector<BinaryWeightPageUse> weightPageUses;
     if(progress)llvm::errs()<<"encode: translating bindings\n";
     module.walk([&](command::BindingOp op) {
-        try { bindings.push_back(translate_binding(op)); }
+        try {
+            auto binding = translate_binding(op);
+            // This operand is a logical view over existing producer words.
+            // Its logical row count can exceed one bank. The producer bindings
+            // and static_memory_floors() reserve the actual addresses of the
+            // absolute MEM reads. Do not allocate a second, fictitious buffer.
+            if (binding.access == BindingAccess::Internal &&
+                binding.initializer == software::runtime::BindingInitializer::None &&
+                op.getPlacement().contains("projection_source_segments")) {
+                auto words = op.getPlacement().getAs<mlir::ArrayAttr>("projection_source_segments");
+                if (!words || words.empty())
+                    throw std::invalid_argument("missing projection word sources");
+                return;
+            }
+            bindings.push_back(std::move(binding));
+        }
         catch(const std::exception& error) {
             throw std::runtime_error("binding " + std::to_string(op.getIndex())
                 + " translation failed: " + error.what());

@@ -641,6 +641,27 @@ try {
         || commonWindowPlans[1].start_cycle != 100)
         throw std::runtime_error("physical paging duration consumed common logical time");
 
+    // The producer may start reading after the common stop but before
+    // MXM consumes its first vector. Its queue is not pre-stop scratch.
+    auto resumed = commonWindowProgram;
+    resumed.bindings.push_back(scratch);
+    resumed.queues.push_back({QueueKind::Mem,
+        InstructionControlUnit::mem_queue(Hemisphere::East, 20, 0),
+        {mem_macro(100, 906, 1, 1)}});
+    auto resumedPlans = windowPlans;
+    schedule_weight_prefetches(resumed, resumedPlans);
+    if (resumedPlans[0].earliest_mem_cycle != 100)
+        throw std::runtime_error("post-barrier read blocked the preceding page");
+    resumed.queues.front().commands.front() = mem_macro(100, 898, 8, 1);
+    schedule_weight_prefetches(resumed, resumedPlans);
+    if (resumedPlans[0].earliest_mem_cycle != 906)
+        throw std::runtime_error("page cut a live MEM domain crossing its stop");
+    resumed.common_barrier_protocol = false;
+    resumed.queues.front().commands.front() = mem_macro(100, 906, 1, 1);
+    schedule_weight_prefetches(resumed, resumedPlans);
+    if (resumedPlans[0].earliest_mem_cycle != 907)
+        throw std::runtime_error("non-barrier scratch release was lost");
+
     BinaryProgram program;
     program.bindings.push_back(make_weight_binding());
     program.weight_page_uses.push_back({0, 0, 0, 200, 220});

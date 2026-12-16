@@ -32,6 +32,8 @@ def main():
     p.add_argument('--tokens', type=int, default=1)
     p.add_argument('--positions', type=int, default=16385)
     p.add_argument('--seed', type=int, default=411201)
+    p.add_argument('--resident-vxm', action='store_true',
+                   help='Use FP32 resident VXM output boundaries and require a native image')
     a = p.parse_args()
     cfg = json.loads(pinned_config())['text_config']
     width, keep = cfg['candidate_block_size'], cfg['candidate_topk_blocks']

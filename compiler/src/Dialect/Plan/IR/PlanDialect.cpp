@@ -428,9 +428,30 @@ LogicalResult PlanHandoffOp::verify() {
                 getKind()!=(direct?"direct_read":"copy") ||
                 !owner.getBuffer().getType().getElementType().isBF16() ||
                 (direct && (owner.getBuffer().getType().getRank()!=2 ||
-                 (owner.getLayout()!="fp16_pair_planar" && owner.getLayout()!="fp16_hemisphere_pair_planar") ||
+                 (owner.getLayout()!="fp16_pair_planar" && owner.getLayout()!="fp16_hemisphere_pair_planar" &&
+                  owner.getLayout()!="token_partition_planar") ||
                  (owner.getHemisphere()!="both" && owner.getHemisphere()!=(name=="read_fifo_east_words"?"east":"west")))))
                 return emitOpError("FIFO capture requires BF16 source lanes on its selected side, or an explicit gather");
+            if (direct && owner.getLayout()=="token_partition_planar") {
+                auto sides=owner->getAttrOfType<DenseI64ArrayAttr>("packed_result_sides");
+                auto module=(*this)->getParentOfType<ModuleOp>();
+                auto lanes=module ? module->getAttrOfType<IntegerAttr>("ftlpu.plan.word_lanes") : IntegerAttr{};
+                auto runs=getView().getAs<DenseI64ArrayAttr>("runs");
+                auto type=owner.getBuffer().getType();
+                if (!lanes || lanes.getInt()<=0 || !sides || sides.size()!=type.getDimSize(0) ||
+                    owner.getHemisphere()!="both" || type.getDimSize(1)<=0 || type.getDimSize(1)%lanes.getInt() ||
+                    !runs || runs.empty() || runs.size()%4)
+                    return emitOpError("partitioned FIFO capture needs word-aligned rows and explicit row owners");
+                for (size_t j=0;j<runs.size();j+=4) {
+                    auto dst=runs[j],src=runs[j+1],count=runs[j+2];
+                    if (dst%lanes.getInt() || src<0 || src%lanes.getInt() || count<=0 ||
+                        count%lanes.getInt() || runs[j+3]!=1 || count>type.getNumElements()-src)
+                        return emitOpError("partitioned FIFO capture must read complete contiguous words");
+                    for (auto row=src/type.getDimSize(1);row<=(src+count-1)/type.getDimSize(1);++row)
+                        if (sides[row]!=(name=="read_fifo_west_words"))
+                            return emitOpError("partitioned FIFO capture reads a row on the opposite hemisphere");
+                }
+            }
         }
         if (name=="read_serial_vector_words" || name=="read_mirrored_matrix_words" || name=="read_mxm_weight_columns") {
             auto geometry=getPorts().getAs<DictionaryAttr>("planar_read");

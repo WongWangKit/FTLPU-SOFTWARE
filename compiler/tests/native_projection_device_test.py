@@ -51,7 +51,8 @@ def bf16(value):
     return struct.pack("<H", (bits + 0x7fff + ((bits >> 16) & 1)) >> 16)
 
 
-def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=None, quantized=False):
+def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=None, quantized=False,
+                 pages=0):
     source = work / "projection.mlir"
     source.write_text(module(m, k, n, form, output, scale, quantized), encoding="utf-8")
     binary = work / "projection.ftlpu"
@@ -67,7 +68,8 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
         return
     subprocess.run(cmd, check=True)
     plan = json.loads(Path(str(binary) + ".resource_plan.json").read_text())
-    if plan["strategy"] != "native_compute" or b"NMX2" not in binary.read_bytes():
+    strategy = "native_paged_projection" if pages else "native_compute"
+    if plan["strategy"] != strategy or plan["native_blocks"] != pages or b"NMX2" not in binary.read_bytes():
         raise AssertionError("compiler did not emit a native MXM image")
     if form == "linear":
         # Check that an explicit intermediate Kernel IR preserves orientation
@@ -84,10 +86,11 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
     return binary
 
 
-def run_case(args, work, m, k, n, form, output, bank=0, session=False, scale=None):
+def run_case(args, work, m, k, n, form, output, bank=0, session=False, scale=None, pages=0,
+             trace=None):
     quantized = scale is not None
     binary = compile_case(args, work, m, k, n, form, output, bank,
-                          1.0 if scale is None else scale, quantized=quantized)
+                          1.0 if scale is None else scale, quantized=quantized, pages=pages)
     # Exact small integers expose row reuse, panel order and incorrect K reduction.
     x = [[(i * 7 + j * 3 + j // 9) % 11 - 5 for j in range(k)] for i in range(m)]
     w = [[(j * 5 + c * 7 + j // 5 + c // 3) % 13 - 6 for c in range(n)] for j in range(k)]
@@ -114,14 +117,29 @@ def run_case(args, work, m, k, n, form, output, bank=0, session=False, scale=Non
     paths[1].write_bytes(b"".join(struct.pack("b", v) if quantized else bf16(v) for row in w for v in row))
     listing = work / "inputs.txt"
     listing.write_text("".join(f"{path}\n" for path in paths), encoding="utf-8")
-    modes = ("direct", "session") if session else ("direct",)
+    # Paged binaries always execute via ModelSession, even without an env flag.
+    modes = ("paged",) if pages else (("direct", "session") if session else ("direct",))
     for mode in modes:
         env = os.environ.copy()
         env.pop("FTLPU_FILE_RUNNER_MODEL_SESSION", None)
         if mode == "session":
             env["FTLPU_FILE_RUNNER_MODEL_SESSION"] = "1"
         prefix = work / f"{form}-{mode}-{k}-{n}-{scale}"
-        subprocess.run([args.runner, binary, listing, prefix], env=env, check=True)
+        cmd = [args.runner, binary, listing, prefix]
+        if trace is not None:
+            cmd.append(trace)
+        run = subprocess.run(cmd, env=env, check=True, stdout=subprocess.PIPE, text=True)
+        print(run.stdout, flush=True)
+        if pages:
+            stats = dict(word.split("=", 1) for word in run.stdout.split() if "=" in word)
+            topology = json.loads(Path(args.target_config).read_bytes())["topology"]
+            width = topology["tiles_per_slice"] * topology["lanes_per_tile"]
+            padded = lambda d: (d + width - 1) // width * width
+            for key, value in dict(execution_epochs=pages, weight_page_prefetches=pages,
+                                   weight_page_prefetch_bytes=padded(k) * padded(n) * (1 if quantized else 2),
+                                   host_operations=0).items():
+                if int(stats[key]) != value:
+                    raise AssertionError(f"{key}={stats[key]}, expected {value}")
         actual = Path(str(prefix) + ".0.bin").read_bytes()
         if actual != expected:
             first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
@@ -138,8 +156,32 @@ def main():
     parser.add_argument("--target-config", required=True)
     parser.add_argument("--opt", required=True)
     args = parser.parse_args()
+    config = json.loads(Path(args.target_config).read_text(encoding="utf-8-sig"))
+    topology = config["topology"]
+    width = topology["tiles_per_slice"] * topology["lanes_per_tile"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        # Both matrix orientations, a short K and a partial final N panel.
+        run_case(args, work, 2, width // 2, width, "transpose", "f32")
+        run_case(args, work, 2, width, width // 2, "matmul", "bf16", bank=1)
+        # Force a page boundary with both a short final K panel and a
+        # partial final output word. No model-specific tile counts.
+        depth = config["mem"]["rows_per_bank"]
+        if depth >= 2 * width:
+            run_case(args, work, 1, width + 1, (depth // (2 * width)) * width + 1,
+                     "transpose", "f32", pages=2)
+            # K spans a page. The middle page completes one output word
+            # and starts another. Both accumulated sums must survive.
+            page_rows = depth // width * width
+            weight_rows = 2 * (page_rows + width)
+            run_case(args, work, 1, depth + 1, width + 1, "transpose", "f32",
+                     pages=(weight_rows + page_rows - 1) // page_rows)
+        compile_case(args, work, depth + 1, width, width, "transpose", "f32",
+                     error="activation exceeds resident SRAM")
+        if width != 32:
+            if 4 * width <= config["mem"]["rows_per_bank"]:
+                run_case(args, work, 2, width + 1, width + 1, "transpose", "f32")
+            return
         run_case(args, work, 1, 32, 32, "matmul", "f32")
         run_case(args, work, 4, 64, 64, "matmul", "f32", bank=1)
         run_case(args, work, 3, 96, 37, "transpose", "bf16")
@@ -151,11 +193,15 @@ def main():
         run_case(args, work, 3, 64, 33, "transpose", "bf16", scale=0.125)
         run_case(args, work, 2, 64, 8, "linear", "bf16", scale=0.25, session=True)
         run_case(args, work, 3, 32, 35, "dot", "bf16", scale=0.0625)
+        # Balanced N panels and a separate non-transposed, ragged last page.
+        for m in (1, 32):
+            run_case(args, work, m, 1536, 256, "linear", "bf16", bank=1, scale=0.125, pages=2)
+        run_case(args, work, 2, 1024, 265, "matmul", "f32", scale=0.25, pages=2)
         compile_case(args, work, 1, 32, 32, "matmul", "f32", scale=0.0, quantized=True,
                      error="finite positive rhs_scale")
-        compile_case(args, work, 1, 31, 32, "matmul", "f32", error="K divisible by 32")
+        compile_case(args, work, 1, 31, 32, "matmul", "f32", quantized=True, error="K divisible by 32")
         compile_case(args, work, 1, 32, 32, "matmul", "f32", scale=0.5, error="unit rhs_scale")
-        compile_case(args, work, 1, 1024, 1024, "matmul", "f32", error="resident SRAM")
+        compile_case(args, work, 1, 1024, 1024, "matmul", "f32", pages=4)
 
 
 if __name__ == "__main__":

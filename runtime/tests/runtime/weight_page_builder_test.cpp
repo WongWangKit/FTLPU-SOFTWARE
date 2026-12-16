@@ -14,6 +14,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -43,7 +44,8 @@ void test_native_output_pieces()
     auto second = first;
     second.shape = {5,64};
     second.byte_size = 5 * 64 * 4;
-    second.slices = {44,45,46,47};
+    // Keep the two homes disjoint on both 44- and 48-slice targets.
+    second.slices = {36,37,38,39};
     second.base_row = 97;
     second.instruction_count = 10;
     second.hemisphere_mask = 1;
@@ -120,20 +122,21 @@ void test_native_pair_direct_binding()
 
 void test_strided_output_pieces()
 {
+    const std::size_t word = ExecutableHardwareConfig{}.bytes_per_word;
     BinaryBinding prefix;
     prefix.access=BindingAccess::Output;
     prefix.element_type=BindingElementType::BF16;
     prefix.layout=BindingLayout::Fp16HemispherePairPlanar;
-    prefix.shape={1,128};prefix.byte_size=256;
+    prefix.shape={1,4*word};prefix.byte_size=8*word;
     prefix.slices={32,33};prefix.base_row=17;
     prefix.address_stride=32;prefix.instruction_count=2;
     prefix.hemisphere_mask=3;prefix.bank=1;
     auto tail=prefix;
     tail.layout=BindingLayout::Fp16PairPlanar;
-    tail.shape={1,64};tail.byte_size=128;
+    tail.shape={1,2*word};tail.byte_size=4*word;
     tail.slices={40,41};tail.base_row=91;tail.hemisphere_mask=2;
     auto result=prefix;
-    result.shape={1,192};result.byte_size=384;result.pieces={prefix,tail};
+    result.shape={1,6*word};result.byte_size=12*word;result.pieces={prefix,tail};
     std::vector<std::uint8_t> values(result.byte_size);
     for(std::size_t i=0;i<values.size();++i)values[i]=(i*17+i/64)%251;
     ExecutableHardwareConfig hw;
@@ -148,7 +151,7 @@ void test_strided_output_pieces()
     // Large concats exercise both stream and span readers, including metadata
     // readers used by offline tooling. Piece count is a software bound only.
     BinaryProgram program;
-    result.pieces.assign(5000,tail);result.shape={5000,64};result.byte_size=5000*128;
+    result.pieces.assign(5000,tail);result.shape={5000,2*word};result.byte_size=5000*tail.byte_size;
     program.bindings={result};
     std::stringstream stream(std::ios::in|std::ios::out|std::ios::binary);
     write_binary_program(program,stream);
@@ -159,25 +162,28 @@ void test_strided_output_pieces()
     require(read_binary_program_metadata(stream).bindings[0].pieces.size()==5000,"stream metadata lost pieces");
     require(read_binary_program(data).bindings[0].pieces.size()==5000,"span lost output pieces");
     require(read_binary_program_metadata(data).bindings[0].pieces.size()==5000,"span metadata lost pieces");
-    program.bindings[0].pieces.resize(65537);
+    // The v41+ writer and reader accept up to 2^20 binding pieces.
+    // Exercise the first rejected count and check the actual failure reason.
+    program.bindings[0].pieces.resize((1u << 20) + 1);
     bool rejected=false;
     try { std::ostringstream invalid;write_binary_program(program,invalid); }
-    catch(const std::runtime_error&) {rejected=true;}
+    catch(const std::runtime_error& e) {rejected=std::string(e.what())=="too many binding pieces";}
     require(rejected,"unbounded output-piece metadata accepted");
 }
 
 void test_physically_contiguous_output_pieces()
 {
+    const std::size_t columns = 4 * ExecutableHardwareConfig{}.bytes_per_word;
     BinaryBinding output;
     output.access=BindingAccess::Output;
     output.element_type=BindingElementType::BF16;
     output.layout=BindingLayout::Fp16PairPlanar;
-    output.shape={32,128};output.byte_size=32*128*2;
+    output.shape={32,columns};output.byte_size=32*columns*2;
     output.slices={32,33};output.base_row=17;output.bank=1;
     output.instruction_count=128;output.address_stride=1;output.hemisphere_mask=2;
     for(int token=31;token>=0;--token) {
         auto piece=output;
-        piece.pieces.clear();piece.shape={1,128};piece.byte_size=256;
+        piece.pieces.clear();piece.shape={1,columns};piece.byte_size=columns*2;
         piece.base_row=17+token;piece.address_stride=32;piece.instruction_count=4;
         output.pieces.push_back(std::move(piece));
     }
@@ -679,11 +685,29 @@ void test_block4_partition_distributed_roundtrip()
         BinaryBinding b;
         b.index=0; b.access=BindingAccess::Input;
         b.layout=layout; b.element_type=BindingElementType::BF16;
-        b.shape={64,512}; b.byte_size=64*512*2;
+        const std::size_t word = program.hardware.bytes_per_word;
+        const auto lanes = program.hardware.lanes_per_tile;
+        b.shape={64,16*word}; b.byte_size=64*16*word*2;
         b.base_row=7; b.address_stride=1; b.bank=1; b.hemisphere_mask=3;
         for(std::uint16_t slice=0;slice<16;++slice) b.slices.push_back(slice);
         std::vector<std::uint8_t> data(b.byte_size);
         for(std::size_t i=0;i<data.size();++i) data[i]=static_cast<std::uint8_t>(i*37+i/113);
+        if (lanes > b.slices.size()/2) {
+            // This legacy ABI encodes two byte planes per lane in 16 slices.
+            // Wider targets must reject it before indexing the slice array.
+            auto rejected = [](auto operation) {
+                try { operation(); }
+                catch (const std::invalid_argument& e) {
+                    return std::string(e.what())=="MXM distributed16 requires two slices per token lane";
+                }
+                return false;
+            };
+            require(rejected([&] { pack_binding_image(b,data,program.hardware); }),
+                "distributed upload must reject an incompatible lane count");
+            require(rejected([&] { unpack_binding_image(b,{},program.hardware); }),
+                "distributed download must reject an incompatible lane count");
+            continue;
+        }
         const auto image=pack_binding_image(b,data,program.hardware);
         require(unpack_binding_image(b,image,program.hardware)==data,"partitioned distributed C2C roundtrip");
         program.bindings.push_back(b);
@@ -694,11 +718,11 @@ void test_block4_partition_distributed_roundtrip()
         CModelRuntime runtime(*system); runtime.load(program); runtime.upload_input(0,data);
         for(const auto &segment:image.segments)
           for(std::size_t row=0;row<segment.vector_count;++row)
-            for(std::size_t lane=0;lane<32;++lane)
-              require(image.data[segment.byte_offset+row*32+lane]==system->read_mem_sram_lane_byte(
+            for(std::size_t lane=0;lane<word;++lane)
+              require(image.data[segment.byte_offset+row*word+lane]==system->read_mem_sram_lane_byte(
                 static_cast<ftlpu::Hemisphere>(segment.hemisphere),segment.slice,
                   1 ^ (layout==BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16 ? ((segment.base_row+row-b.base_row)/4)%2 : 0),
-                  lane/8,segment.base_row+row,lane%8),
+                  lane/lanes,segment.base_row+row,lane%lanes),
                 "partitioned distributed physical ownership mismatch");
         // Download from the same physical homes, without a mirror copy.
         require(runtime.download_output(1)==data,"partitioned distributed download");
@@ -788,7 +812,8 @@ void test_token_partition_planar(bool columns = false, bool eastFirst = false)
         BinaryBinding b;
         b.index = 0; b.access = BindingAccess::Input; b.element_type = type;
         b.layout = columns ? BindingLayout::ColumnPartitionPlanar : eastFirst ? BindingLayout::TokenPartitionEastFirstPlanar : BindingLayout::TokenPartitionPlanar;
-        const std::size_t width = columns ? 128 : 65;
+        const std::size_t width = columns ? 4 * program.hardware.bytes_per_word
+                                          : 2 * program.hardware.bytes_per_word + 1;
         b.shape = {5,width}; b.byte_size = 5 * width * bytes;
         b.bank = 1; b.base_row = 7; b.address_stride = 2;
         b.hemisphere_mask = 3; b.instruction_count = 18;
@@ -815,7 +840,8 @@ void test_token_partition_planar(bool columns = false, bool eastFirst = false)
                         ? ((col % (width/2)) / program.hardware.bytes_per_word) * 5 + row
                         : (col / program.hardware.bytes_per_word) * 3 + row % 3) * 2;
                     const auto lane = col % program.hardware.bytes_per_word;
-                    require(system->read_mem_sram_lane_byte(side, 8+byte, 1, lane/8, address, lane%8)
+                    const auto lanes = program.hardware.lanes_per_tile;
+                    require(system->read_mem_sram_lane_byte(side, 8+byte, 1, lane/lanes, address, lane%lanes)
                         == logical[(row*width+col)*bytes+byte], "partition physical ownership mismatch");
                 }
     }
@@ -882,7 +908,10 @@ void test_paged_output_tail(BindingLayout layout, std::size_t rows,
     auto aligned = binding;
     aligned.shape[1] = paddedColumns;
     aligned.byte_size = padded.size();
-    if (layout == BindingLayout::W8A16AttentionWeightStriped && width == 32) {
+    // Page construction models several ABI widths. A resident image can
+    // only be uploaded on the matching executable target.
+    if (layout == BindingLayout::W8A16AttentionWeightStriped && width == 32 &&
+        width == ExecutableHardwareConfig{}.bytes_per_word) {
         auto resident = binding;
         auto residentAligned = aligned;
         resident.paged_weight = residentAligned.paged_weight = false;
@@ -987,21 +1016,23 @@ void test_partial_rope_bias()
 {
         BinaryBinding bias;
         bias.role = "bias";
-        bias.shape = {256}; // Two heads, each with a 64-feature rotary prefix.
+        const ExecutableHardwareConfig hardware;
+        const auto features = std::lcm(std::size_t{256}, std::size_t{hardware.bytes_per_word});
+        bias.shape = {features}; // Whole 128-feature heads and whole physical rows.
         bias.element_type = BindingElementType::BF16;
         bias.layout = BindingLayout::Fp16ProjectionBiasX4;
-        bias.byte_size = 512;
+        bias.byte_size = 2 * features;
         bias.address_stride = 1;
         bias.slices = {12, 13, 14, 15};
         bias.hemisphere_mask = 3;
         bias.rope_head_dim = 128;
         bias.rope_rotary_dim = 64;
-        std::vector<std::uint8_t> source(512), expected(512);
-        for (std::size_t i = 0; i < 256; ++i) {
+        std::vector<std::uint8_t> source(bias.byte_size), expected(bias.byte_size);
+        for (std::size_t i = 0; i < features; ++i) {
             source[2*i] = static_cast<std::uint8_t>(i);
             source[2*i+1] = 0x3f;
         }
-        for (std::size_t i = 0; i < 256; ++i) {
+        for (std::size_t i = 0; i < features; ++i) {
             const auto lane = i % 128;
             const auto from = i - lane + (lane < 32 ? lane : lane < 64
                 ? lane + 32 : lane < 96 ? lane - 32 : lane);
@@ -1018,11 +1049,12 @@ void test_partial_rope_bias()
         runtime.upload_binding(bias, source);
         for (const auto& segment : image.segments)
             for (std::uint32_t row = 0; row < segment.vector_count; ++row)
-                for (std::uint32_t lane = 0; lane < 32; ++lane)
+                for (std::uint32_t lane = 0; lane < hardware.bytes_per_word; ++lane)
                     require(system->read_mem_sram_lane_byte(
                         static_cast<ftlpu::Hemisphere>(segment.hemisphere), segment.slice,
-                        bias.bank, lane / 8, segment.base_row + row, lane % 8)
-                            == image.data[segment.byte_offset + row * 32 + lane],
+                        bias.bank, lane / hardware.lanes_per_tile, segment.base_row + row,
+                        lane % hardware.lanes_per_tile)
+                            == image.data[segment.byte_offset + row * hardware.bytes_per_word + lane],
                         "runtime and C2C packing disagree for partial RoPE bias");
     }
 

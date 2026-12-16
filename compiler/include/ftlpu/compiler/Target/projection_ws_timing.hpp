@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
+#include "ftlpu/compiler/Target/native_w8_tile.hpp"
 #include <algorithm>
 #include <cstdint>
 
@@ -29,10 +30,73 @@ struct ProjectionWsTiming {
         return {column, overlap, loadRows, issues, lead, interval, (kTiles - 1) * interval + last};
     }
 
-    // The serial emitter includes the complete result and SR drain in its
-    // native timeline. An iMEM cut is legal at this exclusive end.
+    // The compact WS issue path publishes an exclusive, drained end.
     int64_t drainedEnd(int64_t firstLoad, int64_t groups) const {
         return firstLoad + loadLead + groups * groupPeriod + 64;
+    }
+};
+
+// Native WS starts with a scale parameter, then a shift-load of a complete
+// physical tile. The backend and return SR route are part of every group
+// that writes its result to MEM, not just the tail of the page.
+struct NativeProjectionTiming {
+    // Linked pages reserve the last issue through the graph's normal
+    // issue guard. The allocator first tries the upper scratch range
+    // when the input pair occupies the prototype's activation planes.
+    static constexpr int64_t graphResultBase = 32;
+    static constexpr int64_t graphIssueGuard = 32;
+    static constexpr int64_t fabric = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
+    static constexpr int64_t launch = fabric + 1;
+    static constexpr int64_t loadOffset = 1;
+
+    static bool fits(const LPUTargetModel &model) {
+        const auto &h = model.throughput();
+        return h.mxm_rows == hw::kTileRows * hw::kLanesPerTile &&
+               h.tile_rows == hw::kTileRows && h.lanes_per_tile == hw::kLanesPerTile;
+    }
+
+    static int64_t hop(int64_t slice) {
+        return fabric - slice / static_cast<int64_t>(hw::kMemSlicesPerGroup);
+    }
+    static int64_t computeOffset(int64_t tile) {
+        return loadOffset + tile + rtl::Config::dequant_stages + 1;
+    }
+    static int64_t resultOffset() {
+        return native_mxm_backend_offset() + rtl::Config::backend_latency;
+    }
+    static int64_t writeOffset(int64_t slice) { return hop(slice) + 1; }
+
+    // A second weight buffer may overlap the preceding compute, but must
+    // not overwrite that same buffer until all its rows have been consumed.
+    static int64_t prefetchPeriod(int64_t tile, int64_t rows, int64_t period,
+                                  int64_t lead, bool fp8Independent) {
+        const int64_t accPeriod = rows + rtl::Config::read_to_write;
+        if (!fp8Independent) return std::max({period, accPeriod, lead});
+        const int64_t bankPeriod = (lead + rows + 1) / 2;
+        return std::max({period, accPeriod, bankPeriod, tile});
+    }
+
+    // An ordinary FP8 projection writes one BF16 pair per hemisphere.
+    // Keep the physical route as an argument: placement may move this pair
+    // later, in which case the emitter uses the actual MEM slices.
+    struct Page {
+        int64_t end;              // exclusive, including the issue guard
+        int64_t lastParameter;    // origin of the final K block
+    };
+    static Page fp8Page(const LPUTargetModel &model, const ProjectionWsTiming &ws,
+                        int64_t kTiles, int64_t groups, int64_t resultSlice) {
+        const int64_t tile = model.throughput().mxm_rows;
+        const int64_t lead = computeOffset(tile);
+        const int64_t tail = lead + resultOffset() + writeOffset(resultSlice) + tile;
+        const auto step = [&](bool independent) {
+            return ws.pingPong ? prefetchPeriod(tile, tile, ws.period, lead, independent)
+                               : launch + lead + resultOffset() + tile;
+        };
+        // All but the last output group may have a different local MXM
+        // available. The final K in each group always waits for writeback.
+        const int64_t prior = launch + (kTiles - 1) * step(model.throughput().mxms_per_hemisphere == 1) + tail;
+        const int64_t last = (groups - 1) * prior + launch + (kTiles - 1) * step(true);
+        return {last + tail + graphIssueGuard - 1, last};
     }
 };
 

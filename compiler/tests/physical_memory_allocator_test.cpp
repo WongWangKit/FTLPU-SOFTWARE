@@ -139,6 +139,26 @@ int main()
     MemoryResourceRequest aliased{"new.write",32,0,1,true,{{{0,1},{0},2,2048}}};
     require(!views.allocate(aliased), "aliased queue constraint lost exclusivity");
 
+    // A direct Flash Q read uses its producer queues, not the logical
+    // query binding. A later K staging allocation must avoid every segment.
+    MemoryResourcePlanner flash({28,2,8192,2});
+    auto querySegment=[&](int64_t first) {
+        mlir::NamedAttrList segment(aliasView);
+        segment.set("slices",builder.getI64ArrayAttr({first,first+1}));
+        segment.set("bank",builder.getI64IntegerAttr(1));
+        segment.set("hemisphere",builder.getStringAttr("east"));
+        return segment.getDictionary(&context);
+    };
+    mlir::NamedAttrList query(aliasView);
+    query.set("flash_source_segments",builder.getArrayAttr({querySegment(6),querySegment(8)}));
+    require(analysis::addMemoryPlacementConstraint(flash,target,query.getDictionary(&context),
+        "flash.query",0,1,true), "segmented Flash Q reservation failed");
+    MemoryResourceRequest keyStage{"flash.key",512,0,1,true,
+        {{{6,7},{1},3,2048},{{8,9},{1},3,2048},{{0,1},{0},3,2048}}};
+    auto keyHome=flash.allocate(keyStage);
+    require(keyHome && keyHome->banks.front()==0 && flash.lastSearch().queue_rejections>=2,
+        "Flash K occupied a Q producer queue or reserved the logical Q home");
+
     MemoryResourcePlanner ordering({28,2,8192,2});
     require(ordering.addConstraint({"occupied",{0,1},{0},3,0,32,0,1,true,false}),
         "transport test constraint rejected");

@@ -29,10 +29,10 @@ bool needsPairedWordGather(const Node &consumer,I operand) const {
 // Packed FP32 vector chains address four byte planes per word. A captured
 // operand is read before the chain issues, so it can share a producer with
 // an operand that streams during issue.
-bool packedFp32Reader(const Node &consumer,I i) const {
+bool packedFp32Reader(const Node &consumer,I i,bool includeSingleRow=false) const {
   const auto &v=consumer.inputs[i];
   const I word=s.target.memory().bytes_per_word;
-  if (v.dtype!="f32" || v.shape.size()!=2 || v.shape[0]<=1 || v.shape[1]!=word ||
+  if (v.dtype!="f32" || v.shape.size()!=2 || v.shape[0]<(includeSingleRow ? 1 : 2) || v.shape[1]!=word ||
       v.refs.empty() || !consumer.module || !acceptsPackedVectorPort(consumer,i) ||
       text(consumer.in[i],"kind")!="fp32_quad_planar" || text(consumer.in[i],"hemisphere")!="both")
     return false;
@@ -60,11 +60,13 @@ bool separatePlanarPorts(const Node &n,I i,I j) const {
 }
 
 bool sameStreamingFp32Source(const Node &node,I i) const {
-  if (!packedFp32Reader(node,i)) return false;
+  // A one-row view still occupies its producer's MEM port when it is
+  // streamed concurrently. Captured operands are excluded by the port test.
+  if (!packedFp32Reader(node,i,true)) return false;
   const auto first=node.inputs[i].refs.front();
   if (node.inputs[i].refs.producers().size()!=1) return false;
   for (I j=0;j<i;++j) {
-    if (!separatePlanarPorts(node,i,j) || !packedFp32Reader(node,j)) continue;
+    if (!separatePlanarPorts(node,i,j) || !packedFp32Reader(node,j,true)) continue;
     const auto &v=node.inputs[j];
     if (v.refs.front().node==first.node && v.refs.front().output==first.output && v.refs.producers().size()==1)
       return true;

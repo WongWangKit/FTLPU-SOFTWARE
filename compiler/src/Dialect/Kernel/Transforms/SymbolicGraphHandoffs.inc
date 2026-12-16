@@ -362,8 +362,27 @@ bool retainsMxmAccumulator(Key key) const {
   return reduction && field(reduction,"first_k")+field(cfg,"k")<field(reduction,"total_k");
 }
 
+// Projection bias consumes one [rows, word] accumulator stripe per result.
+// After the FP32 add and the explicit RNE conversion, the two BF16 planes
+// return to the input hemisphere. Resolve the column in its producer page.
+std::string projectionBiasDrain(Key key) const {
+  const auto &node=planner.nodes.at(key.first);
+  const auto &x=node.inputs.at(0), &y=node.outputs.at(key.second);
+  const I word=s.target.memory().bytes_per_word;
+  if (x.dtype!="f32" || x.shape.size()!=2 || x.shape[0]<=0 ||
+      y.dtype!="bf16" || y.shape!=V{x.shape[0],word} || key.second*word>=x.shape[1])
+    throw std::runtime_error("invalid projection bias word result");
+  const auto ref=x.refs.at(key.second*word);
+  const auto &source=planner.nodes.at(ref.node).outputs.at(ref.output);
+  if (source.dtype!="f32" || source.shape.size()!=2 || source.shape[1]<=0 ||
+      source.shape[1]%(2*word) || ref.index%word)
+    throw std::runtime_error("invalid projection bias accumulator stripe");
+  return ref.index/word%2 ? "west" : "east";
+}
 std::pair<std::string,std::string> fixedDrainLayout(Key key) const {
   const auto &producer=planner.nodes.at(key.first);
+  if (producer.projectionBias && planner.policies.get("ftlpu.vxm_rne_boundaries"))
+    return {"fp16_pair_planar",projectionBiasDrain(key)};
   if (producer.planarBf16Product)
     return {producer.outputs.at(key.second).dtype=="f32"?"fp32_quad_planar":"fp16_pair_planar","east"};
   if (retainsMxmAccumulator(key)) return {"mxm_accumulator","both"};
@@ -396,7 +415,7 @@ bool packedPointwiseDrain(const Node &n,I index) const {
 bool fixedNativeDrain(Key key) const {
   if (retainsMxmAccumulator(key)) return true;
   const auto &n=planner.nodes.at(key.first);
-  if (n.planarBf16Product) return true;
+  if (n.planarBf16Product || (n.projectionBias && planner.policies.get("ftlpu.vxm_rne_boundaries"))) return true;
   const I index=key.second;
   if (!n.module || index>=I(n.out.size()) || !n.out[index] ||
       index>=I(n.outputSlots.size()) || !n.outputSlots[index].op) return false;
@@ -458,7 +477,10 @@ bool fixedNativeDrain(Key key) const {
     if (n.function->hasAttr("ftlpu.tight_serial_schedule") && n.parallel<0 &&
         !n.function->hasAttr("ftlpu.vector_token_partition") &&
         !n.function->hasAttr("ftlpu.vector_native_partition_outputs") &&
-        (kind=="multiply" || kind=="add" || kind=="max" || kind=="exp" || kind=="reciprocal") &&
+        (kind=="multiply" || kind=="add" || kind=="max" || kind=="exp" || kind=="reciprocal" ||
+         ((kind=="negate" || kind=="subtract") && !alu.getReduce() && layout=="fp32_quad_planar" &&
+          wordPlaneCount(n.out[index])==4 && n.outputs[index].dtype=="f32" &&
+          alu.getLhs().getType()==alu.getResult().getType())) &&
         (layout=="fp32_quad_planar" || layout=="fp16_pair_planar" ||
          layout=="fp32_scalar_broadcast_planar" || layout=="fp16_scalar_broadcast_planar")) return true;
 
@@ -535,6 +557,7 @@ bool materializesRegion(const Node &n) const {
 bool needsMirroredAssembly(const Node &n) const {
   if (n.module || !n.mirroredJoin || n.inputs.size()!=1 || n.outputs.size()!=1) return false;
   const auto &v=n.inputs.front();
+  if (n.partitionQueryIngress && !v.external()) return true;
   const I lanes=s.target.memory().bytes_per_word;
   // A striped projection owns each whole channel word on one hemisphere.
   // Native activations and decomposed pointwise chains both need a copy
@@ -561,6 +584,10 @@ bool needsMirroredAssembly(const Node &n) const {
         }) && llvm::all_of(v.refs.producers(),[&](Key producer) {
           if(producer.first<0)return false;
           const auto &source=planner.nodes.at(producer.first);
+          // A narrowed paired reduction owns alternating BF16 words
+          // just like a native projection. Its MEM home is bound later.
+          if(source.pairedPageSum && source.outputs.at(producer.second).dtype=="bf16")
+            return true;
           return source.module && source.out.at(producer.second) &&
               text(source.out[producer.second],"kind")=="fp16_hemisphere_pair_planar";
         })) return true;
@@ -738,7 +765,8 @@ JoinHomes plannedJoinHomes() const {
       continue;
     }
     if (plannedMirroredMatrix(n)) {
-      homes.emplace(Key{ni,0},std::make_pair("fp16_pair_planar","both"));
+      homes.emplace(Key{ni,0},std::make_pair(n.partitionQueryIngress ?
+          "token_partition_east_first_planar":"fp16_pair_planar","both"));
       continue;
     }
     if (!materializesRegion(n)) continue;
@@ -1148,11 +1176,7 @@ std::optional<ReadPlan> serialMxmColumns(const Tensor &rhs,I k) const {
   if (k==32 && (rhs.shape==V{64,32} || rhs.shape==V{64,64}))
     return serialWordView(planner.columnWords32(rhs),32);
   if (rhs.shape!=V{2*k,32} || k<=32 || k%32) return {};
-  V indices;
-  indices.reserve(rhs.size());
-  for(I h=0;h<2;++h) for(I c=0;c<32;++c) for(I row=0;row<k;++row)
-    indices.push_back((h*k+row)*32+c);
-  auto matrix=view(rhs,indices,{64,k});
+  auto matrix=planner.pairedMatrixTranspose(rhs);
   const auto first=rhs.refs.front();
   const auto &writer=planner.nodes[first.node];
   auto columns=writer.partitionQueryIngress ?
@@ -1215,6 +1239,14 @@ int fifoReadSide(const Tensor &value) const {
       home={text(ingress,"layout"),text(ingress,"hemisphere")};
     else if (fixedNativeDrain(source)) home=fixedDrainLayout(source);
     else return -1;
+    if (home.first=="token_partition_planar" && packedResultSides.count(first.node)) {
+      if (!fc::plan::fifoWordView(value.refs,row*cols,cols,shape[0],shape[1],word,false,-1))
+        return -1;
+      const I owner=packedResultSides.at(first.node).at(first.index/shape[1]);
+      if (side>=0 && side!=owner) return -1;
+      side=owner;
+      continue;
+    }
     const bool paired=home.first=="fp16_hemisphere_pair_planar";
     if ((!paired && home.first!="fp16_pair_planar") ||
         (home.second!="both" && home.second!="east" && home.second!="west")) return -1;
@@ -2153,6 +2185,10 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
     auto reuse=plan::analyzePlanarPeerReuse(owner,s.target.memory().bytes_per_word);
     if (!reuse.savesTransfers()) continue;
     if (tightFitMemory) {peerFallbacks[key]="tight_fit_single_side";continue;}
+    // A shared normalization word lives on both sides. Resolve its layout here so the
+    // single-side normalization default below cannot overwrite that decision.
+    if (tokenWordWriter(writer) && owner.getLayout()=="existing_lowering")
+      owner->setAttr("layout",b.getStringAttr("fp16_pair_planar"));
     owner->setAttr("hemisphere",b.getStringAttr("both"));
     auto ports=b.getDictionaryAttr({
         b.getNamedAttr("from",b.getStringAttr("writer_side")),
@@ -2355,7 +2391,9 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
       throw std::runtime_error("invalid saved RoPE drain word at "+buffer.getProducer().str());
     const bool normWord=unpinned && tokenWordWriter(planner.nodes[key.first]);
     auto word=buffer->getAttrOfType<mlir::IntegerAttr>("normalization_source_word");
-    if (bool(word)!=normWord || (word && word.getInt()!=key.second))
+    // The source-word side rule is exclusive to a one-sided drain. For a
+    // mirrored word the validated copy edge supplies the placement contract.
+    if (bool(word)!=(normWord && !peer) || (word && word.getInt()!=key.second))
       throw std::runtime_error("invalid saved RMSNorm drain word at "+buffer.getProducer().str());
     const bool writer=unpinned && fixedNativeDrain(key);
     if (buffer->hasAttr("writer_constrained")!=writer)
@@ -2378,6 +2416,7 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
         pinned ? **required : materialized ? llvm::StringRef(join->second.first) :
         ingress ? ingress.getAs<mlir::StringAttr>("layout").getValue() : rotary || normWord ? llvm::StringRef("fp16_pair_planar") : writer ? llvm::StringRef(writerHome.first) : llvm::StringRef("existing_lowering");
     const auto side=materialized ? join->second.second : ingress ? text(ingress,"hemisphere") :
+                            normWord && peer ? "both" :
                             rotary || normWord ? "opposite_source_word" : writer ? writerHome.second :
                             (localNorm || pinned || paired || peer || (affine && buffer.getBuffer().getType().getElementType().isF32()) ? "both" : "allocator_selected");
     if (layout!=expected || buffer.getHemisphere()!=side)
@@ -2562,7 +2601,8 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
       constrainedHomes[key]={buffer.getLayout().str(),buffer.getHemisphere().str()};
       if (!buffer->hasAttr("writer_constrained")) continue;
       auto &node=planner.nodes[key.first];
-      if (node.planarBf16Product) continue; // Physical MXM drains are bound by planWideBf16Product.
+      // Graph-native units allocate their drains during physical planning.
+      if (node.planarBf16Product || node.projectionBias) continue;
       auto &drain=node.out[key.second];
       drain=s.change(drain,J{{"kind",buffer.getLayout().str()},{"hemisphere",buffer.getHemisphere().str()}});
       node.outputSlots[key.second].set(drain);

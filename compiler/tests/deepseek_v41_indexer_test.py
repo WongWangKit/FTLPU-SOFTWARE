@@ -1,9 +1,11 @@
 """Indexer scoring and position TopK through C++ lowering and actual raw macros."""
 import argparse
+import csv
 import hashlib
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import re
 import sys
 import numpy as np
@@ -29,6 +31,59 @@ def recorded_index_layer(run,summary):
     return provenance['layer']
 
 
+def task_execution(out, record, exporter, env):
+    """Export the linked image of each invocation, using only observed counters."""
+    completed = re.findall(r'^completed task (\d+) (.*)$', (out/'execution.log').read_text(),
+                           flags=re.MULTILINE)
+    if [int(i) for i, _ in completed] != list(range(len(record['tasks']))) or not completed:
+        raise ValueError('Completed device tasks do not match the package manifest')
+    intervals = {}
+    with (out/'runtime.pipeline.csv').open(encoding='utf-8-sig', newline='') as src:
+        for row in csv.DictReader(src):
+            if row['resource'] != 'Session.Invocation':
+                continue
+            index = int(re.search(r'\bindex=(\d+)', row['detail'])[1])
+            if index in intervals or int(row['inner_count'])*int(row['outer_count']) != 1:
+                raise ValueError('Expected one runtime interval per invocation')
+            intervals[index] = [int(row['start']), int(row['end'])]
+    invocations = [intervals[i] for i in range(len(completed))]
+    assert len(invocations) == len(intervals) and all(a < b for a,b in invocations)
+    assert all(left[1] <= right[0] for left,right in zip(invocations,invocations[1:]))
+    record['task_runtime'] = []
+    for i, (_, line) in enumerate(completed):
+        counters = dict(re.findall(r'(\w+)=(\d+)', line))
+        assert counters['host_operations'] == counters['device_copies'] == '0'
+        assert i == len(completed)-1 or counters['host_downloads'] == '0'
+        task = out / f'task{i}'
+        image = task/'actual.runtime.ftlpu'
+        run([exporter, image, task/'runtime_icu_programs', '--pre-execution-dir',
+             task/'actual.pre_execution', '--compute-imem-segments'], task/'export.log', env)
+        record['task_runtime'].append(dict(task=i, invocation=invocations[i], cumulative=counters,
+            image=str(image.relative_to(out)), sha256=hashlib.sha256(image.read_bytes()).hexdigest()))
+    timing = trace_times(out/'runtime.pipeline.csv')
+    duration = sum(stop-start for start,stop in invocations)
+    timing.update(invocations=invocations, invocation_cycles=duration,
+                  between_tasks=invocations[-1][1]-invocations[0][0]-duration)
+    tools = Path(__file__).resolve().parents[2]/'tools'
+    measures = run_path(str(tools/'lpu32_trace_utilization.py'))
+    target = json.loads((out/'target_config.json').read_text())
+    units = target['throughput']['mxms_per_hemisphere']
+    slots = target['vxm']['alus']
+    if 'logical_macs_by_op' in record:
+        lanes = target['topology']['tiles_per_slice'] * target['topology']['lanes_per_tile']
+        usage = measures['measure_model_compute'](out, invocations[-1][1], units, lanes*lanes,
+                                                  record['logical_macs_by_op'], vxm_slots=slots)
+        for window in (usage['input_to_output_ready'],usage['compute_window']):
+            window['effective_mac'] = usage['logical_macs'] / (usage['mxm_count']*lanes*lanes*window['cycles'])
+    else:
+        usage = measures['measure_trace'](out, invocations[-1][1], mxms_per_hemisphere=units, vxm_slots=slots)
+        usage.update(mxm_count=2*units, vxm_control_slots=slots)
+    assert duration == usage['compute_window']['invocation_cycles']
+    timing['idle_page_wait_cycles'] = usage['compute_window']['idle_page_wait_cycles']
+    record.update(runtime=counters, timing=timing, utilization=usage)
+    (out/'fu_utilization.json').write_text(json.dumps(usage, indent=2)+'\n')
+
+
 def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,column_outputs=()):
     out=model.folder;diagnostic=[];column_exports={}
     (out/'fu_utilization.json').unlink(missing_ok=True)
@@ -36,20 +91,32 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,col
     for n in outputs:
         value=n;shape=gold[n].shape
         if len(shape)>2:value=model.op(n+'_flat','reshape',[value],(shape[0],int(np.prod(shape[1:]))),dtype=dtypes[n])
-        # A ragged token count is exported in its semantic row order. Do not
-        # request an additional short-lane transpose solely for diagnostics.
-        column_exports[n]=(export_columns or n in column_outputs) and shape[0]%32==0
+        # Native position TopK carries queries in lanes. Read those columns
+        # directly, including short groups, without a packed SXM transpose.
+        # Keep the original diagnostic order for other ragged outputs.
+        topk_columns=(getattr(a,'resident_vxm',False) and getattr(a,'stage',None)=='topk'
+                      and n=='indices' and shape[0]>1)
+        column_exports[n]=topk_columns or ((export_columns or n in column_outputs) and shape[0]%32==0)
         diagnostic.append(model.op(n+'_columns','transpose',[value],(int(np.prod(shape[1:])),shape[0]),
             'permutation=array<i64:1,0>',dtype=dtypes[n],generic=True) if column_exports[n] else value)
-    model.write(diagnostic)
-    kernel=out/'kernel.mlir';kernel.write_text(kernel.read_text().replace('module attributes {','module attributes {ftlpu.native_output_pieces=true,',1))
+    device_tasks = getattr(a,'device_tasks',False)
+    if device_tasks and (getattr(a,'schedule_backend_dir',None) or getattr(a,'plan_compiler_dir',None)):
+        raise ValueError('--device-tasks requires a single compiler and runtime build')
+    kernel=out/'kernel.mlir'
+    if device_tasks or getattr(a,'resident_vxm',False):
+        model.write(diagnostic,vxm_output_each=True,vxm_rne_boundaries=True,native_output_pieces=True)
+    else:
+        model.write(diagnostic)
+        kernel.write_text(kernel.read_text().replace('module attributes {','module attributes {ftlpu.native_output_pieces=true,',1))
     cfg=a.target_config.read_bytes();(out/'target_config.json').write_bytes(cfg)
     record=dict(status='preparing',scope=scope,revision=REVISION,raw_macro=True,outputs=outputs,
         command=[sys.executable,*sys.argv],external_memory=json.loads(cfg)['external_memory'])
     if extra:record.update(extra)
     for n in outputs:np.save(out/(n+'.expected.npy'),gold[n])
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    # The compiled target selects MEM or FIFO. Both "wide" and "fifo"
+    # override that selection, even for an ordinary MEM-buffered build.
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     # Optional two-stage replay keeps the Schedule emitted by the compiler
     # under test and uses one matched Command encoder / CModel / ICU exporter.
     backend=getattr(a,'schedule_backend_dir',None)
@@ -71,6 +138,10 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,col
             record['plan_replay']=dict(compiler=str(planner),compiler_sha256=sha(planner),plan_sha256=sha(plan_ir))
             paging.extend(['--input-plan',plan_ir])
         frontend=out/('frontend.ftlpu' if backend else 'program.ftlpu')
+        if device_tasks:
+            record['device_tasks']=True
+            frontend=out/'manifest.json'
+            paging.extend(['--emit-device-tasks','--device-task-inputs',out/'inputs.txt'])
         run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',out/'target_config.json',*paging,
              '--icu-compression','raw-macro','--output',frontend],out/'compile.log',env)
         if plan_build:
@@ -88,22 +159,40 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,col
         plan=json.loads(plan_text)
         record['structure']=dict(nodes=len(plan['nodes']),native_output_archive_copies=plan['native_output_archive_copies'],
             linker_transport_vectors=sum(t['vectors'] for t in plan['linker_mem_transports']))
-        record['signatures']={n:sha(p) for n,p in dict(compiler=exe('compiler','ftlpu-compile'),runner=exe('runtime','compiled_stage_file_runner'),
-            target=out/'target_config.json',kernel=kernel,program=out/'program.ftlpu').items()}
+        runner=exe('runtime','resident_stage_pair_runner' if device_tasks else 'compiled_stage_file_runner')
+        program=out/('model.ftlpum' if device_tasks else 'program.ftlpu')
+        if device_tasks:
+            record['tasks']=json.loads(frontend.read_text())
+        record['signatures']={n:sha(p) for n,p in dict(compiler=exe('compiler','ftlpu-compile'),runner=runner,
+            target=out/'target_config.json',kernel=kernel,program=program).items()}
         record['status']='executing';(out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')
-        run([exe('runtime','compiled_stage_file_runner'),out/'program.ftlpu',out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log',env)
-        run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs',
-             '--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
+        if device_tasks:
+            run([runner,'--package',program,out/'inputs.txt',out],out/'execution.log',env)
+            task_execution(out,record,exe('runtime','ftlpu_icu_program_export'),env)
+        else:
+            run([runner,program,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log',env)
+            run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs',
+                 '--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
+            execution=(out/'execution.log').read_text()
+            stats=dict(re.findall(r'(\w+)=(\d+)',execution.splitlines()[-1]))
+            assert stats['host_operations']=='0'
+            if getattr(a,'resident_vxm',False):
+                expected=json.loads(cfg).get('sxm',{}).get('transpose_architecture','mem-buffered')
+                if expected=='wide':
+                    expected='fifo'
+                assert 'sxm_architecture='+expected in execution.split(), 'SXM build and requested hardware differ'
+                assert b'NVX1' in program.read_bytes(), 'missing native VXM image'
+                record['sxm_architecture']=expected
+            record.update(runtime=stats,timing=trace_times(out/'runtime.pipeline.csv'))
+        if 'weight_page_runtime_wait_cycles' in record['runtime']:
+            record['timing']['weight_page_runtime_wait_cycles']=int(record['runtime']['weight_page_runtime_wait_cycles'])
         actual={}
         for i,n in enumerate(outputs):
-            shape=gold[n].shape;path=out/f'actual.{i}.bin'
+            shape=gold[n].shape;path=out/(f'output{i}.bin' if device_tasks else f'actual.{i}.bin')
             stored=(int(np.prod(shape[1:])),shape[0]) if column_exports[n] else (shape[0],int(np.prod(shape[1:])))
             flat=read_bf16(path,stored) if dtypes[n]=='bf16' else np.fromfile(path,'<f4').reshape(stored)
             actual[n]=(flat.T if column_exports[n] else flat).reshape(shape);np.save(out/('actual.'+n+'.npy'),actual[n])
-        stats=dict(re.findall(r'(\w+)=(\d+)',(out/'execution.log').read_text().splitlines()[-1]))
-        assert stats['host_operations']=='0'
-        record.update(runtime=stats,timing=trace_times(out/'runtime.pipeline.csv'),metrics={n:metric(actual[n],gold[n]) for n in outputs})
-        record['timing']['weight_page_runtime_wait_cycles']=int(stats.get('weight_page_runtime_wait_cycles',0))
+        record.update(metrics={n:metric(actual[n],gold[n]) for n in outputs})
         record['status']='executed_pending_checks'
         return record,actual
     except Exception as e:
@@ -179,6 +268,8 @@ def topk_op(model,name,source,t,c,k,position,ratio=2,offset=0):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--device-tasks',action='store_true',help='Execute a native resident task package')
+    p.add_argument('--resident-vxm',action='store_true',help='Lower vector operations to native VXM frames')
     for name in ('build-dir','target-config','output-dir'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--stage',choices=('full','scores','topk'),default='full')
     p.add_argument('--weights',type=Path);p.add_argument('--compressor',type=Path)
@@ -189,6 +280,8 @@ def main():
     p.add_argument('--topk',type=int,default=8);p.add_argument('--position',type=int,default=0)
     p.add_argument('--topk-cutoff-ties',action='store_true',
                    help='Test the first overflow with tied minima and mixed causal visibility')
+    p.add_argument('--topk-normal-ties',action='store_true',
+                   help='Separate control with the same ties and normal FP32 minima, not subnormals')
     p.add_argument('--topk-ratio',choices=(1,2),type=int,default=2,
         help='Token-to-global-position ratio of the standalone TopK input')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -200,20 +293,23 @@ def main():
             t,c=a.tokens,a.candidates;scores=rng.normal(size=(t,c)).astype('f4')
             scores[:,::5]=0
             if c>4:scores[:,1]=np.nextafter(np.float32(0),np.float32(1));scores[:,2]=-scores[:,1]
-            if a.topk_cutoff_ties:
+            if a.topk_normal_ties and a.topk_cutoff_ties:
+                p.error('Choose only one tied-minimum fixture')
+            if a.topk_cutoff_ties or a.topk_normal_ties:
                 assert c==a.topk+1 and t>=4 and c>=4
                 scores.fill(0.)
-                tiny=np.nextafter(np.float32(0),np.float32(1))
+                gap=np.float32(1) if a.topk_normal_ties else np.nextafter(np.float32(0),np.float32(1))
                 for row in range(t):
                     tied={0:(0,c-1),1:(0,1),2:(c//2,c//2+1),3:(c-1,c-1)}[row%4]
-                    scores[row,list(tied)]=-tiny
+                    scores[row,list(tied)]=-gap
             model.input('scores',scores,'f32');topk_op(model,'indices','scores',t,c,a.topk,a.position,a.topk_ratio,offset=128)
             gold={'indices':topk_reference(scores,a.topk,a.position,a.topk_ratio,128)}
             record,actual=execute(a,model,['indices'],gold,{'indices':'f32'},'finite-score causal position TopK kernel',
                 dict(tokens=t,candidates=c,k=a.topk,position=a.position,compress_ratio=a.topk_ratio,score_dependent_selection=c>a.topk))
             record['selection']=check_topk(actual['indices'],scores,a.topk,a.position,a.topk_ratio,128)
-            if a.topk_cutoff_ties:
+            if a.topk_cutoff_ties or a.topk_normal_ties:
                 np.testing.assert_array_equal(actual['indices'],gold['indices'])
+                record['cutoff_tie_fixture']='normal' if a.topk_normal_ties else 'subnormal'
                 record['cutoff_ties_match_position_order']=True
         elif a.stage=='scores':
             t,c=a.tokens,a.candidates

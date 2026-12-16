@@ -1,29 +1,3 @@
-void emitResidentDomain(mlir::IRRewriter& r, mlir::Location loc,
-    const VxmCommand& command, int64_t columns, int64_t frame, int64_t cycle=0)
-{
-    validate_vxm_command(command);
-    const auto &resident=command.resident;
-    const auto &cfg=resident.config;
-    mlir::OperationState state(loc,NativeVxmFramesOp::getOperationName());
-    auto field=[&](llvm::StringRef name,int64_t n){state.addAttribute(name,r.getI64IntegerAttr(n));};
-    field("cycle",cycle); field("frames",columns); field("frame_interval",frame);
-    field("resident_count",resident.count); field("resident_interval",resident.interval);
-    state.addAttribute(resident.accumulate?"accumulate":"output_each",r.getUnitAttr());
-    field("global_word",cfg.global.encode());
-    llvm::SmallVector<int32_t> words,immediates;
-    unsigned mask=0,active=0;
-    for(unsigned q=0;q<8;++q) {
-        words.push_back(cfg.words[q]);
-        immediates.push_back(command.immediate[q].value_or(0));
-        if(command.immediate[q]) mask|=1u<<q;
-        if(cfg.active[q]) active|=1u<<q;
-    }
-    field("active_mask",active); field("immediate_mask",mask);
-    state.addAttribute("immediate_bits",r.getDenseI32ArrayAttr(immediates));
-    state.addAttribute("local_words",r.getDenseI32ArrayAttr(words));
-    r.create(state);
-}
-
 // One mirrored planar word per iteration. Resident control is shared by
 // both chains. Only the last iteration retires the configuration.
 mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
@@ -91,6 +65,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         if (kind=="add") head=1;
         else if (kind=="subtract" || kind=="sub") head=2;
         else if (kind=="multiply") head=3;
+        else if (kind=="negate" && !binary) head=static_cast<unsigned>(rtl::VxmOperation::Negate);
         else if (kind=="max") head=5;
         else if (kind!="cast" && kind!="exp" && kind!="reciprocal" && kind!="rsqrt")
             return op.emitError("unsupported resident VXM operation: ")<<kind;
@@ -106,15 +81,9 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     resident.output_each=!reduce;
     resident.count=rows;
     resident.interval=1; // execute_ready is asserted after the last pending stage accepts
-    // The local ports capture both hemispheres together. The command can
-    // reissue after tail acceptance, including while an SFU is draining.
-    const int64_t input=target.streams().system_register_columns+target.throughput().tile_rows+2;
-    const int64_t latency=2*length+(fullL||fullR)+(head==3)+7*(reciprocal||exponential);
-    // Both halves share a function/lane LUT port. Offset the second SFU
-    // request by one tick and include that tick in the command handshake.
     const bool sharedLut=reciprocal || exponential;
-    const int64_t ii=sharedLut?std::max<int64_t>(9,latency-7+2):latency+1;
-    const int64_t frame=input+(rows-1)*ii+latency+target.throughput().tile_rows+3;
+    const auto [input,latency,ii,frame]=residentVectorTiming(
+        target,rows,length,fullL||fullR,head==3,sharedLut);
     auto owner=op->getParentOfType<mlir::func::FuncOp>()->getAttrOfType<mlir::IntegerAttr>("ftlpu.paired_column_reader");
     if(owner && (columns!=2 || coefficient || !out.both || owner.getInt()<0 || owner.getInt()>1))
         return op.emitError("paired VXM columns require two independent planar words");

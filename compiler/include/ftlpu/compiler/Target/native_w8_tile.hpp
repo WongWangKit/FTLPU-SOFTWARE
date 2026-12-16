@@ -47,7 +47,7 @@ inline void append_native_ws_tile(MxmProgram& program, const NativeW8Tile& tile)
         throw std::invalid_argument("unsupported native WS tile format");
     if (!tile.load_cycle || (!raw && (!tile.parameter_cycle || tile.parameter_cycle >= tile.load_cycle)) || !tile.tokens ||
         std::uint64_t(tile.load_cycle) + columns > tile.compute_cycle ||
-        (raw && std::uint64_t(tile.load_cycle) + columns + rtl::Config::dequant_stages - 1 > tile.compute_cycle) ||
+        (raw && std::uint64_t(tile.load_cycle) + columns + rtl::Config::raw_bf16_stages - 1 > tile.compute_cycle) ||
         std::uint64_t(tile.compute_cycle) + backend_offset + tile.tokens - 1 > UINT32_MAX ||
         (uses_accumulator && std::uint64_t(tile.accumulator_row) + tile.tokens > config.accumulator_depth))
         throw std::invalid_argument("native WS tile exceeds issue window or accumulator rows");

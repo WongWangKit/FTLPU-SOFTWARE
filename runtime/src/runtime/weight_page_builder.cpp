@@ -210,7 +210,7 @@ BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width
 {
     const bool quantized = is_nmx2_int8(binding.layout);
     const unsigned bytes = quantized ? 1 : 2;
-    if (!is_nmx2_weight(binding.layout) || width != 32 || binding.shape.size() != 2 ||
+    if (!is_nmx2_weight(binding.layout) || width != hw::kMxmColumns || binding.shape.size() != 2 ||
         binding.element_type != (quantized ? BindingElementType::I8 : BindingElementType::BF16) ||
         binding.slices.size() != bytes ||
         binding.address_stride != 1 || binding.base_row < 0)
@@ -220,10 +220,10 @@ BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width
     const auto k = binding.shape[nk ? 1 : 0];
     const auto n = binding.shape[nk ? 0 : 1];
     const auto limit = binding.paged_weight ? width * hw::kSramDepthRows : hw::kSramDepthRows;
-    if (!k || !n || k % width || k > limit || n > limit ||
+    if (!k || !n || (quantized && k % width) || k > limit || n > limit ||
         binding.byte_size != k * n * bytes || binding.base_row >= hw::kSramDepthRows)
         throw std::invalid_argument("invalid NMX2 weight dimensions");
-    auto rows = ((n + width - 1) / width) * k;
+    auto rows = ((n + width - 1) / width) * ((k + width - 1) / width) * width;
     auto physical = binding;
     if (binding.paged_weight) {
         const auto placement = resolve_weight_page_placement(binding, page);
@@ -252,7 +252,7 @@ BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width
 std::vector<std::uint8_t> convert_nmx2_weights(const BinaryBinding& binding,
     std::span<const std::uint8_t> data, bool inverse, std::uint32_t page)
 {
-    constexpr std::size_t tile = 32;
+    constexpr std::size_t tile = hw::kMxmColumns;
     const auto physical = nmx2_weight_planes(binding, tile, page);
     const auto bytes = physical.slices.size();
     if (data.size() != (inverse ? physical.byte_size : binding.byte_size))
@@ -266,12 +266,14 @@ std::vector<std::uint8_t> convert_nmx2_weights(const BinaryBinding& binding,
     // Unused columns in the final N panel must be zero on every upload.
     // Walk only the requested physical rows, even if the page cuts K.
     const auto first = std::size_t(page) * binding.page_rows;
+    const auto padded_k = (k + tile - 1) / tile * tile;
     for (std::size_t row = 0; row < physical.instruction_count; ++row) {
         const auto global = first + row;
-        const auto col = (global / k) * tile + tile - 1 - global % tile;
+        const auto col = (global / padded_k) * tile + tile - 1 - global % tile;
         if (col >= n) continue;
         for (std::size_t i = 0; i < tile; ++i) {
-            const auto lane = (global % k / tile) * tile + i;
+            const auto lane = (global % padded_k / tile) * tile + i;
+            if (lane >= k) break;
             const auto packed = (row * tile + i) * bytes;
             const auto logical = (nk ? col * k + lane : lane * n + col) * bytes;
             std::copy_n(data.data() + (inverse ? packed : logical), bytes,
@@ -667,6 +669,8 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
         const std::size_t tokenRows = hardware.mxm_rows;
         const std::size_t lanesPerTile = hardware.lanes_per_tile;
         const std::size_t tokenWaves = hardware.tile_rows;
+        if (!lanesPerTile || !tokenRows || lanesPerTile > binding.slices.size() / 2)
+            throw std::invalid_argument("MXM distributed16 requires two slices per token lane");
         if (binding.shape.size() != 2 || rows == 0 || blockColumns == 0
             || tokenRows != lanesPerTile * tokenWaves
             || columns % blockColumns)
@@ -1363,6 +1367,8 @@ std::vector<std::uint8_t> unpack_binding_image(
         const std::size_t tokenRows = hardware.mxm_rows;
         const std::size_t lanesPerTile = hardware.lanes_per_tile;
         const std::size_t tokenWaves = hardware.tile_rows;
+        if (!lanesPerTile || !tokenRows || lanesPerTile > binding.slices.size() / 2)
+            throw std::invalid_argument("MXM distributed16 requires two slices per token lane");
         if (rows == 0 || blockColumns == 0
             || tokenRows != lanesPerTile * tokenWaves
             || columns % blockColumns)

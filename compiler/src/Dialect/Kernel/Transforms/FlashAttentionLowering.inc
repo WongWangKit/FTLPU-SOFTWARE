@@ -107,7 +107,32 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
   // MXM operand views turn one external Q/KV tensor into many pre-transposed
   // fixture bindings, which cannot be filled by runtime-selected DDR rows.
   // All slicing/transposes below are then ordinary compiler-owned transports.
-  if(q.external() || k.external() || v.external()) {
+  // A resident query can use the same per-request MXM row ownership as
+  // external Q. Prove lane adjacency before choosing a word-only gather.
+  // Keep the query alive once per pair across all heads and KV stripes.
+  const auto residentPair=[&]() {
+    if(q.external() || q.refs.empty() || q.dtype!="bf16" || q.shape.size()!=4 ||
+       q.shape[1]!=1 || q.shape[0]%2 || q.shape[2]%32 || q.shape[3]%32 ||
+       q.shape[3]<=32 || k.shape[2]!=1 || !policies.get("ftlpu.vxm_rne_boundaries") ||
+       target.memory().bytes_per_word!=32 || target.throughput().mxm_rows!=32 ||
+       target.throughput().mxm_weight_buffers<2 || !target.supports_mxm_weight_activation_overlap() ||
+       q.shape[2]*(q.shape[3]/32)>target.memory().sram_depth_rows ||
+       nativeFlashTileEligible(q,k,v,position)) return false;
+    bool striped=false;
+    for(I i=0;i<q.size();i+=32) {
+      const auto ref=q.refs[i];
+      if(ref.node<0 || !fc::plan::isAlignedChannelWord(q.refs,i,32)) return false;
+      const auto &src=nodes[ref.node];
+      if(src.partitionQueryIngress || src.outputs[ref.output].shape.size()!=2 ||
+         src.outputs[ref.output].shape[1]%32) return false;
+      if(src.gatheredFifo && src.mirroredJoin)continue;
+      if(!src.module || ref.output>=I(src.out.size()) || !src.out[ref.output] ||
+         text(src.out[ref.output],"kind")!="fp16_hemisphere_pair_planar")return false;
+      striped=true;
+    }
+    return striped;
+  }();
+  if(q.external() || k.external() || v.external() || residentPair) {
     const auto retain=[&](Tensor x,const std::string& role) {
       if(!x.external())return x;
       const auto shape=x.shape;
@@ -119,7 +144,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     // Each decode request owns one contiguous head matrix. Store a
     // request pair in its consuming hemisphere order at C2C ingress.
     // This is a contiguous subrange of the original Q argument.
-    if(q.external() && q.sourceContiguous && q.dtype=="bf16" && tile==32 &&
+    if((residentPair || (q.external() && q.sourceContiguous)) && q.dtype=="bf16" && tile==32 &&
        q.shape[0]%2==0 && q.shape[1]==1 && k.shape[2]==1 && q.shape[2]%tile==0 &&
        q.shape[3]>tile && q.shape[3]%tile==0 &&
        q.shape[2]*(q.shape[3]/tile)<=target.memory().sram_depth_rows &&

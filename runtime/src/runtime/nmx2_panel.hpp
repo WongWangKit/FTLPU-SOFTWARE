@@ -4,7 +4,7 @@
 
 namespace ftlpu::software::runtime::nmx2 {
 
-constexpr unsigned tile = 32;
+constexpr unsigned tile = hw::kMxmColumns;
 constexpr unsigned distance = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
 constexpr unsigned result_latency = 7;
 

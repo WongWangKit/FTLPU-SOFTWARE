@@ -150,12 +150,8 @@ bool planMxmWeightColumns(I ni,I operand) {
     if(other!=operand && overlap(home,node.in[other]))return false;
   for(auto p:node.out)if(overlap(home,p))return false;
   for(auto p:node.workspaces)if(overlap(home,p))return false;
-  V indices;
-  indices.reserve(rhs.size());
-  for(I side=0;side<2;++side)for(I column=0;column<32;++column)for(I i=0;i<k;++i)
-    indices.push_back((side*k+i)*32+column);
   std::string reason;
-  auto matrix=k==32?planner.columnWords32(rhs):view(rhs,indices,{64,k});
+  auto matrix=k==32?planner.columnWords32(rhs):planner.pairedMatrixTranspose(rhs);
   std::optional<fc::analysis::PlanarReadPlan> columns;
   if(partitioned) {
     const auto &producer=planner.nodes[first.node].outputs[first.output];
@@ -391,6 +387,17 @@ bool planDirectPlanarJoin(I ni,const std::vector<mlir::DictionaryAttr>& otherQue
 // subsequently use the ordinary checked affine-view path.
 void allocateMatmulJoin(I ni,const std::vector<mlir::DictionaryAttr> &required) {
   const auto &node=planner.nodes[ni];
+  if (auto layout=joinedRegions.find({ni,0});layout!=joinedRegions.end() &&
+      layout->second.first=="token_partition_east_first_planar") {
+    const auto &value=node.outputs.front();
+    const I word=s.target.memory().bytes_per_word;
+    if(!node.partitionQueryIngress || value.dtype!="bf16" || value.shape.size()!=2 ||
+       value.shape[0]%2 || value.shape[1]%word)
+      throw GraphSramAllocationFailure("invalid partitioned matrix join at "+node.name);
+    auto prototype=s.placement(layout->second.first,range(2),"both",0,0,value.size()/(2*word));
+    allocate({ni,0},value,"both",1,prototype,required);
+    return;
+  }
   auto preferred=required;
   const auto peers=independentPortPeers.find(ni);
   if(node.matmulLhsJoin && peers!=independentPortPeers.end()) {

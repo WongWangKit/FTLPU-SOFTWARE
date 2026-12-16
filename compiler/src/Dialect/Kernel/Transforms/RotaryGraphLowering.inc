@@ -191,7 +191,14 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
       sine=join(std::move(sines),prefix+".sin",true);
       if (cacheable) multiAxisRopeTables.emplace(tableKey,std::make_pair(cosine,sine));
     }
+    const auto boundaryRne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
     auto op=[&](const char *label,const Tensor &a,const Tensor &b,const char *kind) {
+      // Native binary spills keep the high FP32 half. For explicit RNE,
+      // convert at each existing BF16 boundary, including both products.
+      if (boundaryRne && boundaryRne.getValue()) {
+        auto full=planarAlu(prefix+label+".fp32",a,b,kind);
+        return planarImmediate(prefix+label,full,"multiply",1.f,"bf16");
+      }
       return planarAlu(prefix+label,a,b,kind,false,0.f,"bf16");
     };
     // The two halves have the same ALU program after folding the sign
@@ -352,6 +359,27 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     // One position for all rows: x[d] cos + x[d xor 1] signed_sin.
     // Consecutive lane pairs become complete MEM words after the transpose.
     // A view exchanges adjacent words, without an ALU lane shuffle.
+    // For equal positions the row and head axes commute with RoPE.
+    // On partitioned drains put 32 consecutive heads of one request in
+    // each capture, keeping the entire FIFO frame on its producer side.
+    // The involution below only reindexes SSA references, including the
+    // unrotated channels. No tensor transpose is emitted for this view.
+    const bool localHeads=heads%32==0 && !resident.refs.empty() &&
+        llvm::all_of(resident.refs.producers(),[&](Key key) {
+          if (key.first<0 || !nodes[key.first].module) return false;
+          const auto attr=nodes[key.first].function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed_update");
+          return attr && attr.getValue();
+        });
+    auto swapRows=[&](const Tensor &v) {
+      V order;
+      order.reserve(v.size());
+      for (I t=0;t<tokens;++t) for (I h=0;h<heads;++h) {
+        const I src=((t/32*32+h%32)*heads+h/32*32+t%32)*width;
+        for (I c=0;c<width;++c)order.push_back(src+c);
+      }
+      return view(v,order,input.shape);
+    };
+    if (localHeads)resident=swapRows(resident);
     std::vector<Tensor> batches;
     resident.shape={tokens,heads*width};
     for(I t=0;t<tokens;t+=32) {
@@ -398,6 +426,7 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     }
     auto result=concat(batches);
     result.shape=input.shape;
+    if (localHeads)return swapRows(result);
     return result;
   }
   if(native) {

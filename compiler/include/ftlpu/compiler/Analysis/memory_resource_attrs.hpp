@@ -24,7 +24,12 @@ inline bool addMemoryPlacementConstraint(MemoryResourcePlanner& planner,
     llvm::StringRef name, int64_t begin, int64_t end, bool queueOnly=false)
 {
     if (!p) return false;
-    if (auto segments=p.getAs<mlir::ArrayAttr>("mxm_rhs_segments")) {
+    // A segmented operand's top-level row count is logical. Only the
+    // individual producers consume rows and occupy physical queues.
+    for (const auto key : {"mxm_rhs_segments","flash_source_segments","projection_source_segments"}) {
+        auto segments=p.getAs<mlir::ArrayAttr>(key);
+        if (!segments) continue;
+        if (segments.empty()) return false;
         for (auto item:segments)
             if (!addMemoryPlacementConstraint(planner,target,
                     llvm::dyn_cast<mlir::DictionaryAttr>(item),name,begin,end,queueOnly))

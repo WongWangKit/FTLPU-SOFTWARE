@@ -92,7 +92,7 @@ def previous(a,stage,name,prefill_name,width,owner):
         folder=seed_folder(a,owner)/stage
         prior=array(folder,prefill_name).reshape(-1,width)
         return np.repeat(prior[:,None,:],32,axis=1)
-    folder=results/f'deepseek_v41_flash_layer{owner}_pre_moe_decode_b32'/f'step{a.step-1}'/stage
+    folder=step_dir(a,owner).parent/f'step{a.step-1}'/stage
     return array(folder,name).reshape(-1,32,width)
 
 
@@ -324,7 +324,8 @@ def index_stage(a,root,owner_root,owner,pos,cfg,opt):
 
 
 def step_dir(a,layer):
-    return a.results.resolve()/f'deepseek_v41_flash_layer{layer}_pre_moe_decode_b32'/f'step{a.step}'
+    base = getattr(a, 'run_root', None) or a.results
+    return base.resolve()/f'deepseek_v41_flash_layer{layer}_pre_moe_decode_b32'/f'step{a.step}'
 
 
 def previous_window(a,package):
@@ -553,6 +554,7 @@ def accept_batch(a,root,package,pos,config):
         indexer_fp4_comparison=published['fp4_comparison'],device_indices_match_requests=32,
         command=['python','compiler/tests/deepseek_v41_decoder_batch_test.py','--layer',str(a.layer),
                  '--step',str(a.step),'--build-dir',str(a.build_dir.resolve()),'--results',str(a.results.resolve())]+
+                (['--run-root',str(a.run_root.resolve())] if getattr(a,'run_root',None) else [])+
                 (['--hash-runtime',str(a.hash_runtime.resolve())] if with_engram else []),
         compress_ratio=ratio,valid_global_rows=length,
         limits=dict(relative_l2=.01,cosine=.9999),precision='BF16 activations and cache, official FP8 projection weights, FP32 accumulation',

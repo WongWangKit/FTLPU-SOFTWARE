@@ -9,9 +9,6 @@ import hashlib
 import json
 from pathlib import Path
 import numpy as np
-from sympy import nextprime
-from tokenizers import Tokenizer
-from import_deepseek_v41_layer0_qkv import MODEL, REVISION, fetch, pinned_config, write_atomic
 
 
 def hash_reference(ids, token_map, pad_id, multipliers, primes, mask=None):
@@ -34,6 +31,11 @@ def hash_reference(ids, token_map, pad_id, multipliers, primes, mask=None):
 
 
 def main():
+    # Replaying a prepared lookup only needs hash_reference and NumPy.
+    from sympy import nextprime
+    from tokenizers import Tokenizer
+    from import_deepseek_v41_layer0_qkv import MODEL, REVISION, fetch, pinned_config, write_atomic
+
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--reference-dir',type=Path,required=True)
     p.add_argument('--output-dir',type=Path,required=True)
