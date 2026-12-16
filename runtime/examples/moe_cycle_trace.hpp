@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/runtime_execution_trace.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 #include <fstream>
 #include <iomanip>
@@ -30,7 +31,8 @@ public:
       system.chip().mxm_unit(i).control().enable_cycle_trace();
 #endif
   }
-  void sample(ftlpu::C2cDmaSystem &system) {
+  void sample(ftlpu::C2cDmaSystem &system,
+              const std::vector<ftlpu::software::runtime::RuntimeExecutionTrace::NativeIssue> &issues) {
     using namespace ftlpu;
     namespace rt = ftlpu::software::runtime;
     cycle_ = system.cycle() - 1;
@@ -228,16 +230,21 @@ public:
     }
     dma(system.program_loader().dma_trace_source(), "DMA.ProgramLoader", 2);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-    // Sample actual native FU beats. The legacy per-ALU instruction
-    // and supercell control ports no longer exist on this target.
+    // Share SL0 launch handshakes with pipeline.csv. The per-row wave
+    // and per-column results below are separate datapath observations.
+    for (const auto &event : issues)
+      write(event.resource.starts_with("MXM.") ? "MXM" : "VXM", event.resource,
+            event.stage, event.opcode, "", event.detail, {});
     for (unsigned index = 0; index < hw::kMxmCount; ++index) {
+      if (index % hw::kMxmsPerHemisphere >= chip.hardware_configuration().mxms_per_hemisphere)
+        continue;
       const auto &out = chip.mxm_unit(index).core().output();
       const auto name = "MXM." + std::string(index < hw::kMxmsPerHemisphere ? "E" : "W") +
                         s(index % hw::kMxmsPerHemisphere);
       for (unsigned r = 0; r < out.compute.size(); ++r)
         if (out.compute[r])
           write("MXM", name + ".Compute", "execute", "NMX2_COMPUTE", "",
-                "activation consumption", {{"tile", s(r)}, {"stream", s(out.compute[r]->activation_stream)}});
+                "compute wave at row output", {{"tile", s(r)}, {"stream", s(out.compute[r]->activation_stream)}});
       for (unsigned c = 0; c < out.result.size(); ++c)
         if (const auto &result = out.result[c]; result.values)
           write("MXM", name + ".Result", "result", "NMX2_RESULT", "",

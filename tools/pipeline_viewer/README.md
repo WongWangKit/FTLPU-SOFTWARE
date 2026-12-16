@@ -20,6 +20,121 @@ automatically. For example:
 http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/run/pipeline.csv
 ```
 
+## Instruction details on LPU32
+
+Open `moe-2token.instructions.csv` in `index.html` and right-click an L2 bar.
+The same commands are available from the event inspector. To explore the
+teaching trace, open `moe-2token.instructions.csv`, then import
+`moe-2token.v2.operators.json` and `moe-2token.instances.json` in that order.
+The original `moe-2token.operators.json` remains a v1 compatibility example.
+See [the walkthrough](TUTORIAL.zh-CN.md) for the MEM and VXM examples.
+
+```text
+ftlpu-moe-run moe.ftlpu operands.bf16 out --session hidden.bf16 --trace-mode full --trace-detail instructions
+ftlpu-moe-run moe.ftlpu operands.bf16 out --session hidden.bf16 --trace-mode window --trace-cycle-begin 30430 --trace-cycle-end 30442 --trace-detail instructions
+```
+
+Summary remains the default. The instructions option enables tracing if no
+mode is specified. Explicit off plus instructions is rejected. In C++ call
+`enable_instruction_details()` and `enable_execution_trace()` on the runtime or
+session before program loading. For large programs prefer a bounded window.
+Detail mode stores one parameter record per sampled launch and can split
+long patterns at an issue boundary to bound field size.
+
+The optional `issue_data` column contains whitespace-separated key=value
+fields per issue. The separator between issues is `|`. Order is outer repeat,
+inner repeat, then contiguous beat. The original `issues` is the total across
+the compressed row. A multi-cycle SXM span has one launch with an explicit
+issue_cycle even if clipped. The viewer declines to expand ambiguous spans.
+ICU synchronization waits are state intervals. A visible PC is queue-local.
+Native Backend and VXM parameters are derived from the active program or
+the Combine controller when identifiable. Encodings are reconstructed FU
+words. Dynamic branch outcomes are unavailable in the 274d4c4 trace API.
+The other two viewers require their own data files with a matching cycle
+origin. The links pass only the physical cycle number.
+
+Run `node tools/pipeline_viewer/instructions_test.cjs` for the expansion tests.
+
+## Native MoE traces on LPU32
+
+With cmodel 274d4c4, use the direct runner for a full trace or request a
+trace explicitly for a ModelSession. Open the resulting `pipeline.csv` in
+`index.html`. The positional output directory still receives numerical
+results and task reports. An optional `--trace-output` directory receives
+only the pipeline CSV.
+
+```text
+ftlpu-moe-run moe.ftlpu operands.bf16 out --session hidden.bf16 --trace-mode full
+ftlpu-moe-run moe.ftlpu operands.bf16 out --session hidden.bf16 --trace-mode window --trace-cycle-begin 12000 --trace-cycle-end 25000 --trace-output out/window
+```
+
+Modes are `off`, `full` and `window`. Direct runs default to `full` and
+sessions default to `off`. Use a fresh directory for each run. Full traces
+retain compressed events in memory. A window clips intervals to global
+physical cycles `[begin,end)`, keeping original timestamps across loads.
+The device still runs to completion. The equivalent C++ calls are
+`set_execution_trace_window(begin, end)` (optional), `enable_execution_trace()`
+before execution and `write_execution_trace_csv(path)` after execution.
+
+- `Session.Invocation` spans the device program, including load and drain.
+  Host input and output transfers appear separately. The MoE runner reports
+  device program cycles in `cycles.json`.
+- `MoE.Router`, `MoE.Page` and `MoE.Task` align with that clock. Task details
+  include the group, page, local and global expert IDs, valid rows and
+  pipe-separated token IDs. Join by interval. Task IDs can repeat on another
+  page. The validation file `tasks.csv` still counts the final page once per group.
+- NMX2 Load, Compute, Parameter and Dequant are observed on row zero. BF16
+  direct weights can omit Parameter. Backend is derived from the preceding
+  queued backend word and the next enabled dispatch.
+- NVX1 Configure, Execute and Done are observed in the native SL0 log.
+  Command acceptance is derived one edge before configuration. RCU-owned
+  commands also pass through this port. Resident executions can repeat,
+  and intermediate accumulation phases may produce no Done pulse.
+- The existing 14-column format stores `evidence=observed` or
+  `evidence=derived` in the native event detail. Expand both repeat dimensions
+  before counting pulses. These events measure instruction activity.
+  Lane utilization and causes of idle time require additional observations.
+
+## Native activity and gaps
+
+Run `python tools/pipeline_viewer/analyze_pipeline.py out/pipeline.csv`.
+The analyzer uses the Python standard library. It writes to `out/analysis`
+by default and accepts `--output DIRECTORY`. It requires the runtime
+`Trace.Sampled` track and rejects older traces that lack occupancy data.
+
+- `stats.csv` has rows for the trace, each invocation, router block, page and
+  expert task. These scopes nest. Each denominator counts only sampled
+  cycles in the scope. For MoE device cycles use the `Session.Invocation`
+  row. The overall trace can also include sampled ingress. An unsampled
+  output transfer appears on the timeline and contributes no idle cycles.
+- `stalls.csv` lists half-open intervals per unit. Each MXM cycle without
+  MAC activity is classified as idle or busy with other work. VXM rows
+  show no busy native tile or pending input on some or all tiles. Context
+  gives coincident activity, in priority order from host input, program load,
+  dispatch hold, expert weights and gather to routing and task state.
+  Queue-local MEM event waits can overlap compute.
+- `handoffs.csv` pairs the latest result with the next opposite-unit input
+  or compute launch within the same task. It omits overlaps. Without tensor
+  IDs, these gaps alone cannot establish a dependency or cycles saved.
+- `summary.json` contains hardware dimensions, trace totals and per-unit
+  gap histograms. Missing overlap ratios mean the denominator was zero.
+
+Counts are cycles unless named `macs` (multiply-accumulates), `*_tiles`
+(tile-cycles) or `*_pct` (percent). After a row pulse, the first supercell
+consumes the activation on the next cycle. One more column receives it
+on each subsequent cycle. The analyzer sums overlapping MAC waves and
+multiplies active supercells by terms and outputs, including padded work.
+MAC utilization divides by peak capacity of all enabled arrays in scope.
+Weight ingress measures observed parameter or weight stream consumption.
+Ingress overlap counts same-array MAC cycles during ingress.
+
+VXM tile occupancy includes in-flight and waiting work. Execute counts
+SL0 resident launches. An input wait means a tile requested at least one
+stream it could not consume on that edge. Other streams can still advance.
+Neither occupancy nor issue rate gives per-ALU utilization. Expert weight
+pending measures the active task awaiting readiness, including transfer
+and setup. The loader's own wait counter measures a different condition.
+
 ## Cycle-accurate MEM viewer
 
 `mem.html` is a dedicated dynamic view of every physical MEM port. Each
@@ -124,3 +239,46 @@ not require an ultra-wide SVG. Per-resource time indexes and a cached, bounded
 overview keep full-layer traces with hundreds of thousands of events
 interactive. Existing SVG/PNG renderers remain useful for documentation
 snapshots.
+
+## Task and operator navigation
+
+Compile a native projection, FFN or MoE with `--emit-operator-map`. The compiler
+writes `<program>.operators.json` next to the unchanged executable. For an
+MoE example run the binary with `ftlpu-moe-run` and the full instruction trace
+options above. The trace directory will contain `pipeline.csv` and
+`instances.json`. The latter is optional for static launches. Supply it for
+merged expert groups that rebuild the resident program. Open the CSV first,
+then use **导入算子映射** and **导入实例**. Changing the CSV or unloading the
+map clears the selection. Importing a new map drops the previous instances.
+
+* `ftlpu.operator-map.v2` stores native runs and queue bindings keyed by scope
+  and block. The block is a router program, a page, a page's task template or
+  a standalone native block. The run number indexes one compute program. A
+  MEM/SXM record is a queue PC. An RCU record is a descriptor index.
+  `shape`, `begin` and `extent` describe M, N and K in the current matrix
+  window, with zero K for elementwise work. Projection dtype describes the
+  weight format. A run can cover multiple tiles. For expert stripes the
+  inspector resolves repeated K or N tiles from the matched launch.
+  `weight_pages` lists binding, page and bank for standalone blocks.
+* `ftlpu.instances.v1` supplies the actual rebuilt map for each merged group
+  and tasks keyed by group, page and task. Task data includes global and
+  local expert ID, token list, valid rows, assignment base, buffer and SRAM
+  base rows. `program_id` is a decimal FNV-1a 64-bit checksum of the executable.
+  It detects mixed companion files. The CSV is checked using task metadata
+  and exact launch sequences. The checksum does not authenticate a trace.
+* The task tree uses the same mapping as the event inspector. Selection
+  changes the viewport and highlighting. Level filters and A/B cursors stay
+  intact. Only-related mode also filters hit testing. Counters still use the
+  original trace. Operator spans for projections describe compute launches.
+  Related MEM traffic can begin earlier and end later.
+* RCU instances and matching queue records support reverse lookup. Host
+  transfer attribution for C2C commands uses the runtime transfer window.
+  MAC attribution uses the configured row hop, a one-cycle first-column
+  offset and the observed wave width. SL0 configuration follows VXM command
+  acceptance by one cycle. These are labeled inferences. Ambiguous waves,
+  unrelated activity and incomplete launches can remain unassigned. No
+  critical path or stall cause is implied.
+
+Run `node instructions_test.cjs`, `node native_test.cjs` and
+`node viewport_test.cjs` in this directory to check both map versions,
+compressed event navigation, mixed-file rejection and rendering boundaries.

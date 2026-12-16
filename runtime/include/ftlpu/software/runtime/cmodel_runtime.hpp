@@ -71,6 +71,14 @@ public:
     void copy_binding(
         const BinaryBinding& source, const BinaryBinding& destination);
     void enable_execution_trace(bool enabled = true) noexcept;
+    void enable_instruction_details(bool enabled = true) {
+        execution_trace_.enable_instruction_details(enabled);
+    }
+    void set_execution_trace_window(std::int64_t begin, std::int64_t end) {
+        execution_trace_.set_window(begin, end);
+    }
+    bool execution_trace_enabled() const noexcept { return execution_trace_enabled_; }
+    const auto& native_issues() const noexcept { return execution_trace_.native_issues(); }
     void configure_execution_trace_segment(
         std::int64_t cycle_offset, bool append) noexcept;
     // Trace a standalone transport ICU image that runs before or after the

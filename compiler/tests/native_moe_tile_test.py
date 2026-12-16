@@ -1,9 +1,11 @@
 """End-to-end Qwen-style expert template with no checkpoint dependency."""
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -169,6 +171,126 @@ def check_grouped(work, experts, k, h, f, tokens, expected):
     np.testing.assert_allclose(actual, expected, rtol=0.01, atol=1e-6)
 
 
+def trace_coverage(events, begin, end):
+    # Adjacent launches may compact differently at the cut. Compare physical
+    # coverage after expanding both repeat dimensions.
+    result = Counter()
+    for row in events:
+        for i in range(int(row["inner_count"])):
+            for j in range(int(row["outer_count"])):
+                offset = i * int(row["inner_interval"]) + j * int(row["outer_interval"])
+                lo, hi = int(row["start"]) + offset, int(row["end"]) + offset
+                detail = row["detail"].split(" issues=")[0]
+                for cycle in range(max(begin, lo), min(end, hi)):
+                    result[cycle, row["resource"], detail] += 1
+    return result
+
+
+def check_trace(args, work, bank, activation, baseline):
+    out = work / "trace"
+    command = [args.runner, work / "moe.ftlpu", bank, out, "--session", activation]
+    subprocess.run(command + ["--trace-mode", "full"], check=True)
+    events = rows(out / "pipeline.csv")
+    resources = {r["resource"] for r in events}
+    assert {"VXM.Command", "VXM.Configure", "VXM.Execute", "Session.Invocation"} <= resources
+    for side in ("E0", "W0"):
+        for queue in ("Compute", "Load", "Dequant", "Backend"):
+            assert f"MXM.{side}.{queue}" in resources
+    tasks = rows(out / "tasks.csv")
+    assert [(r["start"], r["end"]) for r in events if r["resource"] == "MoE.Task"] == [
+        (r["begin"], r["end"]) for r in tasks]
+    # Instruction detail is opt-in. Check actual launches, not the number
+    # of rows in the CSV or the width of multi-cycle SXM events.
+    detailed = work / "trace-detailed"
+    subprocess.run([*command[:3], detailed, *command[4:], "--trace-mode", "full",
+                    "--trace-detail", "instructions"], check=True)
+    detail_rows = rows(detailed / "pipeline.csv")
+    assert "issue_data" not in events[0] and "issue_data" in detail_rows[0]
+    def decoded(row):
+        if not row["issue_data"]:
+            return []
+        data = row["issue_data"].split("|")
+        assert len(data) == int(row["detail"].split(" issues=")[-1])
+        return [dict(field.split("=", 1) for field in issue.split()) for issue in data]
+    records = [(r["resource"], rec) for r in detail_rows for rec in decoded(r)]
+    assert any(name == "MEM.E.Read" and int(r["addr"]) >= 0 and "delay3" in r
+               and "word" in r for name, r in records)
+    assert any(name.endswith(".Transpose") and "src" in r and "packet" in r
+               for name, r in records)
+    assert any(name == "VXM.Command" and r.get("chain") == "8" and "alu0" in r
+               for name, r in records)
+    assert any(name == "MXM.E0.Backend" and r.get("op") == "DirectOut"
+               for name, r in records)
+    assert all(r.get("params") != "unmatched" for name, r in records
+               if name == "VXM.Command" or name.endswith(".Backend"))
+    for name in ("cycles.json", "output.bf16", "expert_swiglu.bf16", "tasks.csv"):
+        assert (detailed / name).read_bytes() == (out / name).read_bytes()
+    # Sidecar generation must not change the executable. All task launches,
+    # including coalesced Dequant beats, must match template-relative edges.
+    mapped = work / "mapped.ftlpu"
+    subprocess.run([args.compile, "--input-stage", "kernel", "--input", work / "moe.mlir",
+                    "--target-config", args.target_config, "--output", mapped,
+                    "--emit-operator-map"], check=True)
+    assert mapped.read_bytes() == (work / "moe.ftlpu").read_bytes()
+    mapping = json.loads((work / "mapped.ftlpu.operators.json").read_text())
+    assert mapping["schema"] == "ftlpu.operator-map.v2"
+    instances = json.loads((detailed / "instances.json").read_text())
+    assert instances["schema"] == "ftlpu.instances.v1"
+    assert instances["program_id"] == mapping["program_id"]
+    assert not (out / "instances.json").exists()
+    assert len(instances["tasks"]) == len(tasks)
+    for instance in instances["tasks"]:
+        assert instance["valid_rows"] == len(instance["tokens"].split("|"))
+        assert instance["weight_base"] == 64
+    assert all(t["map"]["schema"] == mapping["schema"] for t in instances["templates"])
+    weights = [b for b in mapping["bindings"] if b["scope"] == "task" and b["role"] == "weight"]
+    assert {"Gate", "Up", "Down"} <= {b["op"] for b in weights}
+    assert all(b["weight_bank"] and b["extent"][2] > 0 for b in weights)
+    runs = [r for r in mapping["runs"] if r["scope"] == "task" and r["block"] == 0]
+    assert {r["op"] for r in runs} == {"Gate", "Up", "SwiGLU", "Down"}
+    lanes = {r["resource"] for r in runs}
+    for task in tasks:
+        begin, end = int(task["begin"]), int(task["end"])
+        actual = Counter()
+        for (cycle, lane, _), count in trace_coverage(events, begin, end).items():
+            if lane in lanes:
+                actual[cycle - begin, lane] += count
+        expected = Counter()
+        for r in runs:
+            repeats = int(task["valid_rows"]) if r["per_token"] else 1
+            for i in range(r["count"] * repeats):
+                expected[r["start"] + i * r["interval"], r["resource"]] += 1
+        assert actual == expected
+    spans = [r for r in events if r["resource"] in ("MoE.Router", "MoE.Page")]
+    invocation, = [r for r in events if r["resource"] == "Session.Invocation"]
+    assert spans[0]["start"] == invocation["start"] and spans[-1]["end"] == invocation["end"]
+    assert all(a["end"] == b["start"] for a, b in zip(spans, spans[1:]))
+    # Check full-run accounting without hardcoding the current device latencies.
+    analyzer = Path(__file__).resolve().parents[2] / "tools/pipeline_viewer/analyze_pipeline.py"
+    subprocess.run([sys.executable, analyzer, out / "pipeline.csv"], check=True, stdout=subprocess.DEVNULL)
+    report = json.loads((out / "analysis/summary.json").read_text())
+    totals, g = report["totals"], report["geometry"]
+    per_launch = g["rows"] * g["columns"] * g["terms"] * g["outputs"]
+    for unit in ("MXM.E0", "MXM.W0"):
+        assert totals[unit + ".macs"] == totals[unit + ".Compute"] * per_launch
+        assert sum(report["gap_cycles"][unit].values()) + totals[unit + ".mac_active"] == totals["sampled"]
+    assert 0 < totals["vxm_all_tiles_wait"] <= totals["vxm_input_wait"] <= totals["vxm_busy"]
+    assert len(rows(out / "analysis/handoffs.csv")) >= len(tasks)
+    # Cut through a wave and end on a command whose SL0 configuration
+    # falls outside the window.
+    begin = min(int(r["start"]) for r in events if r["resource"] == "MXM.E0.MAC"
+                and int(r["start"]) >= int(tasks[0]["begin"])) + 2
+    end = min(int(r["start"]) for r in events if r["resource"] == "VXM.Command"
+              and int(r["start"]) >= begin) + 1
+    cut = work / "window"
+    subprocess.run([*command[:3], cut, *command[4:], "--trace-mode", "window",
+                    "--trace-cycle-begin", str(begin), "--trace-cycle-end", str(end)], check=True)
+    window = rows(cut / "pipeline.csv")
+    assert trace_coverage(window, 0, 2**63) == trace_coverage(events, begin, end)
+    for name in ("cycles.json", "output.bf16", "expert_swiglu.bf16", "tasks.csv"):
+        assert (out / name).read_bytes() == (baseline / name).read_bytes() == (cut / name).read_bytes()
+
+
 def check_session(args, work, tokens, h):
     # A ModelSession must consume the live activation binding. Poison the
     # copy in a small test operand so falling back to file X is observable.
@@ -181,6 +303,9 @@ def check_session(args, work, tokens, h):
         bank.write_bytes(bytes(tokens * h * 2) + (work / "operands.bf16").read_bytes()[tokens * h * 2:])
     out = work / "session"
     subprocess.run([args.runner, work / "moe.ftlpu", bank, out, "--session", activation], check=True)
+    if tokens == 2 and h == 32:
+        assert not (out / "pipeline.csv").exists()
+        check_trace(args, work, bank, activation, out)
     assert (work / "output.bf16").read_bytes() == (out / "output.bf16").read_bytes()
     direct = json.loads((work / "cycles.json").read_text())
     session = json.loads((out / "cycles.json").read_text())
@@ -284,6 +409,16 @@ def run_case(args, intermediate, h=32, tokens=5):
         stats = json.loads((work / "cycles.json").read_text())
         active = len({t["expert"] for t in tasks})
         assert stats["weight_pages"] == pages
+        if pages > 1:
+            events = rows(work / "pipeline.csv")
+            spans = [r for r in events if r["resource"] == "MoE.Page"]
+            launches = [r for r in events if r["resource"] == "MoE.Task"]
+            assert len(spans) == pages and len(launches) == pages * len(tasks)
+            for i, span in enumerate(spans):
+                selected = [r for r in launches if f" page={i} " in r["detail"]]
+                assert len(selected) == len(tasks)
+                assert all(int(span["start"]) <= int(r["start"]) < int(r["end"]) <= int(span["end"])
+                           for r in selected)
         assert stats["weight_residency_hits"] == pages * (len(tasks) - active)
         # Six weight planes, four zero broadcasts per page and two BF16
         # byte planes for the identity that restores each previous partial.

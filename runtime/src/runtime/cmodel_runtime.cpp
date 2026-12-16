@@ -2563,7 +2563,32 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
         system_.icu().set_program_issue_enabled(dependenciesReady
             && (loader.started() || loader.ready_to_start()));
     }
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    const bool traceNative = execution_trace_enabled_
+        && execution_trace_.sample_native_at(physical_cycles_ - loaded_physical_cycle_);
+    auto* const verbose = sinks.vxm;
+    const auto tile = sinks.vxm_log_tile;
+    if (traceNative) {
+        sinks.vxm = &execution_trace_.vxm_log();
+        sinks.vxm_log_tile = verbose ? std::nullopt : std::optional<std::size_t>(0);
+    }
+#endif
     tick_(sinks);
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    if (traceNative && verbose) {
+        const auto log = execution_trace_.vxm_log().view();
+        if (!tile) {
+            *verbose << log;
+        } else {
+            // Keep a caller's tile filter independent of the SL0 observer.
+            std::istringstream lines{std::string(log)};
+            for (std::string line; std::getline(lines, line); )
+                if (line.find(" SL=" + std::to_string(*tile) + " ") != std::string::npos
+                    || line.find("VXM tile " + std::to_string(*tile) + " ") != std::string::npos)
+                    *verbose << line << '\n';
+        }
+    }
+#endif
     if (timed_program_load_) {
         const auto& stats = program_load_statistics();
         if (stats.frontend_ready)

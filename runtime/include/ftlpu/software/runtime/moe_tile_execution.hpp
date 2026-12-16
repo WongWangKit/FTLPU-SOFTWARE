@@ -2,7 +2,10 @@
 
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 
+#include "ftlpu/software/runtime/operator_map.hpp"
 #include <filesystem>
+#include <string>
+#include <utility>
 #include <functional>
 #include <span>
 
@@ -30,9 +33,20 @@ struct MoeTileReport {
 
 // Optional diagnostics. Reports are cumulative through the finished group.
 // The tick callback may sample SRAM but must never advance device time.
+struct MoeInstanceLog {
+  struct Task {
+    std::size_t group, page, task, expert, local, rows, buffer, assignment;
+    std::string tokens;
+    std::size_t input_base, output_base, weight_base;
+  };
+  std::vector<Task> tasks;
+  std::vector<std::pair<std::size_t, OperatorMap>> templates;
+};
+
 struct MoeTileObserver {
   std::function<void(const TspSliceSystem &, MoePageCursor &)> sample;
   std::function<void(const MoeTileReport &)> group_complete;
+  MoeInstanceLog *instances{};
 };
 
 // The BF16 file layout is [X, router, routed GU, routed D, shared GU,

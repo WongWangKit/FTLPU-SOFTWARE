@@ -2739,6 +2739,13 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     const auto scratch = (executable_ddr4_address_ + 4095) & ~std::uint64_t(4095);
     const auto result = execute_moe_tile(runtime_, *c2c_system_, tile, source->second,
         hidden, moe_observer_.get(), execution_trace_cycle_cursor_, execution_trace_has_segment_, scratch);
+    // execute_moe_tile leaves the last page as the active trace segment.
+    // Convert absolute chip times relative to that page exactly once.
+    const auto invocationEnd = runtime_.execution_trace_local_cycle(c2c_system_->chip().cycle());
+    if (execution_trace_enabled_)
+      runtime_.record_execution_trace_interval(
+          invocationEnd - static_cast<std::int64_t>(result.physical_cycles), invocationEnd,
+          "Session.Invocation", "index=" + std::to_string(index) + " name=" + invocation.name);
     runtime_.upload_binding(output, result.output);
     stats_.moe_groups += result.group_tokens.size();
     stats_.moe_operand_bytes += result.expert_bytes;
@@ -2751,7 +2758,11 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     completed_invocation_ = true;
     const auto before = stats_.c2c_egress_cycles;
     resolve_outputs(index, tile);
-    execution_trace_cycle_cursor_ += stats_.c2c_egress_cycles - before;
+    const auto egress = stats_.c2c_egress_cycles - before;
+    if (execution_trace_enabled_ && egress)
+      runtime_.record_execution_trace_interval(invocationEnd, invocationEnd + egress,
+          "C2C.Output", "invocation=" + std::to_string(index));
+    execution_trace_cycle_cursor_ += egress;
     return;
   }
   if (program.native_blocks.empty()) {
