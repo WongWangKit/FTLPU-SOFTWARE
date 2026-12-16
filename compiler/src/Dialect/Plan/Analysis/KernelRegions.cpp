@@ -31,11 +31,15 @@ namespace {
 struct ProjectionPageClock {
     int64_t slotFree[2]{}, dmaFree=0, consumerFree=0, issued=0;
     int64_t exposedPages=0;
-    // Sampling predicts the mean. For selecting page widths reserve one
-    // configured read-jitter interval at each exposed page rendezvous. Never
-    // insert this risk allowance into the emitted schedule or nominal clock.
+    int64_t usedRuns=0;
+    int64_t nextTransfer() const { return std::max(dmaFree,slotFree[issued % 2]); }
+    // Scale payload size is fixed, but each additional page also creates
+    // a separate scale input. Charge one read setup for that binding. Neither
+    // this nor the jitter allowance changes the physical issue schedule.
     int64_t score(const target::LPUTargetModel &model) const {
-        return consumerFree + exposedPages * model.external_memory().ddr_read_latency_jitter_cycles;
+        const auto &ddr=model.external_memory();
+        return consumerFree + exposedPages * ddr.ddr_read_latency_jitter_cycles +
+               (usedRuns ? issued * ddr.ddr_read_latency_cycles : 0);
     }
 };
 
@@ -46,7 +50,7 @@ struct ProjectionPageClock {
 int64_t estimateProjectionPages(const target::LPUTargetModel &model,
         llvm::ArrayRef<int64_t> widths, int64_t k, bool releaseOnRead, mlir::Builder &b,
         llvm::SmallVectorImpl<mlir::Attribute> *timeline = nullptr,
-        ProjectionPageClock *carry = nullptr) {
+        ProjectionPageClock *carry = nullptr, bool continuation = false) {
     const auto &mxm = model.throughput();
     const auto &mem = model.memory();
     const int64_t stripes = mem.w8a16_weight_slice_count;
@@ -63,44 +67,87 @@ int64_t estimateProjectionPages(const target::LPUTargetModel &model,
     }
     const auto weightLead = *std::max_element(latencies.begin(), latencies.end());
     const auto timing = target::ProjectionWsTiming::get(model, mxm.mxm_rows, kTiles, stripes, weightLead);
+    using WS = target::NativeProjectionTiming;
+    const bool native = WS::fits(model);
+    // Before graph allocation the activation prototype occupies the low
+    // planes. Predict the allocator's first ordinary BF16 scratch pair.
+    const int64_t resultSlice = WS::graphResultBase + 2 <= mem.slices_per_hemisphere
+        ? WS::graphResultBase : (mem.slices_per_hemisphere >= 10 ? 8 : 0);
     int64_t lastReadEnd = 0;
     for (int64_t s = 0; s < stripes; ++s) {
+        if (native) {
+            // Native IW shifts columns in reverse order. Its clock origin
+            // is the initial scale read from the low activation slice group.
+            const auto sweep = native_weight_sweep(mxm.mxm_rows, stripes, s);
+            const auto last = WS::loadOffset + sweep.first_beat +
+                int64_t(sweep.rows - 1) * sweep.interval - WS::hop(mem.w8a16_weight_slice_base + s);
+            const auto firstRead = WS::launch - WS::hop(0);
+            lastReadEnd = std::max(lastReadEnd, last + 1 - firstRead);
+            continue;
+        }
         const auto first = weightLead - latencies[s] + (timing.columnLoad ? s : 0);
         lastReadEnd = std::max(lastReadEnd, first + (timing.rowsPerLoad - 1) *
             (timing.columnLoad ? stripes : 1) + 1);
     }
     const auto ingress = target::GraphWeightPaging::pageIngress(model);
     ProjectionPageClock local;
-    auto &[slotFree,dmaFree,consumerFree,issued,exposedPages]=carry ? *carry : local;
+    auto &clock=carry ? *carry : local;
+    auto &[slotFree,dmaFree,consumerFree,issued,exposedPages,usedRuns]=clock;
+    // The single-MXM placement is known before physical scheduling. For
+    // multiple local MXMs the per-unit distribution is decided later.
+    const bool taskAware = native && mxm.mxms_per_hemisphere == 1;
     int64_t col=0;
     for (int64_t columns:widths) {
         const int64_t items = llvm::divideCeil(columns,mem.hemispheres * mxm.mxm_rows);
         const int64_t bytes = items * mem.hemispheres * mxm.mxm_rows * k;
         const auto transfer = estimateProjectionTransferCycles(model, bytes);
         const int64_t slot = issued % 2;
-        const int64_t start = std::max(dmaFree,slotFree[slot]);
+        const int64_t runs = taskAware ? items * fp8RunsPerItem(kTiles) : 0;
+        const bool restart = taskAware && usedRuns + runs > int64_t(ftlpu::kMxmProgramMaxRuns);
+        const bool taskStart = taskAware && (!usedRuns || restart);
+        const auto launch = target::GraphWeightPaging::graph_launch_cycles;
+        // Only a fully drained page can terminate an instruction image.
+        // The next invocation cannot fetch while the previous task runs.
+        // Its graph launch and page ingress can overlap the new transfer.
+        if (restart) {
+            dmaFree = std::max(dmaFree,consumerFree);
+            usedRuns = 0;
+        }
+        usedRuns += runs;
+        const int64_t start = clock.nextTransfer();
         const int64_t ready = start + transfer;
         // Within one projection the native end already covers the drain.
         // The first page of a new projection still crosses the graph linker.
-        const auto boundary = col == 0 ? 2 * target::GraphWeightPaging::graph_drain_cycles : 0;
-        const int64_t demand = issued ? consumerFree + ingress + boundary : 0;
+        // Native paged writes carry their own terminal drain. The linker
+        // retains just the second iMEM cut allowance between projections.
+        const auto boundary = !continuation && col == 0 ?
+            (native ? 1 : 2) * target::GraphWeightPaging::graph_drain_cycles : 0;
+        const int64_t demand = issued ? consumerFree + ingress + boundary + (restart ? launch : 0)
+                                      : (taskStart ? launch + ingress : 0);
         const int64_t begin = std::max(demand, ready);
         if (ready > demand) ++exposedPages;
         const int64_t compute = items * kTiles * mxm.mxm_rows;
-        const auto lastTile = (items - 1) * timing.groupPeriod + (kTiles - 1) * timing.period;
-        consumerFree = begin + timing.drainedEnd(weightLead, items);
+        const auto page = native ? WS::fp8Page(model, timing, kTiles, items, resultSlice)
+            : WS::Page{timing.drainedEnd(weightLead,items),
+                       (items - 1) * timing.groupPeriod + (kTiles - 1) * timing.period};
+        consumerFree = begin + page.end;
         dmaFree = ready;
         slotFree[slot] = releaseOnRead && timing.pingPong
-            ? begin + lastTile + lastReadEnd + mxm.tile_rows : consumerFree;
+            ? begin + page.lastParameter + lastReadEnd + mxm.tile_rows : consumerFree;
         if (timeline) {
             mlir::NamedAttrList event;
             auto put = [&](llvm::StringRef key,int64_t v) { event.set(key,b.getI64IntegerAttr(v)); };
             put("first_column",col); put("columns",columns); put("relative_slot",slot);
+            if (taskAware) {
+                put("mxm_runs",runs); put("task_start",taskStart);
+                put("task_launch_cycles",restart ? launch : 0);
+                put("task_wait",taskStart ? std::max<int64_t>(0,ready-demand) : 0);
+            }
             put("transfer_bytes",bytes); put("earliest_launch",start); put("ready",ready);
             put("transfer_cycles",transfer);
             put("transfer_lower_bound",projectionTransferLowerBound(model,bytes));
             put("transfer_guard_cycles",projectionTransferGuardCycles(model,bytes));
-            put("page_gap_cycles",timing.drainedEnd(weightLead,items) - compute + ingress);
+            put("page_gap_cycles",page.end - compute + ingress);
             put("consumer_demand",demand); put("wait",std::max<int64_t>(0,ready-demand));
             put("compute_cycles",compute); put("slot_reusable",slotFree[slot]); put("output_ready",consumerFree);
             timeline->push_back(event.getDictionary(b.getContext()));
@@ -109,6 +156,51 @@ int64_t estimateProjectionPages(const target::LPUTargetModel &model,
         ++issued;
     }
     return consumerFree;
+}
+
+// A task starts with both weight slots free. Search one complete MXM image
+// and its final partial image, then rescore the assembled sequence alongside
+// the uniform and edge-only candidates. For each prefix retain both the path
+// that finishes earliest and the one that can start its next DMA earliest.
+static llvm::SmallVector<int64_t> imagePageWidths(const target::LPUTargetModel &model,
+        int64_t n,int64_t k,int64_t item,int64_t maxColumns,Builder &builder) {
+    const int64_t capacity=ftlpu::kMxmProgramMaxRuns /
+        fp8RunsPerItem(k/model.throughput().mxm_rows);
+    const int64_t total=n/item;
+    if (capacity<=0 || total<=capacity) return {};
+    struct Path {
+        ProjectionPageClock clock;
+        llvm::SmallVector<int64_t> widths;
+    };
+    struct Prefix { Path finish, transfer; };
+    std::vector<Prefix> prefixes(capacity+1);
+    for (int64_t end=1;end<=capacity;++end) {
+        auto &dst=prefixes[end];
+        auto priority=[&](const ProjectionPageClock &c,bool dma) {
+            return c.score(model)-(dma ? c.consumerFree-c.nextTransfer() : 0);
+        };
+        for (int64_t groups=1;groups<=std::min(end,maxColumns/item);++groups) {
+            const auto &prev=prefixes[end-groups];
+            const int64_t width=groups*item;
+            for (auto *path:{&prev.finish,&prev.transfer}) {
+                if (path==&prev.transfer && prev.finish.widths==prev.transfer.widths) continue;
+                auto clock=path->clock;
+                estimateProjectionPages(model,{width},k,true,builder,nullptr,&clock,true);
+                auto keep=[&](Path &best,bool dma) {
+                    if (!best.widths.empty() && priority(best.clock,dma)<=priority(clock,dma)) return;
+                    best.clock=clock;
+                    best.widths=path->widths;
+                    best.widths.push_back(width);
+                };
+                keep(dst.finish,false);
+                keep(dst.transfer,true);
+            }
+        }
+    }
+    llvm::SmallVector<int64_t> result;
+    for (int64_t left=total;left>0;left-=capacity)
+        llvm::append_range(result,prefixes[std::min(left,capacity)].finish.widths);
+    return result;
 }
 
 mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
@@ -167,9 +259,8 @@ mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
             candidates.push_back(b.getDenseI64ArrayAttr({width,cycles}));
             scores.push_back(b.getDenseI64ArrayAttr({width,score}));
         }
-        // The local cold estimate cannot price downstream page barriers or
-        // iMEM reloads. When the ordered weight DMA paces the uniform burst,
-        // preserve that cadence across the operator boundary.
+        // Preserve the uniform cadence for transport-bound projections
+        // unless a complete-image candidate improves on it.
         llvm::SmallVector<mlir::Attribute> firstPage;
         estimateProjectionPages(model,llvm::ArrayRef<int64_t>(chosen).take_front(1),k,edges,b,&firstPage);
         auto event=mlir::cast<mlir::DictionaryAttr>(firstPage.front());
@@ -198,6 +289,15 @@ mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
                 if (head!=width) evaluate(head,0);
                 for (auto tail:sizes)
                     if (tail<width && tail<=n-head) evaluate(head,tail);
+            }
+        }
+        if (edges && target::NativeProjectionTiming::fits(model) &&
+            model.throughput().mxms_per_hemisphere==1) {
+            trial=imagePageWidths(model,n,k,item,maxColumns,b);
+            if (!trial.empty()) {
+                consider(*std::max_element(trial.begin(),trial.end()));
+                if (chosen==trial)
+                    attrs.set("page_shape_policy",b.getStringAttr("native_mxm_images"));
             }
         }
         estimateProjectionPages(model,chosen,k,edges,b,&timeline);
@@ -557,20 +657,28 @@ static void planProjectionHandoff(Operation &from, Operation &to,
             best=cost; chosenTail=&tail; chosenHead=&head;
         }
     }
-    auto save=[&](Operation &region,DictionaryAttr pages,const PageWidths &shape,int64_t k) {
+    auto save=[&](Operation &region,DictionaryAttr pages,const PageWidths &shape,int64_t k,
+                  int64_t incomingRuns) {
         NamedAttrList attrs(pages);
         auto put=[&](StringRef key,int64_t value){attrs.set(key,builder.getI64IntegerAttr(value));};
         llvm::SmallVector<Attribute> timeline;
-        estimateProjectionPages(model,shape,k,true,builder,&timeline);
+        // Reports have projection-local timestamps but adjacent projections
+        // occupy the same instruction image until its budget is exhausted.
+        ProjectionPageClock local;
+        local.usedRuns=incomingRuns;
+        estimateProjectionPages(model,shape,k,true,builder,&timeline,&local);
+        if (incomingRuns) put("incoming_mxm_runs",incomingRuns);
         attrs.set("estimated_pages",builder.getArrayAttr(timeline));
         attrs.set("page_widths",builder.getDenseI64ArrayAttr(shape));
         put("columns_per_page",*std::max_element(shape.begin(),shape.end()));
         put("pages_per_group",shape.size());
         region.setAttr("fp8_weight_pages",attrs.getDictionary(builder.getContext()));
+        return local.usedRuns;
     };
-    if (best!=seed) {
-        save(from,left,*chosenTail,a);
-        save(to,right,*chosenHead,b);
+    if (best!=seed || (target::NativeProjectionTiming::fits(model) &&
+                       model.throughput().mxms_per_hemisphere==1)) {
+        auto remaining=save(from,left,*chosenTail,a,0);
+        save(to,right,*chosenHead,b,remaining);
     }
     to.setAttr("projection_handoff",builder.getDictionaryAttr({
         builder.getNamedAttr("from_region",from.getAttr("id")),

@@ -236,9 +236,44 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   const auto fullRows=attributes.getAs<mlir::IntegerAttr>("graph_full_projection_rows");
   const I burstRows=std::min(fullRows?fullRows.getInt():m,tile);
   const bool longBurst=pairColumns && burstRows*localUnits>=tile;
-  const bool useLongBands=allowPageFirst && longBurst;
+  // A short native activation still needs the ACC chain. Spilling
+  // partial W8 sums to the compact VXM would require changing the
+  // resident instruction format in the middle of the graph.
+  const bool nativeShortAcc=pairColumns && blockScales && !fp8 && !quantizeActivation &&
+      throughput.native_vxm_activations && m<tile && burstRows==m &&
+      m*slotKTiles<=target.memory().words_per_bank &&
+      throughput.tile_rows==ftlpu::hw::kTileRows && throughput.lanes_per_tile==ftlpu::hw::kLanesPerTile &&
+      tile==ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile;
+  const bool useLongBands=allowPageFirst && (longBurst || nativeShortAcc);
   const I activationKTiles=std::max<I>(1,target.memory().words_per_bank/burstRows);
-  const I groupKTiles=useLongBands ? std::min(slotKTiles,activationKTiles) : slotKTiles;
+  // A mirrored producer word has its own planar home for every K tile.
+  // No monolithic M*(K/tile) staging bank is necessary in this case.
+  // Check the logical word mapping before tiling; the handoff verifier
+  // independently checks actual mirrored ports before accepting this plan.
+  const bool segmentedActivation = [&] {
+    if ((!useLongBands && !attributes.get("acc_reduction")) || !blockScales ||
+        quantizeActivation || input.external() ||
+        input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
+        m!=tile || tile!=target.memory().bytes_per_word || tile%64 ||
+        I(input.refs.size())!=m*k || target.memory().hemispheres!=2 ||
+        tile!=ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile) return false;
+    for (I c=0;c<k;c+=tile) {
+      const auto src=input.refs[c];
+      if (src.node<0 || src.index!=0) return false;
+      const auto &producer=nodes.at(src.node);
+      const auto &word=producer.outputs.at(src.output);
+      if (word.shape!=V{tile,tile} || word.dtype!="bf16" ||
+          !((producer.residentActivationTileCommands && !src.output) ||
+            (producer.gatheredFifo && producer.mirroredJoin))) return false;
+      for (I row=0;row<m;++row) for (I lane=0;lane<tile;++lane) {
+        const auto r=input.refs[row*k+c+lane];
+        if (r.node!=src.node || r.output!=src.output || r.index!=row*tile+lane) return false;
+      }
+    }
+    return true;
+  }();
+  const I groupKTiles=useLongBands && !segmentedActivation ?
+      std::min(slotKTiles,activationKTiles) : slotKTiles;
   const I groupK=groupKTiles*tile;
   const bool splitForWave=pairColumns && (!longBurst || useLongBands) && groupK>0 && groupK<k;
   if ((!columnsPerPage || splitForWave) && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
@@ -258,9 +293,49 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     // A complete wave owns one output tile on each MXM. Pin that assignment
     // across K pages only when each page fits a single activation burst.
     const bool keepAcc=blockScales && useLongBands && m<=tile &&
-        m*groupKTiles<=target.memory().words_per_bank &&
+        (segmentedActivation || m*groupKTiles<=target.memory().words_per_bank) &&
         throughput.tile_rows==ftlpu::hw::kTileRows && throughput.lanes_per_tile==ftlpu::hw::kLanesPerTile &&
         tile==ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile;
+    // Two simultaneous gate/up pairs need two long SiLU and two
+    // shorter multiply windows. Equalize the short pages so the next
+    // weight upload does not have to reuse a bank still being read by
+    // the preceding long page. SiLU hides the shorter third reduction.
+    // The compiler never waits for an estimated transfer completion.
+    V activationPages;
+    if(packedActivationRegion && !attributes.get("acc_reduction")) {
+      const auto enabled=[&](llvm::StringRef key) {
+        auto policy=policies.getAs<mlir::BoolAttr>(key);
+        return !policy || policy.getValue();
+      };
+      const I remainder=k/tile-2*groupKTiles;
+      const bool eligible=keepAcc && input.external() && narrowFinalPageSum &&
+          mxmBufferOverlap && enabled("ftlpu.graph_schedule_overlap") &&
+          enabled("ftlpu.projection_consumer_overlap") &&
+          throughput.native_vxm_activations && throughput.vxm_alus==16 &&
+          throughput.mxms_per_hemisphere==2 && localUnits==2 && m==tile &&
+          m>=256 && m<=1023 && m%4==0 && target.memory().hemispheres==2 &&
+          target.streams().streams_per_direction==32 &&
+          target.streams().c2c_streams_per_direction<=8 &&
+          target.memory().slices_per_hemisphere>=40 &&
+          target.streams().mem_slices_per_register_group<=4 &&
+          remainder>=4 && remainder<=groupKTiles;
+      auto saved=packedActivationRegion->getAttrOfType<mlir::DenseI64ArrayAttr>("activation_k_pages");
+      if(eligible && (!replayActivationPages || saved)) {
+        packActivationScales=true;
+        const I shortK=((remainder+1)/2)*tile;
+        activationPages={groupK,shortK,k-groupK-2*shortK,shortK};
+        // An earlier Plan assigned an odd spare block to the third
+        // reduction. Preserve that exact partition on explicit replay.
+        const V previous={groupK,shortK,groupK,(remainder/2)*tile};
+        if(saved && saved.asArrayRef()==llvm::ArrayRef<int64_t>(previous))
+          activationPages=previous;
+        if(!replayActivationPages)
+          packedActivationRegion->setAttr("activation_k_pages",
+              mlir::DenseI64ArrayAttr::get(&context,activationPages));
+      }
+      if(saved && saved.asArrayRef()!=llvm::ArrayRef<int64_t>(activationPages))
+        throw std::runtime_error("Plan -> Tensor requires replanning: inconsistent gated K pages");
+    }
     auto recordPaging=[&](const std::string &projection) {
       strategySelections.push_back(J{{"node",projection},{"selected","projection_k_pages"},
           {"reduction_page_width",groupK},{"partial_sum_home",keepAcc?"mxm_accumulator":"mem"}});
@@ -294,8 +369,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // Select the first order so the final sum has the ordinary output ABI.
       bool reversed=!keepAcc && ((k+groupK-1)/groupK-1)%2!=0;
       Tensor sum;
-      for (I first=0;first<k;first+=groupK) {
-        const I count=std::min(groupK,k-first);
+      I count=0;
+      for (I first=0,page=0;first<k;first+=count,++page) {
+        count=activationPages.empty()?std::min(groupK,k-first):activationPages.at(page);
         const auto label=bandName+".kpage"+std::to_string(first);
         mlir::NamedAttrList pageAttrs(attributes);
         if (keepAcc) {
@@ -381,7 +457,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   // FP8's currently validated native ingress uses one M32 tile.
   const I fullCapacity = target.throughput().mxm_accumulator_blocks * tile;
   const bool singleTile = tile != 32 || output.dtype == "f32" || (m > tile && m % tile);
-  const I rowCapacity = fp8 ? tile : singleTile
+  const I rowCapacity = fp8 || (segmentedActivation && attributes.get("acc_reduction")) ? tile : singleTile
       ? std::min(tile, target.memory().words_per_bank / (k/tile)) : fullCapacity;
   if (rowCapacity == 0) throw std::runtime_error("one projection input row exceeds activation bank capacity");
   const I rowTiles = (m + rowCapacity - 1) / rowCapacity;

@@ -39,6 +39,10 @@ inline bool canPlanUnboundProjection(mlir::func::FuncOp f) {
     return hasProjection;
 }
 
+// A quantized native tile issues Parameter, Load, Dequant, Compute and
+// Backend. DeviceTaskImages counts these streams per physical MXM.
+inline constexpr int64_t fp8RunsPerItem(int64_t kTiles) { return 5 * kTiles; }
+
 // One item supplies an N tile per hemisphere, across the full K reduction.
 // Both weight bytes [N,K] and scale bytes [N/32,K/32] are row-major in DDR.
 inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
@@ -48,7 +52,7 @@ inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
     if (tile!=32 || stripes<=0 || tile%stripes || k<=0 || k%tile) return 0;
     // Each native WS tile occupies one run on each of the five streams.
     // Keep a whole K reduction in a single executable image per MXM.
-    const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/5)/(k/tile)
+    const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/fp8RunsPerItem(k/tile))
         * model.throughput().mxms_per_hemisphere;
     return std::min<int64_t>(imageItems,target::weight_pages::itemsPerGroup({slotRows,model.memory().banks_per_slice,1},
                                                {(k/tile)*(tile/stripes)}));

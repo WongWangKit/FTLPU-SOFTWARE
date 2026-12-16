@@ -1075,9 +1075,11 @@ try {
     resourcePlanPath += ".resource_plan.json";
     std::ofstream resourcePlan(resourcePlanPath);
     if(!resourcePlan) throw std::runtime_error("cannot write compiler resource plan");
+    const auto pagedWeights = std::count_if(program.bindings.begin(), program.bindings.end(),
+        [](const auto& binding) { return binding.paged_weight; });
     resourcePlan << "{\n  \"strategy\": \""
         << (selectedCompactQueryGroups>=0 ? "serial_kv" :
-            !program.native_blocks.empty() ? "native_paged_ffn" :
+            !program.native_blocks.empty() ? (pagedWeights == 1 ? "native_paged_projection" : "native_paged_ffn") :
             program.native_compute_images.empty() ? "default" : "native_compute")
         << "\",\n  \"native_blocks\": " << program.native_blocks.size()
         << ",\n  \"compact_query_groups\": " << std::max<int64_t>(0,selectedCompactQueryGroups)

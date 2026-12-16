@@ -39,13 +39,31 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank,
     const auto active = target->throughput().mxms_per_hemisphere;
     const auto abi = target->abi_fingerprint();
     auto* ctx = module.getContext();
+    // The compiled array and queue ABI must match. A target can reserve a
+    // subset of the physical C2C ports and has its own external memory timing.
+    rt::ExecutableHardwareConfig hardware;
+    const auto ports = target->streams().c2c_streams_per_direction;
     if (active < 1 || active > std::int64_t(hw::kMxmsPerHemisphere) ||
-        abi != rt::lpu_32stream_target_abi(active) ||
+        ports < 1 || ports > std::int64_t(hw::kC2cStreamsPerDirection))
+        return std::nullopt;
+    hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
+    hardware.c2c_streams_per_direction = static_cast<std::uint32_t>(ports);
+    const auto& memory = target->external_memory();
+    hardware.lpu_clock_mhz = memory.lpu_clock_mhz;
+    hardware.ddr_peak_bandwidth_mbytes_per_second = memory.ddr_peak_bandwidth_mbytes_per_second;
+    hardware.ddr_scheduling_efficiency_percent = memory.ddr_scheduling_efficiency_percent;
+    hardware.ddr_read_latency_cycles = memory.ddr_read_latency_cycles;
+    hardware.ddr_write_latency_cycles = memory.ddr_write_latency_cycles;
+    hardware.ddr_read_latency_jitter_cycles = memory.ddr_read_latency_jitter_cycles;
+    hardware.ddr_write_latency_jitter_cycles = memory.ddr_write_latency_jitter_cycles;
+    hardware.ddr_request_queue_depth = memory.ddr_request_queue_depth;
+    hardware.ddr_latency_random_seed = memory.ddr_latency_random_seed;
+    if (abi != rt::executable_target_abi(hardware) ||
         target->to_attribute(ctx).get("icu_memory") != LPUTargetModel{}.to_attribute(ctx).get("icu_memory"))
         return std::nullopt;
     const auto finish = [&](rt::BinaryProgram program) {
         program.target_name = target->name();
-        program.hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
+        program.hardware = hardware;
         program.target_abi = abi;
         for (auto& block : program.native_blocks) {
             block.target_name = program.target_name;
@@ -55,6 +73,8 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank,
         return program;
     };
     if (fn.getNumArguments() == 4) {
+        if constexpr (hw::kTileRows != 4 || hw::kLanesPerTile != 8 || hw::kMemSliceColumns < 52)
+            return std::nullopt;
         auto graph = kernel::match_ffn_graph(op);
         if (!graph || graph->gate.getLhs() != fn.getArgument(0)) return std::nullopt;
         const auto intermediate = graph->gate.getResult().getType();
@@ -104,6 +124,8 @@ lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank,
         !supported_result(y.getElementType()))
         return std::nullopt;
     rt::NativeProjection spec{x.getDimSize(0), x.getDimSize(1), y.getDimSize(1)};
+    // Keep the activation pair disjoint from the result planes at [28,32).
+    spec.activation.slice = hw::kMemSliceColumns - 2;
     spec.int8_weight = w.getElementType().isInteger(8);
     spec.rhs_scale = op.getRhsScale().convertToFloat();
     spec.weight.bank = weight_bank;

@@ -1,0 +1,73 @@
+{
+  "sheet": "H3",
+  "order": 39,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "算子适配",
+    "updated": "2026-12-15",
+    "blocker": "loc(\"-\":3:10): error: unsupported resident VXM chain\r\nloc(\"kernel.mlir\":2:3): error: planned graph schedule lowering failed for mlp.silu.r0.c0.exp: native lowering returned failure\r\nftlpu-compile failed: compiler lowering or schedule verification failed\r\n",
+    "next_action": "核对公共 VXM 路径对流式算术与布局的限制。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/plan_segments_ffn_rne/mlp.product/summary.json",
+    "icu": "",
+    "command": "python -B compiler/tests/minimax_h3_text_plan_segments_test.py --source results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/block --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/plan_segments_ffn_rne --resident-rne --only mlp.product",
+    "mac": ""
+  },
+  "data": {
+    "id": "H3-ENC-SWIGLU-S320",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层 · RMSNorm、Gate、Up、SiLU 和乘法",
+    "shape": "S320，5120 → 25600",
+    "target": "LPU-MAX",
+    "precision": "官方分块 W8A16，BF16 形状占位输入",
+    "result": "流式编译阻塞",
+    "error": null,
+    "cosine": null,
+    "cycles": null,
+    "mxm": null,
+    "vxm": null,
+    "timing": null,
+    "container_kib": null,
+    "host_ops": null,
+    "progress": "原图每颗 MXM 为 3200 条，直接编译和 Plan 回读一致。旧 VXM 导出失败，公共流式路径编译尚有阻塞。",
+    "todo": "核对公共 VXM 路径对流式算术与布局的限制。",
+    "review": "未做数值验收",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": null,
+    "net_window": null
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "progress": {
+      "comment": [
+        "基线程序与一次编译的对照见 results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/plan_segments_ffn/mlp.product/direct/comparison.json",
+        "Codex"
+      ]
+    }
+  }
+}

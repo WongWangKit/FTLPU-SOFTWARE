@@ -156,10 +156,15 @@ add_library(ftlpu_software
 
 if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/mxm/native_instruction.hpp"
     AND EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp"
-    AND tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND lane_bytes EQUAL 1
-    AND mem_slices GREATER_EQUAL 52)
+    AND tile_rows GREATER 0 AND tile_lanes GREATER 0 AND lane_bytes EQUAL 1
+    AND mem_slices GREATER_EQUAL 34)
+    # Standalone MXM uses the target's full physical row. The fused FFN
+    # and MoE layouts still reserve slices through 51 on a 32-byte target.
     target_sources(ftlpu_software PRIVATE src/runtime/native_projection.cpp)
     set(FTLPU_HAS_NMX2_PROJECTION ON PARENT_SCOPE)
+    if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52)
+        set(FTLPU_HAS_NMX2_FFN ON PARENT_SCOPE)
+    endif()
 endif()
 
 if(FTLPU_HAS_CSA2_RADIX)

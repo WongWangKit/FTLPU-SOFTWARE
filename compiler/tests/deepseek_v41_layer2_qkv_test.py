@@ -1,5 +1,7 @@
 """CSA Q and layer-local window KV via shared projection, norm and YaRN RoPE."""
 import argparse,csv,json,hashlib,re
+from bisect import bisect_right
+from collections import Counter
 from pathlib import Path
 import numpy as np
 from deepseek_v41_swa_test import Model,check_native_projections
@@ -9,7 +11,68 @@ from import_deepseek_v41_layer0_qkv import REVISION,pinned_config
 from import_deepseek_v41_sparse_attention import SPECS
 from import_hf_decoder_layer import read_bf16,bf16
 
-def write_projection_page_trace(out, graph):
+def task_page_events(out, graph, record):
+    # DeviceTaskImages retains the graph's binding indices. Task-local
+    # cycle and page numbers restart, while the trace timestamps are shared.
+    cuts = [image['schedule_start'] for image in record['tasks']]
+    intervals = record['timing']['invocations']
+    nodes = {n['node']: n for n in graph['nodes']}
+    task_for = {p['binding']: bisect_right(cuts,nodes[p['consumer_node']]['nominal_start'])-1
+                for p in graph['weight_page_placements']}
+    events = {}
+    wait_ends = Counter()
+    with (out/'runtime.pipeline.csv').open(newline='',encoding='utf-8-sig') as src:
+        for row in csv.DictReader(src):
+            if row['resource'] == 'ICU.PageReadyWait':
+                # A compressed row can represent equal waits in different tasks.
+                length = int(row['end']) - int(row['start'])
+                for j in range(int(row['outer_count'])):
+                    end = int(row['end']) + j * int(row['outer_interval'])
+                    skip = int(j == 0 and int(row['skip_first']) != 0)
+                    for i in range(skip, int(row['inner_count'])):
+                        wait_ends[end + i * int(row['inner_interval'])] += length
+                continue
+            if row['resource'] not in ('C2C.E.Prefetch','C2C.W.Prefetch'):
+                continue
+            detail = dict(re.findall(r'(\w+)=(\S+)',row['detail']))
+            if 'bindings' not in detail:
+                continue
+            start, end = int(row['start']), int(row['end'])
+            assert int(row['inner_count'])*int(row['outer_count']) == 1
+            # transport_ready and actual_ready inside detail share a local
+            # clock. Only the transfer interval itself is on the CSV clock.
+            ready = end + int(detail['actual_ready']) - int(detail['transport_ready'])
+            for binding in map(int,detail['bindings'].split('+')):
+                if binding not in task_for:
+                    continue
+                task = task_for[binding]
+                assert task >= 0
+                origin = intervals[task][0]
+                event = dict(task=task,page=int(detail['page']),bank=int(detail['bank']),
+                             invocation_start=origin,consumer=int(detail['consumer_cycle']),
+                             actual_start=start,transport_ready=end,actual_ready=ready,
+                             start_relative_to_invocation=start-origin,ready_relative_to_invocation=ready-origin)
+                if events.setdefault(binding, event) != event:
+                    raise ValueError(f'Inconsistent runtime prefetch for task {task} binding {binding}')
+    if task_for.keys() != events.keys():
+        raise ValueError(f'Missing runtime weight page bindings: {task_for.keys()-events.keys()}')
+    first = {}
+    ends = Counter(event['transport_ready'] for event in events.values())
+    for event in events.values():
+        task, start = event['task'], event['actual_start']
+        assert intervals[task][0] <= start < event['actual_ready'] <= intervals[task][1]
+        first[task] = min(first.get(task, start), start)
+    # Attribute a barrier only when its completion identifies one page.
+    # These are raw wait events, not the utilization denominator, which
+    # separately excludes waits that overlap productive arithmetic.
+    for event in events.values():
+        end = event['transport_ready']
+        event['actual_task_start'] = int(event['actual_start'] == first[event['task']])
+        event['actual_page_wait'] = wait_ends[end] if ends[end] == 1 else None
+    return events
+
+
+def write_projection_page_trace(out, graph, record=None):
     # Estimates use a projection-local cold origin; actual timestamps use the
     # invocation clock. Durations can be compared without aligning the origins.
     estimates={}
@@ -17,28 +80,38 @@ def write_projection_page_trace(out, graph):
         if decision.get('selected')=='bandwidth_fp8_weight_pages':
             for i,event in enumerate(decision['estimated_pages']):
                 estimates[f"{decision['node']}.page{i}"]=event
-    actual={}
-    for line in (out/'execution.log').read_text().splitlines():
-        if 'FTLPU executable page complete:' in line:
-            event={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',line)}
-            actual[event['binding'],event['page']]=event
+    device = record and record.get('device_tasks')
+    actual = task_page_events(out,graph,record) if device else {}
+    if not device:
+        for line in (out/'execution.log').read_text().splitlines():
+            if 'FTLPU executable page complete:' in line:
+                event={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',line)}
+                if event['page']==0:
+                    actual[event['binding']]=event
     nodes={n['node']:n for n in graph['nodes']}
     columns=['node','binding','bank','estimated_bytes','estimated_launch_local','estimated_ready_local',
              'estimated_demand_local','estimated_wait','estimated_compute','scheduled_consumer',
              'actual_start','actual_ready','actual_transfer_cycles']
+    extra=['task','page','invocation_start','transport_ready','start_relative_to_invocation',
+           'ready_relative_to_invocation','actual_task_start','actual_page_wait'] if device else []
+    predicted=['mxm_runs','task_start','task_launch_cycles','task_wait'] if device else []
     with (out/'projection_pages.csv').open('w',newline='',encoding='utf-8') as f:
-        writer=csv.writer(f); writer.writerow(columns)
+        writer=csv.writer(f); writer.writerow(columns+extra+['estimated_'+k for k in predicted])
         for p in sorted(graph['weight_page_placements'],key=lambda p:p['consumer_node']):
             name=nodes[p['consumer_node']]['name']
             est=estimates.get(name,{})
-            obs=actual.get((p['binding'],0),{})
+            obs=actual.get(p['binding'],{})
+            if device:
+                assert obs['bank']==p['bank']
             writer.writerow([name,p['binding'],p['bank'],
                 *(est.get(k) for k in ('transfer_bytes','earliest_launch','ready','consumer_demand','wait','compute_cycles')),
                 obs.get('consumer'),obs.get('actual_start'),obs.get('actual_ready'),
-                obs['actual_ready']-obs['actual_start'] if obs else None])
+                obs['actual_ready']-obs['actual_start'] if obs else None,*(obs[k] for k in extra),
+                *(est.get(k) for k in predicted)])
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--device-tasks',action='store_true',help='Run the compiler-generated resident task package on the native backend')
     p.add_argument('--schedule-backend-dir',type=Path,help='Replay the generated Schedule with a matched encoder and runtime build')
     p.add_argument('--plan-compiler-dir',type=Path,help='Generate Plan IR with this compiler before binding it to the Kernel')
     p.add_argument('--projection-paging',choices=('capacity','bandwidth-uniform','bandwidth-local','bandwidth'),default='capacity')
@@ -50,6 +123,8 @@ def main():
     p.add_argument('--previous-qkv',type=Path,help='Append one decode token to the window from an accepted run')
     p.add_argument('--batch-position',type=int,help='Project one token for each of 32 requests at this absolute position; the core updates their rings')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
+    if a.device_tasks and (a.schedule_backend_dir or a.plan_compiler_dir):
+        p.error('--device-tasks cannot be combined with Plan or Schedule replay')
     meta=json.loads((a.weights/'provenance.json').read_text());m=Model(out,False)
     layer=meta['layer']
     config=json.loads(pinned_config())['text_config'];yarn=config['rope_scaling']
@@ -135,11 +210,13 @@ def main():
             input_source=str(a.normalized_input or a.input_run) if (a.normalized_input or a.input_run) else 'independent seeded post-attention-norm input',
             precision='BF16 activation and window cache; official FP8/E8M0 projection weights decoded to BF16; FP32 accumulation',
             limits={'relative_l2':.01,'cosine':.9999})
+        if a.device_tasks:
+            metadata['logical_macs_by_op']=dict(q_a=t*5120*1280,q_b=t*1280*32768,kv_raw=t*5120*512)
         record,actual=execute(a,m,list(gold),gold,{n:'bf16' for n in gold},
             f'layer{layer} real FP8 weights/BF16 activation Q and layer-local Window KV',metadata,export_columns=False)
         record['projection_structure']=check_native_projections(out,'qkv','bf16-activation',t)
         graph=json.loads((out/'graph_plan.json').read_text())
-        write_projection_page_trace(out,graph)
+        write_projection_page_trace(out,graph,record)
         if a.projection_paging!='capacity' and t==32:
             plans={p['node']:p for p in graph['strategy_selections']
                    if p.get('selected')=='bandwidth_fp8_weight_pages'}

@@ -13,7 +13,7 @@
 #include "ftlpu/compiler/Target/native_w8_tile.hpp"
 #include "ftlpu/core/stream.hpp"
 #include "DirectDomainEmitterUtils.hpp"
-#include "ftlpu/vxm/program.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/resident_vector_domain.hpp"
 #include "FfnEmitterUtils.hpp"
 #include "SiluMultiplyChain.hpp"
 #include "AttentionEmitterUtils.hpp"

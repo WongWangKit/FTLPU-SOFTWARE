@@ -591,14 +591,20 @@ try {
     if (argc < 3)
         throw std::runtime_error(
             "usage: ftlpu_icu_program_export program.ftlpu output_directory "
-            "[--pre-execution-dir directory] [--compute-imem-segments]");
+            "[--pre-execution-dir directory] [--compute-imem-segments] [--native-block index]");
     std::optional<std::filesystem::path> preExecutionDirectory;
+    std::optional<std::size_t> nativeBlock;
     bool exportComputeSegments = false;
     for (int argument = 3; argument < argc; ++argument) {
         const std::string_view option = argv[argument];
         if (option == "--pre-execution-dir" && argument + 1 < argc)
             preExecutionDirectory = argv[++argument];
-        else if (option == "--compute-imem-segments")
+        else if (option == "--native-block" && argument + 1 < argc) {
+            const std::string index = argv[++argument];
+            if (nativeBlock || index.empty() || index.find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error("expected one zero-based native block index");
+            nativeBlock = std::stoull(index);
+        } else if (option == "--compute-imem-segments")
             exportComputeSegments = true;
         else
             throw std::runtime_error("unknown or incomplete export option: " + std::string(option));
@@ -606,8 +612,13 @@ try {
     const auto input = std::filesystem::absolute(argv[1]).lexically_normal();
     const auto outputDirectory =
         std::filesystem::absolute(argv[2]).lexically_normal();
-    const auto program =
+    const auto container =
         ftlpu::software::runtime::read_binary_program(input);
+    if (!nativeBlock && !container.native_blocks.empty())
+        throw std::runtime_error("paged program requires --native-block index for each launch");
+    if (nativeBlock && *nativeBlock >= container.native_blocks.size())
+        throw std::runtime_error("native block index out of range");
+    const auto& program = nativeBlock ? container.native_blocks[*nativeBlock] : container;
     std::vector<ftlpu::software::runtime::BinaryProgram> preExecution;
     if (preExecutionDirectory) {
         std::vector<std::pair<std::size_t, std::filesystem::path>> files;

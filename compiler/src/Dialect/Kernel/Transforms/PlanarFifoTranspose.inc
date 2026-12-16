@@ -14,14 +14,35 @@ std::optional<FifoCaptureWord> fifoCaptureWord(const Tensor &value,I row) {
   const auto &src=planner.nodes[first.node].outputs[first.output];
   const bool pair=text(home,"kind")=="fp16_hemisphere_pair_planar";
   const auto hemisphere=text(home,"hemisphere");
+  if (text(home,"kind")=="token_partition_planar" && packedResultSides.count(first.node)) {
+    const auto owners=home.getAs<mlir::ArrayAttr>("partition_row_sides");
+    const auto slots=home.getAs<mlir::ArrayAttr>("partition_row_indices");
+    const I height=field(home,"partition_storage_rows");
+    if (!owners || !slots || src.shape.size()!=2 || height<=0 || hemisphere!="both" ||
+        slices(home).size()!=2 || field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
+        home.get("planar_read") || home.get("storage_shape") || home.get("storage_offset") ||
+        !fc::plan::fifoWordView(value.refs,row*cols,cols,src.shape[0],src.shape[1],word,false,-1))
+      return {};
+    const I logical=first.index/src.shape[1];
+    if (logical>=I(owners.size()) || logical>=I(slots.size()))return {};
+    const I side=llvm::cast<mlir::IntegerAttr>(owners[logical]).getInt();
+    const I slot=llvm::cast<mlir::IntegerAttr>(slots[logical]).getInt();
+    const I offset=(first.index%src.shape[1]/word)*height+slot;
+    if(side!=packedResultSides.at(first.node).at(logical) || slot<0 || slot>=height ||
+       offset>=field(home,"instruction_count")) return {};
+    return FifoCaptureWord{home,offset,side};
+  }
   if (src.shape.size()!=2 || (!pair && text(home,"kind")!="fp16_pair_planar") ||
-      slices(home).size()!=2 || field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
+      slices(home).size()!=2 || field(home,"address_stride")!=1 || (!pair && field(home,"bank_tile_rows")) ||
       home.get("planar_read") || home.get("storage_shape") || home.get("storage_offset") ||
       (hemisphere!="both" && hemisphere!="east" && hemisphere!="west")) return {};
   auto capture=fc::plan::fifoWordView(value.refs,row*cols,cols,src.shape[0],src.shape[1],word,
       pair,hemisphere=="both"?-1:int(hemisphere=="west"));
   if (!capture || capture->offset>=field(home,"instruction_count")) return {};
-  return FifoCaptureWord{home,capture->offset,capture->side};
+  const I stripe=field(home,"bank_tile_rows");
+  auto readHome=stripe?s.change(home,J{{"bank",field(home,"bank")^((capture->offset/stripe)%2)},
+                                       {"bank_tile_rows",0}}):home;
+  return FifoCaptureWord{readHome,capture->offset,capture->side};
 }
 
 void planGatheredFifo(I ni) {

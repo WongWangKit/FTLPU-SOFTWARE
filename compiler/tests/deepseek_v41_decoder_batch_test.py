@@ -20,6 +20,8 @@ def main():
                    help='Directory with the C++ host Engram history/hash executable')
     p.add_argument('--build-dir',type=Path,default=Path('build-ftlpu-vs2026-direct'))
     p.add_argument('--results',type=Path,default=Path('results'))
+    p.add_argument('--run-root',type=Path,help='Separate device output tree, keeping --results for input fixtures')
+    p.add_argument('--target-config',type=Path,help='Hardware for this run. Requires a separate --run-root.')
     p.add_argument('--step',type=int,default=1)
     stages=('engram','entry','norm','qkv','attention','global','indexer','core','tail','verify')
     p.add_argument('--from-stage',choices=stages,default='engram')
@@ -27,23 +29,26 @@ def main():
     a=p.parse_args()
     results=a.results.resolve()
     package=results/f'deepseek_v41_flash_layer{a.layer}_attention'
-    root=results/f'deepseek_v41_flash_layer{a.layer}_pre_moe_decode_b32'/f'step{a.step}'
+    root=(a.run_root or results).resolve()/f'deepseek_v41_flash_layer{a.layer}_pre_moe_decode_b32'/f'step{a.step}'
     root.mkdir(parents=True,exist_ok=True)
     position=31+a.step
     assert 1<=a.step and position<128
     cfg=results/'deepseek_v41_flash_assessment/official_config.json'
     weights=package/'output_weights'
     qkv_weights=package/'weights'
-    a.target_config=results/'deepseek_v41_flash_layer20_attention/entry/target_config.json'
+    fixture_target=results/'deepseek_v41_flash_layer20_attention/entry/target_config.json'
     if a.layer==2:
         package=results/'deepseek_v41_flash_layer2_pre_moe_prefill'
         weights=package/'weights_combined'
         qkv_weights=results/'deepseek_v41_flash_layer2_sparse_attention_prefill/weights'
-        a.target_config=results/'deepseek_v41_flash_layer2_mhc_entry_prefill/target_config.json'
+        fixture_target=results/'deepseek_v41_flash_layer2_mhc_entry_prefill/target_config.json'
     elif a.layer in (3,14):
         package=results/f'deepseek_v41_flash_layer{a.layer}_attn_prefill'
         weights=qkv_weights=package/'weights'
-        a.target_config=package/('connected/entry' if a.layer==14 else 'entry')/'target_config.json'
+        fixture_target=package/('connected/entry' if a.layer==14 else 'entry')/'target_config.json'
+    if a.target_config and (not a.run_root or a.run_root.resolve()==results):
+        p.error('Choose a separate --run-root for an explicit hardware target')
+    a.target_config=(a.target_config or fixture_target).resolve()
     a.qkv_weights=qkv_weights
     a.output_weights=weights
     common=['--build-dir',a.build_dir.resolve(),'--target-config',a.target_config]

@@ -272,6 +272,24 @@ def link(url, out):
     return Path(os.path.relpath(target, out)).as_posix()
 
 
+def active_view(book, cases):
+    """Keep the imported ledger intact. Publish only the current adaptation scope."""
+    excluded = {"qwen25", "qwen35"}
+    sheets = [s for s in book["sheets"] if s["group"] not in excluded and
+              s["title"] not in ("部署就绪度","覆盖度矩阵")]
+    order = {"Qwen4":0, "H3":1, "DeepSeek4.1":2, "DeepSeek4.1 Decode":3}
+    book["sheets"] = sorted(sheets, key=lambda x: order.get(x["title"],4 if x["group"] else 5))
+    titles = {s["title"] for s in sheets}
+    selected = [c for c in cases if c["sheet"] in titles and
+                (c["sheet"] != "H3" or str(c["data"]["target"]).startswith("LPU-MAX"))]
+    selected.sort(key=lambda c: order.get(c["sheet"],4))
+    for sheet in sheets:
+        if sheet["title"] in order:
+            sheet["rows"][2][0] = ("按配置独立验收。旧结果仅供复核。利用率按含外存 / 净窗口排列，"
+                                   "两个分母见 Z、AA 列。双窗口齐全不等于模型通过。")
+    return selected
+
+
 def materialize(book, cases, out):
     hidden = 0
 
@@ -304,6 +322,14 @@ def materialize(book, cases, out):
 
 
 def render(book, cases):
+    import regression
+    import local_checks
+    book["regression"] = regression.dashboard(cases)
+    local_checks.attach(book["regression"], ROOT, regression.OUT,
+                        regression.runner.digest(regression.PLAN), pipeline_link)
+    for row in (book["regression"] or {}).get("core", []):
+        if row.get("trace") and Path(row["trace"]).is_relative_to(ROOT):
+            row["pipeline"] = pipeline_link(Path(row["trace"]))
     payload = dict(book=book, cases=cases, fields=FIELDS, labels=TRACK, stages=STAGES)
     js = json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")
     return (HERE / "dashboard.html").read_text(encoding="utf-8").replace("/*DATA*/", js)
@@ -367,6 +393,9 @@ def main():
         migrate(args.source, args.new_directory)
         return
     book, cases = load(args.data)
+    if args.data.resolve() == DATA.resolve() and args.action in ("validate", "html", "build"):
+        import regression
+        regression.catalog(cases)
     if args.action == "validate":
         return
     if args.action == "new":
@@ -385,6 +414,9 @@ def main():
         claim(args.data, cases, args.key, args.owner, args.stage, args.blocker, args.next_action)
         return
     out = args.out.resolve()
+    if (args.data/"test_plan.json").is_file():
+        cases = active_view(book, cases)
+        print(f"看板收录 {len(cases)} 条档案")
     materialize(book, cases, out)
     html = render(book, cases)
     publish(out / "index.html", lambda path: path.write_text(html, encoding="utf-8"))
@@ -397,5 +429,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, ImportError) as exc:
+    except (OSError, ValueError, KeyError, ImportError, RuntimeError) as exc:
         sys.exit(str(exc))

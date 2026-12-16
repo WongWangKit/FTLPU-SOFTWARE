@@ -625,16 +625,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             // must supply descending logical N, in a single SR, for the whole
             // physical K tile. Keep the Plan's activation/scale/result homes.
             const auto weightKind = weightPlacement.getAs<mlir::StringAttr>("kind");
+            using WS = target::NativeProjectionTiming;
             if (weightKind && weightKind.getValue() == "w8a16_mxm_weight_striped" &&
                 inputType.getElementType().isBF16() && stripeCount == 1 &&
                 !op.getConfig().contains("yield_before_final_compute") &&
-                tile == hw::kTileRows * hw::kLanesPerTile &&
-                target.throughput().tile_rows == hw::kTileRows &&
-                target.throughput().lanes_per_tile == hw::kLanesPerTile) {
-                const int64_t fabric = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
-                const auto hop = [&](int64_t slice) -> int64_t {
-                    return fabric - slice / static_cast<int64_t>(hw::kMemSlicesPerGroup);
-                };
+                WS::fits(target)) {
                 const int64_t weightBank = weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
                 const int64_t scaleBank = home.getAs<mlir::IntegerAttr>("bank").getInt();
                 const int64_t scaleBase = home.getAs<mlir::IntegerAttr>("base_row").getInt();
@@ -648,7 +643,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 if (liveTiles <= 0 || liveTiles > n / tile ||
                     (resultStripe && resultStripe.getInt() && resultStripe.getInt() != m))
                     return op.emitOpError("invalid native W8 result tile placement");
-                int64_t cursor = stagingEnd + fabric + 1;
+                int64_t cursor = stagingEnd + WS::launch;
                 int64_t ready = cursor;
                 const auto chain=op.getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
                 const bool startsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()==0;
@@ -657,6 +652,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 if (chain && (outputGroups>unitsPerSide || groupsPerTile!=1 || (reverse && reverse.getValue())))
                     return op.emitOpError("ACC handoff requires a fixed output tile per MXM");
                 const bool paired = weightPlacement.contains("paired_w8_stripes");
+                const bool dualDrain=op.getConfig().contains("paired_planar_drain");
+                if (dualDrain && (!paired || (endsReduction && (fp32Partial || !resultStripe ||
+                        resultStripe.getInt()!=m || resultSlices.size()!=2))))
+                    return op.emitOpError("paired planar drain requires independent BF16 result banks");
                 if (paired != op.getConfig().contains("paired_w8_stripes") ||
                     (paired && (!chain || unitsPerSide != 2 || outputGroups != 2 ||
                         liveTiles != 4 || stripes != 8 || !pingPong || m != tile)))
@@ -686,12 +685,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         bool prefetch = pingPong && (kb + 1 < reductionBlocks || nextUnit || pairedEgress);
                         // The two scale bytes use the same queues on successive
                         // cycles. Align both Computes to the later Load; issue
-                        // just one broadcast activation. Drain final outputs
-                        // serially because they still share result ports.
-                        const bool broadcast = paired && !last;
+                        // just one broadcast activation. Serialize result bursts
+                        // only if they still share their MEM or SR ports.
+                        const bool broadcast = paired && (!last || dualDrain);
                         const int64_t parameter = cursor + (broadcast ? g : 0);
-                        const int64_t load = parameter + 1;
-                        const int64_t compute = cursor + 1 + int64_t(broadcast) + tile + rtl::Config::dequant_stages + 1;
+                        const int64_t load = parameter + WS::loadOffset;
+                        const int64_t compute = cursor + int64_t(broadcast) + WS::computeOffset(tile);
                         // The resident product uses fixed VXM inputs and
                         // outputs on SR 0..3, 8..9, 16..21 (folded IDs).
                         const bool productWindow=op.getConfig().contains("resident_product_overlap");
@@ -702,8 +701,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         const int64_t weightStream = activationWindow ? (paired && g ? 26 : 24)
                             : paired && g ? 6 : productWindow ? 4 : 0;
                         const int64_t activationPort=activationWindow?30:productWindow?14:8;
-                        const int64_t resultPort=productWindow?44:48;
-                        const int64_t result = compute + native_mxm_backend_offset() + rtl::Config::backend_latency;
+                        // Keep both output pairs below the VXM's second hemisphere
+                        // input ports while the activation and projection overlap.
+                        const bool pairedPorts=op.getConfig().contains("paired_activation_ports");
+                        const int64_t resultPort=(productWindow?44:48)+
+                            ((dualDrain || pairedPorts)?2*(g%unitsPerSide):0);
+                        const int64_t result = compute + WS::resultOffset();
                         for (int64_t side = 0; side < 2; ++side) {
                             if (2*g + (reverse && reverse.getValue() ? 1-side : side) >= liveTiles) continue;
                             const auto unit = side * unitsPerSide + g % unitsPerSide;
@@ -711,7 +714,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             const auto read = [&](int64_t at, int64_t slice, int64_t row, int64_t port,
                                 int64_t count, int64_t interval, int64_t stride, int64_t bank,
                                 int64_t binding = -1, int64_t page = -1) {
-                                emitMem(rewriter,op.getLoc(),at-hop(slice),base+slice,"read",row,port,
+                                emitMem(rewriter,op.getLoc(),at-WS::hop(slice),base+slice,"read",row,port,
                                     count,interval,stride,"sram",binding,bank,page);
                                 op->getPrevNode()->setAttr("delay3",rewriter.getBoolAttr(true));
                             };
@@ -728,15 +731,19 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             }
                             const auto source = nativeInputs ? nativeWordsFor(side)[kb] : inputPlacement;
                             const auto inputPlanes = slices(source);
+                            const auto sourceBank = source.getAs<mlir::IntegerAttr>("bank").getInt();
+                            // Scale and activation reads have separate SR ports.
+                            // Only a shared (slice, bank) serializes them on
+                            // one MEM ICU. Keep the weight route exclusion.
                             for (auto slice : inputPlanes)
                                 if (llvm::is_contained(weightSlices, slice) ||
-                                    llvm::is_contained(planes, slice))
+                                    (sourceBank == scaleBank && llvm::is_contained(planes, slice)))
                                     prefetch = false;
                             const auto row = nativeInputs ? source.getAs<mlir::IntegerAttr>("base_row").getInt() : inputBase+kb*m;
                             const auto stride = source.getAs<mlir::IntegerAttr>("logical_row_stride");
                             if (!broadcast || !g) for (int byte = 0; byte < 2; ++byte)
                                 read(compute,inputPlanes[byte],row,activationPort+byte,m,1,stride?stride.getInt():1,
-                                    source.getAs<mlir::IntegerAttr>("bank").getInt(),nativeInputs?-1:inputBinding);
+                                    sourceBank,nativeInputs?-1:inputBinding);
                             mlir::OperationState state(op.getLoc(),NativeW8TileOp::getOperationName());
                             const auto field = [&](llvm::StringRef name,int64_t v) {
                                 state.addAttribute(name,rewriter.getI64IntegerAttr(v));
@@ -757,7 +764,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
                                 for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
                                     const auto slice = resultSlices[b];
-                                    const auto write = result+hop(slice)+1;
+                                    const auto write = result + WS::writeOffset(slice);
                                     emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+g*m,
                                         resultPort+b,m,1,1,"sram",-1,bank);
                                     ready = std::max(ready,write+m);
@@ -766,7 +773,21 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         }
                         ready = std::max(ready,result+m);
                         if (broadcast && g == 0) continue;
-                        const int64_t drained = ready + fabric + 1;
+                        const int64_t drained = ready + WS::launch;
+                        if (op.getConfig().contains("resident_k_chain") &&
+                            (!endsReduction || op.getConfig().contains("resident_join_next")) &&
+                            kb+1==reductionBlocks && g+1==outputGroups) {
+                            if ((!dualDrain && outputGroups!=1) || reductionBlocks%2 || !pingPong || stagingEnd)
+                                return op.emitOpError("resident K boundary has incompatible WS phase");
+                            // Same dependency as two successive K blocks in one page.
+                            // The successor's local cursor already includes WS::launch.
+                            const auto next=cursor+WS::prefetchPeriod(tile,m,period,compute-cursor,false)-WS::launch;
+                            mlir::OperationState edge(op.getLoc(),TimelineOp::getOperationName());
+                            edge.addAttribute("name",rewriter.getStringAttr("resident_ws.next_k"));
+                            edge.addAttribute("start",rewriter.getI64IntegerAttr(next-1));
+                            edge.addAttribute("end",rewriter.getI64IntegerAttr(next));
+                            rewriter.create(edge);
+                        }
                         if (prefetch) {
                             // Compute and Backend shift by the same amount on
                             // successive tiles. It is the next Backend read,
@@ -775,20 +796,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // avoid both same-row hazards and parity conflicts.
                             // The previous load has finished at compute, and
                             // the next load uses an alternate buffer or unit.
-                            const int64_t accPeriod = m + rtl::Config::read_to_write;
                             if (pairedEgress)
                                 cursor += m; // different unit, no same-ACC dependency
-                            else if (fp8Blocks && !paired && !nextUnit) {
-                                // Independent parameter, load and compute streams.
-                                // Reuse the same weight bank only after the previous
-                                // compute burst. The outstanding dequant stages of
-                                // the other bank need not block a parameter read.
-                                const int64_t bankLifetime = compute - cursor + m;
-                                const int64_t bankPeriod = (bankLifetime + 1) / 2;
-                                cursor += std::max({period, accPeriod, bankPeriod, tile});
-                            }
                             else
-                                cursor = std::max(compute, cursor + std::max(period, accPeriod));
+                                cursor += WS::prefetchPeriod(tile, m, period, compute - cursor,
+                                    fp8Blocks && !paired && !nextUnit);
                         } else {
                             cursor = drained;
                         }

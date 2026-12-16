@@ -138,6 +138,29 @@ struct InitializedInternalRegion {
 std::uint64_t native_mem_release_before(
     const BinaryProgram& program, const WeightPrefetchPlan& plan)
 {
+    // A common barrier drains the preceding computation at the end of the
+    // ingress window. MEM issues after that stop belong to the resumed
+    // computation, even if they precede the MXM consumer's ready cycle.
+    // Keep the full release of any domain straddling the stop. The linker
+    // separately validates drain, page ownership and future SRAM accesses.
+    auto stop = plan.ready_cycle;
+    if (program.common_barrier_protocol) {
+        for (auto index : plan.use_indices) {
+            const auto& use = program.weight_page_uses.at(index);
+            const auto name = "c2c.window.binding:" + std::to_string(use.binding_index)
+                + ".page:" + std::to_string(use.page_index);
+            std::uint64_t latest = 0;
+            for (const auto& window : program.timelines)
+                if (window.name == name && window.start_cycle < window.end_cycle
+                    && window.end_cycle <= use.ready_cycle)
+                    latest = std::max(latest, window.end_cycle);
+            if (!latest) {
+                stop = plan.ready_cycle;
+                break;
+            }
+            stop = std::min(stop, latest);
+        }
+    }
     std::uint64_t release = 0;
     for (const auto& queue : program.queues) {
         if (queue.kind != QueueKind::Mem) continue;
@@ -190,7 +213,9 @@ std::uint64_t native_mem_release_before(
                 if (span >= std::numeric_limits<std::uint64_t>::max() - macro.start_cycle)
                     throw std::overflow_error("Macro scratch-release timeline overflows");
                 const auto end = static_cast<std::uint64_t>(macro.start_cycle) + span + 1;
-                if (end < plan.ready_cycle) queueRelease = std::max(queueRelease, end);
+                if (macro.start_cycle < stop &&
+                    (end < plan.ready_cycle || stop < plan.ready_cycle))
+                    queueRelease = std::max(queueRelease, end);
                 cursor = std::max(cursor, end);
                 ++pc;
             } else if (is_icu_control_raw_word_command(command)) {

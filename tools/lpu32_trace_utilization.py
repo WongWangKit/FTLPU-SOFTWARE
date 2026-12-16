@@ -118,13 +118,14 @@ def aggregate(stages, trace_end, ready_interval=None):
                 timeline_with_all_readbacks=trace_end, stages=stages)
 
 
-def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration=False):
+def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration=False,
+                  trace_name="runtime.pipeline.csv"):
     input_markers = {"C2C.HostInput", "C2C.TableLookup"}
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
         # A pure DMA stage completes on its final ingress event instead.
         last_invocation = last_ingress = 0
-        with (folder / "runtime.pipeline.csv").open(encoding="utf-8-sig", newline="") as stream:
+        with (folder / trace_name).open(encoding="utf-8-sig", newline="") as stream:
             for row in csv.DictReader(stream):
                 resource = row["resource"]
                 if resource != "Session.Invocation" and resource not in input_markers:
@@ -144,7 +145,7 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
     page_wait = bytearray(limit)
     masks = {**units, "Session.Invocation":invocation, "ICU.PageReadyWait":page_wait}
     first_input = None
-    with (folder / "runtime.pipeline.csv").open(encoding="utf-8-sig", newline="") as stream:
+    with (folder / trace_name).open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
             name = row["resource"]
             if name == "Session.Invocation" or name in input_markers:
@@ -184,7 +185,8 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
     if cold_duration and first_input:
         # Stage summaries store elapsed cold cycles, while the trace uses
         # absolute coordinates. Most stage traces start at cycle zero.
-        result = measure_trace(folder,first_input+limit,mxms_per_hemisphere=mxms_per_hemisphere,vxm_slots=vxm_slots)
+        result = measure_trace(folder,first_input+limit,mxms_per_hemisphere=mxms_per_hemisphere,
+                               vxm_slots=vxm_slots,trace_name=trace_name)
         wall = result["input_to_output_ready"]
         result.update(period_cycles=limit,mxm=wall["mxm"],vxm=wall["vxm"])
         result["compute_window"]["outside_invocation_cycles"] -= first_input
@@ -222,6 +224,7 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
                         outside_invocation_cycles=limit-in_session.bit_count())
     for key,capacity in (("MXM",len(mxms)),("VXM",vxm_slots)):
         count=sum((bits & live).bit_count() for name,bits in issue_bits.items() if name.startswith(key))
+        compute_window[key.lower()+"_slot_cycles"]=count
         compute_window[key.lower()]=count/(capacity*duration) if duration else None
     simultaneous = issue_bits[mxms[0]]
     for name in mxms[1:]:
@@ -231,6 +234,21 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
                 all_mxms_compute_cycles=simultaneous.bit_count(),
                 mxm=sum(v for k,v in active.items() if k.startswith("MXM"))/(len(mxms)*limit),
                 vxm=sum(v for k,v in active.items() if k.startswith("VXM"))/(vxm_slots*limit))
+
+
+def net_mxm_budget(usage, minimum_percent):
+    """Gate the measured device window using integer slot cycles, without rounding a percentage."""
+    window = usage["compute_window"]
+    cycles, capacity = window["cycles"], usage["mxm_count"]
+    busy = window["mxm_slot_cycles"]
+    if (not isinstance(minimum_percent, int) or not 1 <= minimum_percent <= 100
+            or min(cycles, capacity) <= 0 or not 0 <= busy <= capacity * cycles):
+        raise ValueError("invalid net MXM target, duration or slot count")
+    budget = busy * 100 // (capacity * minimum_percent)
+    return dict(net_target=minimum_percent / 100, meets_net_target=cycles <= budget,
+                max_net_cycles=budget, excess_net_cycles=max(0, cycles - budget),
+                net_useful_mac_utilization=usage["logical_macs"] /
+                (capacity * usage["macs_per_mxm_cycle"] * cycles))
 
 
 def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_per_mxm_cycle,

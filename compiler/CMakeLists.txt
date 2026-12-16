@@ -495,7 +495,7 @@ if(Python3_Interpreter_FOUND)
         RESULT_VARIABLE FTLPU_FRONTEND_TEST_DEPS
         OUTPUT_QUIET ERROR_QUIET)
     if(FTLPU_FRONTEND_TEST_DEPS EQUAL 0)
-        if(FTLPU_HAS_NMX2_PROJECTION)
+        if(FTLPU_HAS_NMX2_FFN)
             add_test(NAME native_ffn_device_test
                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ffn_device_test.py
                     --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>

@@ -15,6 +15,22 @@ void excludeProjectionReadQueues(const Node &page,std::vector<mlir::DictionaryAt
   };
   for (size_t i=1;i<page.in.size();++i) add(page.in[i]);
   for (auto home:page.workspaces) add(home);
+  // Native block scales are immutable external inputs, not task
+  // workspaces. The activation must avoid both banks of each IW and
+  // parameter slice: the two banks share the physical read port.
+  if(page.inputSlots.empty() || page.inputSlots[0].empty())return;
+  auto op=llvm::dyn_cast_or_null<fc::tensor::ProjectionTaskOp>(page.inputSlots[0][0].op);
+  if(!op || page.in.size()<2)return;
+  auto scale=op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home");
+  if(!scale)return;
+  mlir::Builder b(op.getContext());
+  for(auto home:{scale,page.in[1]})if(home) {
+    mlir::NamedAttrList view(home);
+    for(I bank=0;bank<s.target.memory().banks_per_slice;++bank) {
+      view.set("bank",b.getI64IntegerAttr(bank));
+      add(view.getDictionary(op.getContext()));
+    }
+  }
 }
 void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy) const {
   auto users=tileReaders.find(source);

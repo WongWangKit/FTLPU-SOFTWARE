@@ -104,7 +104,7 @@ static void schedulePairedWindowLookahead(Planner &p,std::vector<Tensor> &output
 static const llvm::StringRef projectionOverlapFlags[]={
     "projection_solve_overlap","projection_conv_overlap","activation_page_overlap",
     "paired_sum_overlap","projection_vector_overlap","projection_consumer_overlap",
-    "paired_w8_stripes","resident_product_overlap","resident_activation_overlap"};
+    "paired_w8_stripes","paired_planar_drain","paired_activation_ports","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
 
 // Keep the K order and physical owner fixed across a page boundary.
 // Intervening activation tiles may not touch the accumulator or drain
@@ -118,7 +118,8 @@ static bool residentPageRoute(Node &node) {
   // Check the actual invocation-wide route in the resulting Schedule.
   auto native=node.function.getOps<fc::schedule::NativeW8TileOp>();
   return !native.empty() && llvm::all_of(native,[](auto tile) {
-    return tile.getActivationStream()==30 && tile.getResultStream()==44 &&
+    return tile.getActivationStream()==30 &&
+        (tile.getResultStream()==44 || (tile.getUnitId()%2==1 && tile.getResultStream()==46)) &&
         (tile.getWeightStream()==24 || tile.getWeightStream()==26);
   });
 }
@@ -222,6 +223,39 @@ static bool fourMultiplyHeads(Planner &p, Node &n) {
       p.target.streams().mem_slices_per_register_group<=4;
 }
 
+// Trace the two operands of a packed SwiGLU through its channel views.
+// A plain Matmul, or a projection with unrelated activation consumers,
+// must keep the normal maximum-capacity K pages.
+static bool feedsPackedActivation(fc::kernel::MatmulOp projection) {
+  auto origin=[](mlir::Value v) {
+    while (auto *op=v.getDefiningOp()) {
+      if (auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(op)) {
+        if(alu.getKind()!="cast")break;
+        v=alu.getLhs();
+      } else if (llvm::isa<fc::kernel::ReshapeOp,fc::kernel::TransposeOp,
+                           fc::kernel::SliceRowsOp>(op)) v=op->getOperand(0);
+      else break;
+    }
+    return v;
+  };
+  if(!projection || projection.getResult().use_empty())return false;
+  auto *firstUser=*projection.getResult().getUsers().begin();
+  if(!llvm::all_of(projection.getResult().getUsers(),[&](auto *op){return op==firstUser;}))return false;
+  for(auto silu:projection->getParentOfType<mlir::func::FuncOp>().getOps<fc::kernel::VectorAluOp>()) {
+    if(silu.getKind()!="silu" || !silu.getResult().hasOneUse() ||
+       !silu.getResult().getType().getElementType().isBF16() ||
+       origin(silu.getLhs())!=projection.getResult())continue;
+    auto mul=llvm::dyn_cast<fc::kernel::VectorAluOp>(*silu.getResult().getUsers().begin());
+    if(!mul || mul.getKind()!="multiply" || mul.getUseImmediate() || mul.getReduce())continue;
+    auto up=mul.getLhs()==silu.getResult()?mul.getRhs():mul.getLhs();
+    auto shape=silu.getResult().getType();
+    if(up!=silu.getLhs() && up.getType()==shape && shape.getRank()==2 &&
+       shape.getDimSize(0)==projection.getM() && 2*shape.getDimSize(1)==projection.getN() &&
+       origin(up)==projection.getResult())return true;
+  }
+  return false;
+}
+
 // Match ready vector work to future projection pages in K order. Deadlines
 // are first uses of their completed output. Bound lookahead to two bands
 // to avoid accumulating live projection outputs in SRAM. Prefer the longer
@@ -250,6 +284,27 @@ static bool matchActivationPages(Planner &p,I begin,I last,
   std::map<I,V> before;
   std::set<I> matched;
   I boundary=last+1;
+  if(p.packActivationScales) {
+    // The long/short sequence consumes a full pair at a time. Find the
+    // earliest prefix with all possible matches. Leaving the rest at the
+    // tail lets the downstream reduction cover it, instead of inserting a
+    // standalone activation in front of the final projection band.
+    auto next=slots.begin();
+    I prefixEnd=begin;
+    for(I b=0;b<I(demand.size());++b) {
+      const auto &[deadline,band]=demand[b];
+      const I lo=b>=2?demand[b-2].first:begin;
+      while(next!=slots.end() && next->first<lo)++next;
+      for(size_t j=0;j+1<band.size() && next!=slots.end();j+=2) {
+        auto product=std::next(next);
+        if(product==slots.end() || product->first>=deadline ||
+           next->second!=2 || product->second!=1)break;
+        prefixEnd=product->first+1;
+        next=std::next(product);
+      }
+    }
+    if(prefixEnd>begin)boundary=prefixEnd;
+  }
   for(I b=I(demand.size())-1;b>=0;--b) {
     const auto &[deadline,band]=demand[b];
     const I stop=std::min(boundary,deadline);
@@ -293,6 +348,71 @@ static bool matchActivationPages(Planner &p,I begin,I last,
   order.swap(result);
   windows.swap(pairs);
   return true;
+}
+
+// Prefix pages of the next contraction need only the early K words. Keep
+// the final reduction (and hence output) after the tail. Before binding MEM,
+// give each remaining product group a distinct, independent ACC page. The
+// physical calendar still orders the FIFO, VXM, and page's native transfers.
+static std::vector<Key> overlapReductionPrefix(Planner &p,V &order,I last,I firstFree) {
+  auto &nodes=p.nodes;
+  const I count=order.size();
+  I cursor=last+1;
+  auto preparation=[](const Node &n) {
+    return !n.function && !n.recurrent && !n.drainedFifoTile && !n.deviceTaskDrain &&
+        (n.gatheredFifo || n.mirroredJoin);
+  };
+  while(cursor<count && preparation(nodes[order[cursor]]))++cursor;
+  if(cursor==count || firstFree>last)return {};
+  const I firstPage=cursor;
+  V ends;
+  for(I i=firstFree;i<=last;++i) {
+    auto &n=nodes[order[i]];
+    if(preparation(n))continue;
+    if(!independentResidentMember(n,order[i]))return {};
+    if(fourMultiplyHeads(p,n))ends.push_back(i);
+  }
+  if(ends.empty() || ends.back()!=last)return {};
+  V position(count);
+  for(I i=0;i<count;++i)position[order[i]]=i;
+  I nextK=0,begin=firstFree;
+  V result(order.begin(),order.begin()+begin);
+  std::vector<Key> windows;
+  for(I end:ends) {
+    if(cursor==count)break;
+    auto &page=nodes[order[cursor]];
+    if(!page.function || page.inputs.size()!=2 || page.inputs[0].external() ||
+       !page.inputs[1].external() || page.inputs[1].dtype!="i8" ||
+       page.deviceTaskDrain || page.function->hasAttr("ftlpu.imem_drain_after"))break;
+    auto tasks=page.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if(!llvm::hasSingleElement(tasks))break;
+    auto cfg=(*tasks.begin()).getConfig();
+    auto chain=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+    if(!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()!=nextK)break;
+    const I k=cfg.getAs<mlir::IntegerAttr>("k").getInt();
+    if(nextK+k>=chain.getAs<mlir::IntegerAttr>("total_k").getInt())break;
+    bool ready=true;
+    for(auto &t:page.inputs)for(auto src:t.refs.producers())
+      if(src.first>=0 && position[src.first]>=begin)ready=false;
+    if(!ready || page.materializedView)break;
+    nextK+=k;
+    const I anchor=result.size();
+    result.push_back(order[cursor++]);
+    // Prepare independent input mirrors and FIFO gathers in the preceding
+    // window rather than blocking the next SiLU behind its own inputs.
+    I limit=end+1;
+    while(limit<=last && preparation(nodes[order[limit]]))++limit;
+    result.insert(result.end(),order.begin()+begin,order.begin()+limit);
+    windows.emplace_back(anchor,I(result.size()));
+    begin=limit;
+  }
+  if(!windows.empty()) {
+    result.insert(result.end(),order.begin()+begin,order.begin()+last+1);
+    result.insert(result.end(),order.begin()+last+1,order.begin()+firstPage);
+    result.insert(result.end(),order.begin()+cursor,order.end());
+    order.swap(result);
+  }
+  return windows;
 }
 
 // On narrower targets, keep each reduction contiguous and only overlap
@@ -405,6 +525,8 @@ static void orderResidentProducts(Planner &p,std::vector<Tensor> &outputs) {
     std::rotate(order.begin()+next,order.begin()+next+1,order.begin()+limit);
   }
   for(I i=last+1;i<count;++i)order.push_back(i);
+  const auto tail=streamActivation ?
+      overlapReductionPrefix(p,order,last,windows.back().second+1) : std::vector<Key>{};
   applyGraphOrder(p,outputs,order);
   // Native stream bindings are invocation-wide, including the downstream
   // projection. Reserve the disjoint routing on every projection page.
@@ -416,6 +538,10 @@ static void orderResidentProducts(Planner &p,std::vector<Tensor> &outputs) {
         config.set("resident_activation_overlap",mlir::BoolAttr::get(&p.context,true));
       op->setAttr("config",config.getDictionary(&p.context));
     }
+  for(auto [anchor,limit]:tail) {
+    nodes[anchor].opensActivationWindow=true;
+    for(I j=anchor+1;j<limit;++j)nodes[j].activationWindow=anchor;
+  }
   for(auto [anchor,product]:windows) {
     auto &page=nodes[anchor];
     page.opensActivationWindow=true;
@@ -438,7 +564,34 @@ static void orderResidentProducts(Planner &p,std::vector<Tensor> &outputs) {
   }
 }
 
-static void saveTileOrder(Planner &p, mlir::ModuleOp plan) {
+// Pack complete pages into equal-capacity weight slots. Slot numbers are
+// symbolic here. Only Plan -> Tensor chooses their physical slices and banks.
+struct KPageSlot { I index,offset; };
+static std::vector<KPageSlot> packKPages(const V &sizes,I slots,I depth) {
+  std::vector<KPageSlot> result(sizes.size());
+  V order,used(slots,0);
+  for(I i=0;i<I(sizes.size());++i)order.push_back(i);
+  std::stable_sort(order.begin(),order.end(),[&](I a,I b){return sizes[a]>sizes[b];});
+  for(I i:order) {
+    I chosen=-1;
+    for(I slot=0;slot<slots;++slot)
+      if(sizes[i]>0 && sizes[i]<=depth-used[slot] &&
+         (chosen<0 || (slots==2 && used[slot]<used[chosen]))) chosen=slot;
+    if(chosen<0)return {};
+    result[i]={chosen,used[chosen]};
+    used[chosen]+=sizes[i];
+  }
+  return result;
+}
+
+// A second group below the ordinary slot leaves the low activation and
+// scale planes free. Physical reservation still has to exclude all live
+// buffers and actual queue conflicts.
+static I residentPlaneGroups(const fc::target::GraphWeightPaging &paging) {
+  return paging.slice_base>=2*paging.slice_count ? 2 : 1;
+}
+
+static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
   verifyAccReductions(p);
   mlir::Builder b(&p.context);
   constexpr I nativeImageCapacity=ftlpu::kVxmProgramMaxRuns;
@@ -465,6 +618,82 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan) {
     imageSizes.push_back(b.getI64IntegerAttr(commandCount));
     plan->setAttr("ftlpu.plan.activation_commands_per_task",b.getArrayAttr(imageSizes));
   }
+  // Only a complete, publicly returned BF16 projection may rely on
+  // diagnostic row pieces. Intermediate consumers need a different contract.
+  const auto pieces=p.policies.getAs<mlir::BoolAttr>("ftlpu.native_output_pieces");
+  const auto resident=p.policies.getAs<mlir::BoolAttr>("ftlpu.resident_projection_chain");
+  const auto &hw=p.target.throughput();
+  const I width=hw.mxm_rows;
+  const auto paging=fc::target::GraphWeightPaging::resolve(p.target,p.policies);
+  const bool requested=resident && resident.getValue();
+  bool pairedDrain=pieces && pieces.getValue() && !p.nodes.empty() &&
+      p.target.memory().banks_per_slice==2 && p.target.streams().streams_per_direction==32 &&
+      hw.mxms_per_hemisphere==2 && hw.mxm_prefill_weight_streams>=2 &&
+      hw.mxm_weight_buffers==2 && p.target.supports_mxm_weight_activation_overlap() &&
+      paging.overlap && paging.slice_count==8 && results.size()==1 &&
+      results[0].dtype=="bf16" && results[0].shape.size()==2 && results[0].shape[0]==width;
+  bool keepPages=requested && p.nodes.size()>1;
+  I nextKOffset=0;
+  mlir::Attribute chainId;
+  V pageRows,ends;
+  std::set<I> oddEnds;
+  std::set<I> waveHeads;
+  for (I i=0;i<I(p.nodes.size()) && pairedDrain;++i) {
+    auto &page=p.nodes[i];
+    if (!page.function) { pairedDrain=false; break; }
+    auto tasks=page.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if (!llvm::hasSingleElement(tasks)) { pairedDrain=false; break; }
+    const auto cfg=(*tasks.begin()).getConfig();
+    const auto reduction=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+    const I cols=cfg.getAs<mlir::IntegerAttr>("n").getInt();
+    const bool single=cols==2*width && requested;
+    if (!reduction || !reduction.get("chain") ||
+        cfg.getAs<mlir::IntegerAttr>("m").getInt()!=width ||
+        (!single && (cols!=4*width || cfg.contains("graph_live_output_columns"))) ||
+        cfg.contains("resident_product_overlap") || cfg.contains("resident_activation_overlap") ||
+        (chainId && chainId!=reduction.get("chain")) || (!requested && !ends.empty())) {
+      pairedDrain=false; break;
+    }
+    chainId=reduction.get("chain");
+    const auto k=cfg.getAs<mlir::IntegerAttr>("k").getInt();
+    keepPages &= k>0 && k%width==0 && nextKOffset%(2*width)==0 &&
+        nextKOffset==reduction.getAs<mlir::IntegerAttr>("first_k").getInt();
+    pageRows.push_back((cols/(2*width))*(k/paging.slice_count));
+    nextKOffset+=k;
+    if(nextKOffset==reduction.getAs<mlir::IntegerAttr>("total_k").getInt()) {
+      if(page.outputs.size()!=1 || page.outputs[0].dtype!="bf16")pairedDrain=false;
+      ends.push_back(i+1);
+      if(k%(2*width))oddEnds.insert(i+1);
+      chainId=mlir::Attribute();
+      nextKOffset=0;
+    }
+  }
+  pairedDrain &= !chainId && !ends.empty();
+  if(pairedDrain)for(const auto &ref:results.front().refs)
+    if(ref.output!=0 || !std::binary_search(ends.begin(),ends.end(),ref.node+1)) {
+      pairedDrain=false;break;
+    }
+  keepPages &= pairedDrain;
+  if(keepPages) {
+    // Keep each ACC reduction indivisible. Join successive output bands
+    // while all their live weights fit. Never issue into a live WS phase.
+    const I slots=2*(ends.size()>1 ? residentPlaneGroups(paging) : 1);
+    I first=0,prev=0;
+    waveHeads.insert(0);
+    for(I end:ends) {
+      auto fits=[&](I start) {
+        V sizes(pageRows.begin()+start,pageRows.begin()+end);
+        return !packKPages(sizes,slots,paging.rows).empty();
+      };
+      if(!fits(first) || (prev>first && oddEnds.count(prev))) {
+        first=prev;
+        if(!fits(first)) {keepPages=false;break;}
+        waveHeads.insert(first);
+      }
+      prev=end;
+    }
+  }
+  if(ends.size()>1 && !keepPages)pairedDrain=false;
   llvm::SmallVector<mlir::Attribute> ordered;
   for (auto &n:p.nodes) {
     mlir::NamedAttrList info;
@@ -476,8 +705,13 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan) {
       if (fourMultiplyHeads(p,n)) {
         info.set("sigmoid_scratch_planes",b.getDenseI64ArrayAttr({2,4,4,4}));
         info.set("gate_mul_heads",b.getI64IntegerAttr(4));
-        info.set("product_heads",b.getI64IntegerAttr(n.activationWindow<0?4:2));
-        if (n.activationWindow<0)
+        // A packed activation page dedicates the high forward SRs to
+        // projection ingress. Its products can use both native heads per
+        // hemisphere when the concurrent routes have independent planes.
+        const bool fullProduct=n.activationWindow<0 || (p.packActivationScales &&
+            residentPageRoute(p.nodes.at(n.activationWindow)));
+        info.set("product_heads",b.getI64IntegerAttr(fullProduct?4:2));
+        if (fullProduct)
           info.set("product_scratch_planes",b.getDenseI64ArrayAttr({4,2,2}));
       } else info.set("sigmoid_scratch_planes",b.getDenseI64ArrayAttr({2,4,4}));
     }
@@ -506,6 +740,40 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan) {
             !cfg.contains("graph_live_output_columns") &&
             fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap)
           flags.set("paired_w8_stripes",b.getBoolAttr(true));
+        // A packed projection has internal BF16 consumers. The two local
+        // groups can share one activation read on the last K block when
+        // all consumers can select the owning bank of each N word.
+        bool localDrain=p.packActivationScales && n.inputs[0].external() &&
+            flags.get("resident_activation_overlap") && flags.get("paired_w8_stripes") &&
+            n.outputs.size()==1 && n.outputs[0].dtype=="bf16" &&
+            p.target.memory().banks_per_slice==2;
+        if(localDrain) {
+          const I id=&n-p.nodes.data();
+          bool used=false;
+          for(const auto &v:results)for(auto src:v.refs.producers())
+            if(src.first==id)localDrain=false;
+          for(const auto &reader:p.nodes)for(const auto &v:reader.inputs)
+            for(auto src:v.refs.producers())if(src.first==id) {
+              used=true;
+              if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
+                 v.shape.size()==2 && v.shape[1]<=width))localDrain=false;
+            }
+          localDrain &= used;
+        }
+        // Result stream IDs are bound for the whole invocation, including
+        // the early ACC-only pages and downstream reduction.
+        if(p.packActivationScales && flags.get("resident_activation_overlap"))
+          flags.set("paired_activation_ports",b.getBoolAttr(true));
+        if ((pairedDrain || localDrain) && flags.get("paired_w8_stripes"))
+          flags.set("paired_planar_drain",b.getBoolAttr(true));
+        if (keepPages) {
+          const I page=&n-p.nodes.data();
+          flags.set("resident_k_chain",b.getBoolAttr(true));
+          if(waveHeads.count(page))flags.set("resident_wave_start",b.getBoolAttr(true));
+          if(std::binary_search(ends.begin(),ends.end(),page+1) &&
+             page+1<I(p.nodes.size()) && !waveHeads.count(page+1))
+            flags.set("resident_join_next",b.getBoolAttr(true));
+        }
         policies.push_back(flags.getDictionary(&p.context));
       });
       info.set("projections",b.getArrayAttr(policies));
@@ -570,7 +838,9 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
           auto scratch=cfg.getAs<mlir::DenseI64ArrayAttr>("product_scratch_planes");
           if (!fourMultiplyHeads(p,n) || !mul || mul.getInt()!=4 ||
               ports.asArrayRef()!=llvm::ArrayRef<int64_t>({2,4,4,4}) ||
-              !product || product.getInt()!=(n.activationWindow<0?4:2)) fail();
+              !product || (product.getInt()!=(n.activationWindow<0?4:2) &&
+              !(product.getInt()==4 && n.activationWindow>=0 && p.packActivationScales &&
+                residentPageRoute(p.nodes.at(n.activationWindow))))) fail();
           gate.function->setAttr("ftlpu.gate_mul_heads",mul);
           if (product.getInt()==4) {
             if (!scratch || scratch.asArrayRef()!=llvm::ArrayRef<int64_t>({4,2,2})) fail();

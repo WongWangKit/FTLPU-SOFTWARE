@@ -1,0 +1,949 @@
+{
+  "version": 2,
+  "levels": [
+    {
+      "id": "L0",
+      "name": "硬件约束",
+      "checks": [
+        "imem_capacity_test",
+        "macro_queue_link_test",
+        "binary_queue_control_test"
+      ],
+      "contract": "目标描述、指令容量与队列顺序。超限必须拒绝执行。"
+    },
+    {
+      "id": "L1",
+      "name": "公共算子",
+      "checks": [
+        "partial_rope_bias_test",
+        "weight_page_builder_target_tail_test"
+      ],
+      "contract": "公共算子检查与模型形状探针分开计数。合成输入仅验证算子，不代表官方权重或子图通过。"
+    },
+    {
+      "id": "L2",
+      "name": "子图与流水",
+      "contract": "局部输出、缓存与段间交接。停止在 MoE 输入的结果只计子图。"
+    },
+    {
+      "id": "L3",
+      "name": "完整层",
+      "contract": "从层输入到最终残差输出，同时检查所有持久状态。"
+    },
+    {
+      "id": "L4",
+      "name": "完整模型",
+      "contract": "从真实输入到最终输出。文本需覆盖嵌入、多层、LM head 和连续生成，H3 需覆盖条件、去噪与解码。"
+    }
+  ],
+  "legacy": [
+    {
+      "id": "R01",
+      "key": "qwen25/Q25-P",
+      "level": "L3",
+      "name": "Qwen2.5 · Prefill",
+      "shape": "B1 · S32 · H1536",
+      "precision": "合成 W8A16",
+      "contract": "hidden、K、V",
+      "entry": [
+        "qwen2_5_1_5b",
+        "prefill"
+      ]
+    },
+    {
+      "id": "R02",
+      "key": "qwen25/Q25-D",
+      "level": "L3",
+      "name": "Qwen2.5 · Decode",
+      "shape": "B1 · past32 + 1",
+      "precision": "合成 W8A16",
+      "contract": "hidden、历史 KV 逐字节不变、新增 K/V 单独检查",
+      "entry": [
+        "qwen2_5_1_5b",
+        "decode"
+      ]
+    },
+    {
+      "id": "R03",
+      "key": "qwen35/Q35-L",
+      "level": "L3",
+      "name": "Qwen3.5 · Linear",
+      "shape": "L0 · B1 · S32",
+      "precision": "官方 W8A16",
+      "contract": "hidden、recurrent state、Conv state",
+      "entry": [
+        "qwen3_5_0_8b",
+        "prefill"
+      ]
+    },
+    {
+      "id": "R04",
+      "key": "qwen35/Q35-F",
+      "level": "L3",
+      "name": "Qwen3.5 · Full",
+      "shape": "L3 · B1 · S32",
+      "precision": "官方 W8A16",
+      "contract": "hidden、K、V，含 FFN",
+      "script": "qwen3_5_planar_decoder_layer_test.py"
+    }
+  ],
+  "matrix": [
+    {
+      "code": "Q4-QK",
+      "family": "Qwen4",
+      "level": "L1",
+      "priority": "P0",
+      "name": "QSA 索引器 · 513 组原始点积",
+      "shape": "[4,128] × [513,128]ᵀ",
+      "precision": "合成 BF16 → FP32",
+      "contract": "合成整数输入。验证缩放前 QKᵀ 的 2052 个 FP32 值逐字节一致、host 算子为零。无持久状态，不含打分归约、选块或 Softmax。",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-QK-32",
+        "LPU-MAX": "extra/qwen4/Q4-QK-MAX"
+      },
+      "probe": [
+        4,
+        128,
+        513
+      ]
+    },
+    {
+      "code": "DS-QK",
+      "family": "DS",
+      "level": "L1",
+      "priority": "P0",
+      "name": "索引器 · 513 组原始点积",
+      "shape": "[32,128] × [513,128]ᵀ",
+      "precision": "合成 BF16 → FP32",
+      "contract": "合成整数输入。验证缩放前 QKᵀ 的 16416 个 FP32 值逐字节一致、host 算子为零。无持久状态，不含打分归约、选块或 Softmax。",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-QK-32",
+        "LPU-MAX": "deepseek41/prefill/DS-QK-MAX"
+      },
+      "probe": [
+        32,
+        128,
+        513
+      ]
+    },
+    {
+      "code": "H3-JOINT-QK",
+      "family": "H3",
+      "level": "L1",
+      "priority": "P0",
+      "name": "联合注意力 · 单头原始点积",
+      "shape": "[8,128] × [8,128]ᵀ",
+      "precision": "合成 BF16 → FP32",
+      "contract": "合成整数输入。验证缩放前 QKᵀ 的 64 个 FP32 值逐字节一致、host 算子为零。无持久状态，不含打分归约、选块或 Softmax。",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-JOINT-QK-MAX"
+      },
+      "probe": [
+        8,
+        128,
+        8
+      ]
+    },
+    {
+      "code": "Q4-HC",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "四路门控残差",
+      "shape": "B1 · S32 · 4×2048 · rank 256",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "四路不等输入，逐路核验混合、门控和残差写回，检查流顺序与别名",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-HC-32",
+        "LPU-MAX": "extra/qwen4/Q4-HC-MAX"
+      }
+    },
+    {
+      "code": "Q4-GDN-P",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Gated DeltaNet · Prefill",
+      "shape": "B1 · S32 · QK16/V32 · D128",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "逐 token 对照输出、卷积缓存和 FP32 递归状态，核验 16→32 头映射",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-GDN-P-32",
+        "LPU-MAX": "extra/qwen4/Q4-GDN-P-MAX"
+      }
+    },
+    {
+      "code": "Q4-GDN-D",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Gated DeltaNet · Decode",
+      "shape": "B1 · past32 + 1",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "接实际 Prefill 状态，分别核对卷积历史、递归状态与输出",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-GDN-D-32",
+        "LPU-MAX": "extra/qwen4/Q4-GDN-D-MAX"
+      }
+    },
+    {
+      "code": "Q4-PLE",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "层 2 · 二元和三元查表",
+      "shape": "B1 · S32 · 每 token 16 次查表",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "核验前两 token 边界、每个索引与表行、门控、短卷积和四路注入，检查跨步历史与请求重置",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-PLE-32",
+        "LPU-MAX": "extra/qwen4/Q4-PLE-MAX"
+      }
+    },
+    {
+      "code": "Q4-MOE",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "MoE 路由与共享专家",
+      "shape": "S32 · 256 选 8 + 1 · 2048→512→2048",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "核验路由 ID、权重、共享门控、分发、每专家输出及回并，覆盖空专家、热点与页尾",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-MOE-32",
+        "LPU-MAX": "extra/qwen4/Q4-MOE-MAX"
+      }
+    },
+    {
+      "code": "Q4-QSA-EDGE",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P0",
+      "name": "QSA · 首次超出选块预算",
+      "shape": "B1 · past2052 + 1 · 513 组 + 1",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "构造可区分得分。对照 512 个组索引、剔除位置、未满组、因果掩码、动态读取 KV 与注意力输出",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-QSA-EDGE-32",
+        "LPU-MAX": "extra/qwen4/Q4-QSA-EDGE-MAX"
+      }
+    },
+    {
+      "code": "Q4-QSA-SHORT",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P1",
+      "name": "QSA · 预算内短序列",
+      "shape": "B1 · S32 · Q16/KV2 · D256",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "与完整因果参考核对所有可见位置及输出，检查 RoPE 64 维和 KV 更新",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-QSA-SHORT-32",
+        "LPU-MAX": "extra/qwen4/Q4-QSA-SHORT-MAX"
+      }
+    },
+    {
+      "code": "Q4-QSA-LONG",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P1",
+      "name": "QSA · 长上下文",
+      "shape": "B1 · past32768 + 1",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "核对索引、动态 KV 页、选中位置与输出，分开统计装载、等待及回读",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-QSA-LONG-32",
+        "LPU-MAX": "extra/qwen4/Q4-QSA-LONG-MAX"
+      }
+    },
+    {
+      "code": "Q4-GDN-L0",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P0",
+      "name": "层 0 · GDN 完整层",
+      "shape": "B1 · S32 · H2048",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "四路输入至 MoE 后残差，检查所有输出与两种持久状态",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-GDN-L0-32",
+        "LPU-MAX": "extra/qwen4/Q4-GDN-L0-MAX"
+      }
+    },
+    {
+      "code": "Q4-PLE-L2",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P1",
+      "name": "层 2 · 含 PLE 完整层",
+      "shape": "B1 · S32 · H2048",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "从真实 token 历史到四路残差，包含 PLE、GDN、MoE 与全部状态",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-PLE-L2-32",
+        "LPU-MAX": "extra/qwen4/Q4-PLE-L2-MAX"
+      }
+    },
+    {
+      "code": "Q4-QSA-L3",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P0",
+      "name": "层 3 · QSA 完整层",
+      "shape": "B1 · past2052 + 1",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "稀疏选块、完整 MoE 与残差，检查 KV 和索引器历史、追加及输出",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-QSA-L3-32",
+        "LPU-MAX": "extra/qwen4/Q4-QSA-L3-MAX"
+      }
+    },
+    {
+      "code": "Q4-FOUR-P",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P0",
+      "name": "层 0–3 · 连续 Prefill",
+      "shape": "B1 · S32 · H2048",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "连续执行 GDN、PLE、QSA 与专家，逐层对照四路输出，禁止主机拼接或重算",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-FOUR-P-32",
+        "LPU-MAX": "extra/qwen4/Q4-FOUR-P-MAX"
+      }
+    },
+    {
+      "code": "Q4-FOUR-D",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P1",
+      "name": "层 0–3 · 连续 Decode",
+      "shape": "B1 · past32 + 128",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "在第 1、2、32、128 步检查 token、卷积、递归、PLE、KV 和索引状态，重置后复跑",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-FOUR-D-32",
+        "LPU-MAX": "extra/qwen4/Q4-FOUR-D-MAX"
+      }
+    },
+    {
+      "code": "Q4-BATCH",
+      "family": "Qwen4",
+      "level": "L3",
+      "priority": "P1",
+      "name": "混合长度与请求隔离",
+      "shape": "B32 · 每请求 1 token · 混合 past",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "交换批次顺序、移除与插入请求，逐请求对照单独解码与历史状态",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-BATCH-32",
+        "LPU-MAX": "extra/qwen4/Q4-BATCH-MAX"
+      }
+    },
+    {
+      "code": "Q4-VISION",
+      "family": "Qwen4",
+      "level": "L2",
+      "priority": "P1",
+      "name": "视觉编码与文本衔接",
+      "shape": "B1 · 单图 224×224 + 文本",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "核对 patch、视觉块、合并、位置 ID 和注入后的 hidden，固定预处理",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-VISION-32",
+        "LPU-MAX": "extra/qwen4/Q4-VISION-MAX"
+      }
+    },
+    {
+      "code": "Q4-FULL",
+      "family": "Qwen4",
+      "level": "L4",
+      "priority": "P1",
+      "name": "文本整模型生成",
+      "shape": "B1 · S32 → 32 token · 40 层",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "官方输入与权重，嵌入到 LM head，逐步校验 logits、贪心 token、状态及首 token 与稳态时延",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-FULL-32",
+        "LPU-MAX": "extra/qwen4/Q4-FULL-MAX"
+      }
+    },
+    {
+      "code": "Q4-VL",
+      "family": "Qwen4",
+      "level": "L4",
+      "priority": "P2",
+      "name": "图文整模型生成",
+      "shape": "B1 · 单图 + 提示词 → 16 token",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "固定图像和提示词，覆盖视觉编码、合并、位置编码、40 层和逐步生成",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-VL-32",
+        "LPU-MAX": "extra/qwen4/Q4-VL-MAX"
+      }
+    },
+    {
+      "code": "Q4-VIDEO",
+      "family": "Qwen4",
+      "level": "L4",
+      "priority": "P2",
+      "name": "视频理解端到端",
+      "shape": "B1 · 4 帧 + 提示词 → 16 token",
+      "precision": "官方 BF16 参考 · 设备精度待核",
+      "contract": "固定帧序与采样，核验时间位置、视觉 token、最终 logits 与逐步输出",
+      "keys": {
+        "LPU32": "extra/qwen4/Q4-VIDEO-32",
+        "LPU-MAX": "extra/qwen4/Q4-VIDEO-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L0",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Prefill · L0 滑窗与四路残差",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 滑窗与四路残差、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L0",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L0-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L1",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L1 Engram 与滑窗",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 Engram 与滑窗、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L1",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L1-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L2",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L2 生成全局 KV 与索引",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 生成全局 KV 与索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L2",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L2-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L3",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L3 复用全局 KV 与索引",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 复用全局 KV 与索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L3",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L3-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L14",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L14 Engram 与全局 KV",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 Engram 与全局 KV、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L14",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L14-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L20",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L20 无压缩全局 KV",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 无压缩全局 KV、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L20",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L20-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L21",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L21 无压缩 KV 复用",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 无压缩 KV 复用、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L21",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L21-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L24",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L24 复用 KV 并重选索引",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 复用 KV 并重选索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L24",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L24-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L36",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L36 末次重选索引",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 末次重选索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L36",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L36-MAX"
+      }
+    },
+    {
+      "code": "DS-P-L39",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Prefill · L39 末层 KV 与索引复用",
+      "shape": "B1 · S32 · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 末层 KV 与索引复用、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-L39",
+        "LPU-MAX": "deepseek41/prefill/DS-P-L39-MAX"
+      }
+    },
+    {
+      "code": "DS-P-MOE",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Prefill · MOE 专家路由与回并",
+      "shape": "B1 · S32 · H5120",
+      "precision": "按官方专家权重与量化约定",
+      "contract": "核对 top6、权重、分发、专家执行与回并。检查尾页、热点和空专家",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-MOE",
+        "LPU-MAX": "deepseek41/prefill/DS-P-MOE-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L0",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L0 滑窗与四路残差",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 滑窗与四路残差、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L0",
+        "LPU-MAX": "deepseek41/decode/DS-D-L0-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L1",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L1 Engram 与滑窗",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 Engram 与滑窗、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L1",
+        "LPU-MAX": "deepseek41/decode/DS-D-L1-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L2",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L2 生成全局 KV 与索引",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 生成全局 KV 与索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L2",
+        "LPU-MAX": "deepseek41/decode/DS-D-L2-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L3",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L3 复用全局 KV 与索引",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 复用全局 KV 与索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L3",
+        "LPU-MAX": "deepseek41/decode/DS-D-L3-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L14",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Decode · L14 Engram 与全局 KV",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 Engram 与全局 KV、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L14",
+        "LPU-MAX": "deepseek41/decode/DS-D-L14-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L20",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L20 无压缩全局 KV",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 无压缩全局 KV、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L20",
+        "LPU-MAX": "deepseek41/decode/DS-D-L20-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L21",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L21 无压缩 KV 复用",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 无压缩 KV 复用、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L21",
+        "LPU-MAX": "deepseek41/decode/DS-D-L21-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L24",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L24 复用 KV 并重选索引",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 复用 KV 并重选索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L24",
+        "LPU-MAX": "deepseek41/decode/DS-D-L24-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L36",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L36 末次重选索引",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 末次重选索引、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L36",
+        "LPU-MAX": "deepseek41/decode/DS-D-L36-MAX"
+      }
+    },
+    {
+      "code": "DS-D-L39",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P1",
+      "name": "Decode · L39 末层 KV 与索引复用",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "官方 FP8 / BF16",
+      "contract": "核对 末层 KV 与索引复用、KV 有效区、位置及 MoE 输入。范围截止 MoE 前，不计完整层。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L39",
+        "LPU-MAX": "deepseek41/decode/DS-D-L39-MAX"
+      }
+    },
+    {
+      "code": "DS-D-MOE",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Decode · MOE 专家路由与回并",
+      "shape": "B32 · 每请求 1 token · H5120",
+      "precision": "按官方专家权重与量化约定",
+      "contract": "核对 top6、权重、分发、专家执行与回并。检查尾页、热点和空专家。按请求独立核对，历史前缀不可污染",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-MOE",
+        "LPU-MAX": "deepseek41/decode/DS-D-MOE-MAX"
+      }
+    },
+    {
+      "code": "DS-PAIR",
+      "family": "DS",
+      "level": "L3",
+      "priority": "P0",
+      "name": "层 2→3 · 跨层交接",
+      "shape": "B1 · S32 · 4×5120",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "含专家和残差，验证真实上游 KV 与索引直接供下层使用，检查读写范围和最终 hidden",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-PAIR-32",
+        "LPU-MAX": "deepseek41/prefill/DS-PAIR-MAX"
+      }
+    },
+    {
+      "code": "DS-L14-FULL",
+      "family": "DS",
+      "level": "L3",
+      "priority": "P0",
+      "name": "层 14 · 完整 Decode",
+      "shape": "B32 · past32 + 1",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "串联 Engram、全局与窗口 KV、索引、专家及四路残差，逐请求比对状态和最终输出",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-L14-FULL-32",
+        "LPU-MAX": "deepseek41/decode/DS-L14-FULL-MAX"
+      }
+    },
+    {
+      "code": "DS-WINDOW",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "滑窗淘汰与压缩边界",
+      "shape": "B1 · W−1 / W / W+1",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "W 从模型配置读取，逐步核验满窗后淘汰及物理回绕、未满组和追加位置",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-WINDOW-32",
+        "LPU-MAX": "deepseek41/decode/DS-WINDOW-MAX"
+      }
+    },
+    {
+      "code": "DS-TOP",
+      "family": "DS",
+      "level": "L2",
+      "priority": "P0",
+      "name": "全局索引超预算",
+      "shape": "B1 · 513 个有效候选组",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "验证 Top512 的次序、非连续页、被淘汰位置与注意力输出，控制相同得分边界",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-TOP-32",
+        "LPU-MAX": "deepseek41/prefill/DS-TOP-MAX"
+      }
+    },
+    {
+      "code": "DS-STREAM",
+      "family": "DS",
+      "level": "L3",
+      "priority": "P1",
+      "name": "连续 Decode 与请求重排",
+      "shape": "B32 · past32 + 128",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "第 1、2、32、128 步核验四路输出、Engram、KV 及索引，混合长度、释放重入与单请求对照",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-STREAM-32",
+        "LPU-MAX": "deepseek41/decode/DS-STREAM-MAX"
+      }
+    },
+    {
+      "code": "DS-LONG",
+      "family": "DS",
+      "level": "L3",
+      "priority": "P1",
+      "name": "长上下文与分页",
+      "shape": "B1 · S32768",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "从输入到完整层残差，检验跨页、压缩、滑窗与 MoE，区分容量拒绝和数值失败",
+      "keys": {
+        "LPU32": "deepseek41/prefill/DS-LONG-32",
+        "LPU-MAX": "deepseek41/prefill/DS-LONG-MAX"
+      }
+    },
+    {
+      "code": "DS-FULL",
+      "family": "DS",
+      "level": "L4",
+      "priority": "P1",
+      "name": "整模型生成",
+      "shape": "B1 · S32 → 32 token · 40 层",
+      "precision": "沿用官方分层精度 · 按算子复核",
+      "contract": "真实嵌入至 LM head，逐步核对 logits、贪心 token、持久状态、首 token 和稳态时延",
+      "keys": {
+        "LPU32": "deepseek41/decode/DS-FULL-32",
+        "LPU-MAX": "deepseek41/decode/DS-FULL-MAX"
+      }
+    },
+    {
+      "code": "H3-ATTN",
+      "family": "H3",
+      "level": "L2",
+      "priority": "P0",
+      "name": "联合 Attention · 隐藏态",
+      "shape": "S320 · 文本32 + 音频32 + 视频256",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "各模态 QKV、位置、注意力上下文与输出投影分段核对",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-ATTN-HIDDEN-S320"
+      }
+    },
+    {
+      "code": "H3-FFN",
+      "family": "H3",
+      "level": "L2",
+      "priority": "P0",
+      "name": "Omni SwiGLU · 设备衔接",
+      "shape": "S320 · 5376→14336→5376",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "检查 Gate、Up、激活、Down 与残差输入，保留 S8 历史对照",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-OMNI-FFN"
+      }
+    },
+    {
+      "code": "H3-TEXT",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P1",
+      "name": "条件文本编码 · 完整层",
+      "shape": "S320 · H5120",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "从输入 RMSNorm 到第二次残差，验证 64/8 头与因果遮挡，分段总和不计连续时延",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-TEXT-MAX"
+      }
+    },
+    {
+      "code": "H3-VIS",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P1",
+      "name": "视频解码器 · 完整层",
+      "shape": "S1797 · H2048",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "1792 视频 token 加 5 个特殊 token，逐头全长非因果注意力至 FFN 残差",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-VIS-MAX"
+      }
+    },
+    {
+      "code": "H3-PACK",
+      "family": "H3",
+      "level": "L2",
+      "priority": "P0",
+      "name": "异长模态与尾块",
+      "shape": "文本32 + 音频32 + 视频257 · S321",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "验证装包、MM-RoPE、掩码、尾块与解包，改变 padding 后有效输出不变",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-PACK-MAX"
+      }
+    },
+    {
+      "code": "H3-BLOCK",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P0",
+      "name": "DiT 层 0 · 完整块",
+      "shape": "B1 · S320 · H5376",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "条件调制、联合注意力、FFN 和残差完整执行，音视频分开核对。单项结果不可相加",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-BLOCK"
+      }
+    },
+    {
+      "code": "H3-EDGE",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P1",
+      "name": "DiT · 低于块宽",
+      "shape": "B1 · S319 · H5376",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "文本32、音频32、视频255，检查掩码、残差和边界越界写",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-EDGE-MAX"
+      }
+    },
+    {
+      "code": "H3-STEPS",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P0",
+      "name": "连续两步去噪",
+      "shape": "S320 · 固定种子与两步时间表",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "核对每步条件、噪声预测、音视频 latent 及跨步写回。不得以 CPU 中间结果续跑",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-STEPS-MAX"
+      }
+    },
+    {
+      "code": "H3-AUDIO",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P1",
+      "name": "音频编解码与跨块状态",
+      "shape": "32 kHz · 双声道 · 1 秒",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "固定波形，验证跨块卷积历史、采样数、声道顺序与参考波形误差，检查重置",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-AUDIO-MAX"
+      }
+    },
+    {
+      "code": "H3-VIDEO",
+      "family": "H3",
+      "level": "L3",
+      "priority": "P1",
+      "name": "视频编解码与时域衔接",
+      "shape": "17 帧 · RGB 256×256",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "核对 latent、时间缓存、特殊 token、重排与首尾帧，分块结果与连续参考比对",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-VIDEO-MAX"
+      }
+    },
+    {
+      "code": "H3-FULL",
+      "family": "H3",
+      "level": "L4",
+      "priority": "P1",
+      "name": "完整文生音视频",
+      "shape": "固定提示、采样表与种子",
+      "precision": "沿用该阶段精度 · 整链待核",
+      "contract": "条件编码、全去噪链、音视频解码、帧数与采样数、同步及输出数值，对照同种子参考",
+      "keys": {
+        "LPU-MAX": "minimax_h3/H3-FULL"
+      }
+    }
+  ]
+}

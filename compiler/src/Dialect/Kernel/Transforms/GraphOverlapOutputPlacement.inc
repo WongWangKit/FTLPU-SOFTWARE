@@ -11,6 +11,7 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                     planner.nodes[index].activationWindow>=0))) {
     const auto &current=planner.nodes[index];
     std::set<I> occupied;
+    std::set<Key> projectionQueues;
     const auto reserve=[&](mlir::DictionaryAttr placement) {
       if(placement)for(auto slice:slices(placement))occupied.insert(slice);
     };
@@ -22,7 +23,16 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
           if(source.first<index)if(auto h=cache.find(source);h!=cache.end())reserve(h->second);
     } else if(current.activationWindow>=0) {
       const auto &page=planner.nodes[current.activationWindow];
-      for(auto p:page.in)reserve(p);
+      for(auto p:page.in) {
+        // The logical activation's placeholder slices may have no physical
+        // reader. Prefer queues not used by any live K word of this page.
+        if (auto words=p.getAs<mlir::ArrayAttr>("projection_source_segments")) {
+          for (auto item:words) {
+            auto word=llvm::cast<mlir::DictionaryAttr>(item);
+            for (I slice:slices(word))projectionQueues.emplace(slice,field(word,"bank"));
+          }
+        } else reserve(p);
+      }
       for(auto p:page.out)reserve(p);
       occupied.insert(weightSlotSlices.begin(),weightSlotSlices.end());
       // A FIFO gather or mirror can overlap its sibling activation only
@@ -43,6 +53,31 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
           }
         }
       }
+    }
+    if(!projectionQueues.empty()) {
+      auto trial=request;
+      std::erase_if(trial.candidates,[&](const auto &candidate) {
+        for(I slice:candidate.slices)for(I bank:candidate.banks)
+          if(projectionQueues.count({slice,bank}))return true;
+        return false;
+      });
+      // Different banks have separate ICU queues but share the slice port.
+      // Try disjoint slices first. Keep the queue-only fallback for targets
+      // where a shorter transfer can still fit between two K words.
+      for(bool avoidPeers : {true,false}) {
+        auto preferred=trial;
+        std::erase_if(preferred.candidates,[&](const auto &candidate) {
+          for(I slice:candidate.slices) {
+            if(avoidPeers && occupied.count(slice))return true;
+            for(const auto &q:projectionQueues)if(q.first==slice)return true;
+          }
+          return false;
+        });
+        if(!preferred.candidates.empty())
+          if(auto selected=resources.allocate(preferred))return selected;
+      }
+      if(!trial.candidates.empty())
+        if(auto selected=resources.allocate(trial))return selected;
     }
     if(!occupied.empty()) {
       auto trial=request;

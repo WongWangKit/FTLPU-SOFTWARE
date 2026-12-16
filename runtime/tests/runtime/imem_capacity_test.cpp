@@ -1,5 +1,6 @@
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
+#include "ftlpu/software/runtime/issue_inspector.hpp"
 #include <memory>
 
 #include <iostream>
@@ -70,10 +71,14 @@ try {
     std::size_t offset=0;
     for(const auto& part:parts) {
         require(analyze_physical_imem(part).fits(),"segment exceeds iMEM");
-        InstructionControlUnit unit;
-        load_queue_programs_into_icu(part.queues,unit);
-        for(std::size_t cycle=0;cycle<part.max_cycle;++cycle)
-            if(unit.vxm_iq(0).tick())issued.push_back(offset+cycle);
+        // Legacy split packets are planner inputs, not executable NVX1 images.
+        const auto logical = inspect_logical_issues(part);
+        require(logical.queues.size() == 1 && logical.queues.front().issues.size() == 1,
+            "split lost or duplicated a launch");
+        const auto& issue = logical.queues.front().issues.front();
+        require(issue.instruction.words == queue.commands.back().words,
+            "split changed VXM instruction bits");
+        issued.push_back(offset + issue.cycle);
         offset+=part.max_cycle;
     }
     require(issued==std::vector<std::size_t>{3,25},"drain changed issue timing");
@@ -140,17 +145,66 @@ try {
     require(rejected, "compute reload must not hide MEM iMEM overflow");
     auto system=std::make_unique<TspSliceSystem>();
     CModelRuntime runtime(*system);
-    runtime.load(common);runtime.run_cycles(1100);
-    require(system->icu().vxm_iq(0).issued_count()==1,"first compute segment did not issue");
-    runtime.run_cycles(1100);
-    require(system->icu().vxm_iq(0).issued_count()==2 && system->icu().vxm_iq(1).issued_count()==2,
-        "compute reload lost its issue or reset the independent tail queue");
+    rejected = false;
+    try { runtime.load(common); }
+    catch (const std::invalid_argument& e) {
+        rejected = std::string(e.what()).find("requires lowering to NVX1") != std::string::npos;
+    }
+    require(rejected,"a legacy VXM program must not execute as an NVX1 image");
+
+    // Issue the same two-stage chain on the physical resident controller.
+    // Preserve both launch times from the planner and the independent MEM IQ.
+    const auto logical = inspect_logical_issues(planned.front());
+    require(logical.queues.size() == 1 && logical.queues.front().issues.size() == 2,
+            "coalescing changed the number of launches");
+    const auto& launches = logical.queues.front().issues;
+    require(launches[0].cycle == 3 && launches[1].cycle == 2104,
+            "coalescing changed the absolute VXM issue cycle");
+    VxmCommand command;
+    command.resident.config.active[0] = command.resident.config.active[1] = true;
+    command.resident.config.words[0] = (1u << 3) | (1u << 5);
+    command.resident.config.words[1] = 0;  // Forward the head through the tail.
+    command.immediate[0] = 0x3c00;
+    VxmProgram native;
+    for (const auto& issue : launches)
+        native.runs.push_back({static_cast<std::uint32_t>(issue.cycle),command,false});
+    BinaryProgram executable;
+    executable.max_cycle = common.max_cycle;
+    executable.queues.push_back(common.queues.back());
+    executable.native_compute_images.push_back({NativeComputeImage::Kind::Vxm,0,
+        encode_vxm_program_image(native)});
+    runtime.load(executable);
+    const auto run_window = [&] {
+        std::array<unsigned,16> seen{};
+        for (unsigned tick=0; tick<1100; ++tick) {
+            runtime.run_cycles(1);
+            const auto mask = system->vxm_unit().issued_stages(0);
+            for (unsigned stage=0;stage<seen.size();++stage)
+                seen[stage] += (mask >> stage) & 1u;
+        }
+        if (seen[0] != 1 || seen[1] != 1) {
+            std::cerr << "logical cycle " << runtime.logical_cycles()
+                      << " native done " << system->icu().native_vxm_iq().done()
+                      << " VXM cycle " << system->vxm_unit().cycle() << " stage issues";
+            for (auto count : seen) std::cerr << ' ' << count;
+            throw std::runtime_error("native execution lost or repeated a chain head or tail");
+        }
+    };
+    run_window();
+    const auto first_vxm_cycles = system->vxm_unit().cycle();
+    require(!system->icu().native_vxm_iq().done(),"second command issued too early");
+    run_window();
+    require(system->icu().native_vxm_iq().done(),"native VXM queue did not drain");
     require(system->icu().mem_iq(0).issued_count()==2,
         "compute reload reset or repeated the independent MEM program");
     require(runtime.logical_cycles()==2200,"compute reload changed the global logical clock");
-    const auto& activity=system->vxm_unit().superlane(0).lane(0).statistics();
-    require(activity.cycles>=2200 && activity.timeline.size()==1,
-        "runtime must retain cumulative VXM statistics without unbounded cycle history");
+    // The native slice retains a cumulative clock and only the current tick's
+    // fixed-size stage masks. Both segments finish with a long idle tail.
+    const auto& vxm = system->vxm_unit();
+    require(first_vxm_cycles >= 1100 && vxm.cycle() >= first_vxm_cycles + 1100,
+        "compute reload must preserve the cumulative VXM clock");
+    require(vxm.issued_stages(0) == 0 && vxm.arithmetic_stages(0) == 0,
+        "idle VXM stage masks must not retain activity from earlier cycles");
     std::cout << "imem_capacity_test passed\n";
     return 0;
 } catch (const std::exception& error) {

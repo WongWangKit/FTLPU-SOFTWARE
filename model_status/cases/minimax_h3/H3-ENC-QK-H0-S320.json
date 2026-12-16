@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 34,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-15",
+    "blocker": "",
+    "next_action": "接因果掩码、缩放、softmax 和 PV，未覆盖其他头。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/native_qk_head0_ii1/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/native_qk_head0_ii1/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/minimax_h3_text_qk_native_test.py --source results/minimax_h3_fl2va_lpu_max/text_encoder/projection_word_reuse_s320/shared --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/native_qk_head0_ii1",
+    "mac": "0.605% / 2.839%"
+  },
+  "data": {
+    "id": "H3-ENC-QK-H0-S320",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层第 0 头 · 缩放前 QKᵀ",
+    "shape": "S320，Q/K [320,128]，输出 [320,320]",
+    "target": "LPU-MAX",
+    "precision": "官方分块 W8A16 上游回读，Q/K 为 BF16，QK 累加与输出 FP32",
+    "result": "QK 单头数值通过",
+    "error": 0.0,
+    "cosine": null,
+    "cycles": 5293,
+    "mxm": "1.511% / 7.098%",
+    "vxm": "0.000% / 0.000%",
+    "timing": "1 GHz，1.2 TB/s，输入 4166 拍，调用 1127 拍，页空等 0，诊断回读另计 4720 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "官方词表 ID 0–319。发射间隔 32→1，总拍数 15213→5293。与硬件顺序参考逐位一致，同输入 FP32 相对 L2 为 1.09e-07。",
+    "todo": "接因果掩码、缩放、softmax 和 PV，未覆盖其他头。",
+    "review": "待复核",
+    "detail": null,
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/native_qk_head0_ii1/pipeline.html\",\"第 0 头 QK 实测\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "单段输入装载至分数就绪，4 MXM / 8 VXM，W0 执行，无持久状态。",
+    "idle": null,
+    "total_window": 5293,
+    "net_window": 1127
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

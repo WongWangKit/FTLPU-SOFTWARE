@@ -77,6 +77,32 @@ def write_structure(out,projection_mapping):
     return structure
 
 
+def require_native_image(path, projection):
+    data=path.read_bytes()
+    for tag in (b'NVX1',b'NMX2') if projection else (b'NVX1',):
+        if tag not in data:
+            raise ValueError(f'{path.name} missing native {tag.decode()} image')
+
+
+def native_execution(out, projection, vxm_issues):
+    # Validate the linked device image and executed trace, not just a marker
+    # in the compiler output. pre/post contain no matrix projection.
+    require_native_image(out/'actual.runtime.ftlpu',projection)
+    exports=out/'runtime_icu_programs'
+    with (exports/'vxm_program.csv').open(newline='') as stream:
+        frames=sum(1 for _ in csv.DictReader(stream))
+    if not frames or not vxm_issues:
+        raise ValueError('Missing native VXM frames or runtime arithmetic')
+    result=dict(vxm_frames=frames,vxm_arithmetic_issues=vxm_issues)
+    if projection:
+        with (exports/'native_mxm_runs.csv').open(newline='') as stream:
+            runs=sum(1 for r in csv.DictReader(stream) if r['stream']=='compute' and int(r['count'])>0)
+        if not runs:
+            raise ValueError('Missing native MXM compute runs')
+        result['mxm_compute_runs']=runs
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('build-dir','target-config','weights','output-dir'):p.add_argument('--'+name,type=Path,required=True)
@@ -84,6 +110,10 @@ def main():
     p.add_argument('--stage',choices=('all','entry','mixes','pre','post'),default='all',
                    help='entry computes mixes and collapses four input streams; no sublayer or post expansion')
     p.add_argument('--fixture',choices=('unequal-streams','layer0-entry'),default='unequal-streams')
+    p.add_argument('--resident-vxm','--resident-pre', action='store_true',
+                   help='Require native VXM and BF16 rounding boundaries; mixes/entry/all also require native MXM')
+    p.add_argument('--expect-native',action='store_true',
+                   help='Verify native execution without setting any VXM policy in the input IR')
     p.add_argument('--seed',type=int,default=411120,help='Seed for independent logical residual and incoming mix fixtures')
     p.add_argument('--weight-branch',choices=('attn','ffn'),help='Select mHC parameters from a full-layer weight manifest')
     p.add_argument('--residual',type=Path,help='Logical BF16-valued [tokens,4,hidden] input (.npy)')
@@ -164,14 +194,20 @@ def main():
         if all_gold[i].ndim!=2:flat=model.reshape(names[i]+'_flat',flat,(a.tokens,width))
         diagnostic.append(model.op(names[i]+'_token_columns','transpose',[flat],(width,a.tokens),
                                     'permutation=array<i64:1,0>',generic=True))
-    model.write(diagnostic)
+    projection=a.stage in ('all','entry','mixes')
+    if a.expect_native and a.resident_vxm:
+        p.error('--expect-native tests automatic selection and cannot force a resident policy')
+    require_native=a.expect_native or a.resident_vxm
+    model.write(diagnostic,vxm_output_each=a.resident_vxm,vxm_rne_boundaries=a.resident_vxm)
     kernel=out/'kernel.mlir'
     kernel.write_text(kernel.read_text().replace('module attributes {',
         'module attributes {ftlpu.native_output_pieces=true,',1))
     for i in indices:np.save(out/(names[i]+'.expected.npy'),all_gold[i])
     record=dict(status='preparing',scope='independent mHC '+a.stage,model='DeepSeek-V4.1-Flash-1017',
         revision=REVISION,layer=manifest['layer'],branch=branch,tokens=a.tokens,streams=4,hidden=a.hidden,
-        real_full_shape=a.hidden==5120,raw_macro=True,persistent_state=None,fixture=a.fixture,seed=a.seed,
+        real_full_shape=a.hidden==5120,raw_macro=True,resident_vxm=a.resident_vxm,
+        expect_native=a.expect_native,
+        persistent_state=None,fixture=a.fixture,seed=a.seed,
         projection_mapping='BF16 MXM W*X^T, K partitioned across hemispheres; bounded continuous K32 domains retain FP32 ACC, FP32 partial-page sums and normalization before BF16 output',
         external_memory=json.loads(config_bytes)['external_memory'],
         timing_scope='Data ingress + simulated execution; diagnostic readback separate; instruction-image DMA loading is not timed by ModelSession.',
@@ -183,14 +219,17 @@ def main():
     if a.stage=='entry':
         record['entry_contract']=dict(
             inputs=dict(x=[a.tokens,4,a.hidden],incoming_pre=[a.tokens,4]),
-            outputs=dict(collapsed=[a.tokens,a.hidden],pre=[a.tokens,4],post=[a.tokens,4],comb=[a.tokens,4,4]),
+            outputs=dict(collapsed=[a.tokens,a.hidden],pre=[a.tokens,4],post=[a.tokens,4],comb=[a.tokens,4,4],
+                         projection=[a.tokens,24]),
             incoming_pre_source=str(a.incoming_pre.resolve()) if a.incoming_pre else 'independent BF16 entry fixture',
             generated_pre_consumer='next sublayer (current layer FFN for the attention branch)',
             post_and_comb_consumer='current sublayer output expansion, outside this entry test',
             excludes=['attention input RMSNorm','attention','mHC post expansion','FFN'],
             residual_preserved='input X remains the logical residual; no persistent KV state')
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    # Use the build's SXM architecture. "wide" is a FIFO override, including
+    # on MEM-buffered builds where it would mislabel the execution.
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',
                FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     digest=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -205,6 +244,8 @@ def main():
                  '--target-config',a.target_config.resolve(),'--icu-compression','raw-macro',
                  '--output',out/'program.ftlpu'],out/'compile.log',env)
             (out/'prepared.json').write_text(json.dumps(dict(signatures=sig,program=digest(out/'program.ftlpu')),indent=2)+'\n')
+        if require_native:
+            require_native_image(out/'program.ftlpu',projection)
         record.update(status='compiled_only',signatures=sig)
         write_structure(out,record['projection_mapping'])
         if a.prepare_only:return
@@ -216,21 +257,30 @@ def main():
         actual=[read_bf16(out/f'actual.{j}.bin',(int(np.prod(all_gold[i].shape[1:])),a.tokens)).T.reshape(all_gold[i].shape)
                 for j,i in enumerate(indices)]
         metrics={names[i]:metric(v,all_gold[i]) for i,v in zip(indices,actual)}
-        stats=dict(re.findall(r'(\w+)=(\d+)',(out/'execution.log').read_text().splitlines()[-1]))
+        execution=(out/'execution.log').read_text()
+        expected_sxm=json.loads(config_bytes).get('sxm',{}).get('transpose_architecture','mem-buffered')
+        if expected_sxm=='wide':
+            expected_sxm='fifo'
+        assert 'sxm_architecture='+expected_sxm in execution.split(), 'SXM build and requested hardware differ'
+        record['sxm_architecture']=expected_sxm
+        stats=dict(re.findall(r'(\w+)=(\d+)',execution.splitlines()[-1]))
         record.update(metrics=metrics,runtime=stats,timing=trace_times(out/'runtime.pipeline.csv'))
         record['timing']['weight_page_runtime_wait_cycles']=int(stats['weight_page_runtime_wait_cycles'])
-        compute={}
+        compute={};vxm_issues=0
         with (out/'runtime.pipeline.csv').open(newline='') as stream:
             for row in csv.DictReader(stream):
+                if re.fullmatch(r'VXM\.C\d+',row['resource']) and 'native arithmetic' in row['detail']:
+                    vxm_issues+=int(row['inner_count'])*int(row['outer_count'])-int(row['skip_first'])
                 if row['resource'].startswith('MXM.') and row['resource'].endswith('.Compute'):
                     count=int(row['inner_count'])*int(row['outer_count'])-int(row['skip_first'])
                     compute[row['resource']]=compute.get(row['resource'],0)+count
-        # Each trace block spans a K32 matrix operation, not one FU issue.
+        # Trace blocks are diagnostic counts, not a utilization denominator.
         record['mxm_compute_blocks']=compute
-        if a.stage in ('all','entry','mixes'):
+        if require_native:
+            record['native_execution']=native_execution(out,projection,vxm_issues)
+        if projection:
             assert any(k.startswith('MXM.E') and v>0 for k,v in compute.items()),'mHC projection must execute east MXM'
             assert any(k.startswith('MXM.W') and v>0 for k,v in compute.items()),'mHC projection must execute west MXM'
-        if a.stage in ('all','entry','mixes'):
             comb=actual[2].astype('f4')
             record['sinkhorn_checks']=dict(row_sum_max_abs=float(abs(comb.sum(-1)-1).max()),
                 column_sum_max_abs=float(abs(comb.sum(-2)-1).max()),nonnegative=bool((comb>=0).all()),

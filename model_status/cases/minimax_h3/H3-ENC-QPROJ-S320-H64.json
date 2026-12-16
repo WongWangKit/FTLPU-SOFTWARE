@@ -1,0 +1,67 @@
+{
+  "sheet": "H3",
+  "order": 43,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "性能优化",
+    "updated": "2026-12-16",
+    "blocker": "",
+    "next_action": "结合上游输入归一化提前预取，在净 MXM ≥85% 的同时降低含外存时延。",
+    "reviewer": "",
+    "software": "1d7d1b8 + dirty",
+    "cmodel": "42fac5e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/full_q64_resident/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/full_q64_resident/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/minimax_h3_text_projection_utilization_test.py --weights D:/ftlpu-h3/weights/text_layer0_s320 --norm results/minimax_h3_fl2va_lpu_max/text_encoder/rmsnorm_comparison/norm_after_s320 --target tmp/encoder_idle_fifo/FTLPU-CMODEL/config/ftlpu-max.json --out results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/full_q64_resident --heads 64 --resident-k --require-target --build tmp/h3_qproj_unstriped/q64_build --compare-to results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/full_q64",
+    "mac": "27.587% / 85.214%"
+  },
+  "data": {
+    "id": "H3-ENC-QPROJ-S320-H64",
+    "model": "H3 Encoder（Qwen3-VL）",
+    "scope": "第 0 层完整 Q 投影",
+    "shape": "输入 [320,5120]，输出 [320,8192]，64 头 × 128 维",
+    "target": "LPU-MAX",
+    "precision": "官方 320×320 分块 W8A16，FP32 累加，BF16 输出",
+    "result": "Q 全部 64 头数值及净 MXM ≥85% 通过",
+    "error": 1.5562536646029912e-05,
+    "cosine": null,
+    "cycles": 118781,
+    "mxm": "28.018% / 86.545%",
+    "vxm": "0.000% / 0.000%",
+    "timing": "输入 35801 拍，调用 82980 拍。显式页空等 [35964,61626)、[77931,96795)，共 44526 拍。输出就绪后的诊断回读另计 26400 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "第 0 层 S320。官方词表 ID 0–319 的 RMSNorm 设备回读。全部 2,621,440 项与基线逐位一致，独立同精度参考超差 0 项。净 MXM 从 66.611% 增至 86.545%，净有效 MAC 85.214%。含外存由 98385 拍增至 118781 拍，保留按需启用。",
+    "todo": "结合上游输入归一化提前预取，在净 MXM ≥85% 的同时降低含外存时延。",
+    "review": "待复核",
+    "detail": "S320 纯文本输入，只覆盖 Q 线性投影，末组 512 列按真实有效 MAC 计，不含 Q 归一化、RoPE 或后续 attention。",
+    "pipeline": "=HYPERLINK(\"FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/text_encoder/layer0_s320/projection_utilization/full_q64_resident/pipeline.html\",\"Q 投影实测\")",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "首输入至输出就绪。4 颗 MXM，8 个 VXM 控制槽，1 GHz，1.2 TB/s。单算子，无持久状态。",
+    "idle": null,
+    "total_window": 118781,
+    "net_window": 38454
+  },
+  "meta": {
+    "id": {
+      "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/text_encoder/config.json"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "cosine": {
+      "format": "0.000000"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "container_kib": {
+      "format": "#,##0.0"
+    },
+    "host_ops": {
+      "format": "0"
+    }
+  }
+}

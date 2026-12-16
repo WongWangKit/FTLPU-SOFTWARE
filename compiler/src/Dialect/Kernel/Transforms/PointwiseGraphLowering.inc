@@ -62,8 +62,61 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
 Tensor planarAlu(const std::string &name,Tensor a,Tensor b,const std::string &kind,
               bool immediate=false,float value=0.f,const std::string &dtype="f32",bool reduce=false,
               const std::vector<std::pair<std::string,float>> &tail={}) {
+  // A resident frame cannot express sigmoid plus an affine suffix.
+  // Preserve the FP32 boundary through the reciprocal and every suffix
+  // operation. Only the explicit conversion is allowed to narrow.
+  if (!reduce && policies.get("ftlpu.vxm_rne_boundaries") &&
+      (kind=="sigmoid" || llvm::any_of(tail,[](const auto &s){return s.first=="sigmoid";}))) {
+    const auto unary=[&](const std::string &label,const Tensor &x,
+                         const std::string &op,float imm) {
+      if(op!="sigmoid")return planarImmediate(label,x,op,imm);
+      auto minus=planarImmediate(label+".neg",x,"negate");
+      auto exponential=planarImmediate(label+".exp",minus,"exp");
+      auto denominator=planarImmediate(label+".denom",exponential,"add",1.f);
+      return planarImmediate(label,denominator,"reciprocal");
+    };
+    auto result=kind=="sigmoid" ? unary(name+".head",a,kind,value)
+                               : planarAlu(name+".head",a,b,kind,immediate,value);
+    for(size_t i=0;i<tail.size();++i)
+      result=unary(name+".suffix"+std::to_string(i),result,tail[i].first,tail[i].second);
+    return dtype=="f32" ? result : planarImmediate(name,result,"multiply",1.f,dtype);
+  }
+  // Split independent FP32 lane rows at the resident repeat limit. Keep
+  // broadcasts compact, and never split a reduction into partial sums.
+  const bool residentRows=policies.get("ftlpu.vxm_output_each") &&
+      policies.get("ftlpu.vxm_rne_boundaries") && !reduce && dtype=="f32" &&
+      a.dtype=="f32" && a.shape.size()==2 && a.shape[1]==target.memory().bytes_per_word &&
+      (immediate || (b.dtype=="f32" && (a.shape==b.shape || b.shape==V{1,a.shape[1]})));
+  if (residentRows && a.shape[0]>1023) {
+    std::vector<Tensor> pieces;
+    const I rows=1023/a.shape[1]*a.shape[1];
+    if (!rows) throw std::runtime_error("resident VXM word exceeds repeat domain");
+    for (I first=0; first<a.shape[0]; first+=rows) {
+      const I n=std::min<I>(rows,a.shape[0]-first);
+      auto lhs=sliceRows(a,first,n);
+      auto rhs=immediate ? lhs : b.shape[0]==1 ? b : sliceRows(b,first,n);
+      pieces.push_back(planarAlu(name+".r"+std::to_string(first),lhs,rhs,
+                                 kind,immediate,value,dtype,false,tail));
+      mhcDrain();
+    }
+    return concat(pieces);
+  }
   std::vector<PointwiseStep> steps;
   for (const auto &[opcode, number] : tail) steps.push_back({opcode,number});
+  // NVX1 has no multi-immediate clamp chain. Materialize each FP32
+  // intermediate in order without a BF16 conversion or host-side masking.
+  if (policies.get("ftlpu.vxm_output_each") && !reduce && dtype=="f32" && !steps.empty() &&
+      llvm::all_of(steps,[](const PointwiseStep &s) {
+        return s.kind=="add" || s.kind=="max" || s.kind=="negate" || s.kind=="multiply";
+      }) && (residentRows || llvm::any_of(steps,[](const PointwiseStep &s){return s.kind=="negate";}))) {
+    auto valueTensor=pointwiseChain(name+".head",a,b,kind,immediate,value,dtype,false,{});
+    for (std::size_t i=0;i<steps.size();++i) {
+      const auto &step=steps[i];
+      valueTensor=pointwiseChain(i+1==steps.size()?name:name+".op"+std::to_string(i),
+          valueTensor,valueTensor,step.kind,true,step.value,dtype,false,{});
+    }
+    return valueTensor;
+  }
   return pointwiseChain(name,std::move(a),std::move(b),kind,immediate,value,dtype,reduce,steps);
 }
 Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string &kind,float value=0.f,
@@ -112,6 +165,26 @@ Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor 
   const bool square=&left==&right;
   const bool swapPorts=left.dtype=="f32" && right.dtype=="bf16";
   const auto &a=swapPorts?right:left, &b=swapPorts?left:right;
+  if (policies.get("ftlpu.vxm_output_each") && a.shape.size()==2 &&
+      a.shape==b.shape && a.shape[0]>0 && a.shape[1]==target.memory().bytes_per_word) {
+    // A resident reduction starts a fresh feedback sequence. Reserve its
+    // first row for the previous FP32 result, then consume the products in
+    // logical row order. Independent tile sums would reassociate the adds.
+    const I limit=std::min<I>(1023,target.memory().words_per_bank);
+    if (limit<2) throw std::runtime_error("resident product sum needs two rows");
+    Tensor carry;
+    for (I first=0;first<a.shape[0];) {
+      const I rows=std::min<I>(limit-(first!=0),a.shape[0]-first);
+      const auto tile=name+".r"+std::to_string(first);
+      auto lhs=sliceRows(a,first,rows);
+      auto rhs=square ? lhs : sliceRows(b,first,rows);
+      auto values=planarAlu(tile+".product",lhs,rhs,"multiply");
+      if (first) values=concat({carry,values});
+      carry=planarAlu(tile+".sum",values,values,"multiply",true,1.f,"f32",true);
+      first+=rows;
+    }
+    return carry;
+  }
   Tensor product; product.shape=a.shape; product.dtype="f32";
   Tensor sum; sum.shape={1,a.shape[1]}; sum.dtype="f32";
   const auto irType=[&](const Tensor &t) {

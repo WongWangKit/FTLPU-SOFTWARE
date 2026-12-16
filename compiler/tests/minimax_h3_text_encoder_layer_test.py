@@ -27,7 +27,7 @@ def read_bf16(path, shape, digest):
     return (data.astype("<u4") << 16).view("<f4")
 
 
-def gqa(args, graph, report, tile):
+def read_qkv(args, report, tile):
     source = args.source.resolve()
     summary = json.loads((source / "summary.json").read_bytes())
     if summary["status"] != "passed" or summary["target_sha256"] != report["target_sha256"]:
@@ -43,7 +43,7 @@ def gqa(args, graph, report, tile):
         if summary.get("bitwise_qkv") != [True, True, True]:
             raise ValueError("missing QKV equivalence evidence")
         checked = json.loads((source / "numerical.json").read_bytes())
-    feeds, data = [], []
+    data = []
     for i, (tag, heads) in enumerate(zip("qkv", (64, 8, 8))):
         check = checked[tag + "_proj"]
         if ("outputs" not in summary and
@@ -55,9 +55,15 @@ def gqa(args, graph, report, tile):
         start, end = args.group_start * (heads // 8), (args.group_start + args.groups) * (heads // 8)
         value = np.ascontiguousarray(value[:args.tokens,start:end])
         data.append(value)
-        feeds.append(graph.constant(tag, (value[None].view("<u4") >> 16).astype("<u2"), "bf16"))
     report.update(kv_groups=[args.group_start, args.group_start+args.groups],
                   qkv_sha256=[checked[t+"_proj"]["sha256"] for t in "qkv"])
+    return data
+
+
+def gqa(args, graph, report, tile):
+    data = read_qkv(args, report, tile)
+    feeds = [graph.constant(tag, (value[None].view("<u4") >> 16).astype("<u2"), "bf16")
+             for tag, value in zip("qkv", data)]
     result = graph.attention("text.attention", *feeds, "bf16", causal=True)
     def reference(plan):
         hw = bf16(context(*data, tile, True, causal=True))

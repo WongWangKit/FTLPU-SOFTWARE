@@ -43,17 +43,17 @@ BinaryBinding matrix(ProjectionPlacement p, U rows, U columns, U words, U bytes,
 
 void validate_projection(const NativeProjection& spec, bool paged = false)
 {
-    if (spec.m <= 0 || spec.k <= 0 || spec.n <= 0 || spec.k % tile)
-        throw std::invalid_argument("NMX2 requires positive M,K,N and K divisible by 32");
+    if (spec.m <= 0 || spec.k <= 0 || spec.n <= 0 || (spec.int8_weight && spec.k % tile))
+        throw std::invalid_argument("NMX2 requires positive M,K,N and K divisible by " + std::to_string(tile));
     constexpr U depth = hw::kSramDepthRows;
     if (spec.m > depth || spec.k > depth * tile || spec.n > depth * tile ||
-        spec.m * (spec.k / tile) > depth || spec.m * ((spec.n + tile - 1) / tile) > depth)
+        spec.m * ((spec.k + tile - 1) / tile) > depth || spec.m * ((spec.n + tile - 1) / tile) > depth)
         throw std::invalid_argument("NMX2 activation exceeds resident SRAM capacity");
     if (!paged && (spec.m > std::int64_t(rtl::Config{}.accumulator_depth) ||
                    spec.k > depth || spec.n > depth))
         throw std::invalid_argument("NMX2 projection exceeds resident accumulator or SRAM capacity");
     const U m = static_cast<U>(spec.m), k = static_cast<U>(spec.k), n = static_cast<U>(spec.n);
-    const U blocks = k / tile, groups = (n + tile - 1) / tile;
+    const U blocks = (k + tile - 1) / tile, groups = (n + tile - 1) / tile;
     const U bytes = spec.bf16_output ? 2 : 4;
     const auto x = spec.activation, w = spec.weight, y = spec.result;
     const U weight_bytes = spec.int8_weight ? 1 : 2;
@@ -62,7 +62,8 @@ void validate_projection(const NativeProjection& spec, bool paged = false)
     if (!spec.int8_weight && spec.rhs_scale != 1.0f)
         throw std::invalid_argument("NMX2 BF16 direct weights require unit rhs_scale");
     check_placement(x, 2, blocks * m);
-    check_placement(w, weight_bytes, paged ? std::min(depth, groups * k) : groups * k);
+    const auto physical_rows = groups * blocks * tile;
+    check_placement(w, weight_bytes, paged ? std::min(depth, physical_rows) : physical_rows);
     check_placement(y, bytes, groups * m);
     // Each plane has its own MEM queue. Sharing one would require merging
     // its read and write runs and proving address lifetimes.
@@ -86,10 +87,11 @@ struct ProjectionWindow {
 };
 
 U append_projection(OperatorContext ctx, const char *name, BinaryProgram& program, MxmProgram& mxm, const NativeProjection& spec,
-                    U load, U first, U groups, ProjectionWindow window = {})
+                    U load, U first, U groups, ProjectionWindow window = {}, U interval = 32)
 {
     using nmx2::distance;
-    const U stride = static_cast<U>(spec.m), k = static_cast<U>(spec.k);
+    // Each load shifts a complete panel even for a short BF16 reduction.
+    const U stride = static_cast<U>(spec.m), k = (static_cast<U>(spec.k) + tile - 1) / tile * tile;
     const U m = window.rows ? window.rows : stride;
     const U x_stride = window.input_stride ? window.input_stride : stride;
     const U y_stride = window.output_stride ? window.output_stride : stride;
@@ -97,8 +99,9 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
     const U weight_bytes = spec.int8_weight ? 1 : 2;
     const auto x = spec.activation, w = spec.weight, y = spec.result;
     const U n = static_cast<U>(spec.n);
-    OperatorTile info{stride, n, k, window.row, first * tile, 0, m,
-                      std::min(groups * tile, n - first * tile), k, spec.int8_weight ? "INT8" : "BF16"};
+    const U logical_k = static_cast<U>(spec.k);
+    OperatorTile info{stride, n, logical_k, window.row, first * tile, 0, m,
+                      std::min(groups * tile, n - first * tile), logical_k, spec.int8_weight ? "INT8" : "BF16"};
     const auto emit = [&](const char *role, U slice, U bank, MemInstruction op, U cycle, U count, U interval) {
         vxm512::emit(program, QueueKind::Mem, InstructionControlUnit::mem_queue(Hemisphere::West, slice, bank),
                      vxm512::mem_cmd(op), {cycle, count, interval, 1, 1, 1, 0, IcuInductionTarget::MemAddress});
@@ -107,7 +110,6 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
     };
     // Reuse each weight panel across M rows. Backend address induction keeps
     // each row's FP32 partial sum resident until its final K panel.
-    constexpr U interval = 32;
     if (spec.int8_weight) {
         // The per-tensor parameter is resident across all N and K panels.
         const U at = load - 4;
@@ -134,7 +136,7 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
             info.n_begin = g * tile;
             info.k_begin = block * tile;
             info.columns = std::min(tile, n - info.n_begin);
-            info.depth = tile;
+            info.depth = std::min(tile, logical_k - info.k_begin);
             const auto from = mxm.runs.size();
             const auto panel = nmx2::append_panel(mxm, load, m, interval,
                 spec.int8_weight ? rtl::WeightFormat::Int8 : rtl::WeightFormat::Bf16Direct,
@@ -168,7 +170,7 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
 {
     using Layout = BindingLayout;
     const U k = static_cast<U>(spec.k), n = static_cast<U>(spec.n);
-    const U rows = ((n + tile - 1) / tile) * k;
+    const U rows = ((n + tile - 1) / tile) * ((k + tile - 1) / tile) * tile;
     const U bytes = spec.int8_weight ? 1 : 2;
     auto weight = spec.rhs_transposed
         ? matrix(spec.weight, n, k, rows, bytes, name,
@@ -205,7 +207,7 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
 void bind_input(BinaryProgram& program, const NativeProjection& spec)
 {
     const U m = static_cast<U>(spec.m), k = static_cast<U>(spec.k);
-    program.bindings.push_back(matrix(spec.activation, m, k, (k / tile) * m, 2,
+    program.bindings.push_back(matrix(spec.activation, m, k, ((k + tile - 1) / tile) * m, 2,
                                       "activation", BindingLayout::Fp16PairPlanar));
 }
 
@@ -297,9 +299,16 @@ U append_swiglu(OperatorContext ctx, const NativeProjection &gate, BinaryProgram
 using nmx2::swiglu_rows;
 constexpr U depth = hw::kSramDepthRows;
 
+// The last direct BF16 panel is zero-padded during the weight upload.
+// Use this same physical stride for placement, page boundaries and issue.
+U panel_rows(const NativeProjection& p)
+{
+    return static_cast<U>((p.k + tile - 1) / tile * tile);
+}
+
 U weight_rows(const NativeProjection& p)
 {
-    return static_cast<U>((p.n + tile - 1) / tile * p.k);
+    return static_cast<U>((p.n + tile - 1) / tile * panel_rows(p));
 }
 
 U page_size(const NativeProjection& p, U swiglu_m = 0)
@@ -324,11 +333,11 @@ void finish_block(BinaryProgram& parent, BinaryProgram& block, U cycles,
 
 // A stripe must visit all its K pages before the next stripe can reuse
 // accumulator address zero. Gate and Up may share a launch only at full K.
-void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index,
+void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index, const char *name,
                        U page, U external_m, OperatorMap *map, const NativeProjection* up = nullptr, bool fused = false)
 {
     const U total = weight_rows(p);
-    const U m = static_cast<U>(p.m), k = static_cast<U>(p.k);
+    const U m = static_cast<U>(p.m), k = panel_rows(p);
     const U stripe = std::min<U>(rtl::Config{}.accumulator_depth,
                                  up ? swiglu_rows / (page / k) : m);
     for (U row = 0; row < m; row += stripe) {
@@ -350,7 +359,6 @@ void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index
             for (U g = begin / k; g < limit;) {
                 const U batch = up && fused ? 1 : limit - g;
                 const OperatorContext ctx{map, "block", parent.native_blocks.size()};
-                const char *name = index == 1 ? "Gate" : index == 2 ? "Up" : "Down";
                 cycle = append_projection(ctx, name, block, mxm, p, cycle, g, batch, window);
                 if (up) {
                     cycle = append_projection(ctx, "Up", block, mxm, *up, cycle, g, batch, window);
@@ -371,13 +379,13 @@ void gate_up_blocks(BinaryProgram& program, const NativeProjection& gate,
                     const NativeProjection& up, U page, U external_m, bool fused, OperatorMap *map)
 {
     if (gate.k <= depth) {
-        projection_blocks(program, gate, 1, page, external_m, map, &up, fused);
+        projection_blocks(program, gate, 1, "Gate", page, external_m, map, &up, fused);
         return;
     }
     // A partial K page holds the only live accumulator. Complete each
     // projection separately before consuming the resident gate/up vectors.
-    projection_blocks(program, gate, 1, page, external_m, map);
-    projection_blocks(program, up, 2, page, external_m, map);
+    projection_blocks(program, gate, 1, "Gate", page, external_m, map);
+    projection_blocks(program, up, 2, "Up", page, external_m, map);
     const U rows = static_cast<U>(gate.m * gate.n / tile);
     for (U base = 0; base < rows; base += swiglu_rows) {
         BinaryProgram block;
@@ -393,11 +401,39 @@ void gate_up_blocks(BinaryProgram& program, const NativeProjection& gate,
 
 BinaryProgram build_native_projection(const NativeProjection& spec, bool bind_io, OperatorContext ctx)
 {
-    validate_projection(spec);
+    // Only a standalone binding owns the weight page and its C2C transfers.
+    // A K reduction may span launches, with all M partials staying in the
+    // accumulator until the last physical panel emits the result.
+    const bool can_page = bind_io && spec.weight.row == 0 &&
+                          depth >= tile &&
+                          spec.m <= std::int64_t(rtl::Config{}.accumulator_depth);
+    validate_projection(spec, can_page);
     BinaryProgram program;
+    if (can_page && (weight_rows(spec) > depth || spec.n > depth)) {
+        const U k = panel_rows(spec);
+        const U groups = weight_rows(spec) / k;
+        // Prefer whole output panels. If even one is too large, split
+        // on physical K tiles. Never issue a partial tile at a page edge.
+        U page = depth / tile * tile;
+        if (k <= depth) {
+            const U capacity = depth / k;
+            const U pages = (groups + capacity - 1) / capacity;
+            page = ((groups + pages - 1) / pages) * k;
+        }
+        projection_blocks(program, spec, 1, "Matmul", page, static_cast<U>(spec.m), ctx.map);
+        bind_input(program, spec);
+        bind_weight(program, spec, 1, "weight", "rhs_scale", page);
+        bind_result(program, spec);
+        return program;
+    }
     MxmProgram mxm;
     mxm.unit = TspSliceSystem::kMxmCountPerHemisphere;
-    program.max_cycle = append_projection(ctx, bind_io ? "Matmul" : "Router", program, mxm, spec, 64, 0, (spec.n + tile - 1) / tile);
+    // A BF16 direct-output panel has no accumulator feedback or VXM
+    // consumer. Its activation and result planes use distinct queues, so
+    // consecutive rows can advance on consecutive native MXM launch edges.
+    const U interval = bind_io && !spec.int8_weight && spec.k <= tile ? 1u : 32u;
+    program.max_cycle = append_projection(ctx, bind_io ? "Matmul" : "Router", program, mxm, spec,
+                                          64, 0, (spec.n + tile - 1) / tile, {}, interval);
     program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
                                              encode_mxm_program_image({mxm, 1, false})});
 
@@ -418,8 +454,8 @@ BinaryProgram build_native_ffn(const NativeFfn& spec, OperatorMap *map)
     gate.bf16_output = up.bf16_output = spec.bf16_projection;
     down.activation = hidden;
     down.bf16_output = spec.bf16_output;
-    if (spec.hidden <= 0 || spec.hidden % tile)
-        throw std::invalid_argument("NMX2 FFN requires positive hidden K divisible by 32");
+    if (spec.hidden <= 0 || spec.hidden % tile || spec.k % tile)
+        throw std::invalid_argument("NMX2 FFN requires tile-aligned input and hidden dimensions");
     if (spec.m <= 0 || spec.m > depth || spec.hidden > depth * tile)
         throw std::invalid_argument("NMX2 activation exceeds resident SRAM capacity");
     const U groups = static_cast<U>(spec.hidden / tile), m = static_cast<U>(spec.m);
@@ -453,7 +489,7 @@ BinaryProgram build_native_ffn(const NativeFfn& spec, OperatorMap *map)
             const auto first_binding = map ? map->bindings.size() : 0;
             gate_up_blocks(program, g, u, gate_page, m, spec.fused, map);
             handoff_cycle = program.max_cycle;
-            projection_blocks(program, d, 3, down_page, m, map);
+            projection_blocks(program, d, 3, "Down", down_page, m, map);
             // Scratch windows reuse row zero. Keep the logical M coordinate
             // global in the sidecar so dependencies cannot cross windows.
             if (map) {

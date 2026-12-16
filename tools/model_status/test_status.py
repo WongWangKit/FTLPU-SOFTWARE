@@ -61,10 +61,10 @@ class Status(unittest.TestCase):
                 s.main()
         book, cases = s.load(self.data)
         self.assertEqual(len(cases), len(self.cases)+1)
-        self.assertEqual(cases[-1]["sheet"], "Example")
-        self.assertIsNone(cases[-1]["data"]["result"])
-        self.assertFalse(cases[-1]["meta"])
-        self.assertEqual(book["sheets"][-1]["group"], "extra/example")
+        example=next(c for c in cases if c["sheet"]=="Example")
+        self.assertIsNone(example["data"]["result"])
+        self.assertFalse(example["meta"])
+        self.assertEqual(example["key"], "extra/example/B1-S64")
 
     def test_validation(self):
         c = self.cases[0]
@@ -81,6 +81,14 @@ class Status(unittest.TestCase):
         self.assertTrue(s.complete(d))
         for change in [dict(net_window=3),dict(mxm="100% / 101%"),dict(vxm="历史 1% / 待核")]:
             self.assertFalse(s.complete(dict(d, **change)))
+
+    def test_active_board_keeps_source_records(self):
+        view=s.active_view(self.book,self.cases)
+        self.assertTrue(any(c["key"]=="qwen25/Q25-D" for c in self.cases))
+        self.assertFalse(any(c["key"].startswith(("qwen25/","qwen35/")) for c in view))
+        self.assertTrue(all(c["data"]["target"].startswith("LPU-MAX") for c in view if c["sheet"]=="H3"))
+        self.assertIn("Qwen4",{c["sheet"] for c in view})
+        self.assertFalse({"Qwen2.5","Qwen3.5","部署就绪度","覆盖度矩阵"} & {s["title"] for s in self.book["sheets"]})
 
     def test_html_links_and_embedding(self):
         self.cases[0]["tracking"]["blocker"] = "</script><script>alert(1)</script>"
@@ -120,7 +128,18 @@ class Status(unittest.TestCase):
         source = Path(os.environ["LPU_SOURCE_XLSX"]).resolve()
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), self.book["sha256"])
         original = openpyxl.load_workbook(source)
-        target = s.OUT / "LPU模型适配协作表.xlsx"
+        # Audit the legacy import/export round trip separately from the active
+        # filtered dashboard, which intentionally excludes retired models.
+        from excel import export
+        pristine=self.root/"import"
+        s.migrate(source,pristine)
+        self.book,self.cases=s.load(pristine)
+        # Relative links to evidence require the workbook to be on the repo drive.
+        with_out = tempfile.TemporaryDirectory(dir=s.ROOT)
+        self.addCleanup(with_out.cleanup)
+        target=Path(with_out.name)/"roundtrip.xlsx"
+        s.materialize(self.book,self.cases,target.parent)
+        export(self.book,self.cases,s.TRACK,s.FIELDS,target)
         generated = openpyxl.load_workbook(target)
         self.assertEqual(original.sheetnames, generated.sheetnames[1:])
         values = links = formulas = comments = 0
@@ -132,7 +151,12 @@ class Status(unittest.TestCase):
 
         for sheet in original:
             updated = generated[sheet.title]
-            self.assertEqual(sheet.max_row, updated.max_row)
+            # The archive is append-only with respect to the imported IDs.
+            spec = next(s for s in self.book["sheets"] if s["title"] == sheet.title)
+            added = [c["data"]["id"] for c in self.cases if c["sheet"] == sheet.title
+                     and c["data"]["id"] not in spec.get("import_ids", [])]
+            self.assertEqual(sheet.max_row + len(added), updated.max_row)
+            self.assertEqual(added, [updated.cell(i,1).value for i in range(sheet.max_row+1, updated.max_row+1)])
             for row in sheet:
                 for old in row:
                     new = updated[old.coordinate]

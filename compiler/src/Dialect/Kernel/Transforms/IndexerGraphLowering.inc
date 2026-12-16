@@ -70,11 +70,9 @@ Tensor lowerIndexerScores(const std::string &name,Tensor q,Tensor k,Tensor weigh
   return view(sum,order,{t,c});
 }
 
-// Exact positive predicate for finite FP32 operands, including subnormals.
-// Each clamped power-of-two stage maps nonnegative values into [0,1]. The
-// smallest positive FP32 value 2^-149 becomes 2^-23 after the first stage
-// and saturates to one after the second. No approximate reciprocal, epsilon,
-// score-dependent scaling, extra hardware opcode, or host selection is used.
+// Clamp a positive difference to one in two power-of-two stages. This
+// requires FP32 gradual underflow: even a gap of 2^-149 must survive
+// subtraction and MAX before the first multiply rescales it to 2^-23.
 Tensor indexerGreater(const std::string &name,const Tensor &a,const Tensor &b) {
   auto part=planarAlu(name+".coarse",a,b,"subtract",false,0.f,"f32",false,
       {{"max",0.f},{"multiply",0x1p126f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
@@ -182,6 +180,11 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
   }
   const I first=dmaBytes && group>0 ? (group-1)*8 : 0;
   const auto query=[&](I lane){return std::min(first+(dmaBytes ? lane/4 : lane),tokens-1);};
+  // Resident single-overflow selection uses one physical VXM word per
+  // candidate. Duplicate the last query in padding lanes and omit them
+  // from the logical result. Packed DMA keeps its fixed byte ABI.
+  const I lanes=!dmaBytes && count==keep+1 && policies.get("ftlpu.vxm_output_each")
+                    ? std::max<I>(32,target.memory().bytes_per_word) : 32;
   const auto finish=[&](const Tensor &rows) {
     if(dmaBytes) {
       // C<=1024. The low byte of (1.5*2^23 + round(x)) is round(x) mod 256.
@@ -197,25 +200,25 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
           {{"add",12582912.f}});mhcDrain();
       return packed;
     }
-    V order;for(I t=0;t<tokens;++t)for(I c=0;c<keep;++c)order.push_back(c*32+t);
+    V order;for(I t=0;t<tokens;++t)for(I c=0;c<keep;++c)order.push_back(c*lanes+t);
     return view(rows,order,{tokens,keep});
   };
   // With no score-dependent pruning, selection is exactly known from shape
   // and causality. This specialization is not counted as a nontrivial TopK test.
-  if(std::min(count,(position+query(31)+1)/ratio)<=keep) {
+  if(std::min(count,(position+query(lanes-1)+1)/ratio)<=keep) {
     std::vector<float> indices;
-    for(I c=0;c<keep;++c)for(I t=0;t<32;++t)
+    for(I c=0;c<keep;++c)for(I t=0;t<lanes;++t)
       indices.push_back(c<(position+query(t)+1)/ratio?float(c+offset):-1.f);
-    return finish(join(deltaConstant({keep,32},indices),name+".all_visible"));
+    return finish(join(deltaConstant({keep,lanes},indices),name+".all_visible"));
   }
   I n=1;while(n<count)n*=2;
   auto resident=input;
   if(resident.external()) {
-    V order;for(I c=0;c<count;++c)for(I t=0;t<32;++t)order.push_back(query(t)*count+c);
-    resident=join(view(input,order,{count,32}),name+".scores");
+    V order;for(I c=0;c<count;++c)for(I t=0;t<lanes;++t)order.push_back(query(t)*count+c);
+    resident=join(view(input,order,{count,lanes}),name+".scores");
   } else {
-    V order;for(I c=0;c<count;++c)for(I t=0;t<32;++t)order.push_back(query(t)*count+c);
-    resident=view(input,order,{count,32});
+    V order;for(I c=0;c<count;++c)for(I t=0;t<lanes;++t)order.push_back(query(t)*count+c);
+    resident=view(input,order,{count,lanes});
   }
   if(resident.dtype!="f32") {resident=planarImmediate(name+".fp32",resident,"multiply",1.f);mhcDrain();}
   if(count==keep+1) {
@@ -225,8 +228,8 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
     auto minimum=planarImmediate(name+".min_score",maxNeg,"negate",0.f);mhcDrain();
     auto above=indexerGreater(name+".above_min",resident,minimum);
     std::vector<float> ids,base;
-    for(I i=0;i<count;++i)ids.insert(ids.end(),32,float(i));
-    auto allIds=join(deltaConstant({count,32},ids),name+".positions");
+    for(I i=0;i<count;++i)ids.insert(ids.end(),lanes,float(i));
+    auto allIds=join(deltaConstant({count,lanes},ids),name+".positions");
     // A nonminimum gets a negative ID. A tied minimum with the largest
     // position is dropped, keeping the earlier positions at the cutoff.
     auto penalty=planarImmediate(name+".penalty",above,"multiply",float(count));mhcDrain();
@@ -238,12 +241,12 @@ Tensor lowerPositionTopK(const std::string &name,const Tensor &input,I requested
         {{"add",1.f},{"max",0.f},{"negate",0.f},{"max",-1.f},{"negate",0.f}});mhcDrain();
     if((position+query(0)+1)/ratio<=keep) {
       std::vector<float> overflow;
-      for(I lane=0;lane<32;++lane)overflow.push_back((position+query(lane)+1)/ratio>keep ? 1.f : 0.f);
-      skip=planarAlu(name+".overflow_only",skip,deltaConstant({1,32},overflow),"multiply");mhcDrain();
+      for(I lane=0;lane<lanes;++lane)overflow.push_back((position+query(lane)+1)/ratio>keep ? 1.f : 0.f);
+      skip=planarAlu(name+".overflow_only",skip,deltaConstant({1,lanes},overflow),"multiply");mhcDrain();
     }
-    for(I i=0;i<keep;++i)for(I lane=0;lane<32;++lane)
+    for(I i=0;i<keep;++i)for(I lane=0;lane<lanes;++lane)
       base.push_back(i<(position+query(lane)+1)/ratio ? float(i+offset) : -1.f);
-    auto result=planarAlu(name+".compact",skip,deltaConstant({keep,32},base),"add");mhcDrain();
+    auto result=planarAlu(name+".compact",skip,deltaConstant({keep,lanes},base),"add");mhcDrain();
     return finish(result);
   }
   // Replace unreachable cells by a finite minimum before subtraction. This
