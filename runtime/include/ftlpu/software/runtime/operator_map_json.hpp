@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ftlpu/software/runtime/operator_map.hpp"
+#include "ftlpu/software/runtime/operator_dependencies.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/core/port_config.hpp"
@@ -32,9 +32,12 @@ inline std::uint64_t operator_program_id(const std::filesystem::path &path) {
 // Only closed-set labels from the code generators are emitted here.
 inline void write_operator_json(std::ostream &out, const OperatorMap &map,
                                 std::uint64_t id = 0, const BinaryProgram *program = nullptr) {
+    std::size_t instruction = 0;
     auto common = [&](const auto &r) {
         out << "{\"scope\":\"" << r.scope << "\",\"block\":" << r.block
-            << ",\"op\":\"" << r.op << "\",\"panel\":" << r.panel;
+            << ",\"op\":\"" << r.op << "\",\"panel\":" << r.panel
+            << ",\"operator_id\":\"" << operator_graph::id(r)
+            << "\",\"instruction_id\":\"i" << instruction++ << '"';
         const auto &t = r.tile;
         if (!t.m) return;
         out << ",\"shape\":[" << t.m << ',' << t.n << ',' << t.k
@@ -42,7 +45,7 @@ inline void write_operator_json(std::ostream &out, const OperatorMap &map,
             << "],\"extent\":[" << t.rows << ',' << t.columns << ',' << t.depth
             << "],\"dtype\":\"" << t.dtype << '"';
     };
-    out << "{\"schema\":\"ftlpu.operator-map.v2\",";
+    out << "{\"schema\":\"ftlpu.operator-map.v3\",";
     if (id) out << "\"program_id\":\"" << id << "\",";
 #if __has_include("ftlpu/sxm/native_packet.hpp")
     out << "\"compute_hop\":" << rtl::Config::compute_hop << ',';
@@ -63,6 +66,7 @@ inline void write_operator_json(std::ostream &out, const OperatorMap &map,
             emit(program->native_blocks[i], i);
         out << "],";
     }
+    operator_graph::write(out, map);
     out << "\"runs\":[";
     bool first = true;
     for (const auto &r : map.runs) {

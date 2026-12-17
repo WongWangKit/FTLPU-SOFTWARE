@@ -94,5 +94,5 @@ const InstructionTrace = (() => {
     }
     return best;
   }
-  return {decode, addressStep, onCycle, adjacent};
+  return {metadata, decode, addressStep, onCycle, adjacent};
 })();

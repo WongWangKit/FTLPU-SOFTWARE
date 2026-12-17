@@ -670,3 +670,15 @@ button:disabled { opacity: .45; cursor: default; }
 #linkItems button[aria-pressed=true] { background: #16665e; color: white; }
 #linkSelection { color: #17665e; margin: 5px 0; }
 #linkDetail { font-variant-numeric: tabular-nums; }
+
+.dep-row { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin:5px 0; }
+.dep-row select { padding:3px; border:1px solid #b9cfcf; border-radius:4px; font:inherit; background:white; }
+.dep-row label { white-space:nowrap; }
+.dep-raw { color:#095faf; }
+.dep-control { color:#52616d; }
+.dep-resource { color:#7c399e; }
+#depList { max-height:168px; overflow:auto; margin:4px 0; }
+#depList > div { border-top:1px solid #d4e5e6; padding:4px 0; }
+#depList button { color:inherit; white-space:normal; line-height:1.3; background:white; }
+#depList small { display:block; font:11px/1.5 var(--mono,monospace); color:#425968; }
+#linkItems button.neighbor:not([aria-pressed=true]) { background:#dcecff; }

@@ -49,7 +49,7 @@ const NativePipeline = (() => {
     const lanes = new Map();
     for (const p of patterns) {
       if (!isCore(p.resource) && p.resource !== "Trace.Sampled" &&
-          !/^(MXM\.|VXM\.Command$|RCU\.Command$|SXM\.)/.test(p.resource)) continue;
+          !/^(MXM\.|VXM\.Command$|RCU\.(Command|Execute)$|SXM\.)/.test(p.resource)) continue;
       if (!lanes.has(p.resource)) lanes.set(p.resource, []);
       lanes.get(p.resource).push(p);
     }

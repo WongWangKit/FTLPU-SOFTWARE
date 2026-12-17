@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FTLPU Pipeline Viewer</title>
-  <link rel="stylesheet" href="style.css?v=links1">
+  <link rel="stylesheet" href="style.css?v=deps1">
 </head>
 <body>
   <main class="app-shell">
@@ -147,6 +147,25 @@
           <input type="search" id="treeSearch" placeholder="搜索专家、token、算子…" aria-label="搜索任务与算子">
           <div id="linkItems"></div>
           <div id="linkSelection"></div>
+          <div id="dependencyControls" hidden>
+            <div class="dep-row">
+              <select id="depDirection" aria-label="依赖方向">
+                <option value="both">上下游</option><option value="up">仅上游</option>
+                <option value="down">仅下游</option><option value="self">仅当前</option>
+              </select>
+              <select id="depDepth" aria-label="追踪深度">
+                <option value="1">1 跳</option><option value="2">2 跳</option><option value="Infinity">全部</option>
+              </select>
+              <label><input type="checkbox" id="depArrows" checked>连线</label>
+            </div>
+            <div class="dep-row">
+              <span class="dep-raw">━ RAW</span>
+              <label class="dep-control"><input type="checkbox" id="depControl">控制</label>
+              <label class="dep-resource"><input type="checkbox" id="depResource">WAR/WAW</label>
+            </div>
+            <div id="depSummary"></div>
+            <div id="depList"></div>
+          </div>
           <label><input type="checkbox" id="onlyLinks" disabled>只看关联</label>
           <button type="button" id="clearLinks">取消高亮</button>
         </details>
@@ -188,8 +207,8 @@
       <span id="interactionState">Ready</span>
     </footer>
   </main>
-  <script src="native.js?v=links1"></script>
-  <script src="layers.js?v=links1"></script>
+  <script src="native.js?v=deps1"></script>
+  <script src="layers.js?v=deps1"></script>
   <dialog id="issueDialog" aria-labelledby="issueTitle">
     <header><h2 id="issueTitle">逐次发射</h2><button type="button" id="issueClose">关闭 ×</button></header>
     <nav>
@@ -218,9 +237,10 @@
       <a id="issueCycleLink" target="_blank" rel="noopener">指令周期</a>
     </footer>
   </dialog>
-  <script src="instructions.js?v=1"></script>
+  <script src="instructions.js?v=deps1"></script>
   <script src="issue_inspector.js?v=1"></script>
-  <script src="links.js?v=1"></script>
-  <script src="app.js?v=links1"></script>
+  <script src="dependencies.js?v=1"></script>
+  <script src="links.js?v=deps1"></script>
+  <script src="app.js?v=deps1"></script>
 </body>
 </html>

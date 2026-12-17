@@ -525,9 +525,25 @@ BinaryProgram emit_ffn(const FfnTask& task, OperatorMap *map)
             g.activation.row += first;
             u.activation.row += first;
             d.result.row += first;
+            const auto first_run = map ? map->runs.size() : 0;
+            const auto first_binding = map ? map->bindings.size() : 0;
             gate_up_blocks(program, stripe, m, map);
             handoff_cycle = program.max_cycle;
             projection_blocks(program, d, 3, "Down", down_plan, task.down.unit, m, map);
+            // Scratch windows reuse row zero. Keep the logical M coordinate
+            // global in the sidecar so dependencies cannot cross windows.
+            if (map) {
+                const auto rebase = [&](auto &records, std::size_t start) {
+                    for (; start < records.size(); ++start) {
+                        auto &region = records[start].tile;
+                        if (!region.m) continue;
+                        region.m = m;
+                        region.m_begin += first;
+                    }
+                };
+                rebase(map->runs, first_run);
+                rebase(map->bindings, first_binding);
+            }
         }
     } else {
         MxmProgram mxm;

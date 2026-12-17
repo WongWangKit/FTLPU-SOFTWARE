@@ -122,3 +122,9 @@ build-ftlpu-vs2026/compiler/ftlpu_lower/
 SVG。事件按资源建立时间索引，Overview 使用缓存的有界采样，因此几十万条
 event 的整层 trace 仍可流畅缩放和拖动。原有 SVG/PNG 脚本继续用于文档中的
 静态快照。
+
+## 追踪算子依赖
+
+依次载入 `moe-2token.instructions.csv`、`moe-2token.v3.operators.json` 和
+`moe-2token.v3.instances.json`。在任务树搜索 `expert=51`，点击 SwiGLU，
+按[教学文稿](TUTORIAL.zh-CN.md)的依赖练习查看上下游、发射配对和地址版本。

@@ -257,6 +257,21 @@ merged expert groups that rebuild the resident program. Open the CSV first,
 then use **导入算子映射** and **导入实例**. Changing the CSV or unloading the
 map clears the selection. Importing a new map drops the previous instances.
 
+* `ftlpu.operator-map.v3` adds map-local `operator_id` and `instruction_id`
+  to runs and bindings. `operators` names input and output tensors.
+  `dependencies` links producer and consumer IDs with a type and role.
+  RAW edges reference an output tensor declared by both endpoints.
+  CONTROL edges describe scheduling. The viewer scopes IDs by invocation,
+  group, page, task and launch origin. Per-issue IDs add the issue cycle.
+  Cross-page restores require matching expert, tokens, assignment and
+  output base. The v1 and v2 paths retain ownership navigation.
+* The viewer groups matching SRAM issues by hemisphere, slice, bank and row.
+  The version index tracks issue order, including intermediate writes.
+  Weight buffer and accumulator matches use the MXM unit and slot. Endpoints
+  can be observed even when the relationship is inferred. No SRAM commit,
+  stall attribution or critical path can be inferred from elapsed time alone.
+  The dynamic index covers up to 500,000 MEM and MXM Load, Compute and Backend
+  issues. Larger inputs retain compiler edges and show a warning.
 * `ftlpu.operator-map.v2` stores native runs and queue bindings keyed by scope
   and block. The block is a router program, a page, a page's task template or
   a standalone native block. The run number indexes one compute program. A
@@ -286,5 +301,11 @@ map clears the selection. Importing a new map drops the previous instances.
   critical path or stall cause is implied.
 
 Run `node instructions_test.cjs`, `node native_test.cjs` and
-`node viewport_test.cjs` in this directory to check both map versions,
+`node viewport_test.cjs` in this directory to check all three map versions,
 compressed event navigation, mixed-file rejection and rendering boundaries.
+
+For the dependency walkthrough, load `moe-2token.instructions.csv`,
+`moe-2token.v3.operators.json` and `moe-2token.v3.instances.json` in that order.
+See [the tutorial](TUTORIAL.zh-CN.md). To check a real one-token H64/F288
+two-page MoE run, use `node instructions_test.cjs <trace-directory> <program.operators.json>`.
+The trace directory must contain the full instruction CSV and instances.

@@ -531,7 +531,7 @@ const linkView = {
   graph:null, selection:null, map:null, instances:null, version:0,
   reset() {
     this.version++;
-    this.members = null;
+    this.members = this.path = null;
     this.map = this.instances = this.selection = this.graph = null;
     byId("treeSearch").value = "";
     byId("onlyLinks").checked = false;
@@ -548,7 +548,7 @@ const linkView = {
     this.map = map;
     this.instances = instances;
     this.graph = graph;
-    this.members = null;
+    this.members = this.path = null;
     this.selection = null;
     byId("linkTree").hidden = !graph.frames.length;
     byId("openInstances").disabled = false;
@@ -585,6 +585,9 @@ const linkView = {
     const sel = this.selection;
     byId("linkSelection").textContent = sel ? sel.frame.title+(sel.g ? " / "+sel.g.op+" #"+sel.g.panel : "") : "选择任务或算子以高亮";
     byId("onlyLinks").disabled = !sel;
+    if (sel?.g && !sel.g.instance && !sel.frame.transfer)
+      byId("linkSelection").append(" · 跨算子追踪需要 v3 映射及对应的重建模板");
+    this.renderPath();
     let count = 0;
     for (const f of this.graph?.frames || []) {
       const groups = [...f.groups.values()].sort((a,b)=>a.start-b.start);
@@ -596,18 +599,172 @@ const linkView = {
       d.open = sel?.frame === f || !!q && count <= 8;
       h.append(this.button(f.title,()=>this.focus({frame:f}),sel?.frame===f && !sel.g));
       d.append(h);
-      for (const g of children)
-        d.append(this.button(g.op+" #"+g.panel+" · "+g.start+"–"+g.end,()=>this.focus({frame:f,g}),sel?.g===g));
+      for (const g of children) {
+        const button = this.button(g.op+" #"+g.panel+" · "+g.start+"–"+g.end,()=>this.focus({frame:f,g}),sel?.g===g);
+        if (this.path?.groups.has(g)) button.classList.add("neighbor");
+        d.append(button);
+      }
       box.append(d);
       if (sel?.frame===f) box.scrollTop = d.offsetTop - box.offsetTop;
     }
     if (!count) box.textContent = "没有匹配项";
     if (count > 150) box.append("共 "+count+" 项，显示前 150 项和当前项，请缩小搜索范围");
   },
+  trace(item) {
+    this.path = null;
+    if (!item) return null;
+    if (!item.g?.instance || !this.graph.deps) return this.graph.members(item);
+    const path = this.path = this.graph.deps.trace(item.g,{
+      direction:byId("depDirection").value, depth:Number(byId("depDepth").value),
+      resource:byId("depResource").checked, control:byId("depControl").checked
+    });
+    const byFrame = new Map();
+    for (const g of path.groups) {
+      if (!byFrame.has(g.frame)) byFrame.set(g.frame,new Set());
+      byFrame.get(g.frame).add(g);
+    }
+    path.frames = byFrame;
+    path.parents = new Set();
+    for (const frame of byFrame.keys()) for (const key of frame.parents.keys()) path.parents.add(key);
+    const result = this.graph.members(item);
+    path.lo = result.first?.start ?? item.g.lo;
+    path.hi = Math.max(result.last,item.g.hi);
+    for (const [frame,groups] of byFrame) {
+      if (frame===item.frame && groups.size===1) continue;
+      const m = this.graph.members({frame,groups});
+      for (const p of m.selected) result.selected.add(p);
+      path.lo = Math.min(path.lo,m.first?.start ?? Infinity,...[...groups].map(g=>g.lo));
+      path.hi = Math.max(path.hi,m.last,...[...groups].map(g=>g.hi));
+    }
+    return result;
+  },
+  renderPath() {
+    const path = this.path, box = byId("depList");
+    byId("dependencyControls").hidden = !path;
+    box.replaceChildren();
+    if (!path) return;
+    const edges = path.edges.filter(e=>e.from!==e.to || e.from===this.selection.g);
+    edges.sort((a,b)=>Number(a.from===a.to)-Number(b.from===b.to));
+    const summary = byId("depSummary");
+    summary.textContent = path.groups.size+" 个算子 · "+edges.length+" 组关联"+
+      (edges.length>100 ? " · 列出前 100 组" : "")+(path.warning ? " · "+path.warning : "");
+    const label = g => {
+      const f = g.frame;
+      const tag = f.task ? "G"+f.task.group+" P"+f.task.page+" T"+f.task.task : f.scope;
+      return g.op+" #"+g.panel+(f===this.selection.frame ? "" : " · "+tag);
+    };
+    for (const e of edges.slice(0,100)) {
+      const row = document.createElement("div"), note = document.createElement("small");
+      row.className = e.type==="RAW" ? "dep-raw" : e.type==="CONTROL" ? "dep-control" : "dep-resource";
+      const jump = g=>this.button(label(g),()=>this.focus({frame:g.frame,g}));
+      row.append(jump(e.from)," → ",jump(e.to));
+      let cycle;
+      const describe = () => {
+        const observed = e.source?.observed && e.target?.observed;
+        note.textContent = e.type+" · "+e.role+" · "+e.evidence+
+          (e.source ? " · "+(observed ? "Observed 发射" : "含推导发射")+
+            " · "+e.version+" · "+e.source.t+" → "+e.target.t : " · 算子级");
+        note.title = [e.tensor,e.source?.id,e.target?.id].filter(Boolean).join("\n");
+        if (cycle) cycle.textContent = (e.sample+1)+"/"+e.count+" ›";
+      };
+      row.append(note);
+      if (e.source) row.append(this.button("源指令",()=>this.jumpEndpoint(e.source)),
+                               this.button("目标指令",()=>this.jumpEndpoint(e.target)));
+      if (e.count>1) {
+        cycle = this.button("",()=>{
+          this.graph.deps.select(e,(e.sample+1)%e.count);
+          describe();
+          drawWave();
+        });
+        cycle.title = "切换下一对发射，末尾回到第一对";
+        row.append(cycle);
+      }
+      describe();
+      box.append(row);
+    }
+  },
+  jumpEndpoint(point) {
+    const row = InstructionTrace.onCycle(state.allEvents,point.t).find(r=>{
+      if (r.event.resource!==point.lane) return false;
+      const hit = this.graph.lookup(r.event,point.t);
+      return hit?.g===point.g && hit.b?.instruction_id===point.b?.instruction_id;
+    });
+    if (!row) return;
+    state.selected = row.event;
+    state.hover = null;
+    updateInspector(row.event,point.t);
+    const index = state.rows.get(point.lane);
+    if (index == null) byId("linkDetail").append("当前筛选隐藏了这条指令");
+    else state.scrollY = Math.max(0,Math.min(maxScrollY(),index*30-90));
+    state.viewStart = Math.max(state.fullStart,point.t-64);
+    state.viewEnd = Math.min(state.fullEnd,point.t+96);
+    drawAll();
+  },
+  drawEdges(ctx,width,height,events) {
+    if (!this.path || !byId("depArrows").checked) return;
+    const visible = new Set(), issued = new Map();
+    for (const e of events) {
+      if (e.resource.startsWith("Operator.")) visible.add((e.patternRef || e).id);
+      else if (PipelineLevels.level(e.resource)===2) {
+        if (!issued.has(e.resource)) issued.set(e.resource,[]);
+        issued.get(e.resource).push(e);
+      }
+    }
+    const shown = p=>issued.get(p.lane)?.some(e=>e.start<=p.t && p.t<e.end &&
+      this.graph.lookup(e,p.t)?.b?.instruction_id===p.b?.instruction_id);
+    const y = name=>state.rows.get(name)*30-state.scrollY+15;
+    const seen = new Set();
+    ctx.save();
+    for (const e of this.path.edges) {
+      if (e.from===e.to && e.from!==this.selection.g) continue;
+      let a,b,t,u;
+      if (e.source && shown(e.source) && shown(e.target)) {
+        a = e.source.lane; b = e.target.lane;
+        t = e.source.t; u = e.target.t;
+      } else {
+        if (e.from===e.to || !visible.has(e.from.event.id) || !visible.has(e.to.event.id)) continue;
+        a = e.from.event.resource; b = e.to.event.resource;
+        t = e.from.end; u = e.to.start;
+        if (t>=u && e.to.execute) {
+          if (!state.rows.has("RCU.Execute") ||
+              !events.some(x=>x.resource==="RCU.Execute" && x.start===e.to.execute.start)) continue;
+          b = "RCU.Execute";
+          u = e.to.execute.start;
+        }
+        if (t>=u) { t=e.from.start; u=e.to.end; }
+      }
+      const x1=cycleToX(t,width), x2=cycleToX(u,width), y1=y(a), y2=y(b);
+      if (![x1,x2,y1,y2].every(Number.isFinite) || y1<0 || y2<0 || y1>height || y2>height ||
+          x1<0 || x2>width || x2<=x1) continue;
+      const id = [a,b,Math.round(x1),Math.round(x2),e.type].join("/");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const color = e.type==="RAW" ? "#0866c6" : e.type==="CONTROL" ? "#536274" : "#9133aa";
+      ctx.strokeStyle = ctx.fillStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash(e.type==="RAW" ? [] : e.type==="CONTROL" ? [3,4] : [7,3]);
+      const dx=Math.max(4,(x2-x1)*0.43), lift = y1===y2 ? 17 : 0;
+      ctx.beginPath();
+      ctx.moveTo(x1,y1);
+      ctx.bezierCurveTo(x1+dx,y1-lift,x2-dx,y2-lift,x2,y2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x1,y1,2.5,0,Math.PI*2);
+      ctx.fill();
+      ctx.save();
+      ctx.translate(x2,y2);
+      ctx.rotate(Math.atan2(lift,dx));
+      ctx.beginPath();
+      ctx.moveTo(1,0); ctx.lineTo(-7,-4); ctx.lineTo(-7,4); ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  },
   focus(item) {
     const wasOnly = byId("onlyLinks").checked;
     this.selection = item;
-    this.members = item ? this.graph.members(item) : null;
+    this.members = this.trace(item);
     const f = item?.frame, g = item?.g;
     if (!item) byId("onlyLinks").checked = false;
     const index = f ? diagnostic.data.tasks.indexOf(f.window) : diagnostic.task;
@@ -620,8 +777,8 @@ const linkView = {
     this.render();
     if (f) {
       const e = g?.event || f.model;
-      const lo = g ? this.members.first?.start ?? g.lo : f.window.start;
-      const hi = g ? Math.max(this.members.last,g.hi) : f.window.pageEnd ?? f.window.end;
+      const lo = g ? this.path?.lo ?? this.members.first?.start ?? g.lo : f.window.start;
+      const hi = g ? this.path?.hi ?? Math.max(this.members.last,g.hi) : f.window.pageEnd ?? f.window.end;
       const pad = Math.max(6,(hi-lo)*0.1);
       state.viewStart = Math.max(state.fullStart,lo-pad);
       state.viewEnd = Math.min(state.fullEnd,hi+pad);
@@ -636,9 +793,10 @@ const linkView = {
   related(e) {
     if (!this.selection) return true;
     const sel = this.selection;
-    const m = sel.frame.model;
-    if (e.resource === m.resource && e.start === m.start && e.end === m.end) return true;
+    if (PipelineLevels.level(e.resource)===0)
+      return (this.path?.parents ?? sel.frame.parents).has(this.graph.modelKey(e));
     const hit = this.graph.lookup(e);
+    if (this.path) return hit?.g ? this.path.groups.has(hit.g) : this.path.frames.has(hit?.frame);
     return hit?.frame === sel.frame && (!sel.g || hit.g === sel.g || PipelineLevels.level(e.resource) === 0);
   },
   jumpIssue(g) {
@@ -693,6 +851,13 @@ const linkView = {
         }
       }
     }
+    if (b?.instruction_id) {
+      line(b.operator_id+" · "+b.instruction_id);
+      if (PipelineLevels.level(e.resource)===2 && g?.instance) {
+        const at = Math.min(e.end-1,Math.max(e.start,Math.floor(cycle ?? e.start)));
+        line("实例 "+g.instance+"/"+b.instruction_id+"@"+at);
+      }
+    }
     if (evidence) line(evidence);
     box.append(this.button("定位任务",()=>this.focus({frame:f})));
     if (g) box.append(this.button("定位算子",()=>this.focus({frame:f,g})));
@@ -711,6 +876,9 @@ for (const id of ["mapFile","instanceFile"]) byId(id).onchange = e => {
 byId("treeSearch").oninput = () => linkView.render();
 byId("clearLinks").onclick = () => linkView.focus(null);
 byId("onlyLinks").onchange = () => tracks.refresh();
+for (const id of ["depDirection","depDepth","depControl","depResource"])
+  byId(id).onchange = () => linkView.focus(linkView.selection);
+byId("depArrows").onchange = () => drawWave();
 
 
 const diagnostic = {
@@ -1292,6 +1460,7 @@ function drawWave() {
     }
   }
   if (top) drawEvent(context,width,top);
+  linkView.drawEdges(context,width,height,visible.events);
   drawCursor(context, width, height, state.cursorA, "#167a72", "A");
   drawCursor(context, width, height, state.cursorB, "#c45055", "B");
   dom.visibleReadout.textContent = byId("onlyLinks").checked
@@ -1684,10 +1853,15 @@ dom.waveCanvas.addEventListener("pointerup", (event) => {
     const rect = dom.waveCanvas.getBoundingClientRect();
     const x = xToCycle(event.clientX - rect.left, rect.width);
     const cycle = Math.max(state.fullStart, Math.min(state.fullEnd, Math.round(x)));
-    if (state.activeCursor === "A") state.cursorA = cycle;
-    else if (state.activeCursor === "B") state.cursorB = cycle;
-    state.selected = hitTest(event.clientX, event.clientY);
-    updateInspector(state.selected, x);
+    const hit = hitTest(event.clientX, event.clientY);
+    const operator = hit?.resource.startsWith("Operator.") && linkView.graph?.lookup(hit);
+    if (operator?.g) linkView.focus(operator);
+    else {
+      if (state.activeCursor === "A") state.cursorA = cycle;
+      else if (state.activeCursor === "B") state.cursorB = cycle;
+      state.selected = hit;
+      updateInspector(state.selected, x);
+    }
   }
   state.drag = null;
   dom.waveCanvas.classList.remove("panning");
