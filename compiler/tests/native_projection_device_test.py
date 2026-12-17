@@ -101,10 +101,11 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
 
 
 def run_case(args, work, m, k, n, form, output, bank=0, session=False, scale=None, pages=0,
-             trace=None):
+             trace=None, binary=None):
     quantized = scale is not None
-    binary = compile_case(args, work, m, k, n, form, output, bank,
-                          1.0 if scale is None else scale, quantized=quantized, pages=pages)
+    if binary is None:
+        binary = compile_case(args, work, m, k, n, form, output, bank,
+                              1.0 if scale is None else scale, quantized=quantized, pages=pages)
     # Exact small integers expose row reuse, panel order and incorrect K reduction.
     x = [[(i * 7 + j * 3 + j // 9) % 11 - 5 for j in range(k)] for i in range(m)]
     w = [[(j * 5 + c * 7 + j // 5 + c // 3) % 13 - 6 for c in range(n)] for j in range(k)]
@@ -195,6 +196,9 @@ def main():
         if width != 32:
             if 4 * width <= config["mem"]["rows_per_bank"]:
                 run_case(args, work, 2, width + 1, width + 1, "transpose", "f32")
+                # Two K tiles per N panel, sharing one resident FP32 scale.
+                # The second panel has a short N tail on wide targets.
+                run_case(args, work, 3, 2 * width, width + 5, "transpose", "f32", scale=0.125)
             return
         run_case(args, work, 1, 32, 32, "matmul", "f32")
         run_case(args, work, 4, 64, 64, "matmul", "f32", bank=1)
@@ -207,6 +211,12 @@ def main():
         run_case(args, work, 3, 64, 33, "transpose", "bf16", scale=0.125)
         run_case(args, work, 2, 64, 8, "linear", "bf16", scale=0.25, session=True)
         run_case(args, work, 3, 32, 35, "dot", "bf16", scale=0.0625)
+        # One extra row beyond the ACC cannot force a reload of resident
+        # weights. Two K and N tiles expose stripe offsets in both strides.
+        acc_rows = config["mxm"]["accum_contexts"] * width
+        if 2 * (acc_rows + 1) <= depth:
+            run_case(args, work, acc_rows + 1, 2 * width, width + 1, "transpose", "f32",
+                     scale=0.125, session=True)
         # Balanced N panels and a separate non-transposed, ragged last page.
         for m in (1, 32):
             run_case(args, work, m, 1536, 256, "linear", "bf16", bank=1, scale=0.125, pages=2)

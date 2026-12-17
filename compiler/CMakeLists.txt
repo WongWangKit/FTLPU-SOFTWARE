@@ -77,7 +77,13 @@ add_public_tablegen_target(FTLPUCommandOpsIncGen)
 # rebuild the binary translator and its CLI entry point.
 file(GLOB_RECURSE FTLPU_RUNTIME_ABI_HEADERS CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/runtime/include/ftlpu/*.hpp")
-
+# The native headers no longer belong to FTLPU_RUNTIME_ABI_HEADERS.
+# Keep explicit edges for localized MSVC installations.
+file(GLOB FTLPU_NATIVE_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Native/*.hpp")
+# A selector-only change must not recompile the graph scheduler and
+# MatMul planner. Only the CLI consumes the CSA2 program interface here.
+list(FILTER FTLPU_NATIVE_HEADERS EXCLUDE REGEX "/(csa2_program|radix_select_program|resident_vector_program|moe_tile_program)[.]hpp$")
 add_library(ftlpu_compiler
     src/Analysis/MemoryResourcePlanner.cpp
     src/Dialect/Kernel/IR/KernelDialect.cpp
@@ -187,7 +193,12 @@ add_library(ftlpu_compiler
     src/Target/MxmExecutionStrategy.cpp
     src/Target/CommandBinary.cpp)
 if(FTLPU_HAS_NMX2_PROJECTION)
-    target_sources(ftlpu_compiler PRIVATE src/Target/NativeProjection.cpp)
+    target_sources(ftlpu_compiler PRIVATE
+        src/Dialect/Plan/Analysis/ResidentMatmulPlan.cpp
+        src/Dialect/Plan/Analysis/MoeMatmulPlan.cpp
+        src/Dialect/Tensor/Transforms/BindResidentMatmuls.cpp
+        src/Target/NativeProjection.cpp)
+    target_compile_definitions(ftlpu_compiler PRIVATE FTLPU_HAS_NMX2_PROJECTION=1)
 endif()
 
 if(FTLPU_ENABLE_ADDRESS_SANITIZER AND MSVC)
@@ -216,6 +227,29 @@ set(FTLPU_TARGET_MODEL_CONSUMER_SOURCES
 set_source_files_properties(${FTLPU_TARGET_MODEL_CONSUMER_SOURCES}
     PROPERTIES OBJECT_DEPENDS
         "${FTLPU_GENERATED_HARDWARE_CONFIG};${FTLPU_CMODEL_DIR}/include/ftlpu/core/hardware_params.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Target/lpu_target_model.hpp;${CMAKE_SOURCE_DIR}/runtime/include/ftlpu/software/runtime/target_abi.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Analysis/attention_task_graph_view.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp")
+# Append after setting OBJECT_DEPENDS for the full library. Reversing
+# this order silently drops the native codegen edges with localized MSVC.
+set_property(SOURCE
+    src/Dialect/Plan/Analysis/KernelRegions.cpp
+    src/Dialect/Plan/Analysis/ResidentMatmulPlan.cpp
+    src/Dialect/Plan/Analysis/MoeMatmulPlan.cpp
+    src/Dialect/Plan/IR/PlanDialect.cpp
+    src/Dialect/Plan/Transforms/PlanPasses.cpp
+    src/Dialect/Tensor/Transforms/BindResidentMatmuls.cpp
+    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
+    src/Dialect/Command/Transforms/ScheduleToCommand.cpp
+    src/Target/NativeProjection.cpp tools/ftlpu_compile.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${FTLPU_NATIVE_HEADERS};${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp")
+
+set_property(SOURCE
+    src/Dialect/Plan/IR/PlanDialect.cpp
+    src/Dialect/Plan/Transforms/PlanPasses.cpp
+    src/Dialect/Tensor/Transforms/KernelToTensor.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp")
+set_property(SOURCE src/Dialect/Plan/Analysis/MoeMatmulPlan.cpp tools/ftlpu_compile.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/moe_config.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Native/moe_tile_program.hpp")
+
 set(FTLPU_ATTENTION_EMITTER_CONSUMER_SOURCES
     src/Dialect/Schedule/Transforms/AttentionEmitterUtils.cpp
     src/Dialect/Schedule/Transforms/AttentionProjectionEmitter.cpp
@@ -320,13 +354,15 @@ target_link_libraries(ftlpu_compiler
         MLIRFuncDialect
         MLIRSupport
         StablehloOps
-        ftlpu_software)
+        ftlpu_native_codegen)
 
 add_executable(ftlpu_opt tools/ftlpu_opt.cpp)
 target_link_libraries(ftlpu_opt PRIVATE ftlpu_compiler)
 add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
+set_property(SOURCE tools/ftlpu_compile.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Native/csa2_program.hpp")
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
 target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_NMX2_PROJECTION=$<BOOL:${FTLPU_HAS_NMX2_PROJECTION}>)
 target_compile_definitions(ftlpu_compile PRIVATE FTLPU_HAS_CSA2_RADIX=$<BOOL:${FTLPU_HAS_CSA2_RADIX}>)
@@ -495,10 +531,30 @@ if(Python3_Interpreter_FOUND)
         RESULT_VARIABLE FTLPU_FRONTEND_TEST_DEPS
         OUTPUT_QUIET ERROR_QUIET)
     if(FTLPU_FRONTEND_TEST_DEPS EQUAL 0)
+        if(FTLPU_HAS_NMX2_PROJECTION)
+            add_test(NAME resident_ffn_geometry_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/resident_ffn_geometry_test.py
+                    --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
+                    --target-config ${FTLPU_HARDWARE_CONFIG})
+            set_tests_properties(resident_ffn_geometry_test PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
         if(FTLPU_HAS_NMX2_FFN)
+            add_test(NAME native_bf16_head_matmul_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/head_matmul_streaming_runtime_test.py
+                    --build-dir ${CMAKE_BINARY_DIR} --target-config ${FTLPU_HARDWARE_CONFIG}
+                    --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/native_bf16_head_matmul
+                    --heads 2 --dim 32 --k 96)
+            add_test(NAME resident_matmul_plan_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/resident_matmul_plan_test.py
+                    --runner $<TARGET_FILE:compiled_stage_file_runner>
+                    --opt $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
             add_test(NAME native_ffn_device_test
                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ffn_device_test.py
                     --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
+                    --target-config ${FTLPU_HARDWARE_CONFIG})
+            add_test(NAME native_moe_plan_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_moe_plan_test.py
+                    --opt $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:ftlpu_moe_run>
                     --target-config ${FTLPU_HARDWARE_CONFIG})
             add_test(NAME native_moe_tile_test
                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_moe_tile_test.py

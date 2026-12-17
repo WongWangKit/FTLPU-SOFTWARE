@@ -1,15 +1,13 @@
 #pragma once
-
 #include "ftlpu/software/runtime/binary.hpp"
-#include "mlir/IR/BuiltinOps.h"
 #include "ftlpu/software/runtime/operator_map.hpp"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/BuiltinOps.h"
 #include <optional>
 
 namespace ftlpu::compiler::target {
-
-// Return nullopt for graphs that require the regular graph lowering pipeline.
+class LPUTargetModel;
+software::runtime::ExecutableHardwareConfig residentHardware(const LPUTargetModel& model);
 std::optional<software::runtime::BinaryProgram>
-lower_standalone_projection(mlir::ModuleOp module, std::uint32_t weight_bank,
-                            software::runtime::OperatorMap *map = nullptr);
-
+emit_bound_matmuls(mlir::ModuleOp module, software::runtime::OperatorMap *map);
 } // namespace ftlpu::compiler::target

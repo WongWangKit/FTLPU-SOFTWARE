@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ftlpu/software/runtime/radix_select_program.hpp"
+#include "ftlpu/compiler/Native/radix_select_program.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 
 #include <charconv>
@@ -12,7 +12,7 @@ namespace csa2_test {
 
 class BucketProfile {
   using Phase =
-      ftlpu::software::runtime::radix_select::device_bucket::SelectPhase;
+      ftlpu::compiler::native::radix_select::device_bucket::SelectPhase;
   struct Stats {
     std::uint64_t pages{}, cycles{}, read_bytes{}, write_bytes{},
         write_cycles{};

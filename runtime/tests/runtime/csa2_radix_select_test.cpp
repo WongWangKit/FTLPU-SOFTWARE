@@ -1,7 +1,7 @@
 #include "csa2_bucket_profile.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
-#include "ftlpu/software/runtime/radix_select_program.hpp"
+#include "ftlpu/compiler/Native/radix_select_program.hpp"
 
 #include <bit>
 #include <cmath>
@@ -12,7 +12,7 @@
 
 using namespace ftlpu;
 namespace rt = ftlpu::software::runtime;
-namespace r = rt::radix_select;
+namespace r = ftlpu::compiler::native::radix_select;
 namespace v = rt::vxm512;
 using r::U;
 
@@ -181,6 +181,28 @@ int main(int argc, char **argv) try {
     return 0;
   }
   r::RadixRun run(device, n, bits);
+  if (mode == "compare") {
+    // Each flag is the exact integer bit pattern 0 or 1. Exercise strict
+    // comparisons where a floating-point subtraction alone would be NaN.
+    const auto largest = std::numeric_limits<float>::max();
+    const std::array values{-INFINITY, -largest, -1.f, -r::unit, -0.f, 0.f,
+                            r::unit, 1.f, largest, INFINITY};
+    for (U i = 0; i < n; ++i)
+      device.write(r::dense_score, i / r::lanes, i % r::lanes,
+                   std::bit_cast<U>(values[i % values.size()]));
+    for (const auto threshold : values) {
+      const U bits = std::bit_cast<U>(threshold);
+      run.compare_range(bits, bits);
+      for (U i = 0; i < n; ++i) {
+        const auto value = values[i % values.size()];
+        if (device.read(v::less, i / r::lanes, i % r::lanes) != U(value < threshold) ||
+            device.read(v::greater, i / r::lanes, i % r::lanes) != U(value > threshold))
+          throw std::runtime_error("strict FP32 comparison mismatch at threshold bits " +
+                                   std::to_string(bits) + " lane " + std::to_string(i));
+      }
+    }
+    return 0;
+  }
   const U bins = 1u << bits;
   // Count every touched physical SRAM row. Input bytes and FP32 zero padding
   // occupy four planes; eligibility occupies another four.

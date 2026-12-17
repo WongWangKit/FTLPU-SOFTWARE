@@ -227,7 +227,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         }
         const auto returning=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)
             +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0);
-        const auto resultLatency=direct?int64_t(native_mxm_backend_offset()+rtl::Config::backend_latency)
+        const auto resultLatency=direct?int64_t(compiler::matmul::backend_offset()+rtl::Config::backend_latency)
                                        :target.mxm_first_result_latency();
         const int64_t arrival=compute+(tiles-1)*period+resultLatency+returning;
         for(int side=0;side<2;++side) {
@@ -293,21 +293,11 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             }
             if(direct) {
                 for(int64_t t=0;t<jobs;++t) {
-                    mlir::OperationState state(loc,NativeW8TileOp::getOperationName());
-                    const auto attr=[&](llvm::StringRef key,int64_t value) {
-                        state.addAttribute(key,r.getI64IntegerAttr(value));
-                    };
-                    attr("cycle",load+t*period);attr("load_offset",0);attr("compute_offset",compute-load);
-                    attr("unit_id",side);attr("tokens",32);attr("weight_stream",rtl::Config::raw_weight_lo);
-                    attr("activation_stream",activationBase);attr("result_stream",StreamId::West(resultBase).packed());
-                    attr("accumulator_row",0);
-                    state.addAttribute("weight_format",r.getStringAttr("raw_bf16"));
-                    state.addAttribute("parameter_streams",r.getDenseI32ArrayAttr({19,20,21,22,23}));
-                    state.addAttribute("buffer",r.getBoolAttr(t%2));
-                    state.addAttribute("bf16_output",r.getBoolAttr(nativeNarrow && t+1==jobs));
-                    state.addAttribute("backend",r.getStringAttr(tiles==1?"direct_out":
-                        t==0?"store":t+1==tiles?"acc_out":"acc_store"));
-                    r.create(state);
+                    const auto at = load + t * period;
+                    emitMatmulTile(r, loc, {side, int64_t(rtl::Config::raw_weight_lo), activationBase,
+                        int64_t(StreamId::West(resultBase).packed()), {19,20,21,22,23}},
+                        at, at, at + compute - load, 32, t % 2, rtl::WeightFormat::Bf16Direct,
+                        compiler::matmul::Reduction{true, true}.part(t % tiles, tiles), 0, nativeNarrow && t + 1 == jobs);
                 }
             } else {
             attention_detail::MxmDomain3D iw;

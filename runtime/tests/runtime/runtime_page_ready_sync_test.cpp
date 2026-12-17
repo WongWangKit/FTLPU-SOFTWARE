@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,7 +51,8 @@ try {
     program.weight_page_uses.push_back({0, 0, 0, 2, 3});
     program.max_cycle = 3;
 
-    TspSliceSystem system;
+    const auto device = std::make_unique<TspSliceSystem>();
+    auto &system = *device;
     std::size_t physicalTicks = 0;
     bool issueWasAlwaysEnabled = true;
     CModelRuntime runtime(system,

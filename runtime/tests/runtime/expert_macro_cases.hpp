@@ -62,7 +62,7 @@ static void macro_case(bool dynamic, bool top2 = false) {
   auto address = b.address_template(a);
   b.dispatch({1, address, rows}, 3);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-  const auto segments = rt::native_expert_segments(2, 32);
+  const auto segments = ftlpu::compiler::native::native_expert_segments(2, 32);
   constexpr unsigned count = rt::kMoeTileSegments;
   b.weight_table(1, {{0, count}, {0, count}, {0, count}, {count, count}}, segments);
 #else
@@ -83,7 +83,7 @@ static void macro_case(bool dynamic, bool top2 = false) {
   combine.source = t.output;
   combine.destination = view(RoutingElement::BF16, tokens, 32, 8, 0, 1);
 #if __has_include("ftlpu/sxm/native_packet.hpp")
-  rt::append_native_expert(p, t, 32, rows);
+  ftlpu::compiler::native::append_native_expert(p, t, 32, rows);
   check(t.mxm_programs.size() == 2 && t.vxm_program &&
         std::ranges::all_of(t.queues, [](const auto &q) { return q.kind == 0; }),
         "expert task requires native MXM/VXM programs and MEM-only macro queues");

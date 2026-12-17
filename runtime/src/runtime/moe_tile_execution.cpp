@@ -183,30 +183,34 @@ struct ExpertOperands {
   }
 };
 
+// Indices are relative to the first expert block following global SELECT.
+// An older binary with just the single-row chain remains executable.
+struct Chain { std::size_t first, count; };
+using Catalog = std::map<std::pair<unsigned, unsigned>, Chain>;
+
 struct Window {
   unsigned tokens{};
   std::vector<unsigned> ids;
+  Chain chain{};
 };
 
 // Preserve token order for scatter and for assignment offsets. The union
 // contains every winner of every row, so replay on the sorted subset has
 // the same Top-K, including the global ID tie break.
 Window next_window(const std::vector<std::uint32_t> &selected, unsigned first,
-                   const RouteSelectDescriptor &global, unsigned blocks) {
-  constexpr auto capacity = ExpertWeightTableDescriptor::max_segments / rt::kMoeTileSegments;
-  const auto rows = hw::kSramDepthRows / (blocks * (global.k + 1));
+                   const RouteSelectDescriptor &global, const Catalog &catalog) {
   Window w;
-  while (first + w.tokens < global.tokens && w.tokens < rows) {
-    auto ids = w.ids;
-    const auto start = selected.begin() + (first + w.tokens) * global.k;
+  std::vector<unsigned> ids;
+  const auto limit = std::min<unsigned>(global.tokens - first, catalog.rbegin()->first.first);
+  for (unsigned rows = 1; rows <= limit; ++rows) {
+    const auto start = selected.begin() + (first + rows - 1) * global.k;
     ids.insert(ids.end(), start, start + global.k);
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (ids.size() + 1 > capacity) break;
-    w.ids = std::move(ids);
-    ++w.tokens;
+    const auto match = catalog.find({rows, static_cast<unsigned>(ids.size())});
+    if (match != catalog.end()) w = {rows, ids, match->second};
   }
-  if (!w.tokens) throw std::invalid_argument("no expert group fits SRAM");
+  if (!w.tokens) throw std::invalid_argument("no compiled MoE template for selected experts");
   return w;
 }
 
@@ -245,27 +249,39 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     const auto &ds = program.native_blocks[i].routing_descriptors;
     if (ds.size() == 1 && ds.front().opcode == RoutingOpcode::Select) prefix = i + 1;
   }
-  const auto pages = std::max<std::size_t>(1, program.native_blocks.size() - prefix);
+  const auto total = std::max<std::size_t>(1, program.native_blocks.size() - prefix);
   const auto page = [&](std::size_t i) -> const rt::BinaryProgram& {
     return program.native_blocks.empty() ? program : program.native_blocks.at(prefix + i);
   };
   const auto &select = find(page(0), RoutingOpcode::SelectVxm).select;
   const auto task_rows = find(page(0), RoutingOpcode::Dispatch).dispatch.block_rows;
-  const auto &combine = find(page(pages - 1), RoutingOpcode::Combine).combine;
+  Catalog catalog;
+  std::size_t first_page = 0;
+  for (std::size_t i = 0; i < total; ++i) {
+    if (!std::ranges::any_of(page(i).routing_descriptors,
+        [](const auto &d) { return d.opcode == RoutingOpcode::Combine; })) continue;
+    const auto &key = find(page(first_page), RoutingOpcode::SelectVxm).select;
+    if (!catalog.emplace(std::make_pair(key.tokens, key.experts), Chain{first_page, i + 1 - first_page}).second)
+      throw std::invalid_argument("duplicate MoE template key");
+    first_page = i + 1;
+  }
+  if (first_page != total) throw std::invalid_argument("missing MoE template Combine");
+  const auto fallback = catalog.at({select.tokens, select.experts});
+  const auto &combine = find(page(fallback.count - 1), RoutingOpcode::Combine).combine;
   const auto h = combine.destination.columns;
   if (!h || h % width) throw std::invalid_argument("invalid MoE hidden dimension");
   const auto blocks = h / width;
   std::vector<unsigned> widths;
-  unsigned intermediate = 0;
-  for (std::size_t i = 0; i < pages; ++i) {
+  unsigned intermediate = 0, chain_columns = 0;
+  for (std::size_t i = 0; i < total; ++i) {
     const auto &block = page(i);
     const auto &route = find(block, RoutingOpcode::SelectVxm).select;
     const auto &plan = find(block, RoutingOpcode::Plan).plan;
     const auto &table = find(block, RoutingOpcode::WeightTable).weight_table;
     if (!plan.softmax_selected || !plan.shared_gate_logits.present() ||
-        route.tokens != select.tokens || route.k != select.k || route.experts != select.experts ||
+        route.k != select.k ||
         find(block, RoutingOpcode::Dispatch).dispatch.block_rows != task_rows ||
-        table.experts != select.experts + 1 || find(block, RoutingOpcode::Address).address.source.columns != h)
+        table.experts != route.experts + 1 || find(block, RoutingOpcode::Address).address.source.columns != h)
       throw std::invalid_argument("expected compatible Qwen3-Next BF16 MoE pages");
 #if __has_include("ftlpu/sxm/native_packet.hpp")
     const auto vectors = expert_weight_segment(table, table.words.at(0)).vector_count;
@@ -277,7 +293,14 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     constexpr auto columns = width;
 #endif
     widths.push_back(columns);
-    intermediate += columns;
+    chain_columns += columns;
+    const auto &chain = catalog.at({route.tokens, route.experts});
+    if (i + 1 == chain.first + chain.count) {
+      if (!intermediate) intermediate = chain_columns;
+      if (chain_columns != intermediate || find(block, RoutingOpcode::Combine).combine.destination.columns != h)
+        throw std::invalid_argument("incompatible MoE template dimensions");
+      chain_columns = 0;
+    }
   }
 
   const auto &global = prefix ? find(program.native_blocks[prefix - 1], RoutingOpcode::Select).select : select;
@@ -337,27 +360,15 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
   auto *instances = observer && runtime.execution_trace_enabled() ? observer->instances : nullptr;
   for (unsigned token = 0; token < global.tokens;) {
     Window window;
-    rt::BinaryProgram resident;
     if (prefix) {
-      window = next_window(totals.ids, token, global, blocks);
-      if (window.tokens > 1) {
-        rt::MoeTileConfig config{window.tokens, static_cast<unsigned>(window.ids.size()),
-                                 global.k, true, true, true};
-        config.task_rows = task_rows;
-        config.hidden_width = h;
-        config.expert_width = intermediate;
-        // The merged window can change both launch timings and queue PCs.
-        OperatorMap *actual = instances ? &instances->templates.emplace_back(
-            totals.group_tokens.size(), OperatorMap{}).second : nullptr;
-        resident = rt::build_moe_tile_program(config, actual).program;
-      }
+      window = next_window(totals.ids, token, global, catalog);
     } else {
       window.tokens = global.tokens;
       window.ids.resize(global.experts);
       std::iota(window.ids.begin(), window.ids.end(), 0);
+      window.chain = fallback;
     }
-    const bool merged = prefix && window.tokens > 1;
-    const auto count = merged ? std::max<std::size_t>(1, resident.native_blocks.size()) : pages;
+    const auto count = window.chain.count;
     totals.group_tokens.push_back(window.tokens);
     totals.group_pages.push_back(static_cast<unsigned>(count));
     const auto weights = operands.load(window.ids, router);
@@ -368,14 +379,17 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     std::vector<ExpertMacroTaskTrace> tasks;
     first = 0;
     for (std::size_t i = 0; i < count; ++i) {
-      auto block = merged ? (resident.native_blocks.empty() ? resident : resident.native_blocks.at(i)) : page(i);
-      block.bindings = merged ? resident.bindings : program.bindings;
-      if (prefix && !merged) {
+      const auto template_block = window.chain.first + i;
+      auto block = page(template_block);
+      block.bindings = program.bindings;
+      if (prefix) {
         for (auto &binding : block.bindings) {
-          if (binding.access == BindingAccess::Internal) continue;
-          binding.shape.at(0) = 1;
-          binding.byte_size = h * 2;
-          binding.instruction_count = blocks;
+          const bool scores = binding.access == BindingAccess::Internal;
+          const auto columns = scores ? window.ids.size() : h;
+          binding.shape.at(0) = window.tokens;
+          binding.shape.at(1) = columns;
+          binding.byte_size = window.tokens * columns * (scores ? 4 : 2);
+          binding.instruction_count = window.tokens * ((columns + width - 1) / width);
         }
       }
       block.hardware = program.hardware;
@@ -397,7 +411,7 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
         }
       }
       const auto &table = find(block, RoutingOpcode::WeightTable).weight_table;
-      const auto columns = merged ? expert_weight_segment(table, table.words.at(0)).vector_count / blocks : widths[i];
+      const auto columns = widths.at(template_block);
       const bool sample = observer && observer->sample;
       MoePageCursor cursor{token * (global.k + 1), 0, intermediate, first,
                            static_cast<unsigned>(columns), task_rows};
@@ -442,7 +456,8 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
         throw std::runtime_error("MoE page did not drain");
       if (runtime.execution_trace_enabled()) {
         const auto page_detail = "group=" + std::to_string(totals.group_tokens.size() - 1)
-            + " page=" + std::to_string(i) + " token_begin=" + std::to_string(token)
+            + " page=" + std::to_string(i) + " template_block=" + std::to_string(template_block)
+            + " token_begin=" + std::to_string(token)
             + " token_count=" + std::to_string(window.tokens) + " column_begin="
             + std::to_string(first) + " columns=" + std::to_string(columns);
         runtime.record_execution_trace_interval(0, runtime.execution_trace_local_cycle(system.chip().cycle()),

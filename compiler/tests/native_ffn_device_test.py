@@ -1,8 +1,10 @@
 """Run resident and paged FFNs with independent dense, nonuniform weights."""
 
 import argparse
+import csv
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -140,6 +142,62 @@ def check_linear(args, work):
     check(work / "linear.0.bin", expected, "bf16")
 
 
+def check_resident_runs(args, work):
+    """Observe real NMX2 load/compute overlap and repeated NVX1 outputs."""
+    spec = (32, 64, 128, 64, "i8", "bf16", "bf16", (0.03125, 0.0625, 0.125))
+    expected = fixture(work, *spec)
+    binary = compile_case(args, work, spec, "fused", 1)
+    trace = work / "ffn.pipeline.csv"
+    subprocess.run([args.runner, binary, work / "inputs.txt", work / "streamed", trace], check=True)
+    check(work / "streamed.0.bin", expected, "bf16")
+    events = {}
+    with trace.open(encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            name = row["resource"]
+            if name not in ("VXM.Command", "VXM.C0", "MXM.W0.Compute", "MXM.W0.Dequant"):
+                continue
+            ticks = events.setdefault(name, set())
+            for i in range(int(row["inner_count"])):
+                for j in range(int(row["outer_count"])):
+                    shift = i * int(row["inner_interval"]) + j * int(row["outer_interval"])
+                    ticks.update(range(int(row["start"]) + shift, int(row["end"]) + shift))
+    compute = events["MXM.W0.Compute"]
+    assert len(compute) == 32 * (2 * 2 * 4 + 4 * 2)
+    assert events["MXM.W0.Dequant"] & compute, "MXM weight loading is serialized"
+    assert len(events["VXM.Command"]) == 2 * 4
+    assert len(events["VXM.C0"]) == 32 * 4
+    assert compute & events["VXM.C0"], "fused projection waited for the entire previous activation"
+
+
+def check_panel_batch(args, work):
+    # Seven panels leave a partial final batch for every intermediate
+    # choice. Changing a valid Plan must change the image, not the result.
+    spec = (3, 64, 224, 35, "i8", "bf16", "f32", (0.03125, 0.0625, 0.125))
+    expected = fixture(work, *spec)
+    source = work / "batch.mlir"
+    source.write_text(kernel(*spec), encoding="utf-8")
+    plan = work / "batch.plan.mlir"
+    command = [args.compile, "--input-stage", "kernel", "--input", source,
+               "--target-config", args.target_config, "--icu-compression", "raw-macro"]
+    subprocess.run([*command, "--emit-plan", "--output", plan], check=True)
+    text = plan.read_text(encoding="utf-8")
+    batch = int(re.search(r"panel_batch = (\d+)", text).group(1))
+    assert 1 < batch < 7 and "overlap_swiglu = true" in text
+    other = 3 if batch == 2 else 2
+    images, results = [], []
+    for width in (batch, other):
+        plan.write_text(text.replace(f"panel_batch = {batch} ", f"panel_batch = {width} "), encoding="utf-8")
+        binary = work / f"batch{width}.ftlpu"
+        subprocess.run([*command, "--input-plan", plan, "--verify-icu-issues", "--output", binary],
+                       check=True)
+        prefix = work / f"batch{width}"
+        subprocess.run([args.runner, binary, work / "inputs.txt", prefix], check=True)
+        results.append(check(work / f"batch{width}.0.bin", expected, "f32"))
+        images.append(binary.read_bytes())
+    assert images[0] != images[1]
+    np.testing.assert_array_equal(*results)
+
+
 def check_paged(args, work, spec, strategy, bank, blocks, pages):
     expected = fixture(work, *spec)
     binary = compile_case(args, work, spec, strategy, bank)
@@ -196,6 +254,8 @@ def main():
                         np.testing.assert_array_equal(result, results[0])
                     results.append(result)
         check_linear(args, work)
+        check_resident_runs(args, work)
+        check_panel_batch(args, work)
         # Gate, Up and Down all have short final pages. Down also pads N.
         check_paged(args, work, (1, 288, 960, 289, "i8", "f32", "f32", scales),
                     "fused", 1, 4, 6)
@@ -204,7 +264,16 @@ def main():
                     "tail", 0, 6, 5)
         check_paged(args, work, (1, 32, 8224, 33, "i8", "f32", "f32", scales),
                     "tail", 1, 5, 7)
-        for shape in [(32, 32, 2080, 32), (1, 1024, 1024, 32),
+        # 2080 products once needed 4160 commands. output_each now fits
+        # this shape in one program for both panel-wise and batched chains.
+        spec = (32, 32, 2080, 32, "i8", "f32", "bf16", scales)
+        expected = fixture(work, *spec)
+        for strategy in ("fused", "tail"):
+            binary = compile_case(args, work, spec, strategy, 0)
+            assert int.from_bytes(binary.read_bytes()[8:12], "little") == 43
+            subprocess.run([args.runner, binary, work / "inputs.txt", work / strategy], check=True)
+            check(work / f"{strategy}.0.bin", expected, "bf16")
+        for shape in [(1, 1024, 1024, 32),
                       (32, 576, 1536, 576), (128, 576, 1536, 576),
                       (32, 2048, 768, 2048), (32, 1536, 8960, 1536)]:
             binary = compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0)

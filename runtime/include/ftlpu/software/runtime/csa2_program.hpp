@@ -11,6 +11,11 @@ namespace radix = rt::radix_select;
 namespace layout = rt::vxm512;
 using radix::U;
 
+inline void validate_candidates(U candidates) {
+  if (candidates < 512 || candidates > 16384 || candidates % 128)
+    throw std::invalid_argument("CSA2 requires 512..16384 candidates in groups of 128");
+}
+
 // The score producer and selector share dense_score on every submission.
 // Other groups serve as scratch before the selector acquires them.
 constexpr U key_group = radix::packed_scores, query_group = key_group + 1;
@@ -27,9 +32,6 @@ inline void require_indexer_geometry() {
                   mxm_input_row >= hw::kSramDepthRows || mxm_query_slice >= hw::kMemSliceColumns)
         throw std::invalid_argument("CSA2 indexer requires its LPU32 MXM and MEM layout");
 }
-
-BinaryProgram mxm_dot_page(U groups, U heads, U blocks);
-BinaryProgram score_page(U groups, U heads, U dim, U first_group, bool weighted);
 
 struct IndexerTile {
     U first_group, groups;
@@ -53,9 +55,6 @@ struct ExecutionPlan {
     std::optional<Top512Program> top512;
 };
 
-IndexerProgram lower_indexer(IndexerShape shape, U groups_per_page);
-inline IndexerProgram lower_indexer(IndexerShape shape) { return lower_indexer(shape, indexer_page_groups(shape)); }
-Top512Program lower_top512(U candidates, U pack_limit);
 void write_csa2_plan(const ExecutionPlan& plan, const std::filesystem::path& path);
 ExecutionPlan read_csa2_plan(const std::filesystem::path& path);
 

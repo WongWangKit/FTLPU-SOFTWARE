@@ -19,6 +19,7 @@ void saveConnectedRegions(mlir::ModuleOp plan, mlir::func::FuncOp kernel, const 
 KernelRegions readConnectedRegions(mlir::ModuleOp plan, mlir::func::FuncOp kernel);
 mlir::DictionaryAttr linearProjectionConfig(kernel::MatmulOp op, int64_t mxmRows, bool replicated);
 mlir::OwningOpRef<mlir::ModuleOp> planNativeFunction(mlir::func::FuncOp f);
+mlir::OwningOpRef<mlir::ModuleOp> planNativeFunction(mlir::func::FuncOp f, mlir::DictionaryAttr resident);
 mlir::LogicalResult allocateNativeFunction(mlir::func::FuncOp f, mlir::ModuleOp plan, int64_t weightBank);
 bool isW8A16Ffn(kernel::FfnGraph& graph, const target::LPUTargetModel& target);
 struct NativeBinding {
@@ -30,4 +31,5 @@ struct NativeBinding {
 };
 mlir::LogicalResult verifyPlanSource(mlir::ModuleOp plan, mlir::ModuleOp kernel);
 NativeBinding bindNativeFunction(mlir::ModuleOp plan, mlir::func::FuncOp f);
+NativeBinding bindNativeFunction(mlir::ModuleOp plan, mlir::func::FuncOp f, mlir::DictionaryAttr resident);
 } // namespace ftlpu::compiler::plan

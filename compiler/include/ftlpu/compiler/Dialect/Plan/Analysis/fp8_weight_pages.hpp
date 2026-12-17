@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/compiler/Native/native_matmul.hpp"
 
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
@@ -41,7 +42,9 @@ inline bool canPlanUnboundProjection(mlir::func::FuncOp f) {
 
 // A quantized native tile issues Parameter, Load, Dequant, Compute and
 // Backend. DeviceTaskImages counts these streams per physical MXM.
-inline constexpr int64_t fp8RunsPerItem(int64_t kTiles) { return 5 * kTiles; }
+inline constexpr int64_t fp8RunsPerItem(int64_t kTiles) {
+    return compiler::matmul::run_count(compiler::matmul::Scale::TileBf16) * kTiles;
+}
 
 // One item supplies an N tile per hemisphere, across the full K reduction.
 // Both weight bytes [N,K] and scale bytes [N/32,K/32] are row-major in DDR.
@@ -54,8 +57,9 @@ inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
     // Keep a whole K reduction in a single executable image per MXM.
     const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/fp8RunsPerItem(k/tile))
         * model.throughput().mxms_per_hemisphere;
-    return std::min<int64_t>(imageItems,target::weight_pages::itemsPerGroup({slotRows,model.memory().banks_per_slice,1},
-                                               {(k/tile)*(tile/stripes)}));
+    if (slotRows <= 0 || model.memory().banks_per_slice <= 0) return 0;
+    const compiler::matmul::WeightLayout item({1, k, tile, tile}, stripes);
+    return item.panel_capacity(slotRows, imageItems);
 }
 
 inline mlir::RankedTensorType fp8PageWeights(mlir::Operation *op) {

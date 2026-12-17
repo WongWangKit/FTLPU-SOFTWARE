@@ -4,6 +4,10 @@
 #include "ftlpu/compiler/Dialect/Plan/Analysis/flash_tile_resources.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/dense_attention_resources.hpp"
 
+#if FTLPU_HAS_NMX2_PROJECTION
+#include "ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp"
+#endif
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -178,6 +182,16 @@ DictionaryAttr peerRelayContract(Builder &b) {
 }
 
 LogicalResult verifySymbolicPlan(ModuleOp module) {
+#if FTLPU_HAS_NMX2_PROJECTION
+    if (failed(verifyMoeMatmuls(module))) return failure();
+#endif
+    if (auto resident=module->getAttr("ftlpu.plan.resident_matmuls")) {
+#if FTLPU_HAS_NMX2_PROJECTION
+        if (failed(verifyResidentMatmuls(module,resident))) return failure();
+#else
+        return module.emitError("resident MatMul is unavailable for this target");
+#endif
+    }
     if (auto relay = module->getAttr("ftlpu.plan.peer_relay")) {
         Builder b(module.getContext());
         if (relay != peerRelayContract(b))
@@ -504,6 +518,8 @@ LogicalResult PlanHandoffOp::verify() {
                 auto kind=rule?rule.getAs<StringAttr>("kind"):StringAttr{};
                 bool compatible=kind && ((kind.getValue()=="alternating_channel_words" &&
                     owner.getLayout()=="fp16_hemisphere_pair_planar" && owner.getHemisphere()=="both") ||
+                    (kind.getValue()=="mirrored_channel_words" && owner.getLayout()=="fp16_pair_planar" &&
+                    owner.getHemisphere()=="both" && owner->hasAttr("materialized_region")) ||
                     (kind.getValue()=="rotary_result_side" && owner.getLayout()=="fp16_pair_planar" &&
                     owner.getHemisphere()=="opposite_source_word"));
                 if (getKind()!="direct_read" || !compatible || !getPorts().getAs<UnitAttr>("exclude_flash_workspaces"))

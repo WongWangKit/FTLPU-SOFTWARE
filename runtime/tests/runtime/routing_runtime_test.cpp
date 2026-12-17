@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Native/moe_tile_program.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/moe_router.hpp"
 #include "ftlpu/software/runtime/performance.hpp"

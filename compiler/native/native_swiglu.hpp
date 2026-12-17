@@ -2,15 +2,16 @@
 
 #include "ftlpu/vxm/program.hpp"
 
-namespace ftlpu::software::runtime::nvx1 {
+namespace ftlpu::compiler::native::nvx1 {
 
-// Command acceptance to first input beat, and spacing including drain.
-constexpr unsigned arrival = 48, slot = 112;
-constexpr unsigned cast_latency = 2 * 2 + 1;
-constexpr unsigned swiglu_latency(bool bf16)
-{
-    // Eight stages, two special functions, two multiplies, optional high beat.
-    return 2 * 8 + 2 * 7 + 2 + unsigned(!bf16);
+// Static resident frames encode their full count. Expert tasks encode
+// one repeat per token and the RCU multiplies by the actual valid rows.
+inline VxmCommand outputs(VxmCommand command, unsigned rows) {
+    command.resident.output_each = true;
+    command.resident.count = rows;
+    command.resident.interval = 1;
+    validate_vxm_command(command);
+    return command;
 }
 
 inline VxmCommand swiglu(bool bf16)
@@ -48,4 +49,4 @@ inline VxmCommand narrow_bf16()
     return narrow;
 }
 
-} // namespace ftlpu::software::runtime::nvx1
+} // namespace ftlpu::compiler::native::nvx1

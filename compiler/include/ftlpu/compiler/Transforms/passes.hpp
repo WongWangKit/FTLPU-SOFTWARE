@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mlir::func { class FuncOp; }
@@ -20,6 +21,18 @@ enum class AttentionScheduleStrategy {
 };
 
 std::unique_ptr<mlir::Pass> create_lower_stablehlo_to_kernel_pass();
+// Driver policy is scoped to a planning invocation. Never serialize it
+// as Kernel, Tensor or Schedule attributes. Only chosen strategies belong
+// in Plan. FromPlan preserves a saved ABI without forcing a new one.
+struct PlanPassOptions {
+    enum class Io { FromPlan, Resident, Scheduled };
+    Io io = Io::FromPlan;
+    std::optional<FfnScheduleStrategy> ffn;
+};
+
+std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output, PlanPassOptions options);
+std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input, std::int64_t weight_bank,
+                                                     PlanPassOptions options);
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output = {});
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input = {}, std::int64_t weight_bank = -1);
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass();

@@ -1,4 +1,3 @@
-#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 
 #include "AttentionEmitterUtils.hpp"
@@ -8,7 +7,8 @@
 #include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
-#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
+#include "ftlpu/compiler/Native/matmul_plan.hpp"
 #include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
@@ -651,6 +651,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     chain.getAs<mlir::IntegerAttr>("total_k").getInt();
                 if (chain && (outputGroups>unitsPerSide || groupsPerTile!=1 || (reverse && reverse.getValue())))
                     return op.emitOpError("ACC handoff requires a fixed output tile per MXM");
+                namespace mm = compiler::matmul;
+                const mm::UnitMap owners{unitsPerSide, std::min<int64_t>(unitsPerSide, outputGroups)};
                 const bool paired = weightPlacement.contains("paired_w8_stripes");
                 const bool dualDrain=op.getConfig().contains("paired_planar_drain");
                 if (dualDrain && (!paired || (endsReduction && (fp32Partial || !resultStripe ||
@@ -671,18 +673,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         const int64_t kb = paired ? outer : inner;
                         // Test the actual read planes on every live side. A segmented
                         // view is not by itself a reason to serialize the whole page.
-                        const bool last = endsReduction && kb + 1 == reductionBlocks;
-                        // When this page leaves partials in the local ACC, the
-                        // next output group can fill a different MXM. An actual
-                        // MEM result still requires the normal egress fence.
-                        const bool nextUnit = !last && unitsPerSide > 1 && g + 1 < outputGroups;
-                        // On the final paired K the two MXMs have private weight
-                        // stripes and independent accumulators. Only activation
-                        // and result share a port. Start the second weight sweep
-                        // during the first Compute and issue consecutive row
-                        // bursts on both shared ports. Keep the plane check below.
-                        const bool pairedEgress = paired && last && g + 1 < outputGroups;
-                        bool prefetch = pingPong && (kb + 1 < reductionBlocks || nextUnit || pairedEgress);
+                        const auto reduction = compiler::matmul::Reduction{startsReduction, endsReduction}
+                            .part(kb, reductionBlocks);
+                        const bool last = reduction.last;
+                        const auto successor = owners.successor(pingPong, g, outputGroups,
+                            kb + 1 < reductionBlocks, last, paired);
+                        bool prefetch = successor != mm::Prefetch::Drain;
                         // The two scale bytes use the same queues on successive
                         // cycles. Align both Computes to the later Load; issue
                         // just one broadcast activation. Serialize result bursts
@@ -705,11 +701,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         // input ports while the activation and projection overlap.
                         const bool pairedPorts=op.getConfig().contains("paired_activation_ports");
                         const int64_t resultPort=(productWindow?44:48)+
-                            ((dualDrain || pairedPorts)?2*(g%unitsPerSide):0);
+                            ((dualDrain || pairedPorts)?2*owners.local(g):0);
                         const int64_t result = compute + WS::resultOffset();
                         for (int64_t side = 0; side < 2; ++side) {
                             if (2*g + (reverse && reverse.getValue() ? 1-side : side) >= liveTiles) continue;
-                            const auto unit = side * unitsPerSide + g % unitsPerSide;
+                            const auto unit = owners.unit(side,g);
                             const auto base = side * target.memory().slices_per_hemisphere;
                             const auto read = [&](int64_t at, int64_t slice, int64_t row, int64_t port,
                                 int64_t count, int64_t interval, int64_t stride, int64_t bank,
@@ -724,7 +720,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
                             }
                             for (int64_t s = 0; s < privateStripes; ++s) {
-                                const auto sweep = native_weight_sweep(tile,privateStripes,s);
+                                const auto sweep = compiler::matmul::native_weight_sweep(tile,privateStripes,s);
                                 read(load+sweep.first_beat,weightSlices[(paired ? g*privateStripes : 0)+s],
                                     weightBase+((paired ? 0 : g*reductionBlocks)+kb)*sweep.rows,
                                     weightStream,sweep.rows,sweep.interval,1,weightBank,weightBinding,weightPage);
@@ -735,31 +731,26 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // Scale and activation reads have separate SR ports.
                             // Only a shared (slice, bank) serializes them on
                             // one MEM ICU. Keep the weight route exclusion.
-                            for (auto slice : inputPlanes)
-                                if (llvm::is_contained(weightSlices, slice) ||
-                                    (sourceBank == scaleBank && llvm::is_contained(planes, slice)))
-                                    prefetch = false;
+                            for (auto slice : inputPlanes) {
+                                const mm::Planes input{slice, sourceBank};
+                                for (auto weight : weightSlices)
+                                    if (input.conflicts({weight,weightBank}, true)) prefetch = false;
+                                for (auto scale : planes)
+                                    if (input.conflicts({scale,scaleBank})) prefetch = false;
+                            }
                             const auto row = nativeInputs ? source.getAs<mlir::IntegerAttr>("base_row").getInt() : inputBase+kb*m;
                             const auto stride = source.getAs<mlir::IntegerAttr>("logical_row_stride");
                             if (!broadcast || !g) for (int byte = 0; byte < 2; ++byte)
                                 read(compute,inputPlanes[byte],row,activationPort+byte,m,1,stride?stride.getInt():1,
                                     sourceBank,nativeInputs?-1:inputBinding);
-                            mlir::OperationState state(op.getLoc(),NativeW8TileOp::getOperationName());
-                            const auto field = [&](llvm::StringRef name,int64_t v) {
-                                state.addAttribute(name,rewriter.getI64IntegerAttr(v));
-                            };
-                            if (fp8Blocks) state.addAttribute("weight_format",rewriter.getStringAttr("fp8_e4m3fn"));
-                            field("cycle",parameter); field("load_offset",load-parameter); field("compute_offset",compute-parameter);
-                            field("unit_id",unit); field("tokens",m); field("weight_stream",weightStream);
-                            field("activation_stream",activationPort); field("result_stream",resultPort); field("accumulator_row",accumulatorBase);
-                            state.addAttribute("parameter_streams",activationWindow?
-                                rewriter.getDenseI32ArrayAttr({28,29,16,17,18}):productWindow?
-                                rewriter.getDenseI32ArrayAttr({10,11,12,13,5}):rewriter.getDenseI32ArrayAttr({1,2,3,4,5}));
-                            state.addAttribute("buffer",rewriter.getBoolAttr(kb % target.throughput().mxm_weight_buffers));
-                            state.addAttribute("bf16_output",rewriter.getBoolAttr(last && !fp32Partial));
-                            state.addAttribute("backend",rewriter.getStringAttr(startsReduction && kb==0 ?
-                                (last?"direct_out":"store") : (last?"acc_out":"acc_store")));
-                            rewriter.create(state);
+                            using Params = std::array<int32_t, 5>;
+                            const MatmulPorts ports{unit, weightStream, activationPort, resultPort,
+                                activationWindow ? Params{28,29,16,17,18} :
+                                productWindow ? Params{10,11,12,13,5} : Params{1,2,3,4,5}};
+                            emitMatmulTile(rewriter, op.getLoc(), ports, parameter, load, compute, m,
+                                kb % target.throughput().mxm_weight_buffers,
+                                fp8Blocks ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
+                                reduction, accumulatorBase, !fp32Partial);
                             if (last) {
                                 const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
                                 for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
@@ -796,11 +787,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // avoid both same-row hazards and parity conflicts.
                             // The previous load has finished at compute, and
                             // the next load uses an alternate buffer or unit.
-                            if (pairedEgress)
+                            if (successor == mm::Prefetch::PairedEgress)
                                 cursor += m; // different unit, no same-ACC dependency
                             else
                                 cursor += WS::prefetchPeriod(tile, m, period, compute - cursor,
-                                    fp8Blocks && !paired && !nextUnit);
+                                    fp8Blocks && !paired && successor != mm::Prefetch::NextUnit);
                         } else {
                             cursor = drained;
                         }

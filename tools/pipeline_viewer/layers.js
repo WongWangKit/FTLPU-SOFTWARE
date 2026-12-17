@@ -195,14 +195,14 @@ const PipelineLevels = (() => {
     }
     for (const task of data.tasks) {
       const f = fields(task.detail);
-      bind("task/" + f.page, task, +f.valid_rows, true);
+      bind("task/" + (f.template_block ?? f.page), task, +f.valid_rows, true);
     }
     for (const r of data.runs("MoE.Router", -Infinity, Infinity))
       bind("router/" + fields(r.detail).block, r, 1, false);
     let t = 0;
     for (const page of data.runs("MoE.Page", -Infinity, Infinity)) {
       while (t < data.tasks.length && data.tasks[t].start < page.start) ++t;
-      bind("page/" + fields(page.detail).page,
+      bind("page/" + (fields(page.detail).template_block ?? fields(page.detail).page),
         {...page, pageEnd:page.end, end:Math.min(page.end, data.tasks[t]?.start ?? Infinity)}, 1, false);
     }
     // Standalone FFN launches are sequential. The invocation can include

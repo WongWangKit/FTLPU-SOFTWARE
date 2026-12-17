@@ -417,6 +417,9 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
 {
     if (details_) details_->begin(program, append);
     queues_.clear();
+    wait_sources_.clear();
+    for (const auto& event : program.queue_sync_plan.events)
+        wait_sources_.push_back({event.event_id, event.source});
     native_issues_.clear();
     vxm_log_.str({});
     vxm_log_.clear();
@@ -429,6 +432,13 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     native_vxm_ = std::ranges::any_of(program.native_compute_images, [](const auto& image) {
         return image.kind == NativeComputeImage::Kind::Vxm;
     });
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+    // The RCU installs its compiled VXM template when a task is dispatched.
+    // This image is not one of the static launch's native_compute_images.
+    native_vxm_ |= std::ranges::any_of(program.routing_descriptors, [](const auto &d) {
+        return d.opcode == RoutingOpcode::ExpertTemplate && d.expert_template.vxm_program.has_value();
+    });
+#endif
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
     for (const QueueProgram& queue : program.queues)
@@ -694,7 +704,20 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
         if (queue.last_trace().issue_pc.has_value())
             location += " pc="
                 + std::to_string(*queue.last_trace().issue_pc);
-        record("ICU.PageReadyWait", std::move(location));
+        // A WAIT_EVENT can also join an on-chip routing task. Unknown
+        // events must not make an otherwise idle cycle disappear from
+        // the compute window. A global page hold is recorded separately.
+        const char* resource = "ICU.EventWait";
+        for (const auto& event : wait_sources_) {
+            if (!queue.blocked_on_event(event.tag)) continue;
+            location += " event=" + std::to_string(event.tag);
+            if (event.source == QueueEventSource::Routing)
+                resource = "ICU.RoutingWait";
+            else if (event.source == QueueEventSource::PageCommit)
+                resource = "ICU.PageReadyWait";
+            break;
+        }
+        record(resource, std::move(location));
         return true;
     };
 

@@ -78,7 +78,7 @@ int64_t estimateProjectionPages(const target::LPUTargetModel &model,
         if (native) {
             // Native IW shifts columns in reverse order. Its clock origin
             // is the initial scale read from the low activation slice group.
-            const auto sweep = native_weight_sweep(mxm.mxm_rows, stripes, s);
+            const auto sweep = compiler::matmul::native_weight_sweep(mxm.mxm_rows, stripes, s);
             const auto last = WS::loadOffset + sweep.first_beat +
                 int64_t(sweep.rows - 1) * sweep.interval - WS::hop(mem.w8a16_weight_slice_base + s);
             const auto firstRead = WS::launch - WS::hop(0);
@@ -1601,7 +1601,26 @@ static DictionaryAttr csa2Geometry(Operation *op, const target::LPUTargetModel &
     if (score) {
         auto q = score.getQuery().getType();
         c::IndexerShape shape{unsigned(n), unsigned(q.getDimSize(0)), unsigned(q.getDimSize(1))};
-        geometry.set("groups_per_page", b.getI64IntegerAttr(c::indexer_page_groups(shape)));
+        const auto capacity = c::indexer_page_groups(shape);
+        int64_t groups = std::min<unsigned>(capacity, shape.candidates / c::lanes);
+        if (saved) {
+            auto value = saved.getAs<IntegerAttr>("groups_per_page");
+            if (!value || !value.getType().isInteger(64) ||
+                value.getInt() < 1 || value.getInt() > capacity)
+                throw std::runtime_error("invalid saved CSA2 groups_per_page");
+            groups = value.getInt();
+        }
+        geometry.set("groups_per_page", b.getI64IntegerAttr(groups));
+        const auto available = model.throughput().mxm_weight_buffers;
+        int64_t buffers = std::min<int64_t>(2, available);
+        if (saved) {
+            auto value = saved.getAs<IntegerAttr>("weight_buffers");
+            if (!value || !value.getType().isInteger(64) ||
+                value.getInt() < 1 || value.getInt() > buffers)
+                throw std::runtime_error("invalid saved CSA2 weight_buffers");
+            buffers = value.getInt();
+        }
+        geometry.set("weight_buffers", b.getI64IntegerAttr(buffers));
         geometry.set("roles", b.getStrArrayAttr({"query","keys","head_weights","dots","scores"}));
     } else {
         int64_t limit = 64;
@@ -1724,11 +1743,40 @@ static DictionaryAttr singleVectorPorts(Function f,const target::LPUTargetModel 
     return ports.getDictionary(b.getContext());
 }
 
+// These handoffs refer to the same symbolic names as the projection stages.
+// Chain intermediates have no MEM allocation. Narrow the product once before Down.
+struct ResidentEdge {
+    StringRef kind, role, reason;
+    DictionaryAttr ports(Builder& b) const {
+        return b.getDictionaryAttr({b.getNamedAttr("resident_value",b.getStringAttr(role))});
+    }
+};
+
+static ResidentEdge residentEdge(DictionaryAttr selected, Value value, Operation* user) {
+    if (!selected || isa<func::ReturnOp>(user)) return {};
+    if (value.getDefiningOp<kernel::TransposeOp>())
+        return {"region_input","nk_weight","fold logical transpose into NK weight packing"};
+    if (value.getDefiningOp<kernel::SwishOp>())
+        return {"region_internal","vxm_chain","forward SiLU to multiply within the same VXM chain"};
+    if (value.getDefiningOp<kernel::MatmulOp>() && isa<kernel::SwishOp>(user))
+        return {"direct_read","gate_result","read the Gate output planes in place"};
+    if (value.getDefiningOp<kernel::MatmulOp>() && isa<kernel::ElementwiseOp>(user))
+        return {"direct_read","up_result","read the Up output planes in place"};
+    if (value.getDefiningOp<kernel::ElementwiseOp>() && isa<kernel::MatmulOp>(user))
+        return {"direct_read","swiglu_bf16","narrow FP32 product into West Down input planes"};
+    return {};
+}
+
 OwningOpRef<ModuleOp> planNativeFunction(Function f) {
+    return planNativeFunction(f, {});
+}
+
+OwningOpRef<ModuleOp> planNativeFunction(Function f, DictionaryAttr resident) {
     if (!f.getBody().hasOneBlock()) throw std::runtime_error("native planning requires one Kernel block");
     f.getContext()->getOrLoadDialect<PlanDialect>();
     OwningOpRef<ModuleOp> plan = ModuleOp::create(f.getLoc());
     stamp(*plan, f, "native");
+    if (resident) (*plan)->setAttr("ftlpu.plan.resident_matmuls",resident);
     if (auto layout=vectorOperandLayout(f)) (*plan)->setAttr("ftlpu.plan.vector_operand_layout",layout);
     if (auto input=f->getAttrOfType<IntegerAttr>("ftlpu.previous_vector_result")) {
         if (input.getInt()<0 || uint64_t(input.getInt())>=f.getNumArguments() ||
@@ -1752,7 +1800,7 @@ OwningOpRef<ModuleOp> planNativeFunction(Function f) {
     if (failed(model)) throw std::runtime_error("invalid target for native operand ports");
     for (auto &g : graph.ffns) {
         add(g.output,"ffn",g.operations);
-        if (auto ports=ffnInterface(g,*model)) plan->getBody()->back().setAttr("ffn_interface",ports);
+        if (!resident) if (auto ports=ffnInterface(g,*model)) plan->getBody()->back().setAttr("ffn_interface",ports);
     }
     for (auto *op : ops.ordered)
         if (!isa<func::ReturnOp>(op) && !claimed.count(op)) {
@@ -1769,7 +1817,7 @@ OwningOpRef<ModuleOp> planNativeFunction(Function f) {
         for (auto member : r.getMembers()) regionOf[ops.ordered[member]]=r.getIdAttr().getInt();
 
     if (auto roles=fixedResourceNames(f)) (*plan)->setAttr("ftlpu.plan.fixed_port_roles",roles);
-    if (auto ports=linearProjectionPorts(f,*model)) (*plan)->setAttr("ftlpu.plan.projection_ports",ports);
+    if (!resident) if (auto ports=linearProjectionPorts(f,*model)) (*plan)->setAttr("ftlpu.plan.projection_ports",ports);
     if (auto roles=deltaRuleResources(f,*model)) (*plan)->setAttr("ftlpu.plan.delta_rule_resources",roles);
     if (auto roles=depthwiseResources(f)) (*plan)->setAttr("ftlpu.plan.depthwise_resources",roles);
     if (auto roles=rmsNormResources(f,*model)) (*plan)->setAttr("ftlpu.plan.rms_resources",roles);
@@ -1809,10 +1857,11 @@ OwningOpRef<ModuleOp> planNativeFunction(Function f) {
             edge.addAttribute("consumer_index",b.getI64IntegerAttr(i));
             edge.addAttribute("input",b.getI64IntegerAttr(use.getOperandNumber()));
             const bool forward = forwardsWeightedKeys(value,consumer,*plan);
-            const bool resident = csa2ScoreEdge(value, consumer);
-            edge.addAttribute("kind",b.getStringAttr(forward?"sr_forward":resident?"direct_read":ret?"public_output":owner<0?"external_load":internal?"region_internal":"region_input"));
-            edge.addAttribute("reason",b.getStringAttr(forward?"weighted keys stream directly from VXM into the MXM activation port":resident?"radix reads the Indexer FP32 candidate words in place":ret?"caller observes this result":internal?"consumed inside the selected fusion group":"live at region entry"));
-            edge.addAttribute("ports",forward ? weightedKeyPorts(b) : resident ? scoreWordDomain(value,b) : b.getDictionaryAttr({}));
+            const auto route=residentEdge(resident,value,consumer);
+            const bool score=csa2ScoreEdge(value,consumer);
+            edge.addAttribute("kind",b.getStringAttr(!route.kind.empty()?route.kind:forward?"sr_forward":score?"direct_read":ret?"public_output":owner<0?"external_load":internal?"region_internal":"region_input"));
+            edge.addAttribute("reason",b.getStringAttr(!route.kind.empty()?route.reason:forward?"weighted keys stream directly from VXM into the MXM activation port":score?"radix reads the Indexer FP32 candidate words in place":ret?"caller observes this result":internal?"consumed inside the selected fusion group":"live at region entry"));
+            edge.addAttribute("ports",!route.kind.empty()?route.ports(b):forward?weightedKeyPorts(b):score?scoreWordDomain(value,b):b.getDictionaryAttr({}));
             edge.addAttribute("view",b.getDictionaryAttr({}));
             b.create(edge);
         }
@@ -1827,6 +1876,12 @@ OwningOpRef<ModuleOp> planNativeFunction(Function f) {
 }
 
 NativeBinding bindNativeFunction(ModuleOp plan, Function f) {
+    return bindNativeFunction(plan, f, {});
+}
+
+NativeBinding bindNativeFunction(ModuleOp plan, Function f, DictionaryAttr resident) {
+    if (plan->getAttr("ftlpu.plan.resident_matmuls") != resident)
+        throw std::runtime_error("Plan -> Tensor requires replanning: resident MatMul ports, tiling or schedule mismatch");
     auto groups = readGroups(plan,f,false);
     if (plan->getAttr("ftlpu.plan.previous_vector_result")!=f->getAttr("ftlpu.previous_vector_result"))
         throw std::runtime_error("saved Plan and Kernel disagree on the cross-task vector input");
@@ -1840,7 +1895,7 @@ NativeBinding bindNativeFunction(ModuleOp plan, Function f) {
     if (failed(model)) throw std::runtime_error("invalid target for saved native ports");
     if (plan->getAttr("ftlpu.plan.fixed_port_roles")!=fixedResourceNames(f))
         throw std::runtime_error("saved fixed device port roles conflict with Kernel");
-    if (plan->getAttr("ftlpu.plan.projection_ports")!=linearProjectionPorts(f,*model))
+    if (plan->getAttr("ftlpu.plan.projection_ports")!=(resident ? DictionaryAttr{} : linearProjectionPorts(f,*model)))
         throw std::runtime_error("saved projection port geometry conflicts with Kernel");
     if (plan->getAttr("ftlpu.plan.delta_rule_resources")!=deltaRuleResources(f,*model))
         throw std::runtime_error("saved GDN strategy or port geometry conflicts with Kernel or target");
@@ -1904,7 +1959,13 @@ NativeBinding bindNativeFunction(ModuleOp plan, Function f) {
             if (!i || i.getInt()<0 || size_t(i.getInt())>=ops.ordered.size()) throw std::runtime_error("invalid consumer ID");
             auto *user=ops.ordered[i.getInt()];
             auto port=e.getInputAttr().getInt();
-            StringRef kind=forwardsWeightedKeys(value,user,plan)?"sr_forward":csa2ScoreEdge(value,user)?"direct_read":isa<func::ReturnOp>(user)?"public_output":owner<0?"external_load":
+            const auto route=residentEdge(resident,value,user);
+            if (!route.kind.empty()) {
+                Builder b(f.getContext());
+                if (e.getPorts()!=route.ports(b) || !e.getView().empty())
+                    throw std::runtime_error("saved resident handoff conflicts with its Tensor port");
+            }
+            StringRef kind=!route.kind.empty()?route.kind:forwardsWeightedKeys(value,user,plan)?"sr_forward":csa2ScoreEdge(value,user)?"direct_read":isa<func::ReturnOp>(user)?"public_output":owner<0?"external_load":
                 regionOf.lookup(ops.ordered[owner])==regionOf.lookup(user)?"region_internal":"region_input";
             if (e.getConsumer()!=user->getName().getStringRef() || e.getKind()!=kind ||
                 port<0 || port>=user->getNumOperands() || !users.erase(&user->getOpOperand(port)))
@@ -1954,7 +2015,7 @@ NativeBinding bindNativeFunction(ModuleOp plan, Function f) {
                 if (op!=root.getOperation() && llvm::any_of(op->getUsers(),[&](auto *u){return !llvm::is_contained(members,u);}))
                     throw std::runtime_error("selected FFN would hide an externally used intermediate");
             auto ports=region->getAttrOfType<DictionaryAttr>("ffn_interface");
-            if (ports!=ffnInterface(*g,*model)) throw std::runtime_error("saved FFN interface conflicts with Kernel or target");
+            if (ports!=(resident ? DictionaryAttr{} : ffnInterface(*g,*model))) throw std::runtime_error("saved FFN interface conflicts with Kernel or target");
             if (ports) result.ffnInterfaces[root.getOperation()]=ports;
             result.graph.ffns.push_back(std::move(*g));
         }

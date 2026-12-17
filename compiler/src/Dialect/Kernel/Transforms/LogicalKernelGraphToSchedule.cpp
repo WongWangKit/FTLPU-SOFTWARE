@@ -15,6 +15,7 @@
 #include "ftlpu/compiler/Dialect/Plan/Analysis/reader_layout.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/fp8_weight_pages.hpp"
 #include "ftlpu/compiler/Target/projection_ws_timing.hpp"
+#include "ftlpu/compiler/Native/matmul_plan.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/relative_word_view.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/flash_tile_resources.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/dense_attention_resources.hpp"
@@ -855,6 +856,20 @@ public:
         kernelHandoffPlan->push_back(selectedRegion.release());
       }
     }
+    auto kTiles=regionPlan->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.mxm_k_tile_ports");
+    // A standalone BF16 contraction has no previous producer to own
+    // column words. Choose the same upload layout as the batched path
+    // before planning the handoff. The inverse view preserves logical
+    // [head,K,N] indexing and lets Plan select read_mxm_weight_columns.
+    if (kTiles && kTiles.size()==1 && n.inputs.size()==2 &&
+        n.inputs[0].external() && n.inputs[1].external() &&
+        supportsResidentColumns(target.memory().bytes_per_word)) {
+      const bool single = n.inputs[0].shape[1]==target.throughput().mxm_rows;
+      n.inputs[0]=prepareBf16(std::move(n.inputs[0]),n.name+".lhs",true);
+      auto columns=prepareBf16(single ? columnWords32(n.inputs[1]) : pairedMatrixTranspose(n.inputs[1]),
+                               n.name+".rhs_columns");
+      n.inputs[1]=single ? columnWords32(columns) : pairedMatrixTranspose(columns);
+    }
     if (symbolicTilesOnly) {
       mlir::Operation *owner=nullptr;
       mlir::DictionaryAttr resources;
@@ -926,7 +941,6 @@ public:
         for (auto role:resources) owner->setAttr(role.getName(),role.getValue());
       }
       auto chain=regionPlan->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.vector_chains");
-      auto kTiles=regionPlan->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.mxm_k_tile_ports");
       if (chain || kTiles) {
         const bool packed=regionPlan->getAttrOfType<mlir::StringAttr>("ftlpu.plan.vector_operand_layout").getValue()=="channel_words";
         n.in.resize(n.inputs.size()); n.inputSlots.resize(n.inputs.size());
@@ -1643,6 +1657,23 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
       for(I row=0;row<rows;++row)order.push_back((side*rows+row)*cols+col);
     return view(matrix,order,{2*cols,rows});
   }
+  Tensor prepareBf16(Tensor value,const std::string &label,bool matrixLhs=false) {
+    // Reuse an exact producer matrix. More complex views are assembled
+    // with MEM/SXM only, without expanding BF16 into four FP32 planes and
+    // then immediately reading only its original upper two planes.
+    bool identity=!value.external() && !value.refs.empty();
+    if(identity) {
+      const auto first=value.refs.front();
+      identity=nodes[first.node].outputs[first.output].shape==value.shape;
+      for(I i=0;identity && i<value.size();++i)
+        identity=value.refs[i].node==first.node && value.refs[i].output==first.output && value.refs[i].index==i;
+    }
+    if(identity)return value;
+    auto result=join(std::move(value),label,true);
+    nodes.back().matmulLhsJoin=matrixLhs;
+    nodes.back().pairedMatrixRows=true;
+    return result;
+  }
   bool supportsResidentColumns(I columns) const {
     const auto &fu=target.throughput();
     return columns==fu.mxm_rows && columns==target.memory().bytes_per_word &&
@@ -1723,23 +1754,6 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
     }
     const auto strType=[&](const Tensor &t) {
       std::string s;llvm::raw_string_ostream os(s);type(&context,t).print(os);return s;
-    };
-    const auto prepareBf16=[&](Tensor value,const std::string &label,bool matrixLhs=false) {
-      // Reuse an exact producer matrix. More complex views are assembled
-      // with MEM/SXM only, without expanding BF16 into four FP32 planes and
-      // then immediately reading only its original upper two planes.
-      bool identity=!value.external() && !value.refs.empty();
-      if(identity) {
-        const auto first=value.refs.front();
-        identity=nodes[first.node].outputs[first.output].shape==value.shape;
-        for(I i=0;identity && i<value.size();++i)
-          identity=value.refs[i].node==first.node && value.refs[i].output==first.output && value.refs[i].index==i;
-      }
-      if(identity)return value;
-      auto result=join(std::move(value),label,true);
-      nodes.back().matmulLhsJoin=matrixLhs;
-      nodes.back().pairedMatrixRows=true;
-      return result;
     };
     std::vector<Tensor> batchResults;
     for(I first=0;first<batches;first+=2) {
@@ -2989,66 +3003,34 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
       const auto paging=fc::target::GraphWeightPaging::resolve(target,policies);
       const I k=input[0].shape[1], width=input[1].shape[1];
       const I tile=target.throughput().mxm_rows;
-      const I columnsPerItem=target.memory().hemispheres*tile;
-      const fc::target::weight_pages::Geometry geometry{
-          paging.rows,target.memory().banks_per_slice,1};
-      const fc::target::weight_pages::ItemLayout layout{
-          (k/tile)*target.throughput().tile_rows};
-      const I items=fc::target::weight_pages::itemsPerGroup(geometry,layout);
-      if(k<=0 || k%tile || items<=0)
+      // Composite kernels retain their body and fixed full-K binding.
+      namespace mm = ftlpu::compiler::matmul;
+      const I lanes=target.throughput().lanes_per_tile;
+      if(k<=0 || k%tile || target.memory().banks_per_slice<=0)
         throw std::runtime_error("one projection reduction item exceeds weight page capacity");
-      const I page=columnsPerItem*items;
+      mm::Constraints limits;
+      limits.packing=mm::Packing::Striped;
+      const auto binding=mm::plan(mm::WeightLayout({input[0].shape[0],k,width,tile},lanes),
+          {paging.rows,target.memory().words_per_bank,
+           target.throughput().mxm_accumulator_blocks*tile,target.memory().hemispheres,1},limits);
+      const I columnsPerItem=binding.columns_per_item, page=binding.columns_per_page;
+      if(!page)
+        throw std::runtime_error("one projection reduction item exceeds weight page capacity");
       std::vector<Tensor> pieces;
       const I pageFamily=nodes.size();
       for (I first = 0; first < width; first += page) {
         I count = std::min(page, ((width-first+columnsPerItem-1)/columnsPerItem)*columnsPerItem);
-        auto w = sliceColumns(input[1], first, count, true);
-        const auto headPolicy = policies.getAs<mlir::BoolAttr>("ftlpu.l2_head_partition");
-        const I headWidth = pairedHeadWidth(width);
-        const bool partitionHeads = headWidth && headPolicy && headPolicy.getValue()
-            && width % (2*headWidth) == 0 && count % (2*headWidth) == 0;
-        const bool decodeHeads = headPolicy && headPolicy.getValue() && decodeHeadWidth > 0
-            && input[0].shape[0] == 1 && width % (2*decodeHeadWidth) == 0
-            && count % (2*decodeHeadWidth) == 0;
-        if (decodeHeads) {
-          V order;
-          for (I row=0;row<k;++row) for(I c=0;c<count;++c)
-            order.push_back(row*count+(c/32%2)*(count/2)+(c/64)*32+c%32);
-          w=view(w,order,w.shape);
-        }
-        if (partitionHeads) {
-          V order;
-          for (I row = 0; row < k; ++row)
-            for (I c = 0; c < count; ++c) {
-              const I word = c / 32, localWord = word / 2;
-              const I logical = ((localWord / (headWidth/32)) * 2 + word % 2) * headWidth
-                  + (localWord % (headWidth/32)) * 32 + c % 32;
-              order.push_back(row * count + logical);
-            }
-          w = view(w, order, w.shape);
-        }
+        const auto policy=policies.getAs<mlir::BoolAttr>("ftlpu.l2_head_partition");
+        const bool heads=policy && policy.getValue();
+        const auto order=mm::ColumnOrder::select(tile,width,count,input[0].shape[0],
+            heads ? pairedHeadWidth(width) : 0,heads ? decodeHeadWidth : 0);
+        auto w=projectionColumns(sliceColumns(input[1],first,count,true),order,false);
         auto o = outputs[0];
         o.shape[1] = count;
         auto values = add(name + ".page" + std::to_string(first / page), source,
                           {input[0], w}, {o}, -1, count);
         nodes.back().projectionPageFamily=pageFamily;
-        auto value = values[0];
-        if (decodeHeads) {
-          V order;
-          for(I row=0;row<value.shape[0];++row) for(I c=0;c<count;++c)
-            order.push_back(row*count+(c%(count/2)/32)*64+(c/(count/2))*32+c%32);
-          value=view(value,order,value.shape);
-        }
-        if (partitionHeads) {
-          V order;
-          for (I row = 0; row < value.shape[0]; ++row)
-            for (I c = 0; c < count; ++c) {
-              const I head = c / headWidth, within = c % headWidth;
-              order.push_back(row * count + (((head / 2) * (headWidth/32) + within / 32) * 2
-                  + head % 2) * 32 + within % 32);
-            }
-          value = view(value, order, value.shape);
-        }
+        auto value=projectionColumns(std::move(values[0]),order,true);
         pieces.push_back(sliceColumns(value, 0, std::min(count, width - first)));
       }
       return {concat(pieces, 1)};

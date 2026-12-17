@@ -1,6 +1,9 @@
 #include "KernelToTensorLowering.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/fixed_task_ports.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
+#if FTLPU_HAS_NMX2_PROJECTION
+#include "ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp"
+#endif
 #include "mlir/Pass/PassManager.h"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 
@@ -158,6 +161,7 @@ public:
                 state.addAttribute("physical_ports", ports.getDictionary(b.getContext()));
                 const auto key = indexer ? "groups_per_page" : "pack_limit";
                 state.addAttribute(key, geometry.get(key));
+                if (indexer) state.addAttribute("ftlpu.weight_buffers", geometry.get("weight_buffers"));
                 op->replaceAllUsesWith(b.create(state));
                 op->erase();
             }
@@ -192,6 +196,19 @@ public:
                 }
                 ports.set(role,port);
             }
+#if FTLPU_HAS_NMX2_PROJECTION
+            if (!page) {
+                const auto selection = plan_->getAttrOfType<mlir::DictionaryAttr>(plan::moe_plan_key);
+                try {
+                    plan::checkMoeKernel(&op, selection);
+                } catch (const std::exception &e) {
+                    op.emitError("Plan -> Tensor requires MoE replanning: ") << e.what();
+                    signalPassFailure();
+                    return;
+                }
+                state.attributes.set("ftlpu.moe_matmuls", selection);
+            }
+#endif
             state.addAttribute("physical_ports",ports.getDictionary(b.getContext()));
             auto *placed=b.create(state);
             op.replaceAllUsesWith(placed);

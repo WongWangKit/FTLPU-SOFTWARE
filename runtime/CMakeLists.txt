@@ -54,7 +54,6 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/c2c_weight_pager.cpp
     src/runtime/cmodel_runtime.cpp
     src/runtime/csa2_program.cpp
-    src/runtime/native_projection.cpp
     src/runtime/macro_queue_link.cpp
     src/runtime/icu_program.cpp
     src/runtime/sxm_command.cpp
@@ -66,7 +65,6 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/model_session_table_input.cpp
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
-    src/runtime/moe_tile_program.cpp
     src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
@@ -75,6 +73,11 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/runtime/weight_page_builder.cpp
     src/runtime/weight_prefetch_plan.cpp
     examples/moe_tile_runner.cpp
+    examples/moe_ffn_demo.cpp
+    tests/runtime/routing_runtime_test.cpp
+    tests/runtime/csa2_indexer_radix_test.cpp
+    tests/runtime/csa2_radix_select_test.cpp
+    tests/runtime/resident_stage_pair_runner.cpp
     examples/binary_inspect.cpp
     examples/binary_repack.cpp
     examples/icu_program_export.cpp
@@ -145,7 +148,6 @@ add_library(ftlpu_software
     src/runtime/model_session_table_input.cpp
     src/runtime/row_table_input.cpp
     src/runtime/moe_router.cpp
-    src/runtime/moe_tile_program.cpp
     src/runtime/moe_tile_execution.cpp
     src/runtime/performance.cpp
     src/runtime/runtime_execution_trace.cpp
@@ -160,7 +162,6 @@ if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/mxm/native_instruction.hpp"
     AND mem_slices GREATER_EQUAL 34)
     # Standalone MXM uses the target's full physical row. The fused FFN
     # and MoE layouts still reserve slices through 51 on a 32-byte target.
-    target_sources(ftlpu_software PRIVATE src/runtime/native_projection.cpp)
     set(FTLPU_HAS_NMX2_PROJECTION ON PARENT_SCOPE)
     if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52)
         set(FTLPU_HAS_NMX2_FFN ON PARENT_SCOPE)
@@ -679,6 +680,8 @@ add_executable(binary_queue_control_test tests/runtime/binary_queue_control_test
 target_link_libraries(binary_queue_control_test PRIVATE ftlpu_software)
 add_test(NAME binary_queue_control_test COMMAND $<TARGET_FILE:binary_queue_control_test>)
 
+set_property(SOURCE tests/runtime/routing_runtime_test.cpp examples/moe_ffn_demo.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/compiler/include/ftlpu/compiler/Native/moe_tile_program.hpp")
 add_executable(routing_runtime_test tests/runtime/routing_runtime_test.cpp)
 if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52 AND
    mem_banks GREATER_EQUAL 2 AND mem_rows GREATER_EQUAL 816 AND
@@ -689,7 +692,7 @@ if(tile_rows EQUAL 4 AND tile_lanes EQUAL 8 AND mem_slices GREATER_EQUAL 52 AND
 endif()
 add_executable(routing_select_file_runner tests/runtime/routing_select_file_runner.cpp)
 target_link_libraries(routing_select_file_runner PRIVATE ftlpu_software)
-target_link_libraries(routing_runtime_test PRIVATE ftlpu_software)
+target_link_libraries(routing_runtime_test PRIVATE ftlpu_native_codegen)
 add_test(NAME routing_runtime_test COMMAND routing_runtime_test)
 add_executable(csa2_top512_test tests/runtime/csa2_top512_test.cpp)
 target_link_libraries(csa2_top512_test PRIVATE ftlpu_software)
@@ -700,7 +703,8 @@ target_link_libraries(csa2_vxm_top512_test PRIVATE ftlpu_software)
 add_test(NAME csa2_vxm_top512_test COMMAND csa2_vxm_top512_test 512 32 ties)
 if(FTLPU_HAS_CSA2_RADIX)
     add_executable(csa2_radix_select_test tests/runtime/csa2_radix_select_test.cpp)
-    target_link_libraries(csa2_radix_select_test PRIVATE ftlpu_software)
+    target_link_libraries(csa2_radix_select_test PRIVATE ftlpu_native_codegen)
+    add_test(NAME csa2_radix_select_compare COMMAND csa2_radix_select_test 4 compare 128)
     add_test(NAME csa2_radix_select_histogram COMMAND csa2_radix_select_test 8 histogram 128 uniform)
     add_test(NAME csa2_radix_select_signed_zero COMMAND csa2_radix_select_test 4 select 128 signed-zero)
     add_test(NAME csa2_radix_select_pack COMMAND csa2_radix_select_test 4 pack)
@@ -710,8 +714,10 @@ if(FTLPU_HAS_CSA2_RADIX)
     add_test(NAME csa2_radix_select_deferred_bucket COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=16)
     add_test(NAME csa2_radix_select_deferred_signed_zero COMMAND csa2_radix_select_test 4 compact-adjacent 1024 signed-zero verify defer=512)
     add_test(NAME csa2_radix_select_mask_only COMMAND csa2_radix_select_test 4 compact-adjacent 1024 random verify defer=all)
+    set_property(SOURCE tests/runtime/csa2_indexer_radix_test.cpp tests/runtime/csa2_radix_select_test.cpp
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/compiler/include/ftlpu/compiler/Native/radix_select_program.hpp;${CMAKE_SOURCE_DIR}/compiler/include/ftlpu/compiler/Native/resident_vector_program.hpp")
     add_executable(csa2_indexer_radix_test tests/runtime/csa2_indexer_radix_test.cpp)
-    target_link_libraries(csa2_indexer_radix_test PRIVATE ftlpu_software)
+    target_link_libraries(csa2_indexer_radix_test PRIVATE ftlpu_native_codegen)
     if(EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/sxm/native_packet.hpp")
         add_test(NAME native_csa2_indexer_roundtrip COMMAND csa2_indexer_radix_test
             --indexer-roundtrip "${CMAKE_CURRENT_BINARY_DIR}/native-csa2-indexer.plan")
@@ -726,7 +732,7 @@ if(FTLPU_HAS_CSA2_RADIX)
         COMMAND csa2_indexer_radix_test 1024 8 128 mxm adjacent-verify defer=all fused-radix)
 endif()
 add_executable(moe_ffn_demo examples/moe_ffn_demo.cpp)
-target_link_libraries(moe_ffn_demo PRIVATE ftlpu_software)
+target_link_libraries(moe_ffn_demo PRIVATE ftlpu_native_codegen)
 add_test(NAME moe_ffn_demo COMMAND moe_ffn_demo "${CMAKE_CURRENT_BINARY_DIR}/moe_ffn_demo_output")
 
 add_executable(ftlpu_moe_run examples/moe_tile_runner.cpp)
@@ -737,3 +743,13 @@ if(MSVC)
 endif()
 add_executable(expert_row_io_test tests/runtime/expert_row_io_test.cpp)
 target_link_libraries(expert_row_io_test PRIVATE ftlpu_software)
+
+# These targets execute or inspect existing programs. The routing tests
+# and moe_ffn_demo also compile fixtures, so they are intentionally separate.
+set_property(TARGET
+    ftlpu_software ftlpu_moe_run ftlpu_icu_program_export
+    ftlpu_binary_inspect ftlpu_binary_repack compiled_program_link_check
+    compiled_stage_file_runner compiled_batch_file_runner resident_stage_pair_runner
+    routing_select_file_runner indexed_weight_file_runner indexed_attention_file_runner
+    packed_fp4_weight_file_runner
+    PROPERTY FTLPU_USES_CODEGEN FALSE)

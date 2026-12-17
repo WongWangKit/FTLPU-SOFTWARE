@@ -8,6 +8,10 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Parser/Parser.h"
+#if FTLPU_HAS_NMX2_PROJECTION
+#include "ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp"
+#endif
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -16,6 +20,28 @@ mlir::LogicalResult prepare_native_kernel(mlir::func::FuncOp function);
 namespace {
 namespace fs = std::filesystem;
 using Function = mlir::func::FuncOp;
+
+mlir::DictionaryAttr residentMatmuls(Function f, const PlanPassOptions& options) {
+#if FTLPU_HAS_NMX2_PROJECTION
+    if (options.io == PlanPassOptions::Io::Resident)
+        return plan::planResidentMatmuls(f, options);
+#endif
+    return {};
+}
+
+mlir::DictionaryAttr savedResidentMatmuls(Function f,mlir::ModuleOp saved, const PlanPassOptions& options) {
+#if FTLPU_HAS_NMX2_PROJECTION
+    if (auto selected=saved->getAttrOfType<mlir::DictionaryAttr>(plan::resident_plan_key)) {
+        if (options.io == PlanPassOptions::Io::Scheduled)
+            throw std::runtime_error("incompatible resident Plan for requested execution policy");
+        plan::checkResidentKernel(f,selected,options);
+        return selected;
+    }
+    if (residentMatmuls(f,options))
+        throw std::runtime_error("missing resident MatMul decision in saved Plan");
+#endif
+    return {};
+}
 
 void requireKernelInput(Function f) {
     if (f->hasAttr("ftlpu.bound_native_tensor") || f->hasAttr("ftlpu.bound_tensor_graph") || f->hasAttr("ftlpu.connected_graph_schedule"))
@@ -113,7 +139,7 @@ void normalizePlanningKernel(Function f) {
 struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(KernelToPlan)
     KernelToPlan() = default;
-    KernelToPlan(std::string file) : output(std::move(file)) {}
+    KernelToPlan(std::string file, PlanPassOptions opts) : output(std::move(file)), options(opts) {}
     llvm::StringRef getArgument() const final { return "ftlpu-kernel-to-plan"; }
     llvm::StringRef getDescription() const final { return "Select symbolic handoffs before MEM allocation"; }
     void runOnOperation() final {
@@ -129,7 +155,11 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
                 scope->push_back(normalized);
                 normalizePlanningKernel(normalized);
                 if (mlir::failed(prepare_native_kernel(normalized))) { signalPassFailure(); return; }
-                auto plan=plan::planNativeFunction(normalized);
+                auto plan=plan::planNativeFunction(normalized,residentMatmuls(normalized,options));
+#if FTLPU_HAS_NMX2_PROJECTION
+                if (auto moe = plan::planMoeMatmuls(normalized))
+                    (*plan)->setAttr(plan::moe_plan_key, moe);
+#endif
                 if (mlir::failed(plan::verifySymbolicPlan(*plan)) ||
                     mlir::failed(plan::verifyResolvedHandoffs(*plan))) { signalPassFailure(); return; }
                 if (output.empty()) {
@@ -160,12 +190,14 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
         } catch (const std::exception &e) { f.emitError(e.what()); signalPassFailure(); }
     }
     std::string output;
+    PlanPassOptions options;
 };
 
 struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PlanToTensor)
     PlanToTensor() = default;
-    PlanToTensor(std::string file,int64_t bank) : input(std::move(file)),weightBank(bank) {}
+    PlanToTensor(std::string file,int64_t bank,PlanPassOptions opts)
+        : input(std::move(file)),weightBank(bank),options(opts) {}
     llvm::StringRef getArgument() const final { return "ftlpu-plan-to-tensor"; }
     llvm::StringRef getDescription() const final { return "Bind symbolic handoffs to Tensor storage and lower the physical graph"; }
     void runOnOperation() final {
@@ -193,8 +225,19 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             if (local) {
                 normalizePlanningKernel(f);
                 auto model=target::LPUTargetModel::from_operation(f);
-                if (mlir::failed(model) || mlir::failed(prepare_native_kernel(f)) ||
-                    mlir::failed(plan::allocateNativeFunction(f,*saved,weightBank)) ||
+                if (mlir::failed(model) || mlir::failed(prepare_native_kernel(f))) {
+                    signalPassFailure();
+                    return;
+                }
+#if FTLPU_HAS_NMX2_PROJECTION
+                if (auto resident=savedResidentMatmuls(f,*saved,options)) {
+                    plan::bindNativeFunction(*saved,f,resident);
+                    tensor::bindResidentMatmuls(f,resident,weightBank);
+                    f->setAttr("ftlpu.bound_native_tensor",mlir::UnitAttr::get(ctx));
+                    return;
+                }
+#endif
+                if (mlir::failed(plan::allocateNativeFunction(f,*saved,weightBank)) ||
                     mlir::failed(schedule::planVectorAluMemory(f,*model))) {
                     signalPassFailure();
                     return;
@@ -234,6 +277,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
     }
     std::string input;
     int64_t weightBank=-1;
+    PlanPassOptions options;
 };
 
 struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSchedule,mlir::OperationPass<Function>> {
@@ -278,10 +322,16 @@ struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSche
 };
 } // namespace
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output) {
-    return std::make_unique<KernelToPlan>(std::move(output));
+    return create_kernel_to_plan_pass(std::move(output),{});
+}
+std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output,PlanPassOptions options) {
+    return std::make_unique<KernelToPlan>(std::move(output),options);
 }
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank) {
-    return std::make_unique<PlanToTensor>(std::move(input),weightBank);
+    return create_plan_to_tensor_pass(std::move(input),weightBank,{});
+}
+std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank,PlanPassOptions options) {
+    return std::make_unique<PlanToTensor>(std::move(input),weightBank,options);
 }
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass() {
     return std::make_unique<TensorToConnectedSchedule>();
@@ -296,7 +346,7 @@ mlir::LogicalResult plan::verifyPlanSource(mlir::ModuleOp selected,mlir::ModuleO
         normalizePlanningKernel(f);
         if (usesLocalPlan(f)) {
             if (mlir::failed(prepare_native_kernel(f))) return mlir::failure();
-            plan::bindNativeFunction(selected,f);
+            plan::bindNativeFunction(selected,f,savedResidentMatmuls(f,selected,{}));
             return mlir::success();
         }
         auto model=target::LPUTargetModel::from_operation(f);

@@ -54,6 +54,8 @@ endif()
 enable_testing()
 
 add_subdirectory(runtime)
+# Lightweight native backend also serves tests without an LLVM installation.
+add_subdirectory(compiler/native)
 option(FTLPU_BUILD_COMPILER "Build the LLVM/MLIR compiler" ON)
 if(FTLPU_BUILD_COMPILER)
     add_subdirectory(compiler)

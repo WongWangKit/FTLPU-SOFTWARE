@@ -2,7 +2,6 @@
 
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 
-#include "ftlpu/software/runtime/operator_map.hpp"
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -40,7 +39,6 @@ struct MoeInstanceLog {
     std::size_t input_base, output_base, weight_base;
   };
   std::vector<Task> tasks;
-  std::vector<std::pair<std::size_t, OperatorMap>> templates;
 };
 
 struct MoeTileObserver {

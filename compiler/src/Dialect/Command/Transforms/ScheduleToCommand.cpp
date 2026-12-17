@@ -1,7 +1,7 @@
 #include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 #include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
-#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Command/Transforms/macro_command_materializer.hpp"
@@ -589,7 +589,7 @@ void create_mxm_dequant_command(
         "MXM dequant", error);
 }
 
-void lower_native_w8_tiles(mlir::OpBuilder& builder, mlir::Location loc,
+void lower_native_matmul_tiles(mlir::OpBuilder& builder, mlir::Location loc,
     llvm::ArrayRef<schedule::NativeW8TileOp> tiles)
 {
     std::map<uint32_t, MxmProgram> programs;
@@ -613,22 +613,18 @@ void lower_native_w8_tiles(mlir::OpBuilder& builder, mlir::Location loc,
             throw std::invalid_argument("MXM stream bindings changed inside one invocation");
         const auto cycle = bounded(op.getCycle(), UINT32_MAX);
         const auto edge = [&](uint64_t offset) { return cycle + bounded(offset, UINT32_MAX - cycle); };
-        rtl::BackendOperation backend;
-        if (op.getBackend() == "direct_out") backend = rtl::BackendOperation::DirectOut;
-        else if (op.getBackend() == "store") backend = rtl::BackendOperation::Store;
-        else if (op.getBackend() == "acc_store") backend = rtl::BackendOperation::AccStore;
-        else if (op.getBackend() == "acc_out") backend = rtl::BackendOperation::AccOut;
-        else throw std::invalid_argument("unknown native MXM backend operation");
+        const auto backend = schedule::parseBackend(op.getBackend());
         const auto format = op->getAttrOfType<mlir::StringAttr>("weight_format");
         if (format && format.getValue() != "raw_bf16" && format.getValue() != "int8" &&
             format.getValue() != "fp8_e4m3fn")
             throw std::invalid_argument("unknown native WS weight format");
         const bool raw = format && format.getValue() == "raw_bf16";
-        append_native_ws_tile(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
+        compiler::matmul::append(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
             bounded(op.getTokens(), UINT32_MAX), static_cast<uint8_t>(bounded(op.getActivationStream(), 63)),
             op.getBuffer(), backend, static_cast<uint16_t>(bounded(op.getAccumulatorRow(), UINT16_MAX)),
             op.getBf16Output(), raw ? rtl::WeightFormat::Bf16Direct :
-                format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8});
+                format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
+            raw ? compiler::matmul::Scale::None : compiler::matmul::Scale::TileBf16});
     }
     for (const auto& [unit, program] : programs) {
         const auto words = encode_mxm_program_image({program, 1, false});
@@ -813,7 +809,7 @@ public:
             if (!native_frames.empty() && !vxms.empty())
                 throw std::invalid_argument("one VXM cannot execute compact and native programs in the same image");
             lower_native_vxm_frames(builder, function.getLoc(), native_frames);
-            lower_native_w8_tiles(builder, function.getLoc(), native_tiles);
+            lower_native_matmul_tiles(builder, function.getLoc(), native_tiles);
         } catch (const std::exception& error) {
             function.emitError(error.what());
             signalPassFailure();

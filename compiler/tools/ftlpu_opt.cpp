@@ -44,6 +44,7 @@ struct Args {
     bool require_resolved_handoffs=false;
     std::string sxm_architecture;
     std::string pipeline{"ftlpu-stablehlo-to-kernel"};
+    bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
     ftlpu::compiler::AttentionScheduleStrategy attention_schedule{
@@ -104,6 +105,7 @@ Args parse_args(int argc, char** argv)
         }
         else if (arg == "--pipeline") args.pipeline = next();
         else if (arg == "--ffn-schedule") {
+            args.explicit_ffn_schedule = true;
             const std::string strategy = next();
             if (strategy == "tail")
                 args.ffn_schedule = ftlpu::compiler::FfnScheduleStrategy::Tail;
@@ -365,6 +367,9 @@ try {
         mlir::StringAttr::get(&context,
             ftlpu::compiler::target::mxm_execution_policy_name(
                 args.mxm_execution_policy)));
+    using PlanIo = ftlpu::compiler::PlanPassOptions::Io;
+    ftlpu::compiler::PlanPassOptions planningOptions;
+    if (args.explicit_ffn_schedule) planningOptions.ffn = args.ffn_schedule;
     (*module)->setAttr("ftlpu.ffn_schedule", mlir::StringAttr::get(&context,
         args.ffn_schedule == ftlpu::compiler::FfnScheduleStrategy::Fused ? "fused" : "tail"));
     const bool producesCommands =
@@ -395,6 +400,14 @@ try {
                 || (!producesCommands && !producesDirectSchedule
                     && requestedCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro)));
 
+    // An explicit raw image request selects the same resident ABI as ftlpu-compile.
+    // Inspecting the legacy Stream/Schedule levels keeps their own port contract.
+    if (args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
+        planningOptions.io = PlanIo::Scheduled;
+    else if (args.icu_compression_specified &&
+             requestedCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro &&
+             (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-stablehlo-to-tensor" || replayTensor))
+        planningOptions.io = PlanIo::Resident;
     if (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-tensor-to-schedule" || replayTensor) {
         auto funcs=module->getOps<mlir::func::FuncOp>();
         if (!llvm::hasSingleElement(funcs) || (*funcs.begin()).isDeclaration())
@@ -404,7 +417,7 @@ try {
             throw std::runtime_error("stage output would overwrite an input");
         mlir::PassManager pm(&context);
         if (args.pipeline=="ftlpu-kernel-to-plan") {
-            pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass(args.output.string()));
+            pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),planningOptions));
             return mlir::failed(pm.run(*module)) ? 1 : 0;
         }
         if ((*funcs.begin())->hasAttr("ftlpu.logical_inputs") || (*funcs.begin())->hasAttr("ftlpu.bound_tensor_graph")) {
@@ -413,13 +426,14 @@ try {
             if (!current || std::filesystem::absolute(current.getValue().str()).lexically_normal()!=directory.lexically_normal())
                 (*funcs.begin())->setAttr("ftlpu.artifact_directory",mlir::StringAttr::get(&context,directory.string()));
         }
-        if (replayTensor) pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input.string(),args.weight_bank));
+        if (replayTensor) pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input.string(),args.weight_bank,planningOptions));
         else {
             auto function=*funcs.begin();
             if (function->hasAttr("ftlpu.bound_tensor_graph")) {
                 pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
             } else if (function->hasAttr("ftlpu.bound_native_tensor")) {
-                if (!function.getOps<ftlpu::compiler::tensor::MoeTileTaskOp>().empty() ||
+                if (function->hasAttr("ftlpu.bound_resident_matmuls") ||
+                    !function.getOps<ftlpu::compiler::tensor::MoeTileTaskOp>().empty() ||
                     !function.getOps<ftlpu::compiler::tensor::PackedFp4PageTaskOp>().empty())
                     throw std::runtime_error("this bound device task uses the raw program emitter in ftlpu-compile");
                 pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_tensor_to_stream_pass());
@@ -468,8 +482,8 @@ try {
             ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
     if (args.pipeline == "ftlpu-stablehlo-to-tensor" || args.pipeline == "ftlpu-stablehlo-to-stream"
         || args.pipeline == "ftlpu-stablehlo-to-schedule" || args.pipeline == "ftlpu-stablehlo-to-commands") {
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank));
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
+        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,planningOptions));
         if (args.pipeline!="ftlpu-stablehlo-to-tensor")
             pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
     }

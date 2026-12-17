@@ -1,4 +1,4 @@
-"""Direct BF16 head matmul: SXM-to-MXM routing, continuous compute, no scratch."""
+"""Check streaming head MatMul, including native column reads and ACC retention."""
 import argparse
 import csv
 import json
@@ -44,6 +44,7 @@ def main():
     for k in ('build-dir','target-config','output-dir'):p.add_argument('--'+k,type=Path,required=True)
     p.add_argument('--heads',type=int,default=4);p.add_argument('--dim',type=int,default=128)
     p.add_argument('--k',type=int,default=32,help='K>32 exercises native BF16 ACC retention (heads=2, dim=32)')
+    p.add_argument('--bf16-input', action='store_true', help='Use native BF16 operands also for K=32')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     build=a.build_dir.resolve();exe=lambda area,n:build/area/(n+('.exe' if sys.platform=='win32' else ''))
     h,d,k=a.heads,a.dim,a.k;rng=np.random.default_rng(35261104)
@@ -51,8 +52,10 @@ def main():
     graph=LogicalGraph()
     kernel_source=source(h,d,'head_matmul').replace('kind = "head_matmul",','kind = "head_matmul", mxm_precision = "bf16",')
     dtype='f32'
-    if k!=32:
-        if h!=2 or d!=32 or k<=0 or k%32:raise ValueError('Native K test requires heads=2, dim=32, K32')
+    native = a.bf16_input or k != 32
+    if native:
+        if h != 2 or (d != 32 and (k, d) != (32, 64)) or k <= 0 or k % 32:
+            raise ValueError('Native K test requires two heads, K aligned to 32, N=32 or K=32/N=64')
         lhs=bf16(lhs);rhs=bf16(rhs);dtype='bf16'
         at=f'tensor<{h*32}x{k}xbf16>';bt=f'tensor<{h*k}x{d}xbf16>';ot=f'tensor<{h*32}x{d}xf32>'
         kernel_source=f'''module {{ func.func @stage(%a: {at}, %b: {bt}) -> {ot} {{
@@ -63,7 +66,15 @@ def main():
     run([exe('compiler','ftlpu-graph-compile'),'--input',logical,'--output',kernel,'--emit-kernel','--target-config',a.target_config.resolve()],out/'import.log')
     kernel.write_text(kernel.read_text().replace('module {','module attributes {ftlpu.sxm_wide = true, ftlpu.common_barrier_protocol = true, ftlpu.common_transport_overlap = false, ftlpu.vector_fp32_ingress = true} {',1))
     run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config.resolve(),'--icu-compression','raw-macro','--mxm-execution','ws'],out/'compile.log')
-    os.environ['FTLPU_FILE_RUNNER_MODEL_SESSION']='1';os.environ['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE']='wide'
+    if native:
+        plan = (out / 'plan.mlir').read_text(encoding='utf-8')
+        schedule = (out / 'decoder_layer.schedule.mlir').read_text(encoding='utf-8')
+        assert 'read_mxm_weight_columns' in plan
+        assert schedule.count('ftlpu.schedule.native_w8_tile') == h * (k // 32) * (d // 32)
+        assert 'ftlpu.schedule.mxm_issue' not in schedule
+    os.environ['FTLPU_FILE_RUNNER_MODEL_SESSION']='1'
+    if not native:
+        os.environ['FTLPU_FILE_RUNNER_SXM_ARCHITECTURE']='wide'
     run([exe('runtime','compiled_stage_file_runner'),binary,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log')
     actual=np.fromfile(out/'actual.0.bin','<f4').reshape(h,32,d)
     trunc=lambda x:(x.view('u4')&np.uint32(0xffff0000)).view('f4').astype('f8')

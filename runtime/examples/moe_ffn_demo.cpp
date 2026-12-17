@@ -1,6 +1,6 @@
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
-#include "ftlpu/software/runtime/moe_tile_program.hpp"
+#include "ftlpu/compiler/Native/moe_tile_program.hpp"
 #include "ftlpu/software/runtime/routing_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 #if __has_include("ftlpu/sxm/native_packet.hpp")
@@ -130,7 +130,7 @@ struct Fixture {
       throw std::runtime_error("extra data in checkpoint tile payload");
   }
   void build(bool use_vxm_topk) {
-    auto tile = rt::build_moe_tile_program({T, E, K, use_vxm_topk});
+    auto tile = ftlpu::compiler::native::build_moe_tile_program({T, E, K, use_vxm_topk});
     program = std::move(tile.program);
     segments = std::move(tile.segments);
   }

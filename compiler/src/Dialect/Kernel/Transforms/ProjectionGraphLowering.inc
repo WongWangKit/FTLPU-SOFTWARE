@@ -101,6 +101,20 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
   V order;for(I t=0;t<m;++t)for(I d=0;d<n;++d)order.push_back(d*32+t);
   return view(result,order,output.shape);
 }
+// Weight tensors and output tensors use inverse views of the same Plan.
+// No MEM transfer is needed. Scale blocks use order.logical() as well.
+Tensor projectionColumns(Tensor x, const ftlpu::compiler::matmul::ColumnOrder &order,
+                         bool output) {
+  if (!order.span) return x;
+  const I width=x.shape[1];
+  V indices;
+  indices.reserve(x.size());
+  for (I row=0;row<x.shape[0];++row)
+    for (I c=0;c<width;++c)
+      indices.push_back(row*width+(output ? order.physical(c) : order.logical(c)));
+  return view(x,indices,x.shape);
+}
+
 Tensor lowerProjection(const std::string &name, const Tensor &input,
                        const Tensor &weight, const Tensor &output,
                        mlir::DictionaryAttr attributes,
@@ -197,61 +211,48 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     throw std::runtime_error("shared projection requires supported aligned dimensions");
   const auto paging = fc::target::GraphWeightPaging::resolve(target, policies);
   const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
-  if (blockScales && blockScales.size() != ((n+tile-1)/tile) * (k/tile))
+  const ftlpu::compiler::matmul::Shape dims{m, k, n, tile};
+  if (blockScales && blockScales.size() != dims.tile_count())
     throw std::runtime_error("projection block scale shape mismatch");
-  // Use the same slot capacity even when prefetch overlap is disabled: the
-  // storage ABI and the native page traversal remain identical in both modes.
-  const I columnsPerItem = target.memory().hemispheres * tile;
-  const fc::target::weight_pages::Geometry geometry{
-      paging.rows, target.memory().banks_per_slice, 1};
-  const I stripes = target.attention_output_weight_slices().size();
-  if (!stripes || tile % stripes)
-    throw std::runtime_error("projection weight stripe count must divide the MXM width");
-  const fc::target::weight_pages::ItemLayout layout{(k / tile) * (tile / stripes)};
-  const I pageItems=fp8 ? fc::plan::fp8PageItemCapacity(target,k,paging.rows) :
-      fc::target::weight_pages::itemsPerGroup(geometry,layout);
-  I columnsPerPage=columnsPerItem*pageItems;
-  if (auto planned=attributes.getAs<mlir::IntegerAttr>("planned_page_columns")) {
-    const I width=planned.getInt();
-    if (!fp8 || width<=0 || width%columnsPerItem || width>columnsPerPage)
-      throw std::runtime_error("Plan -> Tensor requires replanning: FP8 page exceeds the independent weight slot");
-    columnsPerPage=width;
-  }
-  const I storageTiles=paging.rows/(tile/stripes);
-  const bool scaledWeights=blockScales || attributes.get("ftlpu.fp8_scale_parameter");
-  const I localUnits=scaledWeights ? std::min<I>({I(target.throughput().mxms_per_hemisphere),
-      (n+columnsPerItem-1)/columnsPerItem,storageTiles}) : 1;
-  const I slotKTiles=localUnits ? storageTiles/localUnits : 0;
+  namespace mm = ftlpu::compiler::matmul;
   const auto &throughput=target.throughput();
-  const bool pairColumns=paging.overlap && target.supports_mxm_weight_activation_overlap() &&
-      localUnits>1 && localUnits<=stripes &&
-      localUnits<=throughput.mxm_prefill_weight_streams &&
-      throughput.mxm_prefill_weight_streams<throughput.mxm_int8_load_streams_per_cycle &&
-      columnsPerPage<localUnits*columnsPerItem;
-  // Fit an entire token burst in the activation bank as well as one
-  // output group per local MXM in the weight slot. Otherwise a long burst
-  // is split into rows and the same weights are fetched for each row tile.
-  // A row stripe changes the physical token burst. Pick its reduction page
-  // using the original M so that every stripe retains identical FP32 sums.
-  const auto fullRows=attributes.getAs<mlir::IntegerAttr>("graph_full_projection_rows");
-  const I burstRows=std::min(fullRows?fullRows.getInt():m,tile);
-  const bool longBurst=pairColumns && burstRows*localUnits>=tile;
-  // A short native activation still needs the ACC chain. Spilling
-  // partial W8 sums to the compact VXM would require changing the
-  // resident instruction format in the middle of the graph.
-  const bool nativeShortAcc=pairColumns && blockScales && !fp8 && !quantizeActivation &&
-      throughput.native_vxm_activations && m<tile && burstRows==m &&
-      m*slotKTiles<=target.memory().words_per_bank &&
-      throughput.tile_rows==ftlpu::hw::kTileRows && throughput.lanes_per_tile==ftlpu::hw::kLanesPerTile &&
-      tile==ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile;
-  const bool useLongBands=allowPageFirst && (longBurst || nativeShortAcc);
-  const I activationKTiles=std::max<I>(1,target.memory().words_per_bank/burstRows);
+  const I stripes=target.attention_output_weight_slices().size();
+  const mm::WeightLayout weights(dims, stripes);
+  const bool scaledWeights=blockScales || attributes.get("ftlpu.fp8_scale_parameter");
+  const mm::Resources resources{paging.rows, target.memory().words_per_bank,
+      throughput.mxm_accumulator_blocks * tile, target.memory().hemispheres,
+      scaledWeights ? I(throughput.mxms_per_hemisphere) : I(1)};
+  mm::Constraints limits;
+  limits.packing=mm::Packing::Striped;
+  if (fp8) {
+    limits.max_panels=fc::plan::fp8PageItemCapacity(target,k,paging.rows);
+    if (!limits.max_panels)
+      throw std::runtime_error("one projection reduction item exceeds weight page capacity");
+  }
+  if (auto planned=attributes.getAs<mlir::IntegerAttr>("planned_page_columns")) {
+    const I width=planned.getInt(), item=resources.sides*tile;
+    if (!fp8 || width<=0 || width%item || width/item>limits.max_panels)
+      throw std::runtime_error("Plan -> Tensor requires replanning: FP8 page exceeds the independent weight slot");
+    limits.max_panels=width/item;
+  }
+  // Resolve policy and producer constraints before assigning individual
+  // pages. The original M keeps the K partition stable across row stripes.
+  if (auto full=attributes.getAs<mlir::IntegerAttr>("graph_full_projection_rows"))
+    limits.burst_rows=full.getInt();
+  limits.weight_streams=throughput.mxm_prefill_weight_streams;
+  limits.parallel_columns=paging.overlap && target.supports_mxm_weight_activation_overlap() &&
+      limits.weight_streams<throughput.mxm_int8_load_streams_per_cycle;
+  limits.allow_bands=allowPageFirst;
+  limits.one_wave=pageSumPlacement==PageSumPlacement::WaveColumnPairs;
+  limits.can_retain_acc=blockScales && fc::target::NativeProjectionTiming::fits(target);
+  limits.allow_short_acc=limits.can_retain_acc && !fp8 && !quantizeActivation &&
+      throughput.native_vxm_activations;
   // A mirrored producer word has its own planar home for every K tile.
   // No monolithic M*(K/tile) staging bank is necessary in this case.
   // Check the logical word mapping before tiling; the handoff verifier
   // independently checks actual mirrored ports before accepting this plan.
   const bool segmentedActivation = [&] {
-    if ((!useLongBands && !attributes.get("acc_reduction")) || !blockScales ||
+    if ((!limits.allow_bands && !attributes.get("acc_reduction")) || !blockScales ||
         quantizeActivation || input.external() ||
         input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
         m!=tile || tile!=target.memory().bytes_per_word || tile%64 ||
@@ -272,30 +273,20 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     }
     return true;
   }();
-  const I groupKTiles=useLongBands && !segmentedActivation ?
-      std::min(slotKTiles,activationKTiles) : slotKTiles;
-  const I groupK=groupKTiles*tile;
-  const bool splitForWave=pairColumns && (!longBurst || useLongBands) && groupK>0 && groupK<k;
-  if ((!columnsPerPage || splitForWave) && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
+  const bool singleTile = tile != 32 || output.dtype == "f32" || (m > tile && m % tile);
+  limits.segmented_input=segmentedActivation;
+  limits.max_rows=fp8 || singleTile || (segmentedActivation && attributes.get("acc_reduction"))
+      ? tile : resources.acc_rows;
+  limits.staged_input=singleTile && !fp8 && !(segmentedActivation && attributes.get("acc_reduction"));
+  const auto physical=mm::plan(weights,resources,limits);
+  const I columnsPerItem=physical.columns_per_item, columnsPerPage=physical.columns_per_page;
+  const I groupKTiles=physical.k_tiles_per_page, groupK=groupKTiles*tile;
+  const auto localUnits=physical.local_units;
+  const bool pairColumns=physical.paired;
+  if (physical.split_k && !fp8 && weight.dtype=="i8" && input.dtype=="bf16" &&
       output.dtype=="f32" && weight.external() && !quantizeActivation) {
-    if (groupK<=0) throw std::runtime_error("one MXM K tile exceeds weight page capacity");
-    // A valid full-K page is the fallback when other live graph values
-    // prevent the FP32 band partials from being allocated.
-    if (useLongBands && columnsPerPage) usedLongProjectionBands=true;
-    // Finish all reduction pages of a column band before opening the
-    // next one. Only this band's full-precision partials need be live.
-    // Across several row bursts, partial results from every burst remain
-    // live until the next K page. Bound the column width by those rows too.
-    const I weightGroups=storageTiles/groupKTiles;
-    const I resultGroups=std::max<I>(localUnits,target.memory().words_per_bank/m);
-    // One simultaneous group per MXM keeps fewer partial columns alive
-    // across K pages when the allocator reports pressure on paired results.
-    // A complete wave owns one output tile on each MXM. Pin that assignment
-    // across K pages only when each page fits a single activation burst.
-    const bool keepAcc=blockScales && useLongBands && m<=tile &&
-        (segmentedActivation || m*groupKTiles<=target.memory().words_per_bank) &&
-        throughput.tile_rows==ftlpu::hw::kTileRows && throughput.lanes_per_tile==ftlpu::hw::kLanesPerTile &&
-        tile==ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile;
+    if (physical.long_bands && columnsPerPage) usedLongProjectionBands=true;
+    const bool keepAcc=physical.keep_acc;
     // Two simultaneous gate/up pairs need two long SiLU and two
     // shorter multiply windows. Equalize the short pages so the next
     // weight upload does not have to reuse a bank still being read by
@@ -343,10 +334,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     recordPaging(name);
     if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
       recordPaging(source.str());
-    const I bandGroups=keepAcc || pageSumPlacement==PageSumPlacement::WaveColumnPairs
-        ? localUnits : std::min(weightGroups,resultGroups);
-    const I band=useLongBands ?
-        (bandGroups/localUnits)*localUnits*columnsPerItem : n;
+    const I band=physical.band_columns;
     // Keep full-precision page partials. Narrow only after all K groups
     // have been reduced and the caller has applied its bias.
     std::vector<Tensor> bands;
@@ -453,14 +441,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   if (!columnsPerPage)
     throw std::runtime_error("one projection reduction item exceeds weight page capacity");
   auto resident = quantizeActivation && input.external() ? join(input, name + ".input") : input;
-  // Preserve the existing INT8 multi-token-tile schedule and weight reuse.
-  // FP8's currently validated native ingress uses one M32 tile.
-  const I fullCapacity = target.throughput().mxm_accumulator_blocks * tile;
-  const bool singleTile = tile != 32 || output.dtype == "f32" || (m > tile && m % tile);
-  const I rowCapacity = fp8 || (segmentedActivation && attributes.get("acc_reduction")) ? tile : singleTile
-      ? std::min(tile, target.memory().words_per_bank / (k/tile)) : fullCapacity;
-  if (rowCapacity == 0) throw std::runtime_error("one projection input row exceeds activation bank capacity");
-  const I rowTiles = (m + rowCapacity - 1) / rowCapacity;
+  const I rowCapacity=physical.row_capacity;
+  const I rowTiles=physical.row_tiles();
   const auto explicitWidths=attributes.getAs<mlir::DenseI64ArrayAttr>("planned_page_widths");
   V offsets{0};
   if (explicitWidths) {
@@ -482,139 +464,101 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   // Charge page-first for reading and writing that layout again, against
   // the external cycles saved by retaining the weights across row tiles.
   const I physicalN = ((n + columnsPerItem - 1) / columnsPerItem) * columnsPerItem;
-  const I savedWeightCycles = (rowTiles-1) * target.external_read_transfer_cycles(k*physicalN);
-  const I extraActivationCycles = (pages-1) * 2 * m * (k / tile);
   const auto loopOrder = attributes.getAs<mlir::StringAttr>("projection_loop_order");
   if (loopOrder && loopOrder.getValue() != "auto" && loopOrder.getValue() != "token_rows_first")
     throw std::runtime_error("projection_loop_order must be auto or token_rows_first");
-  const bool pageFirst = allowPageFirst && (!loopOrder || loopOrder.getValue() == "auto") &&
+  const bool allowReuse = allowPageFirst && (!loopOrder || loopOrder.getValue() == "auto") &&
       rowTiles > 1 && paging.overlap && resident.external() &&
       weight.external() && weight.dtype == "i8" && !quantizeActivation &&
       !enabled("ftlpu.l2_head_partition") && !enabled("ftlpu.projection_consumer_overlap") &&
       !enabled("ftlpu.projection_vector_overlap") && !enabled("ftlpu.projection_conv_overlap") &&
-      !enabled("ftlpu.projection_solve_overlap") && savedWeightCycles > extraActivationCycles;
+      !enabled("ftlpu.projection_solve_overlap");
+  const auto traversal=physical.traversal(pages,allowReuse,target.external_read_transfer_cycles(k*physicalN));
+  const bool pageFirst=traversal.page_first;
   if (rowTiles > 1 && weight.dtype == "i8")
     strategySelections.push_back(J{{"node",name},{"selected",pageFirst ? "weight_page_first" : "token_rows_first"},
-        {"row_tiles",rowTiles},{"column_pages",pages},{"estimated_weight_cycles_saved",savedWeightCycles},
-        {"estimated_activation_staging_cycles",extraActivationCycles}});
+        {"row_tiles",rowTiles},{"column_pages",pages},{"estimated_weight_cycles_saved",traversal.saved_weight_cycles},
+        {"estimated_activation_staging_cycles",traversal.extra_activation_cycles}});
   std::vector<Tensor> rowInputs(rowTiles);
   std::vector<std::vector<Tensor>> rowOutputs(rowTiles);
   V families(rowTiles), weightGroups(pages);
-  for (I outer = 0; outer < (pageFirst ? pages : rowTiles); ++outer) {
-    for (I inner = 0; inner < (pageFirst ? rowTiles : pages); ++inner) {
-      const I r = pageFirst ? inner : outer, page = pageFirst ? outer : inner;
-      const I first = r * rowCapacity, rowCount = std::min(rowCapacity, m - first);
-      const I column = explicitWidths ? offsets[page] : page * columnsPerPage;
-      auto &x = rowInputs[r];
-      if (page == 0) {
-        x = sliceRows(resident, first, rowCount);
-        if (quantizeActivation)
-          x=lowerBlockQuantizedActivation(name+".row"+std::to_string(first),x);
-        families[r] = nodes.size();
-      }
-      if (pageFirst && r == 0) weightGroups[page] = nodes.size();
-      const I width = explicitWidths ? offsets[page+1]-column : std::min(columnsPerPage,
-          ((n - column + columnsPerItem - 1) / columnsPerItem) * columnsPerItem);
-      auto w = sliceColumns(weight, column, width, true);
-      const I headWidth = pairedHeadWidth(n);
-      const bool partitionHeads = headWidth && headPolicy && headPolicy.getValue()
-          && headWidth % tile == 0 && n % (2*headWidth) == 0 && width % (2*headWidth) == 0;
-      const bool decodeHeads = headPolicy && headPolicy.getValue() && decodeHeadWidth > 0
-          && rowCount == 1 && n % (2 * decodeHeadWidth) == 0
-          && width % (2 * decodeHeadWidth) == 0;
-      // Preserve the established paired-head/decode storage ABI. This is a
-      // view of immutable weight bytes, not a device MEM-to-MEM transpose.
-      const auto logicalColumn = [&](I c) {
-        if (decodeHeads)
-          return (c / tile % 2) * (width / 2) + (c / (2 * tile)) * tile + c % tile;
-        if (partitionHeads) {
-          const I word = c / tile, localWord = word / 2;
-          return ((localWord / (headWidth/tile)) * 2 + word % 2) * headWidth
-              + (localWord % (headWidth/tile)) * tile + c % tile;
-        }
-        return c;
-      };
-      if (decodeHeads || partitionHeads) {
-        V order;
-        for (I row = 0; row < k; ++row)
-          for (I c = 0; c < width; ++c)
-            order.push_back(row * width + logicalColumn(c));
-        w = view(w, order, w.shape);
-      }
-      Tensor result = output; result.shape = {rowCount, width};
-      // A full-K page is already the last reduction. Honor the same Plan
-      // decision as a paged ACC chain, never narrowing an exposed FP32 sum.
-      if (narrowFinalPageSum && target.throughput().native_vxm_activations &&
-          blockScales && weight.dtype=="i8" && input.dtype=="bf16" &&
-          !quantizeActivation && output.dtype=="f32")
-        result.dtype="bf16";
-      mlir::OpBuilder b(&context); auto loc = b.getUnknownLoc();
-      mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
-      auto fn = mlir::func::FuncOp::create(loc, "projection", b.getFunctionType(
-          {type(&context, x), type(&context, w)}, {type(&context, result)}));
-      module->push_back(fn); b.setInsertionPointToStart(fn.addEntryBlock());
-      mlir::NamedAttrList config(attributes);
-      config.erase("planned_page_widths");
-      config.erase("planned_bandwidth_pages");
-      if (attributes.get("ftlpu.fp8_scale_parameter"))
-        config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
-      config.set("m", b.getI64IntegerAttr(rowCount));
-      config.set("n", b.getI64IntegerAttr(width));
-      config.set("k", b.getI64IntegerAttr(k));
-      // Only the cropped planar result escapes this page. A wholly padded
-      // hemisphere tile has neither a producer requirement nor a consumer.
-      if (scaledWeights && !partitionHeads && !decodeHeads && n-column<=width-tile)
-        config.set("graph_live_output_columns", b.getI64IntegerAttr(n-column));
-      if (auto live=attributes.getAs<mlir::IntegerAttr>("graph_band_live_columns")) {
-        // Paging uses the logical prefix before the optional E/W exchange.
-        config.erase("graph_band_live_columns");
-        config.set("graph_live_output_columns",b.getI64IntegerAttr(std::min(width,live.getInt()-column)));
-      }
-      if (blockScales) {
-        llvm::SmallVector<float> pageScales;
-        for (I block = 0; block < width / tile; ++block) {
-          const I original = (column + logicalColumn(block * tile)) / tile;
-          if (original >= (n+tile-1)/tile) {
-            pageScales.append(k/tile,1.f);
-            continue;
-          }
-          const auto source = blockScales.asArrayRef().slice(original * (k / tile), k / tile);
-          pageScales.append(source.begin(), source.end());
-        }
-        config.set("rhs_block_scales", b.getDenseF32ArrayAttr(pageScales));
-      }
-      mlir::OperationState state(loc, fc::kernel::MatmulOp::getOperationName());
-      state.addOperands(fn.getArguments()); state.addTypes(type(&context, result));
-      state.addAttributes(config);
-      auto *op = b.create(state);
-      b.create<mlir::func::ReturnOp>(loc, op->getResults());
-      std::string source; llvm::raw_string_ostream os(source); module->print(os);
-      const auto rowName = m <= rowCapacity ? name : name + ".row" + std::to_string(first);
-      auto value = add(rowName + ".page" + std::to_string(page),
-          source, {x, w}, {result})[0];
-      nodes.back().projectionPageFamily = families[r];
-      nodes.back().bandwidthPlannedPage = bool(attributes.get("planned_bandwidth_pages"));
-      if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
-      // Existing INT8 projection barriers and overlap policy are unchanged.
-      if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());
-      if (decodeHeads || partitionHeads) {
-        V order;
-        for (I row = 0; row < rowCount; ++row)
-          for (I c = 0; c < width; ++c) {
-            if (decodeHeads)
-              order.push_back(row * width + (c % (width / 2) / tile) * (2 * tile)
-                  + (c / (width / 2)) * tile + c % tile);
-            else {
-              const I head = c / headWidth, within = c % headWidth;
-              order.push_back(row * width + (((head / 2) * (headWidth/tile) + within / tile) * 2
-                  + head % 2) * tile + within % tile);
-            }
-          }
-        value = view(value, order, value.shape);
-      }
-      rowOutputs[r].push_back(sliceColumns(value, 0, std::min(width, n - column)));
-      if (page + 1 == pages) x = {};
+  for (I visit=0;visit<pages*rowTiles;++visit) {
+    const auto [r,page]=traversal.at(visit);
+    const I first = r * rowCapacity, rowCount = std::min(rowCapacity, m - first);
+    const I column = explicitWidths ? offsets[page] : page * columnsPerPage;
+    auto &x = rowInputs[r];
+    if (page == 0) {
+      x = sliceRows(resident, first, rowCount);
+      if (quantizeActivation)
+        x=lowerBlockQuantizedActivation(name+".row"+std::to_string(first),x);
+      families[r] = nodes.size();
     }
+    if (pageFirst && r == 0) weightGroups[page] = nodes.size();
+    const I width = explicitWidths ? offsets[page+1]-column : std::min(columnsPerPage,
+        ((n - column + columnsPerItem - 1) / columnsPerItem) * columnsPerItem);
+    const bool heads = headPolicy && headPolicy.getValue();
+    const auto order=mm::ColumnOrder::select(tile,n,width,rowCount,
+        heads ? pairedHeadWidth(n) : 0, heads ? decodeHeadWidth : 0);
+    auto w=projectionColumns(sliceColumns(weight,column,width,true),order,false);
+    Tensor result = output; result.shape = {rowCount, width};
+    // A full-K page is already the last reduction. Honor the same Plan
+    // decision as a paged ACC chain, never narrowing an exposed FP32 sum.
+    if (narrowFinalPageSum && target.throughput().native_vxm_activations &&
+        blockScales && weight.dtype=="i8" && input.dtype=="bf16" &&
+        !quantizeActivation && output.dtype=="f32")
+      result.dtype="bf16";
+    mlir::OpBuilder b(&context); auto loc = b.getUnknownLoc();
+    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
+    auto fn = mlir::func::FuncOp::create(loc, "projection", b.getFunctionType(
+        {type(&context, x), type(&context, w)}, {type(&context, result)}));
+    module->push_back(fn); b.setInsertionPointToStart(fn.addEntryBlock());
+    mlir::NamedAttrList config(attributes);
+    config.erase("planned_page_widths");
+    config.erase("planned_bandwidth_pages");
+    if (attributes.get("ftlpu.fp8_scale_parameter"))
+      config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
+    config.set("m", b.getI64IntegerAttr(rowCount));
+    config.set("n", b.getI64IntegerAttr(width));
+    config.set("k", b.getI64IntegerAttr(k));
+    // Only the cropped planar result escapes this page. A wholly padded
+    // hemisphere tile has neither a producer requirement nor a consumer.
+    if (scaledWeights && !order.span && n-column<=width-tile)
+      config.set("graph_live_output_columns", b.getI64IntegerAttr(n-column));
+    if (auto live=attributes.getAs<mlir::IntegerAttr>("graph_band_live_columns")) {
+      // Paging uses the logical prefix before the optional E/W exchange.
+      config.erase("graph_band_live_columns");
+      config.set("graph_live_output_columns",b.getI64IntegerAttr(std::min(width,live.getInt()-column)));
+    }
+    if (blockScales) {
+      llvm::SmallVector<float> pageScales;
+      for (I block = 0; block < width / tile; ++block) {
+        const I original = (column + order.logical(block * tile)) / tile;
+        if (original >= (n+tile-1)/tile) {
+          pageScales.append(k/tile,1.f);
+          continue;
+        }
+        const auto source = blockScales.asArrayRef().slice(original * (k / tile), k / tile);
+        pageScales.append(source.begin(), source.end());
+      }
+      config.set("rhs_block_scales", b.getDenseF32ArrayAttr(pageScales));
+    }
+    mlir::OperationState state(loc, fc::kernel::MatmulOp::getOperationName());
+    state.addOperands(fn.getArguments()); state.addTypes(type(&context, result));
+    state.addAttributes(config);
+    auto *op = b.create(state);
+    b.create<mlir::func::ReturnOp>(loc, op->getResults());
+    std::string source; llvm::raw_string_ostream os(source); module->print(os);
+    const auto rowName = m <= rowCapacity ? name : name + ".row" + std::to_string(first);
+    auto value = add(rowName + ".page" + std::to_string(page),
+        source, {x, w}, {result})[0];
+    nodes.back().projectionPageFamily = families[r];
+    nodes.back().bandwidthPlannedPage = bool(attributes.get("planned_bandwidth_pages"));
+    if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
+    // Existing INT8 projection barriers and overlap policy are unchanged.
+    if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());
+    if (order.span) value=projectionColumns(std::move(value),order,true);
+    rowOutputs[r].push_back(sliceColumns(value, 0, std::min(width, n - column)));
+    if (page + 1 == pages) x = {};
   }
   std::vector<Tensor> rows;
   for (const auto &columns : rowOutputs) rows.push_back(concat(columns, 1));

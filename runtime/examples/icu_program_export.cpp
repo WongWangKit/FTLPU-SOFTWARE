@@ -683,24 +683,62 @@ try {
         std::ofstream native(nativePath, std::ios::trunc);
         native.exceptions(std::ios::badbit | std::ios::failbit);
         native << "unit,run,stream,start,count,interval,command_word,address_step,per_token,"
-                  "task_weight_buffer,rows,weight_buffer,result_stream,weight_q_stream\n";
+                  "task_weight_buffer,rows,weight_buffer,result_stream,weight_q_stream,"
+                  "effective_weight_buffer,activation_stream,parameter_buffer,backend_op,acc_base_row\n";
         for (const auto& image : mxmImages) {
             const auto& p = image.program;
+            const auto config = ftlpu::mxm_program_config(p);
             for (std::size_t i = 0; i < p.runs.size(); ++i) {
                 const auto& r = p.runs[i];
+                // The image flag is only used for task-relative operands.
+                // Resolve the first issue through the same decoder as the ICU.
+                const auto word = ftlpu::mxm_run_word(r, 0, image.weight_buffer, config);
+                const auto byte = static_cast<std::uint8_t>(word);
                 const char* stream = nullptr;
+                std::string buffer, activation, param, operation, address;
                 switch (r.stream) {
-                case ftlpu::MxmStream::Parameter: stream = "parameter"; break;
-                case ftlpu::MxmStream::Load: stream = "load"; break;
-                case ftlpu::MxmStream::Dequant: stream = "dequant"; break;
-                case ftlpu::MxmStream::Compute: stream = "compute"; break;
-                case ftlpu::MxmStream::Backend: stream = "backend"; break;
+                case ftlpu::MxmStream::Parameter:
+                    stream = "parameter";
+                    param = std::to_string(ftlpu::rtl::ParamLoadInstruction::decode(byte).parameter_buffer);
+                    break;
+                case ftlpu::MxmStream::Load:
+                    stream = "load";
+                    buffer = std::to_string(ftlpu::rtl::LoadInstruction::decode(byte).weight_buffer);
+                    break;
+                case ftlpu::MxmStream::Dequant: {
+                    stream = "dequant";
+                    const auto d = ftlpu::rtl::DequantInstruction::decode(byte);
+                    if (d.format != ftlpu::rtl::WeightFormat::Bf16Direct)
+                        param = std::to_string(d.parameter_buffer);
+                    break;
+                }
+                case ftlpu::MxmStream::Compute: {
+                    stream = "compute";
+                    const auto c = ftlpu::rtl::ComputeInstruction::decode(byte);
+                    buffer = std::to_string(c.weight_buffer);
+                    activation = std::to_string(c.activation_stream);
+                    break;
+                }
+                case ftlpu::MxmStream::Backend: {
+                    stream = "backend";
+                    using Op = ftlpu::rtl::BackendOperation;
+                    const auto b = ftlpu::rtl::BackendInstruction::decode(word, config);
+                    switch (b.operation) {
+                    case Op::DirectOut: operation = "DirectOut"; break;
+                    case Op::Store: operation = "Store"; break;
+                    case Op::AccStore: operation = "AccStore"; break;
+                    case Op::AccOut: operation = "AccOut"; break;
+                    }
+                    if (b.operation != Op::DirectOut) address = std::to_string(b.address);
+                    break;
+                }
                 default: throw std::logic_error("unrecognized native MXM stream");
                 }
                 native << p.unit << ',' << i << ',' << stream << ',' << r.start << ',' << r.count
                        << ',' << r.interval << ',' << r.word << ',' << r.address_step << ','
                        << r.per_token << ',' << r.task_weight_buffer << ',' << image.rows << ','
-                       << image.weight_buffer << ',' << p.result_stream << ',' << p.weight_q_stream << '\n';
+                       << image.weight_buffer << ',' << p.result_stream << ',' << p.weight_q_stream << ','
+                       << buffer << ',' << activation << ',' << param << ',' << operation << ',' << address << '\n';
             }
         }
         native.close();

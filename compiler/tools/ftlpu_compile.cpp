@@ -11,7 +11,7 @@
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
-#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Native/native_matmul.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Target/packed_fp4_page.hpp"
 #if FTLPU_HAS_NMX2_PROJECTION
@@ -22,10 +22,10 @@
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/model_package.hpp"
 #if FTLPU_HAS_CSA2_RADIX
-#include "ftlpu/software/runtime/csa2_program.hpp"
+#include "ftlpu/compiler/Native/csa2_program.hpp"
 #endif
 #include "ftlpu/software/runtime/issue_inspector.hpp"
-#include "ftlpu/software/runtime/moe_tile_program.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/moe_config.hpp"
 #include "ftlpu/software/runtime/operator_map_json.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -50,7 +50,7 @@
 #include <map>
 #include <set>
 #include <sstream>
-#include <sstream>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +80,7 @@ struct Args {
     std::filesystem::path target_config;
     std::string sxm_architecture;
     InputStage input_stage{InputStage::StableHlo};
+    bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
     ftlpu::compiler::AttentionScheduleStrategy attention_schedule{
@@ -189,6 +190,7 @@ Args parse_args(int argc, char** argv)
         }
 
         else if (argument == "--ffn-schedule") {
+            args.explicit_ffn_schedule = true;
             const std::string value = next();
             if (value == "tail")
                 args.ffn_schedule =
@@ -244,7 +246,7 @@ Args parse_args(int argc, char** argv)
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
             "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
             "[--logical-inputs logical-tensor-files.txt (kernel input)] "
-            "[--emit-plan (write symbolic Plan IR for a connected Kernel graph)] "
+            "[--emit-plan (write symbolic Plan IR before physical allocation)] "
             "[--emit-device-tasks (output a manifest of images at planned drains)] "
             "[--device-task-inputs inputs.txt (also build a model package with SRAM handoffs)] "
             "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
@@ -322,7 +324,7 @@ llvm::json::Value read_triton_json(llvm::StringRef path, llvm::StringRef descrip
 
 void select_moe_profile(
     llvm::StringRef path, std::uint64_t target_abi,
-    ftlpu::software::runtime::MoeTileConfig& config)
+    ftlpu::compiler::native::MoeTileConfig& config)
 {
     const auto json = read_triton_json(path, "Triton tuning table");
     const auto* root = json.getAsObject();
@@ -379,6 +381,7 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
     throw std::runtime_error("CSA2 Radix requires an LPU32 profile with sufficient memory");
 #else
     namespace csa2 = ftlpu::software::runtime::csa2;
+    namespace emit = ftlpu::compiler::native::csa2;
     using namespace ftlpu::compiler::tensor;
     const auto functions = module.getOps<mlir::func::FuncOp>();
     if (!llvm::hasSingleElement(functions))
@@ -406,10 +409,14 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
         const auto dimension = query.getDimSize(1);
         if (heads > 32 || dimension > 128)
             throw std::runtime_error("CSA2 Indexer exceeds the Direct16 head or dimension limit");
-        plan.indexer = csa2::lower_indexer({plan.candidates,
-            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)}, score.getGroupsPerPage());
+        const auto buffers = score->getAttrOfType<mlir::IntegerAttr>("ftlpu.weight_buffers");
+        if (!buffers || buffers.getInt() < 1 || buffers.getInt() > 2)
+            throw std::runtime_error("CSA2 requires a bound MXM weight buffer count");
+        plan.indexer = emit::lower_indexer({plan.candidates,
+            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)}, score.getGroupsPerPage(),
+            static_cast<csa2::U>(buffers.getInt()));
     }
-    if (top) plan.top512 = csa2::lower_top512(plan.candidates, top.getPackLimit());
+    if (top) plan.top512 = emit::lower_top512(plan.candidates, top.getPackLimit());
     if (args.output.has_parent_path())
         std::filesystem::create_directories(args.output.parent_path());
     csa2::write_csa2_plan(plan, args.output);
@@ -465,37 +472,21 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         if (moe.getOperand(i) != block.getArgument(i))
             throw std::runtime_error("MoE operands must follow the function ABI order");
 
-    if (moe.getScoreFunction() != "softmax" || moe.getGroupReduce() != "none" ||
-        moe.getChoiceBias() || !moe.getNormalize() ||
-        moe.getRoutedScale().convertToDouble() != 1.0 ||
-        moe.getSharedExpert() != "sigmoid")
-        throw std::runtime_error("MoE backend currently supports normalized softmax with a sigmoid-gated shared expert");
     if (args.weight_bank >= 0 || args.verify_icu_issues || args.direct_ffn_up_3d)
         throw std::runtime_error("MoE tile uses its own fixed packed-macro schedule and bank placement");
 
-    const auto hidden = moe.getHidden().getType();
-    const auto experts = moe.getRouter().getType().getDimSize(0);
-    const auto k = moe.getKAttr().getInt();
-    const auto sharedDown = llvm::cast<mlir::RankedTensorType>(
-        moe.getRoutingParameters()[1].getType());
+    auto config = ftlpu::compiler::plan::moeConfig(moe);
+    const auto h = config.hidden_width, intermediate = config.expert_width;
     constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
-    const auto intermediate = moe.getDown().getType().getDimSize(2);
-    const auto h = hidden.getDimSize(1);
-    if (!hidden.getElementType().isBF16() || h <= 0 || h % width || h > UINT32_MAX ||
-        hidden.getDimSize(0) > width || sharedDown.getDimSize(1) != intermediate ||
-        experts <= 0 || experts > std::int64_t(ftlpu::RoutingConfig::max_experts) ||
-        k <= 0 || k >= std::int64_t(ftlpu::RoutingConfig::max_k))
-        throw std::runtime_error("MoE requires BF16 H in full 32-column panels, T<=32, equal routed/shared F, E within RCU capacity and one free Top-K slot for the shared expert");
-    if (intermediate <= 0 || intermediate % width || intermediate > UINT32_MAX)
-        throw std::runtime_error("NMX2 expert F requires full 32-column panels");
     if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
         throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
 
-    ftlpu::software::runtime::MoeTileConfig config{
-        static_cast<unsigned>(hidden.getDimSize(0)), static_cast<unsigned>(experts),
-        static_cast<unsigned>(k), true, true, true};
-    config.expert_width = static_cast<unsigned>(intermediate);
-    config.hidden_width = static_cast<unsigned>(h);
+    const ftlpu::compiler::native::MoeTilePlan *selected = nullptr;
+#if FTLPU_HAS_NMX2_PROJECTION
+    const auto selection = ftlpu::compiler::plan::readMoeMatmuls(
+        moe->getAttrOfType<mlir::DictionaryAttr>("ftlpu.moe_matmuls"), config);
+    selected = &selection;
+#endif
     if (!args.triton.manifest.empty()) {
         const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
         const auto* root = json.getAsObject();
@@ -533,11 +524,11 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
 #endif
     ftlpu::software::runtime::OperatorMap runs;
     auto *map = args.emit_operator_map ? &runs : nullptr;
-    auto tile = ftlpu::software::runtime::build_moe_tile_program(config, map);
+    auto tile = ftlpu::compiler::native::build_moe_tile_program(config, map, selected);
     if (!args.triton.tuning_table.empty()) {
         select_moe_profile(args.triton.tuning_table, tile.program.target_abi, config);
         if (config.gate_direct || config.gate_weight_reuse)
-            tile = ftlpu::software::runtime::build_moe_tile_program(config, map);
+            tile = ftlpu::compiler::native::build_moe_tile_program(config, map, selected);
     }
     if (!args.triton.manifest.empty()) {
         llvm::errs() << "Triton BF16 expert Rows=1/2 gate_direct=" << config.gate_direct
@@ -767,6 +758,9 @@ try {
         mlir::StringAttr::get(&context,
             ftlpu::compiler::target::mxm_execution_policy_name(
                 args.mxm_execution_policy)));
+    using PlanIo = ftlpu::compiler::PlanPassOptions::Io;
+    ftlpu::compiler::PlanPassOptions planningOptions;
+    if (args.explicit_ffn_schedule) planningOptions.ffn = args.ffn_schedule;
     (*module)->setAttr("ftlpu.ffn_schedule", mlir::StringAttr::get(&context,
         args.ffn_schedule == ftlpu::compiler::FfnScheduleStrategy::Fused ? "fused" : "tail"));
     const auto existingLowering =
@@ -803,6 +797,17 @@ try {
         (*module)->setAttr("ftlpu.external_sram_preload",
             mlir::BoolAttr::get(&context, true));
 
+#if FTLPU_HAS_NMX2_PROJECTION
+    // Only the public resident ABI has a single set of caller-owned planar ports.
+    // The Plan pass selects its implementation after seeing the complete graph.
+    if (!args.common_barrier && !args.direct_ffn_up_3d && !args.emitDeviceTasks &&
+        args.triton.manifest.empty() &&
+        args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
+        effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro)
+        planningOptions.io = PlanIo::Resident;
+    else
+        planningOptions.io = PlanIo::Scheduled;
+#endif
     if (args.input_stage==InputStage::StableHlo && (hasCsa2 || args.emit_plan || !args.input_plan.empty())) {
         mlir::PassManager frontend(&context);
         frontend.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
@@ -814,7 +819,7 @@ try {
         if (!args.triton.manifest.empty())
             passes.addPass(ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_kernel_to_plan_pass(args.output.string()));
+            ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),planningOptions));
         return mlir::failed(passes.run(*module)) ? 1 : 0;
     }
     if (args.input_stage == InputStage::Kernel &&
@@ -823,8 +828,8 @@ try {
                 ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
         }).wasInterrupted())) {
         mlir::PassManager fixed(&context);
-        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
-        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank));
+        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
+        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,planningOptions));
         if (mlir::failed(fixed.run(*module))) return 1;
         if (hasCsa2)
             return lower_csa2(*module, args, target.to_attribute(&context) == load_target({}).to_attribute(&context)) ? 0 : 1;
@@ -892,23 +897,6 @@ try {
         if (mlir::failed(frontend.run(loweringModule)))
             throw std::runtime_error("StableHLO to Kernel lowering failed");
     }
-#if FTLPU_HAS_NMX2_PROJECTION
-    if ((args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) &&
-        args.input_plan.empty() && !args.require_resolved_handoffs && !args.common_barrier &&
-        !args.direct_ffn_up_3d &&
-        args.triton.manifest.empty() &&
-        args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
-        effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro) {
-        auto native = ftlpu::compiler::target::lower_standalone_projection(
-            loweringModule, args.weight_bank < 0 ? 0u : static_cast<std::uint32_t>(args.weight_bank),
-            args.emit_operator_map ? &runs : nullptr);
-        if (native) {
-            if (!args.output.parent_path().empty())
-                std::filesystem::create_directories(args.output.parent_path());
-            return std::move(*native);
-        }
-    }
-#endif
     mlir::PassManager passes(&context);
     // Verify the operator-owned closed-form Schedule IR once before direct
     // command lowering and verify the resulting Command IR once afterward.
@@ -926,9 +914,20 @@ try {
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         if (args.input_plan.empty())
-            passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({}));
+            passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
         passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank));
+            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,planningOptions));
+        if (mlir::failed(passes.run(loweringModule)))
+            throw std::runtime_error("Kernel planning or Tensor allocation failed");
+        passes.clear();
+#if FTLPU_HAS_NMX2_PROJECTION
+        if (auto program = ftlpu::compiler::target::emit_bound_matmuls(
+                loweringModule,args.emit_operator_map ? &runs : nullptr)) {
+            if (!args.output.parent_path().empty())
+                std::filesystem::create_directories(args.output.parent_path());
+            return std::move(*program);
+        }
+#endif
         passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());

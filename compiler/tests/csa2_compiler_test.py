@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 from pathlib import Path
 import subprocess
 
@@ -58,6 +59,72 @@ def check_plan_replay(args, kernel, executable, connected=False):
     return image
 
 
+def check_indexer_pages(args, kernel, executable):
+    # Use an actual smaller legal page. The last tile must be short and
+    # decoding must consume the stored page width, not the old ABI maximum.
+    saved = kernel.with_suffix(".plan.mlir").read_text()
+    header, payload = executable.read_bytes().split(b"\n", 1)
+    fields = header.split()
+    if len(fields) != 7 or fields[0] != b"FTLPU-CSA2-2":
+        raise RuntimeError("missing CSA2 Indexer page width")
+    width = int(fields[4])
+    groups = args.candidates // 32
+    narrow = min(5, width - 1)
+    if narrow < 1:
+        raise RuntimeError("expected a multi-group Indexer page")
+    changed = kernel.with_suffix(".width.plan.mlir")
+    image = kernel.with_suffix(".width.bin")
+    command = [args.compile, "--input-stage", "kernel", "--input", kernel,
+               "--input-plan", changed, "--output", image]
+    if "weight_buffers = 2 " not in saved:
+        raise RuntimeError("missing Indexer double buffering choice")
+    changed.write_text(saved.replace("weight_buffers = 2 ", "weight_buffers = 3 "))
+    bad = subprocess.run(command, capture_output=True, text=True)
+    if not bad.returncode or "weight_buffers" not in bad.stderr:
+        raise RuntimeError("invalid Indexer buffer count was not rejected")
+    # Isolate the NMX2 buffering decision from the page-width choice.
+    # The fixed-size ABI header must be unchanged, the program must differ.
+    changed.write_text(saved.replace("weight_buffers = 2 ", "weight_buffers = 1 "))
+    run(*command)
+    one_header, one_payload = image.read_bytes().split(b"\n", 1)
+    if one_header != header or one_payload == payload:
+        raise RuntimeError("standalone Indexer ignored single buffering or changed the page width")
+    single = json.loads(run(args.runner, "--compiled", image))
+    if (single["verified_scores"] != args.candidates
+            or single["compiled_indexer_tiles"] != (groups + width - 1) // width):
+        raise RuntimeError("single-buffered Indexer failed to replay")
+    for step in (0, 33, narrow):
+        text, count = re.subn(r"groups_per_page = \d+", f"groups_per_page = {step}", saved)
+        if count != 1:
+            raise RuntimeError("missing Indexer group count")
+        changed.write_text(text)
+        if step != narrow:
+            bad = subprocess.run(command, capture_output=True, text=True)
+            if not bad.returncode or "groups_per_page" not in bad.stderr:
+                raise RuntimeError("illegal CSA2 group count accepted or unrelated error: " + bad.stderr)
+            continue
+        run(*command)
+        with image.open("rb") as stream:
+            if int(stream.readline().split()[4]) != step:
+                raise RuntimeError("backend discarded Indexer page selection")
+        result = json.loads(run(args.runner, "--compiled", image))
+        if (result["compiled_indexer_tiles"] != (groups + step - 1) // step
+                or result["verified_scores"] != args.candidates):
+            raise RuntimeError("runtime did not use the saved Indexer page selection")
+
+    # Version 1 had the mandatory maximum width and no page-width field.
+    legacy = kernel.with_suffix(".legacy.bin")
+    legacy.write_bytes(b" ".join([b"FTLPU-CSA2-1", *fields[1:4], *fields[5:]]) + b"\n" + payload)
+    if json.loads(run(args.runner, "--compiled", legacy))["verified_scores"] != args.candidates:
+        raise RuntimeError("failed to decode legacy CSA2 program")
+    for invalid in (b"0", b"99999"):
+        malformed = kernel.with_suffix(".invalid.bin")
+        malformed.write_bytes(b" ".join([*fields[:4], invalid, *fields[5:]]) + b"\n" + payload)
+        bad = subprocess.run([args.runner, "--compiled", malformed], text=True, capture_output=True)
+        if not bad.returncode or "page width" not in bad.stderr:
+            raise RuntimeError("invalid CSA2 executable width was not rejected")
+
+
 def check_standalone(args, expected):
     n = args.candidates
     score_type = f"tensor<{n}xf32>"
@@ -98,6 +165,7 @@ module {{
         if name == "score":
             if result["verified_scores"] != n or not result["compiled_indexer_tiles"]:
                 raise RuntimeError("standalone Indexer result differs from CPU scores")
+            check_indexer_pages(args, kernel, executable)
         elif result["indices"] != expected or not result["compiled_radix_fragments"]:
             raise RuntimeError("standalone Top-512 differs from the connected kernels")
 
@@ -132,6 +200,8 @@ def main():
             len(result["indices"]) != 512 or not result["compiled_indexer_tiles"] or
             not result["compiled_radix_fragments"]):
         raise RuntimeError("CModel did not verify the compiled score tiles and 512 indices")
+    if not result["mxm_iw_compute_overlap_cycles"]:
+        raise RuntimeError("no overlapped MXM load and compute on multi-panel Indexer")
     if args.candidates == 16384:
         baseline = json.loads(GOLDEN.read_text())["result"]
         if result["indices"] != baseline["indices"] or result["round_choices"] != baseline["round_choices"]:

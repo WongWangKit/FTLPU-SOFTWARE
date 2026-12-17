@@ -10,7 +10,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
-#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/core/stream.hpp"
 #include "DirectDomainEmitterUtils.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/resident_vector_domain.hpp"

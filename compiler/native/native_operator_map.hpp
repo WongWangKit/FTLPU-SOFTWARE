@@ -9,7 +9,8 @@
 #include <algorithm>
 #include <string_view>
 
-namespace ftlpu::software::runtime {
+namespace ftlpu::compiler::native {
+using namespace ftlpu::software::runtime;
 inline const char *stream_name(MxmStream stream) {
     switch (stream) {
     case MxmStream::Compute: return "Compute";
@@ -97,4 +98,4 @@ inline void record_routing(OperatorContext ctx, const BinaryProgram &program) {
             is_routing_select(opcode) ? "router_scores" : opcode == RoutingOpcode::Combine ? "result" : "assignments"});
     }
 }
-} // namespace ftlpu::software::runtime
+} // namespace ftlpu::compiler::native

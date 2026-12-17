@@ -83,6 +83,12 @@ private:
     std::ostringstream vxm_log_{};
     std::vector<NativeIssue> native_issues_{};
     std::vector<QueueRef> queues_{};
+    // Only explicit PageCommit dependencies count as external page waits.
+    struct WaitSource {
+        std::uint32_t tag;
+        QueueEventSource source;
+    };
+    std::vector<WaitSource> wait_sources_{};
     std::vector<Event> events_{};
     std::unordered_map<std::string, std::size_t> last_event_by_resource_{};
     std::size_t mxms_per_hemisphere_{1};

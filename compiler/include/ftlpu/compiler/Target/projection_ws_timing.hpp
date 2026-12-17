@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
-#include "ftlpu/compiler/Target/native_w8_tile.hpp"
+#include "ftlpu/compiler/Native/native_matmul.hpp"
 #include <algorithm>
 #include <cstdint>
 
@@ -62,7 +62,7 @@ struct NativeProjectionTiming {
         return loadOffset + tile + rtl::Config::dequant_stages + 1;
     }
     static int64_t resultOffset() {
-        return native_mxm_backend_offset() + rtl::Config::backend_latency;
+        return compiler::matmul::backend_offset() + rtl::Config::backend_latency;
     }
     static int64_t writeOffset(int64_t slice) { return hop(slice) + 1; }
 

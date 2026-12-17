@@ -2,9 +2,9 @@
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
-#include "ftlpu/software/runtime/csa2_program.hpp"
+#include "ftlpu/compiler/Native/csa2_program.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
-#include "ftlpu/software/runtime/radix_select_program.hpp"
+#include "ftlpu/compiler/Native/radix_select_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 
 #include <bit>
@@ -17,12 +17,13 @@
 
 using namespace ftlpu;
 namespace rt = ftlpu::software::runtime;
-namespace radix = rt::radix_select;
+namespace radix_impl = ftlpu::compiler::native::radix_select;
 namespace layout = rt::vxm512;
-using radix::U;
+using radix_impl::U;
 
 namespace {
 using namespace rt::csa2;
+using namespace ftlpu::compiler::native::csa2;
 
 struct MxmIssues {
   std::uint64_t load{}, compute{}, read{}, overlap{};
@@ -118,6 +119,7 @@ private:
   std::filesystem::path radix_trace_;
   std::ofstream submission_log_;
   std::size_t traced_submissions_{}, trace_origin_{};
+  std::size_t indexer_pages_{}, indexer_cycles_{};
 
   std::uint64_t run_timed(const rt::BinaryProgram &program, bool arithmetic) {
     const auto begin = c2c_->cycle();
@@ -129,8 +131,16 @@ private:
     }
     timed_runtime_.load_timed(program);
     configure_arithmetic(arithmetic);
-    if (!timed_runtime_.run_until_complete(program.max_cycle + 1'000'000))
-      throw std::runtime_error("timed program failed to drain");
+    try {
+      if (!timed_runtime_.run_until_complete(program.max_cycle + 1'000'000))
+        throw std::runtime_error("timed program failed to drain");
+    } catch (...) {
+      if (!radix_trace_.empty()) {
+        rt::write_binary_program(program, radix_trace_ / "incomplete.ftlpu");
+        timed_runtime_.write_execution_trace_csv(radix_trace_ / "incomplete.pipeline.csv");
+      }
+      throw;
+    }
     const auto &stats = timed_runtime_.program_load_statistics();
     if (!stats.program_start || !stats.kernel_done_cycle || !stats.dma_bytes)
       throw std::runtime_error("missing timed instruction DMA completion");
@@ -170,6 +180,14 @@ public:
     submission_log_.open(directory / "submissions.csv");
     submission_log_ << "program,load_start,program_start,kernel_done\n";
     timed_runtime_.enable_execution_trace();
+    // Indexer operands are explicitly resident in SRAM. Its timeline
+    // excludes Radix host transfers and has its own device-time origin.
+    runtime.enable_execution_trace();
+    std::filesystem::create_directories(directory / "indexer");
+  }
+  void finish_indexer_trace() const {
+    if (indexer_pages_)
+      runtime.write_execution_trace_csv(radix_trace_ / "indexer" / "runtime.pipeline.csv");
   }
   void finish_radix_trace() const {
     if (traced_submissions_)
@@ -192,6 +210,8 @@ public:
       result.cycles = run_timed(program, arithmetic);
       return result;
     }
+    if (!radix_trace_.empty())
+      runtime.configure_execution_trace_segment(indexer_cycles_, indexer_pages_ != 0);
     runtime.load(program);
     configure_arithmetic(arithmetic);
     begin_ = chip->cycle();
@@ -201,6 +221,12 @@ public:
     if (!runtime.run_until_complete(program.max_cycle + 1000))
       throw std::runtime_error("program failed to drain");
     frame_.cycles = chip->cycle() - begin_;
+    if (!radix_trace_.empty()) {
+      const auto file = "submission_" + std::to_string(indexer_pages_++) + ".bin";
+      rt::write_binary_program(program, radix_trace_ / "indexer" / file);
+      runtime.record_execution_trace_interval(0, frame_.cycles, "Session.Invocation", file);
+      indexer_cycles_ += frame_.cycles;
+    }
     return frame_;
   }
   std::uint64_t run(const rt::BinaryProgram &program, bool arithmetic = false) {
@@ -212,7 +238,7 @@ public:
   }
   std::uint64_t run_bucket_page(const rt::BinaryProgram &program,
                                 bool arithmetic,
-                                radix::device_bucket::SelectPhase phase) {
+                                radix_impl::device_bucket::SelectPhase phase) {
     if (!bucket_profile.enabled)
       return run(program, arithmetic);
     bucket_profile.begin(phase, arithmetic);
@@ -231,20 +257,20 @@ public:
       bits |= byte(group, row, lane, b) << (8 * b);
     return bits;
   }
-  std::vector<std::vector<U>> readback_batch(std::span<const radix::ReadRows>);
+  std::vector<std::vector<U>> readback_batch(std::span<const radix_impl::ReadRows>);
 
   std::vector<U> readback(U group, U row, U rows, U bytes, U lanes_per_row) {
     if (fused_) {
       const std::array request{
-          radix::ReadRows{group, row, rows, bytes, lanes_per_row}};
+          radix_impl::ReadRows{group, row, rows, bytes, lanes_per_row}};
       auto result = readback_batch(request);
       return std::move(result.front());
     }
     if (timed_) {
-      auto &stats = group == radix::device_bucket::total_group &&
-                            row == radix::device_bucket::record
+      auto &stats = group == radix_impl::device_bucket::total_group &&
+                            row == radix_impl::device_bucket::record
                         ? round_trip.bucket_download
-                    : group == radix::output ? round_trip.index_download
+                    : group == radix_impl::output ? round_trip.index_download
                                              : round_trip.predicate_download;
       return download(group, row, rows, bytes, lanes_per_row, stats);
     }
@@ -297,67 +323,11 @@ bool fits_imem(const rt::BinaryProgram &program) {
   return capacity.fits() && !capacity.macro_context_overflow_queues;
 }
 
-bool has_topk(const rt::BinaryProgram &program) {
-  return std::ranges::any_of(program.queues, [](const auto &q) {
-    return q.kind == rt::QueueKind::Vxm &&
-           std::ranges::any_of(q.commands, rt::is_vxm_topk_command);
-  });
-}
-
-// Macro issue times are absolute within a submitted page. VXM ALU packets,
-// in contrast, issue one configuration per cycle after their local NOP.
-void append_fragment(rt::BinaryProgram &dst, rt::BinaryProgram src) {
-  if (dst.queues.empty()) {
-    dst = std::move(src);
-    for (auto &queue : dst.queues)
-      queue.packed_macro_imem.reset();
-    return;
-  }
-  if (has_topk(src) && has_topk(dst)) {
-    layout::concatenate(dst, std::move(src));
-    return;
-  }
-  const auto offset = dst.max_cycle;
-  for (auto &q : src.queues) {
-    if (q.kind == rt::QueueKind::Vxm) {
-      const auto previous =
-          std::ranges::find_if(dst.queues, [&](const auto &other) {
-            return other.kind == q.kind && other.index == q.index;
-          });
-      std::size_t cursor = 0;
-      if (previous != dst.queues.end()) {
-        for (const auto &command : previous->commands)
-          cursor += command.instruction_kind == rt::InstructionKind::Vxm
-                        ? 1
-                        : isa::decode_icu_nop_cycles(command.command);
-      }
-      if (cursor > offset)
-        throw std::logic_error("overlapping VXM ALU fragments");
-      if (offset > cursor)
-        q.commands.insert(q.commands.begin(),
-                          {isa::encode_icu_nop(offset - cursor)});
-    } else {
-      for (auto &command : q.commands) {
-        if (!rt::is_macro_schedule_command(command))
-          throw std::logic_error(
-              "expected an absolute schedule in a Radix fragment");
-        command.extension_words[1] += static_cast<U>(offset);
-      }
-    }
-    append_packets(dst, q.kind, q.index, q.commands);
-    if (q.requires_raw_macro)
-      std::ranges::find_if(dst.queues, [&](const auto &other) {
-        return other.kind == q.kind && other.index == q.index;
-      })->requires_raw_macro = true;
-  }
-  dst.max_cycle += src.max_cycle;
-}
-
 // End-of-segment readback shares the MEM Macro queues used by the compute
 // stages. Start TX before the first read, and pace the four possible streams
 // so their aggregate rate stays below the modeled C2C/DDR bandwidth.
 void append_egress(rt::BinaryProgram &program,
-                   std::span<const radix::ReadRows> requests,
+                   std::span<const radix_impl::ReadRows> requests,
                    std::uint64_t address) {
   constexpr auto west = Hemisphere::West;
   constexpr auto side = hemisphere_index(west);
@@ -406,7 +376,7 @@ void append_egress(rt::BinaryProgram &program,
 }
 
 std::vector<std::vector<U>>
-Device::readback_batch(std::span<const radix::ReadRows> requests) {
+Device::readback_batch(std::span<const radix_impl::ReadRows> requests) {
   if (requests.empty())
     return {};
   flush_parameters();
@@ -414,15 +384,14 @@ Device::readback_batch(std::span<const radix::ReadRows> requests) {
   const auto page_begin = round_trip.program_load.calls;
   const auto make_program = [&](std::size_t first, std::size_t last,
                                 bool egress) {
-    rt::BinaryProgram program;
-    for (std::size_t i = first; i < last; ++i)
-      append_fragment(program, fragments_[i]);
+    auto program = compose_radix_fragments(
+        std::span<const rt::BinaryProgram>(fragments_).subspan(first, last - first));
     if (egress)
       append_egress(program, requests, data_base);
     return program;
   };
   const auto execute = [&](const rt::BinaryProgram &program) {
-    const bool arithmetic =
+    const bool arithmetic = !program.native_compute_images.empty() ||
         std::ranges::any_of(program.queues, [](const auto &q) {
           return q.kind == rt::QueueKind::Vxm &&
                  std::ranges::any_of(q.commands, [](const auto &command) {
@@ -458,8 +427,8 @@ Device::readback_batch(std::span<const radix::ReadRows> requests) {
   }
   fragments_.clear();
   if (requests.size() == 1 &&
-      requests.front().group == radix::device_bucket::total_group &&
-      requests.front().row == radix::device_bucket::record)
+      requests.front().group == radix_impl::device_bucket::total_group &&
+      requests.front().row == radix_impl::device_bucket::record)
     round_trip.bucket_submission_pages.push_back(
         static_cast<U>(round_trip.program_load.calls - page_begin));
 
@@ -647,6 +616,35 @@ int main(int argc, char **argv) try {
                            : argc > 2 ? std::stoul(argv[2]) : 32;
   const U dim = compiled ? (indexer ? indexer->dimension : 128)
                          : argc > 3 ? std::stoul(argv[3]) : 128;
+#if __has_include("ftlpu/sxm/native_packet.hpp")
+  if (roundtrip) {
+    // Each candidate group reduces all heads with one repeated command.
+    for (const auto &tile : indexer->tiles) {
+      if (tile.scores.native_compute_images.size() != 1)
+        throw std::runtime_error("missing native score program");
+      auto [program, rows] = decode_vxm_program_image(tile.scores.native_compute_images.front().words);
+      if (rows != 1 || program.runs.size() != tile.groups ||
+          !std::ranges::all_of(program.runs, [&](const auto &run) {
+            return run.command.resident.count == heads && run.command.resident.accumulate &&
+                   run.command.resident.output && !run.command.phase;
+          }))
+        throw std::runtime_error("expected one resident reduction per candidate group");
+    }
+    // A fused submission must retain both resident configurations and
+    // shift the second command by exactly the same amount as its MEM reads.
+    const std::array fragments{radix_impl::prefix_page(4), radix_impl::sign_page(4, false)};
+    auto joined = compose_radix_fragments(fragments);
+    auto [program, rows] = decode_vxm_program_image(joined.native_compute_images.at(0).words);
+    const auto start = [&](unsigned i) {
+      return decode_vxm_program_image(fragments[i].native_compute_images.at(0).words)
+          .first.runs.at(0).start;
+    };
+    if (rows != 1 || program.runs.size() != 2 || program.runs[0].start != start(0) ||
+        program.runs[1].start != fragments[0].max_cycle + start(1) ||
+        !program.runs[1].command.resident.output_each)
+      throw std::runtime_error("native VXM command lost or retimed during composition");
+  }
+#endif
   const std::string_view backend = compiled ? "mxm" : argc > 4 ? argv[4] : "vxm";
   const bool use_mxm = backend == "mxm";
   const std::string_view selection = compiled ? "adjacent-verify"
@@ -669,8 +667,8 @@ int main(int argc, char **argv) try {
         "mxm requires at most 32 heads and a dimension divisible by 32");
   const U blocks = dim / mxm_dim;
   const U groups = n / lanes;
-  const U slab_limit =
-      std::min({groups_per_page, 400u / heads, U(hw::kSramDepthRows) / dim});
+  const U slab_limit = use_mxm ? indexer_page_groups({n, heads, dim})
+      : std::min({groups_per_page, 400u / heads, U(hw::kSramDepthRows) / dim});
   Device device;
   std::optional<U> pack_limit;
   bool fused_radix = compiled && compiled->top512;
@@ -835,6 +833,7 @@ int main(int argc, char **argv) try {
     writes += frame.stores;
     group += slab;
   }
+  device.finish_indexer_trace();
   const auto verify_scores = [&] {
     for (U i = 0; i < n; ++i) {
       const float actual = std::bit_cast<float>(
@@ -858,7 +857,7 @@ int main(int argc, char **argv) try {
   const auto radix_begin = device.cycle();
   if (timed_radix)
     device.begin_timed_radix(fused_radix);
-  radix::RadixRun run(device, n, 4, fused_radix);
+  radix_impl::RadixRun run(device, n, 4, fused_radix);
   if (compiled && compiled->top512)
     run.compiled_first_round = compiled->top512->first_round;
   const U cutoff = run.threshold(k, true, on_chip,

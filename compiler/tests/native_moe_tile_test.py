@@ -193,6 +193,10 @@ def check_trace(args, work, bank, activation, baseline):
     events = rows(out / "pipeline.csv")
     resources = {r["resource"] for r in events}
     assert {"VXM.Command", "VXM.Configure", "VXM.Execute", "Session.Invocation"} <= resources
+    # Router and expert joins are routing completion events. This fixture
+    # has no pageable weights; treating either join as DDR inflates net use.
+    assert "ICU.RoutingWait" in resources and "ICU.PageReadyWait" not in resources
+    assert any(name.startswith("VXM.C") and name[5:].isdigit() for name in resources)
     for side in ("E0", "W0"):
         for queue in ("Compute", "Load", "Dequant", "Backend"):
             assert f"MXM.{side}.{queue}" in resources
@@ -246,14 +250,19 @@ def check_trace(args, work, bank, activation, baseline):
     for instance in instances["tasks"]:
         assert instance["valid_rows"] == len(instance["tokens"].split("|"))
         assert instance["weight_base"] == 64
-    assert all(t["map"]["schema"] == mapping["schema"] for t in instances["templates"])
+    # A merged window must select a compiled alternative. Runtime must
+    # never generate new task maps or programs from the winning IDs.
+    assert instances["templates"] == []
+    templates = [int(r["detail"].split(" template_block=")[1].split()[0])
+                 for r in events if r["resource"] == "MoE.Task"]
+    assert len(templates) == len(tasks) and max(templates) > 0
     weights = [b for b in mapping["bindings"] if b["scope"] == "task" and b["role"] == "weight"]
     assert {"Gate", "Up", "Down"} <= {b["op"] for b in weights}
     assert all(b["weight_bank"] and b["extent"][2] > 0 for b in weights)
-    runs = [r for r in mapping["runs"] if r["scope"] == "task" and r["block"] == 0]
-    assert {r["op"] for r in runs} == {"Gate", "Up", "SwiGLU", "Down"}
-    lanes = {r["resource"] for r in runs}
-    for task in tasks:
+    for task, block in zip(tasks, templates):
+        runs = [r for r in mapping["runs"] if r["scope"] == "task" and r["block"] == block]
+        assert {r["op"] for r in runs} == {"Gate", "Up", "SwiGLU", "Down"}
+        lanes = {r["resource"] for r in runs}
         begin, end = int(task["begin"]), int(task["end"])
         actual = Counter()
         for (cycle, lane, _), count in trace_coverage(events, begin, end).items():
@@ -336,6 +345,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         run_grouped(args, Path(tmp), 65, 2, 32, 32, 2)
         check_session(args, Path(tmp), 2, 32)
+        # Each alternative must own its own complete K chain. In particular,
+        # different alternatives can start at the same scratch DDR address.
+        run_grouped(args, Path(tmp), 65, 2, 32, 288, 2)
+        assert json.loads((Path(tmp) / "cycles.json").read_text())["group_pages"] == [2]
         # Exercise the full router and compact table with a cheap FFN.
         run_grouped(args, Path(tmp), 512, 10, 32, 32, 3)
         check_session(args, Path(tmp), 3, 32)
@@ -418,6 +431,19 @@ def run_case(args, intermediate, h=32, tokens=5):
             spans = [r for r in events if r["resource"] == "MoE.Page"]
             launches = [r for r in events if r["resource"] == "MoE.Task"]
             assert len(spans) == pages and len(launches) == pages * len(tasks)
+            # An expert has exactly one activation/cast pair per panel,
+            # even for a partial task. Each command must use valid_rows,
+            # not process unused rows of the maximum scratch allocation.
+            selected_events = [e for e in events if e["resource"] in ("VXM.Command", "VXM.C0")]
+            for launch in launches:
+                details = dict(token.split("=", 1) for token in launch["detail"].split() if "=" in token)
+                panels = int(details["columns"]) // 32
+                coverage = trace_coverage(selected_events, int(launch["start"]), int(launch["end"]))
+                counts = Counter()
+                for (_, unit, _), repeats in coverage.items():
+                    counts[unit] += repeats
+                assert counts["VXM.Command"] == panels * 2, (launch, counts)
+                assert counts["VXM.C0"] == panels * int(details["valid_rows"]), (launch, counts)
             for i, span in enumerate(spans):
                 selected = [r for r in launches if f" page={i} " in r["detail"]]
                 assert len(selected) == len(tasks)

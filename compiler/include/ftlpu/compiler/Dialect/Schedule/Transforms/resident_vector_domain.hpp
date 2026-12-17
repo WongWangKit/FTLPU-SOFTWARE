@@ -3,6 +3,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/vxm/program.hpp"
+#include "ftlpu/compiler/Native/resident_vector_timing.hpp"
 #include "mlir/IR/Builders.h"
 #include <algorithm>
 #include <cstdint>
@@ -11,17 +12,14 @@ namespace ftlpu::compiler::schedule {
 
 // A resident command retires after the last result drains. A shared LUT
 // request from the second hemisphere follows the first by one tick.
-struct ResidentVectorTiming {
-    int64_t input, latency, ii, frame;
-};
+using native::ResidentVectorTiming;
 
 inline ResidentVectorTiming residentVectorTiming(const target::LPUTargetModel &target,
     int64_t rows, int64_t length, bool wide, bool multiply, bool sharedLut)
 {
     const int64_t input=target.streams().system_register_columns+target.throughput().tile_rows+2;
-    const int64_t latency=2*length+wide+multiply+7*sharedLut;
-    const int64_t ii=sharedLut?std::max<int64_t>(9,latency-7+2):latency+1;
-    return {input,latency,ii,input+(rows-1)*ii+latency+target.throughput().tile_rows+3};
+    return native::resident_vector_timing(input,target.throughput().tile_rows,rows,
+        length,wide,multiply,sharedLut,sharedLut);
 }
 
 inline void emitResidentDomain(mlir::OpBuilder& r, mlir::Location loc,

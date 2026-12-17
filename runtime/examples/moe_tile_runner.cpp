@@ -231,17 +231,8 @@ int main(int argc, char **argv) try {
     std::ofstream out(options.directory / "instances.json");
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out << "{\"schema\":\"ftlpu.instances.v1\",\"program_id\":\"" << rt::operator_program_id(argv[1])
-        << "\",\"templates\":[";
+        << "\",\"templates\":[],\"tasks\":[";
     bool first = true;
-    for (const auto &[group, map] : instances.templates) {
-      if (!first) out << ',';
-      first = false;
-      out << "{\"group\":" << group << ",\"map\":";
-      rt::write_operator_json(out, map);
-      out << '}';
-    }
-    out << "],\"tasks\":[";
-    first = true;
     for (const auto &t : instances.tasks) {
       if (!first) out << ',';
       first = false;
