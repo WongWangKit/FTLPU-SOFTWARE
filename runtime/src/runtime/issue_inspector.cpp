@@ -33,11 +33,7 @@ std::uint64_t words64(const QueueCommand& command)
 template <typename Instruction>
 Instruction apply_induction(Instruction instruction, IcuInductionTarget target, std::int64_t delta)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     return detail::apply_icu_repeat_2d_stride(instruction, target, delta);
-#else
-    return detail::apply_macro_induction(instruction, target, delta);
-#endif
 }
 
 QueueCommand canonical_instruction(QueueCommand command,
@@ -59,25 +55,9 @@ QueueCommand canonical_instruction(QueueCommand command,
         command.extension_words.clear();
         return command;
     }
-    case InstructionKind::Mxm: {
-        auto instruction = isa::decode_mxm_instruction(words64(command));
-        instruction = apply_induction(
-            instruction, target, delta);
-        const auto encoded = isa::encode_mxm_instruction(instruction);
-        command.word_count = 2;
-        command.words = {static_cast<std::uint32_t>(encoded),
-            static_cast<std::uint32_t>(encoded >> 32), 0, 0};
-        command.extension_words.clear();
-        return command;
-    }
+    case InstructionKind::Mxm:
     case InstructionKind::MxmDequant:
-        if (target != IcuInductionTarget::None || delta != 0)
-            throw std::invalid_argument(
-                "logical inspector cannot induce an MXM dequant instruction");
-        command.word_count = 1;
-        command.words[1] = command.words[2] = command.words[3] = 0;
-        command.extension_words.clear();
-        return command;
+        throw std::invalid_argument("expected NMX2 program storage");
     case InstructionKind::Vxm:
         if (target != IcuInductionTarget::None || delta != 0)
             throw std::invalid_argument(
@@ -90,7 +70,7 @@ QueueCommand canonical_instruction(QueueCommand command,
         if (target != IcuInductionTarget::None || delta != 0)
             throw std::invalid_argument(
                 "logical inspector cannot induce an SXM instruction");
-        command.word_count = 4;
+        (void)decode_sxm_command(command);
         return command;
     case InstructionKind::None:
         break;
@@ -108,16 +88,6 @@ QueueCommand repeat_instruction(
         instruction = detail::apply_icu_repeat_stride(
             instruction, stride, index);
         const auto encoded = isa::encode_mem_instruction(instruction);
-        auto result = base;
-        result.words = {static_cast<std::uint32_t>(encoded),
-            static_cast<std::uint32_t>(encoded >> 32), 0, 0};
-        return result;
-    }
-    case InstructionKind::Mxm: {
-        auto instruction = isa::decode_mxm_instruction(words64(base));
-        instruction = detail::apply_icu_repeat_stride(
-            instruction, stride, index);
-        const auto encoded = isa::encode_mxm_instruction(instruction);
         auto result = base;
         result.words = {static_cast<std::uint32_t>(encoded),
             static_cast<std::uint32_t>(encoded >> 32), 0, 0};
@@ -194,49 +164,14 @@ QueueCommand native_instruction(const MemInstruction& instruction)
         {static_cast<std::uint32_t>(word), static_cast<std::uint32_t>(word >> 32), 0, 0}};
 }
 
-QueueCommand native_instruction(const MxmControlInstruction& instruction)
+QueueCommand native_instruction(const VxmTopKInstruction& instruction)
 {
-    const auto word = isa::encode_mxm_instruction(instruction);
-    return {kInstructionCommand, InstructionKind::Mxm, 2,
-        {static_cast<std::uint32_t>(word), static_cast<std::uint32_t>(word >> 32), 0, 0}};
-}
-
-QueueCommand native_instruction(const MxmDequantInstruction& instruction)
-{
-    return {kInstructionCommand, InstructionKind::MxmDequant, 1,
-        {static_cast<std::uint32_t>(isa::encode_mxm_dequant_instruction(instruction)), 0, 0, 0}};
-}
-
-QueueCommand native_instruction(const VxmCompactInstruction& instruction)
-{
-    return {kInstructionCommand, InstructionKind::Vxm, 3,
-        {static_cast<std::uint32_t>(instruction.control),
-            static_cast<std::uint32_t>(instruction.control >> 32),
-            instruction.immediate_bits, 0}};
+    return encode_vxm_topk_command(instruction);
 }
 
 QueueCommand native_instruction(const SxmInstruction& instruction)
 {
-    QueueCommand command{kInstructionCommand, InstructionKind::Sxm, 4,
-        {static_cast<std::uint32_t>(instruction.opcode),
-            static_cast<std::uint32_t>(instruction.shift_source),
-            static_cast<std::uint32_t>(instruction.shift_distance),
-            (instruction.output_row == SxmInstruction::kAllOutputRows ? 0xffu
-                : static_cast<std::uint32_t>(instruction.output_row))
-                | ((instruction.input_row == SxmInstruction::kAllInputRows ? 0xffu
-                    : static_cast<std::uint32_t>(instruction.input_row)) << 8)
-                | ((instruction.output_tile == SxmInstruction::kAllOutputTiles ? 0xffu
-                    : static_cast<std::uint32_t>(instruction.output_tile)) << 16)}};
-    command.extension_words.push_back(static_cast<std::uint32_t>(instruction.src_streams.size()));
-    command.extension_words.push_back(static_cast<std::uint32_t>(instruction.dst_streams.size()));
-    for (const auto stream : instruction.src_streams)
-        command.extension_words.push_back(static_cast<std::uint32_t>(stream.stream));
-    for (const auto stream : instruction.dst_streams)
-        command.extension_words.push_back(static_cast<std::uint32_t>(stream.stream));
-    for (const auto lane : instruction.permute_map)
-        command.extension_words.push_back(lane == SxmInstruction::kZeroFill
-            ? UINT32_MAX : static_cast<std::uint32_t>(lane));
-    return command;
+    return encode_sxm_command(instruction);
 }
 
 QueueCommand canonical_queue_instruction(const QueueProgram& queue, const QueueCommand& command)
@@ -481,27 +416,10 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
 std::optional<std::vector<MxmIssueRun>> inspect_mxm_macro_runs(
     const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
 {
-    if (queue.kind != QueueKind::MxmLoad && queue.kind != QueueKind::MxmCompute
-        && queue.kind != QueueKind::MxmDequant) return std::nullopt;
-    const auto spans = inspect_macro_spans(program, queue, work_left);
-    if (!spans) return std::nullopt;
-    std::vector<MxmIssueRun> runs;
-    runs.reserve(spans->size());
-    for (const auto& span : *spans) {
-        std::optional<std::size_t> result;
-        if (queue.kind != QueueKind::MxmDequant) {
-            const auto m = isa::decode_mxm_instruction(words64(queue.commands[span.command_index]));
-            if (m.opcode == MxmControlOpcode::AccumulatorRead
-                || (m.opcode == MxmControlOpcode::Compute
-                    && m.accumulator_destination == MxmAccumulatorDestination::Stream)
-                || (m.opcode == MxmControlOpcode::IS
-                    && m.decode_operation == MxmIsOperation::StreamCompute
-                    && m.accumulator_destination == MxmAccumulatorDestination::Stream))
-                result = m.stream_base;
-        }
-        runs.push_back({span.first, span.last, result, span.stride});
-    }
-    return runs;
+    if (queue.kind == QueueKind::MxmLoad || queue.kind == QueueKind::MxmCompute ||
+        queue.kind == QueueKind::MxmDequant)
+        throw std::invalid_argument("expected NMX2 image instead of legacy MXM queue");
+    return std::nullopt;
 }
 
 LogicalIssueProgram inspect_logical_issues(const BinaryProgram& program, std::size_t max_issues)

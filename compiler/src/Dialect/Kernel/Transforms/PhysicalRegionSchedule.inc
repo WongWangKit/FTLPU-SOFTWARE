@@ -414,24 +414,9 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
          vxm.getAccumulatorWrite().value_or(false) || vxm.getAccumulatorReset().value_or(false) ||
          vxm.getAccumulatorResetFirst().value_or(false) || vxm.getLocalScalarWrite().value_or(false))
         region.usesVxmState=true;
-      // One config broadcasts to the corresponding stages of both physical
-      // chains. The fixed port map (also used by CommandBinary) handles
-      // FP32 bundles differently from FP16/BF16 bundles. Stream source
-      // selection changes the fabric, already covered by folded SR keys.
-      for(I stage:{I(vxm.getQueue()),I(vxm.getQueue())+8}) {
-        const auto operand=[&](llvm::StringRef kind,bool rhs) {
-          if(!kind.starts_with("stream_"))return;
-          auto k=kind=="stream_f32"?ftlpu::VxmLaneOperandKind::StreamFloat32:
-              ftlpu::VxmLaneOperandKind::StreamFloat16;
-          streamRange(ftlpu::VxmLane::fixed_input_base_for_stage(stage,rhs,k),
-              ftlpu::VxmLane::stream_operand_bytes(k),start,end+tail,Direction::Reverse);
-        };
-        operand(vxm.getLhsKind(),false);
-        operand(vxm.getRhsKind(),true);
-        if(vxm.getOutputStreamAttr().getInt()>=0)
-          streamRange(ftlpu::VxmLane::fixed_output_stream_for_block(stage/2),
-              vxm.getCastTarget()=="fp32"?4:vxm.getCastTarget()=="i8"?1:2,start,end+tail,Direction::Forward);
-      }
+      // Until frame placement is fixed, a logical chain may use either fabric.
+      streamRange(0,ftlpu::hw::kStreamsPerDirection,start,end+tail,Direction::Reverse);
+      streamRange(0,ftlpu::hw::kStreamsPerDirection,start,end+tail,Direction::Forward);
     } else if(llvm::isa<fc::schedule::MxmIssueOp,fc::schedule::MxmDequantOp,
                         fc::schedule::MxmLoadOp,fc::schedule::MxmComputeOp,
                         fc::schedule::MxmAccumulatorReadOp,fc::schedule::MxmAccumulateOp>(op)) {
@@ -480,7 +465,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         auto x=op->getAttrOfType<mlir::StringAttr>(attr);return x?x.getValue():fallback;
       };
       const auto resultWidth=[&](llvm::StringRef format) -> I {
-        // MxmControlInstruction::check_stream_base uses two output byte
+        // The result stream carries two output byte
         // planes for BF16 and four for FP32.
         return format=="bf16"?I(sizeof(std::uint16_t)):units.mxm_result_streams;
       };
@@ -489,8 +474,8 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       if(load) {
         const bool narrow=str("weight_input_mode","direct16")!="direct16";
         const bool column=str("weight_load_mode","block")=="vector";
-        const I width=column?(narrow?ftlpu::hw::kMxmInt8ColumnLoadStreamsPerCycle:
-            ftlpu::hw::kMxmColumnLoadStreamsPerCycle):
+        const I width=column?(narrow?I(sizeof(std::int8_t)):
+            I(sizeof(std::uint16_t))):
             (narrow?units.mxm_int8_load_streams_per_cycle:units.mxm_load_streams_per_cycle);
         streamRange(base(opcode=="iw"?"weight_stream_base":"stream_base"),width,start,end,Direction::Forward);
       } else if(opcode=="compute" || llvm::isa<fc::schedule::MxmComputeOp>(op)) {
@@ -498,7 +483,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         // and SR[base+1] in Mxm::collect_activation. IS has separate ports.
         const auto format=str("data_format","fp16");
         const I inputs=(format=="bf16" || format=="fp16")?
-            I(ftlpu::hw::kMxmActivationStreamsPerVector):units.mxm_activation_streams;
+            I(I(sizeof(std::uint16_t))):units.mxm_activation_streams;
         streamRange(base("activation_stream_base"),inputs,start,end,Direction::Forward);
         const auto destination=accumulator?(accumulator.getDestination()=="local"?"sram":"stream"):
             str("accumulator_destination","stream");

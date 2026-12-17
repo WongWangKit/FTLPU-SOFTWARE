@@ -1,6 +1,5 @@
 #include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
-#include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
 #include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/software/runtime/raw_macro_layout.hpp"
@@ -284,76 +283,6 @@ QueueCommand mem_instruction_command(isa::EncodedMemInstruction encoded)
     };
 }
 
-QueueCommand mxm_instruction_command(isa::EncodedMxmInstruction encoded)
-{
-    return QueueCommand {
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Mxm,
-        static_cast<std::uint16_t>((encoded >> 32) == 0 ? 1 : 2),
-        {
-            static_cast<std::uint32_t>(encoded),
-            static_cast<std::uint32_t>(encoded >> 32),
-            0,
-            0,
-        },
-    };
-}
-
-QueueCommand mxm_dequant_instruction_command(
-    isa::EncodedMxmDequantInstruction encoded)
-{
-    return QueueCommand {
-        static_cast<isa::EncodedIcuCommand>(
-            isa::IcuCommandOpcode::Instruction),
-        InstructionKind::MxmDequant,
-        1,
-        {static_cast<std::uint32_t>(encoded), 0, 0, 0},
-    };
-}
-
-QueueCommand vxm_instruction_command(const isa::EncodedVxmInstruction& encoded)
-{
-    return QueueCommand {
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Vxm,
-        3,
-        {
-            static_cast<std::uint32_t>(encoded.control),
-            static_cast<std::uint32_t>(encoded.control >> 32),
-            encoded.immediate_bits,
-            0,
-        },
-    };
-}
-
-QueueCommand sxm_instruction_command(const SxmInstruction& instruction)
-{
-    QueueCommand command {
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Sxm, 4, {},
-    };
-    command.words[0] = static_cast<std::uint32_t>(instruction.opcode);
-    command.words[1] = static_cast<std::uint32_t>(instruction.shift_source);
-    command.words[2] = static_cast<std::uint32_t>(instruction.shift_distance);
-    command.words[3] =
-        (instruction.output_row == SxmInstruction::kAllOutputRows ? 0xffu
-            : static_cast<std::uint32_t>(instruction.output_row))
-        | ((instruction.input_row == SxmInstruction::kAllInputRows ? 0xffu
-            : static_cast<std::uint32_t>(instruction.input_row)) << 8)
-        | ((instruction.output_tile == SxmInstruction::kAllOutputTiles ? 0xffu
-            : static_cast<std::uint32_t>(instruction.output_tile)) << 16);
-    command.extension_words.push_back(static_cast<std::uint32_t>(instruction.src_streams.size()));
-    command.extension_words.push_back(static_cast<std::uint32_t>(instruction.dst_streams.size()));
-    for (const auto stream : instruction.src_streams)
-        command.extension_words.push_back(static_cast<std::uint32_t>(stream.stream));
-    for (const auto stream : instruction.dst_streams)
-        command.extension_words.push_back(static_cast<std::uint32_t>(stream.stream));
-    for (const auto lane : instruction.permute_map)
-        command.extension_words.push_back(lane == SxmInstruction::kZeroFill
-            ? UINT32_MAX : static_cast<std::uint32_t>(lane));
-    return command;
-}
-
 QueueCommand control_command(isa::EncodedIcuCommand command)
 {
     return QueueCommand {command, InstructionKind::None, 0, {}};
@@ -596,28 +525,6 @@ StreamReleaseSummary stream_release_cycles(
             markRange(streamCount + op.getOutputStreamBase() % streamCount,
                 target.throughput().mxm_result_streams, end);
     });
-    module.walk([&](command::VxmOp op) {
-        if (afterWeightIngress(op)) return;
-        const int64_t end = command_cycle(op) + op.getRepeatCount() - 1;
-        for (const auto stage : {static_cast<std::size_t>(op.getQueue()),
-                 static_cast<std::size_t>(op.getQueue()) + 8}) {
-            const auto markOperand = [&](llvm::StringRef kind, bool rhs) {
-                if (!kind.starts_with("stream_")) return;
-                const auto operand = kind == "stream_f32" ? VxmLaneOperand::StreamFloat32()
-                    : kind == "stream_f16" ? VxmLaneOperand::StreamFloat16()
-                    : VxmLaneOperand::StreamBFloat16();
-                const auto base = VxmLane::fixed_input_base_for_stage(stage, rhs, operand.kind);
-                const auto width = VxmLane::stream_operand_bytes(operand.kind);
-                markRange(base, width, end); markRange(streamCount + base, width, end);
-            };
-            markOperand(op.getLhsKind(), false); markOperand(op.getRhsKind(), true);
-            if (op.getOutputStreamAttr().getInt() >= 0) {
-                const auto base = VxmLane::fixed_output_stream_for_block(stage / 2);
-                const auto width = op.getCastTarget() == "i8" ? 1 : op.getCastTarget() == "fp32" ? 4 : 2;
-                markRange(base, width, end); markRange(streamCount + base, width, end);
-            }
-        }
-    });
     module.walk([&](command::SxmOp op) {
         if (afterWeightIngress(op)) return;
         const int64_t end = sequenceEnd(op, command_cycle(op));
@@ -636,24 +543,7 @@ StreamReleaseSummary stream_release_cycles(
         const auto bits=std::uint64_t(command.words[0])|(std::uint64_t(command.words[1])<<32);
         const auto kind=static_cast<QueueKind>(op.getKind());
         if(kind==QueueKind::Mem) markPacked(isa::decode_mem_instruction(bits).stream,end);
-        else if(kind==QueueKind::MxmLoad || kind==QueueKind::MxmCompute) {
-            const auto ins=isa::decode_mxm_instruction(bits);
-            if(kind==QueueKind::MxmLoad) {
-                const bool direct = ins.weight_input_mode == MxmWeightInputMode::Direct16;
-                auto width = direct ? target.throughput().mxm_load_streams_per_cycle
-                                    : target.throughput().mxm_int8_load_streams_per_cycle;
-#if !__has_include("ftlpu/core/port_config.hpp")
-                if (ins.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0)
-                    width = 1;
-#endif
-                markRange(ins.weight_stream_base,width,end);
-            } else {
-                if(ins.opcode==MxmControlOpcode::Compute || ins.opcode==MxmControlOpcode::IS)
-                    markRange(ins.activation_stream_base,target.throughput().mxm_activation_streams,end);
-                if(ins.accumulator_destination==MxmAccumulatorDestination::Stream)
-                    markRange(streamCount+ins.stream_base%streamCount,target.throughput().mxm_result_streams,end);
-            }
-        } else if(kind==QueueKind::SxmTranspose || kind==QueueKind::SxmPermute) {
+        else if(kind==QueueKind::SxmTranspose || kind==QueueKind::SxmPermute) {
             const auto ins=software::runtime::decode_sxm_command(command);
             for(auto stream:ins.src_streams) markPacked(stream.stream,end);
             for(auto stream:ins.dst_streams) markPacked(stream.stream,end);
@@ -946,294 +836,27 @@ void collect_mem_bundle(command::MemBundleOp op, QueueMap& queues)
     }
 }
 
-void collect_mxm(command::MxmOp op, QueueMap& queues)
-{
-    const bool is_load = op.getOpcode() == "iw";
-    const bool is_accumulator_read = op.getOpcode() == "accumulator_read";
-    const auto destination = op.getAccumulatorDestination() == "stream"
-        ? MxmAccumulatorDestination::Stream : MxmAccumulatorDestination::Sram;
-    const auto weightMode = op.getWeightInputMode().value_or("direct16");
-    const auto inputMode = mxm_weight_input_mode(weightMode);
-    const auto kind = is_load ? QueueKind::MxmLoad : QueueKind::MxmCompute;
-    const int64_t waveCount = op.getWaveCount().value_or(1);
-    const int64_t waveInterval = op.getWaveInterval().value_or(1);
-    const int64_t waveColumnStride =
-        op.getWaveWeightColumnStride().value_or(0);
-    const int64_t waveAccumulatorStride =
-        op.getWaveAccumulatorAddressStride().value_or(0);
-    const int64_t waveInductionStride = waveColumnStride != 0
-        ? waveColumnStride : waveAccumulatorStride;
-    const IcuInductionTarget waveInductionTarget = waveColumnStride != 0
-        ? IcuInductionTarget::MxmWeightColumn
-        : waveAccumulatorStride != 0
-        ? IcuInductionTarget::MxmAccumulatorAddress
-        : IcuInductionTarget::None;
-    const int64_t groupCount = op.getGroupCount().value_or(1);
-    const int64_t groupInterval = op.getGroupInterval().value_or(1);
-    int64_t innerCount = op.getRepeatCount();
-    int64_t innerInterval = op.getRepeatInterval();
-    int64_t innerStride = 0;
-    int64_t outerCount = 1;
-    int64_t outerInterval = 1;
-    int64_t outerStride = 0;
-    IcuInductionTarget inductionTarget = IcuInductionTarget::None;
-    if (groupCount > 1 && waveCount > 1) {
-        if (innerCount != 1)
-            throw std::runtime_error(
-                "Command IR MXM requires more than two iteration dimensions");
-        innerCount = waveCount;
-        innerInterval = waveInterval;
-        innerStride = waveInductionStride;
-        outerCount = groupCount;
-        outerInterval = groupInterval;
-        inductionTarget = waveInductionTarget;
-    } else if (groupCount > 1) {
-        outerCount = groupCount;
-        outerInterval = groupInterval;
-    } else if (waveCount > 1) {
-        outerCount = waveCount;
-        outerInterval = waveInterval;
-        outerStride = waveInductionStride;
-        inductionTarget = waveInductionTarget;
-    }
-    const int64_t weightColumn = op.getWeightColumn();
-        const auto instruction = is_load
-            ? op.getWeightLoadMode().value_or("block") == "vector"
-                ? MxmControlInstruction::IWColumn(
-                    op.getWeightBuffer(), weightColumn,
-                    op.getWeightInnerColumn().value_or(0), inputMode,
-                    op.getWeightStreamBase().value_or(0))
-                : MxmControlInstruction::IW(
-                    op.getWeightBuffer(), weightColumn, inputMode,
-                    op.getWeightStreamBase().value_or(0))
-            : is_accumulator_read
-            ? MxmControlInstruction::AccumulatorRead(
-                op.getAccumulatorAddress(), op.getOutputStreamBase(),
-                op.getAccumulatorClear(),
-                op.getAccumulatorOutputFormat().value_or("fp32") == "bf16"
-                    ? MxmAccumulatorOutputFormat::BFloat16
-                    : MxmAccumulatorOutputFormat::Float32,
-                destination)
-            : MxmControlInstruction::Compute(op.getWeightBuffer(),
-                op.getActivationStreamBase(), op.getOutputStreamBase(),
-                op.getAccumulatorAddress(), op.getAccumulatorRowStride(),
-                destination,
-                op.getDataFormat().value_or("fp16") == "bf16"
-                    ? MxmDataFormat::BFloat16
-                    : MxmDataFormat::Float16,
-                op.getAccumulatorClear(),
-                op.getAccumulatorOutputFormat().value_or("fp32") == "bf16"
-                    ? MxmAccumulatorOutputFormat::BFloat16
-                    : MxmAccumulatorOutputFormat::Float32);
-        queues[{kind, static_cast<int64_t>(op.getQueue())}]
-            .push_back(CommandSequence {
-                command_cycle(op), innerCount, innerInterval, innerStride,
-                mxm_instruction_command(
-                    isa::encode_mxm_instruction(instruction)),
-                -1, -1, -1,
-                outerCount, outerInterval, outerStride, inductionTarget,
-            });
-}
-
-void collect_mxm_dequant(
-    command::MxmDequantOp op, QueueMap& queues)
-{
-    const auto instruction = MxmDequantInstruction::Scale(
-        static_cast<float>(op.getScaleAttr().getValueAsDouble()));
-    queues[{QueueKind::MxmDequant,
-            static_cast<int64_t>(op.getQueue())}]
-            .push_back(CommandSequence {
-                command_cycle(op),
-                static_cast<int64_t>(op.getRepeatCount()),
-                static_cast<int64_t>(op.getRepeatInterval()),
-                0,
-                mxm_dequant_instruction_command(
-                    isa::encode_mxm_dequant_instruction(instruction)),
-                op.getScaleBinding()
-                    ? static_cast<int64_t>(*op.getScaleBinding()) : -1,
-                -1, -1,
-                static_cast<int64_t>(op.getWaveCount().value_or(1)),
-                static_cast<int64_t>(op.getWaveInterval().value_or(1)),
-            });
-}
-
-VxmLaneOperation parse_vxm_operation(llvm::StringRef value)
-{
-    if (value == "pass" || value == "bypass" || value == "cast")
-        return VxmAluOpcode::Bypass;
-    if (value == "add") return VxmAluOpcode::Add;
-    if (value == "subtract") return VxmAluOpcode::Subtract;
-    if (value == "multiply") return VxmAluOpcode::Multiply;
-    if (value == "fma" || value == "fms")
-        throw std::runtime_error(
-            "VXM ISA has no FMA/FMS; lower to multiply plus add/subtract");
-    if (value == "negate") return VxmAluOpcode::Negate;
-    if (value == "max") return VxmAluOpcode::Max;
-    if (value == "exp") return VxmSpecialAluOpcode::Exp;
-    if (value == "reciprocal" || value == "divide")
-        return VxmSpecialAluOpcode::Reciprocal;
-    if (value == "rsqrt") return VxmSpecialAluOpcode::Rsqrt;
-    if (value == "log") return VxmSpecialAluOpcode::Log;
-    throw std::runtime_error(
-        "Command IR VXM operation is not implemented by the current CModel");
-}
-
-VxmCastTarget parse_vxm_cast_target(llvm::StringRef value)
-{
-    if (value == "fp32") return VxmCastTarget::Float32;
-    if (value == "fp16") return VxmCastTarget::Float16;
-    if (value == "bf16") return VxmCastTarget::BFloat16;
-    if (value == "i8") return VxmCastTarget::Int8;
-    throw std::runtime_error("unsupported Command IR VXM cast target");
-}
-
-void collect_vxm(command::VxmOp op, QueueMap& queues)
-{
-    target::validateVxmChainControls(op);
-    if (op.getRepeatInterval() != 1)
-        throw std::runtime_error("VXM configurations support only contiguous FU repetition");
-    const int64_t queue = op.getQueue();
-    if (queue < 0 || queue >= InstructionControlUnit::kVxmQueues)
-        throw std::runtime_error(
-            "Command IR VXM queue exceeds the 8 compact control queues");
-    const int64_t output_stream = op.getOutputStreamAttr().getInt();
-    auto instruction = VxmLaneAluInstruction {};
-    instruction.operation = parse_vxm_operation(op.getOpcode());
-    const auto lhsSource =
-        op->getAttrOfType<mlir::StringAttr>("lhs_stream_source");
-    const auto rhsSource =
-        op->getAttrOfType<mlir::StringAttr>("rhs_stream_source");
-    instruction.lhs = target::lowerVxmChainOperand(op.getLhsKind(), op.getLhsIndex(),
-        static_cast<float>(op.getLhsImmediateAttr().getValueAsDouble()), queue, false,
-        lhsSource ? lhsSource.getValue() : llvm::StringRef{});
-    instruction.rhs = target::lowerVxmChainOperand(op.getRhsKind(), op.getRhsIndex(),
-        static_cast<float>(op.getRhsImmediateAttr().getValueAsDouble()), queue, true,
-        rhsSource ? rhsSource.getValue() : llvm::StringRef{});
-    instruction.output_type = parse_vxm_cast_target(op.getCastTarget());
-    instruction.precision = VxmAluPrecision::Float32;
-    instruction.repeat_count = static_cast<std::size_t>(op.getRepeatCount());
-    instruction.accumulator_reset = op.getAccumulatorReset().value_or(false);
-    instruction.accumulator_write = op.getAccumulatorWrite().value_or(false);
-    instruction.accumulator_emit = op.getAccumulatorEmit().value_or(true);
-    instruction.local_scalar_write = op.getLocalScalarWrite().value_or(false);
-    if (output_stream >= 0)
-        instruction.output_stream = static_cast<std::size_t>(output_stream);
-    const auto depth = static_cast<VxmChainDepth>(
-        op->getAttrOfType<mlir::IntegerAttr>("chain_depth")
-            ? op->getAttrOfType<mlir::IntegerAttr>("chain_depth").getInt()
-            : 8);
-    try {
-        queues[{QueueKind::Vxm, queue}].push_back(CommandSequence {
-            command_cycle(op),
-            1, 1, 0,
-            vxm_instruction_command(
-                isa::encode_vxm_instruction(queue, depth, instruction)),
-            op.getScaleBinding()
-                ? static_cast<int64_t>(*op.getScaleBinding()) : -1,
-        });
-    } catch (const std::exception& error) {
-        throw std::runtime_error(
-            "invalid Command IR VXM instruction at cycle "
-            + std::to_string(command_cycle(op)) + ", queue "
-            + std::to_string(queue) + ", chain_depth "
-            + std::to_string(static_cast<int64_t>(depth))
-            + ", output_stream " + std::to_string(output_stream)
-            + ": " + error.what());
-    }
-}
-
 void collect_sxm(command::SxmOp op, QueueMap& queues)
 {
     SxmInstruction instruction {};
-    instruction.opcode = op.getOpcode() == "transpose"
-        ? SxmOpcode::Transpose : SxmOpcode::Permute;
-    if (op.getOutputRow())
-        instruction.output_row = static_cast<std::size_t>(*op.getOutputRow());
-    if (op.getInputRow())
-        instruction.input_row = static_cast<std::size_t>(*op.getInputRow());
-    if (op.getOutputTile())
-        instruction.output_tile = static_cast<std::size_t>(*op.getOutputTile());
+    if (op.getOpcode() != "transpose" || op.getOutputRow() || op.getInputRow() || op.getOutputTile())
+        throw std::invalid_argument("SXM requires a complete tile without row or lane selection");
+    instruction.opcode = hw::config::kSxmUseFifo
+        ? SxmOpcode::FifoTranspose : SxmOpcode::LocalTransposeToStream;
     for (mlir::Attribute stream : op.getSourceStreams())
         instruction.src_streams.push_back(SxmStreamId {static_cast<std::size_t>(
             llvm::cast<mlir::IntegerAttr>(stream).getInt())});
     for (mlir::Attribute stream : op.getDestinationStreams())
         instruction.dst_streams.push_back(SxmStreamId {static_cast<std::size_t>(
             llvm::cast<mlir::IntegerAttr>(stream).getInt())});
-    if (instruction.opcode == SxmOpcode::Permute) {
-        for (std::size_t lane = 0; lane < instruction.permute_map.size(); ++lane) {
-            const auto value = llvm::cast<mlir::IntegerAttr>(op.getPermuteMap()[lane]).getInt();
-            instruction.permute_map[lane] = value < 0 ? SxmInstruction::kZeroFill
-                : static_cast<std::size_t>(value);
-        }
-    }
-    const auto kind = instruction.opcode == SxmOpcode::Transpose
+    const auto kind = instruction.is_transpose()
         ? QueueKind::SxmTranspose : QueueKind::SxmPermute;
     queues[{kind, static_cast<int64_t>(op.getHemisphere())}].push_back(CommandSequence {
         command_cycle(op),
         static_cast<int64_t>(op.getRepeatCount().value_or(1)),
         static_cast<int64_t>(op.getRepeatInterval().value_or(1)), 0,
-        sxm_instruction_command(instruction),
+        software::runtime::encode_sxm_command(instruction),
     });
-}
-
-bool is_native4_decode(command::MxmOp op)
-{
-    return (op.getOpcode() == "is_load_activation"
-            || op.getOpcode() == "is_stream_compute")
-        && (op.getIsMode().value_or("") == "is-block"
-            || op.getIsMode().value_or("") == "is-vector");
-}
-
-void collect_native4_decode(
-    command::MxmOp op, QueueMap& queues)
-{
-    const bool load = op.getOpcode() == "is_load_activation";
-    const auto format = op.getDataFormat().value_or("bf16") == "bf16"
-        ? MxmDataFormat::BFloat16 : MxmDataFormat::Float16;
-    const auto destination = op.getAccumulatorDestination() == "stream"
-        ? MxmAccumulatorDestination::Stream
-        : MxmAccumulatorDestination::Sram;
-    const auto mode = op.getIsMode().value_or("") == "is-vector"
-        ? MxmIsMode::Vector : MxmIsMode::Block;
-    const auto instruction = load
-        ? MxmControlInstruction::IsLoadActivation(
-            static_cast<std::size_t>(op.getWeightBuffer()),
-            static_cast<std::size_t>(op.getActivationStreamBase()), format,
-            mode)
-        : MxmControlInstruction::IsStreamCompute(
-            static_cast<std::size_t>(op.getWeightBuffer()),
-            static_cast<std::size_t>(op.getOutputStreamBase()), format,
-            static_cast<std::size_t>(op.getAccumulatorAddress()),
-            static_cast<std::size_t>(op.getWeightColumn()), destination,
-            op.getAccumulatorClear(), mode);
-    const std::size_t repeatCount =
-        static_cast<std::size_t>(op.getRepeatCount());
-    const std::size_t waveCount = static_cast<std::size_t>(
-        op.getWaveCount().value_or(1));
-    const std::size_t groupCount = static_cast<std::size_t>(
-        op.getGroupCount().value_or(1));
-    const std::size_t repeatInterval =
-        static_cast<std::size_t>(op.getRepeatInterval());
-    const std::size_t waveInterval = static_cast<std::size_t>(
-        op.getWaveInterval().value_or(1));
-    const std::size_t groupInterval = static_cast<std::size_t>(
-        op.getGroupInterval().value_or(1));
-    const int64_t repeatStride = op->getAttrOfType<mlir::IntegerAttr>(
-        "repeat_accumulator_address_stride")
-        ? op->getAttrOfType<mlir::IntegerAttr>(
-              "repeat_accumulator_address_stride").getInt()
-        : 0;
-    const int64_t waveStride =
-        op.getWaveAccumulatorAddressStride().value_or(0);
-    const auto induction = repeatStride != 0 || waveStride != 0
-        ? IcuInductionTarget::MxmAccumulatorAddress
-        : IcuInductionTarget::None;
-    const auto kind = load ? QueueKind::MxmLoad : QueueKind::MxmCompute;
-    queues[{kind,static_cast<int64_t>(op.getQueue())}].push_back(CommandSequence{
-        command_cycle(op),static_cast<int64_t>(repeatCount),static_cast<int64_t>(repeatInterval),repeatStride,
-        mxm_instruction_command(isa::encode_mxm_instruction(instruction)),-1,-1,-1,
-        static_cast<int64_t>(waveCount),static_cast<int64_t>(waveInterval),waveStride,induction,
-        static_cast<int64_t>(groupCount),static_cast<int64_t>(groupInterval),0});
 }
 
 QueueProgram encode_queue(const QueueKey& key, std::vector<CommandSequence> sequences,
@@ -1244,36 +867,6 @@ QueueProgram encode_queue(const QueueKey& key, std::vector<CommandSequence> sequ
     // VXM is a sequential configuration stream in every binary mode.
     // Contiguous FU repetition is encoded inside the 96-bit configuration;
     // neither multi-dimensional launch domains nor ICU Repeat are emitted.
-    if (key.first == QueueKind::Vxm) {
-        std::stable_sort(sequences.begin(), sequences.end(),
-            [](const auto& a, const auto& b) { return a.cycle < b.cycle; });
-        QueueProgram queue{key.first, static_cast<std::size_t>(key.second), {}};
-        std::vector<MacroCommandSequence> frontend;
-        std::size_t cursor = 0;
-        for (const auto& sequence : sequences) {
-            if (sequence.repeat_count != 1 || sequence.outer_count != 1 || sequence.depth_count != 1)
-                throw std::runtime_error("VXM requires sequential configurations, not ICU launch loops");
-            const auto start = static_cast<std::size_t>(sequence.cycle);
-            const auto& words = sequence.instruction.words;
-            const auto decoded = isa::decode_vxm_instruction(key.second,
-                {std::uint64_t(words[0]) | (std::uint64_t(words[1]) << 32), words[2]});
-            if (start < cursor)
-                throw std::runtime_error("overlapping VXM configurations in a sequential queue");
-            if (start > cursor)
-                queue.commands.push_back(control_command(isa::encode_icu_nop(start - cursor)));
-            const auto index = queue.commands.size();
-            queue.commands.push_back(sequence.instruction);
-            frontend.push_back({start, start, {sequence.instruction}, -1, BindingAccess::Input});
-            if (sequence.scale_binding >= 0)
-                scaleRelocations.push_back({static_cast<std::uint32_t>(sequence.scale_binding), 0,
-                    key.first, static_cast<std::uint16_t>(key.second), static_cast<std::uint32_t>(index),
-                    VxmImmediateOperand::Rhs});
-            cursor = start + 1;
-            max_cycle = std::max(max_cycle, start + decoded.instruction.repeat_count - 1);
-        }
-        validate_sequential_frontend(key, frontend);
-        return queue;
-    }
     struct PendingMacro { QueueCommand command;const CommandSequence* source; };
     std::vector<PendingMacro> pending;
     for(const auto& sequence:sequences) {
@@ -1690,16 +1283,12 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     module.walk([&](command::MemBundleOp op) {
         collect_mem_bundle(op, queues);
     });
-    module.walk([&](command::MxmOp op) {
-        if (is_native4_decode(op))
-            collect_native4_decode(op, queues);
-        else
-            collect_mxm(op, queues);
-    });
-    module.walk([&](command::MxmDequantOp op) {
-        collect_mxm_dequant(op, queues);
-    });
-    module.walk([&](command::VxmOp op) { collect_vxm(op, queues); });
+    const auto require_native = [](auto) {
+        throw std::invalid_argument("distributed compute queues were retired, expected NMX2 or NVX1 programs");
+    };
+    module.walk([&](command::MxmOp op) { require_native(op); });
+    module.walk([&](command::MxmDequantOp op) { require_native(op); });
+    module.walk([&](command::VxmOp op) { require_native(op); });
     module.walk([&](command::SxmOp op) { collect_sxm(op, queues); });
 
     module.walk([&](command::MacroOp op) {
@@ -1950,9 +1539,9 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
 
 #undef COPY_ICU_MEMORY
     if (compressionMode == IcuCompressionMode::RawMacro
-        && (hardware.icu_mem_instruction_bits != 96 || hardware.icu_mxm_instruction_bits != 128
+        && (hardware.icu_mem_instruction_bits != 96 || hardware.icu_mxm_instruction_bits != hw::kIcuMxmInstructionBits
             || !ftlpu::software::runtime::supports_raw_macro_layout(hardware.icu_macro_encoding_version)))
-        throw std::runtime_error("raw-macro requires the 96-bit MEM / 128-bit MXM target");
+        throw std::runtime_error("raw-macro requires the 96-bit MEM / NMX2 target");
 
     if(progress)llvm::errs()<<"encode: planning memory floors\n";
     program.memory_floors = static_memory_floors(module,

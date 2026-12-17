@@ -3,9 +3,7 @@
 #include "ftlpu/compiler/Native/moe_tile_program.hpp"
 #include "ftlpu/software/runtime/routing_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "moe_native_weights.hpp"
-#endif
 #include "moe_cycle_trace.hpp"
 #include <algorithm>
 #include <array>
@@ -142,7 +140,6 @@ struct Fixture {
         put(chip, input, t, c, bits);
         put(chip, router_input, t, c, bits);
       }
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     rt::stage_native_router(system, [&](unsigned n, unsigned k) {
       return Bf16::from_float(router[k * H + n]).bits();
     });
@@ -151,36 +148,6 @@ struct Fixture {
           [&](unsigned projection, unsigned n, unsigned k) {
             return Bf16::from_float(weights[index / rt::kMoeTileSegments][projection][k * H + n]).bits();
           });
-#else
-    for (unsigned r = 0; r < H; ++r)
-      for (unsigned c = 0; c < H; ++c) {
-        const auto bits = Bf16::from_float(router[r * H + c]).bits();
-        for (unsigned p = 0; p < 2; ++p) {
-          const auto s = (c % 8) * 2 + p;
-          chip.mem_array(Hemisphere::West)
-              .set_sram_byte(s, s >= 4 && s < 8 ? 0 : 1, 128 + c / 8, r,
-                             static_cast<std::uint8_t>(bits >> (8 * p)));
-        }
-      }
-    for (unsigned index = 0; index < segments.size(); ++index) {
-      const auto &segment = segments[index];
-      const unsigned expert = index / 20, slice = index % 20;
-      for (unsigned row = 0; row < segment.vector_count; ++row) {
-        C2cVector vector{};
-        if (slice < 16)
-          for (unsigned r = 0; r < H; ++r) {
-            const auto projection = row / 4, column = (row % 4) * 8 + slice / 2;
-            const auto bits =
-                Bf16::from_float(weights[expert][projection][r * H + column])
-                    .bits();
-            vector.payload[r / hw::kLanesPerTile][r % hw::kLanesPerTile] =
-                static_cast<std::uint8_t>(bits >> (8 * (slice % 2)));
-          }
-        system.ddr4().initialize_vector(
-            segment.ddr_address + row * hw::kPhysicalVectorBytes, vector);
-      }
-    }
-#endif
   }
 };
 std::array<float, H> dot(const std::array<float, H> &x, const Matrix &w,
@@ -194,26 +161,6 @@ std::array<float, H> dot(const std::array<float, H> &x, const Matrix &w,
   }
   return y;
 }
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-VxmSpecialAlu reference_lut() {
-  VxmSpecialAlu alu;
-  constexpr float ln2 = 0.6931471805599453f;
-  const auto make = [&](auto opcode, float begin, float step, auto fn) {
-    std::vector<VxmLutEntry> entries;
-    for (unsigned i = 0; i < 256; ++i) {
-      const float x = begin + i * step;
-      const float y = fn(x);
-      entries.push_back(VxmLutEntry::from_float((fn(x + step) - y) / step, y));
-    }
-    alu.configure_lut(opcode, {begin, step}, std::move(entries));
-  };
-  make(VxmSpecialAluOpcode::Exp, -ln2 / 2, ln2 / 256,
-       [](float x) { return std::exp(x); });
-  make(VxmSpecialAluOpcode::Reciprocal, 1, 1.f / 256,
-       [](float x) { return 1.f / x; });
-  return alu;
-}
-#endif
 struct Reference {
   std::array<float, T * H> quantized{}, mathematical{};
   std::array<std::array<unsigned, K>, T> experts{};
@@ -222,7 +169,6 @@ struct Reference {
 };
 Reference reference(const Fixture &f, const TspSliceSystem &chip) {
   Reference result;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   // Evaluate the scalar reference against the configured 64-entry banks.
   // Keep the mathematical comparison below independent of the device LUT.
   const auto &lut = chip.vxm_unit().native_tile(0).lane_luts(0);
@@ -236,14 +182,6 @@ Reference reference(const Fixture &f, const TspSliceSystem &chip) {
     check(!fault, "native sigmoid LUT fault");
     return std::bit_cast<float>(bits);
   };
-#else
-  (void)chip;
-  auto lut = reference_lut();
-  const auto sigmoid_of = [&](float gate) {
-    return lut.execute(VxmSpecialAluOpcode::Reciprocal,
-                       1.f + lut.execute(VxmSpecialAluOpcode::Exp, -gate));
-  };
-#endif
   for (unsigned t = 0; t < T; ++t) {
     std::array<float, H> x;
     std::copy_n(f.x.begin() + t * H, H, x.begin());
@@ -305,16 +243,8 @@ void observed_trace(rt::CModelRuntime &runtime, TspSliceSystem &chip,
                    " bank=" + std::to_string(trace.bank) +
                    " tile=" + std::to_string(trace.tile) + " source=runtime");
     }
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   if (!chip.vxm_unit().idle())
     record("VXM.Native", "native VXM active; source=runtime");
-#else
-  const auto &lane = chip.vxm_unit().superlane(0).lane(0);
-  for (unsigned stage = 0; stage < 8; ++stage)
-    if (lane.last_trace()[stage].state == VxmLaneAluTraceState::Executed)
-      record("VXM.Datapath.C" + std::to_string(stage),
-             "actual lane=0 tile=0 source=runtime");
-#endif
 }
 } // namespace
 int main(int argc, char **argv) try {

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "ftlpu/vxm/compact_instruction.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
+#include <optional>
 
 #include <cstddef>
 #include <stdexcept>
@@ -14,9 +15,28 @@ namespace ftlpu::compiler {
 // A word contains 32 value channels across the slice's four 8-lane tiles.
 // Mirrored datapaths process two consecutive value words concurrently.
 // L is supplied as replicated coefficient words, never dynamic immediates.
+// Logical stages stay in the compiler until the resident frame is built.
+enum class SolveSource { Immediate, StreamBFloat16, Previous, Accumulator };
+struct SolveOperand {
+    SolveSource kind = SolveSource::Immediate;
+    float immediate = 0;
+    static SolveOperand Imm(float f) { return {SolveSource::Immediate, f}; }
+    static SolveOperand Previous() { return {SolveSource::Previous}; }
+    static SolveOperand Acc() { return {SolveSource::Accumulator}; }
+    static SolveOperand StreamBFloat16() { return {SolveSource::StreamBFloat16}; }
+};
+struct SolveStage {
+    rtl::VxmOperation operation;
+    SolveOperand lhs, rhs{};
+    std::size_t repeat_count = 1;
+    bool accumulator_write = false, accumulator_reset = false, accumulator_emit = false;
+    std::optional<unsigned> output_stream;
+    rtl::Format output_type = rtl::Format::Fp32;
+};
+
 struct Vector32SolvePacket {
     std::size_t queue;
-    VxmCompactInstruction instruction;
+    SolveStage instruction;
 };
 
 struct Vector32SolveRow {
@@ -38,26 +58,23 @@ struct Vector32SolveRow {
 
     std::vector<Vector32SolvePacket> packets() const {
         std::vector<Vector32SolvePacket> result;
-        auto emit = [&](std::size_t queue, const VxmLaneAluInstruction& i) {
-            result.push_back({queue, VxmCompactInstructionCodec::encode(
-                queue, VxmChainDepth::Two, i)});
+        auto emit = [&](std::size_t queue, const SolveStage& i) {
+            result.push_back({queue, i});
         };
-        VxmLaneAluInstruction multiply{VxmAluOpcode::Multiply,
-            VxmLaneOperand::StreamBFloat16(), VxmLaneOperand::StreamBFloat16()};
-        multiply.precision = VxmAluPrecision::Float32;
+        SolveStage multiply{rtl::VxmOperation::Multiply,
+            SolveOperand::StreamBFloat16(), SolveOperand::StreamBFloat16()};
         multiply.repeat_count = terms();
         emit(0, multiply);
         auto accumulate = [&](std::size_t count, bool reset, bool last) {
-            VxmLaneAluInstruction add{VxmAluOpcode::Add,
-                VxmLaneOperand::Previous(), VxmLaneOperand::Acc()};
-            add.precision = VxmAluPrecision::Float32;
+            SolveStage add{rtl::VxmOperation::Add,
+                SolveOperand::Previous(), SolveOperand::Acc()};
             add.accumulator_write = true;
             add.accumulator_reset = reset;
             add.accumulator_emit = last;
             add.repeat_count = count;
             if (last) {
                 add.output_stream = 0;
-                add.output_type = VxmCastTarget::BFloat16;
+                add.output_type = rtl::Format::Bf16;
             }
             emit(1, add);
         };

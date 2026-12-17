@@ -300,20 +300,6 @@ std::vector<BinaryProgram> split_resident_program_at_drains(const BinaryProgram&
                 cursor+=is_icu_control_raw_word_command(command)?decode_icu_control_raw_word(command).count:isa::decode_icu_nop_cycles(command.command);
                 ++pc;continue;
             }
-            if(queue.kind==QueueKind::Vxm && command.command==0
-                && command.word_count==3 && command.extension_words.empty()) {
-                const auto config=isa::decode_vxm_instruction(queue.index,{
-                    std::uint64_t(command.words[0])|(std::uint64_t(command.words[1])<<32),command.words[2]});
-                const auto part=std::upper_bound(ends.begin(),ends.end(),cursor)-ends.begin();
-                if(part>=ends.size() || config.instruction.repeat_count>ends[part]-cursor)
-                    throw std::invalid_argument("VXM FU run crosses compiler-declared iMEM drain");
-                const auto begin=part?ends[part-1]:0;
-                if(cursor<begin+local[part])throw std::invalid_argument("overlapping sequential VXM configurations");
-                const auto wait=cursor-begin-local[part];
-                if(wait)parts[part].commands.push_back({isa::encode_icu_nop(wait)});
-                parts[part].commands.push_back(command);
-                local[part]=cursor+1-begin;++cursor;++pc;continue;
-            }
             if(!is_macro_schedule_command(command))
                 throw std::invalid_argument("resident iMEM segmentation requires Macro or VXM CONFIG");
             const auto macro=decode_macro_schedule_command(command);

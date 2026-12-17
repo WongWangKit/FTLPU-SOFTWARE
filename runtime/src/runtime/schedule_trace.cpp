@@ -43,10 +43,8 @@ const char* mem_opcode_name(MemOpcode opcode)
     case MemOpcode::Write: return "Write";
     case MemOpcode::Gather: return "Gather";
     case MemOpcode::Scatter: return "Scatter";
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     case MemOpcode::DiagonalRead: return "DiagonalRead";
     case MemOpcode::DiagonalWrite: return "DiagonalWrite";
-#endif
     }
     return "Unknown";
 }
@@ -70,9 +68,7 @@ MemInstruction decode_mem_instruction_for_target(
     const auto address = static_cast<std::size_t>((word >> 15) & address_mask);
     const bool preserve_stream = ((word >> 31) & 0x1) != 0;
     auto used_mask = 0x80007fffull | (address_mask << 15);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     used_mask |= 1ull << 30;
-#endif
     if ((word & ~used_mask) != 0)
         throw std::logic_error(
             "encoded MEM instruction exceeds target SRAM address width");
@@ -87,10 +83,8 @@ MemInstruction decode_mem_instruction_for_target(
             : MemInstruction::Write(address, stream);
     case MemOpcode::Gather: return MemInstruction::Gather(stream, map_stream);
     case MemOpcode::Scatter: return MemInstruction::Scatter(stream, map_stream);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     case MemOpcode::DiagonalRead: return MemInstruction::DiagonalRead(address, StreamId::from_packed(stream));
     case MemOpcode::DiagonalWrite: return MemInstruction::DiagonalWrite(address, StreamId::from_packed(stream));
-#endif
     }
     throw std::logic_error("unknown encoded MEM opcode");
 }
@@ -119,9 +113,7 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
             | (static_cast<isa::EncodedMemInstruction>(command.words[1]) << 32);
         auto instruction = decode_mem_instruction_for_target(
             encoded, sram_depth_rows);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         instruction.delay3 = ((encoded >> 30) & 1u) != 0;
-#endif
         const auto address =
             static_cast<std::int64_t>(instruction.address) + address_delta;
         if (address < 0)
@@ -133,9 +125,7 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
                << ((instruction.opcode == MemOpcode::Read || instruction.opcode == MemOpcode::Gather ||
                     instruction.opcode == MemOpcode::DiagonalRead) ? "read" : "write")
                << " addr=" << address << " stream=" << stream_name(instruction.stream);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         if (instruction.delay3) detail << " delay3=1";
-#endif
         const char* opcodeName = instruction.preserve_stream
             ? "WriteTap"
             : mem_opcode_name(instruction.opcode);
@@ -143,109 +133,9 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
                 + opcodeName, detail.str()};
     }
     case QueueKind::MxmLoad:
-    case QueueKind::MxmCompute: {
-        const auto encoded =
-            static_cast<isa::EncodedMxmInstruction>(command.words[0])
-            | (static_cast<isa::EncodedMxmInstruction>(command.words[1])
-                << 32);
-        auto instruction = isa::decode_mxm_instruction(encoded);
-        auto target = induction_target;
-        // Repeat predates explicit induction targets. Preserve its
-        // opcode-selected MXM stride semantics while honoring the typed target
-        // carried by Macro schedule commands.
-        if (target == IcuInductionTarget::None && address_delta != 0) {
-            target = instruction.opcode == MxmControlOpcode::IW
-                ? IcuInductionTarget::MxmWeightColumn
-                : IcuInductionTarget::MxmAccumulatorAddress;
-        }
-        if (target == IcuInductionTarget::MxmWeightColumn) {
-            if (instruction.opcode != MxmControlOpcode::IW)
-                throw std::logic_error(
-                    "runtime trace MXM column induction requires IW");
-            const auto column =
-                static_cast<std::int64_t>(instruction.weight_column)
-                + address_delta;
-            if (column < 0
-                || column >= static_cast<std::int64_t>(hw::kMxmColumns))
-                throw std::logic_error(
-                    "runtime trace MXM column induction is out of range");
-            instruction.weight_column = static_cast<std::size_t>(column);
-        } else if (target == IcuInductionTarget::MxmAccumulatorAddress) {
-            if (instruction.opcode != MxmControlOpcode::Compute
-                && instruction.opcode != MxmControlOpcode::AccumulatorRead)
-                throw std::logic_error(
-                    "runtime trace MXM accumulator induction requires compute or accumulator-read");
-            const auto address =
-                static_cast<std::int64_t>(instruction.accumulator_address)
-                + address_delta;
-            if (address < 0)
-                throw std::logic_error(
-                    "runtime trace MXM accumulator induction underflows the address");
-            instruction.accumulator_address =
-                static_cast<std::size_t>(address);
-        } else if (target != IcuInductionTarget::None) {
-            throw std::logic_error(
-                "runtime trace has a non-MXM induction target on an MXM queue");
-        }
-        const auto per_hemisphere = mxms_per_hemisphere;
-        const auto side = queue.index < per_hemisphere ? "E" : "W";
-        std::ostringstream detail;
-        if (instruction.opcode == MxmControlOpcode::IW) {
-            detail << "IW buffer=" << instruction.weight_buffer
-                   << " column=" << instruction.weight_column;
-        } else if (instruction.opcode == MxmControlOpcode::Compute) {
-            detail << "Compute buffer=" << instruction.weight_buffer
-                   << " act=" << stream_name(instruction.activation_stream_base)
-                   << " out=" << stream_name(instruction.stream_base)
-                   << " acc=" << instruction.accumulator_address
-                   << " stride=" << instruction.accumulator_row_stride
-                   << " format="
-                   << mxm_data_format_name(instruction.data_format)
-                   << (instruction.accumulator_destination
-                               == MxmAccumulatorDestination::Stream
-                           ? " dst=stream"
-                           : " dst=sram");
-            if (instruction.accumulator_destination
-                == MxmAccumulatorDestination::Stream)
-                detail << " acc_output="
-                       << (instruction.accumulator_output_format
-                                   == MxmAccumulatorOutputFormat::BFloat16
-                               ? "bf16"
-                               : "fp32");
-        } else {
-            detail << "AccumulatorRead acc=" << instruction.accumulator_address
-                   << " out=" << stream_name(instruction.stream_base)
-                   << (instruction.accumulator_clear ? " clear" : " keep");
-        }
-        return {std::string("MXM.") + side + std::to_string(queue.index % per_hemisphere)
-                + (queue.kind == QueueKind::MxmLoad ? ".Load" : ".Compute"), detail.str()};
-    }
-    case QueueKind::MxmDequant: {
-        if (induction_target != IcuInductionTarget::None
-            || address_delta != 0)
-            throw std::logic_error(
-                "runtime trace cannot induct an MXM dequant instruction");
-        const auto instruction =
-            isa::decode_mxm_dequant_instruction(
-                static_cast<isa::EncodedMxmDequantInstruction>(
-                    command.words[0]));
-        const auto perHemisphere = mxms_per_hemisphere;
-        const auto side =
-            queue.index < perHemisphere ? "E" : "W";
-        std::ostringstream detail;
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-        if (instruction.loads_scale())
-            detail << "load_scale stream=" << instruction.scale_bf16-MxmDequantInstruction::kLoadScaleBase;
-        else if (instruction.scale_bf16 == MxmDequantInstruction::kUseScale)
-            detail << "scale_source=register";
-        else
-#endif
-            detail << "scale=" << instruction.scale();
-        return {std::string("MXM.") + side
-                + std::to_string(queue.index % perHemisphere)
-                + ".Dequant",
-            detail.str()};
-    }
+    case QueueKind::MxmCompute:
+    case QueueKind::MxmDequant:
+        throw std::invalid_argument("expected NMX2 program storage");
     case QueueKind::Vxm: {
         if (induction_target != IcuInductionTarget::None
             || address_delta != 0)
@@ -258,17 +148,7 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
                    << " k=" << instruction.k << " mask=" << instruction.has_mask;
             return {"VXM.TOPK", detail.str()};
         }
-        const auto decoded = isa::decode_vxm_instruction(queue.index,
-            isa::EncodedVxmInstruction {
-                static_cast<std::uint64_t>(command.words[0])
-                    | (static_cast<std::uint64_t>(command.words[1]) << 32),
-                command.words[2]});
-        const auto& instruction = decoded.instruction;
-        std::ostringstream detail;
-        detail << VxmLane::operation_name(instruction.operation)
-               << " repeat=" << instruction.repeat_count
-               << " chain_depth=" << static_cast<std::size_t>(decoded.chain_depth);
-        return {"VXM.C" + std::to_string(queue.index), detail.str()};
+        throw std::invalid_argument("expected NVX1 program storage");
     }
     case QueueKind::SxmTranspose:
         if (induction_target != IcuInductionTarget::None
@@ -316,13 +196,7 @@ std::string mxm_resource(const QueueProgram& queue,
 std::size_t event_duration(
     const QueueProgram& queue, const QueueCommand& command)
 {
-    if (queue.kind != QueueKind::Vxm) return 1;
-    const auto decoded = isa::decode_vxm_instruction(queue.index,
-        isa::EncodedVxmInstruction {
-            static_cast<std::uint64_t>(command.words[0])
-                | (static_cast<std::uint64_t>(command.words[1]) << 32),
-            command.words[2]});
-    return decoded.instruction.repeat_count;
+    return 1; // Native compute runs are recorded separately from ICU issues.
 }
 
 IcuInductionTarget resolve_induction_target(const QueueProgram& queue,
@@ -335,16 +209,6 @@ IcuInductionTarget resolve_induction_target(const QueueProgram& queue,
         return IcuInductionTarget::None;
     if (queue.kind == QueueKind::Mem)
         return IcuInductionTarget::MemAddress;
-    if (queue.kind == QueueKind::MxmLoad
-        || queue.kind == QueueKind::MxmCompute) {
-        const auto encoded =
-            static_cast<isa::EncodedMxmInstruction>(command.words[0])
-            | (static_cast<isa::EncodedMxmInstruction>(command.words[1]) << 32);
-        const auto instruction = isa::decode_mxm_instruction(encoded);
-        return instruction.opcode == MxmControlOpcode::IW
-            ? IcuInductionTarget::MxmWeightColumn
-            : IcuInductionTarget::MxmAccumulatorAddress;
-    }
     return IcuInductionTarget::None;
 }
 
@@ -353,9 +217,6 @@ std::string_view induction_name(IcuInductionTarget target)
     switch (target) {
     case IcuInductionTarget::None: return "none";
     case IcuInductionTarget::MemAddress: return "mem_address";
-    case IcuInductionTarget::MxmWeightColumn: return "mxm_weight_column";
-    case IcuInductionTarget::MxmAccumulatorAddress:
-        return "mxm_accumulator_address";
     }
     throw std::logic_error("unknown ICU induction target in schedule trace");
 }

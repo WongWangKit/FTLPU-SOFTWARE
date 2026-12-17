@@ -1,6 +1,5 @@
 #include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
-#include "ftlpu/compiler/Target/legacy_mxm_encoding.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
@@ -152,27 +151,6 @@ void create_binding(mlir::OpBuilder& builder, mlir::Location location,
     builder.create(state);
 }
 
-VxmLaneOperation parse_schedule_vxm_operation(llvm::StringRef value)
-{
-    if (value == "pass" || value == "bypass" || value == "cast")
-        return VxmAluOpcode::Bypass;
-    if (value == "add") return VxmAluOpcode::Add;
-    if (value == "subtract") return VxmAluOpcode::Subtract;
-    if (value == "multiply") return VxmAluOpcode::Multiply;
-    if (value == "fma" || value == "fms")
-        throw std::runtime_error(
-            "VXM ISA has no FMA/FMS; lower to multiply plus add/subtract");
-    if (value == "negate") return VxmAluOpcode::Negate;
-    if (value == "max") return VxmAluOpcode::Max;
-    if (value == "exp") return VxmSpecialAluOpcode::Exp;
-    if (value == "reciprocal" || value == "divide")
-        return VxmSpecialAluOpcode::Reciprocal;
-    if (value == "rsqrt") return VxmSpecialAluOpcode::Rsqrt;
-    if (value == "log") return VxmSpecialAluOpcode::Log;
-    throw std::runtime_error(
-        "Schedule IR VXM operation is not implemented by the current CModel");
-}
-
 std::size_t as_size(int64_t value, llvm::StringRef field)
 {
     if (value < 0)
@@ -267,15 +245,6 @@ void require_materialized(mlir::LogicalResult result,
             " lowering: " + llvm::StringRef(error)).str());
 }
 
-VxmCastTarget parse_schedule_vxm_cast_target(llvm::StringRef value)
-{
-    if (value == "fp32") return VxmCastTarget::Float32;
-    if (value == "fp16") return VxmCastTarget::Float16;
-    if (value == "bf16") return VxmCastTarget::BFloat16;
-    if (value == "i8") return VxmCastTarget::Int8;
-    throw std::runtime_error("unsupported Schedule IR VXM cast target");
-}
-
 void create_vxm_command(mlir::OpBuilder& builder, schedule::VxmOp op)
 {
     target::validateVxmChainControls(op);
@@ -306,23 +275,10 @@ mlir::LogicalResult create_sxm_command(mlir::OpBuilder& builder,
     schedule::SxmOp op)
 {
     SxmInstruction instruction {};
-    if (op.getPermuteMap().size() != instruction.permute_map.size()) {
-        op.emitError("SXM permute map has ") << op.getPermuteMap().size()
-            << " lanes, but this CModel/compiler binary was built for "
-            << instruction.permute_map.size() << " lanes";
-        return mlir::failure();
-    }
-    instruction.opcode = op.getOpcode() == "transpose"
-        ? SxmOpcode::Transpose : SxmOpcode::Permute;
-    if (op.getOutputRow())
-        instruction.output_row =
-            static_cast<std::size_t>(*op.getOutputRow());
-    if (op.getInputRow())
-        instruction.input_row =
-            static_cast<std::size_t>(*op.getInputRow());
-    if (op.getOutputTile())
-        instruction.output_tile =
-            static_cast<std::size_t>(*op.getOutputTile());
+    if (op.getOpcode() != "transpose" || op.getOutputRow() || op.getInputRow() || op.getOutputTile())
+        throw std::invalid_argument("SXM requires a complete tile without row or lane selection");
+    instruction.opcode = hw::config::kSxmUseFifo
+        ? SxmOpcode::FifoTranspose : SxmOpcode::LocalTransposeToStream;
     for (mlir::Attribute stream : op.getSourceStreams())
         instruction.src_streams.push_back(SxmStreamId {
             static_cast<std::size_t>(
@@ -331,16 +287,7 @@ mlir::LogicalResult create_sxm_command(mlir::OpBuilder& builder,
         instruction.dst_streams.push_back(SxmStreamId {
             static_cast<std::size_t>(
                 llvm::cast<mlir::IntegerAttr>(stream).getInt())});
-    if (instruction.opcode == SxmOpcode::Permute) {
-        for (std::size_t lane = 0;
-             lane < instruction.permute_map.size(); ++lane) {
-            const auto value = llvm::cast<mlir::IntegerAttr>(
-                op.getPermuteMap()[lane]).getInt();
-            instruction.permute_map[lane] = value < 0
-                ? SxmInstruction::kZeroFill
-                : static_cast<std::size_t>(value);
-        }
-    }
+    instruction.validate_stream_operation();
     const auto run = SxmLaunchDomain::Launch(
         static_cast<std::size_t>(op.getCycle()),
         {static_cast<std::size_t>(op.getRepeatCount().value_or(1)),
@@ -565,28 +512,7 @@ void create_mxm_issue_command(mlir::OpBuilder& builder, schedule::MxmIssueOp op)
 void create_mxm_dequant_command(
     mlir::OpBuilder& builder, schedule::MxmDequantOp op)
 {
-    auto fu = MxmDequantInstruction::Scale(static_cast<float>(op.getScaleAttr().getValueAsDouble()));
-#if __has_include("ftlpu/core/port_config.hpp")
-    if (op->hasAttr("scale_load_stream") || op->hasAttr("use_scale_register"))
-        throw std::invalid_argument("MXM scale register operations require native parameter lowering");
-#else
-    if(auto source=op->getAttrOfType<mlir::IntegerAttr>("scale_load_stream"))
-        fu=legacy_scale_command(true, as_size(source.getInt(),"MXM scale stream"));
-    else if(op->hasAttr("use_scale_register"))
-        fu=MxmDequantInstruction::UseScale();
-#endif
-    auto instruction = MxmDequantDomain::Dequant(
-        loop_3d(op.getCycle(), op.getRepeatCount(), op.getRepeatInterval(),
-            op.getWaveCount().value_or(1),
-            op.getWaveInterval().value_or(1),
-            op.getGroupCount().value_or(1),
-            op.getGroupInterval().value_or(1)),
-        fu);
-    std::string error;
-    require_materialized(command::materializeMxmDequantMacroCommand(builder,
-        op.getLoc(), as_size(op.getUnitId(), "MXM dequant queue"),
-        instruction, op.getScaleBinding().value_or(-1), &error),
-        "MXM dequant", error);
+    throw std::invalid_argument("MXM dequantization requires NMX2 parameter lowering");
 }
 
 void lower_native_matmul_tiles(mlir::OpBuilder& builder, mlir::Location loc,

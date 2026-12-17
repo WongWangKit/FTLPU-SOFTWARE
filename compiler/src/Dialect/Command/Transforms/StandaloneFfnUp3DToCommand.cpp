@@ -298,7 +298,7 @@ mlir::LogicalResult buildLoweringInput(stream::MatmulTaskOp op,
     std::vector<std::int64_t> regionSlices;
     for (const auto& region : regions)
         for (std::size_t lane = 0;
-             lane < hw::kMxmInt8WeightStreamsPerCycle; ++lane)
+             lane < hw::kLanesPerTile; ++lane)
             regionSlices.push_back(region.first_slice
                 + static_cast<std::int64_t>(lane));
     std::ranges::sort(regionSlices);

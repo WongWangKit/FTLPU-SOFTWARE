@@ -4,7 +4,7 @@
 
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/icu/location.hpp"
-#include "ftlpu/mem/slice.hpp"
+#include "ftlpu/mem/port.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
 
 #include <algorithm>
@@ -383,11 +383,9 @@ IcuLocation linked_queue_location(QueueKind kind, std::size_t queueIndex,
             local % hw::kMemBanksPerSlice);
     }
     case QueueKind::MxmLoad:
-        return IcuLocation::MxmLoad(physicalMxm());
     case QueueKind::MxmCompute:
-        return IcuLocation::MxmCompute(physicalMxm());
     case QueueKind::MxmDequant:
-        return IcuLocation::MxmDequant(physicalMxm());
+        throw std::invalid_argument("MXM has no distributed ICU location");
     case QueueKind::Vxm:
         return IcuLocation::Vxm(queueIndex);
     case QueueKind::SxmTranspose:

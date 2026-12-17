@@ -5,9 +5,7 @@
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/system/stream_topology_builder.hpp"
 #include "ftlpu/vxm/route_topk.hpp"
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/software/runtime/native_score_transpose.hpp"
-#endif
 
 #include <map>
 
@@ -47,7 +45,6 @@ public:
     const auto batches = (select.tokens + VxmRouteTopK::lanes - 1) / VxmRouteTopK::lanes;
     std::map<std::size_t, std::vector<QueueCommand>> mem;
     std::map<std::pair<QueueKind, std::size_t>, QueueProgram> sxm_queues;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     IcuProgram native_sxm;
     const auto emit_sxm = [&](Hemisphere side, std::size_t issue, SxmInstruction op) {
       if (op.opcode == SxmOpcode::LocalTransposeToStream)
@@ -55,19 +52,6 @@ public:
       else
         native_sxm.emit_sxm_permute(issue, side, std::move(op));
     };
-#else
-    const auto emit_sxm = [&](QueueKind kind, Hemisphere side, std::size_t issue,
-                              const SxmInstruction& instruction) {
-      const auto index = static_cast<std::size_t>(side);
-      auto& q = sxm_queues[{kind, index}];
-      q.kind = kind;
-      q.index = index;
-      q.requires_raw_macro = true;
-      IcuMacroSchedule schedule;
-      schedule.start_cycle = issue;
-      q.commands.push_back(encode_macro_schedule_command(encode_sxm_command(instruction), schedule));
-    };
-#endif
     auto cycle = start_cycle + hw::kSystemStreamRegisterColumns + 4;
     const auto emit_mem = [&](const RoutingPlane& p, std::size_t issue,
                               MemInstruction instruction, std::size_t count=1,
@@ -82,13 +66,6 @@ public:
       op.induction_target = IcuInductionTarget::MemAddress;
       mem[index].push_back(mem_macro(instruction, op));
     };
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-    SxmInstruction::StreamList transpose_streams, write_streams;
-    for (std::size_t i = 0; i < 2 * hw::kLanesPerTile; ++i) {
-      transpose_streams.push_back({StreamId::East(16 + i).packed()});
-      write_streams.push_back({StreamId::West(i).packed()});
-    }
-#endif
     const auto pack = [&](const RoutingTensorView& source, std::size_t offset) {
       for (const auto& src : source.planes)
         for (const auto& dst : schedule.score_planes)
@@ -106,64 +83,13 @@ public:
             if (schedule.score_planes[j * 4 + p + byte].hemisphere !=
                 source.planes[p].hemisphere)
               throw std::invalid_argument("SXM scoring pack requires local workspace banks");
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         cycle = pack_native_score_pair(source, schedule, offset, p, cycle, emit_mem, emit_sxm);
-#else
-        for (std::size_t t0 = 0; t0 < select.tokens; t0 += hw::kLanesPerTile) {
-          const auto batch = t0 / VxmRouteTopK::lanes;
-          const auto tile = (t0 % VxmRouteTopK::lanes) / hw::kLanesPerTile;
-          for (std::size_t e0 = 0; e0 < select.experts; e0 += hw::kPhysicalVectorBytes) {
-            for (std::size_t r = 0; r < hw::kLanesPerTile; ++r) {
-              auto transpose = SxmInstruction::Transpose(
-                  {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-                  transpose_streams);
-              transpose.input_row = r;
-              emit_sxm(QueueKind::SxmTranspose, side, cycle, transpose);
-              for (std::size_t byte = 0; byte < 2; ++byte) {
-                const auto& plane = source.planes[p + byte];
-                const auto latency = stream_distance(layout.mem_ports.output_column(plane.slice, east),
-                    layout.sxm_ports.input_column(east), east) + 1;
-                const auto token = std::min(t0 + r, std::size_t(select.tokens - 1));
-                emit_mem(plane, cycle - latency,
-                    MemInstruction::Read(source.row(token, e0, p + byte), StreamId::East(byte)));
-              }
-              cycle += 4;
-            }
-            cycle += hw::kTileRows;
-            for (std::size_t src_tile = 0; src_tile < hw::kTileRows; ++src_tile) {
-              SxmInstruction::PermuteMap map{};
-              std::iota(map.begin(), map.end(), std::size_t{0});
-              for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-                std::swap(map[tile * hw::kLanesPerTile + lane],
-                          map[src_tile * hw::kLanesPerTile + lane]);
-              auto permute = SxmInstruction::Permute(transpose_streams, write_streams, map);
-              permute.output_tile = tile;
-              emit_sxm(QueueKind::SxmPermute, side, cycle, permute);
-              for (std::size_t j = 0; j < schedule.chains; ++j)
-                for (std::size_t byte = 0; byte < 2; ++byte) {
-                  const auto& plane = schedule.score_planes[j * 4 + p + byte];
-                  const auto row = plane.base_row + offset + batch * pitch +
-                                   e0 / schedule.chains + src_tile;
-                  const auto latency = stream_distance(layout.sxm_ports.output_column(west),
-                      layout.mem_ports.input_column(plane.slice, west), west) + 1;
-                  emit_mem(plane, cycle + latency - tile,
-                      MemInstruction::WriteTap(row, StreamId::West(2 * j + byte)));
-                }
-              cycle += hw::kTileRows + 2;
-            }
-            // Writes to the preceding block can share a bank with the
-            // source of the next block, whose read is issued before capture.
-            cycle += 2 * hw::kSystemStreamRegisterColumns + hw::kTileRows + 4;
-          }
-        }
-#endif
       }
     };
     pack(select.choice_scores, 0);
     if (select.eligibility.present()) pack(select.eligibility, schedule.eligibility_offset);
     if (select.raw_scores.present() && select.raw_scores != select.choice_scores)
       pack(select.raw_scores, schedule.raw_offset);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     for (auto& q : native_sxm.encode_queues())
       if (!q.commands.empty())
         sxm_queues.emplace(std::pair{q.kind, q.index}, std::move(q));
@@ -171,7 +97,6 @@ public:
       std::stable_sort(commands.begin(), commands.end(), [](const auto& a, const auto& b) {
         return decode_macro_schedule_command(a).start_cycle < decode_macro_schedule_command(b).start_cycle;
       });
-#endif
     for (const auto& [key, q] : sxm_queues) {
       for (const auto& existing : program_.queues)
         if (existing.kind == q.kind && existing.index == q.index && !existing.commands.empty())
@@ -362,11 +287,8 @@ public:
     RoutingDescriptor d;
     d.opcode = RoutingOpcode::ExpertTemplate;
     const auto minimum =
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         descriptor.vxm_program ? 11u : !descriptor.mxm_programs.empty() ? 10u :
-#endif
-        descriptor.gate_hit_cycle_advance ? 9u
-                         : descriptor.vxm_output_east_mask ? 8u : 4u;
+        4u;
     const auto capability = std::max(minimum,
                                      program_.hardware.routing_isa_version);
     d.expert_template = std::move(descriptor);

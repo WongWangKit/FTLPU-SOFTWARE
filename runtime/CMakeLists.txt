@@ -17,7 +17,6 @@ add_test(NAME gdn_vector32_solve_test COMMAND gdn_vector32_solve_test
 add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
-    "${FTLPU_CMODEL_DIR}/src/mxm/accumulator.cpp"
     "${FTLPU_CMODEL_DIR}/src/system/stream_topology_builder.cpp")
 
 add_executable(gdn_vector32_solve_system_test tests/runtime/gdn_vector32_solve_system_test.cpp)
@@ -48,7 +47,6 @@ target_sources(ftlpu_cmodel_static PRIVATE ${FTLPU_CMODEL_PUBLIC_HEADERS})
 set(FTLPU_CMODEL_CONSUMER_SOURCES
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
-    "${FTLPU_CMODEL_DIR}/src/mxm/accumulator.cpp"
     "${FTLPU_CMODEL_DIR}/src/system/stream_topology_builder.cpp"
     src/runtime/binary.cpp
     src/runtime/c2c_weight_pager.cpp

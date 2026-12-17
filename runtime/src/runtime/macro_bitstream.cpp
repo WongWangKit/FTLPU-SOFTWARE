@@ -168,9 +168,7 @@ bool same_template(const MacroRecord& a, const MacroRecord& b)
         a.instruction.opcode != b.instruction.opcode ||
         a.instruction.stream != b.instruction.stream ||
         a.instruction.map_stream != b.instruction.map_stream ||
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         a.instruction.delay3 != b.instruction.delay3 ||
-#endif
         a.instruction.preserve_stream != b.instruction.preserve_stream ||
         a.instruction.delay3 != b.instruction.delay3 ||
         a.schedule.induction_target != b.schedule.induction_target)
@@ -405,260 +403,6 @@ bool is_mxm_macro_kind(QueueKind kind)
            kind == QueueKind::MxmDequant || is_sxm_macro_kind(kind);
 }
 
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-bool is_decode_load(const MxmControlInstruction& instruction)
-{
-    return instruction.opcode == MxmControlOpcode::IS
-        && instruction.decode_operation == MxmIsOperation::LoadActivation;
-}
-
-bool is_decode_compute(const MxmControlInstruction& instruction)
-{
-    return instruction.opcode == MxmControlOpcode::IS
-        && instruction.decode_operation == MxmIsOperation::StreamCompute;
-}
-
-unsigned mxm_instruction_bits(QueueKind kind, std::uint64_t native)
-{
-    switch (kind) {
-    case QueueKind::MxmLoad: {
-        return isa::MxmMacroWireLayout::load_template_bits(native);
-    }
-    case QueueKind::MxmDequant:
-        return isa::MxmMacroWireLayout::kDequantTemplateBits;
-    case QueueKind::MxmCompute:
-        return isa::MxmMacroWireLayout::kComputeTemplateBits;
-    default:
-        throw std::invalid_argument(
-            "MXM Macro bitstream requires an MXM queue");
-    }
-}
-
-std::uint64_t read_mxm_native(BitReader& reader, QueueKind kind)
-{
-    if (kind != QueueKind::MxmLoad)
-        return reader.bits(mxm_instruction_bits(kind, 0));
-    const auto opcode = reader.bits(2);
-    const auto width = mxm_instruction_bits(kind, opcode);
-    return isa::unpack_mxm_load_template(opcode | (reader.bits(width - 2) << 2));
-}
-
-unsigned mxm_operand_bits(QueueKind kind)
-{
-    switch (kind) {
-    case QueueKind::MxmLoad:
-        return isa::MxmMacroWireLayout::kLoadOperandBits;
-    case QueueKind::MxmCompute:
-        return isa::MxmMacroWireLayout::kComputeOperandBits;
-    case QueueKind::MxmDequant:
-        return 0;
-    default:
-        throw std::invalid_argument(
-            "MXM Macro bitstream requires an MXM queue");
-    }
-}
-
-MxmMacroRecord decode_mxm_record(const QueueCommand& command, QueueKind kind)
-{
-    if (!is_macro_schedule_command(command))
-        throw std::invalid_argument(
-            "MXM Macro bitstream requires all-Macro commands");
-    if (kind == QueueKind::MxmDequant) {
-        if (command.instruction_kind != InstructionKind::MxmDequant ||
-            command.word_count != 1)
-            throw std::invalid_argument(
-                "MXM dequant Macro carries an invalid instruction");
-        return {static_cast<std::uint16_t>(command.words[0]),
-                decode_macro_schedule_command(command)};
-    }
-    if ((kind != QueueKind::MxmLoad && kind != QueueKind::MxmCompute) ||
-        command.instruction_kind != InstructionKind::Mxm ||
-        command.word_count == 0 || command.word_count > 2)
-        throw std::invalid_argument(
-            "MXM Macro carries an invalid control instruction");
-    return {command.words[0] |
-                (static_cast<std::uint64_t>(command.words[1]) << 32),
-            decode_macro_schedule_command(command)};
-}
-
-std::uint32_t mxm_operand(const MxmMacroRecord& record, QueueKind kind)
-{
-    if (kind == QueueKind::MxmDequant)
-        return 0;
-    const auto instruction = isa::decode_mxm_instruction(record.instruction);
-    if (kind == QueueKind::MxmLoad)
-        return is_decode_load(instruction)
-            ? 0 : static_cast<std::uint32_t>(instruction.weight_column);
-    return static_cast<std::uint32_t>(instruction.accumulator_address);
-}
-
-std::uint64_t normalized_mxm_instruction(const MxmMacroRecord& record,
-                                         QueueKind kind)
-{
-    if (kind == QueueKind::MxmDequant)
-        return record.instruction;
-    auto instruction = isa::decode_mxm_instruction(record.instruction);
-    if (kind == QueueKind::MxmLoad && !is_decode_load(instruction))
-        instruction.weight_column = 0;
-    else if (kind == QueueKind::MxmCompute)
-        instruction.accumulator_address = 0;
-    return isa::encode_mxm_instruction(instruction);
-}
-
-void set_mxm_operand(MxmMacroRecord& record, QueueKind kind,
-                     std::uint32_t operand)
-{
-    if (kind == QueueKind::MxmDequant)
-        return;
-    auto instruction = isa::decode_mxm_instruction(record.instruction);
-    if (kind == QueueKind::MxmLoad && !is_decode_load(instruction))
-        instruction.weight_column = operand;
-    else if (kind == QueueKind::MxmCompute)
-        instruction.accumulator_address = operand;
-    record.instruction = isa::encode_mxm_instruction(instruction);
-}
-
-void validate_mxm_record(const MxmMacroRecord& record, QueueKind kind)
-{
-    if (kind == QueueKind::MxmDequant) {
-        if (record.schedule.induction_target != IcuInductionTarget::None ||
-            record.schedule.inner_stride != 0 ||
-            record.schedule.outer_stride != 0)
-            throw std::invalid_argument(
-                "MXM dequant Macro cannot induce an operand");
-        return;
-    }
-    const auto instruction = isa::decode_mxm_instruction(record.instruction);
-    if (kind == QueueKind::MxmLoad) {
-        const bool decodeLoad = is_decode_load(instruction);
-        if ((instruction.opcode != MxmControlOpcode::IW && !decodeLoad) ||
-            (decodeLoad
-                 ? record.schedule.induction_target != IcuInductionTarget::None
-                     || record.schedule.inner_stride != 0
-                     || record.schedule.outer_stride != 0
-                 : record.schedule.induction_target
-                           != IcuInductionTarget::None
-                       && record.schedule.induction_target
-                           != IcuInductionTarget::MxmWeightColumn))
-            throw std::invalid_argument(
-                "MXM load Macro has an invalid opcode or induction target");
-    } else {
-        const bool computeOperation =
-            instruction.opcode == MxmControlOpcode::Compute
-            || instruction.opcode == MxmControlOpcode::AccumulatorRead
-            || is_decode_compute(instruction);
-        if (!computeOperation ||
-            (record.schedule.induction_target != IcuInductionTarget::None &&
-             record.schedule.induction_target !=
-                 IcuInductionTarget::MxmAccumulatorAddress))
-            throw std::invalid_argument(
-                "MXM compute Macro has an invalid opcode or induction target");
-    }
-}
-
-bool same_mxm_template(const MxmMacroRecord& a, const MxmMacroRecord& b,
-                       QueueKind kind)
-{
-    const auto shape = shape_of(a.schedule);
-    if (shape != shape_of(b.schedule) ||
-        normalized_mxm_instruction(a, kind) !=
-            normalized_mxm_instruction(b, kind) ||
-        a.schedule.induction_target != b.schedule.induction_target)
-        return false;
-    if ((shape == Shape::Inner1D || shape == Shape::Full2D) &&
-        (a.schedule.inner_count != b.schedule.inner_count ||
-         a.schedule.inner_interval != b.schedule.inner_interval ||
-         a.schedule.inner_stride != b.schedule.inner_stride))
-        return false;
-    return (shape != Shape::Outer1D && shape != Shape::Full2D) ||
-           (a.schedule.outer_count == b.schedule.outer_count &&
-            a.schedule.outer_interval == b.schedule.outer_interval &&
-            a.schedule.outer_stride == b.schedule.outer_stride);
-}
-
-void write_mxm_template(BitWriter& writer, const MxmMacroRecord& record,
-                        QueueKind kind, MxmMacroBitstreamStats& stats)
-{
-    const auto normalized = normalized_mxm_instruction(record, kind);
-    const auto native = kind == QueueKind::MxmLoad
-        ? isa::pack_mxm_load_template(normalized) : normalized;
-    const auto width = mxm_instruction_bits(kind, native);
-    if (!fits_unsigned(native, width))
-        throw std::invalid_argument("MXM operand does not fit the legacy raw template");
-    if (!compact_schedule(record.schedule)) {
-        writer.bit(true);
-        writer.bits(native, width);
-        writer.bits(record.schedule.inner_count, 32);
-        writer.bits(record.schedule.inner_interval, 32);
-        writer.bits(static_cast<std::uint32_t>(record.schedule.inner_stride),
-                    32);
-        writer.bits(record.schedule.outer_count, 32);
-        writer.bits(record.schedule.outer_interval, 32);
-        writer.bits(static_cast<std::uint32_t>(record.schedule.outer_stride),
-                    32);
-        writer.bits(static_cast<std::uint8_t>(record.schedule.induction_target),
-                    2);
-        ++stats.extended_template_runs;
-        return;
-    }
-    writer.bit(false);
-    writer.bits(native, width);
-    const auto shape = shape_of(record.schedule);
-    writer.bits(static_cast<std::uint8_t>(shape), 2);
-    writer.bits(static_cast<std::uint8_t>(record.schedule.induction_target), 2);
-    if (shape == Shape::Inner1D || shape == Shape::Full2D) {
-        writer.bits(record.schedule.inner_count - 1, 11);
-        writer.bits(record.schedule.inner_interval - 1, 8);
-        write_signed(writer, record.schedule.inner_stride, 10);
-    }
-    if (shape == Shape::Outer1D || shape == Shape::Full2D) {
-        const auto innerSpan =
-            (record.schedule.inner_count - 1) * record.schedule.inner_interval;
-        writer.bits(record.schedule.outer_count - 1, 9);
-        writer.bits(record.schedule.outer_interval - innerSpan - 1, 15);
-        write_signed(writer, record.schedule.outer_stride, 12);
-    }
-    ++stats.compact_template_runs;
-}
-
-MxmMacroRecord read_mxm_template(BitReader& reader, QueueKind kind)
-{
-    MxmMacroRecord result;
-    const bool extended = reader.bit();
-    result.instruction = read_mxm_native(reader, kind);
-    if (extended) {
-        result.schedule.inner_count = reader.bits(32);
-        result.schedule.inner_interval = reader.bits(32);
-        result.schedule.inner_stride =
-            static_cast<std::int32_t>(reader.bits(32));
-        result.schedule.outer_count = reader.bits(32);
-        result.schedule.outer_interval = reader.bits(32);
-        result.schedule.outer_stride =
-            static_cast<std::int32_t>(reader.bits(32));
-        result.schedule.induction_target =
-            static_cast<IcuInductionTarget>(reader.bits(2));
-        return result;
-    }
-    const auto shape = static_cast<Shape>(reader.bits(2));
-    result.schedule = IcuMacroSchedule{
-        0, 1, 1, 0, 1, 1, 0, static_cast<IcuInductionTarget>(reader.bits(2))};
-    if (shape == Shape::Inner1D || shape == Shape::Full2D) {
-        result.schedule.inner_count = reader.bits(11) + 1;
-        result.schedule.inner_interval = reader.bits(8) + 1;
-        result.schedule.inner_stride = read_signed(reader, 10);
-    }
-    if (shape == Shape::Outer1D || shape == Shape::Full2D) {
-        result.schedule.outer_count = reader.bits(9) + 1;
-        const auto residual = reader.bits(15) + 1;
-        result.schedule.outer_interval =
-            residual +
-            (result.schedule.inner_count - 1) * result.schedule.inner_interval;
-        result.schedule.outer_stride = read_signed(reader, 12);
-    }
-    return result;
-}
-
-#endif
 
 bool compact_mxm_delta(const MxmMacroDelta& delta)
 {
@@ -708,31 +452,6 @@ MxmMacroDelta read_mxm_delta(BitReader& reader, const MxmMacroBitstream& image)
             static_cast<std::int32_t>(reader.bits(32))};
 }
 
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-QueueCommand make_mxm_command(const MxmMacroRecord& record, QueueKind kind)
-{
-    if (kind == QueueKind::MxmDequant) {
-        QueueCommand command{
-            static_cast<isa::EncodedIcuCommand>(
-                isa::IcuCommandOpcode::Instruction),
-            InstructionKind::MxmDequant,
-            1,
-            {static_cast<std::uint32_t>(record.instruction), 0, 0, 0},
-        };
-        return encode_macro_schedule_command(std::move(command),
-                                             record.schedule);
-    }
-    QueueCommand command{
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Mxm,
-        static_cast<std::uint16_t>((record.instruction >> 32) == 0 ? 1 : 2),
-        {static_cast<std::uint32_t>(record.instruction),
-         static_cast<std::uint32_t>(record.instruction >> 32), 0, 0},
-    };
-    return encode_macro_schedule_command(std::move(command), record.schedule);
-}
-
-#endif
 
 MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
 {
@@ -784,7 +503,7 @@ MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
         const bool compact = compact_schedule(schedule);
         writer.bit(!compact);
         const auto shape=shape_of(schedule);
-        writer.bits(isa::encode_sxm_macro_operand(instruction), isa::kSxmStreamOperandBits);
+        writer.bits(isa::encode_sxm_stream_operand(instruction), isa::kSxmStreamOperandBits);
         if (compact) {
             writer.bits(static_cast<unsigned>(shape),2);
             writer.bits(static_cast<unsigned>(IcuInductionTarget::None),2);
@@ -827,7 +546,7 @@ QueueProgram decode_sxm_macro_bitstream(const MxmMacroBitstream& image,std::size
         const auto count=reader.bit()?reader.bits(16)+1:1;
         if(count>image.command_count-queue.commands.size()) throw std::runtime_error("SXM Macro run exceeds image");
         const bool extended=reader.bit();
-        auto instruction=isa::decode_sxm_macro_operand(
+        auto instruction=isa::decode_sxm_stream_operand(
             transpose ? SxmOpcode::LocalTransposeToStream : SxmOpcode::VectorRotate,
             reader.bits(isa::kSxmStreamOperandBits));
         const auto shape=extended?Shape::Single:static_cast<Shape>(reader.bits(2));
@@ -1055,188 +774,17 @@ QueueProgram decode_mem_macro_bitstream(const MemMacroBitstream& image,
 
 MxmMacroBitstream encode_mxm_macro_bitstream(const QueueProgram& queue)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     if (is_sxm_macro_kind(queue.kind))
         return encode_sxm_macro_bitstream(queue);
     throw std::invalid_argument("native MXM requires NMX2 images");
-#else
-    if(is_sxm_macro_kind(queue.kind)) return encode_sxm_macro_bitstream(queue);
-    if (!is_mxm_macro_kind(queue.kind))
-        throw std::invalid_argument(
-            "MXM Macro bitstream requires an MXM queue");
-    if (queue.commands.size() > std::numeric_limits<std::uint32_t>::max())
-        throw std::invalid_argument("MXM Macro queue is too large");
-
-    std::vector<MxmMacroRecord> records;
-    records.reserve(queue.commands.size());
-    for (const auto& command : queue.commands) {
-        records.push_back(decode_mxm_record(command, queue.kind));
-        validate_mxm_record(records.back(), queue.kind);
-        const auto& record = records.back();
-        if (queue.kind == QueueKind::MxmDequant) {
-            static_cast<void>(IcuActiveMacroContextCodec256<
-                MxmDequantInstruction>::pack_initial(
-                    record.schedule,
-                    isa::decode_mxm_dequant_instruction(
-                        static_cast<std::uint16_t>(record.instruction))));
-        } else {
-            static_cast<void>(IcuActiveMacroContextCodec256<
-                MxmControlInstruction>::pack_initial(
-                    record.schedule,
-                    isa::decode_mxm_instruction(record.instruction)));
-        }
-    }
-
-    MxmMacroBitstream image;
-    image.kind = queue.kind;
-    image.command_count = static_cast<std::uint32_t>(records.size());
-    image.stats.command_count = records.size();
-    if (records.empty())
-        return image;
-
-    std::map<std::pair<std::uint32_t, std::int32_t>, std::size_t> frequencies;
-    for (std::size_t i = 1; i < records.size(); ++i) {
-        const auto& previous = records[i - 1].schedule;
-        const auto previousEnd = previous.start_cycle
-            + (previous.inner_count - 1) * previous.inner_interval
-            + (previous.outer_count - 1) * previous.outer_interval;
-        if (records[i].schedule.start_cycle <= previousEnd)
-            throw std::invalid_argument(
-                "MXM Macro executions overlap on one ICU queue");
-        const auto startDelta = records[i].schedule.start_cycle -
-                                records[i - 1].schedule.start_cycle;
-        const auto operandDelta =
-            static_cast<std::int64_t>(mxm_operand(records[i], queue.kind)) -
-            static_cast<std::int64_t>(mxm_operand(records[i - 1], queue.kind));
-        if (startDelta > std::numeric_limits<std::uint32_t>::max() ||
-            !fits_signed(operandDelta, 32))
-            throw std::invalid_argument(
-                "MXM Macro transition exceeds the wide escape");
-        const MxmMacroDelta delta{static_cast<std::uint32_t>(startDelta),
-                                  static_cast<std::int32_t>(operandDelta)};
-        if (compact_mxm_delta(delta))
-            ++frequencies[{delta.start_cycle, delta.operand}];
-    }
-    std::vector<std::pair<std::pair<std::uint32_t, std::int32_t>, std::size_t>>
-        ranked(frequencies.begin(), frequencies.end());
-    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-        if (a.second != b.second)
-            return a.second > b.second;
-        return a.first < b.first;
-    });
-    image.delta_count = static_cast<std::uint8_t>(
-        std::min(ranked.size(), kMxmMacroDeltaDictionarySize));
-    for (std::size_t i = 0; i < image.delta_count; ++i)
-        image.deltas[i] = {ranked[i].first.first, ranked[i].first.second};
-    image.stats.dictionary_bits =
-        3 +
-        image.delta_count * (kCompactStartDeltaBits + kCompactAddressDeltaBits);
-
-    BitWriter writer;
-    writer.bits(records.front().schedule.start_cycle, 32);
-    const auto operandBits = mxm_operand_bits(queue.kind);
-    if (operandBits != 0) {
-        const auto operand = mxm_operand(records.front(), queue.kind);
-        if (!fits_unsigned(operand, operandBits))
-            throw std::invalid_argument(
-                "first MXM Macro operand does not fit physical field");
-        writer.bits(operand, operandBits);
-    }
-
-    std::size_t begin = 0;
-    while (begin < records.size()) {
-        std::size_t end = begin + 1;
-        while (end < records.size() && end - begin < 65536 &&
-               same_mxm_template(records[begin], records[end], queue.kind))
-            ++end;
-        const auto runLength = end - begin;
-        writer.bit(runLength != 1);
-        if (runLength != 1)
-            writer.bits(runLength - 1, 16);
-        write_mxm_template(writer, records[begin], queue.kind, image.stats);
-        ++image.stats.run_count;
-        for (std::size_t i = begin; i < end; ++i) {
-            if (i == 0)
-                continue;
-            const auto operandDelta =
-                static_cast<std::int64_t>(mxm_operand(records[i], queue.kind)) -
-                static_cast<std::int64_t>(
-                    mxm_operand(records[i - 1], queue.kind));
-            write_mxm_delta(writer,
-                            {static_cast<std::uint32_t>(
-                                 records[i].schedule.start_cycle -
-                                 records[i - 1].schedule.start_cycle),
-                             static_cast<std::int32_t>(operandDelta)},
-                            image, image.stats);
-        }
-        begin = end;
-    }
-    image.bit_count = writer.size();
-    image.stats.stream_bits = image.bit_count;
-    image.bytes = writer.take();
-    return image;
-#endif
 }
 
 QueueProgram decode_mxm_macro_bitstream(const MxmMacroBitstream& image,
                                         std::size_t queue_index)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     if (is_sxm_macro_kind(image.kind))
         return decode_sxm_macro_bitstream(image,queue_index);
     throw std::invalid_argument("incompatible legacy MXM/SXM macro image");
-#else
-    if(is_sxm_macro_kind(image.kind)) return decode_sxm_macro_bitstream(image,queue_index);
-    if (image.version != kMxmMacroBitstreamVersion)
-        throw std::invalid_argument("unsupported MXM Macro bitstream version");
-    if (!is_mxm_macro_kind(image.kind))
-        throw std::invalid_argument(
-            "MXM Macro bitstream has an invalid queue kind");
-    if (image.delta_count > image.deltas.size())
-        throw std::invalid_argument("invalid MXM Macro delta dictionary size");
-    QueueProgram queue{image.kind, queue_index, {}};
-    queue.commands.reserve(image.command_count);
-    if (image.command_count == 0) {
-        if (image.bit_count != 0)
-            throw std::invalid_argument(
-                "empty MXM Macro image has payload bits");
-        return queue;
-    }
-
-    BitReader reader(image.bytes, image.bit_count);
-    std::uint64_t start = reader.bits(32);
-    const auto operandBits = mxm_operand_bits(image.kind);
-    std::int64_t operand = operandBits == 0 ? 0 : reader.bits(operandBits);
-    while (queue.commands.size() < image.command_count) {
-        const auto longRun = reader.bit();
-        const auto runLength = longRun ? reader.bits(16) + 1 : 1;
-        if (runLength > image.command_count - queue.commands.size())
-            throw std::runtime_error(
-                "MXM Macro run exceeds declared command count");
-        const auto templ = read_mxm_template(reader, image.kind);
-        for (std::uint64_t offset = 0; offset < runLength; ++offset) {
-            if (!queue.commands.empty()) {
-                const auto delta = read_mxm_delta(reader, image);
-                start += delta.start_cycle;
-                operand += delta.operand;
-            }
-            if (start > std::numeric_limits<std::uint32_t>::max() ||
-                operand < 0 ||
-                (operandBits != 0 && !fits_unsigned(operand, operandBits)))
-                throw std::runtime_error(
-                    "decoded MXM Macro state is out of range");
-            auto record = templ;
-            record.schedule.start_cycle = start;
-            set_mxm_operand(record, image.kind,
-                            static_cast<std::uint32_t>(operand));
-            validate_mxm_record(record, image.kind);
-            queue.commands.push_back(make_mxm_command(record, image.kind));
-        }
-    }
-    if (reader.remaining() != 0)
-        throw std::runtime_error("MXM Macro bitstream has trailing bits");
-    return queue;
-#endif
 }
 
 namespace {

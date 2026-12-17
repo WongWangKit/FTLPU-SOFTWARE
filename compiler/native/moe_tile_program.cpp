@@ -331,7 +331,6 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
   const SwiGLUFrame frame(task_rows, true);
   const auto activation_period = unsigned(frame.activation.ii);
   const auto cast_period = unsigned(frame.cast.ii);
-  descriptor.vxm_output_east_mask = 1u << 3;
   VxmProgram vxm;
   const auto layout = make_configured_stream_layout();
   const auto read_at = [&](unsigned slice, unsigned arrival) {

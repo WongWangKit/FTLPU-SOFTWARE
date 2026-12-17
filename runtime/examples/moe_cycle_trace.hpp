@@ -26,10 +26,6 @@ public:
     system.program_loader().dma_trace_source().enable_cycle_trace();
     for (unsigned side = 0; side < 2; ++side)
       system.dma(static_cast<ftlpu::Hemisphere>(side)).enable_cycle_trace();
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-    for (unsigned i = 0; i < ftlpu::hw::kMxmCount; ++i)
-      system.chip().mxm_unit(i).control().enable_cycle_trace();
-#endif
   }
   void sample(ftlpu::C2cDmaSystem &system,
               const std::vector<ftlpu::software::runtime::RuntimeExecutionTrace::NativeIssue> &issues) {
@@ -104,27 +100,6 @@ public:
     record_topk("submit", topk.submitted_words, previous_topk_.submitted_words);
     record_topk("output", topk.output_tiles, previous_topk_.output_tiles);
     previous_topk_ = topk;
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-    // Slice control rows advance after execution. Row 1 is the actual compact
-    // command accepted at tile 0 in this cycle, including commands from the
-    // RCU command-port mux that never pass through a native ICU iMEM queue.
-    if (combine.valid && std::string(combine.step) == "Launch")
-      for (unsigned alu = 0; alu < 2; ++alu) {
-        if (const auto &packet = chip.vxm_unit().instruction_at(alu, 1);
-            packet) {
-          const auto d = VxmCompactInstructionCodec::decode(alu, *packet);
-          write("VXM", "VXM.C" + s(alu), "controller_issue",
-                VxmLane::operation_name(d.instruction.operation), "",
-                "RCU command-port configuration",
-                {{"origin", "ROUTE_COMBINE"},
-                 {"control", hex(packet->control)},
-                 {"immediate_bits", hex(packet->immediate_bits)},
-                 {"token", s(combine.token)},
-                 {"slot", s(combine.slot)},
-                 {"repeat", s(d.instruction.repeat_count)}});
-        }
-      }
-#endif
     if (icu.program_issue_enabled() && !icu.program_loading())
       for (const auto &q : program_.queues) {
         const auto index =
@@ -141,30 +116,17 @@ public:
                     index ^ static_cast<std::size_t>(icu.mem_iq(index).task_uses_alternate_weight_bank()));
           break;
         case rt::QueueKind::MxmLoad:
-          issue_mxm(icu.mxm_load_iq(index), index, "Load");
-          break;
         case rt::QueueKind::MxmCompute:
-          issue_mxm(icu.mxm_compute_iq(index), index, "Compute");
-          break;
+        case rt::QueueKind::MxmDequant:
+          throw std::invalid_argument("MXM trace requires NMX2");
         case rt::QueueKind::Vxm: {
           const auto &queue = icu.vxm_iq(index);
           if (issued(queue)) {
-            const auto &packet = *queue.last_dispatched();
-            if (is_vxm_topk(packet)) {
-              const auto topk = decode_vxm_topk(packet);
+            const auto &topk = *queue.last_dispatched();
               write("VXM", "VXM.TOPK", "issue", "TOPK", pc(queue),
                     "standalone VXM iMEM command",
                     {{"rows", s(topk.rows)}, {"columns", s(topk.columns)}, {"k", s(topk.k)}});
               break;
-            }
-            const auto d = VxmCompactInstructionCodec::decode(index, packet);
-            write("VXM", "VXM.C" + s(index), "issue",
-                  VxmLane::operation_name(d.instruction.operation), pc(queue),
-                  "ICU compact configuration",
-                  {{"control", hex(packet.control)},
-                   {"immediate_bits", hex(packet.immediate_bits)},
-                   {"repeat", s(d.instruction.repeat_count)},
-                   {"chain_depth", s(static_cast<unsigned>(d.chain_depth))}});
           }
           break;
         }
@@ -229,7 +191,6 @@ public:
       dma(system.dma(static_cast<Hemisphere>(side)), "DMA." + prefix, side, &chip.expert_weights());
     }
     dma(system.program_loader().dma_trace_source(), "DMA.ProgramLoader", 2);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // Share SL0 launch handshakes with pipeline.csv. The per-row wave
     // and per-column results below are separate datapath observations.
     for (const auto &event : issues)
@@ -256,71 +217,6 @@ public:
         write("VXM", "VXM.T" + s(t), "result", "NVX1_RESULT", "",
               "native output beat", {{"stream", s(out.stream)}, {"bytes", s(out.byte_count)},
                                      {"lane0", bytes(out.byte_values[0])}});
-#else
-    for (unsigned index = 0; index < hw::kMxmCount; ++index) {
-      const auto &mxm_unit = chip.mxm_unit(index);
-      const auto &control = mxm_unit.control();
-      const auto mxm_resource =
-          "MXM." + std::string(index < hw::kMxmsPerHemisphere ? "E" : "W") +
-          s(index % hw::kMxmsPerHemisphere);
-      for (unsigned tile = 0; tile < hw::kMxmSupercellsPerPlane; ++tile) {
-        if (const auto &i = control.last_load_execution(tile); i)
-          mxm(*i, index, "Load.T" + s(tile), "execute", "",
-              {{"tile", s(tile)}});
-        if (const auto &i = control.last_compute_execution(tile); i)
-          mxm(*i, index, "Compute.T" + s(tile), "execute", "",
-              {{"tile", s(tile)}});
-        for (unsigned column = 0; column < hw::kMxmSupercellsPerPlane; ++column)
-          if (mxm_unit.computing_cell(tile, column))
-            write("MXM", mxm_resource + ".MAC", "execute", "MAC", "",
-                  "actual computing supercell",
-                  {{"tile", s(tile)}, {"column_block", s(column)}});
-      }
-      for (const auto &result : mxm_unit.last_outputs()) {
-        std::string values;
-        for (auto v : result.values) {
-          if (!values.empty())
-            values += ", ";
-          values += f(v);
-        }
-        write("MXM", mxm_resource + ".Result", "result", "ACCUMULATOR_RESULT",
-              "", "actual completed column output",
-              {{"row", s(result.row)},
-               {"column_block", s(result.column_block)},
-               {"values", values}});
-      }
-    }
-    for (unsigned tile = 0; tile < hw::kTileRows; ++tile) {
-      const auto &lane = chip.vxm_unit().superlane(tile).lane(0);
-      for (unsigned stage = 0; stage < 16; ++stage) {
-        const auto &tr = lane.last_trace()[stage];
-        const std::string resource = "VXM.T" + s(tile) + ".C" + s(stage);
-        Payload p{{"tile", s(tile)},
-                  {"lane", "0"},
-                  {"scope", "representative lane; instruction is broadcast"}};
-        if (tr.request_operation) {
-          p["lhs"] = f(tr.lhs.value_or(0));
-          p["rhs"] = f(tr.rhs.value_or(0));
-          write("VXM", resource, "execute",
-                VxmLane::operation_name(*tr.request_operation), "",
-                "actual operand acceptance", p);
-        }
-        if (tr.result_operation) {
-          p["result"] = f(tr.result.value_or(0));
-          write("VXM", resource, "result",
-                VxmLane::operation_name(*tr.result_operation), "",
-                "actual ALU result", p);
-        }
-        if (tr.state == VxmLaneAluTraceState::Executed &&
-            !tr.request_operation && !tr.result_operation)
-          write("VXM", resource, "pipeline", "IN_FLIGHT", "",
-                "ALU/LUT pipeline active", p);
-        if (tr.state == VxmLaneAluTraceState::Stalled)
-          write("VXM", resource, "wait", "INPUT_WAIT", "",
-                "configuration waiting for token", p);
-      }
-    }
-#endif
     const auto &stats = system.program_loader().statistics();
     if (stats.written_words != imem_words_) {
       write("ICU", "IMEM.Writer", "write_commit", "PROGRAM_WORDS", "",
@@ -420,31 +316,6 @@ private:
         {{"row", s(i.address)},
          {"stream", stream(i.stream_id())},
          {"native_word", hex(isa::encode_mem_instruction(i))}});
-  }
-  template <class Queue>
-  void issue_mxm(const Queue &q, unsigned index, const char *type) {
-    if (issued(q))
-      mxm(*q.last_dispatched(), index, type, "issue", pc(q), {});
-  }
-  void mxm(const ftlpu::MxmControlInstruction &i, unsigned index,
-           const std::string &type, const char *stage, const std::string &pc,
-           Payload p) {
-    using namespace ftlpu;
-    const char *opcode = i.opcode == MxmControlOpcode::IW        ? "IW"
-                         : i.opcode == MxmControlOpcode::Compute ? "COMPUTE"
-                         : i.opcode == MxmControlOpcode::AccumulatorRead
-                             ? "ACC_READ"
-                             : "DECODE";
-    p["buffer"] = s(i.weight_buffer);
-    p["accumulator"] = s(i.accumulator_address);
-    p["weight_column"] = s(i.weight_column);
-    p["stream"] = s(i.stream_base);
-    p["activation_stream"] = s(i.activation_stream_base);
-    p["native_word"] = hex(isa::encode_mxm_instruction(i));
-    write("MXM",
-          "MXM." + std::string(index < hw::kMxmsPerHemisphere ? "E" : "W") +
-              s(index % hw::kMxmsPerHemisphere) + "." + type,
-          stage, opcode, pc, "actual decoded MXM instruction", std::move(p));
   }
   static void add_weight_context(Payload &payload, const ftlpu::ExpertWeightLoader &weights) {
     payload["task"] = s(weights.loading_task().identity.task_id);

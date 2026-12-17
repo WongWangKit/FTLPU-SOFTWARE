@@ -5,11 +5,6 @@
 
 namespace ftlpu::software::runtime::vxm512 {
 using U = std::uint32_t;
-inline SxmInstruction::PermuteMap identity_permutation() {
-  SxmInstruction::PermuteMap map{};
-  std::iota(map.begin(), map.end(), std::size_t{0});
-  return map;
-}
 using Planes = std::array<RoutingPlane, 4>;
 constexpr U width = 32, ranks = 16;
 constexpr U index_group = 8, value_group = 9, dense_score = 10, dense_id = 11;
@@ -85,59 +80,7 @@ inline U queue(RoutingPlane p) {
 // transform 32 contiguous candidate flags to the native eight-chain layout.
 inline BinaryProgram pack_pair(U n, U base, RoutingPlane low, RoutingPlane high,
                                U dest_byte = 0) {
-  auto layout = make_configured_stream_layout();
-  const U rows = n / 32, interval = 12;
-  auto east = StreamDirection::East, west = StreamDirection::West;
-  SxmInstruction::StreamList inter, out;
-  for (U i = 0; i < 16; ++i) {
-    inter.push_back({StreamId::East(16 + i).packed()});
-    out.push_back({StreamId::West(i).packed()});
-  }
-  BinaryProgram p;
-  for (U tile = 0; tile < 4; ++tile) {
-    const U first = 80 + tile * (rows * interval + 80);
-    IcuMacroSchedule s;
-    s.inner_count = rows;
-    s.inner_interval = interval;
-    auto tr = SxmInstruction::Transpose(
-        {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}}, inter);
-    tr.input_row = SxmInstruction::kBroadcastInputRows;
-    s.start_cycle = first;
-    emit(p, QueueKind::SxmTranspose, 1, encode_sxm_command(tr), s);
-    auto map = identity_permutation();
-    for (U l = 0; l < 32; ++l)
-      map[l] = tile * 8 + l % 8;
-    s.start_cycle = first + 5;
-    emit(p, QueueKind::SxmPermute, 1,
-         encode_sxm_command(SxmInstruction::Permute(inter, out, map)), s);
-    s.induction_target = IcuInductionTarget::MemAddress;
-    for (U b = 0; b < 2; ++b) {
-      auto src = b ? high : low;
-      s.start_cycle = first -
-                      distance(layout.mem_ports.output_column(src.slice, east),
-                               layout.sxm_ports.input_column(east)) -
-                      1;
-      s.inner_stride = 1;
-      emit(p, QueueKind::Mem, queue(src),
-           mem_cmd(MemInstruction::Read(0, StreamId::East(b))), s);
-    }
-    for (U c = 0; c < 8; ++c)
-      for (U b = 0; b < 2; ++b) {
-        auto dst = planes(c)[dest_byte + b];
-        s.start_cycle =
-            first + 5 +
-            distance(layout.sxm_ports.output_column(west),
-                     layout.mem_ports.input_column(dst.slice, west)) +
-            1;
-        s.inner_stride = 4;
-        emit(p, QueueKind::Mem, queue(dst),
-             mem_cmd(MemInstruction::WriteTap(base + tile,
-                                              StreamId::West(2 * c + b))),
-             s);
-      }
-  }
-  p.max_cycle = 4 * (rows * interval + 80) + 80;
-  return p;
+  throw std::invalid_argument("broadcast score packing requires full-tile FIFO lowering");
 }
 
 // Chain independent native instructions on queue 0. It stalls automatically
@@ -218,48 +161,7 @@ inline std::uint64_t data_sram_bytes(U n, U rounds) {
 // Convert 16-bit significant global IDs from successive rank rows to eight
 // column banks. Higher input bytes for the sorting key come from constants.
 inline BinaryProgram stripe_indices(U count) {
-  auto layout = make_configured_stream_layout();
-  auto east = StreamDirection::East, west = StreamDirection::West;
-  SxmInstruction::StreamList inter, out;
-  for (U i = 0; i < 16; ++i) {
-    inter.push_back({StreamId::East(16 + i).packed()});
-    out.push_back({StreamId::West(i).packed()});
-  }
-  BinaryProgram p;
-  auto tr = SxmInstruction::Transpose(
-      {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}}, inter);
-  tr.input_row = SxmInstruction::kBroadcastInputRows;
-  auto perm = SxmInstruction::Permute(inter, out, identity_permutation());
-  for (U j = 0; j < 8; ++j) {
-    const U first = 80 + j * (count / 8 * 12 + 80);
-    IcuMacroSchedule s;
-    s.inner_count = count / 8;
-    s.inner_interval = 12;
-    s.start_cycle = first;
-    emit(p, QueueKind::SxmTranspose, 1, encode_sxm_command(tr), s);
-    s.start_cycle = first + 5;
-    emit(p, QueueKind::SxmPermute, 1, encode_sxm_command(perm), s);
-    s.induction_target = IcuInductionTarget::MemAddress;
-    for (U b = 0; b < 2; ++b) {
-      auto src = planes(index_group)[b], dst = planes(j)[b];
-      s.start_cycle = first -
-                      distance(layout.mem_ports.output_column(src.slice, east),
-                               layout.sxm_ports.input_column(east)) -
-                      1;
-      s.inner_stride = 8;
-      emit(p, QueueKind::Mem, queue(src),
-           mem_cmd(MemInstruction::Read(j, StreamId::East(b))), s);
-      s.start_cycle = first + 5 +
-                      distance(layout.sxm_ports.output_column(west),
-                               layout.mem_ports.input_column(dst.slice, west)) +
-                      1;
-      s.inner_stride = 1;
-      emit(p, QueueKind::Mem, queue(dst),
-           mem_cmd(MemInstruction::WriteTap(0, StreamId::West(b))), s);
-    }
-  }
-  p.max_cycle = 8 * (count / 8 * 12 + 80) + 80;
-  return p;
+  throw std::invalid_argument("broadcast index packing requires full-tile FIFO lowering");
 }
 inline BinaryProgram sort_pair(U left, U right, U dst, U constant_row) {
   VxmTopKWorkspace w;

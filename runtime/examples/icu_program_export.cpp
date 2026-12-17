@@ -268,52 +268,18 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                 row.details+=" "+stream_description(instruction.stream_id().packed());
             } else if(queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute) {
                 const auto instruction=ftlpu::software::runtime::decode_sxm_command(command);
-                row.opcode=queue.kind==QueueKind::SxmTranspose?"SXM_TRANSPOSE_MACRO":"SXM_PERMUTE_MACRO";
-#if __has_include("ftlpu/sxm/config.hpp")
-                if (instruction.is_stream_operation()) {
-                    const bool rotate = instruction.opcode == ftlpu::SxmOpcode::VectorRotate;
-                    row.opcode = rotate ? "SXM_VECTOR_ROTATE" : "SXM_LOCAL_TRANSPOSE";
-                    row.details += " architecture=mem-buffered output_offset=" + std::to_string(
+                const bool fifo = instruction.opcode == ftlpu::SxmOpcode::FifoTranspose;
+                const bool rotate = instruction.opcode == ftlpu::SxmOpcode::VectorRotate;
+                row.opcode = fifo ? "SXM_FIFO_TRANSPOSE" : rotate ? "SXM_VECTOR_ROTATE" : "SXM_LOCAL_TRANSPOSE";
+                row.details += std::string(" architecture=") + (fifo ? "fifo" : "mem-buffered") +
+                    " output_offset=" + std::to_string(fifo ? ftlpu::sxm_fifo::output_offset :
                         rotate ? ftlpu::sxm_config::rotate_latency : ftlpu::sxm_config::transpose_latency);
-                } else if (ftlpu::SxmWideTranspose::accepts(instruction)) {
-                    row.details += " architecture=wide-streaming output_offset="
-                        + std::to_string(ftlpu::SxmWideTranspose::output_offset);
-                }
-#else
-                row.details += " architecture=fifo exchange=fixed output_offset="
-                    + std::to_string(ftlpu::software::sxm_timing::wide_tile::output_offset);
-#endif
                 if (!instruction.src_streams.empty())
                     row.details += " source_stream_base=" + std::to_string(instruction.src_streams[0].stream);
                 if (!instruction.dst_streams.empty())
                     row.details += " destination_stream_base=" + std::to_string(instruction.dst_streams[0].stream);
-            } else if(queue.kind==QueueKind::MxmDequant) {
-                row.opcode="MXM_DEQUANT_MACRO";
-                row.details+=" scale_bf16="+std::to_string(command.words[0]&0xffffU);
             } else {
-                const auto instruction=ftlpu::isa::decode_mxm_instruction(native);
-                switch(instruction.opcode) {
-                case ftlpu::MxmControlOpcode::IW: row.opcode="MXM_LOAD_MACRO";break;
-                case ftlpu::MxmControlOpcode::Compute: row.opcode="MXM_COMPUTE_MACRO";break;
-                case ftlpu::MxmControlOpcode::AccumulatorRead: row.opcode="MXM_ACC_READ_MACRO";break;
-                case ftlpu::MxmControlOpcode::IS: row.opcode="MXM_IS_MACRO";break;
-                }
-                row.details+=" native_control="+std::to_string(native);
-                if(instruction.opcode==ftlpu::MxmControlOpcode::IW) {
-                    row.details+=" weight_buffer="+std::to_string(instruction.weight_buffer)
-                        +" weight_column="+std::to_string(instruction.weight_column)
-                        +" weight_inner_column="+std::to_string(instruction.weight_inner_column)
-                        +" weight_stream_base="+std::to_string(instruction.weight_stream_base)
-                        +" weight_load_mode="+std::to_string(static_cast<unsigned>(instruction.weight_load_mode))
-                        +" weight_input_mode="+std::to_string(static_cast<unsigned>(instruction.weight_input_mode));
-                } else {
-                    row.details+=" weight_buffer="+std::to_string(instruction.weight_buffer)
-                        +" accumulator_address="+std::to_string(instruction.accumulator_address)
-                        +" accumulator_clear="+std::to_string(instruction.accumulator_clear)
-                        +" accumulator_destination="+std::to_string(static_cast<unsigned>(instruction.accumulator_destination))
-                        +" output_format="+std::to_string(static_cast<unsigned>(instruction.accumulator_output_format))
-                        +" activation_format="+std::to_string(static_cast<unsigned>(instruction.data_format));
-                }
+                throw std::invalid_argument("expected an NMX2 program image");
             }
             cursor=final_cycle(row)+1;
             rows.push_back(std::move(row));++pc;continue;
@@ -421,22 +387,7 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                 + " west_input_groups=" + std::to_string(top.west_input_groups);
         } else if (queue.kind == QueueKind::Vxm
                    && opcode == ftlpu::isa::IcuCommandOpcode::Instruction) {
-            if (command.word_count != 3 || !command.extension_words.empty())
-                throw std::invalid_argument("invalid sequential VXM configuration");
-            const auto decoded = ftlpu::isa::decode_vxm_instruction(queue.index, {
-                std::uint64_t(command.words[0]) | (std::uint64_t(command.words[1]) << 32),
-                command.words[2]});
-            const auto& config = decoded.instruction;
-            row.opcode = "CONFIG";
-            row.end_cycle = row.loop.start_cycle + config.repeat_count - 1;
-            row.details = std::string("operation=") + ftlpu::VxmLane::operation_name(config.operation)
-                + " repeat_count=" + std::to_string(config.repeat_count)
-                + " chain_depth=" + std::to_string(static_cast<unsigned>(decoded.chain_depth))
-                + " accumulator_reset=" + std::to_string(config.accumulator_reset)
-                + " accumulator_write=" + std::to_string(config.accumulator_write)
-                + " accumulator_emit=" + std::to_string(config.accumulator_emit)
-                + " precision=" + std::to_string(static_cast<unsigned>(config.precision))
-                + " output_type=" + std::to_string(static_cast<unsigned>(config.output_type));
+            throw std::invalid_argument("expected an NVX1 program image");
         }
         if (!row.details.empty()) row.details += ' ';
         row.details += "instruction_kind="

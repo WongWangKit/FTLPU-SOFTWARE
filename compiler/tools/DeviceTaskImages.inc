@@ -188,7 +188,7 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
             } else if (type=="ftlpu.schedule.native_vxm_frames") {
                 last+=(scheduleField(op,"frames")-1)*scheduleField(op,"frame_interval");
             } else if (type=="ftlpu.schedule.native_w8_tile") {
-                last+=scheduleField(op,"compute_offset")+fc::native_mxm_backend_offset()+scheduleField(op,"tokens")-1;
+                last+=scheduleField(op,"compute_offset")+fc::matmul::backend_offset()+scheduleField(op,"tokens")-1;
             } else throw std::runtime_error("device-task boundary analysis does not support "+type.str());
             if (start<begin || last>=end)
                 throw std::runtime_error("device-task cut crosses "+type.str()+" ["+

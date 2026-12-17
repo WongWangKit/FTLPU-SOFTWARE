@@ -21,8 +21,7 @@ void release_queue_phase(Epoch& epoch, InstructionControlUnit& icu,
     if (!epoch.release_origin_cycle) {
         constexpr auto startupWindow = hw::kMxmBoundaryStreamRegisterColumn + 1;
         for (const auto& release : epoch.releases) {
-            if (release.phase_offset > startupWindow && !release.activation_producer
-                && release.location.kind != IcuLocationKind::MxmCompute)
+            if (release.phase_offset > startupWindow && !release.activation_producer)
                 continue;
             if (!icu.blocked_on_tagged_event(release.location, epoch.event_tag)) return;
         }

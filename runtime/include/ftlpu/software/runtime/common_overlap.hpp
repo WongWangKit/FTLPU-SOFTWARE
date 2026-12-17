@@ -117,69 +117,13 @@ public:
                 packed(m.stream);
                 break;
             }
-            case InstructionKind::Mxm: {
-                const auto m = isa::decode_mxm_instruction(bits);
-                if (m.opcode == MxmControlOpcode::AccumulatorRead
-                    || (m.opcode == MxmControlOpcode::Compute
-                        && m.accumulator_destination == MxmAccumulatorDestination::Stream)
-                    || (m.opcode == MxmControlOpcode::IS
-                        && m.decode_operation == MxmIsOperation::StreamCompute
-                        && m.accumulator_destination == MxmAccumulatorDestination::Stream))
-                    mark(m.stream_base % streams_, h.mxm_result_streams);
-                break;
-            }
-            case InstructionKind::MxmDequant: break; // local weight registers
-            case InstructionKind::Vxm: {
-                const auto decoded = isa::decode_vxm_instruction(q.index,
-                    {bits, c.words[2]});
-                const auto& instruction = decoded.instruction;
-                // A configuration can consume a vector train after its ICU
-                // issue. Reserve through its final vector, plus the common
-                // drain guard. Internal Original/Aux/Feedback operands are
-                // local registers, not new SR reads.
-                const auto end = issue.cycle + instruction.repeat_count - 1;
-                if (end > std::numeric_limits<std::uint32_t>::max())
-                    throw std::invalid_argument("overlap VXM train exceeds finite cycle bound");
-                all_issues_.push_back(end);
-                if (end>issue.cycle) all_spans_.push_back({issue.cycle,end});
-                const auto reserve = [&](std::size_t base, std::size_t width) {
-                    mark(base,width);
-                    for (std::size_t i=0;i<width;++i) {
-                        stream_issues_[base+i].push_back(end);
-                        if(end>issue.cycle) stream_spans_[base+i].push_back({issue.cycle,end});
-                    }
-                };
-                // One compact C0..C7 queue drives both physical halves. The
-                // mirrored C8..C15 operands use different fixed SR bundles;
-                // they remain occupied even when their producer is passive
-                // forwarding rather than another MEM issue at this cycle.
-                constexpr auto mirroredOffset = VxmLane::kAluCount / 2;
-                if (q.index >= mirroredOffset)
-                    throw std::invalid_argument("overlap proof VXM control stage is invalid");
-                for (const auto stage : {q.index, q.index + mirroredOffset}) {
-                    for (const bool rhs : {false,true}) {
-                        const auto kind = (rhs ? instruction.rhs : instruction.lhs).kind;
-                        if (kind == VxmLaneOperandKind::StreamFloat16
-                            || kind == VxmLaneOperandKind::StreamBFloat16
-                            || kind == VxmLaneOperandKind::StreamFloat32)
-                            reserve(VxmLane::fixed_input_base_for_stage(stage,rhs,kind),
-                                VxmLane::stream_operand_bytes(kind));
-                    }
-                    if (instruction.output_stream)
-                        reserve(stage == q.index ? *instruction.output_stream :
-                            VxmLane::fixed_output_stream_for_block(VxmLane::block_for_stage(stage)),
-                            instruction.output_type == VxmCastTarget::Float32 ? 4 :
-                            instruction.output_type == VxmCastTarget::Int8 ? 1 : 2);
-                }
-                break;
-            }
+            case InstructionKind::Vxm:
+                (void)decode_vxm_topk_command(c);
+                throw std::invalid_argument("cannot prove transport overlap across a TOPK reduction");
             case InstructionKind::Sxm: {
-                if (c.extension_words.size() < 2)
-                    throw std::invalid_argument("overlap proof SXM stream list missing");
-                const auto n=static_cast<std::uint64_t>(c.extension_words[0])+c.extension_words[1];
-                if (n > c.extension_words.size()-2)
-                    throw std::invalid_argument("overlap proof SXM stream list truncated");
-                for (std::size_t i=0;i<n;++i) packed(c.extension_words[2+i]);
+                const auto op = decode_sxm_command(c);
+                for (auto id : op.src_streams) packed(id.stream);
+                for (auto id : op.dst_streams) packed(id.stream);
                 break;
             }
             default: throw std::invalid_argument("unproved computation resource in overlap image");

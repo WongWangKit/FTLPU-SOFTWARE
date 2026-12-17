@@ -142,90 +142,6 @@ bool is_sxm_queue(QueueKind kind)
         || kind == QueueKind::SxmPermute;
 }
 
-QueueCommand sxm_queue_command(const SxmInstruction& instruction)
-{
-    QueueCommand command {
-        static_cast<isa::EncodedIcuCommand>(
-            isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Sxm, 4, {},
-    };
-    command.words[0] = static_cast<std::uint32_t>(instruction.opcode);
-    command.words[1] =
-        static_cast<std::uint32_t>(instruction.shift_source);
-    command.words[2] = instruction.shift_distance;
-    command.words[3] =
-        (instruction.output_row == SxmInstruction::kAllOutputRows
-                ? 0xffu
-                : static_cast<std::uint32_t>(instruction.output_row))
-        | ((instruction.input_row == SxmInstruction::kAllInputRows
-                   ? 0xffu
-                   : static_cast<std::uint32_t>(instruction.input_row))
-            << 8)
-        | ((instruction.output_tile == SxmInstruction::kAllOutputTiles
-                   ? 0xffu
-                   : static_cast<std::uint32_t>(instruction.output_tile))
-            << 16);
-    command.extension_words.push_back(
-        static_cast<std::uint32_t>(instruction.src_streams.size()));
-    command.extension_words.push_back(
-        static_cast<std::uint32_t>(instruction.dst_streams.size()));
-    for (const auto stream : instruction.src_streams)
-        command.extension_words.push_back(
-            static_cast<std::uint32_t>(stream.stream));
-    for (const auto stream : instruction.dst_streams)
-        command.extension_words.push_back(
-            static_cast<std::uint32_t>(stream.stream));
-    for (const auto lane : instruction.permute_map)
-        command.extension_words.push_back(
-            lane == SxmInstruction::kZeroFill
-                ? UINT32_MAX
-                : static_cast<std::uint32_t>(lane));
-    return command;
-}
-
-SxmInstruction decode_sxm_queue_command(const QueueCommand& command)
-{
-    if (command.instruction_kind != InstructionKind::Sxm
-        || command.word_count != 4
-        || command.extension_words.size()
-            < 2 + SxmInstruction::kTotalLanes)
-        throw std::runtime_error(
-            "SXM queue command has an invalid variable payload");
-    SxmInstruction instruction {};
-    instruction.opcode = static_cast<SxmOpcode>(command.words[0]);
-    instruction.shift_source =
-        static_cast<SxmShiftSource>(command.words[1]);
-    instruction.shift_distance = command.words[2];
-    const auto outputRow = command.words[3] & 0xffu;
-    const auto inputRow = (command.words[3] >> 8) & 0xffu;
-    const auto outputTile = (command.words[3] >> 16) & 0xffu;
-    instruction.output_row = outputRow == 0xffu
-        ? SxmInstruction::kAllOutputRows : outputRow;
-    instruction.input_row = inputRow == 0xffu
-        ? SxmInstruction::kAllInputRows : inputRow;
-    instruction.output_tile = outputTile == 0xffu
-        ? SxmInstruction::kAllOutputTiles : outputTile;
-    const auto sourceCount = command.extension_words[0];
-    const auto destinationCount = command.extension_words[1];
-    const std::size_t mapBegin = 2 + sourceCount + destinationCount;
-    if (command.extension_words.size()
-        != mapBegin + SxmInstruction::kTotalLanes)
-        throw std::runtime_error("SXM queue command has malformed streams");
-    for (std::size_t index = 0; index < sourceCount; ++index)
-        instruction.src_streams.push_back(SxmStreamId {
-            command.extension_words[2 + index]});
-    for (std::size_t index = 0; index < destinationCount; ++index)
-        instruction.dst_streams.push_back(SxmStreamId {
-            command.extension_words[2 + sourceCount + index]});
-    for (std::size_t lane = 0;
-         lane < SxmInstruction::kTotalLanes; ++lane) {
-        const auto value = command.extension_words[mapBegin + lane];
-        instruction.permute_map[lane] = value == UINT32_MAX
-            ? SxmInstruction::kZeroFill : value;
-    }
-    return instruction;
-}
-
 struct CompactQueueRecordHeader {
     InstructionKind instruction_kind;
     std::uint16_t word_count;
@@ -377,7 +293,7 @@ void write_native_queue_command(std::ostream& os, QueueKind queueKind,
             "functional instruction does not match its FTLPU queue");
     if (is_sxm_queue(queueKind)) {
         const auto encoded = isa::encode_sxm_instruction(
-            decode_sxm_queue_command(command));
+            decode_sxm_command(command));
         write_scalar<std::uint32_t>(os,
             kNativeSxmFixedWordCount << kNativeWordCountShift);
         for (const auto word : encoded.words) write_scalar(os, word);
@@ -1053,7 +969,7 @@ QueueCommand read_native_queue_command(Reader& reader, QueueKind queueKind)
             isa::EncodedSxmInstruction encoded {};
             for (auto& word : encoded.words)
                 word = read_value<std::uint32_t>(reader);
-            return sxm_queue_command(isa::decode_sxm_instruction(encoded));
+            return encode_sxm_command(isa::decode_sxm_instruction(encoded));
         }
         if (wordCount == 0 || wordCount > 4)
             throw std::runtime_error(
@@ -2042,7 +1958,6 @@ void validate_native_blocks(const BinaryProgram& program)
 void validate_native_compute_images(const BinaryProgram& program)
 {
     if (program.native_compute_images.empty()) return;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     std::set<std::pair<NativeComputeImage::Kind, std::uint32_t>> destinations;
     for (const auto& image : program.native_compute_images) {
         if (!destinations.emplace(image.kind, image.unit).second)
@@ -2062,9 +1977,6 @@ void validate_native_compute_images(const BinaryProgram& program)
             throw std::invalid_argument("unknown native compute image kind");
         }
     }
-#else
-    throw std::invalid_argument("this target has no native MXM/VXM program storage");
-#endif
 }
 
 void validate_queue_sync_plan(const BinaryProgram& program, bool bindings)

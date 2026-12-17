@@ -171,22 +171,7 @@ void DatapathPerformanceMonitor::sample(const TspSliceSystem& system,
         for (std::size_t local = 0; local < mxms_per_hemisphere; ++local) {
             const std::size_t physical =
                 hemisphere * hw::kMxmsPerHemisphere + local;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
             mxm_[physical].non_idle_cycles += !system.mxm_unit(physical).idle();
-#else
-            std::size_t active = 0;
-            for (std::size_t tile = 0;
-                 tile < hw::kMxmSupercellsPerPlane; ++tile)
-                for (std::size_t column = 0;
-                     column < hw::kMxmSupercellsPerPlane; ++column)
-                    active += system.mxm_unit(physical).computing_cell(
-                        tile, column) ? 1 : 0;
-            auto& stats = mxm_[physical];
-            stats.active_slots += active;
-            stats.non_idle_cycles += active != 0 ? 1 : 0;
-            stats.peak_active_slots = std::max<std::uint64_t>(
-                stats.peak_active_slots, active);
-#endif
         }
 
         const auto& fabric = system.stream_fabric(
@@ -202,28 +187,7 @@ void DatapathPerformanceMonitor::sample(const TspSliceSystem& system,
     }
 
     const auto& vxm = system.vxm_unit();
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     vxm_.non_idle_cycles += !vxm.idle();
-#else
-    std::size_t active_rows = 0;
-    std::size_t useful_rows = 0;
-    for (std::size_t tile = 0; tile < VxmSlice::kTileCount; ++tile) {
-        active_rows += std::popcount(vxm.issued_stages(tile));
-        useful_rows += std::popcount(vxm.arithmetic_stages(tile));
-    }
-    const std::size_t vxm_active = active_rows * hw::kLanesPerTile;
-    const std::size_t vxm_useful = useful_rows * hw::kLanesPerTile;
-    const auto vxm_capacity =
-        hw::kTileRows * hw::kLanesPerTile * VxmLane::kAluCount;
-    if (vxm_active > vxm_capacity)
-        throw std::logic_error(
-            "VXM activity exceeds the executable hardware capacity");
-    vxm_.active_slots += vxm_active;
-    vxm_.non_idle_cycles += vxm_active != 0 ? 1 : 0;
-    vxm_.peak_active_slots = std::max<std::uint64_t>(
-        vxm_.peak_active_slots, vxm_active);
-    vxm_useful_slots_ += vxm_useful;
-#endif
 }
 
 void DatapathPerformanceMonitor::print(const TspSliceSystem& system,
@@ -249,43 +213,12 @@ void DatapathPerformanceMonitor::print(const TspSliceSystem& system,
             os << "runtime datapath resource=MXM."
                << (hemisphere == 0 ? "E" : "W") << local
                << " cycles=" << sampled_cycles_
-#if __has_include("ftlpu/sxm/native_packet.hpp")
                << " non_idle_cycles=" << stats.non_idle_cycles << '\n';
-#else
-               << " active_cycles=" << stats.non_idle_cycles
-               << " active_cell_cycles=" << stats.active_slots
-               << " array_util="
-               << percent(stats.active_slots,
-                      sampled_cycles_ * mxm_cells)
-               << "% active_density="
-               << percent(stats.active_slots,
-                      stats.non_idle_cycles * mxm_cells)
-               << "% peak=" << stats.peak_active_slots << "/"
-               << mxm_cells << '\n';
-#endif
         }
     }
 
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     os << "runtime datapath resource=VXM cycles=" << sampled_cycles_
        << " non_idle_cycles=" << vxm_.non_idle_cycles << '\n';
-#else
-    const std::uint64_t vxm_capacity =
-        hw::kTileRows * hw::kLanesPerTile * vxm_alus;
-    os << "runtime datapath resource=VXM cycles=" << sampled_cycles_
-       << " active_cycles=" << vxm_.non_idle_cycles
-       << " executed_slots=" << vxm_.active_slots
-       << " useful_slots=" << vxm_useful_slots_
-       << " full_util="
-       << percent(vxm_.active_slots, sampled_cycles_ * vxm_capacity)
-       << "% active_density="
-       << percent(vxm_.active_slots,
-              vxm_.non_idle_cycles * vxm_capacity)
-       << "% useful_util="
-       << percent(vxm_useful_slots_, sampled_cycles_ * vxm_capacity)
-       << "% peak=" << vxm_.peak_active_slots << "/"
-       << vxm_capacity << '\n';
-#endif
 
     for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres;
          ++hemisphere) {

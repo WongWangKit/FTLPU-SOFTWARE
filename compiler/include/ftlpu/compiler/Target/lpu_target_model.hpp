@@ -84,11 +84,11 @@ struct ThroughputModel {
     int64_t mem_write_bytes_per_cycle = hw::kMemWriteBytesPerCycle;
     int64_t mxm_rows = hw::kMxmRows;
     int64_t mxm_columns = hw::kMxmColumns;
-    int64_t mxm_load_streams_per_cycle = hw::kMxmLoadStreamsPerCycle;
-    int64_t mxm_int8_load_streams_per_cycle = hw::kMxmInt8LoadStreamsPerCycle;
+    int64_t mxm_load_streams_per_cycle = hw::kLanesPerTile * hw::config::kMxmBf16DirectStreams.size();
+    int64_t mxm_int8_load_streams_per_cycle = hw::kLanesPerTile;
     // Software-selected W8 prefill ingress: full supercell or serial columns.
     int64_t mxm_prefill_weight_streams = 8;
-    int64_t mxm_load_bytes_per_cycle = hw::kMxmLoadBytesPerCycle;
+    int64_t mxm_load_bytes_per_cycle = hw::kLanesPerTile * hw::kLanesPerTile * hw::config::kMxmBf16DirectStreams.size() * hw::kStreamRegisterBytes;
     int64_t mxm_activation_streams = 4;
     int64_t mxm_result_streams = 4;
     int64_t mxm_pipeline_rows = hw::kTileRows;
@@ -147,7 +147,7 @@ struct IcuMemoryGeometry {
     int64_t mem_macro_contexts = hw::kIcuMemMacroContextDepth;
     int64_t mxm_macro_contexts = hw::kIcuMxmMacroContextDepth;
     int64_t mem_macro_context_bits = hw::kIcuMemMacroContextBits;
-    int64_t mxm_macro_context_bits = hw::kIcuMxmMacroContextBits;
+    int64_t mxm_macro_context_bits = 0;
     int64_t common_barrier_encoding_version = hw::kCommonBarrierEncodingVersion;
     int64_t common_barrier_capacity = hw::kCommonBarrierCapacity;
     int64_t common_transport_overlap_version = hw::kCommonTransportOverlapVersion;

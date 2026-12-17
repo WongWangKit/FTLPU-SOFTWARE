@@ -10,11 +10,7 @@
 
 namespace ftlpu::software::runtime {
 
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 inline constexpr unsigned kCommandAbiRevision = 23; // Native SXM, NMX2 and NVX1.
-#else
-inline constexpr unsigned kCommandAbiRevision = 22;
-#endif
 
 inline constexpr std::string_view kLpu32StreamTargetName = hw::kTargetName;
 
@@ -45,9 +41,9 @@ struct ExecutableHardwareConfig {
     std::uint32_t mem_write_bytes_per_cycle{hw::kMemWriteBytesPerCycle};
     std::uint32_t mxm_rows{hw::kMxmRows};
     std::uint32_t mxm_columns{hw::kMxmColumns};
-    std::uint32_t mxm_load_streams_per_cycle{hw::kMxmLoadStreamsPerCycle};
-    std::uint32_t mxm_int8_load_streams_per_cycle{hw::kMxmInt8LoadStreamsPerCycle};
-    std::uint32_t mxm_load_bytes_per_cycle{hw::kMxmLoadBytesPerCycle};
+    std::uint32_t mxm_load_streams_per_cycle{hw::kLanesPerTile * hw::config::kMxmBf16DirectStreams.size()};
+    std::uint32_t mxm_int8_load_streams_per_cycle{hw::kLanesPerTile};
+    std::uint32_t mxm_load_bytes_per_cycle{hw::kLanesPerTile * hw::kLanesPerTile * hw::config::kMxmBf16DirectStreams.size() * hw::kStreamRegisterBytes};
     std::uint32_t mxm_activation_streams{4};
     std::uint32_t mxm_result_streams{4};
     std::uint32_t mxm_pipeline_rows{hw::kTileRows};
@@ -101,7 +97,7 @@ struct ExecutableHardwareConfig {
     std::uint32_t icu_mem_macro_contexts{hw::kIcuMemMacroContextDepth};
     std::uint32_t icu_mxm_macro_contexts{hw::kIcuMxmMacroContextDepth};
     std::uint32_t icu_mem_macro_context_bits{hw::kIcuMemMacroContextBits};
-    std::uint32_t icu_mxm_macro_context_bits{hw::kIcuMxmMacroContextBits};
+    std::uint32_t icu_mxm_macro_context_bits{0};
 
     // Finite shared controller RAM; packed-v1 instruction encoding is unchanged.
     std::uint32_t common_barrier_encoding_version{hw::kCommonBarrierEncodingVersion};
@@ -380,7 +376,9 @@ constexpr std::uint64_t lpu_32stream_target_abi(
         static_cast<std::uint32_t>(mxms_per_hemisphere);
     TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
-    hash.add(hw::kMxmIsColumns);
+    hash.add(hw::config::kSxmUseFifo);
+    hash.add(hw::config::kMxmBf16DirectStages);
+    hash.add(hw::config::kMxmDequantStages);
     // i-MEM capacity is a deployment constraint rather than a command-bit ABI
     // change. Keep legacy Schedule attributes valid and validate geometry
     // explicitly when loading an executable into a CModel.
@@ -406,7 +404,9 @@ constexpr std::uint64_t executable_target_abi(
 {
     TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
-    hash.add(hw::kMxmIsColumns);
+    hash.add(hw::config::kSxmUseFifo);
+    hash.add(hw::config::kMxmBf16DirectStages);
+    hash.add(hw::config::kMxmDequantStages);
     config.visit_command_abi([&](std::uint32_t value) { hash.add(value); });
     hash.add(config.common_barrier_encoding_version);
     hash.add(config.common_barrier_capacity);

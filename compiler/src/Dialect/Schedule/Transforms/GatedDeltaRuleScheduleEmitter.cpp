@@ -519,29 +519,28 @@ private:
                     m.loop.counts[2],m.loop.cycle_strides[2],m.address.outer_group_stride,-1,0);
             }
             for(const auto& issue:epoch.program.vxm){
-                const auto decoded=VxmCompactInstructionCodec::decode(issue.queue,issue.instruction);
-                const auto& v=decoded.instruction;
-                const auto kind=[](VxmLaneOperandKind k)->llvm::StringRef{
-                    switch(k){case VxmLaneOperandKind::Immediate:return "immediate";
-                    case VxmLaneOperandKind::Previous:return "previous";
-                    case VxmLaneOperandKind::Accumulator:return "accumulator";
-                    case VxmLaneOperandKind::StreamBFloat16:return "stream_bf16";
+                const auto& v=issue.instruction;
+                const auto kind=[](SolveSource k)->llvm::StringRef{
+                    switch(k){case SolveSource::Immediate:return "immediate";
+                    case SolveSource::Previous:return "previous";
+                    case SolveSource::Accumulator:return "accumulator";
+                    case SolveSource::StreamBFloat16:return "stream_bf16";
                     default:throw std::runtime_error("unexpected native GDN operand");}
                 };
-                auto opcode=std::get<VxmAluOpcode>(v.operation);
-                const auto opName=opcode==VxmAluOpcode::Add?"add":opcode==VxmAluOpcode::Subtract?"subtract":opcode==VxmAluOpcode::Multiply?"multiply":"bypass";
+                auto opcode=v.operation;
+                const auto opName=opcode==rtl::VxmOperation::Add?"add":opcode==rtl::VxmOperation::Subtract?"subtract":opcode==rtl::VxmOperation::Multiply?"multiply":"bypass";
                 mlir::OperationState state(loc,VxmOp::getOperationName());
                 state.addOperands({op_.getQuery(),op_.getQuery()});state.addTypes(op_.getQuery().getType());
                 const auto integer=[&](const char* name,int64_t value){state.addAttribute(name,rewriter_.getI64IntegerAttr(value));};
                 const auto string=[&](const char* name,llvm::StringRef value){state.addAttribute(name,rewriter_.getStringAttr(value));};
                 integer("cycle",start+issue.cycle);integer("queue",issue.queue);integer("chain_depth",2);
                 string("opcode",opName);string("lhs_kind",kind(v.lhs.kind));string("rhs_kind",kind(v.rhs.kind));
-                integer("lhs_index",0);integer("rhs_index",v.rhs.kind==VxmLaneOperandKind::StreamBFloat16?2:0);
-                if(v.lhs.kind==VxmLaneOperandKind::StreamBFloat16)string("lhs_stream_source","local");
-                if(v.rhs.kind==VxmLaneOperandKind::StreamBFloat16)string("rhs_stream_source","local");
+                integer("lhs_index",0);integer("rhs_index",v.rhs.kind==SolveSource::StreamBFloat16?2:0);
+                if(v.lhs.kind==SolveSource::StreamBFloat16)string("lhs_stream_source","local");
+                if(v.rhs.kind==SolveSource::StreamBFloat16)string("rhs_stream_source","local");
                 state.addAttribute("lhs_immediate",rewriter_.getF32FloatAttr(v.lhs.immediate));
                 state.addAttribute("rhs_immediate",rewriter_.getF32FloatAttr(v.rhs.immediate));
-                string("cast_target",v.output_type==VxmCastTarget::BFloat16?"bf16":"fp32");
+                string("cast_target",v.output_type==rtl::Format::Bf16?"bf16":"fp32");
                 integer("output_stream",v.output_stream?int64_t(*v.output_stream):-1);
                 integer("repeat_count",v.repeat_count);integer("repeat_interval",1);
                 string("input_hemisphere","east");string("output_hemisphere","east");
@@ -555,11 +554,12 @@ private:
                 const auto integer=[&](const char* name,int64_t value){state.addAttribute(name,rewriter_.getI64IntegerAttr(value));};
                 const auto array=[&](const char* name,const auto& values){llvm::SmallVector<mlir::Attribute> a;for(auto x:values)a.push_back(rewriter_.getI64IntegerAttr(x));state.addAttribute(name,rewriter_.getArrayAttr(a));};
                 integer("cycle",start+issue.cycle);integer("hemisphere",issue.side);
-                state.addAttribute("opcode",rewriter_.getStringAttr(i.opcode==SxmOpcode::Transpose?"transpose":"permute"));
+                state.addAttribute("opcode",rewriter_.getStringAttr("transpose"));
                 std::vector<int64_t> src,dst;for(auto s:i.src_streams)src.push_back(s.stream);for(auto s:i.dst_streams)dst.push_back(s.stream);
-                array("source_streams",src);array("destination_streams",dst);array("permute_map",i.permute_map);
-                if(i.input_row!=SxmInstruction::kAllInputRows)integer("input_row",i.input_row);
-                if(i.output_row!=SxmInstruction::kAllOutputRows)integer("output_row",i.output_row);
+                array("source_streams",src);array("destination_streams",dst);
+                std::vector<int64_t> identity(hw::kPhysicalVectorBytes);
+                std::iota(identity.begin(),identity.end(),0);
+                array("permute_map",identity);
                 integer("repeat_count",issue.count);integer("repeat_interval",issue.interval);
                 state.addAttribute("weight_layout",rewriter_.getStringAttr("native_gdn"));rewriter_.create(state);
             }

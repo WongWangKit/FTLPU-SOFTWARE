@@ -49,7 +49,6 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
-#include "ftlpu/vxm/lane.hpp"
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/mxm/program.hpp"
 #include "ftlpu/core/hardware_config.hpp"

@@ -1,7 +1,7 @@
 #pragma once
 #include "ftlpu/software/runtime/radix_select_program.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/sxm/config.hpp"
 #include "ftlpu/compiler/Native/resident_vector_program.hpp"
 #include <bit>
 #include <initializer_list>
@@ -11,7 +11,7 @@
 namespace ftlpu::compiler::native::radix_select {
 using namespace ftlpu::software::runtime;
 using namespace ftlpu::software::runtime::radix_select;
-using enum VxmAluOpcode;
+using enum rtl::VxmOperation;
 namespace device_bucket {
 constexpr U scratch = 6144;
 }
@@ -37,7 +37,7 @@ inline Planes byte_input(U byte, U score_group = dense_score) {
 inline BinaryProgram cdf_page(U rows, U byte, U boundary, Planes destination,
                               U mask_group, U score_group,
                               bool accumulate = true) {
-  using Operand = VxmLaneOperand;
+  using Operand = VectorOperand;
   BinaryProgram program;
   append_chain(program,
                {{{Bypass, Operand::StreamFloat32()},
@@ -63,7 +63,7 @@ inline BinaryProgram cdf_boundary_page(U bits, U shift, U prefix, U bucket,
                   mask, source);
 }
 inline BinaryProgram prefix_page(U rows) {
-  using Operand = VxmLaneOperand;
+  using Operand = VectorOperand;
   BinaryProgram program;
   append_chain(program,
                {{{Max, Operand::StreamFloat32()},
@@ -82,7 +82,7 @@ inline BinaryProgram prefix_page(U rows) {
 // Numeric comparisons consider signed zeros equal. Restrict the sign when
 // the selected bit prefix reaches zero, before inspecting more FP32 bits.
 inline BinaryProgram sign_page(U rows, bool negative) {
-  using Operand = VxmLaneOperand;
+  using Operand = VectorOperand;
   BinaryProgram program;
   append_chain(program,
                {{{Bypass, Operand::StreamFloat32()},
@@ -107,9 +107,8 @@ inline void transpose(BinaryProgram &p, U issue) {
   IcuMacroSchedule op;
   op.start_cycle = issue;
   vxm512::emit(p, QueueKind::SxmTranspose, 1,
-      encode_sxm_command(SxmInstruction::Transpose(
-          {{StreamId::East(0).packed()}, {StreamId::East(1).packed()}},
-          {{StreamId::West(0).packed()}, {StreamId::West(1).packed()}})), op);
+      encode_sxm_command(SxmInstruction::FifoTranspose(
+          {StreamId::East(0).packed()}, {StreamId::West(0).packed()})), op);
   p.max_cycle = std::max<std::size_t>(p.max_cycle, issue + sxm_fifo::execution_cycles);
 }
 
@@ -254,7 +253,7 @@ constexpr U digit_id = 4, payload = 5;
 constexpr U scratch_bytes = (4 * 8 + 24) * lanes * sizeof(U) + 2 * lanes * 2;
 constexpr U adjacent_scratch_bytes =
     (4 * 8 + 30) * lanes * sizeof(U) + 2 * lanes * 2;
-using Operand = VxmLaneOperand;
+using Operand = VectorOperand;
 
 struct Choice {
   U digit{}, rank{}, eligible{};
@@ -916,9 +915,9 @@ template <class Device> struct RadixRun {
         device.fill(cut, 0, raw);
       const VectorRead score{vxm512::planes(dense_score)}, threshold{vxm512::planes(cut), 0};
       const std::array<Stage, 8> chain{{
-          {Subtract, VxmLaneOperand::StreamFloat32()}, {Max}, {Negate},
-          {Max, VxmLaneOperand::Imm(-unit)},
-          {invert ? Add : Negate, VxmLaneOperand::Imm(unit)},
+          {Subtract, VectorOperand::StreamFloat32()}, {Max}, {Negate},
+          {Max, VectorOperand::Imm(-unit)},
+          {invert ? Add : Negate, VectorOperand::Imm(unit)},
           {Max}, {Bypass}, {Bypass}}};
       BinaryProgram page;
       emit_fp32_vector(page, chain, greater ? score : threshold, greater ? threshold : score,
@@ -961,7 +960,7 @@ template <class Device> struct RadixRun {
 
   U defer_packing(U remaining, U prefix, U source, U rows, U mask,
                   U hit_count) {
-    using Operand = VxmLaneOperand;
+    using Operand = VectorOperand;
     const auto range = bucket_byte_range(remaining, prefix);
     auto cycles = boundary_flags(rows, range, source, mask);
     const U dest = mask == deferred_live0 ? deferred_live1 : deferred_live0;

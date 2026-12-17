@@ -73,38 +73,16 @@ QueueCommand native_command(const MemInstruction& instruction)
             static_cast<std::uint32_t>(bits >> 32), 0, 0}};
 }
 
-QueueCommand native_command(const MxmControlInstruction& instruction)
-{
-    const auto bits = isa::encode_mxm_instruction(instruction);
-    return {kInstruction, InstructionKind::Mxm, 2,
-        {static_cast<std::uint32_t>(bits),
-            static_cast<std::uint32_t>(bits >> 32), 0, 0}};
-}
-
-QueueCommand native_command(const MxmDequantInstruction& instruction)
-{
-    return {kInstruction, InstructionKind::MxmDequant, 1,
-        {static_cast<std::uint32_t>(
-             isa::encode_mxm_dequant_instruction(instruction)), 0, 0, 0}};
-}
-
 QueueCommand induce(const QueueCommand& base, IcuInductionTarget target,
     std::int64_t delta)
 {
     const auto induced = [&](auto instruction) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         return native_command(::ftlpu::detail::apply_icu_repeat_2d_stride(instruction, target, delta));
-#else
-        return native_command(::ftlpu::detail::apply_macro_induction(instruction, target, delta));
-#endif
     };
     switch (base.instruction_kind) {
     case InstructionKind::Mem:
         return induced(isa::decode_mem_instruction(native_bits(base)));
-    case InstructionKind::Mxm:
-        return induced(isa::decode_mxm_instruction(native_bits(base)));
     case InstructionKind::Sxm:
-    case InstructionKind::MxmDequant:
         if (target == IcuInductionTarget::None && delta == 0) return base;
         break;
     default: break;
@@ -118,17 +96,13 @@ void validate_context(const QueueCommand& native,
     if (native.instruction_kind == InstructionKind::Mem) {
         static_cast<void>(IcuActiveMacroContextCodec256<MemInstruction>::
             pack_initial(schedule, isa::decode_mem_instruction(native_bits(native))));
-    } else if (native.instruction_kind == InstructionKind::Mxm) {
-        static_cast<void>(IcuActiveMacroContextCodec256<MxmControlInstruction>::
-            pack_initial(schedule, isa::decode_mxm_instruction(native_bits(native))));
     } else if(native.instruction_kind==InstructionKind::Sxm) {
         const auto ins=decode_sxm_command(native);
-        if (!hw::config::kSxmUseFifo || !ins.is_fifo_transpose())
+        if (!hw::config::kSxmUseFifo || ins.opcode != SxmOpcode::FifoTranspose)
             throw std::invalid_argument("only FIFO transpose supports packed SXM macros");
         (void)IcuActiveMacroContextCodec256<SxmInstruction>::pack_initial(schedule,ins);
     } else {
-        static_cast<void>(IcuActiveMacroContextCodec256<MxmDequantInstruction>::
-            pack_initial(schedule, isa::decode_mxm_dequant_instruction(native.words[0])));
+        throw std::invalid_argument("only MEM and FIFO transpose support packed macros");
     }
 }
 
@@ -431,35 +405,20 @@ mlir::LogicalResult materializeMemMacroCommand(mlir::OpBuilder& builder,mlir::Lo
 mlir::LogicalResult materializeMxmLoadMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
     std::size_t queue,const MxmLoadDomain& instruction,std::string* error)
 {
-    return checked(error,[&]{
-        std::vector<Pending> output;
-        const auto target=instruction.opcode==MxmLoadDomainOperation::LoadActivation?IcuInductionTarget::None:IcuInductionTarget::MxmWeightColumn;
-        for(const auto& box:split_boxes(instruction.loop,instruction.weight_buffer_mode))
-            emit_domain(box_domain(instruction,box,0,instruction.weight_column_strides,target,::ftlpu::compiler::detail::mxm_load_domain_instruction),0,65536,output);
-        emitMacroOps(builder,location,QueueKind::MxmLoad,queue,std::move(output));
-    });
+    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
+    return mlir::failure();
 }
 mlir::LogicalResult materializeMxmDequantMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
     std::size_t queue,const MxmDequantDomain& instruction,int64_t binding,std::string* error)
 {
-    return checked(error,[&]{
-        std::vector<Pending> output;Box box;box.counts=instruction.loop.counts;
-        emit_domain(box_domain(instruction,box,0,{0,0,0},IcuInductionTarget::None,
-            [](const auto& v,const auto&){return v.instruction;}),0,65536,output);
-        emitMacroOps(builder,location,QueueKind::MxmDequant,queue,std::move(output),-1,{},binding);
-    });
+    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
+    return mlir::failure();
 }
 mlir::LogicalResult materializeMxmComputeMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
     std::size_t queue,const MxmComputeDomain& instruction,std::string* error)
 {
-    return checked(error,[&]{
-        std::vector<Pending> output;
-        const auto terminal=instruction.opcode==MxmComputeDomainOperation::Compute?instruction.terminal_dimension:3;
-        for(const auto& box:split_boxes(instruction.loop,instruction.weight_buffer_mode,terminal))
-            emit_domain(box_domain(instruction,box,0,instruction.accumulator_address_strides,IcuInductionTarget::MxmAccumulatorAddress,
-                ::ftlpu::compiler::detail::mxm_compute_domain_instruction),0,65536,output);
-        emitMacroOps(builder,location,QueueKind::MxmCompute,queue,std::move(output));
-    });
+    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
+    return mlir::failure();
 }
 
 mlir::LogicalResult materializeSxmMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
@@ -472,13 +431,7 @@ mlir::LogicalResult materializeSxmMacroCommand(mlir::OpBuilder& builder,mlir::Lo
             emit_domain({loop.start_cycle+loop.wait_cycle,encode_sxm_command(instruction.instruction),IcuInductionTarget::None,
                 {{loop.counts[0],loop.cycle_strides[0],0},{loop.counts[1],loop.cycle_strides[1],0}}},0,65536,output);
         } else {
-            // The mapping changes each launch; these are distinct FU templates,
-            // emitted directly from the finite periodic mapping domain.
-            for(std::size_t outer=0;outer<loop.counts[1];++outer) for(std::size_t inner=0;inner<loop.counts[0];++inner) {
-                auto fu=instruction.instruction;
-                for(auto& lane:fu.permute_map) lane=(lane+(outer*loop.counts[0]+inner)*instruction.permute_map_stride)%SxmInstruction::kTotalLanes;
-                emit_domain({loop.start_cycle+::ftlpu::compiler::detail::affine_issue_offset(loop,DomainCoordinate{{inner,outer,0}}),encode_sxm_command(fu),IcuInductionTarget::None,{}},0,65536,output);
-            }
+            throw std::invalid_argument("SXM cannot encode variable lane permutations");
         }
         emitMacroOps(builder,location,transpose?QueueKind::SxmTranspose:QueueKind::SxmPermute,queue,std::move(output));
     });

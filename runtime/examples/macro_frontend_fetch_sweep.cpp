@@ -65,11 +65,8 @@ std::uint64_t native_bits(const Instruction& instruction)
 {
     if constexpr (std::is_same_v<Instruction, ftlpu::MemInstruction>)
         return ftlpu::isa::encode_mem_instruction(instruction);
-    else if constexpr (std::is_same_v<Instruction,
-                           ftlpu::MxmControlInstruction>)
-        return ftlpu::isa::encode_mxm_instruction(instruction);
     else
-        return ftlpu::isa::encode_mxm_dequant_instruction(instruction);
+        return ftlpu::isa::encode_sxm_stream_operand(instruction);
 }
 
 template <typename Instruction, std::size_t WordBits,
@@ -291,9 +288,7 @@ std::string_view kind_name(rt::QueueKind kind)
 {
     switch (kind) {
     case rt::QueueKind::Mem: return "mem";
-    case rt::QueueKind::MxmLoad: return "mxm_load";
-    case rt::QueueKind::MxmCompute: return "mxm_compute";
-    case rt::QueueKind::MxmDequant: return "mxm_dequant";
+    case rt::QueueKind::SxmTranspose: return "sxm_transpose";
     default: return "unsupported";
     }
 }
@@ -302,9 +297,7 @@ ftlpu::IcuMacroQueueKind cmodel_kind(rt::QueueKind kind)
 {
     switch (kind) {
     case rt::QueueKind::Mem: return ftlpu::IcuMacroQueueKind::Mem;
-    case rt::QueueKind::MxmLoad: return ftlpu::IcuMacroQueueKind::MxmLoad;
-    case rt::QueueKind::MxmCompute: return ftlpu::IcuMacroQueueKind::MxmCompute;
-    case rt::QueueKind::MxmDequant: return ftlpu::IcuMacroQueueKind::MxmDequant;
+    case rt::QueueKind::SxmTranspose: return ftlpu::IcuMacroQueueKind::SxmTranspose;
     default: throw std::invalid_argument("queue kind has no Macro v1 frontend");
     }
 }
@@ -327,9 +320,7 @@ void simulate_queue(const rt::QueueProgram& queue, Aggregate& aggregate)
     if (queue.kind == rt::QueueKind::Mem) {
         packed = rt::pack_mem_macro_imem(
             rt::encode_mem_macro_bitstream(queue));
-    } else if (queue.kind == rt::QueueKind::MxmLoad
-        || queue.kind == rt::QueueKind::MxmCompute
-        || queue.kind == rt::QueueKind::MxmDequant) {
+    } else if (queue.kind == rt::QueueKind::SxmTranspose && ftlpu::hw::config::kSxmUseFifo) {
         packed = rt::pack_mxm_macro_imem(
             rt::encode_mxm_macro_bitstream(queue));
     } else {
@@ -337,7 +328,7 @@ void simulate_queue(const rt::QueueProgram& queue, Aggregate& aggregate)
     }
     SweepResult result;
     const std::size_t activeCapacity = queue.kind == rt::QueueKind::Mem
-        ? 32 : 40;
+        ? ftlpu::hw::kIcuMemMacroContextDepth : ftlpu::hw::kIcuSxmMacroContextDepth;
     std::size_t maximumIssueCycle = 0;
     for (const rt::QueueCommand& command : queue.commands) {
         if (!rt::is_macro_schedule_command(command)) continue;
@@ -363,32 +354,16 @@ void simulate_queue(const rt::QueueProgram& queue, Aggregate& aggregate)
                 words, queue.commands.size());
         break;
     }
-    case rt::QueueKind::MxmLoad:
-    case rt::QueueKind::MxmCompute: {
-        const auto words = raw_words<ftlpu::IcuRawImemWord128>(packed);
+    case rt::QueueKind::SxmTranspose: {
+        const auto words = raw_words<ftlpu::IcuRawImemWord96>(packed);
         if constexpr (TimingAware)
-            result = simulate_timed<ftlpu::MxmControlInstruction, 128,
-                Latency, Ii, ReservoirWords, DecodeWindowBits, DdbDepth,
-                AdmissionLookahead, DdbRunCapacity>(cmodel_kind(queue.kind),
-                words, queue.commands.size(), activeCapacity,
-                maximumIssueCycle);
-        else
-            result = simulate<ftlpu::MxmControlInstruction, 128, Latency, Ii,
+            result = simulate_timed<ftlpu::SxmInstruction, 96, Latency, Ii,
                 ReservoirWords, DecodeWindowBits, DdbDepth,
                 AdmissionLookahead, DdbRunCapacity>(cmodel_kind(queue.kind),
-                words, queue.commands.size());
-        break;
-    }
-    case rt::QueueKind::MxmDequant: {
-        const auto words = raw_words<ftlpu::IcuRawImemWord128>(packed);
-        if constexpr (TimingAware)
-            result = simulate_timed<ftlpu::MxmDequantInstruction, 128,
-                Latency, Ii, ReservoirWords, DecodeWindowBits, DdbDepth,
-                AdmissionLookahead, DdbRunCapacity>(cmodel_kind(queue.kind),
                 words, queue.commands.size(), activeCapacity,
                 maximumIssueCycle);
         else
-            result = simulate<ftlpu::MxmDequantInstruction, 128, Latency, Ii,
+            result = simulate<ftlpu::SxmInstruction, 96, Latency, Ii,
                 ReservoirWords, DecodeWindowBits, DdbDepth,
                 AdmissionLookahead, DdbRunCapacity>(cmodel_kind(queue.kind),
                 words, queue.commands.size());
@@ -428,7 +403,7 @@ void run_configuration(std::string_view experiment,
         if (result.queue_count == 0) continue;
         std::cout << path.generic_string() << ',' << experiment << ','
                   << kind_name(kind) << ','
-                  << (kind == rt::QueueKind::Mem ? 96 : 128) << ','
+                  << (kind == rt::QueueKind::Mem ? ftlpu::hw::kIcuMemInstructionBits : ftlpu::hw::kIcuSxmInstructionBits) << ','
                   << Latency << ',' << Ii << ',' << ReservoirWords << ','
                   << DecodeWindowBits << ',' << DdbDepth << ','
                   << AdmissionLookahead << ',' << DdbRunCapacity << ",1,"

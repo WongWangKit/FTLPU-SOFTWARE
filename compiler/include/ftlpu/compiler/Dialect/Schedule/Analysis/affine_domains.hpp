@@ -2,10 +2,9 @@
 
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/core/stream.hpp"
-#include "ftlpu/mem/slice.hpp"
+#include "ftlpu/mem/port.hpp"
 #include "ftlpu/sxm/instruction.hpp"
-#include "ftlpu/mxm/control_slice.hpp"
-#include "ftlpu/mxm/weight_dequantizer.hpp"
+#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +132,12 @@ struct MemTransferPairDomain {
 
 // Two physical MXM buffers make dimension-parity selection a small XOR in
 // the ICU instead of a model-specific block-number calculation.
+// Schedule semantics only. Hardware instructions are emitted by the NMX2 planner.
+enum class MxmDataFormat { BFloat16, Float16 };
+enum class MxmAccumulatorDestination { Sram, Stream };
+enum class MxmAccumulatorOutputFormat { Float32, BFloat16 };
+enum class MxmIsMode { Block, Vector };
+
 enum class MxmBufferSelection : std::uint8_t {
     Fixed = 0,
     ToggleDimension0 = 1,
@@ -206,13 +211,13 @@ struct MxmLoadDomain {
 
 struct MxmDequantDomain {
     AffineLoopDomain loop{};
-    MxmDequantInstruction instruction{};
+    std::uint16_t scale_bf16{};
 
     static MxmDequantDomain Dequant(
         AffineLoopDomain loop,
-        MxmDequantInstruction instruction)
+        std::uint16_t scale_bf16)
     {
-        return {loop, instruction};
+        return {loop, scale_bf16};
     }
 };
 
@@ -513,14 +518,14 @@ inline std::size_t mxm_domain_buffer(
     MxmBufferSelection mode,
     const DomainCoordinate& coordinate)
 {
-    MxmControlInstruction::check_weight_buffer(base);
+    if (base >= hw::config::kMxmWeightBuffers) throw std::out_of_range("MXM weight buffer");
     if (mode == MxmBufferSelection::Fixed) return base;
     const auto encoded = static_cast<std::size_t>(mode);
     if (encoded < 1 || encoded > 3)
         throw std::invalid_argument("MXM ICU 3-D buffer mode is invalid");
     const auto dimension = encoded - 1;
     const auto buffer = base ^ (coordinate.index[dimension] & 1U);
-    MxmControlInstruction::check_weight_buffer(buffer);
+    if (buffer >= hw::config::kMxmWeightBuffers) throw std::out_of_range("MXM weight buffer");
     return buffer;
 }
 
@@ -733,28 +738,8 @@ inline void validate_mxm_load_domain(
     const MxmLoadDomain& instruction)
 {
     validate_affine_loop(instruction.loop);
-    if (instruction.opcode
-        == MxmLoadDomainOperation::LoadActivation) {
-        MxmControlInstruction::check_data_format(instruction.data_format);
-        MxmControlInstruction::check_is_mode(
-            instruction.is_mode);
-        for (std::size_t mask = 0; mask < 8; ++mask) {
-            const DomainCoordinate coordinate {{
-                (mask & 1U) != 0 ? instruction.loop.counts[0] - 1 : 0,
-                (mask & 2U) != 0 ? instruction.loop.counts[1] - 1 : 0,
-                (mask & 4U) != 0 ? instruction.loop.counts[2] - 1 : 0,
-            }};
-            static_cast<void>(mxm_domain_buffer(
-                instruction.weight_buffer_base,
-                instruction.weight_buffer_mode, coordinate));
-        }
-        static_cast<void>(MxmControlInstruction::IsLoadActivation(
-            instruction.weight_buffer_base,
-            instruction.weight_stream_base,
-            instruction.data_format,
-            instruction.is_mode));
-        return;
-    }
+    if (instruction.opcode == MxmLoadDomainOperation::LoadActivation)
+        throw std::invalid_argument("NMX2 supports weight-stationary execution");
     if (instruction.opcode != MxmLoadDomainOperation::Load
         && instruction.opcode != MxmLoadDomainOperation::LoadColumn)
         throw std::invalid_argument("MXM load ICU 3-D opcode is invalid");
@@ -772,62 +757,14 @@ inline void validate_mxm_load_domain(
         if (column < 0)
             throw std::out_of_range(
                 "MXM load domain weight column underflows");
-        MxmControlInstruction::check_column(static_cast<std::size_t>(column)
-            / (instruction.opcode == MxmLoadDomainOperation::LoadColumn ? hw::kLanesPerTile : 1));
+        if (static_cast<std::size_t>(column) >= (instruction.opcode == MxmLoadDomainOperation::LoadColumn
+                ? hw::kMxmColumns : hw::kMxmSupercellsPerPlane))
+            throw std::out_of_range("MXM weight column");
         static_cast<void>(mxm_domain_buffer(
             instruction.weight_buffer_base,
             instruction.weight_buffer_mode,
             coordinate));
     }
-    if (instruction.opcode == MxmLoadDomainOperation::LoadColumn) {
-        static_cast<void>(MxmControlInstruction::IWColumn(
-            instruction.weight_buffer_base, instruction.weight_column_base / hw::kLanesPerTile,
-            instruction.weight_column_base % hw::kLanesPerTile, instruction.weight_input_mode,
-            instruction.weight_stream_base));
-        return;
-    }
-    static_cast<void>(MxmControlInstruction::IW(
-        instruction.weight_buffer_base,
-        instruction.weight_column_base,
-        instruction.weight_input_mode,
-        instruction.weight_stream_base));
-}
-
-inline MxmControlInstruction mxm_load_domain_instruction(
-    const MxmLoadDomain& instruction,
-    const DomainCoordinate& coordinate)
-{
-    if (instruction.opcode
-        == MxmLoadDomainOperation::LoadActivation)
-        return MxmControlInstruction::IsLoadActivation(
-            mxm_domain_buffer(instruction.weight_buffer_base,
-                instruction.weight_buffer_mode, coordinate),
-            instruction.weight_stream_base,
-            instruction.data_format,
-            instruction.is_mode);
-    if (instruction.opcode != MxmLoadDomainOperation::Load
-        && instruction.opcode != MxmLoadDomainOperation::LoadColumn)
-        throw std::logic_error("MXM load ICU 3-D opcode is invalid");
-    const auto column = checked_domain_operand(
-        instruction.weight_column_base,
-        instruction.weight_column_strides,
-        coordinate,
-        "MXM load domain weight column");
-    if (column < 0)
-        throw std::out_of_range("MXM load domain weight column underflows");
-    if (instruction.opcode == MxmLoadDomainOperation::LoadColumn)
-        return MxmControlInstruction::IWColumn(
-            mxm_domain_buffer(instruction.weight_buffer_base,
-                instruction.weight_buffer_mode, coordinate),
-            static_cast<std::size_t>(column) / hw::kLanesPerTile,
-            static_cast<std::size_t>(column) % hw::kLanesPerTile,
-            instruction.weight_input_mode, instruction.weight_stream_base);
-    return MxmControlInstruction::IW(
-        mxm_domain_buffer(instruction.weight_buffer_base,
-            instruction.weight_buffer_mode, coordinate),
-        static_cast<std::size_t>(column),
-        instruction.weight_input_mode,
-        instruction.weight_stream_base);
 }
 
 inline void validate_mxm_dequant_domain(
@@ -886,54 +823,9 @@ inline void validate_mxm_compute_domain(
             if (address < 0)
                 throw std::out_of_range(
                     "MXM accumulator-read domain accumulator address underflows");
-            MxmControlInstruction::check_accumulator_address(
-                static_cast<std::size_t>(address));
+            if (static_cast<std::size_t>(address) >= hw::kMxmAccumulatorRows)
+                throw std::out_of_range("MXM accumulator read");
         }
-        static_cast<void>(MxmControlInstruction::AccumulatorRead(
-            instruction.accumulator_address_base,
-            instruction.result_stream_base,
-            instruction.regular_mode.accumulator_clear,
-            instruction.regular_mode.accumulator_output_format,
-            instruction.regular_mode.accumulator_destination));
-        return;
-    }
-    if (instruction.opcode
-        == MxmComputeDomainOperation::StreamCompute) {
-        validate_mxm_compute_mode(instruction.regular_mode);
-        MxmControlInstruction::check_data_format(instruction.data_format);
-        MxmControlInstruction::check_is_mode(
-            instruction.is_mode);
-        MxmControlInstruction::check_column(
-            instruction.accumulator_column);
-        for (std::size_t mask = 0; mask < 8; ++mask) {
-            const DomainCoordinate coordinate {{
-                (mask & 1U) != 0 ? instruction.loop.counts[0] - 1 : 0,
-                (mask & 2U) != 0 ? instruction.loop.counts[1] - 1 : 0,
-                (mask & 4U) != 0 ? instruction.loop.counts[2] - 1 : 0,
-            }};
-            static_cast<void>(mxm_domain_buffer(
-                instruction.weight_buffer_base,
-                instruction.weight_buffer_mode, coordinate));
-            const auto address = checked_domain_operand(
-                instruction.accumulator_address_base,
-                instruction.accumulator_address_strides,
-                coordinate,
-                "MXM decode stream-compute domain accumulator address");
-            if (address < 0)
-                throw std::out_of_range(
-                    "MXM decode stream-compute domain accumulator address underflows");
-            MxmControlInstruction::check_accumulator_address(
-                static_cast<std::size_t>(address));
-        }
-        static_cast<void>(MxmControlInstruction::IsStreamCompute(
-            instruction.weight_buffer_base,
-            instruction.result_stream_base,
-            instruction.data_format,
-            instruction.accumulator_address_base,
-            instruction.accumulator_column,
-            instruction.regular_mode.accumulator_destination,
-            instruction.regular_mode.accumulator_clear,
-            instruction.is_mode));
         return;
     }
     if (instruction.opcode != MxmComputeDomainOperation::Compute)
@@ -953,7 +845,6 @@ inline void validate_mxm_compute_domain(
             "MXM compute domain terminal dimension is invalid");
     validate_mxm_compute_mode(instruction.regular_mode);
     validate_mxm_compute_mode(instruction.terminal_mode);
-    MxmControlInstruction::check_data_format(instruction.data_format);
     const auto rowCount = instruction.loop.counts[0];
     if (rowCount > 1 && instruction.accumulator_row_stride
         > std::numeric_limits<std::size_t>::max() / (rowCount - 1))
@@ -983,67 +874,9 @@ inline void validate_mxm_compute_domain(
         if (base > std::numeric_limits<std::size_t>::max() - rowSpan)
             throw std::overflow_error(
                 "MXM compute domain accumulator row address overflows");
-        MxmControlInstruction::check_accumulator_address(base + rowSpan);
+        if (base + rowSpan >= hw::kMxmAccumulatorRows)
+            throw std::out_of_range("MXM accumulator row");
     }
-    for (const auto mode : {instruction.regular_mode,
-             instruction.terminal_mode})
-        static_cast<void>(MxmControlInstruction::Compute(
-            instruction.weight_buffer_base,
-            instruction.activation_stream_base,
-            instruction.result_stream_base,
-            instruction.accumulator_address_base,
-            instruction.accumulator_row_stride,
-            mode.accumulator_destination,
-            instruction.data_format,
-            mode.accumulator_clear,
-            mode.accumulator_output_format));
-}
-
-inline MxmControlInstruction mxm_compute_domain_instruction(
-    const MxmComputeDomain& instruction,
-    const DomainCoordinate& coordinate)
-{
-    const auto address = checked_domain_operand(
-        instruction.accumulator_address_base,
-        instruction.accumulator_address_strides,
-        coordinate,
-        "MXM compute domain accumulator address");
-    if (address < 0)
-        throw std::out_of_range(
-            "MXM compute domain accumulator address underflows");
-    if (instruction.opcode == MxmComputeDomainOperation::AccumulatorRead)
-        return MxmControlInstruction::AccumulatorRead(
-            static_cast<std::size_t>(address),
-            instruction.result_stream_base,
-            instruction.regular_mode.accumulator_clear,
-            instruction.regular_mode.accumulator_output_format,
-            instruction.regular_mode.accumulator_destination);
-    if (instruction.opcode
-        == MxmComputeDomainOperation::StreamCompute)
-        return MxmControlInstruction::IsStreamCompute(
-            mxm_domain_buffer(instruction.weight_buffer_base,
-                instruction.weight_buffer_mode, coordinate),
-            instruction.result_stream_base,
-            instruction.data_format,
-            static_cast<std::size_t>(address),
-            instruction.accumulator_column,
-            instruction.regular_mode.accumulator_destination,
-            instruction.regular_mode.accumulator_clear,
-            instruction.is_mode);
-    if (instruction.opcode != MxmComputeDomainOperation::Compute)
-        throw std::logic_error("MXM compute ICU 3-D opcode is invalid");
-    const auto mode = mxm_domain_compute_mode(instruction, coordinate);
-    return MxmControlInstruction::Compute(
-        mxm_domain_buffer(instruction.weight_buffer_base,
-            instruction.weight_buffer_mode, coordinate),
-        instruction.activation_stream_base,
-        instruction.result_stream_base,
-        static_cast<std::size_t>(address),
-        instruction.accumulator_row_stride,
-        mode.accumulator_destination,
-        instruction.data_format,
-        mode.accumulator_clear,
-        mode.accumulator_output_format);
 }
 
 } // namespace detail

@@ -7,13 +7,9 @@ namespace ftlpu::software::runtime {
 
 inline constexpr unsigned kMoeTileWidth = 32;
 inline constexpr unsigned kMoeTileRows = 2;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 // Two contiguous byte planes each for Gate, Up and Down, plus four
 // broadcast zero planes for the mirrored VXM inputs.
 inline constexpr unsigned kMoeTileSegments = 10;
-#else
-inline constexpr unsigned kMoeTileSegments = 20;
-#endif
 
 // The Tensor IR physical ports and the device template use the same layout.
 struct MoeTilePort {

@@ -20,7 +20,6 @@ struct BinaryProgram;
 
 inline std::size_t prime_program_frontends(InstructionControlUnit& icu)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     icu.for_each_program_queue([](auto& queue) {
         if (queue.imem_occupancy()) queue.launch();
     });
@@ -30,9 +29,6 @@ inline std::size_t prime_program_frontends(InstructionControlUnit& icu)
         ++cycles;
     }
     return cycles;
-#else
-    return icu.prime_raw_macro_frontends();
-#endif
 }
 
 enum class QueueKind : std::uint16_t {
@@ -75,23 +71,22 @@ inline QueueCommand encode_vxm_topk_command(const VxmTopKInstruction& instructio
 {
     const auto packet = encode_vxm_topk(instruction);
     return {0, InstructionKind::Vxm, 3,
-        {std::uint32_t(packet.control), std::uint32_t(packet.control >> 32), packet.immediate_bits}};
+        {std::uint32_t(packet), std::uint32_t(packet >> 32), 0}};
 }
 
 inline bool is_vxm_topk_command(const QueueCommand& command)
 {
     return command.command == 0 && command.instruction_kind == InstructionKind::Vxm
-        && is_vxm_topk({command.words[0], 0});
+        && (command.words[0] & 0xfu) == VxmTopKInstruction::opcode;
 }
 
 inline VxmTopKInstruction decode_vxm_topk_command(const QueueCommand& command)
 {
     if (!is_vxm_topk_command(command) || command.word_count != 3 ||
-        !command.extension_words.empty() || command.words[3])
+        !command.extension_words.empty() || command.words[2] || command.words[3])
         throw std::invalid_argument("invalid VXM TOPK binary command");
-    return decode_vxm_topk({
-        std::uint64_t(command.words[0]) | (std::uint64_t(command.words[1]) << 32),
-        command.words[2]});
+    return decode_vxm_topk(
+        std::uint64_t(command.words[0]) | (std::uint64_t(command.words[1]) << 32));
 }
 
 // Word-aligned physical i-MEM bytes retained by the binary reader for an
@@ -166,7 +161,7 @@ inline QueueCommand encode_macro_schedule_command(
             "ICU macro schedule does not fit the binary descriptor");
     if (static_cast<std::uint8_t>(schedule.induction_target)
         > static_cast<std::uint8_t>(
-            IcuInductionTarget::MxmAccumulatorAddress))
+            IcuInductionTarget::MemAddress))
         throw std::invalid_argument("ICU macro has an invalid induction target");
 
     instruction.command = static_cast<isa::EncodedIcuCommand>(
@@ -310,12 +305,6 @@ inline C2cDmaIcuPacket decode_c2c_dma_icu_packet(
 class IcuProgram {
 public:
     void emit_mem(std::size_t cycle, std::size_t column, MemInstruction instruction);
-    void emit_mxm_load(std::size_t cycle, std::size_t mxm, MxmControlInstruction instruction);
-    void emit_mxm_dequant(std::size_t cycle, std::size_t mxm, MxmDequantInstruction instruction);
-    void emit_mxm_compute(std::size_t cycle, std::size_t mxm, MxmControlInstruction instruction);
-    void emit_vxm(std::size_t cycle, std::size_t alu,
-        VxmChainDepth depth, VxmLaneAluInstruction instruction);
-    void emit_vxm(std::size_t cycle, std::size_t alu, VxmLaneAluInstruction instruction);
     void emit_sxm_transpose(std::size_t cycle, Hemisphere hemisphere, SxmInstruction instruction);
     void emit_sxm_permute(std::size_t cycle, Hemisphere hemisphere, SxmInstruction instruction);
 
@@ -333,20 +322,9 @@ private:
     };
 
     using MemQueue = std::vector<ScheduledInstruction<MemInstruction>>;
-    using MxmQueue = std::vector<ScheduledInstruction<MxmControlInstruction>>;
-    using MxmDequantQueue =
-        std::vector<ScheduledInstruction<MxmDequantInstruction>>;
-    struct VxmInstruction {
-        VxmChainDepth depth{VxmChainDepth::Eight};
-        VxmLaneAluInstruction instruction{};
-    };
-    using VxmQueue = std::vector<ScheduledInstruction<VxmInstruction>>;
     using SxmQueue = std::vector<ScheduledInstruction<SxmInstruction>>;
 
     void check_mem_column(std::size_t column) const;
-    void check_mxm(std::size_t mxm) const;
-    void check_vxm_alu(std::size_t alu) const;
-
     template <typename Instruction, typename EncodeFn>
     static std::vector<QueueCommand> encode_scheduled_queue(
         std::vector<ScheduledInstruction<Instruction>> events,
@@ -361,11 +339,6 @@ private:
         EmitFn emit);
 
     std::array<MemQueue, InstructionControlUnit::kMemQueues> mem_{};
-    std::array<MxmQueue, InstructionControlUnit::kMxmQueues> mxm_load_{};
-    std::array<MxmDequantQueue, InstructionControlUnit::kMxmQueues>
-        mxm_dequant_{};
-    std::array<MxmQueue, InstructionControlUnit::kMxmQueues> mxm_compute_{};
-    std::array<VxmQueue, InstructionControlUnit::kVxmQueues> vxm_{};
     std::array<SxmQueue, hw::kHemispheres> sxm_transpose_{};
     std::array<SxmQueue, hw::kHemispheres> sxm_permute_{};
     std::size_t last_cycle_{0};

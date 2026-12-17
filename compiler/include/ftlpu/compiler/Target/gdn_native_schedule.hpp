@@ -45,7 +45,7 @@ class GdnNativeLowering {
     static constexpr std::size_t fifoEdge=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
     void fifoTile() {
         for (std::size_t side=0;side<2;++side)
-            p_.sxm.push_back({side,t_,1,32,SxmInstruction::Transpose({{16},{17}},{{32},{33}})});
+            p_.sxm.push_back({side,t_,1,32,SxmInstruction::FifoTranspose({16},{32})});
     }
     void fifoWords(bool write,std::size_t pair,std::size_t address,std::size_t count,
                    std::size_t beat,std::int64_t stride) {
@@ -60,22 +60,22 @@ class GdnNativeLowering {
                 : MemAddressDomain::Read(loop,rows,StreamId::East(16+b))});
         }
     }
-    void vxm(std::size_t queue,std::size_t time,VxmLaneAluInstruction i) {
-        p_.vxm.push_back({queue,time,VxmCompactInstructionCodec::encode(queue,VxmChainDepth::Two,i)});
+    void vxm(std::size_t queue,std::size_t time,SolveStage i) {
+        p_.vxm.push_back({queue,time,i});
     }
-    void binary_words(GdnTensor a,GdnTensor b,GdnTensor out,VxmAluOpcode op,
+    void binary_words(GdnTensor a,GdnTensor b,GdnTensor out,rtl::VxmOperation op,
                       bool broadcast=false,bool immediate=false,float value=0) {
         const auto count=out.words();
         mem(a.pair,t_-1,a.base,count,1,false);
         if(!immediate) mem(b.pair,t_-1,b.base,count,broadcast?0:1,true);
-        VxmLaneAluInstruction head{op,VxmLaneOperand::StreamBFloat16(),
-            immediate?VxmLaneOperand::Imm(value):VxmLaneOperand::StreamBFloat16()};
-        head.precision=VxmAluPrecision::Float32; head.repeat_count=count;
-        VxmLaneAluInstruction tail{VxmAluOpcode::Bypass,VxmLaneOperand::Previous()};
-        tail.precision=VxmAluPrecision::Float32; tail.repeat_count=count;
-        tail.output_type=VxmCastTarget::BFloat16; tail.output_stream=0;
+        SolveStage head{op,SolveOperand::StreamBFloat16(),
+            immediate?SolveOperand::Imm(value):SolveOperand::StreamBFloat16()};
+        head.repeat_count=count;
+        SolveStage tail{rtl::VxmOperation::Bypass,SolveOperand::Previous()};
+        tail.repeat_count=count;
+        tail.output_type=rtl::Format::Bf16; tail.output_stream=0;
         vxm(0,t_-1,head); vxm(1,t_-1,tail);
-        mem(out.pair,t_+(op==VxmAluOpcode::Multiply?3:2),out.base,count,1,false,true);
+        mem(out.pair,t_+(op==rtl::VxmOperation::Multiply?3:2),out.base,count,1,false,true);
         // Serialize aliasing MEM queues through their round-trip transport,
         // rather than imposing a fixed 48-cycle gap on every vector row.
         const auto guard = 2*((std::max({a.pair,b.pair,out.pair})+1)
@@ -83,14 +83,14 @@ class GdnNativeLowering {
         t_+=count+(use_mxm_?guard:48);
     }
     void mac_packets(std::size_t count) {
-        VxmLaneAluInstruction head{VxmAluOpcode::Multiply,VxmLaneOperand::StreamBFloat16(),VxmLaneOperand::StreamBFloat16()};
-        head.precision=VxmAluPrecision::Float32;head.repeat_count=count;vxm(0,t_-1,head);
+        SolveStage head{rtl::VxmOperation::Multiply,SolveOperand::StreamBFloat16(),SolveOperand::StreamBFloat16()};
+        head.repeat_count=count;vxm(0,t_-1,head);
         std::size_t time=t_-1;
         auto add=[&](std::size_t n,bool reset,bool emit){
-            VxmLaneAluInstruction i{VxmAluOpcode::Add,VxmLaneOperand::Previous(),VxmLaneOperand::Acc()};
-            i.precision=VxmAluPrecision::Float32;i.repeat_count=n;
+            SolveStage i{rtl::VxmOperation::Add,SolveOperand::Previous(),SolveOperand::Acc()};
+            i.repeat_count=n;
             i.accumulator_write=true;i.accumulator_reset=reset;i.accumulator_emit=emit;
-            if(emit){i.output_type=VxmCastTarget::BFloat16;i.output_stream=0;}
+            if(emit){i.output_type=rtl::Format::Bf16;i.output_stream=0;}
             vxm(1,time++,i);
         };
         if(count==1)add(1,true,true);
@@ -103,11 +103,9 @@ public:
         for(auto [pair,address,value]:std::vector<std::tuple<std::size_t,std::size_t,float>>{
                 {6,0,1.f},{26,32,0.f},{28,0,0.f},{30,0,0.f},
                 {32,0,0.f},{34,0,0.f},{36,0,0.f},{38,0,0.f},{40,0,0.f}}){
-            VxmLaneAluInstruction head{VxmAluOpcode::Bypass,VxmLaneOperand::Imm(value),VxmLaneOperand::Imm(value)};
-            head.precision=VxmAluPrecision::Float32;
-            VxmLaneAluInstruction tail{VxmAluOpcode::Bypass,VxmLaneOperand::Previous()};
-            tail.precision=VxmAluPrecision::Float32;
-            tail.output_type=VxmCastTarget::BFloat16;tail.output_stream=0;
+            SolveStage head{rtl::VxmOperation::Bypass,SolveOperand::Imm(value),SolveOperand::Imm(value)};
+            SolveStage tail{rtl::VxmOperation::Bypass,SolveOperand::Previous()};
+            tail.output_type=rtl::Format::Bf16;tail.output_stream=0;
             vxm(0,t_-1,head);vxm(1,t_-1,tail);
             mem(pair,t_+2,address,1,0,false,true);t_+=use_mxm_?32:64;
         }
@@ -125,7 +123,7 @@ public:
         finish("constants.diagonal");
     }
     void binary(const std::string& name,GdnTensor a,GdnTensor b,GdnTensor out,
-                VxmAluOpcode op,bool scale_rows=false,bool fixed_scale=false,
+                rtl::VxmOperation op,bool scale_rows=false,bool fixed_scale=false,
                 bool immediate=false,float value=0) {
         begin();
         if(use_mxm_ && out.pair!=a.pair && (immediate || out.pair!=b.pair)) {
@@ -134,7 +132,7 @@ public:
             const auto words=out.words(), count=out.rows*words;
             const auto matrixMem=[&](GdnTensor tensor,bool rhs,bool write,
                                      std::int64_t inner,std::int64_t outer){
-                const auto latency=op==VxmAluOpcode::Multiply?3:2;
+                const auto latency=op==rtl::VxmOperation::Multiply?3:2;
                 for(std::size_t side=0;side<2;++side)for(std::size_t byte=0;byte<2;++byte){
                     const auto hop=(tensor.pair+byte)/hw::kMemSlicesPerGroup;
                     AffineLoopDomain loop{0,{words,out.rows,1},{1,words,1}};
@@ -146,12 +144,12 @@ public:
             };
             matrixMem(a,false,false,1,a.words());
             if(!immediate)matrixMem(b,true,false,scale_rows?0:1,fixed_scale?0:b.words());
-            VxmLaneAluInstruction head{op,VxmLaneOperand::StreamBFloat16(),
-                immediate?VxmLaneOperand::Imm(value):VxmLaneOperand::StreamBFloat16()};
-            head.precision=VxmAluPrecision::Float32;head.repeat_count=count;
-            VxmLaneAluInstruction tail{VxmAluOpcode::Bypass,VxmLaneOperand::Previous()};
-            tail.precision=VxmAluPrecision::Float32;tail.repeat_count=count;
-            tail.output_type=VxmCastTarget::BFloat16;tail.output_stream=0;
+            SolveStage head{op,SolveOperand::StreamBFloat16(),
+                immediate?SolveOperand::Imm(value):SolveOperand::StreamBFloat16()};
+            head.repeat_count=count;
+            SolveStage tail{rtl::VxmOperation::Bypass,SolveOperand::Previous()};
+            tail.repeat_count=count;
+            tail.output_type=rtl::Format::Bf16;tail.output_stream=0;
             vxm(0,t_-1,head);vxm(1,t_-1,tail);
             matrixMem(out,false,true,1,words);
             t_+=count+16;
@@ -277,38 +275,38 @@ public:
                 temp{32,0,32,128},aux{34,0,32,128},beta{48,0,32,32};
             transpose_chunk_key(prefix+"key_transpose",k,kt);
             if(broadcast_gates){
-                binary(prefix+"alpha",{20,chunk*32,32,32},{6,0,1,32},{46,0,32,32},VxmAluOpcode::Multiply,true,true);
-                binary(prefix+"beta",{22,chunk*32,32,32},{6,0,1,32},{48,0,32,32},VxmAluOpcode::Multiply,true,true);
+                binary(prefix+"alpha",{20,chunk*32,32,32},{6,0,1,32},{46,0,32,32},rtl::VxmOperation::Multiply,true,true);
+                binary(prefix+"beta",{22,chunk*32,32,32},{6,0,1,32},{48,0,32,32},rtl::VxmOperation::Multiply,true,true);
             }else{
                 expand(prefix+"alpha",{20,chunk,1,32},46);expand(prefix+"beta",{22,chunk,1,32},48);
             }
             for(std::size_t row=0;row<32;++row){
                 binary(prefix+"gamma"+std::to_string(row),row?gamma.row(row-1):GdnTensor{6,0,1,32},
-                    {46,row,1,32},gamma.row(row),VxmAluOpcode::Multiply);
+                    {46,row,1,32},gamma.row(row),rtl::VxmOperation::Multiply);
                 binary(prefix+"decay_mul"+std::to_string(row),rmat.row(row?row-1:32),
-                    {46,row,1,32},{32,0,1,32},VxmAluOpcode::Multiply);
-                binary(prefix+"decay_diag"+std::to_string(row),{32,0,1,32},{6,1+row,1,32},rmat.row(row),VxmAluOpcode::Add);
+                    {46,row,1,32},{32,0,1,32},rtl::VxmOperation::Multiply);
+                binary(prefix+"decay_diag"+std::to_string(row),{32,0,1,32},{6,1+row,1,32},rmat.row(row),rtl::VxmOperation::Add);
             }
             product(prefix+"KKt",k,kt,{28,0,32,32});
-            binary(prefix+"gram_decay",{28,0,32,32},rmat,{32,0,32,32},VxmAluOpcode::Multiply);
-            binary(prefix+"negative_beta",beta,beta,{46,0,32,32},VxmAluOpcode::Multiply,false,false,true,-1);
-            binary(prefix+"negative_L",{32,0,32,32},{46,0,32,32},{8,0,32,32},VxmAluOpcode::Multiply,true);
+            binary(prefix+"gram_decay",{28,0,32,32},rmat,{32,0,32,32},rtl::VxmOperation::Multiply);
+            binary(prefix+"negative_beta",beta,beta,{46,0,32,32},rtl::VxmOperation::Multiply,false,false,true,-1);
+            binary(prefix+"negative_L",{32,0,32,32},{46,0,32,32},{8,0,32,32},rtl::VxmOperation::Multiply,true);
             product(prefix+"KS",k,s,{30,0,32,128});
-            binary(prefix+"history_decay",{30,0,32,128},gamma,temp,VxmAluOpcode::Multiply,true);
-            binary(prefix+"rhs_difference",v,temp,aux,VxmAluOpcode::Subtract);
-            binary(prefix+"rhs_beta",aux,beta,{2,0,32,128},VxmAluOpcode::Multiply,true);
+            binary(prefix+"history_decay",{30,0,32,128},gamma,temp,rtl::VxmOperation::Multiply,true);
+            binary(prefix+"rhs_difference",v,temp,aux,rtl::VxmOperation::Subtract);
+            binary(prefix+"rhs_beta",aux,beta,{2,0,32,128},rtl::VxmOperation::Multiply,true);
             solve(prefix+"solve");
             product(prefix+"QS",q,s,{38,0,32,128});
-            binary(prefix+"output_history",{38,0,32,128},gamma,temp,VxmAluOpcode::Multiply,true);
+            binary(prefix+"output_history",{38,0,32,128},gamma,temp,rtl::VxmOperation::Multiply,true);
             product(prefix+"QKt",q,kt,{36,0,32,32});
-            binary(prefix+"attention_decay",{36,0,32,32},rmat,{28,0,32,32},VxmAluOpcode::Multiply);
+            binary(prefix+"attention_decay",{36,0,32,32},rmat,{28,0,32,32},rtl::VxmOperation::Multiply);
             product(prefix+"attention_D",{28,0,32,32},{0,0,32,128},aux);
-            binary(prefix+"output",temp,aux,{40,chunk*128,32,128},VxmAluOpcode::Add);
+            binary(prefix+"output",temp,aux,{40,chunk*128,32,128},rtl::VxmOperation::Add);
             expand(prefix+"last_decay",rmat.row(31),46);
-            binary(prefix+"state_D",{0,0,32,128},{46,0,32,32},aux,VxmAluOpcode::Multiply,true);
+            binary(prefix+"state_D",{0,0,32,128},{46,0,32,32},aux,rtl::VxmOperation::Multiply,true);
             product(prefix+"state_update",kt,aux,{44,0,128,128});
-            binary(prefix+"state_history",s,gamma.row(31),{42,0,128,128},VxmAluOpcode::Multiply,true,true);
-            binary(prefix+"state_add",{42,0,128,128},{44,0,128,128},s,VxmAluOpcode::Add);
+            binary(prefix+"state_history",s,gamma.row(31),{42,0,128,128},rtl::VxmOperation::Multiply,true,true);
+            binary(prefix+"state_add",{42,0,128,128},{44,0,128,128},s,rtl::VxmOperation::Add);
         }
         return std::move(epochs_);
     }

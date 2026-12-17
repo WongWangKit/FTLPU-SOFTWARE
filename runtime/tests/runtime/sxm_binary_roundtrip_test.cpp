@@ -1,6 +1,8 @@
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 
+#include "ftlpu/system/stream_topology_builder.hpp"
+#include "ftlpu/sxm/config.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
@@ -14,14 +16,6 @@ void require(bool condition, const char* message)
     if (!condition) throw std::logic_error(message);
 }
 
-ftlpu::SxmInstruction::StreamList streamRange(
-    std::size_t first, std::size_t count)
-{
-    auto streams = ftlpu::SxmInstruction::StreamList {};
-    for (std::size_t index = 0; index < count; ++index)
-        streams.push_back(ftlpu::SxmStreamId {first + index});
-    return streams;
-}
 
 } // namespace
 
@@ -32,22 +26,23 @@ try {
     using namespace ftlpu;
     using namespace ftlpu::software::runtime;
     IcuProgram icu_program;
-    auto source_streams = SxmInstruction::StreamList {};
-    auto destination_streams = SxmInstruction::StreamList {};
-    for (std::size_t stream = 0; stream < 16; ++stream) {
-        source_streams.push_back(SxmStreamId {stream});
-        destination_streams.push_back(SxmStreamId {16 + stream});
+    const auto transpose = SxmInstruction::LocalTranspose({2}, {8});
+    const auto rotate = SxmInstruction::VectorRotate({16}, {32}, 1);
+    const auto layout = make_configured_stream_layout();
+    const auto start = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns + 32;
+    const auto rotate_start = start + 2 * sxm_config::lanes + hw::kTileRows;
+    for (std::size_t byte = 0; byte < 2; ++byte) {
+        const auto delay = software::stream_timing::issue_distance(
+            layout.mem_ports.output_column(byte, StreamDirection::East),
+            layout.sxm_ports.input_column(StreamDirection::East));
+        const auto queue = byte * hw::kMemBanksPerSlice;
+        for (std::size_t beat = 0; beat < sxm_config::lanes; ++beat)
+            icu_program.emit_mem(start + beat - delay, queue,
+                MemInstruction::Read(beat, StreamId::East(2 + byte)));
+        icu_program.emit_mem(rotate_start - delay, queue, MemInstruction::Read(0, StreamId::East(16 + byte)));
     }
-    auto transpose = SxmInstruction::Transpose(
-        std::move(source_streams), std::move(destination_streams));
-    icu_program.emit_sxm_transpose(7, Hemisphere::East, transpose);
-
-    auto permute = SxmInstruction::Permute(
-        streamRange(16, 16), streamRange(32, 16),
-        SxmInstruction::identity_map());
-    permute.output_row = 5;
-    permute.output_tile = 2;
-    icu_program.emit_sxm_permute(12, Hemisphere::East, permute);
+    icu_program.emit_sxm_transpose(start, Hemisphere::East, transpose);
+    icu_program.emit_sxm_permute(rotate_start, Hemisphere::East, rotate);
 
     BinaryProgram program;
     program.hardware.mxms_per_hemisphere = 1;
@@ -63,14 +58,9 @@ try {
     binding.bank = 1;
     program.bindings.push_back(binding);
     program.timelines.push_back({"rmsnorm.transpose", 7, 13});
-    program.max_cycle=32;
-    program.queues={
-        {QueueKind::SxmTranspose,0,{encode_macro_schedule_command(encode_sxm_command(transpose),
-            {7,1,1,0,1,1,0,IcuInductionTarget::None})}},
-        {QueueKind::SxmPermute,0,{encode_macro_schedule_command(encode_sxm_command(permute),
-            {12,4,2,0,1,1,0,IcuInductionTarget::None})}},
-        {QueueKind::SxmPermute,1,{encode_macro_schedule_command(encode_sxm_command(permute),
-            {20,4,1,0,2,8,0,IcuInductionTarget::None})}}};
+    program.max_cycle = rotate_start + sxm_config::rotate_latency + hw::kTileRows;
+    program.queues = icu_program.encode_queues();
+    std::erase_if(program.queues, [](const auto& q) { return q.commands.empty(); });
     const auto path = std::filesystem::path(argv[1]);
     std::filesystem::create_directories(path.parent_path());
     write_binary_program(program, path);
@@ -99,46 +89,22 @@ try {
             && decoded.memory_floors[0].first_free_row == 8192
             && decoded.memory_floors[0].bank == 1,
         "per-slice MEM floor was not preserved");
-    bool found = false;
+    require(decoded.queues.size() == 4, "missing SXM queues");
     for (const auto& queue : decoded.queues) {
-        if (queue.kind != QueueKind::SxmPermute || queue.index != 0 || queue.commands.empty())
-            continue;
-        const auto instruction = std::find_if(
-            queue.commands.begin(), queue.commands.end(),
-            [](const QueueCommand& command) {
-                return command.instruction_kind
-                    == InstructionKind::Sxm;
-            });
-        require(instruction != queue.commands.end(),
-            "SXM instruction kind was not preserved");
-        const auto& command = *instruction;
-        require(command.instruction_kind == InstructionKind::Sxm, "SXM instruction kind was not preserved");
-        require((command.words[3] & 0xffu) == 5
-                && ((command.words[3] >> 8) & 0xffu) == 0xffu
-                && ((command.words[3] >> 16) & 0xffu) == 2,
-            "SXM row/tile selectors were not preserved");
-        const auto schedule=decode_macro_schedule_command(command);
-        require(schedule.inner_count==4 && schedule.inner_interval==2,"SXM Macro repeat lost");
-        require(command.extension_words.size()==9+2+16+16+SxmInstruction::kTotalLanes,
-            "SXM native map payload lost");
-        found = true;
+        if (queue.kind == QueueKind::Mem) continue;
+        const auto& expected = queue.kind == QueueKind::SxmTranspose ? transpose : rotate;
+        const auto& command = queue.commands.back();
+        const auto actual = decode_sxm_command(command);
+        require(actual.opcode == expected.opcode && actual.src_streams == expected.src_streams &&
+                actual.dst_streams == expected.dst_streams && actual.shift_distance == expected.shift_distance,
+            "SXM stream operand changed during binary roundtrip");
+        auto malformed = command;
+        malformed.words[2] = 1;
+        bool invalid = false;
+        try { (void)decode_sxm_command(malformed); }
+        catch (const std::invalid_argument&) { invalid = true; }
+        require(invalid, "SXM decoder accepted reserved bits");
     }
-    require(found, "serialized SXM permute queue is missing");
-    const auto tileQueue = std::find_if(decoded.queues.begin(),
-        decoded.queues.end(), [](const QueueProgram& queue) {
-            return queue.kind == QueueKind::SxmPermute
-                && queue.index == 1;
-        });
-    require(tileQueue != decoded.queues.end()
-            && tileQueue->commands.size() == 1
-            && is_macro_schedule_command(tileQueue->commands.front()),
-        "SXM Macro did not survive binary round-trip");
-    const auto tile = decode_macro_schedule_command(
-        tileQueue->commands.front());
-    require(tile.start_cycle == 20
-            && tile.inner_count == 4
-            && tile.outer_count == 2,
-        "SXM Macro schedule was not preserved");
 
     auto incompatible = decoded;
     incompatible.target_name = "incompatible-test-target";
@@ -160,16 +126,12 @@ try {
         "CModel instance did not select the executable MXM topology");
     runtime.run_cycles(program.max_cycle+128);
 
-    auto legacy = decoded;
-    legacy.target_name = "test-owned-legacy-hardware";
-    legacy.hardware.mxms_per_hemisphere = 2;
-    legacy.hardware.mxm_local_dequant_enabled = 0;
-    legacy.hardware.mxm_block_compute_enabled = 0;
-    legacy.target_abi = executable_target_abi(legacy.hardware);
-    runtime.load(legacy);
-    require(system->hardware_configuration().mxms_per_hemisphere == 2,
-        "CModel instance did not select the legacy test configuration");
-    runtime.run_cycles(program.max_cycle+128);
+    auto retired = decoded;
+    retired.queues.push_back({QueueKind::MxmCompute, 0, {{0, InstructionKind::Mxm, 2, {}}}});
+    bool old_queue_rejected = false;
+    try { (void)prepare_program_images(retired, 0); }
+    catch (const std::invalid_argument&) { old_queue_rejected = true; }
+    require(old_queue_rejected, "retired distributed MXM queue accepted");
 
     auto oversized = decoded;
     oversized.hardware.mxms_per_hemisphere =

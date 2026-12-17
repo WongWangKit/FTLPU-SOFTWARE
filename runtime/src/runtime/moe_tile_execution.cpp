@@ -2,9 +2,7 @@
 #include "ftlpu/software/runtime/moe_tile_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/software/runtime/moe_native_weights.hpp"
-#endif
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -42,30 +40,12 @@ const RoutingDescriptor &find(const rt::BinaryProgram &program, RoutingOpcode op
 
 void stage_router(C2cDmaSystem &system, const std::vector<std::uint16_t> &router,
                   const std::vector<std::uint16_t> &shared_gate) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   const auto h = shared_gate.size();
   rt::stage_native_router(system, [&](unsigned output, unsigned input) -> std::uint16_t {
     const auto experts = router.size() / h;
     if (output < experts) return router[output * h + input];
     return output == experts ? shared_gate[input] : 0;
   }, static_cast<unsigned>(h));
-#else
-  auto &mem = system.chip().mem_array(Hemisphere::West);
-  const auto experts = router.size() / width;
-  for (unsigned output = 0; output < width; ++output)
-    for (unsigned input = 0; input < width; ++input) {
-      std::uint16_t bits = 0;
-      if (output < experts)
-        bits = router[output * width + input];
-      if (output == experts)
-        bits = shared_gate[input];
-      for (unsigned p = 0; p < 2; ++p) {
-        const auto slice = (output % 8) * 2 + p;
-        mem.set_sram_byte(slice, slice >= 4 && slice < 8 ? 0 : 1,
-                          128 + output / 8, input, std::uint8_t(bits >> (8 * p)));
-      }
-    }
-#endif
 }
 
 struct ExpertWeights {
@@ -87,7 +67,6 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
     const auto &down = weights[expert]->down;
     for (unsigned index = 0; index < count; ++index) {
       const auto segment = expert_weight_segment(table, base + index);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
       const bool restore = first && (index == 4 || index == 5);
       if (index < 6 && segment.vector_count != columns * (h / width) + (restore ? width : 0))
         throw std::invalid_argument("inconsistent NMX2 expert panel count");
@@ -99,24 +78,6 @@ void stage_experts(C2cDmaSystem &system, const ExpertWeightTableDescriptor &tabl
               return std::uint16_t(input - columns == output ? 0x3f80 : 0); // BF16 identity
             return down[output * intermediate + first + input];
           }, h);
-#else
-      if (segment.vector_count != (index < 16 ? 12u : 1u))
-        throw std::invalid_argument("unexpected BF16 tile weight segment size");
-      for (unsigned row = 0; row < segment.vector_count; ++row) {
-        C2cVector vector{};
-        if (index < 16)
-          for (unsigned input = 0; input < width; ++input) {
-            const auto projection = row / 4;
-            const auto output = (row % 4) * 8 + index / 2;
-            const auto bits = projection < 2 ? gate_up[(projection * intermediate + output) * width + input]
-                                             : down[output * intermediate + input];
-            vector.payload[input / hw::kLanesPerTile][input % hw::kLanesPerTile] =
-                std::uint8_t(bits >> (8 * (index % 2)));
-          }
-        system.ddr4().initialize_vector(
-            segment.ddr_address + row * hw::kPhysicalVectorBytes, vector);
-      }
-#endif
     }
   }
 }
@@ -233,7 +194,6 @@ void collect(rt::MoeTileReport &totals, rt::CModelRuntime &runtime, const TspSli
       totals.assignments.at(mapping[e]).push_back({token + a.token, a.slot, a.weight_bits});
     }
   totals.contributions += chip.routing_combine().statistics().contributions;
-  totals.gate_hits += chip.expert_macros().gate_weight_hits();
 }
 } // namespace
 
@@ -283,15 +243,10 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
         find(block, RoutingOpcode::Dispatch).dispatch.block_rows != task_rows ||
         table.experts != route.experts + 1 || find(block, RoutingOpcode::Address).address.source.columns != h)
       throw std::invalid_argument("expected compatible Qwen3-Next BF16 MoE pages");
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     const auto vectors = expert_weight_segment(table, table.words.at(0)).vector_count;
     const auto columns = vectors / blocks;
     if (!columns || vectors % h || columns > 8 * width)
       throw std::invalid_argument("invalid NMX2 expert page width");
-#else
-    if (h != width) throw std::invalid_argument("legacy MoE requires H=32");
-    constexpr auto columns = width;
-#endif
     widths.push_back(columns);
     chain_columns += columns;
     const auto &chain = catalog.at({route.tokens, route.experts});
@@ -316,7 +271,6 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     runtime.load_timed(block, scratch_base + 0x100000000ull);
   };
   unsigned first = 0;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   // Finish the entire device-side router before choosing a resident table.
   // The host never ranks logits or acknowledges individual expert tasks.
   for (std::size_t i = 0; i < prefix; ++i) {
@@ -355,7 +309,6 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
     if (totals.ids.size() != global.tokens * global.k)
       throw std::runtime_error("incomplete global Top-K");
   }
-#endif
   std::vector<std::uint16_t> router;
   auto *instances = observer && runtime.execution_trace_enabled() ? observer->instances : nullptr;
   for (unsigned token = 0; token < global.tokens;) {

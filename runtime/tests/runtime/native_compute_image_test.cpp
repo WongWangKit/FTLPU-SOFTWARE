@@ -44,7 +44,9 @@ int main() try {
         require(images.size() == 3, "expected MEM/MXM/VXM images");
         require(images[0].descriptor.mode == ftlpu::IcuQueueMode::Macro
                     && images[0].descriptor.storage == ProgramStorage::Imem
+                    && images[1].descriptor.kind == IcuMacroQueueKind::Mxm
                     && images[1].descriptor.storage == ProgramStorage::NativeMxm
+                    && images[2].descriptor.kind == IcuMacroQueueKind::Vxm
                     && images[2].descriptor.storage == ProgramStorage::NativeVxm,
                 "incorrect native image destinations or MEM encoding");
         for (const auto& image : images) {

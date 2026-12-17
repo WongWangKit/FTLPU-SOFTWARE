@@ -33,84 +33,6 @@ QueueCommand encode_mem_command(const MemInstruction& instruction)
     };
 }
 
-QueueCommand encode_mxm_command(const MxmControlInstruction& instruction)
-{
-    const auto encoded = isa::encode_mxm_instruction(instruction);
-    return QueueCommand{
-        kInstructionCommand,
-        InstructionKind::Mxm,
-        static_cast<std::uint16_t>((encoded >> 32) == 0 ? 1 : 2),
-        {
-            static_cast<std::uint32_t>(encoded),
-            static_cast<std::uint32_t>(encoded >> 32),
-            0,
-            0,
-        },
-    };
-}
-
-QueueCommand
-encode_mxm_dequant_command(const MxmDequantInstruction& instruction)
-{
-    return QueueCommand{
-        kInstructionCommand,
-        InstructionKind::MxmDequant,
-        1,
-        {
-            static_cast<std::uint32_t>(
-                isa::encode_mxm_dequant_instruction(instruction)),
-            0,
-            0,
-            0,
-        },
-    };
-}
-
-QueueCommand encode_vxm_command(std::size_t queue, VxmChainDepth depth,
-                                const VxmLaneAluInstruction& instruction)
-{
-    const auto encoded = isa::encode_vxm_instruction(queue, depth, instruction);
-    return QueueCommand{
-        kInstructionCommand,
-        InstructionKind::Vxm,
-        3,
-        {
-            static_cast<std::uint32_t>(encoded.control),
-            static_cast<std::uint32_t>(encoded.control >> 32),
-            encoded.immediate_bits,
-            0,
-        },
-    };
-}
-
-} // namespace
-
-namespace {
-
-void validate_mxm_queue_opcode(QueueKind kind, std::size_t mxm,
-                               const MxmControlInstruction& instruction)
-{
-    const bool decodeLoad = instruction.opcode == MxmControlOpcode::IS
-        && instruction.decode_operation
-            == MxmIsOperation::LoadActivation;
-    const bool decodeCompute = instruction.opcode == MxmControlOpcode::IS
-        && instruction.decode_operation
-            == MxmIsOperation::StreamCompute;
-    if (kind == QueueKind::MxmLoad
-        && instruction.opcode != MxmControlOpcode::IW && !decodeLoad) {
-        throw std::logic_error("MXM load queue only accepts IW instructions");
-    }
-    if (kind == QueueKind::MxmCompute
-        && instruction.opcode != MxmControlOpcode::Compute
-        && instruction.opcode != MxmControlOpcode::AccumulatorRead
-        && !decodeCompute) {
-        throw std::logic_error(
-            "MXM compute queue only accepts Compute, AccumulatorRead, or "
-            "IsStreamCompute instructions");
-    }
-    (void)mxm;
-}
-
 std::string queue_name(QueueKind kind, std::size_t index)
 {
     std::ostringstream os;
@@ -153,7 +75,6 @@ bool is_mxm_queue(QueueKind kind)
 
 void validate_compute_queue_format(const QueueProgram& queue)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     if (queue.commands.empty() && !queue.packed_macro_imem) return;
     // The standalone codec can round-trip both SXM roles. The actual
     // system admits packed transpose only on a FIFO build, just like the
@@ -175,7 +96,6 @@ void validate_compute_queue_format(const QueueProgram& queue)
     if (is_mxm_queue(queue.kind) || queue.kind == QueueKind::Vxm)
         throw std::invalid_argument("legacy " + queue_name(queue.kind, queue.index) +
             " requires lowering to " + (queue.kind == QueueKind::Vxm ? "NVX1" : "NMX2"));
-#endif
 }
 
 IcuLocation queue_location(QueueKind kind, std::size_t queueIndex)
@@ -192,11 +112,9 @@ IcuLocation queue_location(QueueKind kind, std::size_t queueIndex)
             local % hw::kMemBanksPerSlice);
     }
     case QueueKind::MxmLoad:
-        return IcuLocation::MxmLoad(queueIndex);
     case QueueKind::MxmCompute:
-        return IcuLocation::MxmCompute(queueIndex);
     case QueueKind::MxmDequant:
-        return IcuLocation::MxmDequant(queueIndex);
+        throw std::invalid_argument("MXM requires an NMX2 program image");
     case QueueKind::Vxm:
         return IcuLocation::Vxm(queueIndex);
     case QueueKind::SxmTranspose:
@@ -360,48 +278,7 @@ bool load_raw_macro_queue(const QueueProgram& queue,
         });
         return true;
     }
-    for (std::size_t address = 0; address < image->word_count(); ++address) {
-        const auto word =
-            raw_imem_word<InstructionControlUnit::MxmRawImemWord>(
-                *image, address);
-        switch (queue.kind) {
-        case QueueKind::MxmLoad:
-            icu.write_mxm_load_raw_macro_imem(queueIndex, address, word);
-            break;
-        case QueueKind::MxmCompute:
-            icu.write_mxm_compute_raw_macro_imem(queueIndex, address, word);
-            break;
-        case QueueKind::MxmDequant:
-            icu.write_mxm_dequant_raw_macro_imem(queueIndex, address, word);
-            break;
-        case QueueKind::Mem:
-        case QueueKind::Vxm:
-        case QueueKind::SxmTranspose:
-        case QueueKind::SxmPermute:
-            throw std::logic_error(
-                "unsupported queue kind for MXM Macro raw i-MEM");
-        }
-    }
-    switch (queue.kind) {
-    case QueueKind::MxmLoad:
-        icu.configure_mxm_load_raw_macro_imem(
-            queueIndex, image->word_count());
-        break;
-    case QueueKind::MxmCompute:
-        icu.configure_mxm_compute_raw_macro_imem(
-            queueIndex, image->word_count());
-        break;
-    case QueueKind::MxmDequant:
-        icu.configure_mxm_dequant_raw_macro_imem(
-            queueIndex, image->word_count());
-        break;
-    case QueueKind::Mem:
-    case QueueKind::Vxm:
-    case QueueKind::SxmTranspose:
-    case QueueKind::SxmPermute:
-        throw std::logic_error(
-            "unsupported queue kind for MXM Macro raw i-MEM");
-    }
+    throw std::invalid_argument("unsupported raw macro queue");
     return true;
 }
 
@@ -916,63 +793,12 @@ void IcuProgram::emit_mem(std::size_t cycle, std::size_t column,
     last_cycle_ = std::max(last_cycle_, cycle);
 }
 
-void IcuProgram::emit_mxm_load(std::size_t cycle, std::size_t mxm,
-                               MxmControlInstruction instruction)
-{
-    check_mxm(mxm);
-    validate_mxm_queue_opcode(QueueKind::MxmLoad, mxm, instruction);
-    mxm_load_[mxm].push_back(
-        ScheduledInstruction<MxmControlInstruction>{cycle, instruction});
-    last_cycle_ = std::max(last_cycle_, cycle);
-}
-
-void IcuProgram::emit_mxm_compute(std::size_t cycle, std::size_t mxm,
-                                  MxmControlInstruction instruction)
-{
-    check_mxm(mxm);
-    validate_mxm_queue_opcode(QueueKind::MxmCompute, mxm, instruction);
-    mxm_compute_[mxm].push_back(
-        ScheduledInstruction<MxmControlInstruction>{cycle, instruction});
-    last_cycle_ = std::max(last_cycle_, cycle);
-}
-
-void IcuProgram::emit_mxm_dequant(std::size_t cycle, std::size_t mxm,
-                                  MxmDequantInstruction instruction)
-{
-    check_mxm(mxm);
-    mxm_dequant_[mxm].push_back(
-        ScheduledInstruction<MxmDequantInstruction>{cycle, instruction});
-    last_cycle_ = std::max(last_cycle_, cycle);
-}
-
-void IcuProgram::emit_vxm(std::size_t cycle, std::size_t alu,
-                          VxmChainDepth depth,
-                          VxmLaneAluInstruction instruction)
-{
-    check_vxm_alu(alu);
-    vxm_[alu].push_back(ScheduledInstruction<VxmInstruction>{
-        cycle, VxmInstruction{depth, std::move(instruction)}});
-    last_cycle_ = std::max(last_cycle_, cycle);
-}
-
-void IcuProgram::emit_vxm(std::size_t cycle, std::size_t alu,
-                          VxmLaneAluInstruction instruction)
-{
-    emit_vxm(cycle, alu, VxmChainDepth::Eight, std::move(instruction));
-}
-
 static bool transpose_opcode(SxmOpcode op) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
-    if (op == SxmOpcode::LocalTransposeToStream) return true;
-#endif
-    return op == SxmOpcode::Transpose;
+    return op == SxmOpcode::LocalTransposeToStream || op == SxmOpcode::FifoTranspose;
 }
 
 static bool permute_opcode(SxmOpcode op) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
-    if (op == SxmOpcode::VectorRotate) return true;
-#endif
-    return op == SxmOpcode::Permute;
+    return op == SxmOpcode::VectorRotate;
 }
 
 void IcuProgram::emit_sxm_transpose(std::size_t cycle, Hemisphere hemisphere,
@@ -1011,41 +837,6 @@ std::vector<QueueProgram> IcuProgram::encode_queues() const
         });
     }
 
-    for (std::size_t mxm = 0; mxm < mxm_load_.size(); ++mxm) {
-        queues.push_back(QueueProgram{
-            QueueKind::MxmLoad,
-            mxm,
-            encode_scheduled_queue(mxm_load_[mxm],
-                                   queue_name(QueueKind::MxmLoad, mxm),
-                                   encode_mxm_command),
-        });
-        queues.push_back(QueueProgram{
-            QueueKind::MxmCompute,
-            mxm,
-            encode_scheduled_queue(mxm_compute_[mxm],
-                                   queue_name(QueueKind::MxmCompute, mxm),
-                                   encode_mxm_command),
-        });
-        queues.push_back(QueueProgram{
-            QueueKind::MxmDequant,
-            mxm,
-            encode_scheduled_queue(mxm_dequant_[mxm],
-                                   queue_name(QueueKind::MxmDequant, mxm),
-                                   encode_mxm_dequant_command),
-        });
-    }
-
-    for (std::size_t alu = 0; alu < vxm_.size(); ++alu) {
-        queues.push_back(QueueProgram{
-            QueueKind::Vxm,
-            alu,
-            encode_scheduled_queue(vxm_[alu], queue_name(QueueKind::Vxm, alu),
-                                   [alu](const VxmInstruction& item) {
-                                       return encode_vxm_command(
-                                           alu, item.depth, item.instruction);
-                                   }),
-        });
-    }
     for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres;
          ++hemisphere) {
         queues.push_back(
@@ -1076,39 +867,6 @@ void IcuProgram::load_into(InstructionControlUnit& icu) const
             });
     }
 
-    for (std::size_t mxm = 0; mxm < mxm_load_.size(); ++mxm) {
-        load_scheduled_queue(
-            mxm_load_[mxm], queue_name(QueueKind::MxmLoad, mxm),
-            [&](std::size_t cycles) { icu.enqueue_mxm_load_nop(mxm, cycles); },
-            [&](const MxmControlInstruction& instruction) {
-                icu.enqueue_mxm(mxm, instruction);
-            });
-        load_scheduled_queue(
-            mxm_compute_[mxm], queue_name(QueueKind::MxmCompute, mxm),
-            [&](std::size_t cycles) {
-                icu.enqueue_mxm_compute_nop(mxm, cycles);
-            },
-            [&](const MxmControlInstruction& instruction) {
-                icu.enqueue_mxm(mxm, instruction);
-            });
-        load_scheduled_queue(
-            mxm_dequant_[mxm], queue_name(QueueKind::MxmDequant, mxm),
-            [&](std::size_t cycles) {
-                icu.enqueue_mxm_dequant_nop(mxm, cycles);
-            },
-            [&](const MxmDequantInstruction& instruction) {
-                icu.enqueue_mxm_dequant(mxm, instruction);
-            });
-    }
-
-    for (std::size_t alu = 0; alu < vxm_.size(); ++alu) {
-        load_scheduled_queue(
-            vxm_[alu], queue_name(QueueKind::Vxm, alu),
-            [&](std::size_t cycles) { icu.enqueue_vxm_nop(alu, cycles); },
-            [&](const VxmInstruction& item) {
-                icu.enqueue_vxm(alu, item.depth, item.instruction);
-            });
-    }
     for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres;
          ++hemisphere) {
         const auto side = static_cast<Hemisphere>(hemisphere);
@@ -1142,31 +900,12 @@ bool IcuProgram::empty() const
             return false;
         }
     }
-    for (const auto& queue : mxm_load_) {
-        if (!queue.empty()) {
-            return false;
-        }
-    }
-    for (const auto& queue : mxm_compute_) {
-        if (!queue.empty()) {
-            return false;
-        }
-    }
-    for (const auto& queue : mxm_dequant_) {
-        if (!queue.empty())
-            return false;
-    }
     for (const auto& queue : sxm_transpose_)
         if (!queue.empty())
             return false;
     for (const auto& queue : sxm_permute_)
         if (!queue.empty())
             return false;
-    for (const auto& queue : vxm_) {
-        if (!queue.empty()) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -1274,10 +1013,10 @@ std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& progr
         append_program_image(result,image,std::move(bytes),source_base);
     }
     // ProgramLoader orders native compute images after routing and control RAMs.
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     for (const auto& native : program.native_compute_images) {
         const bool mxm = native.kind == NativeComputeImage::Kind::Mxm;
         ProgramImage image{};
+        image.kind = mxm ? IcuMacroQueueKind::Mxm : IcuMacroQueueKind::Vxm;
         image.storage = mxm ? ProgramStorage::NativeMxm : ProgramStorage::NativeVxm;
         image.mode = mxm ? ftlpu::IcuQueueMode::Macro : ftlpu::IcuQueueMode::Native;
         image.queue_index = native.unit;
@@ -1286,7 +1025,6 @@ std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& progr
         for (auto word : native.words) append_u32(bytes, word);
         append_program_image(result, image, std::move(bytes), source_base);
     }
-#endif
     if(program.queue_control_protocol || program.common_barrier_protocol) {
         ProgramImage image;image.generation=1;image.storage=program.queue_control_protocol?ProgramStorage::QueueEvents:ProgramStorage::BarrierEvents;
         std::vector<std::uint8_t> bytes;
@@ -1405,14 +1143,9 @@ std::size_t load_queue_programs_into_icu(
                     icu.enqueue_mem_nop(queue_index, cycles);
                     break;
                 case QueueKind::MxmLoad:
-                    icu.enqueue_mxm_load_nop(queue_index, cycles);
-                    break;
                 case QueueKind::MxmCompute:
-                    icu.enqueue_mxm_compute_nop(queue_index, cycles);
-                    break;
                 case QueueKind::MxmDequant:
-                    icu.enqueue_mxm_dequant_nop(queue_index, cycles);
-                    break;
+                    throw std::invalid_argument("MXM requires an NMX2 program image");
                 case QueueKind::Vxm:
                     icu.enqueue_vxm_nop(queue_index, cycles);
                     break;
@@ -1448,22 +1181,12 @@ std::size_t load_queue_programs_into_icu(
                                            repeat.interval,
                                            repeat.address_stride);
                     break;
-                case QueueKind::MxmLoad:
-                    icu.enqueue_mxm_load_repeat(queue_index, repeat.count,
-                                                repeat.interval);
-                    break;
-                case QueueKind::MxmCompute:
-                    icu.enqueue_mxm_compute_repeat(queue_index, repeat.count,
-                                                   repeat.interval);
-                    break;
-                case QueueKind::MxmDequant:
-                    icu.enqueue_mxm_dequant_repeat(queue_index, repeat.count,
-                                                   repeat.interval);
-                    break;
                 case QueueKind::Vxm:
-                    icu.enqueue_vxm_repeat(queue_index, repeat.count,
-                                           repeat.interval);
-                    break;
+                    throw std::invalid_argument("TOPK cannot repeat");
+                case QueueKind::MxmLoad:
+                case QueueKind::MxmCompute:
+                case QueueKind::MxmDequant:
+                    throw std::invalid_argument("MXM requires an NMX2 program image");
                 case QueueKind::SxmTranspose:
                     icu.enqueue_sxm_transpose_repeat(
                         static_cast<Hemisphere>(queue_index), repeat.count,
@@ -1520,57 +1243,11 @@ std::size_t load_queue_programs_into_icu(
                 break;
             }
             case QueueKind::MxmLoad:
-            case QueueKind::MxmCompute: {
-                if (command.instruction_kind != InstructionKind::Mxm ||
-                    command.word_count < 1 || command.word_count > 2) {
-                    throw std::logic_error("MXM queue command must carry one "
-                                           "or two MXM instruction words");
-                }
-                const auto encoded =
-                    static_cast<isa::EncodedMxmInstruction>(command.words[0]) |
-                    (static_cast<isa::EncodedMxmInstruction>(command.words[1])
-                     << 32);
-                MxmControlInstruction instruction;
-                try {
-                    instruction = isa::decode_mxm_instruction(encoded);
-                } catch (const std::exception& error) {
-                    std::ostringstream message;
-                    message << error.what()
-                            << "; queue_kind=" << static_cast<int>(queue.kind)
-                            << ", queue_index=" << queue.index
-                            << ", command_index=" << command_index
-                            << ", encoded=0x" << std::hex << encoded;
-                    throw std::logic_error(message.str());
-                }
-                validate_mxm_queue_opcode(queue.kind, queue_index, instruction);
-                icu.enqueue_mxm(queue_index, instruction);
-                break;
-            }
+            case QueueKind::MxmCompute:
             case QueueKind::MxmDequant:
-                if (command.instruction_kind != InstructionKind::MxmDequant ||
-                    command.word_count != 1)
-                    throw std::logic_error(
-                        "MXM dequant queue command must carry one scale word");
-                icu.enqueue_mxm_dequant(
-                    queue_index,
-                    isa::decode_mxm_dequant_instruction(
-                        static_cast<isa::EncodedMxmDequantInstruction>(
-                            command.words[0])));
-                break;
+                throw std::invalid_argument("MXM requires an NMX2 program image");
             case QueueKind::Vxm:
-                if (is_vxm_topk_command(command)) {
-                    icu.enqueue_vxm(queue_index, encode_vxm_topk(decode_vxm_topk_command(command)));
-                    break;
-                }
-                if (command.instruction_kind != InstructionKind::Vxm ||
-                    command.word_count != 3) {
-                    throw std::logic_error("VXM queue command must carry one "
-                                           "96-bit compact packet");
-                }
-                icu.enqueue_vxm(queue_index, VxmCompactInstruction {
-                    static_cast<std::uint64_t>(command.words[0])
-                        | (static_cast<std::uint64_t>(command.words[1]) << 32),
-                    command.words[2]});
+                icu.enqueue_vxm_topk(decode_vxm_topk_command(command));
                 break;
             case QueueKind::SxmTranspose: {
                 const auto instruction = decode_sxm_command(command);
@@ -1622,9 +1299,10 @@ std::size_t load_queue_programs_into_icu(
                 if (std::ranges::any_of(partition.entries,[](const auto& c) {return c.opcode==kQueueControlMemPacket;}))
                     icu.enable_queue_control_transport(index);
                 break;
-            case QueueKind::MxmLoad: configure(icu.mxm_load_iq(index)); break;
-            case QueueKind::MxmCompute: configure(icu.mxm_compute_iq(index)); break;
-            case QueueKind::MxmDequant: configure(icu.mxm_dequant_iq(index)); break;
+            case QueueKind::MxmLoad:
+            case QueueKind::MxmCompute:
+            case QueueKind::MxmDequant:
+                throw std::invalid_argument("MXM requires an NMX2 program image");
             case QueueKind::SxmTranspose: configure(icu.sxm_transpose_iq(static_cast<Hemisphere>(index))); break;
             case QueueKind::SxmPermute: configure(icu.sxm_permute_iq(static_cast<Hemisphere>(index))); break;
             default: throw std::logic_error("pseudo controls require a Raw Macro queue");
@@ -1639,9 +1317,10 @@ std::size_t load_queue_programs_into_icu(
             const auto side=static_cast<Hemisphere>(i);
             switch(q.kind) {
             case QueueKind::Mem: icu.mem_iq(i).launch();break;
-            case QueueKind::MxmLoad: icu.mxm_load_iq(i).launch();break;
-            case QueueKind::MxmCompute: icu.mxm_compute_iq(i).launch();break;
-            case QueueKind::MxmDequant: icu.mxm_dequant_iq(i).launch();break;
+            case QueueKind::MxmLoad:
+            case QueueKind::MxmCompute:
+            case QueueKind::MxmDequant:
+                throw std::invalid_argument("MXM requires an NMX2 program image");
             case QueueKind::Vxm: icu.vxm_iq(i).launch();break;
             case QueueKind::SxmTranspose: icu.sxm_transpose_iq(side).launch();break;
             case QueueKind::SxmPermute: icu.sxm_permute_iq(side).launch();break;
@@ -1661,22 +1340,6 @@ void IcuProgram::check_mem_column(std::size_t column) const
     if (column >= InstructionControlUnit::kMemQueues) {
         throw std::out_of_range(
             "MEM queue index is outside the CModel ICU range");
-    }
-}
-
-void IcuProgram::check_mxm(std::size_t mxm) const
-{
-    if (mxm >= InstructionControlUnit::kMxmQueues) {
-        throw std::out_of_range(
-            "MXM queue index is outside the CModel ICU range");
-    }
-}
-
-void IcuProgram::check_vxm_alu(std::size_t alu) const
-{
-    if (alu >= InstructionControlUnit::kVxmQueues) {
-        throw std::out_of_range(
-            "VXM ALU queue index is outside the CModel ICU range");
     }
 }
 

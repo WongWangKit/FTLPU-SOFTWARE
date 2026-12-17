@@ -2,9 +2,7 @@
 
 #include "ftlpu/software/runtime/operator_dependencies.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/core/port_config.hpp"
-#endif
 
 #include <array>
 #include <cstdint>
@@ -47,9 +45,7 @@ inline void write_operator_json(std::ostream &out, const OperatorMap &map,
     };
     out << "{\"schema\":\"ftlpu.operator-map.v3\",";
     if (id) out << "\"program_id\":\"" << id << "\",";
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     out << "\"compute_hop\":" << rtl::Config::compute_hop << ',';
-#endif
     if (program) {
         out << "\"weight_pages\":[";
         bool comma = false;

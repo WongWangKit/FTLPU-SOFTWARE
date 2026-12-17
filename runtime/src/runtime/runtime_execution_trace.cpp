@@ -4,9 +4,7 @@
 
 #include "ftlpu/system/tsp_slice_system.hpp"
 
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/sxm/native_packet.hpp"
-#endif
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
@@ -55,10 +53,8 @@ const char* mem_opcode_name(const MemInstruction& instruction)
     case MemOpcode::Write: return "Write";
     case MemOpcode::Gather: return "Gather";
     case MemOpcode::Scatter: return "Scatter";
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     case MemOpcode::DiagonalRead: return "DiagonalRead";
     case MemOpcode::DiagonalWrite: return "DiagonalWrite";
-#endif
     }
     return "Unknown";
 }
@@ -76,11 +72,7 @@ const char* icu_action_name(IcuQueueAction action)
     case IcuQueueAction::RepeatWait: return "repeat_wait";
     case IcuQueueAction::MacroIssue: return "macro_issue";
     case IcuQueueAction::MacroWait: return "macro_wait";
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     case IcuQueueAction::PacketDecodeWait: return "packet_decode_wait";
-#else
-    case IcuQueueAction::NativeDecodeWait: return "decode3d_wait";
-#endif
     case IcuQueueAction::SynchronizedWait: return "sync_data_wait";
     case IcuQueueAction::SynchronizedDelay: return "sync_transport_delay";
     case IcuQueueAction::SynchronizedIssue: return "sync_issue";
@@ -129,58 +121,6 @@ std::pair<std::string, std::string> describe_mem(
             + opcode, detail.str()};
 }
 
-std::pair<std::string, std::string> describe_mxm(std::size_t queue,
-    std::size_t per_hemisphere, QueueKind kind,
-    const MxmControlInstruction& instruction)
-{
-    const bool east = queue < per_hemisphere;
-    std::ostringstream detail;
-    if (instruction.opcode == MxmControlOpcode::IW) {
-        detail << "IW dataflow=ws transfer="
-               << (instruction.weight_load_mode == MxmWeightLoadMode::Vector ? "vector" : "block")
-               << " buffer=" << instruction.weight_buffer
-               << " mode="
-               << (instruction.weight_input_mode
-                           == MxmWeightInputMode::Int8DequantBf16
-                       ? "int8_dequant_bf16" : instruction.weight_input_mode == MxmWeightInputMode::Fp8DequantBf16
-                       ? "fp8_dequant_bf16"
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-                       : instruction.weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0
-                       ? (instruction.weight_load_mode == MxmWeightLoadMode::Block ? "param_ue8m0" : "packed_fp4_e2m1")
-#endif
-                       : "direct16");
-    } else if (instruction.opcode == MxmControlOpcode::Compute) {
-        detail << "Compute dataflow=ws buffer=" << instruction.weight_buffer
-               << " format=" << mxm_data_format_name(instruction.data_format)
-               << " destination="
-               << (instruction.accumulator_destination
-                           == MxmAccumulatorDestination::Stream
-                       ? "stream" : "sram")
-               << " clear=" << (instruction.accumulator_clear ? 1 : 0);
-    } else if (instruction.opcode == MxmControlOpcode::AccumulatorRead) {
-        detail << "AccumulatorRead address=" << instruction.accumulator_address
-               << " clear="
-               << (instruction.accumulator_clear ? 1 : 0);
-    } else {
-        detail << (instruction.decode_operation == MxmIsOperation::LoadActivation
-                       ? "IS.LoadActivation" : "IS.StreamCompute")
-               << " dataflow=is transfer="
-               << (instruction.is_mode == MxmIsMode::Vector ? "vector" : "block")
-               << " columns=" << hw::kMxmIsColumns;
-        if (instruction.decode_operation == MxmIsOperation::StreamCompute)
-            detail << " acc_address=" << instruction.accumulator_address
-                   << " acc_segment=" << instruction.weight_column
-                   << " destination="
-                   << (instruction.accumulator_destination == MxmAccumulatorDestination::Stream
-                           ? "stream" : "sram")
-                   << " clear=" << (instruction.accumulator_clear ? 1 : 0);
-    }
-    return {std::string("MXM.") + (east ? "E" : "W")
-            + std::to_string(queue % per_hemisphere)
-            + (kind == QueueKind::MxmLoad ? ".Load" : ".Compute"),
-        detail.str()};
-}
-
 template <typename Queue>
 const typename Queue::FunctionalInstruction* last_issued(const Queue& queue)
 {
@@ -205,13 +145,11 @@ std::string with_issue_pc(std::string detail, const Queue& queue)
 struct RuntimeExecutionTrace::InstructionDetails {
     std::unordered_map<std::size_t, std::string> records;
     std::unordered_map<std::size_t, std::vector<QueueCommand>> mem;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     std::optional<VxmProgram> vxm, expert_vxm;
     std::optional<RoutingElement> combine_format;
     unsigned vxm_rows{1};
     std::unordered_map<unsigned, unsigned> mxm_rows;
     std::uint64_t enabled_edges{};
-#endif
 
     // Keep even long DMA/MEM streams below standard CSV readers' field
     // limits. Split only between issues and preserve original timestamps.
@@ -231,7 +169,6 @@ struct RuntimeExecutionTrace::InstructionDetails {
         mem.clear();
         for (const auto& q : program.queues)
             if (q.kind == QueueKind::Mem) mem.emplace(q.index, q.commands);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         enabled_edges = 0;
         vxm.reset();
         expert_vxm.reset();
@@ -256,7 +193,6 @@ struct RuntimeExecutionTrace::InstructionDetails {
             if (expert_vxm) { expert_vxm.reset(); break; } // Ambiguous template.
             expert_vxm = d.expert_template.vxm_program;
         }
-#endif
     }
 
     template<class Queue>
@@ -287,7 +223,6 @@ struct RuntimeExecutionTrace::InstructionDetails {
         }
         return out.str();
     }
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // Only attach template fields at a corresponding launch/accept edge.
     // Expert launches restart at the RCU task epoch, not the page epoch.
     static const ExpertMacroTaskTrace* task(TspSliceSystem& system) {
@@ -391,7 +326,6 @@ struct RuntimeExecutionTrace::InstructionDetails {
         if (!outputs.empty()) out << " output_ports=" << outputs;
         return out.str();
     }
-#endif
 };
 
 void RuntimeExecutionTrace::enable_instruction_details(bool enabled)
@@ -432,13 +366,11 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     native_vxm_ = std::ranges::any_of(program.native_compute_images, [](const auto& image) {
         return image.kind == NativeComputeImage::Kind::Vxm;
     });
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // The RCU installs its compiled VXM template when a task is dispatched.
     // This image is not one of the static launch's native_compute_images.
     native_vxm_ |= std::ranges::any_of(program.routing_descriptors, [](const auto &d) {
         return d.opcode == RoutingOpcode::ExpertTemplate && d.expert_template.vxm_program.has_value();
     });
-#endif
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
     for (const QueueProgram& queue : program.queues)
@@ -494,7 +426,6 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
 
 void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t cycle)
 {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // Read post-edge SL0, once per launch. Other rows are propagation of
     // the same instruction. Native expert programs bypass program.queues.
     const auto emit = [&](std::string resource, std::string stage,
@@ -559,10 +490,9 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
             if (std::ranges::any_of(out.result, [](const auto& r) { return bool(r.values); }))
                 observe(name + "Result", "evidence=observed");
         }
-        // One post-edge sample covers both static and expert launches.
-        // The five queue pop bits distinguish actual launches from readiness.
-        const auto& launched = out.launched;
-        if (!std::ranges::any_of(launched, [](bool active) { return active; })) continue;
+        // SL0 shows the commands entering the four row pipelines on this edge.
+        // The backend is not exposed on the core output. Mark its decoded
+        // program events separately, never as observed queue pops.
         const auto launch = [&](const char* queue, const char* opcode, const auto& command,
                                 const char* port, bool buffer) {
             std::string fields;
@@ -589,18 +519,20 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
             emit(name + queue, "launch", opcode, "evidence=observed sl=0 word="
                 + std::to_string(command.encode()) + " " + port + "=" + std::to_string(buffer), std::move(fields));
         };
-        if (const auto& c = out.compute.front(); launched[0] && c)
+        if (const auto& c = out.compute.front(); c)
             launch("Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
-        if (const auto& c = out.load.front(); launched[1] && c)
+        if (const auto& c = out.load.front(); c)
             launch("Load", "NMX2_LOAD", *c, "buffer", c->weight_buffer);
-        if (const auto& c = out.parameter.front(); launched[2] && c)
+        if (const auto& c = out.parameter.front(); c)
             launch("Parameter", "NMX2_PARAMETER", *c, "parameter_buffer", c->parameter_buffer);
-        if (const auto& c = out.dequant.front(); launched[3] && c)
+        if (const auto& c = out.dequant.front(); c)
             launch("Dequant", "NMX2_DEQUANT", *c, "parameter_buffer", c->parameter_buffer);
-        if (launched[4])
-            emit(name + "Backend", "launch", "NMX2_BACKEND",
-                "evidence=observed sl=0",
-                details_ && capture ? details_->backend(system, unsigned(i)) : std::string{});
+        if (details_ && capture && system.icu().compute_enabled()) {
+            auto fields = details_->backend(system, unsigned(i));
+            if (fields != "params=unmatched")
+                emit(name + "Backend", "scheduled", "NMX2_BACKEND",
+                    "evidence=program sl=0", std::move(fields));
+        }
     }
 
     const auto& vxm = system.vxm_unit();
@@ -652,7 +584,6 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
             emit("VXM.Done", "done", "NVX1_DONE", "evidence=observed sl=0");
     }
     if (!log.empty()) vxm_log_.str({});
-#endif
 }
 
 void RuntimeExecutionTrace::sample(TspSliceSystem& system,
@@ -660,14 +591,12 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     const BinaryWeightPageUse* waitingPage)
 {
     native_issues_.clear();
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // Include MAC waves that enter the window from earlier row pulses.
     const auto global = cycle_offset_ + static_cast<std::int64_t>(physicalCycle);
     if (global >= window_begin_ - static_cast<std::int64_t>(rtl::Config{}.columns)
         && global <= window_end_)
         sample_native(system, physicalCycle);
     if (details_ && system.icu().compute_enabled()) ++details_->enabled_edges;
-#endif
     // Long SXM and legacy VXM intervals may start before the window.
     if (cycle_offset_ + static_cast<std::int64_t>(physicalCycle) >= window_end_) return;
     auto& icu = system.icu();
@@ -752,15 +681,6 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
         if (!programIssueEnabled && ref.kind != QueueKind::Mem)
             continue;
         {
-            // Binary MXM queue ids are dense in the executable's logical
-            // topology. The ICU arrays use the CModel's physical stride.
-            const auto physicalMxmIndex = [&] {
-                const auto hemisphere =
-                    ref.index / mxms_per_hemisphere_;
-                const auto localMxm =
-                    ref.index % mxms_per_hemisphere_;
-                return hemisphere * hw::kMxmsPerHemisphere + localMxm;
-            };
             switch (ref.kind) {
             case QueueKind::Mem: {
                 const auto& queue = icu.mem_iq(ref.index);
@@ -776,50 +696,9 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 break;
             }
             case QueueKind::MxmLoad:
-            case QueueKind::MxmCompute: {
-                const auto sampleMxm = [&](const auto& queue) {
-                    if (recordEventWait(queue,
-                            std::string("queue=")
-                                + (ref.kind == QueueKind::MxmLoad
-                                      ? "mxm_load" : "mxm_compute")
-                                + " index=" + std::to_string(ref.index)))
-                        return;
-                    const auto* instruction = last_issued(queue);
-                    if (instruction == nullptr) return;
-                    auto [resource, detail] = describe_mxm(ref.index,
-                        mxms_per_hemisphere_, ref.kind, *instruction);
-                    record(std::move(resource),
-                        with_issue_pc(std::move(detail), queue));
-                };
-                if (ref.kind == QueueKind::MxmLoad)
-                    sampleMxm(icu.mxm_load_iq(physicalMxmIndex()));
-                else
-                    sampleMxm(icu.mxm_compute_iq(physicalMxmIndex()));
-                break;
-            }
-            case QueueKind::MxmDequant: {
-                const auto& queue =
-                    icu.mxm_dequant_iq(physicalMxmIndex());
-                if (recordEventWait(queue,
-                        "queue=mxm_dequant index="
-                            + std::to_string(ref.index)))
-                    break;
-                const auto* instruction = last_issued(queue);
-                if (instruction == nullptr) break;
-                const bool east = ref.index < mxms_per_hemisphere_;
-                record(std::string("MXM.") + (east ? "E" : "W")
-                        + std::to_string(ref.index % mxms_per_hemisphere_)
-                        + ".Dequant",
-#if __has_include("ftlpu/sxm/native_packet.hpp")
-                    with_issue_pc("dequant scale=" + std::to_string(instruction->scale()), queue));
-#else
-                    with_issue_pc(instruction->loads_scale()
-                        ? "load_scale stream="+std::to_string(instruction->scale_bf16-MxmDequantInstruction::kLoadScaleBase)
-                        : instruction->scale_bf16==MxmDequantInstruction::kUseScale
-                            ? "dequant scale_source=register" : "dequant", queue));
-#endif
-                break;
-            }
+        case QueueKind::MxmCompute:
+        case QueueKind::MxmDequant:
+            throw std::logic_error("MXM trace requires a native image");
             case QueueKind::Vxm: {
                 const auto& queue = icu.vxm_iq(ref.index);
                 if (recordEventWait(queue,
@@ -827,25 +706,12 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                     break;
                 const auto* packet = last_issued(queue);
                 if (packet == nullptr) break;
-                if (is_vxm_topk(*packet)) {
-                    const auto instruction = decode_vxm_topk(*packet);
+            const auto& instruction = *packet;
                     std::ostringstream detail;
                     detail << "rows=" << instruction.rows << " columns=" << instruction.columns
                            << " k=" << instruction.k << " mask=" << instruction.has_mask;
                     record("VXM.TOPK", with_issue_pc(detail.str(), queue));
                     break;
-                }
-                const auto decoded =
-                    isa::decode_vxm_instruction(ref.index, *packet);
-                std::ostringstream detail;
-                detail << VxmLane::operation_name(
-                              decoded.instruction.operation)
-                       << " chain_depth="
-                       << static_cast<std::size_t>(decoded.chain_depth);
-                record("VXM.C" + std::to_string(ref.index),
-                    with_issue_pc(detail.str(), queue),
-                    decoded.instruction.repeat_count);
-                break;
             }
             case QueueKind::SxmTranspose:
             case QueueKind::SxmPermute: {
@@ -859,9 +725,9 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                         return;
                     const auto* issued = last_issued(queue);
                     if (issued == nullptr) return;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
                     const bool transpose = ref.kind == QueueKind::SxmTranspose;
-                    const auto duration = transpose ? sxm_timing::transpose_cycles
+                const auto duration = issued->opcode == SxmOpcode::FifoTranspose
+                    ? sxm_fifo::execution_cycles : transpose ? sxm_timing::transpose_cycles
                                                     : sxm_timing::rotate_cycles;
                     std::string fields;
                     if (details_) {
@@ -889,24 +755,6 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                     record_interval(physicalCycle, physicalCycle + duration,
                         std::string("SXM.") + (side == Hemisphere::East ? "E." : "W.") + unitName,
                         with_issue_pc(transpose ? "LocalTranspose" : "VectorRotate", queue), 1, false, std::move(fields));
-#else
-                    if (ref.kind == QueueKind::SxmTranspose) {
-                        std::ostringstream detail;
-                        detail << queueName << " architecture=fifo exchange="
-                               << (sxm_fifo::binary_exchange ? "binary" : "odd_even_adjacent")
-                               << " exchange_stages=" << sxm_fifo::exchange_stages
-                               << " output_offset=" << sxm_fifo::output_offset
-                               << " initiation_interval=" << sxm_fifo::width;
-                        record_interval(physicalCycle, physicalCycle + sxm_fifo::execution_cycles,
-                            std::string("SXM.") + (side == Hemisphere::East ? "E." : "W.") + unitName,
-                            with_issue_pc(detail.str(), queue), 1, false);
-                        return;
-                    }
-                    record(std::string("SXM.")
-                            + (side == Hemisphere::East ? "E." : "W.")
-                            + unitName,
-                        with_issue_pc(queueName, queue));
-#endif
                 };
                 if (ref.kind == QueueKind::SxmTranspose)
                     recordSxm(icu.sxm_transpose_iq(side),

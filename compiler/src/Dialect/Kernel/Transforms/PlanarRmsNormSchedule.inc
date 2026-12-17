@@ -184,8 +184,8 @@ void emitPlanarRmsNorm(I ni) {
   const I begin = s.cursor, streams = s.target.streams().streams_per_direction;
   // MEM captures the stream driven by the physical VXM tail.
   constexpr auto tailStream = [](I stage) -> I {
-    using Lane = ftlpu::VxmLane;
-    return Lane::fixed_output_stream_for_block(Lane::block_for_stage(stage));
+    // NVX1 assigns a low/high byte pair to each two-stage block.
+    return 2 * (stage / 2);
   };
   constexpr I c1Stream = tailStream(1), c3Stream = tailStream(3), c7Stream = tailStream(7);
   // A tile with many channel words can span a physical VXM image. All

@@ -967,12 +967,15 @@ int main(int argc, char **argv) try {
                       std::move(state_refs),
                       0});
 
-  const auto sxm_architecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE"));
+  constexpr auto sxm_architecture = ftlpu::kDefaultSxmArchitecture;
+    if (const char* value = std::getenv("FTLPU_QWEN_SXM_ARCHITECTURE");
+        value && *value && std::string_view(value) != (ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered"))
+        throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
     std::cout << "sxm_architecture="
               << (sxm_architecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
   ftlpu::C2cDmaSystem system(ftlpu::Ddr4Config{},
       ftlpu::hw::config::kDmaFifoDepthVectors,
-      ftlpu::SystemHardwareConfiguration{}, sxm_architecture);
+      ftlpu::SystemHardwareConfiguration{});
   ModelSession session(system);
   if (const char *bandwidth = std::getenv("FTLPU_DDR_BANDWIDTH_MBPS")) {
     const auto parsed = std::stoull(bandwidth);

@@ -145,6 +145,7 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
         const auto* streamTopology = require_object("stream_topology");
         const auto* mxm = require_object("mxm");
         const auto* vxm = require_object("vxm");
+        const auto* sxm = require_object("sxm");
         if (!error.empty()) return mlir::failure();
 
         const auto read_required = [&](const llvm::json::Object* object,
@@ -304,32 +305,32 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             error = "mxm.supported_modes must be a non-empty array";
             return mlir::failure();
         }
-        const llvm::StringRef names[] = {"ws-vector", "ws-block", "is-vector", "is-block"};
-        const bool expected[] = {hw::kMxmSupportsWsVector, hw::kMxmSupportsWsBlock,
-            hw::kMxmSupportsIsVector, hw::kMxmSupportsIsBlock};
-        bool seen[4] = {};
-        for (const auto& value : *supported_modes) {
-            const auto mode = value.getAsString();
-            int index = -1;
-            for (int i = 0; i < 4; ++i) if (mode && *mode == names[i]) index = i;
-            if (index < 0 || seen[index]) {
-                error = "unsupported or duplicate MXM mode; expected ws-vector/ws-block/is-vector/is-block";
-                return mlir::failure();
-            }
-            seen[index] = true;
-        }
-        for (int i = 0; i < 4; ++i) if (seen[i] != expected[i]) {
-            error = "mxm.supported_modes differs from the software build configuration";
+        if (supported_modes->size() != 1 ||
+            supported_modes->front().getAsString().value_or("") != "ws-vector") {
+            error = "NMX2 supports ws-vector execution";
             return mlir::failure();
         }
-        const auto isColumns = mxm->getInteger("is_columns").value_or(0);
-        if (isColumns <= 0 || isColumns > model.throughput_.tile_rows
-            || model.throughput_.tile_rows % isColumns != 0) {
-            error = "mxm.is_columns must be a positive divisor of the supercell row count (topology.tiles_per_slice)";
+        if (sxm->getString("transpose_architecture").value_or("") !=
+                (hw::config::kSxmUseFifo ? "fifo" : "mem-buffered")) {
+            error = "SXM transpose_architecture differs from the compiled target";
             return mlir::failure();
         }
-        if (isColumns != hw::kMxmIsColumns) {
-            error = "mxm.is_columns differs from the software build configuration";
+        if (vxm->getString("program").value_or("") != "NVX1" ||
+            vxm->getInteger("lanes").value_or(0) != hw::kLanesPerTile ||
+            vxm->getInteger("basic_cycles").value_or(0) != hw::config::kVxmBasicCycles ||
+            vxm->getInteger("multiply_cycles").value_or(0) != hw::config::kVxmMultiplyCycles ||
+            vxm->getInteger("special_cycles").value_or(0) != hw::config::kVxmSpecialCycles) {
+            error = "NVX1 lane geometry or operation timing differs from the compiled target";
+            return mlir::failure();
+        }
+        if (mxm->getString("program").value_or("") != "NMX2" ||
+            mxm->getInteger("instruction_hop").value_or(0) != hw::config::kMxmInstructionHop ||
+            mxm->getInteger("result_hop").value_or(0) != hw::config::kMxmResultHop ||
+            mxm->getInteger("dot_stages").value_or(0) != hw::config::kMxmDotStages ||
+            mxm->getInteger("partial_add_stages").value_or(0) != hw::config::kMxmPartialAddStages ||
+            mxm->getInteger("bf16_direct_stages").value_or(0) != hw::config::kMxmBf16DirectStages ||
+            mxm->getInteger("dequant_stages").value_or(0) != hw::config::kMxmDequantStages) {
+            error = "target must match the NMX2 program and ingress latencies of the build";
             return mlir::failure();
         }
     }
@@ -934,8 +935,7 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
             icu_memory_.macro_encoding_version,
             icu_memory_.mem_macro_contexts,
             icu_memory_.mxm_macro_contexts,
-            icu_memory_.mem_macro_context_bits,
-            icu_memory_.mxm_macro_context_bits}))
+            icu_memory_.mem_macro_context_bits}))
         return fail("topology dimensions and throughput values must be positive");
     const bool noCommonBarrier = icu_memory_.common_barrier_encoding_version == 0
         && icu_memory_.common_barrier_capacity == 0;
@@ -1094,7 +1094,9 @@ std::uint64_t LPUTargetModel::abi_fingerprint() const
 {
     software::runtime::TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
-    hash.add(hw::kMxmIsColumns);
+    hash.add(hw::config::kSxmUseFifo);
+    hash.add(hw::config::kMxmBf16DirectStages);
+    hash.add(hw::config::kMxmDequantStages);
 #define HASH(field) hash.add(memory_.field)
     HASH(hemispheres);
     HASH(slices_per_hemisphere);

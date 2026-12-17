@@ -18,7 +18,6 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
                          .address;
       if (!address)
         throw std::invalid_argument("expert template has no dispatch address");
-#if __has_include("ftlpu/sxm/native_packet.hpp")
       for (const auto &mxm : t.mxm_programs) {
         if (mxm.unit % hw::kMxmsPerHemisphere >= p.hardware.mxms_per_hemisphere)
           throw std::invalid_argument("expert MXM unit is disabled on this target");
@@ -26,7 +25,6 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
         for (auto rows : {1u, std::min<std::uint32_t>(32, address->max_rows)})
           validate_mxm_program(mxm, rows, true);
       }
-#endif
       for (const auto &target : t.queues) {
         const QueueProgram *program = nullptr;
         for (const auto &q : p.queues) {
@@ -61,8 +59,6 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
           params.values[4] = t.workspace_base;
           params.values[5] = t.scale_bf16;
           // Validate the first task, where every Gate weight load must issue.
-          params.values[static_cast<unsigned>(MacroTaskParameter::GateLoadCount)] =
-              kMoeGateWeightLoadCount;
           const auto assignment =
               t.output.rows >= rows ? t.output.rows - rows : 0;
           params.values[6] = assignment;
@@ -100,7 +96,7 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
                   if (b.record >= records)
                     throw std::invalid_argument("expert binding record out of range");
                 q.reserve_task_queue();
-                const auto validate_launch = [&](std::uint32_t advance) {
+                const auto validate_launch = [&]() {
                   q.begin_task(params, target.bindings);
                   for (std::size_t n = 0; !q.task_ready(); ++n) {
                     if (n > 20000)
@@ -108,7 +104,7 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
                           "expert frontend priming bound exceeded");
                     q.prepare_task_cycle();
                   }
-                  q.launch_task(advance);
+                  q.launch_task();
                   for (std::size_t n = 0; !q.done(); ++n) {
                     if (n > 1000000)
                       throw StaticScheduleError(
@@ -117,11 +113,7 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
                   }
                   q.finish_task();
                 };
-                validate_launch(0);
-                if (t.gate_hit_cycle_advance) {
-                  params.values[static_cast<unsigned>(MacroTaskParameter::GateLoadCount)] = 0;
-                  validate_launch(t.gate_hit_cycle_advance);
-                }
+                validate_launch();
               });
         }
       }

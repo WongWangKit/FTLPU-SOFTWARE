@@ -81,13 +81,8 @@ mlir::LogicalResult lower_ffn(kernel::FfnGraph& graph,
     auto interface=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.ffn_interface");
     if (w8a16 && !interface) return op.emitError("W8A16 FFN requires its saved Plan interface");
     const bool native4=w8a16 && interface.getAs<mlir::BoolAttr>("decode_native4").getValue();
-    if (w8a16) {
-        if (native4 && hw::kMxmIsColumns != hw::kMxmSupercellsPerPlane) {
-            op.emitError("IS FFN output layout currently requires all physical columns; "
-                         "reduced IS columns are supported by primitive MXM instructions");
-            return mlir::failure();
-        }
-    }
+    if (native4)
+        return op.emitError("input-stationary FFN is unavailable on NMX2");
     const auto& memory = target.memory();
     const auto& throughput = target.throughput();
     llvm::SmallVector<int64_t, 32> gate_weight_slices;

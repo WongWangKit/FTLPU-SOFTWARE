@@ -9,7 +9,7 @@
 #include "ftlpu/c2c/dma_instruction.hpp"
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/icu/location.hpp"
-#include "ftlpu/mem/slice.hpp"
+#include "ftlpu/mem/port.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "stored_ddr_binding.hpp"
@@ -118,55 +118,8 @@ BinaryProgram parameterize_program(const ModelPackage &package,
                                    const SessionInvocationPlan &invocation_plan,
                                    BinaryProgram program) {
   const bool report_progress = std::getenv("FTLPU_SESSION_PROGRESS") != nullptr;
-  for (const BinaryScaleRelocation &relocation : program.scale_relocations) {
-    const ModelBindingRef &input =
-        find_input_ref(invocation, relocation.binding_index);
-    const ModelTensor &tensor = find_tensor(package, input.value);
-    if (tensor.encoding == ModelTensorEncoding::Raw ||
-        relocation.scale_index >= tensor.scales.size())
-      throw std::logic_error(
-          "executable scale relocation requires quantized tensor metadata");
-    auto queue =
-        std::find_if(program.queues.begin(), program.queues.end(),
-                     [&](const QueueProgram &candidate) {
-                       return candidate.kind == relocation.queue_kind &&
-                              candidate.index == relocation.queue_index;
-                     });
-    if (queue == program.queues.end() ||
-        relocation.command_index >= queue->commands.size())
-      throw std::logic_error(
-          "executable scale relocation references a missing command");
-    QueueCommand &command = queue->commands[relocation.command_index];
-
-
-    if (command.instruction_kind == InstructionKind::MxmDequant &&
-        command.word_count == 1) {
-      command.words[0] = static_cast<std::uint32_t>(
-          isa::encode_mxm_dequant_instruction(MxmDequantInstruction::Scale(
-              tensor.scales[relocation.scale_index])));
-      continue;
-    }
-    if (command.instruction_kind != InstructionKind::Vxm ||
-        command.word_count != 3)
-      throw std::logic_error(
-          "scale relocation target is not a VXM instruction");
-    isa::EncodedVxmInstruction encoded{
-        static_cast<std::uint64_t>(command.words[0]) |
-            (static_cast<std::uint64_t>(command.words[1]) << 32),
-        command.words[2]};
-    auto decoded = isa::decode_vxm_instruction(queue->index, encoded);
-    VxmLaneOperand &operand = relocation.operand == VxmImmediateOperand::Lhs
-                                  ? decoded.instruction.lhs
-                                  : decoded.instruction.rhs;
-    if (operand.kind != VxmLaneOperandKind::Immediate)
-      throw std::logic_error(
-          "scale relocation target is not an immediate operand");
-    operand = VxmLaneOperand::Imm(tensor.scales[relocation.scale_index]);
-    encoded = isa::encode_vxm_instruction(queue->index, decoded.chain_depth, decoded.instruction);
-    command.words = {static_cast<std::uint32_t>(encoded.control),
-                     static_cast<std::uint32_t>(encoded.control >> 32),
-                     encoded.immediate_bits, 0};
-  }
+  if (!program.scale_relocations.empty())
+    throw std::invalid_argument("queue scale relocations require recompilation with native parameter streams");
   std::unordered_set<std::uint64_t> relocated_bindings;
   std::unordered_map<std::uint64_t, std::size_t> relocation_counts;
   std::unordered_map<std::uint64_t, std::pair<std::int64_t, std::int64_t>>
@@ -670,11 +623,9 @@ bool linked_queue_done(InstructionControlUnit &icu,
   case QueueKind::Mem:
     return icu.mem_iq(queue.index).done();
   case QueueKind::MxmLoad:
-    return icu.mxm_load_iq(queue.index).done();
   case QueueKind::MxmCompute:
-    return icu.mxm_compute_iq(queue.index).done();
   case QueueKind::MxmDequant:
-    return icu.mxm_dequant_iq(queue.index).done();
+        throw std::invalid_argument("MXM has no distributed ICU location");
   case QueueKind::Vxm:
     return icu.vxm_iq(queue.index).done();
   case QueueKind::SxmTranspose:

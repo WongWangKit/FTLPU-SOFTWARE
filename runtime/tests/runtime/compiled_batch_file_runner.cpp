@@ -89,11 +89,14 @@ int main(int argc, char** argv) try {
         }
         package.invocations.push_back(std::move(invocation));
     }
-    const auto sxmArchitecture = ftlpu::sxm_architecture_from_name(std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE"));
+    constexpr auto sxmArchitecture = ftlpu::kDefaultSxmArchitecture;
+    if (const char* value = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
+        value && *value && std::string_view(value) != (ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered"))
+        throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
     std::cout << "sxm_architecture="
               << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
     auto dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
-        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{}, sxmArchitecture);
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
     ModelSession session(*dma);
     session.enable_execution_trace();
     session.load(std::move(package));

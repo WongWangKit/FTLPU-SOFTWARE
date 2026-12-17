@@ -170,7 +170,7 @@ mlir::FailureOr<FfnUp3DLoweringResult> lowerFfnUpToMacroDomains(
         if (placement.weight_stream_base < 0
             || placement.weight_stream_base
                     + static_cast<std::int64_t>(
-                        hw::kMxmInt8WeightStreamsPerCycle)
+                        hw::kLanesPerTile)
                 > static_cast<std::int64_t>(hw::kEastStreams)
             || placement.activation_stream_base < 0
             || placement.activation_stream_base
@@ -223,7 +223,7 @@ mlir::FailureOr<FfnUp3DLoweringResult> lowerFfnUpToMacroDomains(
                 if (region.first_slice < 0
                     || region.first_slice
                             + static_cast<std::int64_t>(
-                                hw::kMxmInt8WeightStreamsPerCycle)
+                                hw::kLanesPerTile)
                         > placement.mem_slices_per_hemisphere)
                     throw std::out_of_range(
                         "FFN Up weight slice group exceeds its hemisphere");
@@ -274,7 +274,7 @@ mlir::FailureOr<FfnUp3DLoweringResult> lowerFfnUpToMacroDomains(
                     static_cast<std::int64_t>(pulseRows),
                     weightOuterGroupStride);
                 for (std::size_t lane = 0;
-                     lane < hw::kMxmInt8WeightStreamsPerCycle; ++lane) {
+                     lane < hw::kLanesPerTile; ++lane) {
                     const auto slice = region.first_slice
                         + static_cast<std::int64_t>(lane);
                     const auto consumerStart = addPairOffset(
@@ -418,7 +418,7 @@ mlir::FailureOr<FfnUp3DLoweringResult> lowerFfnUpToMacroDomains(
                 MxmWeightInputMode::Int8DequantBf16);
             auto dequant = MxmDequantDomain::Dequant(
                 dequantLoop,
-                MxmDequantInstruction::ScaleBits(dequantScaleBf16));
+                dequantScaleBf16);
             auto compute = MxmComputeDomain::Compute(
                 computeLoop, 0, MxmBufferSelection::ToggleDimension1,
                 asSize(placement.activation_stream_base,

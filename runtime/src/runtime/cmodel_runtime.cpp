@@ -1,5 +1,5 @@
 #include "hemisphere_pair_layout.hpp"
-#include "ftlpu/vxm/default_lut.hpp"
+#include "ftlpu/kernels/native.hpp"
 #include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
@@ -39,9 +39,7 @@ const char* macro_queue_kind_name(IcuMacroQueueKind kind)
 {
     switch (kind) {
     case IcuMacroQueueKind::Mem: return "mem";
-    case IcuMacroQueueKind::MxmLoad: return "mxm_load";
-    case IcuMacroQueueKind::MxmCompute: return "mxm_compute";
-    case IcuMacroQueueKind::MxmDequant: return "mxm_dequant";
+    case IcuMacroQueueKind::Mxm: return "mxm";
     }
     return "unknown";
 }
@@ -495,10 +493,8 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
                     std::make_pair(q.kind,static_cast<std::size_t>(q.index)))!=preparedQueues.end();
             };
             preparedSegments=plan_compute_imem_segments(program);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
             if (c2c_system_ && preparedSegments.size() > 1)
                 throw std::invalid_argument("native program loader cannot continue a segmented C2C program");
-#endif
             preparedBoundary=preparedSegments.front().max_cycle;
             std::erase_if(initialQueues,selected);
             const auto& first=preparedSegments.front().queues;
@@ -564,6 +560,8 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     if (!reservedGeneration || previousGeneration==UINT64_MAX) throw std::overflow_error("execution generation exhausted");
     const auto newGeneration=std::max(reservedGeneration,previousGeneration+1);
     system_.configure_hardware(hardware);
+    // The native LUT initializer requires an idle boundary, before the timed loader starts.
+    const kernels::Native native_defaults(system_);
     for(auto& image:images) image.descriptor.generation=newGeneration;
     if (timed) {
         // Guard and physicalization completed before staging any new DDR bytes.
@@ -607,19 +605,12 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
                 local / hw::kMemBanksPerSlice, local % hw::kMemBanksPerSlice, count);
         }
     }
-    initialize_native_vxm_lut_defaults(system_);
-    for (std::size_t group = 0; group < 16; ++group)
+    for (std::size_t group = 0; group < hw::kStreamsPerDirection / 2; ++group)
         system_.configure_vxm_input_group_source(group,
-            group < 8 ? Hemisphere::East : Hemisphere::West);
-    for (std::size_t block = 0; block < 8; ++block)
+            group < hw::kStreamsPerDirection / 4 ? Hemisphere::East : Hemisphere::West);
+    for (std::size_t block = 0; block < hw::kVxmAluCount / 2; ++block)
         system_.configure_vxm_output_block_destination(block,
-            block < 4 ? Hemisphere::West : Hemisphere::East);
-    for (const auto& descriptor : program.routing_descriptors) {
-        if (descriptor.opcode != RoutingOpcode::ExpertTemplate) continue;
-        for (std::size_t block = 0; block < 8; ++block)
-            if (descriptor.expert_template.vxm_output_east_mask & (1u << block))
-                system_.configure_vxm_output_block_destination(block, Hemisphere::East);
-    }
+            block < hw::kVxmAluCount / 4 ? Hemisphere::West : Hemisphere::East);
     instruction_prefill_cycles_=0;
     if(!timed) {
         load_queue_programs_into_icu(initialQueues,system_.icu(),program.hardware.mxms_per_hemisphere,nullptr,false);
@@ -2289,9 +2280,10 @@ void CModelRuntime::sample_queue_progress()
         auto& icu=system_.icu();
         switch(progress.kind) {
         case QueueKind::Mem: sample(icu.mem_iq(i));break;
-        case QueueKind::MxmLoad: sample(icu.mxm_load_iq(i));break;
-        case QueueKind::MxmCompute: sample(icu.mxm_compute_iq(i));break;
-        case QueueKind::MxmDequant: sample(icu.mxm_dequant_iq(i));break;
+        case QueueKind::MxmLoad:
+        case QueueKind::MxmCompute:
+        case QueueKind::MxmDequant:
+            throw std::invalid_argument("expected NMX2 program storage");
         case QueueKind::Vxm: sample(icu.vxm_iq(i));break;
         case QueueKind::SxmTranspose: sample(icu.sxm_transpose_iq(static_cast<Hemisphere>(i)));break;
         case QueueKind::SxmPermute: sample(icu.sxm_permute_iq(static_cast<Hemisphere>(i)));break;
@@ -2408,52 +2400,7 @@ void CModelRuntime::reload_drained_compute_imem()
         // The static cut must include all compute consumers, not only their
         // producers. Draining a pending result while its future MEM write is
         // paused would discard the SR value and silently change numerics.
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         throw std::logic_error("segmented C2C program passed native loader validation");
-#else
-        if(!compute_imem_reload_begin_ && !system_.common_compute_resources_drained())
-            throw std::runtime_error("compiler iMEM drain reached with pending FU/SR compute data");
-        if(!compute_imem_reload_begin_)compute_imem_reload_begin_=system_.cycle();
-        icu.set_program_issue_enabled(false);
-        // Compute is drained; finish page DMA on the physical clock.
-        if(!system_.program_resources_drained() || !c2c_system_->ddr4().drained())return;
-        const auto& part=compute_imem_segments_[compute_imem_segment_+1];
-        constexpr std::uint64_t imageBase=0x2'0000'0000;
-        auto images=prepare_program_images(part.queues,imageBase,loaded_mxms_per_hemisphere_);
-        for(const auto& [kind,index]:compute_imem_queues_) {
-            const auto physical=(kind==QueueKind::MxmLoad || kind==QueueKind::MxmCompute || kind==QueueKind::MxmDequant)
-                ? (index/loaded_mxms_per_hemisphere_)*hw::kMxmsPerHemisphere+index%loaded_mxms_per_hemisphere_ : index;
-            if(std::ranges::none_of(images,[&](const auto& image){
-                return image.descriptor.kind==static_cast<IcuMacroQueueKind>(kind) && image.descriptor.queue_index==physical;
-            })) {
-                // Empty segments still retire the old queue image.
-                ProgramImage empty{};empty.kind=static_cast<IcuMacroQueueKind>(kind);empty.queue_index=physical;
-                empty.mode=ftlpu::IcuQueueMode::Native;
-                icu.visit_program_queue(empty.kind,physical,false,[&](auto& q){
-                    using Q=std::decay_t<decltype(q)>;empty.physical_word_bytes=Q::instruction_bits/8;
-                });
-                images.push_back({empty,{}});
-            }
-        }
-        std::vector<ProgramImage> descriptors;
-        for(auto& image:images) {
-            image.descriptor.generation=execution_generation_;
-            for(std::size_t offset=0;offset<image.bytes.size();offset+=hw::kPhysicalVectorBytes) {
-                C2cVector vector{};
-                for(std::size_t b=0;b<hw::kPhysicalVectorBytes && offset+b<image.bytes.size();++b)
-                    vector.payload[b/hw::kLanesPerTile][b%hw::kLanesPerTile]=image.bytes[offset+b];
-                c2c_system_->ddr4().initialize_vector(image.descriptor.source_address+offset,vector);
-            }
-            descriptors.push_back(image.descriptor);
-        }
-        auto& loader=c2c_system_->program_loader();
-        submit_continuation(loader, std::move(descriptors), system_.cycle());
-        loader.set_dependencies_ready(true);loader.start();
-        compute_imem_reloading_=true;
-        ++compute_imem_segment_;compute_imem_boundary_+=part.max_cycle;
-        set_continuation(loader, compute_imem_segment_+1<compute_imem_segments_.size());
-        return;
-#endif
     }
     if(!system_.common_compute_resources_drained())
         throw std::runtime_error("compiler iMEM drain reached while compute resources are active");
@@ -2497,7 +2444,6 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
         system_.icu().set_program_issue_enabled(dependenciesReady
             && (loader.started() || loader.ready_to_start()));
     }
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     const bool traceNative = execution_trace_enabled_
         && execution_trace_.sample_native_at(physical_cycles_ - loaded_physical_cycle_);
     auto* const verbose = sinks.vxm;
@@ -2506,9 +2452,7 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
         sinks.vxm = &execution_trace_.vxm_log();
         sinks.vxm_log_tile = verbose ? std::nullopt : std::optional<std::size_t>(0);
     }
-#endif
     tick_(sinks);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     if (traceNative && verbose) {
         const auto log = execution_trace_.vxm_log().view();
         if (!tile) {
@@ -2522,7 +2466,6 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
                     *verbose << line << '\n';
         }
     }
-#endif
     if (timed_program_load_) {
         const auto& stats = program_load_statistics();
         if (stats.frontend_ready)
@@ -2670,8 +2613,6 @@ void CModelRuntime::print_icu_frontend_performance(std::ostream& os) const
        << statistics.macro_descriptor_count
        << " macro_mem_descriptor_count="
        << statistics.macro_mem_descriptor_count
-       << " macro_mxm_descriptor_count="
-       << statistics.macro_mxm_descriptor_count
        << " macro_descriptor_decode_cycles="
        << statistics.macro_descriptor_decode_cycles
        << " macro_max_descriptor_decode_cycles="

@@ -19,9 +19,20 @@ struct VectorRead {
     unsigned group_size = 0, group_stride = 0;
 };
 
+enum class VectorOperandKind { Immediate, Auxiliary, Accumulator, Original, StreamFloat32 };
+struct VectorOperand {
+    VectorOperandKind kind;
+    float immediate = 0;
+    static constexpr VectorOperand Imm(float value) { return {VectorOperandKind::Immediate, value}; }
+    static constexpr VectorOperand Aux() { return {VectorOperandKind::Auxiliary}; }
+    static constexpr VectorOperand Acc() { return {VectorOperandKind::Accumulator}; }
+    static constexpr VectorOperand Original() { return {VectorOperandKind::Original}; }
+    static constexpr VectorOperand StreamFloat32() { return {VectorOperandKind::StreamFloat32}; }
+};
+
 struct VectorStage {
-    VxmAluOpcode operation;
-    VxmLaneOperand rhs = VxmLaneOperand::Imm(0);
+    rtl::VxmOperation operation;
+    VectorOperand rhs = VectorOperand::Imm(0);
 };
 
 template<std::size_t Length>
@@ -30,7 +41,7 @@ void emit_fp32_vector(software::runtime::BinaryProgram &page,
                       VectorRead lhs, VectorRead rhs, vector_layout::Planes dest,
                       unsigned terms, unsigned outputs, bool accumulate) {
     using namespace software::runtime;
-    using S = VxmLaneOperandKind;
+    using S = VectorOperandKind;
     using Op = rtl::VxmOperation;
     static_assert(Length == 2 || Length == 4 || Length == 8);
     if (!terms || terms > 1023 || !outputs || outputs > kVxmProgramMaxRuns)
@@ -46,16 +57,8 @@ void emit_fp32_vector(software::runtime::BinaryProgram &page,
     unsigned multiplies = 0;
     for (unsigned q = 0; q < Length; ++q) {
         const auto &stage = stages[q];
-        Op op;
-        switch (stage.operation) {
-        case VxmAluOpcode::Bypass: op = Op::Bypass; break;
-        case VxmAluOpcode::Add: op = Op::Add; break;
-        case VxmAluOpcode::Subtract: op = Op::Subtract; break;
-        case VxmAluOpcode::Multiply: op = Op::Multiply; ++multiplies; break;
-        case VxmAluOpcode::Negate: op = Op::Negate; break;
-        case VxmAluOpcode::Max: op = Op::Max; break;
-        default: throw std::invalid_argument("unsupported resident FP32 vector stage");
-        }
+        const auto op = stage.operation;
+        if (op == Op::Multiply) ++multiplies;
         unsigned rc = 0;
         if (stage.rhs.kind == S::Immediate) {
             rc = q ? 2 : 1;

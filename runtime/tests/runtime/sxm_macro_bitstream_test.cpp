@@ -51,14 +51,23 @@ void check(const SxmInstruction& instruction, rt::QueueKind kind, IcuMacroQueueK
 
 int main() try {
     using T = InstructionControlUnit::SxmTransposeIcu;
-    using P = InstructionControlUnit::SxmPermuteIcu;
-    check<T>(SxmInstruction::Transpose({{2}, {3}}, {{8}, {9}}),
-             rt::QueueKind::SxmTranspose, IcuMacroQueueKind::SxmTranspose);
-    check<T>(SxmInstruction::LocalTranspose({2}, {8}, 1),
-             rt::QueueKind::SxmTranspose, IcuMacroQueueKind::SxmTranspose);
-    check<P>(SxmInstruction::VectorRotate({2}, {8}, 1),
-             rt::QueueKind::SxmPermute, IcuMacroQueueKind::SxmPermute);
-    std::cout << "PASS production SXM packer -> raw ICU, FIFO/local/rotate, 36 issues each\n";
+    const auto fifo = SxmInstruction::FifoTranspose({2}, {8});
+    const auto command = rt::encode_macro_schedule_command(
+        rt::encode_sxm_command(fifo), {256, 2, hw::kPhysicalVectorBytes, 0, 1, 1, 0, IcuInductionTarget::None});
+    const auto kind = rt::QueueKind::SxmTranspose;
+    const auto packed = rt::pack_mxm_macro_imem(rt::encode_mxm_macro_bitstream({kind, 0, {command}}));
+    const auto decoded = rt::decode_mxm_macro_imem(packed, kind, 0);
+    if (rt::decode_sxm_command(decoded.commands.at(0)).opcode != SxmOpcode::FifoTranspose)
+        throw std::runtime_error("FIFO opcode lost");
+    if constexpr (hw::config::kSxmUseFifo) {
+        check<T>(fifo, kind, IcuMacroQueueKind::SxmTranspose);
+    } else {
+        bool rejected = false;
+        try { (void)rt::prepare_program_images({decoded}, 0); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("FIFO macro accepted on a MEM-buffered target");
+    }
+    std::cout << "PASS SXM FIFO macro roundtrip and architecture checks\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

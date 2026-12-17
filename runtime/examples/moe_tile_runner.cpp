@@ -191,11 +191,7 @@ int main(int argc, char **argv) try {
     if (trace.empty() || trace.back().finish_cycle <= last_finish)
       return;
     last_finish = trace.back().finish_cycle;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     const auto &mem = chip.mem_array(Hemisphere::West);
-#else
-    const auto &mem = chip.mem_array(Hemisphere::East);
-#endif
     auto &[row_base, captured, intermediate, first, columns, task_rows] = cursor;
     for (unsigned row = 0; row < trace.back().task.valid_rows; ++row) {
       // Reassemble only the diagnostic file. The actual partial sums stay

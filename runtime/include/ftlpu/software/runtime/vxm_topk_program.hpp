@@ -74,7 +74,7 @@ inline std::uint32_t append_vxm_topk(BinaryProgram& program, VxmTopKInstruction 
     std::array<std::size_t, RouteVxmSelectSchedule::streams> read_queues{}, read_latencies{};
     for (std::size_t stream = 0; stream < workspace.input.size(); ++stream) {
         const auto& plane = workspace.input[stream];
-        const auto group = stream / VxmLane::kStreamGroupBytes;
+        const auto group = stream / sizeof(std::uint16_t);
         if (plane.hemisphere != ((instruction.west_input_groups >> group) & 1))
             throw std::invalid_argument("VXM TOPK input plane does not match the group source");
         read_queues[stream] = reserve(plane, std::uint64_t(workspace.mask_offset)

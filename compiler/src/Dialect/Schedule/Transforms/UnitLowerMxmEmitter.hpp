@@ -217,7 +217,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
         const int64_t fabric=hw::kMemGroups+hw::kC2cToSxmStreamRegisterColumns;
         const auto hop=[&](int64_t slice) { return fabric-slice/int64_t(hw::kMemSlicesPerGroup); };
         const int64_t capture=96,load=iwColumns?capture:capture+ftlpu::sxm_fifo::output_offset+*sxmToWeight;
-        const int64_t compute=load+32+(direct?rtl::Config::raw_bf16_stages-1:0);
+        const int64_t compute=load+32+(direct?rtl::Config::bf16_direct_stages-1:0);
         // Native column reads own their load lead. Report the actual
         // earliest MEM issue, not the setup allowance of the SXM path.
         if(direct) {

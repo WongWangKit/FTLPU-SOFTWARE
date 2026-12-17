@@ -71,8 +71,7 @@ struct WeightLayout {
 
 inline constexpr uint32_t backend_offset()
 {
-    return (hw::kTileRows - 1) * (rtl::Config::compute_hop + rtl::Config::result_hop)
-        + rtl::Config::dot_stages + rtl::Config::partial_add_stages - 1;
+    return mxm_backend_offset;
 }
 
 // The striped runtime image stores n%stripes in the slice and reverse column
@@ -164,7 +163,7 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     if (program.runs.size() + run_count(t.scale) + extra > kMxmProgramMaxRuns)
         throw std::invalid_argument("native MXM program capacity/stream");
     if (!t.load_cycle || !t.tokens || !t.interval ||
-        std::uint64_t(t.load_cycle) + columns + (raw ? rtl::Config::raw_bf16_stages - 1 : 0) > t.compute_cycle ||
+        std::uint64_t(t.load_cycle) + columns + (raw ? rtl::Config::bf16_direct_stages - 1 : 0) > t.compute_cycle ||
         backend > UINT32_MAX || std::uint64_t(t.tokens - 1) * t.interval > UINT32_MAX - backend ||
         (acc && std::uint64_t(t.accumulator_row) + t.tokens > config.accumulator_depth) ||
         t.activation_stream >= 64 || t.activation_stream % 32 == 31)
@@ -204,7 +203,7 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
 inline constexpr unsigned panel_lead(rtl::WeightFormat format)
 {
     return tile + (format == rtl::WeightFormat::Bf16Direct
-        ? rtl::Config::raw_bf16_stages : rtl::Config::dequant_stages) - 1;
+        ? rtl::Config::bf16_direct_stages : rtl::Config::dequant_stages) - 1;
 }
 
 // A load occupies the weight stream for one panel. Each row reads one

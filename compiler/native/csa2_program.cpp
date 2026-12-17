@@ -31,8 +31,8 @@ rt::BinaryProgram score_page(U groups, U heads, U dim, U first_group,
                              bool weighted) {
   require_indexer_geometry();
   using namespace ftlpu::compiler::native;
-  using Operand = VxmLaneOperand;
-  using enum VxmAluOpcode;
+  using Operand = VectorOperand;
+  using enum rtl::VxmOperation;
   BinaryProgram page;
   if (weighted) {
     // One resident reduction per candidate vector across all heads.
