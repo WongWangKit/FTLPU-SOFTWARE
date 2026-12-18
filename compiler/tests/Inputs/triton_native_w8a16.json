@@ -1,0 +1,64 @@
+{
+  "format": "ftlpu.triton-kernels.v1",
+  "kernels": [
+    {
+      "m": 64,
+      "n": 256,
+      "k": 256,
+      "scale": 0.015625,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 64,
+      "n": 256,
+      "k": 256,
+      "scale": 0.015625,
+      "block_k": 64,
+      "block_m": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 64,
+      "scale": 0.03125,
+      "block_k": 32,
+      "up_scale": 0.0625,
+      "block_n": 128,
+      "kind": "w8a16_gate_up_swiglu",
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 128,
+      "scale": 0.125,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    }
+  ]
+}

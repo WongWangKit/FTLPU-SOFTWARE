@@ -792,8 +792,9 @@ try {
 #if FTLPU_HAS_NMX2_PROJECTION
     // Only the public resident ABI has a single set of caller-owned planar ports.
     // The Plan pass selects its implementation after seeing the complete graph.
-    if (!args.common_barrier && !args.direct_ffn_up_3d && !args.emitDeviceTasks &&
-        args.triton.manifest.empty() &&
+    // A manifest describes candidates, not a port contract. The Plan pass
+    // inspects the selected Kernel attributes (or the unannotated fallback).
+    if (!args.direct_ffn_up_3d && !args.emitDeviceTasks &&
         args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
         effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro)
         planningOptions.io = PlanIo::Resident;
@@ -1054,6 +1055,29 @@ try {
                   << " max_cycle=" << program.max_cycle << '\n';
     }
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
+    if (connectedKernel) {
+        auto f=*module->getOps<mlir::func::FuncOp>().begin();
+        if (f->hasAttr("ftlpu.bound_resident_matmuls")) {
+            // The native ABI packs these original arguments in CModel runtime.
+            // Forward their file list, never materialize a second weight layout.
+            auto files=f->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs");
+            if (!files || files.size()!=f.getNumArguments())
+                throw std::runtime_error("resident MatMul needs one input per argument");
+            std::string listing;
+            for (auto [i,item]:llvm::enumerate(files)) {
+                auto type=mlir::cast<mlir::RankedTensorType>(f.getArgument(i).getType());
+                auto path=std::filesystem::absolute(mlir::cast<mlir::StringAttr>(item).getValue().str());
+                if (std::filesystem::file_size(path)!=
+                    std::uint64_t(type.getNumElements())*(type.getElementTypeBitWidth()/8))
+                    throw std::runtime_error("logical input byte count mismatch: "+path.string());
+                listing+=path.string()+"\n";
+            }
+            std::ofstream inputs(args.output.parent_path()/"inputs.txt");
+            inputs << listing;
+            inputs.close();
+            if (!inputs) throw std::runtime_error("cannot write resident MatMul input list");
+        }
+    }
     ftlpu::software::runtime::write_binary_program(program, args.output);
     write_operator_map(args, runs, program);
     auto resourcePlanPath=args.output;

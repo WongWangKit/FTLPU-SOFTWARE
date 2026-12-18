@@ -20,10 +20,39 @@ struct Group {
     int64_t rows;
     bool fused;
 };
+// Normalize both selector encodings into the same physical traversal.
+// BLOCK_M is an upper bound: a West-only port must hold all live N panels
+// in its own accumulator, even on a target with two hemispheres.
+DictionaryAttr tritonTile(kernel::MatmulOp op, Builder &b) {
+    if (auto tile=op->getAttrOfType<DictionaryAttr>("ftlpu.triton_linear_tiling"))
+        return tile;
+    if (auto n=op->getAttrOfType<IntegerAttr>("ftlpu.output_tile_n"))
+        return b.getDictionaryAttr({
+            b.getNamedAttr("block_m",op.getMAttr()),
+            b.getNamedAttr("block_n",n),
+            b.getNamedAttr("block_k",b.getI64IntegerAttr(mm::tile)),
+            b.getNamedAttr("loop_order",b.getStringAttr("mnk")),
+            b.getNamedAttr("reuse_weights",b.getBoolAttr(false))});
+    return {};
+}
+
+int64_t tritonRows(DictionaryAttr tile,int64_t m,int64_t k,int64_t n) {
+    using namespace resident;
+    const auto bm=number(tile,"block_m"), bn=number(tile,"block_n"), bk=number(tile,"block_k");
+    auto order=tile.getAs<StringAttr>("loop_order");
+    if (!order || order.getValue()!="mnk" || flag(tile,"reuse_weights"))
+        throw std::invalid_argument("NMX2 resident Triton projection requires mnk without cross-M weight reuse");
+    if (bm<=0 || m%bm || (bn!=64 && bn!=128 && bn!=256) || n%bn ||
+        (bk!=32 && bk!=64 && bk!=128) || k%bk || bn%mm::tile || bk%mm::tile)
+        throw std::invalid_argument("incompatible NMX2 Triton tile geometry");
+    return std::min<int64_t>(bm,hw::kMxmAccumulatorRows/(bn/mm::tile));
+}
 std::optional<Group> matchGroup(func::FuncOp f, const LPUTargetModel& model) {
     auto module=f->getParentOfType<ModuleOp>();
     if (!llvm::hasSingleElement(module.getBody()->getOperations()) ||
-        f->hasAttr("ftlpu.logical_inputs") || !f.getBody().hasOneBlock() ||
+        !f.getBody().hasOneBlock() ||
+        module->hasAttr("ftlpu.linear_weight_bank_reservation") ||
+        module->hasAttr("ftlpu.vector_bf16_spill") ||
         (f.getNumArguments()!=2 && f.getNumArguments()!=4)) return {};
     auto ret=dyn_cast<func::ReturnOp>(f.front().getTerminator());
     if (!ret || ret.getNumOperands()!=1) return {};
@@ -75,6 +104,21 @@ std::optional<Group> matchGroup(func::FuncOp f, const LPUTargetModel& model) {
 
 } // namespace
 
+// A graph export may attach a list of logical tensor files to an otherwise
+// standalone W8A16 projection or FFN. Only these exact groups have the
+// caller-owned ABI. Connected operators and graph-specific ports stay put.
+bool hasResidentWeightInputs(func::FuncOp f) {
+    if (!f->hasAttr("ftlpu.logical_inputs") || f.getOps<kernel::MatmulOp>().empty()) return false;
+    auto model=LPUTargetModel::from_operation(f);
+    if (failed(model)) return false;
+    auto group=matchGroup(f,*model);
+    if (!group) return false;
+    return llvm::all_of(group->ops,[](kernel::MatmulOp op) {
+        return op.getRhs().getType().getElementType().isInteger(8) &&
+            !op->hasAttr("rhs_block_scales") && !op->hasAttr("ftlpu.fp8_scale_parameter");
+    });
+}
+
 native::ResidentMxmPorts resident::streams(DictionaryAttr record) {
     const auto ports = record.getAs<DictionaryAttr>("mxm_streams");
     if (!ports) throw std::invalid_argument("missing resident MatMul stream groups");
@@ -111,9 +155,15 @@ mlir::DictionaryAttr planResidentMatmuls(mlir::func::FuncOp f, const PlanPassOpt
         limits.packing=ffn ? mm::Packing::FullPanels : mm::Packing::Balanced;
         limits.consumer_rows=gateUp ? mm::swiglu_capacity(rows) : 0;
         limits.max_rows=rows;
+        auto tile=tritonTile(op,b);
+        if (tile) {
+            if (!quant) throw std::invalid_argument("Triton W8A16 tile requires INT8 weights");
+            limits.max_rows=std::min(rows,tritonRows(tile,op.getM(),op.getK(),op.getN()));
+        }
         // A contiguous resident port provides one independent weight route.
         const auto plan=mm::plan(layout,{depth,depth,hw::kMxmAccumulatorRows},limits);
         NamedAttrList stage;
+        if (tile) stage.set("triton_tile",tile);
         auto field=[&](StringRef k,int64_t v){stage.set(k,b.getI64IntegerAttr(v));};
         field("m",op.getMAttr().getInt()); field("k",op.getKAttr().getInt()); field("n",op.getNAttr().getInt());
         field("page_rows",plan.page_rows); field("pages",plan.page_count());
@@ -156,6 +206,13 @@ mlir::DictionaryAttr planResidentMatmuls(mlir::func::FuncOp f, const PlanPassOpt
             reason = group->fused
                 ? "overlap panel batches to hide MXM service behind the previous SwiGLU"
                 : "batch all complete panels in this page to amortize activation setup";
+        }
+        if (!options.ffn) {
+            if (auto tile=gate.getAs<DictionaryAttr>("triton_tile")) {
+                batch=unsigned(std::min(groups,number(tile,"block_n")/mm::tile));
+                group->fused=batch<groups;
+                reason="Triton Gate/Up N tile, consume each panel batch before Down";
+            }
         }
         overlap = enoughStreams && batch < groups;
         // A single K tile within a one-panel batch cannot ping-pong.
@@ -215,6 +272,11 @@ LogicalResult verifyResidentMatmuls(ModuleOp module, Attribute attr) {
             const auto m=number(stage,"m"), k=number(stage,"k"), n=number(stage,"n");
             const auto page=number(stage,"page_rows"), stripe=number(stage,"stripe_rows");
             const auto split=flag(stage,"split_k"), quant=flag(stage,"quantized");
+            if (stage.get("triton_tile")) {
+                auto tile=stage.getAs<DictionaryAttr>("triton_tile");
+                if (!quant || !tile || stripe>tritonRows(tile,m,k,n))
+                    return module.emitError("invalid NMX2 Triton tile or accumulator stripe");
+            }
             const auto buffers=number(stage,"weight_buffers");
             const auto orientation=stage.getAs<StringAttr>("weight_layout");
             const auto scale=stage.getAs<FloatAttr>("rhs_scale");
@@ -250,6 +312,7 @@ LogicalResult verifyResidentMatmuls(ModuleOp module, Attribute attr) {
                 if (m!=number(gate,"m") || (i==2 && k!=number(gate,"n")) ||
                     (i==1 && (k!=number(gate,"k") || n!=number(gate,"n") ||
                     page!=number(gate,"page_rows") || stripe!=number(gate,"stripe_rows") ||
+                    stage.get("triton_tile")!=gate.get("triton_tile") ||
                     flag(stage,"bf16_output")!=flag(gate,"bf16_output"))))
                     return module.emitError("resident SwiGLU producer/consumer mismatch");
             }
@@ -276,8 +339,11 @@ void checkResidentKernel(func::FuncOp f, DictionaryAttr selected, const PlanPass
          (fused!=flag(selected,"fused") || (fused && number(selected,"panel_batch")!=1))))
         throw std::runtime_error("Plan -> Tensor requires replanning: incompatible resident MatMul group or schedule");
     const int64_t depth=model->memory().words_per_bank;
+    Builder b(f.getContext());
     for (auto [i,op]:llvm::enumerate(group->ops)) {
         auto s=cast<DictionaryAttr>(tasks[i]);
+        if (s.get("triton_tile")!=tritonTile(op,b))
+            throw std::runtime_error("Plan -> Tensor requires replanning: Triton tile mismatch");
         const auto m=number(s,"m"), k=number(s,"k"), n=number(s,"n");
         const auto layout=s.getAs<StringAttr>("weight_layout").getValue();
         const mm::Shape shape{m,k,n,mm::tile};

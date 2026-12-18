@@ -139,9 +139,7 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
     }
     const matmul::Page span{window.weight_begin,
         window.weight_end ? window.weight_end : layout.weight_rows(), k, tile};
-    for (U g = first; g < first + groups; ++g) {
-        const auto range = span.k_tiles(g);
-        for (U block = static_cast<U>(range.begin); block < range.end; ++block) {
+    const auto issue = [&](U g, U block, U accumulator) {
             const auto reduction = matmul::Reduction{true, true}.part(block, blocks);
             info.n_begin = g * tile;
             info.k_begin = block * tile;
@@ -149,7 +147,9 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
             info.depth = static_cast<U>(shape.live_k(block));
             const auto from = mxm.runs.size();
             const auto format = spec.int8_weight ? rtl::WeightFormat::Int8 : rtl::WeightFormat::Bf16Direct;
-            const auto panel = matmul::append(mxm, timeline.next(m, format, reduction, spec.bf16_output));
+            auto launch = timeline.next(m, format, reduction, spec.bf16_output);
+            launch.accumulator_row = static_cast<std::uint16_t>(accumulator);
+            const auto panel = matmul::append(mxm, launch);
             record_runs(ctx, name, g, mxm, from, info);
             for (U b = 0; b < weight_bytes; ++b) {
                 const U stream = spec.int8_weight ? mxm.weight_q_stream :
@@ -169,7 +169,24 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
                          panel.backend + matmul::result_latency + distance - (y.slice + b) / hw::kMemSlicesPerGroup, m, interval);
             }
             load = panel.backend + m + matmul::result_latency + distance;
+    };
+    // Split a logical N tile at page and SwiGLU consumer boundaries. K is
+    // always reduced in order. Split-K pages own a single live ACC range.
+    for (U base = first; base < first + groups;) {
+        const auto range = span.k_tiles(base);
+        U count = 1;
+        if (spec.n_panels && range.begin == 0 && range.end == blocks) {
+            count = std::min(first + groups - base, spec.n_panels - base % spec.n_panels);
+            if (span.k_tiles(base + count - 1).end != blocks) --count;
         }
+        if (count * m > hw::kMxmAccumulatorRows)
+            throw std::invalid_argument("NMX2 projection tile exceeds accumulator capacity");
+        const U step = spec.k_panels ? spec.k_panels : blocks;
+        for (U start = U(range.begin); start < range.end; start += step)
+            for (U offset = 0; offset < count; ++offset)
+                for (U block = start; block < std::min(start + step, U(range.end)); ++block)
+                    issue(base + offset, block, offset * m);
+        base += count;
     }
     return load;
 }

@@ -58,6 +58,7 @@ struct TuningProfile {
     std::string attentionContext;
     int64_t baseline;
     std::vector<TuningCandidate> candidates;
+    bool nmx2 = false;
 };
 
 struct RopeTuningProfile {
@@ -137,6 +138,11 @@ std::optional<TuningTable> parseTuningTable(const llvm::json::Object& root)
             return std::nullopt;
         TuningProfile profile{role->str(), {}, outputN.value_or(0), schedule.value_or("").str(),
             attentionContext.value_or("").str(), *baseline, {}};
+        if (obj->get("backend")) {
+            if (*role != "linear" && !fused) return std::nullopt;
+            if (obj->getString("backend") != "nmx2") return std::nullopt;
+            profile.nmx2 = true;
+        }
         for (size_t i = 0; i < profile.shape.size(); ++i) {
             const auto dimension = (*shape)[i].getAsInteger();
             if (!dimension || *dimension <= 0) return std::nullopt;
@@ -534,20 +540,25 @@ private:
                 const bool standaloneLinear = !logical && function.getBody().hasOneBlock()
                     && function.getNumArguments() == 2 && function.getNumResults() == 1
                     && std::distance(function.front().begin(), function.front().end()) == 2;
+                // Raw MEM macros can accompany a native NMX2 image. Never
+                // reuse a legacy schedule's measurements for that image.
+                const bool native = macroEncoding && !logical;
                 const bool measuredRole = options.weight_bank < 0 && ((role == "linear" && standaloneLinear)
-                    || (role == "ffn_gate_up" && logical && outputN > 0));
-                if (measuredLayout && !macroEncoding && measuredRole && mlir::succeeded(policy)
+                    || (role == "ffn_gate_up" && (logical || native) && outputN > 0));
+                if (measuredLayout && (!macroEncoding || native) && measuredRole && mlir::succeeded(policy)
                     && (*policy == target::MxmExecutionPolicy::Ws
                         || *policy == target::MxmExecutionPolicy::Auto)) {
                     const std::array<int64_t, 3> shape{
                         static_cast<int64_t>(op.getM()), static_cast<int64_t>(op.getN()),
                         static_cast<int64_t>(op.getK())};
                     for (const auto& profile : table->profiles) {
-                        if (profile.role != role || profile.shape != shape
+                        if (profile.nmx2 != native || profile.role != role || profile.shape != shape
                             || profile.outputN != outputN || (up && (!ffnSchedule
                                 || ffnSchedule.getValue() != profile.ffnSchedule))) continue;
                         compatible = true;
                         for (const auto& candidate : profile.candidates) {
+                            if (native && candidate.blockM && (candidate.order != "mnk" || candidate.reuse))
+                                continue;
                             if (candidate.cycles >= profile.baseline
                                 || (measured && measurementScore(candidate) >= measurementScore(*measured))) continue;
                             const auto projection = llvm::find_if(projections, [&](const Projection& p) {

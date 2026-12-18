@@ -77,12 +77,15 @@ void requireKernelInput(Function f) {
     });
 }
 
-bool usesLocalPlan(Function f) {
+bool usesLocalPlan(Function f, PlanPassOptions::Io io=PlanPassOptions::Io::FromPlan) {
     for (auto m:f.getOps<mlir::ModuleOp>())
         if (auto kind=m->getAttrOfType<mlir::StringAttr>("ftlpu.plan.entry"))
             return kind.getValue()=="native";
     if (!f.getOps<kernel::IndexerScoreOp>().empty() || !f.getOps<kernel::Top512IndicesOp>().empty()) return true;
     if (!f->hasAttr("ftlpu.logical_inputs")) return !plan::canPlanUnboundProjection(f);
+#if FTLPU_HAS_NMX2_PROJECTION
+    if (io==PlanPassOptions::Io::Resident && plan::hasResidentWeightInputs(f)) return true;
+#endif
     return f.getBody().hasOneBlock() && f.front().getOperations().size()==2 &&
         llvm::isa<kernel::MoeOp,kernel::PackedFp4ProjectionOp>(f.front().front());
 }
@@ -146,7 +149,7 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
         auto f=getOperation();
         try {
             requireKernelInput(f);
-            if (usesLocalPlan(f)) {
+            if (usesLocalPlan(f,options.io)) {
                 if (f.isDeclaration()) return;
                 mlir::OwningOpRef<Function> source=mlir::cast<Function>(f->clone());
                 mlir::OwningOpRef<mlir::ModuleOp> scope=mlir::ModuleOp::create(f.getLoc());
@@ -206,7 +209,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
         try {
             auto *ctx=f.getContext();
             ctx->getOrLoadDialect<plan::PlanDialect>();
-            const bool local=usesLocalPlan(f);
+            const bool local=usesLocalPlan(f,options.io);
             mlir::OwningOpRef<mlir::ModuleOp> saved;
             if (!input.empty()) {
                 saved=mlir::parseSourceFile<mlir::ModuleOp>(input,ctx);
@@ -344,7 +347,8 @@ mlir::LogicalResult plan::verifyPlanSource(mlir::ModuleOp selected,mlir::ModuleO
     try {
         requireKernelInput(f);
         normalizePlanningKernel(f);
-        if (usesLocalPlan(f)) {
+        if (usesLocalPlan(f,selected->hasAttr("ftlpu.plan.resident_matmuls")
+                ? PlanPassOptions::Io::Resident : PlanPassOptions::Io::FromPlan)) {
             if (mlir::failed(prepare_native_kernel(f))) return mlir::failure();
             plan::bindNativeFunction(selected,f,savedResidentMatmuls(f,selected,{}));
             return mlir::success();

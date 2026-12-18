@@ -39,6 +39,10 @@ native::ProjectionTask decode(tensor::MatmulTaskOp op) {
     auto cfg=op.getConfig();
     native::NativeProjection p{number(cfg,"m"),number(cfg,"k"),number(cfg,"n")};
     p.streams=streams(cfg);
+    if (auto tile=cfg.getAs<DictionaryAttr>("triton_tile")) {
+        p.n_panels=U(number(tile,"block_n")/mm::tile);
+        p.k_panels=U(number(tile,"block_k")/mm::tile);
+    }
     p.int8_weight=flag(cfg,"quantized");
     p.ping_pong=number(cfg,"weight_buffers")==2;
     p.rhs_transposed=cfg.getAs<StringAttr>("weight_layout").getValue()=="nk";
@@ -85,6 +89,14 @@ std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::Operator
         program=native::emit_projection(output,{map});
     }
     const auto hardware=residentHardware(*model);
+    if (auto barrier=module->getAttrOfType<BoolAttr>("ftlpu.common_barrier_protocol");
+        barrier && barrier.getValue()) {
+        if (!program.native_blocks.empty())
+            throw std::invalid_argument("common barrier cannot span paged native MatMul blocks");
+        if (hardware.common_barrier_encoding_version!=1 || !hardware.common_barrier_capacity)
+            throw std::invalid_argument("target does not support common barriers");
+        program.common_barrier_protocol=true;
+    }
     auto stamp=[&](rt::BinaryProgram& binary) {
         binary.target_name=model->name();
         binary.hardware=hardware;

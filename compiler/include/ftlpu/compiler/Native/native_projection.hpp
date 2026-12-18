@@ -27,6 +27,10 @@ struct NativeProjection {
     float rhs_scale{1.0f};
     ProjectionPlacement scale{};
     ResidentMxmPorts streams{};
+    // Zero preserves the ordinary panel-at-a-time traversal. A selected
+    // Triton tile keeps separate FP32 partials for its live column panels.
+    std::uint32_t n_panels = 0;
+    std::uint32_t k_panels = 0;
 };
 
 // Embedded pages (e.g. CSA2) already have resident operands and own their IO.

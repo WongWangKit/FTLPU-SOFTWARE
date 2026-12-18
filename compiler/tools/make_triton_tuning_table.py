@@ -19,7 +19,8 @@ def score(candidate):
 
 def profile_key(profile):
     return (profile["role"], tuple(profile["shape_mnk"]), profile.get("output_n", 0),
-            profile.get("ffn_schedule", ""), profile.get("attention_context", ""))
+            profile.get("ffn_schedule", ""), profile.get("attention_context", ""),
+            profile.get("backend", ""))
 
 
 def read_sweep(path):
@@ -35,6 +36,10 @@ def read_sweep(path):
         raise ValueError(f"{path}: expected a native baseline and measured candidates")
     profile = dict(role=role, shape_mnk=sweep["shape_mnk"], baseline_cycles=baseline[cycle_key],
                    candidates=[])
+    if "backend" in sweep:
+        if attention or sweep["backend"] != "nmx2":
+            raise ValueError(f"{path}: unsupported projection backend")
+        profile["backend"] = sweep["backend"]
     if role == "ffn_gate_up":
         profile.update(output_n=sweep["output_n"], ffn_schedule=sweep["ffn_schedule"])
     if attention:

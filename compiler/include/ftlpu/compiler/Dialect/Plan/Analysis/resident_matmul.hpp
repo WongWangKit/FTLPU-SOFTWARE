@@ -7,6 +7,7 @@ namespace ftlpu::compiler { struct PlanPassOptions; }
 namespace ftlpu::compiler::native { struct ResidentMxmPorts; }
 namespace ftlpu::compiler::plan {
 inline constexpr llvm::StringLiteral resident_plan_key = "ftlpu.plan.resident_matmuls";
+bool hasResidentWeightInputs(mlir::func::FuncOp function);
 mlir::DictionaryAttr planResidentMatmuls(mlir::func::FuncOp function, const PlanPassOptions& options);
 mlir::LogicalResult verifyResidentMatmuls(mlir::ModuleOp module, mlir::Attribute attr);
 void checkResidentKernel(mlir::func::FuncOp function, mlir::DictionaryAttr selected,
