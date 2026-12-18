@@ -10,6 +10,8 @@ import sys
 
 import numpy as np
 from native_projection_device_test import module
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from lpu32_trace_utilization import measure_model_compute
 
 
 REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
@@ -47,7 +49,34 @@ def load_weights(root, count, weight, shard_id, k, channels):
         return np.frombuffer(f.read(count*k*2), dtype="<u2").reshape(count, k)
 
 
-def verify_execution(out, export, info, expected, execute):
+def projection_metrics(out, target, shape):
+    """Use the last invocation end, including repeated launches in compressed traces."""
+    ready = download = 0
+    with (out / "runtime.pipeline.csv").open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if row["resource"] not in ("Session.Invocation", "C2C.HostOutput"):
+                continue
+            end = int(row["end"]) + sum((int(row[k+"_count"])-1)*int(row[k+"_interval"])
+                                         for k in ("inner", "outer"))
+            if row["resource"] == "Session.Invocation":
+                ready = max(ready, end)
+            else:
+                download = max(download, end)
+    if not ready or download < ready:
+        raise ValueError("Incomplete invocation or diagnostic download in runtime trace")
+    topo = target["topology"]
+    width = topo["tiles_per_slice"] * topo["lanes_per_tile"]
+    m, k, n = shape
+    usage = measure_model_compute(out, ready, target["throughput"]["mxms_per_hemisphere"],
+                                  width*width, {"projection": m*k*n}, vxm_slots=target["vxm"]["alus"])
+    usage["diagnostic_readback_cycles"] = download-ready
+    for name in ("input_to_output_ready", "compute_window"):
+        window = usage[name]
+        window["useful_mac"] = m*k*n / (usage["mxm_count"] * width*width * window["cycles"])
+    return usage
+
+
+def verify_execution(out, export, info, expected, execute, target):
     m, k, n = info["shape"]
     log = (out/"execution.log").read_text(errors="replace").split()
     stats = dict(word.split("=", 1) for word in log if "=" in word)
@@ -83,6 +112,10 @@ def verify_execution(out, export, info, expected, execute):
             writer = csv.DictWriter(dst,fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
+    info["stage"] = "metrics"
+    info["compute_utilization"] = projection_metrics(out, target, info["shape"])
+    (out/"fu_utilization.json").write_text(json.dumps(info["compute_utilization"], indent=2)+"\n",
+                                           encoding="utf8")
     info.update(status="passed", stage="verified", exact_fp32=m*n)
 
 
@@ -95,7 +128,8 @@ def main():
     a = p.parse_args()
     if a.outputs is not None and a.projection != "hc-up":
         p.error("--outputs applies only to hc-up")
-    if json.loads(a.target_config.read_bytes()).get("sxm", {}).get("transpose_architecture") != "fifo":
+    target = json.loads(a.target_config.read_bytes())
+    if target.get("sxm", {}).get("transpose_architecture") != "fifo":
         p.error("FIFO target required")
     out = a.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -145,7 +179,7 @@ def main():
         if b"NMX2" not in binary.read_bytes():
             raise RuntimeError("Missing native MXM program")
         execute("execution", [runner,binary,out/"inputs.txt",out/"actual",out/"runtime.pipeline.csv"])
-        verify_execution(out, export, info, expected, execute)
+        verify_execution(out, export, info, expected, execute, target)
     finally:
         (out/"summary.json").write_text(json.dumps(info,indent=2)+"\n", encoding="utf8")
 

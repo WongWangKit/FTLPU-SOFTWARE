@@ -1,0 +1,56 @@
+{
+  "sheet": "H3",
+  "order": 10001,
+  "tracking": {
+    "owner": "公共编译器",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "原查表参考有 43 项超限，NVX1 参考逐位一致。",
+    "next_action": "扩展到 320 行与多头，继续保留旧表对照。",
+    "reviewer": "",
+    "software": "d213134 dirty",
+    "cmodel": "c5ba286 dirty",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s8/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s8/runtime_icu_programs",
+    "command": "python -B tmp/refactor72-core/joint_ref.py && python -B tmp/refactor72-core/replay_h3.py joint_head0_s8 replay tmp/refactor72-core/flash-max && python -B tmp/refactor72-core/joint_device.py replay-joint_head0_s8",
+    "mac": "0.000117% / 0.000136%"
+  },
+  "data": {
+    "id": "H3-CTX-H0-FIFO",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层头 0 · Q/K RMSNorm、三轴旋转、联合注意力",
+    "shape": "B1 S8 文本2 + 音频2 + 视频4，D128",
+    "target": "LPU-MAX FIFO · 4 MXM · 16 VXM 槽 · 1 GHz · 1.2 TB/s",
+    "precision": "BF16 Q/K/V/P，FP32 归一化与分数累加，BF16 context",
+    "result": "原生逐位一致，旧参考超限",
+    "error": 0,
+    "cosine": null,
+    "cycles": 34182,
+    "mxm": "0.0995% / 0.1160%",
+    "vxm": "0.6411% / 0.7476%",
+    "timing": "装载 4872，调用 29310，纯等页 0，诊断回读 510。有效 MAC 0.000117% / 0.000136%。",
+    "container_kib": 79.044921875,
+    "host_ops": 0,
+    "progress": "Q/K/context 各 1024 项对独立原生参考逐位一致。对原 FP16 表，context 172 项不同，43 项超限，L2 0.13536%。",
+    "todo": "扩展 S320 以及多头联测。",
+    "review": "只读 BF16 边界夹具，不含上游投影。当前 MAX 实际执行，原 H3-CTX-H0 历史验收保留。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 34182,
+    "net_window": 29310
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s8/summary.json"
+    },
+    "cycles": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s8/pipeline.html",
+      "format": "#,##0"
+    }
+  }
+}

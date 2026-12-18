@@ -10,7 +10,7 @@ import sys
 import numpy as np
 
 from minimax_h3_attention_input_test import file_hash, measure_model_compute
-from minimax_h3_visual_block_case import REVISION
+from minimax_h3_visual_block_case import REVISION, VAE_CONFIG_SHA256, VAE_SHA256, VAE_SHARD
 from wan_pre_ffn_test import SafeTensorFile, bf16_bits, compare, quantize
 from wan_qkv_runtime_test import recorded_metrics
 from wan_weight_quantization import dequantized_nk, scale_attributes
@@ -23,10 +23,11 @@ CASES = {
     "audio": ("audio_vae", "dec_in_proj", "diffusion_pytorch_model.safetensors",
               "9a3c645ff892b376c6f5f4c8685964cd75474731af594ff058492a0000caabb6",
               "52c59e67ba8de5477c81bfbced0327aabf500f1bfdeefd5ee754529241cb26cb"),
-    "video": ("vae", "decoder.proj_out", "diffusion_pytorch_model-00001-of-00003.safetensors",
-              "78f67deec3d63aae807f2bfe7154bc1e26f6372cb20b63265fcbae1b62bb5745",
-              "72f4c6be84ac0674f27398cde991dd9d719762f3952c4921aa66b2ce542f6374"),
+    "video": ("vae", "decoder.proj_out", VAE_SHARD, VAE_CONFIG_SHA256, VAE_SHA256),
 }
+for tag in "qkv":
+    CASES["visual-" + tag] = ("vae", "decoder.transformer_blocks.0.attn.to_" + tag,
+                               *CASES["video"][2:])
 
 
 def load_checkpoint(args, report):
@@ -41,11 +42,17 @@ def load_checkpoint(args, report):
         rows = 2 * (config["sampling_rate"] // int(np.prod(config["decoder_rates"])))
         shape = (config["latent_dim"], config["latent_channels"], 1)
     else:
-        # 16 independent normalized rows, before unpacking patches. No temporal cache.
-        rows = 16
-        channels = config["out_channels"] * int(np.prod(config["temporal_downsample_factors"]))
-        shape = (channels * int(np.prod(config["spatial_downsample_factors"]))**2,
-                 config["decoder_num_attention_heads"] * config["decoder_attention_head_dim"])
+        width = config["decoder_num_attention_heads"] * config["decoder_attention_head_dim"]
+        if args.case == "video":
+            # Independent normalized rows before unpacking patches.
+            rows = 16
+            channels = config["out_channels"] * int(np.prod(config["temporal_downsample_factors"]))
+            shape = (channels * int(np.prod(config["spatial_downsample_factors"]))**2, width)
+        else:
+            # One block-0 projection, all heads. No RMSNorm, RoPE or attention.
+            rows, shape = 320, (width, width)
+            report.update(layer=0, heads=config["decoder_num_attention_heads"],
+                          head_dim=config["decoder_attention_head_dim"])
         index = json.loads((path / "diffusion_pytorch_model.safetensors.index.json").read_bytes())
         if any(index["weight_map"][name + key] != filename for key in (".weight", ".bias")):
             raise ValueError("unexpected shard mapping")
@@ -105,6 +112,8 @@ def run(args, report):
     n, k = weights.shape
     x = bf16(np.random.default_rng(report["seed"]).standard_normal((m, k), dtype=np.float32))
     codes, scales = quantize(weights, tile)
+    if not np.isfinite(weights).all() or not np.isfinite(bias).all():
+        raise ValueError("non-finite checkpoint")
     src = kernel(out, x, codes, scales, bias if args.bias else None)
     (out / "kernel.mlir").write_text(src, encoding="utf8")
     report.update(shape=[m, k, n], logical_macs=m*k*n, target_sha256=file_hash(args.target_config),
@@ -157,7 +166,8 @@ def run(args, report):
         report[key] = compare(actual, ref.ravel(), report["rtol"], report["atol"])
     report["bit_differences"] = int(np.count_nonzero(actual.view("u4") != expected.ravel().view("u4")))
     check = report["hardware_order_w8"]
-    if check["outside_tolerance"] or check["relative_l2"] > report["limit_relative_l2"]:
+    if (not np.isfinite(actual).all() or not np.isfinite(expected).all()
+            or check["outside_tolerance"] or check["relative_l2"] > report["limit_relative_l2"]):
         raise ValueError("failed H3 hardware-order W8 comparison")
     report.update(stage="verified", status="passed")
 

@@ -1,5 +1,6 @@
 """Check BF16 attention with a ragged key tail or one full fused probability tile."""
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -8,6 +9,17 @@ import torch
 
 from minimax_h3_joint_attention_test import context
 from wan_pre_ffn_test import Graph, ROOT, bf16_bits, execute_graph
+from native_attention_reference import native_context
+
+
+def attention_reference(inputs, out, config, word):
+    manifest = out / "runtime_icu_programs/native_images.csv"
+    if manifest.exists():
+        with manifest.open(encoding="utf-8-sig", newline="") as stream:
+            formats = {row["format"] for row in csv.DictReader(stream)}
+        if {"NMX2", "NVX1"} <= formats:
+            return native_context(*inputs, word, config["topology"]["lanes_per_tile"])
+    return context(*inputs, word, True)
 
 
 def run(build, target, out, full_tile=False):
@@ -27,7 +39,7 @@ def run(build, target, out, full_tile=False):
     graph.save([graph.attention("attention", *operands, "bf16")])
     title = "BF16 attention, full probability tile" if full_tile else "BF16 attention, ragged second key tile"
     runtime = execute_graph(build, target, out, title)
-    expected = bf16_bits(context(*inputs, word, True)).reshape(-1)
+    expected = bf16_bits(attention_reference(inputs, out, config, word)).reshape(-1)
     actual = np.fromfile(out / "actual.0.bin", dtype="<u2")
     np.testing.assert_array_equal(actual, expected)
     nodes = json.loads((out / "graph_plan.json").read_bytes())["nodes"]

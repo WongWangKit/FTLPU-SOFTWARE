@@ -44,15 +44,22 @@ def projection_k_page_width(plan, name):
     return min((c for c in cuts if c > 0), default=None)
 
 
-def ordered_projection(x, weights, tile, page_width=None):
+def ordered_projection(x, weights, tile, page_width=None, *, native_lanes=None):
+    """A spilled K page starts a fresh MXM reduction before the FP32 page add."""
+    def dot(a, b):
+        if native_lanes is None:
+            return ordered_gemm(a, b, tile)
+        from native_mxm_reference import ordered_native_gemm
+        return ordered_native_gemm(a, b, tile, native_lanes)
+
     if page_width is None or page_width >= x.shape[1]:
-        return ordered_gemm(x, weights, tile)
+        return dot(x, weights)
     if page_width <= 0 or page_width % tile:
         raise ValueError("unaligned W8 reduction page")
     total = None
     for first in range(0, x.shape[1], page_width):
         page = slice(first, first+page_width)
-        partial = ordered_gemm(x[:,page], weights[page], tile)
+        partial = dot(x[:,page], weights[page])
         total = partial if total is None else total+partial
     return total
 

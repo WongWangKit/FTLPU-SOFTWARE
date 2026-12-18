@@ -1,0 +1,56 @@
+{
+  "sheet": "H3",
+  "order": 10000,
+  "tracking": {
+    "owner": "公共编译器",
+    "stage": "性能优化",
+    "updated": "2026-12-18",
+    "blocker": "",
+    "next_action": "减少同一权重页的重复装载，验证不同 bank 的预取重叠。",
+    "reviewer": "",
+    "software": "d213134 dirty",
+    "cmodel": "c5ba286 dirty",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/long_projection/q_bf16_s320/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/long_projection/q_bf16_s320/runtime_icu_programs",
+    "command": "python -B -X utf8 compiler/tests/minimax_h3_attention_input_test.py --case q --tokens 320 --output-dtype bf16 --seed 20261126 --weights D:/Downloads/FTLPU-model-cache/MiniMax-H3/12253298adb81e36757eabebb81d2ba1c0cc70cc/transformer --dit-shard D:/Downloads/FTLPU-model-cache/MiniMax-H3/12253298adb81e36757eabebb81d2ba1c0cc70cc/transformer/diffusion_pytorch_model-00001-of-00014.safetensors --build tmp/matmul-p0/cleanmax --target ../FTLPU-CMODEL/config/ftlpu-max.json --out tmp/refactor72-core/cli-q-s320",
+    "mac": "含外存 7.7466% / 净 14.1546%"
+  },
+  "data": {
+    "id": "H3-DIT-Q-BF16-S320",
+    "model": "H3 Omni Transformer",
+    "scope": "DiT 第 0 层 · Q 投影并转 BF16，无 bias",
+    "shape": "B1 S320 5376 → 7168",
+    "target": "LPU-MAX FIFO · 4 MXM · 16 VXM 槽 · 1 GHz · 1.2 TB/s",
+    "precision": "320×320 分块 W8，BF16 激活与输出，原生顺序 FP32 累加",
+    "result": "已通过",
+    "error": 0,
+    "cosine": null,
+    "cycles": 388628,
+    "mxm": "8.0488% / 14.7067%",
+    "vxm": "0% / 0%",
+    "timing": "输入 13180，设备 375448，纯等页 162756，诊断回读另计 28080 拍。有效 MAC 7.7466% / 14.1546%。",
+    "container_kib": 440.6826171875,
+    "host_ops": 0,
+    "progress": "官方第 0 层 Q 权重，合成 BF16 hidden。2293760 项与原生参考逐位相同，未量化 FP32 对照相对 L2 2.0645%。",
+    "todo": "12 页传输 36 次，计算与权重预取重叠 0 拍。待复核策略。",
+    "review": "仅 Q 投影和私有 BF16 转换。显式 Plan 重放，归一化和联合注意力未覆盖。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 388628,
+    "net_window": 212692
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/long_projection/q_bf16_s320/summary.json"
+    },
+    "cycles": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/long_projection/q_bf16_s320/pipeline.html",
+      "format": "#,##0"
+    }
+  }
+}

@@ -15,6 +15,10 @@ from minimax_h3_attention_input_test import file_hash, record_h3_utilization
 from wan_pre_ffn_test import Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph
 
 REVISION = "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+VAE_SHARD = "diffusion_pytorch_model-00001-of-00003.safetensors"
+VAE_SHA256 = "72f4c6be84ac0674f27398cde991dd9d719762f3952c4921aa66b2ce542f6374"
+VAE_CONFIG_SHA256 = "78f67deec3d63aae807f2bfe7154bc1e26f6372cb20b63265fcbae1b62bb5745"
+VAE_SOURCE_SHA256 = "66c68f541e6578ce613ce7a0fc985eb59097038829e49f7535e6d08e6d95ab12"
 VAE_RESULTS = ROOT / "results/minimax_h3_fl2va_lpu_max/video_vae"
 DEFAULT_WEIGHTS = ROOT.parent / "outputs/minimax_h3_fl2va/visual_decoder_block0"
 DEFAULT_TARGET = ROOT.parent / "FTLPU-CMODEL/config/ftlpu-max.json"
@@ -58,16 +62,30 @@ def compiled_report(build, out, *, connected=False, input_plan=False):
 
 
 def load_block(weights, target_path):
-    prov = json.loads((weights / "provenance.json").read_bytes())
+    # The original revision stores block 0 in the first VAE shard and the
+    # source geometry under FL2VA. No locally repacked weight subset required.
+    if (weights / "vae" / VAE_SHARD).is_file():
+        checkpoint = weights / "vae" / VAE_SHARD
+        config = weights / "vae/config.json"
+        source = weights / "FL2VA/video_vae/source/config.json"
+        prov = dict(repo="MiniMaxAI/MiniMax-H3", revision=REVISION,
+                    layer_prefix="decoder.transformer_blocks.0", subset_sha256=VAE_SHA256,
+                    config_sha256=VAE_CONFIG_SHA256, source_config_sha256=VAE_SOURCE_SHA256,
+                    shard=VAE_SHARD)
+    else:
+        prov = json.loads((weights / "provenance.json").read_bytes())
+        checkpoint = weights / "model.safetensors"
+        config = weights / "config.json"
+        source = weights / "source_config.json"
     if (prov["revision"] != REVISION or prov["repo"] != "MiniMaxAI/MiniMax-H3"
             or prov.get("layer_prefix") != "decoder.transformer_blocks.0"):
         raise ValueError("expected pinned official Visual VAE decoder block 0")
-    for filename, key in (("config.json", "config_sha256"), ("source_config.json", "source_config_sha256"),
-                          ("model.safetensors", "subset_sha256")):
-        if file_hash(weights / filename) != prov[key]:
-            raise ValueError(f"official subset checksum mismatch for {filename}")
-    cfg = json.loads((weights / "config.json").read_bytes())
-    src = json.loads((weights / "source_config.json").read_bytes())
+    for path, key in ((config, "config_sha256"), (source, "source_config_sha256"),
+                      (checkpoint, "subset_sha256")):
+        if file_hash(path) != prov[key]:
+            raise ValueError(f"official H3 checksum mismatch for {path}")
+    cfg = json.loads(config.read_bytes())
+    src = json.loads(source.read_bytes())
     vit = src["vit_decoder_kwargs"]
     if (cfg["_class_name"] != "AutoencoderKLMiniMaxH3" or src["causal_decoder"]
             or vit["ffn_activation_fn"] != "silu" or not vit["ffn_use_gated"]
@@ -80,7 +98,7 @@ def load_block(weights, target_path):
     tile = target["topology"]["lanes_per_tile"] * target["topology"]["tiles_per_slice"]
     if tile != 320:
         raise ValueError("this numerical acceptance uses 320x320 W8 blocks on LPU-MAX")
-    return SafeTensorFile(weights / "model.safetensors"), cfg, src, prov, target, tile
+    return SafeTensorFile(checkpoint), cfg, src, prov, target, tile
 
 
 def canonical_input(grid, path=None):
@@ -157,9 +175,9 @@ def run(args):
             summary.update(status="prepared", logical_nodes=len(g.nodes))
             return
         runtime = execute_graph(args.build, args.target, out, "H3 Visual VAE decoder block 0 " + args.stage,
-                                progress=True, compile_only=args.compile_only)
+                                progress=True, connected=True, direct_compile=True, compile_only=args.compile_only)
         if args.compile_only:
-            summary.update(compiled_report(args.build, out))
+            summary.update(compiled_report(args.build, out, connected=True, input_plan=True))
             return
         summary["runtime"] = runtime
         summary["compute_utilization"] = record_h3_utilization(out, target, runtime, g.nodes)
