@@ -6,7 +6,7 @@
 
 ## 1 先看结论和范围
 
-FTLPU 软件栈把 StableHLO 模型计算图变成按物理 ICU 分队列的 `.ftlpu` 指令程序；`.ftlpum` 在它外面封装模型权重、调用顺序和持久状态。编译器决定数据放在哪里、沿哪条 stream 走、何时由哪条 FU 队列发射；runtime 检查 ABI、装载程序、经 DDR/C2C 搬运数据并处理 page-ready；CModel 按 cycle 解码 ICU 指令并执行 FU。硬件 ICU 不读取编译器的全局绝对 cycle。
+FTLPU 软件栈把 Kernel IR 模型计算图变成按物理 ICU 分队列的 `.ftlpu` 指令程序；`.ftlpum` 在它外面封装模型权重、调用顺序和持久状态。编译器决定数据放在哪里、沿哪条 stream 走、何时由哪条 FU 队列发射；runtime 检查 ABI、装载程序、经 DDR/C2C 搬运数据并处理 page-ready；CModel 按 cycle 解码 ICU 指令并执行 FU。硬件 ICU 不读取编译器的全局绝对 cycle。
 
 目前最完整的编译执行闭环是 Qwen2.5-1.5B、序列长度 32 的单层 prefill。单 token decode 已有数学 reference 与 KV state ABI，但编译后的 executable 尚未完成完整 KV cache read、append 和历史前缀 attention。Embedding lookup 和 LM head 在模型包中仍是显式 host operation；它们不是 ICU 指令。当前可执行参考是 CModel，RTL/芯片的下载寄存器和硬件事件协议仍待冻结。
 
@@ -21,12 +21,12 @@ FTLPU 软件栈把 StableHLO 模型计算图变成按物理 ICU 分队列的 `.f
 
 ## 2 十分钟上手路径
 
-两个仓库应放在同一父目录：`FTLPU-SOFTWARE` 与 `FTLPU-CMODEL`。在 Windows 上使用 Visual Studio 2026 Developer PowerShell，或 MSVC 19.36 及以上工具集；需要 CMake 3.20 及以上、Ninja、Python 3、Git 和充足磁盘空间。编译器直接依赖仓库固定的 LLVM/MLIR 与 StableHLO 子模块；IREE 是参考工程，不是构建必需依赖。
+两个仓库应放在同一父目录：`FTLPU-SOFTWARE` 与 `FTLPU-CMODEL`。在 Windows 上使用 Visual Studio 2026 Developer PowerShell，或 MSVC 19.36 及以上工具集；需要 CMake 3.20 及以上、Ninja、Python 3、Git 和充足磁盘空间。编译器直接依赖仓库固定的 LLVM/MLIR 子模块；IREE 是参考工程，不是构建必需依赖。
 
 首次配置先初始化依赖，再构建 MLIR。下面命令在 `FTLPU-SOFTWARE` 根目录执行；如果已有兼容的 MLIR build，可跳过第一段并把 `FTLPU_MLIR_DIR` 指向其 `lib/cmake/mlir`。
 
 ```powershell
-git submodule update --init --recursive third_party/llvm-project third_party/stablehlo
+git submodule update --init --recursive third_party/llvm-project
 cmake -S third_party/llvm-project/llvm -B build-mlir-dev -G Ninja `
   -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=mlir `
   -DLLVM_TARGETS_TO_BUILD=Native -DLLVM_ENABLE_RTTI=ON `
@@ -46,11 +46,11 @@ cmake --build build-dev --target ftlpu_opt ftlpu_compile `
 
 ```powershell
 ctest --test-dir build-dev --output-on-failure `
-  -R "ffn_up_3d_lowering_test|stream_fabric_scheduler_test|schedule_trace_weight_page_test"
+  -R "standalone_ffn_up_native_compile_test|stream_fabric_scheduler_test|schedule_trace_weight_page_test"
 python compiler/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py `
   --opt build-dev/compiler/ftlpu_opt.exe `
   --compile build-dev/compiler/ftlpu-compile.exe `
-  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --weight-bank 1 --kv-cache-capacity 256 `
   --output-dir build-dev/qwen2_5_seq32
@@ -58,13 +58,13 @@ build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
   build-dev/qwen2_5_seq32/decoder_layer.ftlpu
 ```
 
-该 Python pipeline 固定使用 `--mxm-execution vector`、`--ffn-schedule fused` 和 `--projection-rope-overlap on`，会输出 StableHLO、Stream、Schedule、Command 与最终 `.ftlpu`。最后一个命令执行 CModel 的完整单层数值检查；模型尺寸为 hidden 1536、FFN hidden 8960、12 个 query head、2 个 KV head、head dimension 128。权重使用测试 fixture；真实 checkpoint 导入是另一条部署流程，不能把此回归解释为完整 28 层模型已经运行。
+该 Python pipeline 固定使用 `--mxm-execution vector`、`--ffn-schedule fused` 和 `--projection-rope-overlap on`，会输出 Kernel IR、Stream、Schedule、Command 与最终 `.ftlpu`。最后一个命令执行 CModel 的完整单层数值检查；模型尺寸为 hidden 1536、FFN hidden 8960、12 个 query head、2 个 KV head、head dimension 128。权重使用测试 fixture；真实 checkpoint 导入是另一条部署流程，不能把此回归解释为完整 28 层模型已经运行。
 
 ## 3 仓库与代码入口
 
 | 需求 | 首先查看的代码 | 主要职责 |
 | --- | --- | --- |
-| 新增 StableHLO primitive | `compiler/src/Dialect/Kernel/Transforms/StableHloToKernel.cpp`、`compiler/src/Dialect/Kernel/Analysis` | 算子语义、pattern、SSA 图识别 |
+| 新增图算子 | `compiler/tools/ftlpu_graph_compile.cpp`、`compiler/src/Dialect/Kernel` | 解析算子语义并验证静态形状与类型 |
 | 分配 SRAM 或改 layout | `compiler/src/Dialect/Tensor/Transforms`、`compiler/src/Dialect/Tensor/Analysis/PhysicalMemoryAllocator.cpp` | binding、scratch、lifetime、page placement |
 | 调整片上 route | `compiler/src/Dialect/Stream/Transforms`、`compiler/src/Target/LPUTargetModel.cpp` | endpoint、stream ID、传播延迟、布局策略 |
 | 消除流水气泡或加闭式域 | `compiler/src/Dialect/Schedule/Transforms`、`compiler/src/Dialect/Schedule/Transforms/VerifySchedule.cpp` | 算子 schedule emitter、资源预留、同队列合法性 |
@@ -79,11 +79,11 @@ build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
 
 ## 4 从模型到执行的交付物
 
-标准路径是 `StableHLO → Kernel IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu → ModelSession/CModel`。每一层必须只决定自己负责的事实；不能在 runtime 重新发明 schedule，也不能在硬件中出现“projection program”这样的模型专用 opcode。
+标准路径是 `graph.json → Kernel IR → Plan IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu → ModelSession/CModel`。每一层必须只决定自己负责的事实；不能在 runtime 重新发明 schedule，也不能在硬件中出现“projection program”这样的模型专用 opcode。
 
 | 边界 | 必须包含的信息 | 负责检查的错误 |
 | --- | --- | --- |
-| StableHLO | 静态 shape、元素类型、broadcast、dot 和算子语义 | 不支持的动态 shape 或类型 |
+| graph.json | 静态 shape、元素类型、broadcast、dot 和算子语义 | 不支持的动态 shape 或类型 |
 | Kernel IR | matmul、batch matmul、RMSNorm、RoPE、softmax、Swish、elementwise 等 primitive SSA 图 | 缺失生产者、非法 head/维度关系 |
 | Tensor IR | 物理 rank-6 地址 `[device, hemisphere, slice, bank, word, byte]`、binding 和 scratch | 容量不足、活跃值覆盖、layout 不匹配 |
 | Stream IR | MEM/FU endpoint、方向、stream 范围、route、固定 transport latency | 路由越界、来源/目的不匹配 |
@@ -92,7 +92,7 @@ build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
 | `.ftlpu` | target ABI、typed binding、队列、page/sync metadata、iMEM word | 版本/ABI/队列/packet 非法 |
 | `.ftlpum` | 常量、页镜像、executable 模板、命名值、持久 state、invocation | 引用悬空、shape/type 不兼容 |
 
-`ftlpu-opt` 可在任意中间 IR 停下：`ftlpu-stablehlo-to-kernel`、`-tensor`、`-stream`、`-schedule`、`-commands`；已有 Stream IR 可用 `ftlpu-stream-to-schedule`，已有 Schedule IR 可用 `ftlpu-schedule-to-commands`。标准 schedule pipeline 设置 `ftlpu.command_lowering = "direct"`、`ftlpu.icu_compression = "none"`、`ftlpu.mem_slice_program = false`。显式选择的旧压缩 pipeline 仅用于兼容和对比；产品路径不先生成逐 cycle FU 列表再反向压缩。
+`ftlpu-opt` 可在任意中间 IR 停下：`ftlpu-kernel-to-kernel`、`-tensor`、`-stream`、`-schedule`、`-commands`；已有 Stream IR 可用 `ftlpu-stream-to-schedule`，已有 Schedule IR 可用 `ftlpu-schedule-to-commands`。标准 schedule pipeline 设置 `ftlpu.command_lowering = "direct"`、`ftlpu.icu_compression = "none"`、`ftlpu.mem_slice_program = false`。显式选择的旧压缩 pipeline 仅用于兼容和对比；产品路径不先生成逐 cycle FU 列表再反向压缩。
 
 ## 5 共享 target 与默认物理模型
 
@@ -189,7 +189,7 @@ Qwen2.5 seq32 的 projection/RoPE 默认开关为 `off`：先完成 projection�
 | Gate/Up/Down FFN | Gate/Up 投影、Swish、乘法、Down 投影 | MXM + VXM + MEM，必要时 SXM；组合图闭环 |
 | INT8 SwiGLU primitive | 静态 rank-2 INT8 输入、权重、输出及 scale | MXM + 量化 VXM；专用兼容路径 |
 
-StableHLO 前端会识别标准 Attention/FFN/RMSNorm 子图、rank-2 dot_general 与同形 rank-2 add/multiply。Softmax、RoPE、GQA 等由匹配的 Attention 图建立 Kernel primitive，而不是逐条直译任意 StableHLO 序列。Elementwise Multiply 虽可进入 Kernel IR，当前独立 Schedule emitter 仅接受 tile-aligned 16-bit float Add；Multiply 主要由 FFN 专用图执行。Reshape/Transpose 也不是天然零成本：布局未变时可视为 view，生产和消费所需物理布局不同则须安排 SXM/MEM/stream 转换。
+前端将受支持的图算子转换为 Kernel IR。可通过 `ftlpu-graph-compile --emit-kernel` 检查导入结果。Elementwise Multiply 虽可进入 Kernel IR，当前独立 Schedule emitter 仅接受 tile-aligned 16-bit float Add；Multiply 主要由 FFN 专用图执行。Reshape/Transpose 也不是天然零成本：布局未变时可视为 view，生产和消费所需物理布局不同则须安排 SXM/MEM/stream 转换。
 
 ### 10.2 Matmul 与有权重 Projection
 

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-env_dir="${FTLPU_FRONTEND_HOME:-/opt/ftlpu-xla}"
+env_dir="${FTLPU_FRONTEND_HOME:-/opt/ftlpu-frontend}"
 mkdir -p "$env_dir"
 exec > >(tee -a "$env_dir/setup.log") 2>&1
 

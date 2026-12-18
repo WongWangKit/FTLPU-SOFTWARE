@@ -13,7 +13,7 @@ from ftlpu_frontend import export_model  # noqa: E402
 from ftlpu_frontend.bundle import validate_bundle  # noqa: E402
 
 
-def main():
+def main(*, bundle_version=1, pipeline="ftlpu-verify-kernel"):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--config", type=Path)
@@ -23,7 +23,8 @@ def main():
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-5)
     parser.add_argument("--backend-tool", type=Path)
-    parser.add_argument("--backend-pipeline", default="ftlpu-verify-kernel")
+    parser.add_argument("--backend-pipeline", default=pipeline)
+    parser.add_argument("--attention-precision", choices=["bf16_qkp"])
     args = parser.parse_args()
     if args.validate_bundle is not None:
         if args.output is not None:
@@ -39,7 +40,8 @@ def main():
         parser.error(f"cannot read JSON configuration {args.config}: {error}")
     export_model(config, args.output,
                  verify_numerics=args.verify_numerics, rtol=args.rtol, atol=args.atol,
-                 backend_tool=args.backend_tool, backend_pipeline=args.backend_pipeline)
+                 backend_tool=args.backend_tool, backend_pipeline=args.backend_pipeline,
+                 bundle_version=bundle_version, attention_precision=args.attention_precision)
 
 
 if __name__ == "__main__":

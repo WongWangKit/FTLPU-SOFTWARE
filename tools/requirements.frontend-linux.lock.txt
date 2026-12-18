@@ -1,4 +1,4 @@
-# pip freeze: FTLPU-XLA / Ubuntu 24.04 / Python 3.12.3 / 2026-10-14
+# pip freeze: FTLPU frontend / Ubuntu 24.04 / Python 3.12.3 / 2026-10-14
 --extra-index-url https://download.pytorch.org/whl/cpu
 absl-py==2.5.1
 certifi==2026.7.22

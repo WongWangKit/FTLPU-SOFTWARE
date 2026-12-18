@@ -1,0 +1,86 @@
+{
+  "compiler/examples/lm_head/lm_head_128x576x4096.kernel.mlir": {
+    "previous": "e46aa3c8515b952c62c97c2d4cd3a727759c7bc52a288ebf9c46e24dd39ec414",
+    "current": "e46aa3c8515b952c62c97c2d4cd3a727759c7bc52a288ebf9c46e24dd39ec414"
+  },
+  "compiler/examples/lm_head/smollm2_135m_lm_head_shard.kernel.mlir": {
+    "previous": "c5e6311aea80b549dee2b8d98b2251c5c2d80e00de89310e77936e206b94ccde",
+    "current": "c5e6311aea80b549dee2b8d98b2251c5c2d80e00de89310e77936e206b94ccde"
+  },
+  "compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq128.kernel.mlir": {
+    "previous": "db82368e020bce52d69d810dc93891259ff2e9152079d5c4beb2dbed6c07a49f",
+    "current": "db82368e020bce52d69d810dc93891259ff2e9152079d5c4beb2dbed6c07a49f"
+  },
+  "compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir": {
+    "previous": "07a541bd31b43c6869c299e27896e9cfff152c6c121568fc81ac243ae6963ffd",
+    "current": "07a541bd31b43c6869c299e27896e9cfff152c6c121568fc81ac243ae6963ffd"
+  },
+  "compiler/examples/qwen2_5_1_5b_decoder_layer/ffn_seq32.kernel.mlir": {
+    "previous": "1eb6166dcf19c06f3da4861f281194d9065e8209d3b3f77984cd134dfa8b3c41",
+    "current": "1eb6166dcf19c06f3da4861f281194d9065e8209d3b3f77984cd134dfa8b3c41"
+  },
+  "compiler/examples/qwen3_0_6b_decoder_layer/decoder_layer_seq32.kernel.mlir": {
+    "previous": "f7b41b1692f2065c0b2457fcbc534b60c53a106d2ab75ef92b78ab233b1e5723",
+    "current": "f7b41b1692f2065c0b2457fcbc534b60c53a106d2ab75ef92b78ab233b1e5723"
+  },
+  "compiler/examples/qwen3_moe_30b_a3b/expert_ffn_seq32.kernel.mlir": {
+    "previous": "0329872a07eabeafed90a6573f13468ef6498cce47ce3bd7c00c11b6aa8afc59",
+    "current": "0329872a07eabeafed90a6573f13468ef6498cce47ce3bd7c00c11b6aa8afc59"
+  },
+  "compiler/examples/rmsnorm/rmsnorm_128x576.kernel.mlir": {
+    "previous": "9a5563cf72fa0695158a8f4166500ace2ca214e1c50b3ff82ac390f249a77d06",
+    "current": "9a5563cf72fa0695158a8f4166500ace2ca214e1c50b3ff82ac390f249a77d06"
+  },
+  "compiler/examples/rmsnorm/rmsnorm_32x1536.kernel.mlir": {
+    "previous": "02995c1062828d4b5b242b2b1209e4cc8d118067988a8830181af6e9e818def1",
+    "current": "02995c1062828d4b5b242b2b1209e4cc8d118067988a8830181af6e9e818def1"
+  },
+  "compiler/examples/rmsnorm/rmsnorm_32x32.kernel.mlir": {
+    "previous": "1c6b7701fd41ce20ea688d94a6e20e0d76f73755109a6b8bf91a2070396125ea",
+    "current": "1c6b7701fd41ce20ea688d94a6e20e0d76f73755109a6b8bf91a2070396125ea"
+  },
+  "compiler/examples/smollm2_135m_attention/attention_seq128.kernel.mlir": {
+    "previous": "64182cc5967a4b88fd134c493636fd88ba26086afcedc996123869bea5d01372",
+    "current": "64182cc5967a4b88fd134c493636fd88ba26086afcedc996123869bea5d01372"
+  },
+  "compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.kernel.mlir": {
+    "previous": "1a7134597becaabb8749af6c81c7c0735c291c4d31d5d4d094252637a46d33ed",
+    "current": "1a7134597becaabb8749af6c81c7c0735c291c4d31d5d4d094252637a46d33ed"
+  },
+  "compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq32.kernel.mlir": {
+    "previous": "73f9c5d25e55ad27d8f65e1f886b605a21aa73aeee3daa2f71881934c92e645e",
+    "current": "73f9c5d25e55ad27d8f65e1f886b605a21aa73aeee3daa2f71881934c92e645e"
+  },
+  "compiler/examples/smollm2_135m_ffn/ffn.kernel.mlir": {
+    "previous": "cb794c7cca2c1f19147521819af71b809919a96cff7d13979ed5ef7ed4447daf",
+    "current": "cb794c7cca2c1f19147521819af71b809919a96cff7d13979ed5ef7ed4447daf"
+  },
+  "compiler/examples/smollm2_135m_ffn/ffn_seq128.kernel.mlir": {
+    "previous": "e22a0aee8f56776f40ed0dd54c7672dcb00808a27986976a2a19defd2793ba78",
+    "current": "e22a0aee8f56776f40ed0dd54c7672dcb00808a27986976a2a19defd2793ba78"
+  },
+  "compiler/examples/w8a16_ffn/ffn_128x64x128x64.kernel.mlir": {
+    "previous": "7c0381756bc01ee4689c3d6339df2a22c9a3c5885fc618e5942c6ce6a8dcf54d",
+    "current": "7c0381756bc01ee4689c3d6339df2a22c9a3c5885fc618e5942c6ce6a8dcf54d"
+  },
+  "compiler/examples/w8a16_ffn/ffn_32x64x128x64.kernel.mlir": {
+    "previous": "7bfc605e99a7a8cde36011112b5ca9cce6a4949a45909aae54bfb070f1b93397",
+    "current": "7bfc605e99a7a8cde36011112b5ca9cce6a4949a45909aae54bfb070f1b93397"
+  },
+  "compiler/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir": {
+    "previous": "ee5a2668465b13caa00be4da0620d42f47f39b1f9a56bf768c75dd80af153a89",
+    "current": "ee5a2668465b13caa00be4da0620d42f47f39b1f9a56bf768c75dd80af153a89"
+  },
+  "compiler/tests/Inputs/csa2_indexer_top512.kernel.mlir": {
+    "previous": "a89da5f712eedadbf633238752a841d217c785e96a6a37855be72ffd4a3cdc1b",
+    "current": "a89da5f712eedadbf633238752a841d217c785e96a6a37855be72ffd4a3cdc1b"
+  },
+  "compiler/examples/iree_frontend/simple_kernel.mlir": {
+    "previous": "d82d8037bfe34232d7197b35f565c7eeed01e67464fa521f02e9453e75894091",
+    "current": "d82d8037bfe34232d7197b35f565c7eeed01e67464fa521f02e9453e75894091"
+  },
+  "compiler/examples/iree_frontend/simple_swiglu_kernel.mlir": {
+    "previous": "c5fd0f54c84e5a4170b31ee18f98b8abe4cdfc16c022a84903a6ac555da350d3",
+    "current": "c5fd0f54c84e5a4170b31ee18f98b8abe4cdfc16c022a84903a6ac555da350d3"
+  }
+}

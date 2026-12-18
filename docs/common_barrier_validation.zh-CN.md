@@ -84,7 +84,7 @@ v37 增加事件关联、公共协议标识、transport 队列计数、page-use 
 
 ## 实际测试
 
-SOFTWARE 最终相关回归 10/10 通过，日志 `software-final-regressions.log`：公共运行时、二进制屏障、Macro bitstream、默认 FU3D lowering、ModelSession C2C、page-ready sync、MEM trace、模型包、ping-pong 链接和真实 Raw CLI。CLI 包含 StableHLO FFN 的真实数值执行以及分页 decoder 候选编译，不以它代替完整分页执行。最后一次布局元数据调整后单独复跑 CLI，通过（`software-final-cli.log`，34.15 秒）。
+SOFTWARE 最终相关回归 10/10 通过，日志 `software-final-regressions.log`：公共运行时、二进制屏障、Macro bitstream、默认 FU3D lowering、ModelSession C2C、page-ready sync、MEM trace、模型包、ping-pong 链接和真实 Raw CLI。CLI 包含 FFN 的真实数值执行以及分页 decoder 候选编译，不以它代替完整分页执行。最后一次布局元数据调整后单独复跑 CLI，通过（`software-final-cli.log`，34.15 秒）。
 
 CMODEL 相关回归 9/9 通过（`build/Testing/Temporary/LastTest.log`）：公共/旧屏障、Macro schedule、Raw decoder、MEM 3D、VXM RUN2D、SXM RUN2D、双芯片 C2C、DMA/DDR。覆盖多个活跃 Context、单个 Macro 跨屏障、32 个解码阶段、已发未返的 Native/Macro fetch、连续屏障、零等待、早/晚/重复/旧 generation、all-of、重复装入、真实 SR 到 SRAM commit、共享端口冲突及不安全恢复拒绝。
 
@@ -94,7 +94,7 @@ CMODEL 相关回归 9/9 通过（`build/Testing/Temporary/LastTest.log`）：公
 
 ## 真实分页 decoder
 
-已用新增的 `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq32.stablehlo.mlir` 跑通完整 attention + FFN。它保留 decoder 运算和 KV 通路，权重使用 harness 的非零数值模式；不是删除 SYNC 的码流回放。
+已用 seq32 decoder 样例（当前输入为 `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq32.kernel.mlir`） 跑通完整 attention + FFN。它保留 decoder 运算和 KV 通路，权重使用 harness 的非零数值模式；不是删除 SYNC 的码流回放。
 
 先运行带 CPU 检查的原生基线，再让 ModelSession 实际执行 Raw Macro + Native、DDR/C2C、MEM commit、公共等待/恢复及 KV page-out，最终 18,432 个 BF16 值与基线逐字节一致。相对 CPU 参考最大误差 0.03125，attention residual 误差 0，RMS2 最大误差 0.015625，FFN Down checkpoint 最大误差 0.03125。
 
@@ -114,7 +114,7 @@ CMODEL 相关回归 9/9 通过（`build/Testing/Temporary/LastTest.log`）：公
 
 日志：`decoder-hidden-final-fast.log`（51,200），`decoder-hidden-final-slow.log`（25,600）；镜像 `decoder-final-linked.ftlpu`、`decoder-slow-linked.ftlpu`。L/P 是主执行段相对计数。INIT/bootstrap、i-MEM DDR 装载与真实前端 PRIME 另计；`CModelRuntime::instruction_prefill_cycles()` 单独提供预热统计，表中 P 不冒充包含全部启动/输入/输出搬运的总时延。
 
-复现：构建 `ftlpu_compile`、`compiled_smollm2_common_barrier_decoder_test`，用 seq32 输入分别编译 baseline 和 `--icu-compression raw-macro`，共同使用 `--input-stage stablehlo --weight-bank 1 --kv-cache-capacity 256 --mxm-execution vector --projection-rope-overlap off --ffn-schedule tail` 及 CMODEL main 的 `config/ftlpu-lpu32.json`。测试程序参数为 `baseline.ftlpu raw.ftlpu`。第二档仅设置 `FTLPU_DDR_BANDWIDTH_MBPS=25600`；不设置跳过数值校验的环境变量。
+复现：构建 `ftlpu_compile`、`compiled_smollm2_common_barrier_decoder_test`，用 seq32 输入分别编译 baseline 和 `--icu-compression raw-macro`，共同使用 `--input-stage kernel --weight-bank 1 --kv-cache-capacity 256 --mxm-execution vector --projection-rope-overlap off --ffn-schedule tail` 及 CMODEL main 的 `config/ftlpu-lpu32.json`。测试程序参数为 `baseline.ftlpu raw.ftlpu`。第二档仅设置 `FTLPU_DDR_BANDWIDTH_MBPS=25600`；不设置跳过数值校验的环境变量。
 
 ## 存储开销
 

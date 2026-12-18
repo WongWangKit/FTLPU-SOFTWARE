@@ -189,7 +189,7 @@ def main():
         "--pipeline", "ftlpu-verify-kernel")
     ir = kernel.read_text()
     if (ir.count("ftlpu.kernel.indexer_score") != 1 or
-            ir.count("ftlpu.kernel.top512_indices") != 1 or "stablehlo." in ir):
+            ir.count("ftlpu.kernel.top512_indices") != 1 or ".dot_general" in ir or ".sort" in ir):
         raise RuntimeError(f"CSA2 recognition did not produce two connected kernels:\n{ir}")
 
     run(args.compile, "--input", frontend, "--output", executable)

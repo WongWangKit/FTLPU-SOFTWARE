@@ -29,10 +29,11 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(*, bundle_version=1) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--output", type=Path, default=Path("artifacts/smollm2-135m-archive"))
+    suffix = "archive" if bundle_version == 1 else "export"
+    parser.add_argument("--output", type=Path, default=Path(f"artifacts/smollm2-135m-{suffix}"))
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=16)
     parser.add_argument(
@@ -49,8 +50,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def main(*, bundle_version=1) -> None:
+    args = parse_args(bundle_version=bundle_version)
     if args.batch_size < 1 or args.sequence_length < 1:
         raise SystemExit("--batch-size and --sequence-length must be positive")
 
@@ -62,7 +63,7 @@ def main() -> None:
             {"name": "input_ids", "shape": [args.batch_size, args.sequence_length], "dtype": "int64", "fill": 0},
             {"name": "attention_mask", "shape": [args.batch_size, args.sequence_length], "dtype": "int64", "fill": 1},
         ],
-    }, args.output)
+    }, args.output, bundle_version=bundle_version)
 
     manifest = {
         "model": args.model,
@@ -81,7 +82,8 @@ def main() -> None:
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
 
-    print(f"Captured program in {(args.output / 'functions/forward.pt2').resolve()}")
+    archive = "functions/forward.pt2" if bundle_version == 1 else "capture.pt2"
+    print(f"Captured program in {(args.output / archive).resolve()}")
     print(f"Manifest in {(args.output / 'manifest.json').resolve()}")
 
 

@@ -100,6 +100,8 @@ def save_program(exported, output: Path, capture):
     })
 
 
-def load_saved_program(root):
+def load_saved_program(root, manifest=None):
     import torch
+    if manifest is not None and manifest["schema_version"] == 2:
+        return torch.export.load(root / manifest["capture_archive"]).module()
     return torch.export.load(Path(root) / "functions" / "forward.pt2").module()

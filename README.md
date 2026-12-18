@@ -63,7 +63,7 @@ current hand-written LPU IR syntax used by the runtime test.
 ## Compiler Direction
 
 ```text
-FTLPU Kernel IR -> Tensor -> Stream -> Schedule -> .ftlpu
+FTLPU Kernel IR -> Plan -> Tensor -> Stream -> Schedule -> Command -> .ftlpu
 ```
 
 The compiler accepts Kernel IR by default. The native compiler selects NMX2

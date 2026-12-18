@@ -33,7 +33,7 @@ def run_saved_bundle(root: Path) -> dict:
     else:
         inputs = tuple(torch.full(spec["shape"], spec["fill"], dtype=getattr(torch, spec["dtype"]))
                        for spec in manifest["configuration"]["inputs"])
-    program = load_saved_program(root)
+    program = load_saved_program(root, manifest)
     with torch.inference_mode():
         values, _ = tree_flatten(program(*inputs))
     references = verification["reference_outputs"]

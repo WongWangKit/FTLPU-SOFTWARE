@@ -195,7 +195,7 @@ v58 修复输入与工作区的地址存活检查。对同一官方权重程序�
 python tools/run_mem_configuration_tests.py --slices 20 --toolchain results/mem_parameterization/toolchain_mem20_v73 --target-config results/mem_parameterization/generated_config/ftlpu-lpu32-mem20.json --case Q25-P-PLANAR
 ```
 
-旧 StableHLO `Q25-P` 入口尚未切换，因此前面的 v63 编译矩阵保持原始归属，不将新入口结果倒填为旧入口通过。24-slice v72 数值通过但 FFN 使用旧 distributed16 的版本已单独归档为诊断，不计入本次普通 planar 验收。当前最低覆盖全部四模型既定测试范围的配置仍是每半球 28 slices。
+该次实验中旧 `Q25-P` 入口尚未切换，因此前面的 v63 编译矩阵保持原始归属，不将新入口结果倒填为旧入口通过。24-slice v72 数值通过但 FFN 使用旧 distributed16 的版本已单独归档为诊断，不计入本次普通 planar 验收。当前最低覆盖全部四模型既定测试范围的配置仍是每半球 28 slices。
 
 ## v75：Qwen3.5 官方 full-attention 完整单层在 24 / 20 slices 通过
 
@@ -269,7 +269,7 @@ python tools/run_mem_configuration_tests.py --slices 20 --toolchain results/mem_
 
 ## 剩余阻塞
 
-- **Qwen2.5 / Qwen3.5 旧入口**：Qwen2.5 seq32 与 Qwen3.5 full-attention 的新逻辑 Kernel 入口均已在 24/20 通过。旧 Qwen2.5 StableHLO 和旧 `Q35-F` 入口仍需统一接入普通 planar 图，旧 Query IW 工作集限制不再阻塞新的 `Q35-F-PLANAR` 入口。
+- **Qwen2.5 / Qwen3.5 旧入口**：Qwen2.5 seq32 与 Qwen3.5 full-attention 的新逻辑 Kernel 入口均已在 24/20 通过。旧 Qwen2.5 和旧 `Q35-F` 入口仍需统一接入普通 planar 图，旧 Query IW 工作集限制不再阻塞新的 `Q35-F-PLANAR` 入口。
 - **24-slice Qwen2.5 decode**：RoPE product 布局仍不能合法保留。
 - **GLM 旧整层入口**：旧 RoPE product 区间结束行为 8448，超过 8192。新 `GLM-P-PLANAR` 完整单层已在 24/20 通过；旧入口仍需统一接入，历史失败不倒填为通过。
 - **更低 slice 的 Qwen3.5**：24/20 的 linear 和 full-attention 均已有官方完整单层数值证据；20-slice linear 的旧状态分配阻塞已由 v78 解决。16-slice 的完整层尚未验收，非零初始状态和 decode 也不在本轮通过范围。

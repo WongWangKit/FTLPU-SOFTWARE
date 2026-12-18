@@ -62,7 +62,7 @@ DDR/C2C 仍经 common barrier 与 MEM 同步传输控制协同；Macro 计算队
 
 关键回归覆盖 packed bitstream 往返与真实译码、FU 逐周期等价、SXM stream/map 字段、
 重定位、同步分页、iMEM 容量、队列禁止交错、wide transpose 数值和原生 RoPE 数值。
-`direct_raw_macro_cli_test` 覆盖默认/显式 Macro、Command/StableHLO 入口与小 FFN 数值。
+`direct_raw_macro_cli_test` 覆盖默认/显式 Macro、Command/Kernel IR 入口与小 FFN 数值。
 
 ```powershell
 ctest --test-dir build-ftlpu-r-direct --output-on-failure -R "macro_bitstream|macro_queue_link|direct_raw_macro|issue_inspector|sxm_binary|vxm_sequential"

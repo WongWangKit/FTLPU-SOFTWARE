@@ -1,6 +1,6 @@
 # PyTorch Export IR 接入 FTLPU 的验证
 
-2026-11-18，在工作树 HEAD `1b4f582` 上使用本地随机权重、WSL 的 PyTorch 2.9 CPU 环境及 Transformers 5.20.2。捕获对象为 GLM-4 第一层 decoder 和 Qwen3-Next 单个 MoE block。捕获、读取及后端编译均绕过 XLA 和 StableHLO。
+2026-11-18，在工作树 HEAD `1b4f582` 上使用本地随机权重、WSL 的 PyTorch 2.9 CPU 环境及 Transformers 5.20.2。捕获对象为 GLM-4 第一层 decoder 和 Qwen3-Next 单个 MoE block。捕获后直接导入 Kernel MLIR。
 
 | 项目 | GLM-4 decoder | Qwen3-Next MoE |
 |---|---|---|
@@ -42,11 +42,11 @@ MoE 图中可见 softmax、top-k、归一化、排序、histc、cumsum、两次 
 从仓库根目录运行。目录参数可换成新的相对路径。捕获使用仓库已有 `out/hf-other-models-preflight-20261022-final/fixtures/glm4` 和 `out/moe-first-v1/top3`。
 
 ```powershell
-$py = '/opt/ftlpu-xla/qwen-venv/bin/python'
+$py = 'python'
 $r = 'out/export-ir-repro'
-wsl.exe -d FTLPU-XLA -- $py compiler/tests/export_ir_frontend_probe.py $r moe glm
+& $py compiler/tests/export_ir_frontend_probe.py $r moe glm
 foreach ($m in 'glm','moe') {
-    wsl.exe -d FTLPU-XLA -- $py compiler/tests/export_ir_kernel_probe.py $m "$r/$m" "$r/kernel/$m"
+    & $py compiler/tests/export_ir_kernel_probe.py $m "$r/$m" "$r/kernel/$m"
     if ($LASTEXITCODE) { throw "import failed for $m" }
 }
 $build = 'out/triton-qwen-projection/build'

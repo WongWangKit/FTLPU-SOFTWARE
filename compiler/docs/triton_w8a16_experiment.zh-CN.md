@@ -4,12 +4,12 @@
 
 ## 接入范围与实验口径
 
-`ftlpu-compile --triton-kernels` 接受离线从 TTIR 验证得到的 manifest，在 StableHLO 导入后的 FTLPU Kernel IR 或直接输入的 Kernel IR 上选择实现，再由 FTLPU 后端生成 Commands。当前有两种 Triton 模板。 [选择层实现](../src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp#L201) · [接入与复现](compiler_architecture.zh-CN.md#选择-triton-w8a16-实现)
+`ftlpu-compile --triton-kernels` 接受离线从 TTIR 验证得到的 manifest，在 FTLPU Kernel IR 上选择实现，再由 FTLPU 后端生成 Commands。当前有两种 Triton 模板。 [选择层实现](../src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp#L201) · [接入与复现](compiler_architecture.zh-CN.md#选择-triton-w8a16-实现)
 
 - **`w8a16_linear`** 覆盖独立 BF16 × INT8 投影。三维模式传入 `BLOCK_M/N/K`，用 `--triton-loop-order` 显式指定循环顺序，用 `--triton-reuse-weights` 允许 M 内层复用权重。FFN `down_proj` 复用 Linear 模板接收 `BLOCK_N`，分块须包含完整的硬件输出波次。两个分页 FFN 实例在强制绑定 Down 时生成了与只绑定 Gate/Up 相同的指令镜像，未测得 Down 的独立收益。 [Linear 配置](../src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp#L245) · [Down 波次约束](../src/Dialect/Schedule/Transforms/FfnDownProjectionEmitter.cpp#L117)
 - **`w8a16_gate_up_swiglu`** 匹配稠密和静态单专家 FFN 的 Gate/Up 与 SwiGLU 子图。当前只扫描 `BLOCK_N`，`BLOCK_K=32`。Attention、Gated DeltaNet 和动态 MoE 路由在这两种模板的接入范围之外。 [FFN 匹配](../src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp#L272) · [编译入口对动态 MoE 的检查](../tools/ftlpu_compile.cpp#L330)
 
-每组固定 LPU32 目标、输入、权重、量化和精度。Linear 从 StableHLO 编译，首版用 Qwen3-30B-A3B 专家 Up 权重切片，三维复测用固定种子的测试权重。FFN 使用 Qwen3.5-0.8B 第 0 层和 Qwen3-30B-A3B 第 0 层专家 0 的官方权重，输入为固定种子的合成 BF16 激活。Linear 检查独立 NumPy 参考的 BF16 逐位一致性。FFN 各档与原 FTLPU 输出逐位一致，对独立 NumPy 参考的 NRMSE 分别为 **0.745%** 和 **0.543%**。 [Linear 脚本](../tests/triton_linear_tiling_experiment.py) · [FFN 对照数据](../../out/triton-kernel-v1/report-ablation/summary.json)
+每组固定 LPU32 目标、输入、权重、量化和精度。历史 Linear 实验使用旧前端，首版用 Qwen3-30B-A3B 专家 Up 权重切片，三维复测用固定种子的测试权重。FFN 使用 Qwen3.5-0.8B 第 0 层和 Qwen3-30B-A3B 第 0 层专家 0 的官方权重，输入为固定种子的合成 BF16 激活。Linear 检查独立 NumPy 参考的 BF16 逐位一致性。FFN 各档与原 FTLPU 输出逐位一致，对独立 NumPy 参考的 NRMSE 分别为 **0.745%** 和 **0.543%**。 [Linear 脚本](../tests/triton_linear_tiling_experiment.py) · [FFN 对照数据](../../out/triton-kernel-v1/report-ablation/summary.json)
 
 ## 相对原 FTLPU 的收益
 

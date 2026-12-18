@@ -102,7 +102,11 @@ Args parse_args(int argc, char** argv)
                 throw std::runtime_error("--triton-block-n expects 64, 128 or 256");
             args.triton.block_n = std::stoll(value);
         }
-        else if (arg == "--pipeline") args.pipeline = next();
+        else if (arg == "--pipeline") {
+            args.pipeline = next();
+            if (args.pipeline == "ftlpu-kernel-to-kernel")
+                args.pipeline = "ftlpu-verify-kernel";
+        }
         else if (arg == "--ffn-schedule") {
             args.explicit_ffn_schedule = true;
             const std::string strategy = next();
@@ -183,7 +187,7 @@ Args parse_args(int argc, char** argv)
         throw std::runtime_error("--kernel-input requires --pipeline ftlpu-verify-plan or ftlpu-plan-to-tensor");
     if (args.input.empty() || args.output.empty()) {
         throw std::runtime_error("usage: ftlpu-opt --input in.mlir --output out.mlir "
-                                 "[--pipeline ftlpu-verify-kernel|ftlpu-kernel-to-tensor|"
+                                 "[--pipeline ftlpu-verify-kernel|ftlpu-kernel-to-kernel|ftlpu-kernel-to-tensor|"
                                  "ftlpu-kernel-to-stream|ftlpu-kernel-to-schedule|"
                                  "ftlpu-stream-to-uncompressed-schedule|"
                                  "ftlpu-stream-to-compressed-schedule|"

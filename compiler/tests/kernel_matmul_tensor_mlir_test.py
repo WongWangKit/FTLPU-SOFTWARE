@@ -42,7 +42,7 @@ def main():
     missing = [item for item in expected if item not in text]
     if missing:
         raise AssertionError(f"missing Tensor IR allocation details: {missing}")
-    forbidden = ["stablehlo.dot_general", '"ftlpu.kernel.matmul"']
+    forbidden = [".dot_general", '"ftlpu.kernel.matmul"']
     present = [item for item in forbidden if item in text]
     if present:
         raise AssertionError(f"operations remained after Tensor IR lowering: {present}")

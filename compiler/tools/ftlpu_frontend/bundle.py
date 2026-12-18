@@ -285,14 +285,49 @@ def native_index(root: Path, capture: dict, configured_inputs: list[dict]) -> di
             "outputs": capture["outputs"]}
 
 
+def archive_index(root: Path, capture: dict, configured_inputs: list[dict]) -> dict:
+    archive = _file(root, "capture.pt2")
+    if not archive.stat().st_size:
+        raise ValueError("empty torch.export archive")
+    inputs = capture["inputs"]
+    if len({item["name"] for item in inputs}) != len(inputs):
+        raise ValueError("duplicate input in capture signature")
+    users = [item for item in inputs if item["kind"] == "USER_INPUT"]
+    if [_signature(x) for x in users] != [_signature(x) for x in configured_inputs]:
+        raise ValueError("configured input shape/dtype differs from capture")
+    if not capture["outputs"] or any(item["kind"] != "USER_OUTPUT" for item in capture["outputs"]):
+        raise ValueError("expected explicit tensor outputs")
+    tensors, constants = [], []
+    for position, item in enumerate(inputs):
+        if item["kind"] == "USER_INPUT":
+            continue
+        if item["kind"] not in ("PARAMETER", "BUFFER", "CONSTANT_TENSOR") or not item.get("target"):
+            raise ValueError("missing lifted tensor target")
+        dest = constants if item["kind"] == "CONSTANT_TENSOR" else tensors
+        dest.append(dict(item, position=position))
+    return {"capture_archive": "capture.pt2", "archive_sha256": _sha256(archive),
+            "signature_sha256": _sha256(_file(root, "capture_signature.json")),
+            "tensors": tensors, "constants": constants,
+            "functions": [{"name": "forward", "arguments": users, "outputs": capture["outputs"]}]}
+
+
+def _bundle_index(version):
+    if version == 1:
+        return native_index
+    if version == 2:
+        return archive_index
+    raise ValueError("unsupported bundle manifest version")
+
+
 def create_manifest(root: Path, config: dict, capture: dict, source: dict,
-                    versions: dict, numerics: dict) -> dict:
-    manifest = {"schema": "ftlpu.frontend.bundle", "schema_version": 1,
+                    versions: dict, numerics: dict, *, version=1) -> dict:
+    manifest = {"schema": "ftlpu.frontend.bundle", "schema_version": version,
                 "exporter": config["exporter"], "model_source": source,
                 "configuration": config, "tool_versions": versions, "numerics": numerics,
-                "validation_scope": "native tensor headers, logical mapping, text IR signature, graph artifact digests",
+                "validation_scope": ("native tensor headers, logical mapping, text IR signature, graph artifact digests"
+                                     if version == 1 else "torch.export archive, static capture signature and lifted tensor mapping"),
                 "capture_signature": "capture_signature.json",
-                "capture_graph": "capture_graph.txt", **native_index(root, capture, config["inputs"])}
+                "capture_graph": "capture_graph.txt", **_bundle_index(version)(root, capture, config["inputs"])}
     write_json(root / "manifest.json", manifest)
     return manifest
 
@@ -300,11 +335,11 @@ def create_manifest(root: Path, config: dict, capture: dict, source: dict,
 def validate_bundle(root: Path) -> dict:
     root = Path(root)
     manifest = json.loads(_file(root, "manifest.json").read_text(encoding="utf-8"))
-    if manifest["schema"] != "ftlpu.frontend.bundle" or manifest["schema_version"] != 1:
+    if manifest["schema"] != "ftlpu.frontend.bundle":
         raise ValueError("unsupported bundle manifest version")
     capture = json.loads(_file(root, manifest["capture_signature"]).read_text(encoding="utf-8"))
     _file(root, manifest["capture_graph"])
-    actual = native_index(root, capture, manifest["configuration"]["inputs"])
+    actual = _bundle_index(manifest["schema_version"])(root, capture, manifest["configuration"]["inputs"])
     for key, value in actual.items():
         if manifest[key] != value:
             raise ValueError(f"manifest {key} differs from native artifacts and capture signature")
@@ -347,7 +382,8 @@ def _sha256(path: Path) -> str:
 
 def _sealed_files(manifest: dict, verification: dict) -> set[str]:
     paths = {"manifest.json", "configuration.json", manifest["capture_signature"], manifest["capture_graph"]}
-    paths.update(item["file"] for item in manifest["tensors"] + manifest["constants"])
+    if manifest["schema_version"] == 1:
+        paths.update(item["file"] for item in manifest["tensors"] + manifest["constants"])
     for function in manifest["functions"]:
         paths.update(function[key] for key in ("mlir", "archive", "metadata") if function.get(key))
     paths.update(item["file"] for item in verification["reference_outputs"])

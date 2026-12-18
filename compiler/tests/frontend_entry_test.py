@@ -39,7 +39,7 @@ def run_cli(*arguments):
                           cwd=REPO, capture_output=True, text=True, timeout=180)
 
 
-@pytest.mark.parametrize("script", ["export_hf_program.py", "export_smollm2_program.py"])
+@pytest.mark.parametrize("script", ["export_hf_program.py", "export_smollm2_program.py", "export_hf.py", "export_smollm2.py"])
 def test_help_does_not_import_optional_export_dependencies(script):
     # Even on an PyTorch host, prove help does not import torch/Transformers.
     code = """

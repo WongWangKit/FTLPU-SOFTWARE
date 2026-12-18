@@ -25,8 +25,8 @@ def main():
     missing = [item for item in expected if item not in text]
     if missing:
         raise AssertionError(f"missing MLIR attributes: {missing}")
-    if "stablehlo.dot_general" in text:
-        raise AssertionError("Kernel dot_general remained after lowering")
+    if ".dot_general" in text:
+        raise AssertionError("An unlowered dot_general remains in Kernel IR")
     forbidden = ["mxm_count", "vector_layout"]
     present = [item for item in forbidden if item in text]
     if present:

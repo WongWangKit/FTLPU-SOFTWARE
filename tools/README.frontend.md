@@ -1,7 +1,7 @@
 # Kernel IR 和 PyTorch 前端
 
 编译入口是 FTLPU Kernel IR。构建编译器只需要项目指定的 LLVM、MLIR 和 CModel。
-已有的 StableHLO 文件需要重新生成，修改扩展名不能转换算子。旧归档也需要重新导出。
+旧版非 Kernel 输入需要从原始模型重新生成，修改扩展名不能转换算子。
 
 ## 直接编译
 
@@ -20,7 +20,7 @@ build/compiler/ftlpu-compile --input compiler/examples/smollm2_135m_ffn/ffn.kern
 
 只在导出和参考回放时需要 PyTorch。可在虚拟环境安装
 [Python 依赖](requirements.frontend.txt)，或在 Linux 使用 [安装脚本](setup_frontend_linux.sh)。
-Windows 的 [WSL 启动脚本](run_frontend.ps1) 沿用已有的发行版和虚拟环境目录。
+Windows 的 [WSL 启动脚本](run_frontend.ps1) 默认使用 WSL 默认发行版和 `/opt/ftlpu-frontend`。如需复用已有环境，可通过 `FTLPU_FRONTEND_DISTRO` 和 `FTLPU_FRONTEND_HOME` 指定发行版和 Linux 环境根目录。
 
 复制 [配置示例](configs/smollm2_program.json)，将 model 指向本地检查点，离线时设置
 `load_options.local_files_only` 为 true。在仓库根目录运行以下命令。
@@ -34,3 +34,9 @@ python tools/export_hf_program.py --validate-bundle out/hf
 静态、单输出的 Linear、矩阵乘、SiLU 和同形状加乘子集还可生成
 `functions/forward.mlir`。可用 `--backend-tool build/compiler/ftlpu_opt` 请求额外校验。
 不支持的图在请求后端时会报错。导出归档成功本身无法证明模型可以在设备运行。
+
+## 归档与后端选择
+
+两种清单由同一个校验器读取。`tools/export_hf_program.py` 写版本 1，保存 `functions/forward.pt2`、权重与签名。`tools/export_hf.py` 写版本 2，保存 `capture.pt2` 与捕获签名。两者都能通过 `tools/run_saved_hf_bundle.py --bundle 目录` 重放已校验的可信归档。重放仅检查 PyTorch 参考结果。
+
+指定 `--backend-tool` 后，版本 1 优先使用已生成的 Kernel MLIR，默认校验 IR。无直接 MLIR 的图和版本 2 通过 [ATen 导入器](../compiler/FRONTENDS.zh-CN.md)生成逻辑图，再调用同目录中的 `ftlpu-graph-compile`。版本 2 默认输出 Plan。视频 SDPA 要求显式指定 `--attention-precision bf16_qkp`。不支持的图在导入时报告失败节点。

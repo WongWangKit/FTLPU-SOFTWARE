@@ -367,6 +367,19 @@ target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME kernel_frontend_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_frontend_test.py
+            --opt $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile>
+            --graph $<TARGET_FILE:ftlpu_graph_compile> --target ${FTLPU_HARDWARE_CONFIG})
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import importlib.util,sys; sys.exit(importlib.util.find_spec('torch') is None)"
+        RESULT_VARIABLE FTLPU_TORCH_MISSING)
+    if(FTLPU_TORCH_MISSING EQUAL 0)
+        add_test(NAME frontend_archive_test
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_archive_test.py)
+        add_test(NAME aten_import_test
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/aten_import_test.py
+                --build-dir ${CMAKE_BINARY_DIR})
+    endif()
     if(FTLPU_HAS_NMX2_PROJECTION)
         add_test(NAME native_projection_device_test COMMAND
             ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_projection_device_test.py
@@ -582,9 +595,10 @@ if(Python3_Interpreter_FOUND)
                     --target-config ${FTLPU_HARDWARE_CONFIG})
         endif()
         add_test(NAME hf_frontend_protocol_test
-            COMMAND ${Python3_EXECUTABLE} -B -m pytest -q -p no:cacheprovider
+            COMMAND ${Python3_EXECUTABLE} -B -m pytest -q --capture=sys -p no:cacheprovider
                 --basetemp ${CMAKE_CURRENT_BINARY_DIR}/hf_frontend_protocol_tmp
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_bundle_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_archive_bundle_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_entry_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_weights_test.py)
     endif()

@@ -165,12 +165,15 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
 def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=False,
                  rtol=1e-4, atol=1e-5, backend_tool=None,
                  backend_pipeline="ftlpu-verify-kernel", loaded_model=None,
-                 inputs_override=None, input_provenance=None, prepared_entry=None) -> dict:
+                 inputs_override=None, input_provenance=None, prepared_entry=None,
+                 bundle_version=1, attention_precision=None) -> dict:
     """Export one model. An alternate exporter is a callable(ep, output).
 
     It writes the same native metadata/NPY/MLIR layout and may return a callable
     for numerical verification. No registry or plugin lifecycle is required.
     """
+    if bundle_version not in (1, 2):
+        raise ValueError("unsupported bundle manifest version")
     output = Path(output)
     require_empty_output(output)
     report = Report(output, config)
@@ -247,13 +250,17 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             report.value["profile_comparison"] = save_profile_evidence(model, wrapped, inputs, output)
     with report.stage("conversion"):
         if exporter is None:
-            from .torch_export import save_program
-            save_program(exported, output, capture)
+            if bundle_version == 2:
+                torch.export.save(exported, output / "capture.pt2")
+            else:
+                from .torch_export import save_program
+                save_program(exported, output, capture)
             program = None
         else:
             program = exporter(exported, output)
     with report.stage("bundle_validation"):
-        manifest = create_manifest(output, config, capture, source, report.value["tool_versions"], numerics)
+        manifest = create_manifest(output, config, capture, source, report.value["tool_versions"], numerics,
+                                   version=bundle_version)
         if config["quantization"] != "none":
             manifest["backend_profile"] = "backend_profile.json"
             manifest["validation_inputs"] = [
@@ -282,14 +289,14 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
         }) if function.get("mlir") else manifest["numerics"]["export_signature_dtypes"]
         write_json(output / "manifest.json", manifest)
         report.log(manifest=str((output / "manifest.json").resolve()),
-                   functions=function.get("mlir") or function["archive"],
+                   functions=function.get("mlir") or function.get("archive") or manifest["capture_archive"],
                    parameters=len(manifest["tensors"]), constants=len(manifest["constants"]))
     report.value["numerical_verification"] = {"status": "not_requested"}
     if verify_numerics:
         with report.stage("numerical_verification"):
             if exporter is None:
                 from .torch_export import load_saved_program
-                program = load_saved_program(output)
+                program = load_saved_program(output, manifest)
             if not callable(program):
                 raise ValueError("exporter did not provide an executable program for verification")
             report.value["numerical_verification"] = {"status": "passed", **_compare(
@@ -297,9 +304,17 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
     report.value["backend_verification"] = {"status": "not_requested"}
     if backend_tool is not None:
         with report.stage("backend") as stage:
-            if not function.get("mlir"):
-                raise ValueError("captured graph needs a model-specific Kernel importer before compilation")
-            command = [str(backend_tool), "--input", str(output / function["mlir"]),
+            if function.get("mlir"):
+                kernel = output / function["mlir"]
+            else:
+                from .aten import import_exported_program
+                tool = Path(backend_tool).resolve()
+                compiler = tool.with_name("ftlpu-graph-compile" + tool.suffix)
+                names = [x["name"] for x in capture["inputs"] if x["kind"] == "USER_INPUT"]
+                kernel = import_exported_program(
+                    exported, dict(zip(names, inputs, strict=True)), output / "kernel",
+                    graph_compiler=compiler, attention_precision=attention_precision)
+            command = [str(backend_tool), "--input", str(kernel),
                        "--output", str(output / "backend.mlir"), "--pipeline", backend_pipeline]
             stage["command"] = command
             result = subprocess.run(command, capture_output=True)
@@ -307,7 +322,9 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             (output / "backend.stderr.txt").write_bytes(result.stderr)
             stage["returncode"] = result.returncode
             if result.returncode != 0:
-                raise RuntimeError(f"backend failed with exit code {result.returncode}; see backend.stderr.txt")
+                detail = result.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"backend failed with exit code {result.returncode}: "
+                                   f"{detail[:1200]} (see backend.stderr.txt)")
             if not (output / "backend.mlir").is_file():
                 raise RuntimeError("backend reported success without producing backend.mlir")
             report.value["backend_verification"] = {"status": "passed", "pipeline": backend_pipeline}

@@ -71,7 +71,7 @@ def main():
             )
     if "lifetime_start" in text or "lifetime_end" in text:
         raise AssertionError("logical lifetime stages must not leak into Stream IR")
-    forbidden = ["stablehlo.dot_general", "ftlpu.kernel.matmul", "ftlpu.tensor.matmul"]
+    forbidden = [".dot_general", "ftlpu.kernel.matmul", "ftlpu.tensor.matmul"]
     present = [item for item in forbidden if item in text]
     if present:
         raise AssertionError(f"operations remained after Stream lowering: {present}")

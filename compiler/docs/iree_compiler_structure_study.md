@@ -27,7 +27,7 @@ main()
   -> emit IR or binary
 ```
 
-The tool should not know how StableHLO becomes schedule IR.
+The tool should not know how Kernel IR becomes schedule IR.
 
 ### Session And Invocation Are Separate
 
@@ -80,7 +80,7 @@ FTLPU should expose phases like:
 
 ```text
 Start
-StableHLOInput
+GraphInput
 Kernel
 Tensor
 Stream
@@ -145,7 +145,7 @@ contract:
 - verifier after each major lowering boundary;
 - lit/FileCheck-style test per pass.
 
-Current issue: `stablehlo-to-kernel,kernel-to-tensor,tensor-to-stream` works,
+Current issue: `kernel-to-plan,plan-to-tensor,tensor-to-stream` works,
 but those are string branches in one function. That is okay for a prototype,
 not okay for a backend.
 
@@ -332,7 +332,7 @@ Add:
 ```cpp
 enum class PipelinePhase {
   Start,
-  StableHLOInput,
+  GraphInput,
   Kernel,
   Tensor,
   Stream,
@@ -383,7 +383,7 @@ selected target for:
 ### Step 5: Implement MLIR Dialects
 
 The compiler now uses MLIR C++ APIs directly. The first production boundary is
-`stablehlo.dot_general -> ftlpu.kernel.matmul`, implemented with a registered
+`graph.json matmul -> ftlpu.kernel.matmul`, implemented with a registered
 `KernelDialect` and `OperationPass<func::FuncOp>`. Subsequent tensor, stream,
 schedule, and executable layers must follow this same model; they must not
 reintroduce a text-only intermediate representation.
@@ -411,7 +411,7 @@ their schedule prototype have been removed. The compiler now has this base:
 
 ```text
 Dialect/Kernel/IR/KernelDialect.cpp
-Dialect/Kernel/Transforms/StableHloToKernel.cpp
+tools/ftlpu_graph_compile.cpp
 Transforms/passes.hpp
 tools/ftlpu_opt.cpp (MLIRContext + PassManager)
 ```

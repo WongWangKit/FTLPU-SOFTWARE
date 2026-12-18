@@ -57,7 +57,7 @@ def main() -> None:
     forbidden = (
         "ftlpu.tensor.attention",
         "ftlpu.kernel.attention",
-        "stablehlo.",
+        ".dot_general", ".broadcast_in_dim", ".reduce_window",
     )
     present = [operation for operation in forbidden if operation in text]
     if present:
