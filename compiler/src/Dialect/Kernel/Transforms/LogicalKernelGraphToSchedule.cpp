@@ -2262,6 +2262,9 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         const auto &x=input.at(arg(op.getInput())), &gain=input.at(arg(op.getWeight()));
         const I tile=target.throughput().mxm_rows;
         const bool aligned=(x.shape[0]==1 || x.shape[0]%tile==0) && x.shape[1]%tile==0;
+        if (residentHeadRotary && x.external() && gain.external() &&
+            x.dtype=="bf16" && gain.dtype=="f32" && outputs[0].dtype=="f32")
+          return {lowerResidentHeadNorm(name,x,gain,op.getEpsilon().convertToFloat())};
         auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
         auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
         auto wide=policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");
@@ -12268,6 +12271,22 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   if (!streamVxm && !boundaryRne && ftlpu::hw::config::kSxmUseFifo &&
       planner.canUseResidentHc(function)) {
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
+  }
+  const auto widePolicy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.sxm_wide");
+  const auto spillRne=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_rne_spill");
+  const auto fp32Ingress=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_fp32_ingress");
+  if (ftlpu::hw::config::kSxmUseFifo && (!widePolicy || widePolicy.getValue()) &&
+      (!spillRne || !spillRne.getValue()) && (!fp32Ingress || fp32Ingress.getValue()) &&
+      ((!streamVxm && !boundaryRne) || (streamVxm && streamVxm.getValue() &&
+       boundaryRne && boundaryRne.getValue())) && planner.canUseResidentHeadRotary(function)) {
+    planner.residentHeadRotary=true;
+    streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
+    policies.set("ftlpu.sxm_wide",streamVxm);
+    policies.set("ftlpu.vector_fp32_ingress",streamVxm);
+    policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
+    if(target->icu_memory().common_barrier_encoding_version==1 &&
+       target->icu_memory().common_barrier_capacity>0)
+      policies.set("ftlpu.common_barrier_protocol",streamVxm);
   }
   if (boundaryRne && boundaryRne.getValue()) {
     if (!streamVxm || !streamVxm.getValue())

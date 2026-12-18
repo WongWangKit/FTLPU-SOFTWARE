@@ -306,7 +306,8 @@ try {
         if (!args.kernel_input.empty()) {
             auto kernel = mlir::parseSourceFile<mlir::ModuleOp>(args.kernel_input.string(), &context);
             if (!kernel) return 1;
-            (*kernel)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+            if (!(*kernel)->hasAttr("ftlpu.sxm_wide"))
+                (*kernel)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
             if (!args.target_config.empty())
                 (*kernel)->setAttr("ftlpu.target",target.to_attribute(&context));
             if (mlir::failed(ftlpu::compiler::plan::verifyPlanSource(*module,*kernel))) return 1;
@@ -318,8 +319,10 @@ try {
         output << "\n";
         return 0;
     }
-    (*module)->setAttr("ftlpu.sxm_wide",
-            mlir::BoolAttr::get(&context, true));
+    // Default the backend policy only when the input Kernel has not set it.
+    if ((!replayTensor && !args.pipeline.starts_with("ftlpu-kernel-to-")) ||
+        !(*module)->hasAttr("ftlpu.sxm_wide"))
+        (*module)->setAttr("ftlpu.sxm_wide", mlir::BoolAttr::get(&context, true));
     const auto inheritedProjectionRopeOverlap =
         (*module)->getAttrOfType<mlir::BoolAttr>(
             "ftlpu.projection_rope_overlap");

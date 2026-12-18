@@ -1,3 +1,89 @@
+// Select an image-wide policy only for independent external head norms
+// whose sole use is a shape-only view followed by multi-axis rotation.
+bool residentHeadRotary=false;
+bool canUseResidentHeadRotary(mlir::func::FuncOp fn) const {
+  const I word=target.memory().bytes_per_word;
+  // Honour the same function-over-module port preference as region extraction.
+  auto module=fn->getParentOfType<mlir::ModuleOp>();
+  auto spill=fn->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_spill");
+  if(!spill)spill=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_spill");
+  auto legacy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.norm_distributed16");
+  if((spill && !spill.getValue()) || (legacy && legacy.getValue()))return false;
+  if(!supportsPlanarRmsNorm() || word<=32 || word!=target.throughput().mxm_rows ||
+     word>target.memory().words_per_bank || word>target.memory().sram_depth_rows ||
+     word>1023)return false;
+  bool found=false;
+  for(auto &op:fn.front()) {
+    if(llvm::isa<mlir::func::ReturnOp>(op))continue;
+    if(auto reshape=llvm::dyn_cast<fc::kernel::ReshapeOp>(op)) {
+      if(!reshape->getOperand(0).getDefiningOp<fc::kernel::RmsNormOp>())return false;
+      continue;
+    }
+    if(auto rope=llvm::dyn_cast<fc::kernel::MultiAxisRopeOp>(op)) {
+      if(!rope.getInput().getDefiningOp<fc::kernel::ReshapeOp>() ||
+         !llvm::isa<mlir::BlockArgument>(rope.getPositions()))return false;
+      continue;
+    }
+    auto norm=llvm::dyn_cast<fc::kernel::RmsNormOp>(op);
+    if(!norm || !llvm::isa<mlir::BlockArgument>(norm.getInput()) ||
+       !llvm::isa<mlir::BlockArgument>(norm.getWeight()) ||
+       !norm.getInput().getType().getElementType().isBF16() ||
+       !norm.getWeight().getType().getElementType().isF32() ||
+       !norm.getResult().getType().getElementType().isF32() ||
+       !norm.getResult().hasOneUse())return false;
+    const auto shape=norm.getInput().getType().getShape();
+    const float eps=norm.getEpsilon().convertToFloat();
+    if(shape.size()!=2 || shape[0]<=0 || shape[1]<=0 || shape[1]>=word ||
+       !std::isfinite(eps) || eps<=0.f)return false;
+    auto view=llvm::dyn_cast<fc::kernel::ReshapeOp>(*norm.getResult().getUsers().begin());
+    if(!view || !view->getResult(0).hasOneUse())return false;
+    auto rope=llvm::dyn_cast<fc::kernel::MultiAxisRopeOp>(*view->getResult(0).getUsers().begin());
+    if(!rope || rope.getInput()!=view->getResult(0))return false;
+    const auto dims=rope.getInput().getType().getShape();
+    if(dims.size()!=3 || dims[0]!=shape[0] || dims[1]!=1 || dims[2]!=shape[1])return false;
+    found=true;
+  }
+  return found;
+}
+
+// Keep the FP32 result in feature words. The reshape is a view, then
+// lowerMultiAxisRotary performs the first and only conversion of the norm.
+Tensor lowerResidentHeadNorm(const std::string &name,const Tensor &x,
+                             const Tensor &gain,float epsilon) {
+  const I word=target.memory().bytes_per_word,hidden=x.shape[1];
+  V indices;
+  for(I d=0;d<hidden;++d)for(I lane=0;lane<word;++lane)indices.push_back(d);
+  auto gamma=view(gain,indices,{hidden,word});
+  std::vector<Tensor> tiles;
+  for(I t=0;t<x.shape[0];t+=word) {
+    const I live=std::min(word,x.shape[0]-t);
+    const auto prefix=name+".rows"+std::to_string(t);
+    const auto label=prefix+".c0";
+    // Repeat only the final valid coordinate for FIFO padding. Remove
+    // all padded feature rows before the ordered FP32 sum of squares.
+    V order;
+    for(I r=0;r<live;++r)for(I d=0;d<word;++d)
+      order.push_back((t+r)*hidden+std::min(d,hidden-1));
+    auto packed=join(view(x,order,{live,word}),label+".word0.input",true);
+    auto features=paddedWordTranspose(label+".word0.features",packed,false);
+    auto v=sliceRows(features,0,hidden);
+    // The existing packed square matcher requires a multiple of 32 lanes.
+    const bool fuse=word%32==0 && !std::getenv("FTLPU_DISABLE_RESIDENT_SQUARE_SUM");
+    auto sum=planarProductSum(label+".partial",v,v,fuse);
+    auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
+    auto variance=planarImmediate(prefix+".epsilon",mean,"add",epsilon);
+    auto seed=planarImmediate(prefix+".seed",variance,"rsqrt");
+    auto product=planarAlu(prefix+".var_seed",variance,seed,"multiply");
+    auto correction=planarAlu(prefix+".newton",product,seed,"multiply",false,0.f,
+                              "f32",false,{{"multiply",-.5f},{"add",1.5f}});
+    auto factor=planarAlu(prefix+".factor",seed,correction,"multiply");
+    auto weighted=planarAlu(label+".weighted",v,gamma,"multiply");
+    auto scaled=planarAlu(label+".scaled",weighted,factor,"multiply");
+    tiles.push_back(sliceRows(transpose2dView(scaled),0,live));
+  }
+  return concat(tiles);
+}
+
 // The native resident VXM cannot consume the old every-cycle feedback
 // schedule. Make reduction ranges, conversions and transpose tiles visible
 // to Plan so that their SRAM and queue requirements are checked together.

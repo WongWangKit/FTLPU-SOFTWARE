@@ -160,6 +160,18 @@ void planPlanarHandoffs() {
       const Key source{ref.node,ref.output};
       const auto &result=planner.nodes[ref.node].outputs[ref.output];
       if (result.dtype!=value.dtype || result.shape.size()!=2) continue;
+      // A direct FIFO capture pins the physical layout of its producer.
+      // A second reader may have an affine logical view, but replacing the
+      // shared BF16 drain with allocator-selected planar_words loses the
+      // mirrored FIFO contract. Use the ordinary element-run path, which
+      // can still select direct contiguous reads or an explicit gather.
+      if (value.dtype=="bf16" && fixedNativeDrain(source) &&
+          fixedDrainLayout(source)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"))) {
+        const auto readers=tileReaders.find(source);
+        if (readers!=tileReaders.end() && llvm::any_of(readers->second,[&](Key port) {
+              return port.second==0 && planner.nodes[port.first].gatheredFifo;
+            })) continue;
+      }
       const I words=result.shape[0]*((result.shape[1]+word-1)/word);
       std::string reason;
       if (auto view=planarReadForRefs(value,word,words,std::nullopt,reason)) {

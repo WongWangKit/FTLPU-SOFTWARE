@@ -99,7 +99,7 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     throw std::runtime_error("multi-axis RoPE position must be finite");
   for (I d=0;d<frequencies;++d) inv[d]=1.f/std::pow(theta,float(d)/frequencies);
   x.shape={rows,width};
-  auto groups = heads>1 && width<word ? planFeatureRowGroups(x,word)
+  auto groups = (heads>1 || residentHeadRotary) && width<word ? planFeatureRowGroups(x,word)
                                        : std::vector<FeatureRowGroup>{};
   if (compact && !groups.empty()) {
     // Compact output is emitted by token tile then head. Its coefficient
@@ -229,7 +229,7 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
         tiles.push_back(concat(columns,1));
         headFeatures.clear();
       }
-    } else if (width<word && heads>1) {
+    } else if (width<word && (heads>1 || residentHeadRotary)) {
       // Produce a complete BF16 reduction word at the existing exit transpose.
       // The logical result exposes D channels. A WS dot product can reuse
       // the zero-filled suffix without transposing this head twice more.

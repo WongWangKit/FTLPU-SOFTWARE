@@ -304,8 +304,17 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
     Storage rhsStorage, Storage outStorage, bool packed, int64_t queueBase,
     llvm::ArrayRef<kernel::VectorAluOp> chain, llvm::ArrayRef<int64_t> columns)
 {
-    if(chain.size()==2 && (matchScaleAdd(op,chain[1]) || matchAddScale(op,chain[1]) || matchSquareSum(op,chain[1]) || matchProductSum(op,chain[1])))
-        return emitPlanarArithmeticFusion(r,chain,target,matchSquareSum(op,chain[1]));
+    const bool squareSum=chain.size()==2 && matchSquareSum(op,chain[1]);
+    const bool residentSquare=op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.resident_square_sum");
+    if (residentSquare) {
+        auto stream=op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>("ftlpu.vxm_output_each");
+        if (!squareSum || !packed || !stream || !stream.getValue() ||
+            !op.getLhs().getType().getElementType().isBF16() ||
+            op.getLhs().getType().getDimSize(1)!=target.memory().bytes_per_word)
+            return op.emitError("expected a packed resident BF16 square and FP32 row sum");
+    } else if(chain.size()==2 && (matchScaleAdd(op,chain[1]) || matchAddScale(op,chain[1]) ||
+              squareSum || matchProductSum(op,chain[1])))
+        return emitPlanarArithmeticFusion(r,chain,target,squareSum);
     if(!matchPointwiseFold(chain).columns.empty())return emitPointwiseFold(r,chain,target);
     if(op.getKind()=="head_last_row_scale_transpose") {
         if(chain.size()!=2 && chain.size()!=3)return op.emitError("requires fused head_cross_product consumer");
@@ -385,7 +394,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         if ((!packed && lhsType.getDimSize(1)!=1) ||
             (outType.getElementType().isBF16() && (!rne || rne.getValue())))
             return op.emitError("resident vector stream needs word-aligned rows and explicit truncating BF16 spills");
-        if (mlir::failed(emitResidentVectorStream(r,chain,target,lhsStorage,rhsStorage,outStorage,packedColumns)))
+        if (mlir::failed(emitResidentVectorStream(r,chain,target,lhsStorage,rhsStorage,outStorage,packedColumns,residentSquare)))
             return mlir::failure();
         auto result=bind({},outType,0,"output",outStorage);
         r.replaceOp(tail,result.getValue());

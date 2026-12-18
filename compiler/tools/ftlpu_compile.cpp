@@ -705,8 +705,10 @@ try {
                 }
         }
     }
-    (*module)->setAttr("ftlpu.sxm_wide",
-            mlir::BoolAttr::get(&context, true));
+    // Default the backend policy only when the input Kernel has not set it.
+    if (args.input_stage != InputStage::Kernel ||
+        !(*module)->hasAttr("ftlpu.sxm_wide"))
+        (*module)->setAttr("ftlpu.sxm_wide", mlir::BoolAttr::get(&context, true));
     const auto inheritedProjectionRopeOverlap =
         (*module)->getAttrOfType<mlir::BoolAttr>(
             "ftlpu.projection_rope_overlap");

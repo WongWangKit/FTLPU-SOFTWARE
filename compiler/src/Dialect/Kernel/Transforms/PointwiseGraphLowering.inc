@@ -161,11 +161,14 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
 
 // Multiply in FP32 and reduce operand rows in their original order. A square
 // uses one SSA operand so VXM can replay its original input at the multiply.
-Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor &right) {
+Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor &right,
+                        bool fuseResidentSquare=false) {
   const bool square=&left==&right;
   const bool swapPorts=left.dtype=="f32" && right.dtype=="bf16";
   const auto &a=swapPorts?right:left, &b=swapPorts?left:right;
-  if (policies.get("ftlpu.vxm_output_each") && a.shape.size()==2 &&
+  const bool fused=fuseResidentSquare && square && a.dtype=="bf16" && a.shape.size()==2 &&
+      a.shape[1]==target.memory().bytes_per_word && a.shape[0]>0 && a.shape[0]<=1023;
+  if (!fused && policies.get("ftlpu.vxm_output_each") && a.shape.size()==2 &&
       a.shape==b.shape && a.shape[0]>0 && a.shape[1]==target.memory().bytes_per_word) {
     // A resident reduction starts a fresh feedback sequence. Reserve its
     // first row for the previous FP32 result, then consume the products in
@@ -195,7 +198,8 @@ Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor 
   const std::string signature=square?"%a: "+at:"%a: "+at+", %b: "+bt;
   const std::string rhs=square?"%a":"%b";
   const auto source="module { func.func @product_sum("+signature+") -> "+st+
-      " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule} { "
+      " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule"+
+      (fused?", ftlpu.resident_square_sum":"")+"} { "
       "%p = ftlpu.kernel.vector_alu %a, "+rhs+" {kind=\"multiply\", use_immediate=false, immediate=0.0:f32, reduce=false, ftlpu.vector_require_fp32} : ("+at+", "+bt+") -> "+pt+
       " %s = ftlpu.kernel.vector_alu %p, %p {kind=\"multiply\", use_immediate=true, immediate=1.0:f32, reduce=true, reduction_axis=0:i64, reduction_kind=\"add\", ftlpu.vector_require_fp32} : ("+pt+", "+pt+") -> "+st+
       " return %s : "+st+" } }";

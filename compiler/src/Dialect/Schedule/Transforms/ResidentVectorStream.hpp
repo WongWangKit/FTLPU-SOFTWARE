@@ -2,16 +2,16 @@
 // both chains. Only the last iteration retires the configuration.
 mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     llvm::ArrayRef<kernel::VectorAluOp> chain, const target::LPUTargetModel& target,
-    Storage lhs, Storage rhs, Storage out, int64_t columns)
+    Storage lhs, Storage rhs, Storage out, int64_t columns, bool squareSum)
 {
     auto op=chain.front(), tail=chain.back();
     const auto loc=op.getLoc();
     auto x=op.getLhs().getType(), y=op.getRhs().getType(), z=tail.getResult().getType();
     const int64_t rows=x.getDimSize(0);
     const auto kind=op.getKind();
-    const bool reduce=reduceAlongRows(op);
-    const bool square=chain.size()==1 && kind=="multiply" && !op.getUseImmediate() &&
-        op.getLhs()==op.getRhs() && !reduce;
+    const bool reduce=squareSum || reduceAlongRows(op);
+    const bool square=squareSum || (chain.size()==1 && kind=="multiply" &&
+        !op.getUseImmediate() && op.getLhs()==op.getRhs() && !reduce);
     const bool binary=!op.getUseImmediate() && kind!="cast" && !square;
     const bool fullL=x.getElementType().isF32(), fullR=binary && y.getElementType().isF32();
     const bool narrow=z.getElementType().isBF16();
@@ -28,7 +28,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     if (binary && ((!coefficient && y.getDimSize(1)!=x.getDimSize(1)) ||
         (y.getDimSize(0)!=rows && y.getDimSize(0)!=1)))
         return op.emitError("unsupported resident VXM broadcast");
-    if (chain.size()>2 || (chain.size()==2 &&
+    if (chain.size()>2 || (chain.size()==2 && !squareSum &&
         (tail.getLhs()!=op.getResult() || (tail.getKind()!="exp" && tail.getKind()!="reciprocal") ||
          !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32())))
         return op.emitError("unsupported resident VXM chain");
@@ -48,11 +48,17 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const bool rsqrt=tail.getKind()=="rsqrt";
     const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt;
     const bool exponential=tail.getKind()=="exp";
-    cfg.global.chain=reciprocal?1:0;
+    cfg.global.chain=(reciprocal || squareSum)?1:0;
     const unsigned length=2u<<cfg.global.chain;
     std::fill_n(cfg.active.begin(),length,true);
     unsigned head=0;
-    if (reduce) {
+    if (squareSum) {
+        // Q0 forwards x, Q1 multiplies by Original, Q2 forwards the FP32
+        // product and Q3 accumulates in the original feature order.
+        if (tail.getRhs()!=op.getResult() || !out.both || columns!=1)
+            return op.emitError("resident square sum needs one mirrored FP32 result word");
+        cfg.words[3]=24|1;
+    } else if (reduce) {
         auto reduction=op->getAttrOfType<mlir::StringAttr>("reduction_kind");
         auto seed=op->getAttrOfType<mlir::BoolAttr>("reduction_seed_first");
         if (!reduction || binary || chain.size()!=1 || kind!="multiply" ||
@@ -83,7 +89,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     resident.interval=1; // execute_ready is asserted after the last pending stage accepts
     const bool sharedLut=reciprocal || exponential;
     const auto [input,latency,ii,frame]=residentVectorTiming(
-        target,rows,length,fullL||fullR,head==3,sharedLut);
+        target,rows,length,fullL||fullR,head==3 || squareSum,sharedLut);
     auto owner=op->getParentOfType<mlir::func::FuncOp>()->getAttrOfType<mlir::IntegerAttr>("ftlpu.paired_column_reader");
     if(owner && (columns!=2 || coefficient || !out.both || owner.getInt()<0 || owner.getInt()>1))
         return op.emitError("paired VXM columns require two independent planar words");
