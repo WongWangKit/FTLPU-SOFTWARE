@@ -89,7 +89,9 @@ inline NativeWeightSweep native_weight_sweep(uint32_t columns, uint32_t stripes,
 
 constexpr unsigned tile = hw::kMxmColumns;
 constexpr unsigned distance = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
-constexpr unsigned result_latency = rtl::Config::backend_latency + 1;
+// The core produces a result at mxm_first_result_offset. The first SR
+// accepts it on the following edge, before the return trip to MEM.
+constexpr unsigned result_latency = mxm_first_result_offset - mxm_backend_offset + 1;
 
 struct PanelTiming {
     unsigned load, compute, backend;
@@ -220,8 +222,16 @@ struct ResidentTimeline {
 
     Launch next(uint32_t rows, rtl::WeightFormat format, Reduction reduction, bool bf16,
                 uint32_t accumulator = 0) {
+        if (accumulator > UINT16_MAX)
+            throw std::invalid_argument("ACC base cannot be encoded");
         const bool raw = format == rtl::WeightFormat::Bf16Direct;
-        const auto load = std::max(next_load, available[buffer]);
+        // available[] is a supercell edge. Load enters the direct or
+        // dequant path first. Both waves visit every supercell with the
+        // same skew, so the first new weight may arrive on the edge just
+        // after the last activation read of this bank.
+        const auto delay = panel_lead(format) - tile;
+        const uint32_t first = available[buffer] > delay ? available[buffer] - delay : 0;
+        const auto load = std::max(next_load, first);
         uint64_t compute = std::max<uint64_t>(next_compute, uint64_t(load) + panel_lead(format));
         // The backend reads one ACC row per cycle and writes it back after
         // read_to_write. Buffer reuse can shift a partial M stripe by an odd

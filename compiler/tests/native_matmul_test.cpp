@@ -185,6 +185,50 @@ int main() try
             mm::append(streamed,launch);
         }
         validate_mxm_program(streamed,1,false);
+        // With one extra activation row the two ACC sweeps can hit
+        // the same bank even though the alternating weight banks are free.
+        // Derive the earliest safe phase independently, row by row.
+        for (unsigned rows = 1; rows <= w+7; ++rows) {
+            mm::ResidentTimeline phases{64};
+            unsigned prev = 0;
+            for (unsigned i=0; i<8; ++i) {
+                const auto t=phases.next(rows,format,{i==0,i==7},true);
+                if (i) {
+                    const auto write=prev + rtl::Config::read_to_write;
+                    auto conflicts = [&](uint64_t read) {
+                        for (unsigned row=0; row<rows; ++row) {
+                            const auto at=read+row;
+                            if (at>=write && at<write+rows &&
+                                row%rtl::Config::accumulator_banks==
+                                    (at-write)%rtl::Config::accumulator_banks) return true;
+                        }
+                        return false;
+                    };
+                    const auto earliest = std::max<uint64_t>(
+                        prev + std::max<uint64_t>(rows, rtl::Config::read_to_write + 1),
+                        t.load_cycle + mm::panel_lead(format));
+                    auto expected=earliest;
+                    while(conflicts(expected)) ++expected;
+                    check(t.compute_cycle==expected, "resident panel must select first legal ACC bank phase");
+                }
+                prev=t.compute_cycle;
+            }
+        }
+        mm::ResidentTimeline badAddress{64};
+        reject([&]{badAddress.next(w,format,{true,false},true,UINT16_MAX+1u);});
+        for (unsigned rows : {w, w+7}) {
+            mm::ResidentTimeline timeline{64};
+            unsigned readEnd[2]{};
+            for (unsigned i=0;i<6;++i) {
+                const auto t=timeline.next(rows,format,{i==0,i==5},true);
+                const auto firstWrite=t.load_cycle+mm::panel_lead(format)-w;
+                check(firstWrite>=readEnd[t.buffer], "early reuse of live weight bank");
+                if (rows==w)
+                    check(t.load_cycle==64+i*w && t.compute_cycle==64+i*w+mm::panel_lead(format),
+                          "full-width MXM panels must not bubble at bank reuse");
+                readEnd[t.buffer]=t.compute_cycle+rows;
+            }
+        }
     }
     // All tail heights must also respect the single-ported ACC banks
     // when a weight buffer cannot be reused on the nominal load edge.
