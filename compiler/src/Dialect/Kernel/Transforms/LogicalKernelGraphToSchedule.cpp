@@ -2265,6 +2265,14 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         if (residentHeadRotary && x.external() && gain.external() &&
             x.dtype=="bf16" && gain.dtype=="f32" && outputs[0].dtype=="f32")
           return {lowerResidentHeadNorm(name,x,gain,op.getEpsilon().convertToFloat())};
+        if (residentHeadRotary && residentProjectionWidth && !x.external() && gain.external() &&
+            x.dtype=="bf16" && gain.dtype=="f32" && outputs[0].dtype=="f32") {
+          bool completed=false;
+          auto rows=unpackNormRows(name,x,true,gain,op.getEpsilon().convertToFloat(),
+                                   "f32",completed,residentProjectionWidth);
+          if (!completed)throw std::runtime_error("cannot prove resident projection head rows for "+name);
+          return {std::move(rows)};
+        }
         auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
         auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
         auto wide=policies.getAs<mlir::BoolAttr>("ftlpu.sxm_wide");

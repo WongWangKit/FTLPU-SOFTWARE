@@ -1,7 +1,9 @@
-// Select an image-wide policy only for independent external head norms
-// whose sole use is a shape-only view followed by multi-axis rotation.
+// Select an image-wide policy only for independent head norms ending
+// in a shape-only view and multi-axis rotation. Projected branches must
+// agree on the physical row width before the view flattens their heads.
 bool residentHeadRotary=false;
-bool canUseResidentHeadRotary(mlir::func::FuncOp fn) const {
+I residentProjectionWidth=0;
+bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
   const I word=target.memory().bytes_per_word;
   // Honour the same function-over-module port preference as region extraction.
   auto module=fn->getParentOfType<mlir::ModuleOp>();
@@ -12,21 +14,10 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) const {
   if(!supportsPlanarRmsNorm() || word<=32 || word!=target.throughput().mxm_rows ||
      word>target.memory().words_per_bank || word>target.memory().sram_depth_rows ||
      word>1023)return false;
-  bool found=false;
-  for(auto &op:fn.front()) {
-    if(llvm::isa<mlir::func::ReturnOp>(op))continue;
-    if(auto reshape=llvm::dyn_cast<fc::kernel::ReshapeOp>(op)) {
-      if(!reshape->getOperand(0).getDefiningOp<fc::kernel::RmsNormOp>())return false;
-      continue;
-    }
-    if(auto rope=llvm::dyn_cast<fc::kernel::MultiAxisRopeOp>(op)) {
-      if(!rope.getInput().getDefiningOp<fc::kernel::ReshapeOp>() ||
-         !llvm::isa<mlir::BlockArgument>(rope.getPositions()))return false;
-      continue;
-    }
-    auto norm=llvm::dyn_cast<fc::kernel::RmsNormOp>(op);
-    if(!norm || !llvm::isa<mlir::BlockArgument>(norm.getInput()) ||
-       !llvm::isa<mlir::BlockArgument>(norm.getWeight()) ||
+  I projected=0;
+  std::set<mlir::Operation*> covered;
+  for(auto norm:fn.getOps<fc::kernel::RmsNormOp>()) {
+    if(!llvm::isa<mlir::BlockArgument>(norm.getWeight()) ||
        !norm.getInput().getType().getElementType().isBF16() ||
        !norm.getWeight().getType().getElementType().isF32() ||
        !norm.getResult().getType().getElementType().isF32() ||
@@ -38,12 +29,70 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) const {
     auto view=llvm::dyn_cast<fc::kernel::ReshapeOp>(*norm.getResult().getUsers().begin());
     if(!view || !view->getResult(0).hasOneUse())return false;
     auto rope=llvm::dyn_cast<fc::kernel::MultiAxisRopeOp>(*view->getResult(0).getUsers().begin());
-    if(!rope || rope.getInput()!=view->getResult(0))return false;
+    if(!rope || rope.getInput()!=view->getResult(0) ||
+       !llvm::isa<mlir::BlockArgument>(rope.getPositions()))return false;
     const auto dims=rope.getInput().getType().getShape();
-    if(dims.size()!=3 || dims[0]!=shape[0] || dims[1]!=1 || dims[2]!=shape[1])return false;
-    found=true;
+    if(dims.size()!=3 || dims[2]!=shape[1])return false;
+    covered.insert({norm.getOperation(),view.getOperation(),rope.getOperation()});
+    if(llvm::isa<mlir::BlockArgument>(norm.getInput())) {
+      if(dims[0]!=shape[0] || dims[1]!=1)return false;
+      continue;
+    }
+    // Follow the only BF16 boundary back through the row view. The
+    // immediate cast names its input twice, but must be its only user.
+    auto rows=norm.getInput().getDefiningOp<fc::kernel::ReshapeOp>();
+    if(!rows || !norm.getInput().hasOneUse() || dims[0]<=0 || dims[0]>word ||
+       dims[1]<=1 || shape[0]%dims[1] || shape[0]/dims[1]!=dims[0])return false;
+    auto cast=rows->getOperand(0).getDefiningOp<fc::kernel::VectorAluOp>();
+    if(!cast || cast.getKind()!="cast" || !cast.getUseImmediate() || cast.getReduce() ||
+       cast.getLhs()!=cast.getRhs() || !cast.getResult().hasOneUse() ||
+       !cast.getResult().getType().getElementType().isBF16())return false;
+    auto mm=cast.getLhs().getDefiningOp<fc::kernel::MatmulOp>();
+    if(!mm || !mm->hasAttr("rhs_block_scales") ||
+       !llvm::isa<mlir::BlockArgument>(mm.getLhs()) ||
+       !llvm::isa<mlir::BlockArgument>(mm.getRhs()) ||
+       !mm.getLhs().getType().getElementType().isBF16() ||
+       !mm.getRhs().getType().getElementType().isInteger(8) ||
+       !mm.getResult().getType().getElementType().isF32())return false;
+    for(auto *user:mm.getResult().getUsers())if(user!=cast.getOperation())return false;
+    const auto matrix=mm.getResult().getType().getShape();
+    if(matrix.size()!=2 || matrix[0]!=dims[0] || matrix[1]<=0 ||
+       matrix[1]%dims[2] || matrix[1]/dims[2]!=dims[1] ||
+       (projected && projected!=matrix[1]))return false;
+    projected=matrix[1];
+    covered.insert({rows.getOperation(),cast.getOperation(),mm.getOperation()});
   }
-  return found;
+  for(auto &op:fn.front())
+    if(!llvm::isa<mlir::func::ReturnOp>(op) && !covered.count(&op))return false;
+  residentProjectionWidth=projected;
+  return !covered.empty();
+}
+
+// One FP32 arithmetic path for external, grouped and per-head FIFO input.
+// Padding is confined to the token axis and removed before exposing the view.
+Tensor normalizeResidentHeadWords(const std::string &prefix,const Tensor &v,
+                                  const Tensor &gain,float epsilon,I live) {
+  const I word=target.memory().bytes_per_word,hidden=gain.size();
+  if(v.dtype!="bf16" || v.shape!=V{hidden,word} || gain.dtype!="f32" ||
+     hidden<=0 || hidden>=word || live<=0 || live>word)
+    throw std::runtime_error("invalid resident head feature words");
+  const auto label=prefix+".c0";
+  V indices;
+  for(I d=0;d<hidden;++d)for(I lane=0;lane<word;++lane)indices.push_back(d);
+  auto gamma=view(gain,indices,{hidden,word});
+  // The existing packed square matcher requires a multiple of 32 lanes.
+  const bool fuse=word%32==0 && !std::getenv("FTLPU_DISABLE_RESIDENT_SQUARE_SUM");
+  auto sum=planarProductSum(label+".partial",v,v,fuse);
+  auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
+  auto variance=planarImmediate(prefix+".epsilon",mean,"add",epsilon);
+  auto seed=planarImmediate(prefix+".seed",variance,"rsqrt");
+  auto product=planarAlu(prefix+".var_seed",variance,seed,"multiply");
+  auto correction=planarAlu(prefix+".newton",product,seed,"multiply",false,0.f,
+                            "f32",false,{{"multiply",-.5f},{"add",1.5f}});
+  auto factor=planarAlu(prefix+".factor",seed,correction,"multiply");
+  auto weighted=planarAlu(label+".weighted",v,gamma,"multiply");
+  auto scaled=planarAlu(label+".scaled",weighted,factor,"multiply");
+  return sliceRows(transpose2dView(scaled),0,live);
 }
 
 // Keep the FP32 result in feature words. The reshape is a view, then
@@ -51,9 +100,6 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) const {
 Tensor lowerResidentHeadNorm(const std::string &name,const Tensor &x,
                              const Tensor &gain,float epsilon) {
   const I word=target.memory().bytes_per_word,hidden=x.shape[1];
-  V indices;
-  for(I d=0;d<hidden;++d)for(I lane=0;lane<word;++lane)indices.push_back(d);
-  auto gamma=view(gain,indices,{hidden,word});
   std::vector<Tensor> tiles;
   for(I t=0;t<x.shape[0];t+=word) {
     const I live=std::min(word,x.shape[0]-t);
@@ -67,19 +113,7 @@ Tensor lowerResidentHeadNorm(const std::string &name,const Tensor &x,
     auto packed=join(view(x,order,{live,word}),label+".word0.input",true);
     auto features=paddedWordTranspose(label+".word0.features",packed,false);
     auto v=sliceRows(features,0,hidden);
-    // The existing packed square matcher requires a multiple of 32 lanes.
-    const bool fuse=word%32==0 && !std::getenv("FTLPU_DISABLE_RESIDENT_SQUARE_SUM");
-    auto sum=planarProductSum(label+".partial",v,v,fuse);
-    auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
-    auto variance=planarImmediate(prefix+".epsilon",mean,"add",epsilon);
-    auto seed=planarImmediate(prefix+".seed",variance,"rsqrt");
-    auto product=planarAlu(prefix+".var_seed",variance,seed,"multiply");
-    auto correction=planarAlu(prefix+".newton",product,seed,"multiply",false,0.f,
-                              "f32",false,{{"multiply",-.5f},{"add",1.5f}});
-    auto factor=planarAlu(prefix+".factor",seed,correction,"multiply");
-    auto weighted=planarAlu(label+".weighted",v,gamma,"multiply");
-    auto scaled=planarAlu(label+".scaled",weighted,factor,"multiply");
-    tiles.push_back(sliceRows(transpose2dView(scaled),0,live));
+    tiles.push_back(normalizeResidentHeadWords(prefix,v,gain,epsilon,live));
   }
   return concat(tiles);
 }
@@ -187,14 +221,16 @@ Tensor residentPointwiseInput(const Tensor &x,const std::string &name) {
 // low lanes of its own word, preserving the input token order.
 Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independentHeads,
                       const Tensor &gain,float epsilon,
-                      const std::string &resultType,bool &completed) {
+                      const std::string &resultType,bool &completed,I projectedWidth=0) {
   const I channels=x.shape[1], word=target.memory().bytes_per_word;
-  const auto packed=packedHeadRowWidth(x,word);
+  const bool resident=projectedWidth>0;
+  const auto packed=packedHeadRowWidth(x,word,projectedWidth);
   if (!packed) return {};
   const I width=*packed, tokens=x.size()/width;
   strategySelections.push_back(J{{"node",name},{"selected","packed_head_rows"},
       {"tokens",tokens},{"packed_features",width},{"head_features",channels}});
-  auto normalizeFeatures=[&](const std::string &label,Tensor features) {
+  auto normalizeFeatures=[&](const std::string &label,Tensor features,I live) {
+    if(resident)return normalizeResidentHeadWords(label+".rows0",features,gain,epsilon,live);
     Node norm;
     norm.name=label;
     norm.normFeaturesInRows=true;
@@ -210,7 +246,7 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
   const I heads = width / channels;
   // For independent normalizations a full FIFO of tokens from the same
   // head already supplies the contiguous rows consumed by PlanarNormTileStorage.
-  const bool keepHeadTiles=independentHeads && tokens%word==0 && heads>1;
+  const bool keepHeadTiles=independentHeads && (resident || tokens%word==0) && heads>1;
   std::vector<Tensor> stripes;
   for (I t = 0; t < tokens; t += word) {
     const I rows = std::min(word, tokens - t);
@@ -224,9 +260,10 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
     I captures=0;
     for (const auto &[lane,group]:byLane)
       captures+=((rows*I(group.size())+word-1)/word)*(2+(lane+channels>word));
-    if (!keepHeadTiles && captures<heads+(width+word-1)/word) {
-      const bool directNorm=resultType=="bf16" && independentHeads && tokens<word &&
-          tokens*heads<=std::min(target.memory().words_per_bank,target.memory().sram_depth_rows);
+    const bool fitsGroup=tokens<word &&
+        tokens*heads<=std::min(target.memory().words_per_bank,target.memory().sram_depth_rows);
+    if ((!keepHeadTiles || (resident && fitsGroup)) && captures<heads+(width+word-1)/word) {
+      const bool directNorm=fitsGroup && (resident || (resultType=="bf16" && independentHeads));
       std::vector<Tensor> ordered(rows*heads);
       for (const auto &[lane,group]:byLane) {
         const I groupSize=I(group.size()), count=rows*groupSize;
@@ -243,7 +280,7 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
               capture.push_back(sliceColumns(sliceRows(tokenRows,i/groupSize,1),column,first+size));
             }
             auto features=planarGatherTranspose(label+".part"+std::to_string(offset),
-                                                concat(capture),directNorm?word:live,false);
+                                                concat(capture),directNorm?word:live,resident);
             pieces.push_back(sliceRows(features,first,size));
             offset+=size;
           }
@@ -251,8 +288,11 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
           if (directNorm) {
             // Lane i stays with its (token,head) through the reduction.
             // Logically undo the grouping by assigning row references.
-            Tensor features=pieces.size()==1?pieces.front():join(concat(pieces),label+".features",true);
-            packed=normalizeFeatures(label+".norm",std::move(features));
+            // Mirrored FIFO pieces already contain complete token words.
+            // Keep their producer references for the resident VXM reader.
+            Tensor features=pieces.size()==1?pieces.front():concat(pieces);
+            if(!resident && pieces.size()>1)features=join(features,label+".features",true);
+            packed=normalizeFeatures(label+".norm",std::move(features),live);
           } else packed=planarGatherTranspose(label+".heads",concat(pieces),word,false);
           for (I i=start;i<start+live;++i)
             ordered[(i/groupSize)*heads+group[i%groupSize]]=sliceRows(packed,i-start,1);
@@ -267,7 +307,7 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
     for (I c = 0; c < width; c += word) {
       auto part = sliceColumns(tokenRows, c, std::min(word, width - c));
       blocks.push_back(planarGatherTranspose(prefix + ".features" + std::to_string(c),
-                                            std::move(part), rows, false));
+                                            std::move(part), resident?word:rows, resident));
       // Emit each reduction as soon as its last feature arrives. A head
       // crossing a FIFO boundary needs only the tail and the next prefix.
       const I available=std::min(width,c+word);
@@ -276,14 +316,16 @@ Tensor unpackNormRows(const std::string &name, const Tensor &x, bool independent
         const I count=std::min(channels,word-offset);
         auto input=sliceRows(blocks[start/word],offset,count);
         const auto suffix=std::to_string((t*heads+nextHead*word));
-        if (count<channels)
-          input=join(concat({input,sliceRows(blocks.back(),0,channels-count)}),name+".features"+suffix);
-        headTiles.push_back(normalizeFeatures(name+".token"+suffix,std::move(input)));
+        if (count<channels) {
+          input=concat({input,sliceRows(blocks.back(),0,channels-count)});
+          if(!resident)input=join(input,name+".features"+suffix);
+        }
+        headTiles.push_back(normalizeFeatures(name+".token"+suffix,std::move(input),rows));
         ++nextHead;
       }
     }
     if (keepHeadTiles) {
-      stripes.push_back(transposeRowGroups(concat(headTiles),heads,word));
+      stripes.push_back(transposeRowGroups(concat(headTiles),heads,rows));
       continue;
     }
     const auto features = concat(blocks);

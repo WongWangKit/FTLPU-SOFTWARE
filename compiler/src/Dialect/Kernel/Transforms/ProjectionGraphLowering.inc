@@ -270,8 +270,11 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   limits.allow_bands=allowPageFirst;
   limits.one_wave=pageSumPlacement==PageSumPlacement::WaveColumnPairs;
   limits.can_retain_acc=blockScales && fc::target::NativeProjectionTiming::fits(target);
+  // A resident head consumes the final BF16 cast. Retain FP32 across
+  // short K pages in MXM when the existing bank and band checks allow
+  // it, avoiding a compact VXM sum in a native-only vector image.
   limits.allow_short_acc=limits.can_retain_acc && !fp8 && !quantizeActivation &&
-      throughput.native_vxm_activations;
+      (throughput.native_vxm_activations || (residentHeadRotary && narrowFinalPageSum));
   // A mirrored producer word has its own planar home for every K tile.
   // No monolithic M*(K/tile) staging bank is necessary in this case.
   // Check the logical word mapping before tiling; the handoff verifier

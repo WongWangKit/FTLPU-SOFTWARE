@@ -524,10 +524,16 @@ bool fixedNativeDrain(Key key) const {
            n.outputs.at(index).shape.size()==2 &&
            (projection.getConfig().contains("acc_reduction") ||
             n.outputs.at(index).shape[1]>2*s.target.memory().bytes_per_word ||
-            // A terminal page with exactly one output word on each side
-            // keeps its native drain through the public concatenation.
+            // The proven private head FIFO reads the same native BF16
+            // plane pair as a terminal public page, one word per side.
             (n.outputs[index].shape[1]==2*s.target.memory().bytes_per_word &&
-             !tileReaders.count(key) && publicTileSources.count(key)) ||
+             ((!tileReaders.count(key) && publicTileSources.count(key)) ||
+              (planner.residentHeadRotary && planner.residentProjectionWidth &&
+               projection.getConfig().contains("rhs_block_scales") &&
+               projection.getWeight().getType().getElementType().isInteger(8) &&
+               projection.getResult().getType().getElementType().isBF16() &&
+               n.outputs[index].dtype=="bf16" && side=="both" &&
+               wordPlaneCount(n.out[index])==2))) ||
             llvm::isa<mlir::Float8E4M3FNType>(projection.getWeight().getType().getElementType()));
   }
   if (llvm::isa<fc::tensor::L2NormTaskOp,fc::kernel::L2NormOp>(op))
@@ -555,7 +561,9 @@ bool materializesRegion(const Node &n) const {
 // Large mirrored joins assemble independent producers. A single native
 // projection also needs assembly when the consumer changes the lane axis.
 bool needsMirroredAssembly(const Node &n) const {
-  if (n.module || !n.mirroredJoin || n.inputs.size()!=1 || n.outputs.size()!=1) return false;
+  // A mirrored FIFO already writes both copies. Its input is governed by
+  // fifoReadSide (direct or gather), even for a tight serial successor.
+  if (n.gatheredFifo || n.module || !n.mirroredJoin || n.inputs.size()!=1 || n.outputs.size()!=1) return false;
   const auto &v=n.inputs.front();
   if (n.partitionQueryIngress && !v.external()) return true;
   const I lanes=s.target.memory().bytes_per_word;

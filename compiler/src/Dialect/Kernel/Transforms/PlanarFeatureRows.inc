@@ -54,7 +54,7 @@ std::vector<FeatureRowGroup> planFeatureRowGroups(const Tensor &x,I word) {
 // column allocations may include padding in their last word. Independent
 // row tiles may instead change owner between tokens. Check the addresses of
 // every live lane before feeding either layout to the gather FIFO.
-std::optional<I> packedHeadRowWidth(const Tensor &x, I word) const {
+std::optional<I> packedHeadRowWidth(const Tensor &x, I word, I projectedWidth=0) const {
   if (x.external() || x.shape.size()!=2 || x.dtype!="bf16" ||
       x.refs.empty() || x.refs.size()!=size_t(x.size())) return std::nullopt;
   const I channels=x.shape[1];
@@ -65,7 +65,18 @@ std::optional<I> packedHeadRowWidth(const Tensor &x, I word) const {
   const auto matches=[&](I width,bool columnTiles) {
     if (width<=channels || width%channels || x.size()%width) return false;
     const I tokens=x.size()/width;
+    I firstRow=0,groupRows=tokens;
     for (I row=0;row<tokens;++row) {
+      // Different token stripes may have different heights. All column
+      // owners in one stripe must agree, including the final short page.
+      if(projectedWidth && (row==0 || row-firstRow==groupRows)) {
+        firstRow=row;
+        const auto r=x.refs[row*width];
+        if(r.node<0)return false;
+        const auto &shape=nodes[r.node].outputs[r.output].shape;
+        if(shape.size()!=2 || shape[0]<=0 || shape[0]>tokens-row)return false;
+        groupRows=shape[0];
+      }
       for (I col=0;col<width;) {
         const auto base=x.refs[row*width+col];
         if (base.node<0) return false;
@@ -74,8 +85,10 @@ std::optional<I> packedHeadRowWidth(const Tensor &x, I word) const {
         const I stride=owner.shape[1], live=std::min(stride,width-col);
         if (base.index<0 || base.index%stride || base.index+live>owner.size()) return false;
         if (columnTiles) {
-          const auto top=x.refs[col];
-          if (base.node!=top.node || base.output!=top.output || base.index!=row*stride)
+          const auto top=x.refs[firstRow*width+col];
+          if (projectedWidth && (owner.shape[0]!=groupRows || (live<width-col && live%word)))
+            return false;
+          if (base.node!=top.node || base.output!=top.output || base.index!=(row-firstRow)*stride)
             return false;
         } else if (stride!=width) return false;
         for (I c=1;c<live;++c) {
@@ -88,6 +101,10 @@ std::optional<I> packedHeadRowWidth(const Tensor &x, I word) const {
     }
     return true;
   };
+  if (projectedWidth) {
+    if (matches(projectedWidth,true)) return projectedWidth;
+    return std::nullopt;
+  }
   if (first.index==0 && x.size()%source.shape[0]==0) {
     const I packed=x.size()/source.shape[0];
     if (packed!=source.shape[1] && matches(packed,true)) return packed;
