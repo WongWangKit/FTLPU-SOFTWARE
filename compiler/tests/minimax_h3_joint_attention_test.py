@@ -85,6 +85,8 @@ def main():
     cli.add_argument("--endpoint",choices=("rope","context","output"),default="output")
     cli.add_argument("--heads",type=int)
     cli.add_argument("--from-hidden",action="store_true",help="execute Q/K/V and attention in one raw-macro program")
+    cli.add_argument("--cpu-projection-boundary", action="store_true",
+                     help="isolate the post-projection head graph using independent W8 NMX2 inputs")
     cli.add_argument("--connected",action="store_true",help="export the symbolic Kernel Plan and bind it in a separate invocation")
     cli.add_argument("--input-plan",type=Path,help="replay a previously selected public Plan for this graph")
     cli.add_argument("--seed",type=int,default=20261126,help="BF16 hidden input seed for --from-hidden")
@@ -101,7 +103,13 @@ def main():
     mode=cli.add_mutually_exclusive_group()
     mode.add_argument("--score-existing",action="store_true",help="recheck existing outputs after verifying graph/inputs")
     mode.add_argument("--compile-only",action="store_true",help="verify raw-macro issues and stop before CModel")
+    mode.add_argument("--fixture-only", action="store_true", help="write CPU boundary inputs and references only")
     args=cli.parse_args()
+    cpu_boundary=args.cpu_projection_boundary
+    if cpu_boundary and (args.from_hidden or args.endpoint=="output" or args.graph_fixture):
+        cli.error("CPU projection boundary requires an isolated rope or context graph")
+    if args.fixture_only and not cpu_boundary:
+        cli.error("--fixture-only requires --cpu-projection-boundary")
     if min(args.packed_shape)<=0: cli.error("packed test requires all three modalities")
     out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
@@ -115,7 +123,7 @@ def main():
     save()
     try:
         cfg,prov,weight=fixture(args.weights,args.dit_shard)
-        src=None if args.from_hidden else json.loads((args.source/"summary.json").read_bytes())
+        src=None if args.from_hidden or cpu_boundary else json.loads((args.source/"summary.json").read_bytes())
         pos=packed_grid(*args.packed_shape)
         tokens=len(pos)
         heads=args.heads if args.heads is not None else cfg["num_attention_heads"]
@@ -142,15 +150,21 @@ def main():
         coords=graph.constant("positions",pos,"f32")
         narrow,full,device_nodes={}, {}, {}
         framework={}
-        if args.from_hidden:
+        native={}
+        if src is None:
             hidden=bf16(np.random.default_rng(args.seed).standard_normal((tokens,cfg["hidden_size"]),dtype="float32"))
-            hidden_value=graph.constant("hidden",bf16_bits(hidden),"bf16")
+            if args.from_hidden:
+                hidden_value=graph.constant("hidden",bf16_bits(hidden),"bf16")
+            else:
+                report.update(input="CPU NMX2 BF16 Q/K/V from seeded hidden", device_projection=False,
+                              weight_block=word)
             report["checkpoint_sha256"]=prov["subset_sha256"]
         else:
             report["source"]=str(args.source.resolve())
             hidden=(np.fromfile(args.source/"hidden.bf16","<u2").astype("<u4")<<16).view("<f4").reshape(tokens,-1)
         for i,tag in enumerate(("q","k","v")):
-            w=weight("to_"+tag)[:heads*width]
+            source_weight=weight("to_"+tag)
+            w=source_weight[:heads*width]
             if not args.compile_only:
                 full[tag]=F.linear(torch.from_numpy(hidden),torch.from_numpy(w)).numpy().reshape(shape)
             if args.from_hidden:
@@ -171,6 +185,17 @@ def main():
                            'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false',
                            acc["shape"],"bf16")
                 a=graph.reshape(tag+"_rows",a,(tokens*heads,width))
+            elif cpu_boundary:
+                # A head can occupy only part of a quantization block. Its
+                # scale must still include the other channels in that block.
+                stop=((heads*width+word-1)//word)*word
+                codes,scales=quantize(source_weight[:stop],word)
+                matrix=dequantized_nk(codes[:,:heads*width],scales,word).numpy().T
+                x=bf16(ordered_native_gemm(hidden,matrix,word,target["topology"]["lanes_per_tile"]).reshape(shape))
+                if tag!="v":
+                    a=graph.constant(tag,bf16_bits(x.reshape(-1,width)),"bf16")
+                else:
+                    native[tag]=x
             else:
                 path=args.source/f"actual.{i}.bin"
                 report["source_outputs_sha256"][tag]=file_hash(path)
@@ -191,6 +216,9 @@ def main():
                                        f"frequencies_per_axis={fd}:i64,theta={theta:.9e}:f32",shape,"bf16")
             if not args.from_hidden and not args.compile_only:
                 narrow[tag]=rotate(normalized(x,gain,eps,word),pos,fd,theta,True)
+                if cpu_boundary:
+                    from resident_multi_axis_norm_test import native_norm
+                    native[tag]=rotate(native_norm(x,gain,eps,word),pos,fd,theta,True)
             if not args.compile_only:
                 full_norm=F.rms_norm(torch.from_numpy(full[tag]),(width,),torch.from_numpy(gain),eps).numpy()
                 full[tag]=rotate(full_norm,pos,fd,theta,False)
@@ -233,6 +261,23 @@ def main():
         if args.from_hidden and args.endpoint!="rope":
             outputs,keys=outputs[-1:],keys[-1:]
         graph.save(outputs)
+        if cpu_boundary:
+            report["boundary_sha256"]={Path(c["file"]).name:file_hash(Path(c["file"])) for c in graph.constants}
+            if not args.compile_only:
+                from native_attention_reference import native_context
+                lanes=target["topology"]["lanes_per_tile"]
+                if args.endpoint=="context":
+                    native["context"]=bf16(np.concatenate([
+                        native_context(*(native[t][:,h:h+1] for t in "qkv"),word,lanes)
+                        for h in range(heads)],axis=1))
+                    narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
+                if args.fixture_only:
+                    for key in keys:
+                        for label,values in (("native",native),("legacy",narrow)):
+                            bf16_bits(values[key]).tofile(out/f"{key}.{label}.bf16")
+                    report.update(status="fixture_only",phase="CPU reference, no device execution",
+                                  graph_sha256=file_hash(out/"graph.json"))
+                    return
         if folder != out:
             if args.score_existing:
                 if file_hash(folder/"graph.json") != file_hash(out/"graph.json"):
@@ -270,7 +315,15 @@ def main():
                                                word,projection_k_page_width(plan,"to_"+tag),lanes)
                 x=bf16(acc.reshape(shape))
                 narrow[tag]=x if tag=="v" else rotate(normalized(x,weight("norm_"+tag),eps,word),pos,fd,theta,True)
-        if args.endpoint!="rope":
+        if cpu_boundary:
+            if args.endpoint=="context" and lanes!=target["topology"]["lanes_per_tile"]:
+                raise ValueError("expected native MXM execution of QK and PV")
+            from native_icu_export_check import check_native_exports
+            required={"NVX1","NMX2"} if args.endpoint=="context" else {"NVX1"}
+            report["native_images"]=check_native_exports(out/"actual.runtime.ftlpu",
+                                                         out/"runtime_icu_programs",required)
+            report["hardware_reference"]="native NMX2/NVX1, BF16 bit-exact"
+        elif args.endpoint!="rope":
             narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
         if args.endpoint=="output":
             narrow["out_acc"]=projection_reference_order(narrow["context"].reshape(tokens,-1),
@@ -280,12 +333,15 @@ def main():
             p=out/f"actual.{i}.bin"
             y=(np.fromfile(p,"<f4") if tag=="out_acc" else
                (np.fromfile(p,"<u2").astype("<u4")<<16).view("<f4"))
-            hw = narrow[tag]
+            hw = (native if cpu_boundary else narrow)[tag]
             observed = y.reshape(hw.shape)
             def score(actual, ref):
                 return compare(actual.ravel(), ref.ravel(), report["rtol"], report["atol"])
             check = dict(name=tag, elements=y.size, hardware=score(observed, hw),
                          checkpoint_fp32=score(observed, full[tag]))
+            if cpu_boundary:
+                check["legacy"]=score(observed,narrow[tag])
+                check["native_bit_mismatches"]=int(np.count_nonzero(bf16_bits(observed)!=bf16_bits(hw)))
             if tag in framework:
                 check["pytorch_same_precision"]=score(observed,framework[tag])
             text_end = args.packed_shape[0]
@@ -299,12 +355,16 @@ def main():
                 tail = 2 * pos.shape[1] * fd
                 check["passthrough_mismatches"] = int(np.count_nonzero(observed[...,tail:] != hw[...,tail:]))
             report["checks"][tag]=check
+        if cpu_boundary:
+            report["legacy_within_limits"]=all(
+                not c["legacy"]["outside_tolerance"] and c["legacy"]["relative_l2"]<=report["relative_l2_limit"]
+                for c in report["checks"].values())
         if report["runtime"]["host_operations"]:
             raise ValueError("expected all graph operations to execute on the device")
         if any(c["hardware"]["outside_tolerance"] or c["hardware"]["relative_l2"]>report["relative_l2_limit"]
                or any(m["outside_tolerance"] or m["relative_l2"]>report["relative_l2_limit"]
                       for m in c["by_modality"].values())
-               or c.get("passthrough_mismatches",0)
+               or c.get("passthrough_mismatches",0) or c.get("native_bit_mismatches",0)
                for c in report["checks"].values()):
             raise ValueError("joint attention exceeds the predeclared hardware-reference limits")
         report.update(status="passed",phase="complete")

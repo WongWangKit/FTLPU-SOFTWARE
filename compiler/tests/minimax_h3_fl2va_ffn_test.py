@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from minimax_h3_attention_input_test import export_projection_plan, file_hash, record_h3_utilization, verify_connected_replay
 from minimax_h3_packed_swiglu import hardware_swiglu, packed_swiglu
 from wan_pre_ffn_test import Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_projection
-from native_mxm_reference import ordered_native_gemm
 from wan_qkv_numeric_report import projection_k_page_width
 from wan_qkv_runtime_test import recorded_metrics
 from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
@@ -52,8 +51,7 @@ class Projection:
         for _, weight, codes, scales in self.stripes():
             w = dequantized_nk(codes, scales, self.tile)
             matrix = w.T.contiguous().numpy()
-            acc = (ordered_native_gemm(hw.numpy(), matrix, self.tile, native_lanes) if native_lanes
-                   else ordered_projection(hw.numpy(), matrix, self.tile, page))
+            acc = ordered_projection(hw.numpy(), matrix, self.tile, page, native_lanes=native_lanes)
             result[0].append(torch.from_numpy(acc).bfloat16().float())
             result[1].append(F.linear(w8, w).bfloat16().float())
             result[2].append(F.linear(fp, torch.from_numpy(weight)))

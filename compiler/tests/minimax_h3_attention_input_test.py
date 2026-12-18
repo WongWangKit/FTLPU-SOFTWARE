@@ -19,7 +19,6 @@ from torch.nn import functional as F
 from wan_pre_ffn_test import (Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph,
                               ordered_projection, projection_k_page_width, recorded_metrics)
 from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
-from native_mxm_reference import ordered_native_gemm
 from wan_hardware_reference import normalized
 sys.path.insert(0, str(ROOT / "tools"))
 from lpu32_trace_utilization import measure_model_compute, vxm_bypass
@@ -142,19 +141,7 @@ def native_lanes(out, target):
 
 
 def projection_reference_order(x, weights, tile, page_width, lanes):
-    # NMX2 rounds the supercell dot once, not each individual MAC.
-    if lanes is None:
-        return ordered_projection(x, weights, tile, page_width)
-    if page_width is None or page_width >= x.shape[1]:
-        return ordered_native_gemm(x, weights, tile, lanes)
-    if page_width <= 0 or page_width % tile:
-        raise ValueError("invalid reduction page width")
-    result = None
-    for start in range(0, x.shape[1], page_width):
-        sl = slice(start, start + page_width)
-        partial = ordered_native_gemm(x[:, sl], weights[sl], tile, lanes)
-        result = partial if result is None else result + partial
-    return result
+    return ordered_projection(x, weights, tile, page_width, native_lanes=lanes)
 
 
 DIT_SHARD_SHA256 = "2d847200c45c09dd7f973c1b096663068408ef851ee0b3711d059b6dc5dcd028"

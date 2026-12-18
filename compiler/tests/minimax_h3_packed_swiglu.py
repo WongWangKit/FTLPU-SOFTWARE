@@ -27,8 +27,12 @@ def packed_swiglu(graph, packed):
     return graph.binary("ffn.product", active, up, "multiply", "bf16")
 
 
-def hardware_swiglu(up, gate):
+def hardware_swiglu(up, gate, *, native=False):
     x = gate.numpy()
+    if native:
+        from native_vector_reference import native_silu
+        silu = torch.from_numpy(native_silu(x)).bfloat16().float()
+        return (silu * up).bfloat16().float()
     half = lookup(-np.abs(x * np.float32(.5)), "exp")
     t = half * half
     denom = np.float32(1) + t

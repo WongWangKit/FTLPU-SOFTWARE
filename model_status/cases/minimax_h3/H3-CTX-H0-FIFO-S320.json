@@ -1,0 +1,56 @@
+{
+  "sheet": "H3",
+  "order": 10002,
+  "tracking": {
+    "owner": "公共编译器",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "旧查表参考共 3754 项超限，NVX1 参考逐位一致。",
+    "next_action": "联测多头与上下游投影。",
+    "reviewer": "",
+    "software": "8d5d9c2 + local (compiler 3472b08d27f4)",
+    "cmodel": "09374a5 (runner 618e3a3064c1)",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s320/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s320/runtime_icu_programs",
+    "command": "python -B compiler/tests/minimax_h3_joint_attention_test.py --cpu-projection-boundary --endpoint context --heads 1 --packed-shape 32 16 4 8 8 --seed 20261126 --weights <transformer> --dit-shard <transformer>/diffusion_pytorch_model-00001-of-00014.safetensors --target ../FTLPU-CMODEL/config/ftlpu-max.json --build <build-max> --connected --out <output>",
+    "mac": "0.1083% / 0.1328%"
+  },
+  "data": {
+    "id": "H3-CTX-H0-FIFO-S320",
+    "model": "H3 Omni Transformer",
+    "scope": "第 0 层头 0 · Q/K RMSNorm、三轴旋转、联合注意力",
+    "shape": "B1 S320 文本32 + 音频32 + 视频256，头0 D128",
+    "target": "LPU-MAX FIFO · 4 MXM · 16 VXM 槽 · 1 GHz · 1.2 TB/s",
+    "precision": "BF16 Q/K/V/P，FP32 归一化与分数累加，BF16 context",
+    "result": "原生逐位一致，旧参考超限",
+    "error": 0,
+    "cosine": null,
+    "cycles": 59089,
+    "mxm": "0.1895% / 0.2323%",
+    "vxm": "0.8989% / 1.1017%",
+    "timing": "装载 10879，调用 48210，纯等页 0，诊断回读 13080。有效 MAC 0.1083% / 0.1328%。",
+    "container_kib": 221.5947265625,
+    "host_ops": 0,
+    "progress": "Q/K/context 各 40960 项与原生参考逐位一致。旧表 K 有 1 项超限，context 有 3753 项超限。context 相对旧表 L2 为 0.210730%，相对官方浮点权重全精度路径为 4.151656%。",
+    "todo": "扩展至多头和整段联测。",
+    "review": "官方 W8 + 合成 hidden seed 20261126，CPU 生成 BF16 投影边界。未在此图执行投影，不含其余 55 头及输出投影。",
+    "detail": null,
+    "pipeline": null,
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": null,
+    "idle": null,
+    "total_window": 59089,
+    "net_window": 48210
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s320/summary.json"
+    },
+    "cycles": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/native_fifo/joint_head0_s320/pipeline.html",
+      "format": "#,##0"
+    }
+  }
+}
