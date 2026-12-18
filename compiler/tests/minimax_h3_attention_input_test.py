@@ -131,13 +131,21 @@ def file_hash(path):
 
 def native_lanes(out, target):
     """Select the reference from the executed ICU images, including when rescoring."""
-    manifest = out / "runtime_icu_programs/native_images.csv"
-    if not manifest.is_file():
-        return None
-    with manifest.open(encoding="utf-8-sig", newline="") as stream:
-        if not any(row["format"] == "NMX2" for row in csv.DictReader(stream)):
+    directory = out / "runtime_icu_programs"
+    manifest = directory / "native_images.csv"
+    if manifest.is_file():
+        with manifest.open(encoding="utf-8-sig", newline="") as stream:
+            native = any(row["format"] == "NMX2" for row in csv.DictReader(stream))
+    else:
+        # The run-only exporter writes this file exclusively for decoded
+        # NMX2 images. Require an actual compute run, not just a CSV header.
+        runs = directory / "native_mxm_runs.csv"
+        if not runs.is_file():
             return None
-    return target["topology"]["lanes_per_tile"]
+        with runs.open(encoding="utf-8-sig", newline="") as stream:
+            native = any(row["stream"] == "compute" and int(row["count"]) > 0
+                         for row in csv.DictReader(stream))
+    return target["topology"]["lanes_per_tile"] if native else None
 
 
 def projection_reference_order(x, weights, tile, page_width, lanes):

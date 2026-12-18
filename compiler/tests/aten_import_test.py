@@ -29,7 +29,7 @@ class Softmax(torch.nn.Module):
         return torch.softmax(x, -1)
 
 
-def check(root, build, target, qwen_weights=None, video=False):
+def check(root, build, target, qwen_weights=None, video=False, device_cases=None):
     torch.manual_seed(37)
     torch.set_num_threads(1)
     suffix = ".exe" if os.name == "nt" else ""
@@ -46,7 +46,7 @@ def check(root, build, target, qwen_weights=None, video=False):
         return graph
 
     def execute(label, expected):
-        if not target:
+        if not target or (device_cases and label not in device_cases):
             return
         folder = root / label
 
@@ -147,11 +147,21 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--qwen-weights", type=Path, help="also check a Qwen3.5 layer-0 projection slice")
     parser.add_argument("--video", action="store_true", help="also check ragged SDPA against the H3 reference")
+    parser.add_argument("--device-case", action="append",
+                        choices=("matmul", "linear", "qwen35_slice", "fx_sdpa"),
+                        help="select device replays independently (repeatable, default: all enabled cases)")
     args = parser.parse_args()
+    if args.device_case:
+        if not args.target_config:
+            parser.error("--device-case requires --target-config")
+        if "qwen35_slice" in args.device_case and not args.qwen_weights:
+            parser.error("qwen35_slice requires --qwen-weights")
+        if "fx_sdpa" in args.device_case:
+            args.video = True
     if args.target_config and not args.build_dir:
         parser.error("--target-config requires --build-dir")
     if (args.video or args.qwen_weights) and not args.target_config:
         parser.error("--video and --qwen-weights require --target-config")
     with tempfile.TemporaryDirectory() as tmp:
         check((args.out or Path(tmp)).resolve(), args.build_dir and args.build_dir.resolve(),
-              args.target_config and args.target_config.resolve(), args.qwen_weights, args.video)
+              args.target_config and args.target_config.resolve(), args.qwen_weights, args.video, args.device_case)

@@ -7,7 +7,40 @@ import tempfile
 from pathlib import Path
 
 
-def check_native_exports(binary, directory, required):
+def _check_mxm_runs(raw, unit, runs):
+    """Audit the CSV against the linked NMX2 image, including optional run words."""
+    streams = ("compute", "load", "parameter", "dequant", "backend")
+    # The five parameter stream IDs have no per-run CSV fields.
+    layout = struct.Struct("<4s5I20xI")
+    if len(raw) < layout.size or len(raw) % 4:
+        raise ValueError(f"NMX2 unit {unit}: incomplete image")
+    magic, rows, bank, owner, result, weight, count = layout.unpack_from(raw)
+    if magic != b"NMX2" or unit != owner or not count or len(runs) != count:
+        raise ValueError(f"NMX2 unit {unit}: image and CSV run counts or owner disagree")
+    words = (value for value, in struct.iter_unpack("<I", memoryview(raw)[layout.size:]))
+    for index, run in enumerate(runs):
+        try:
+            header, start = next(words), next(words)
+            repeat = next(words) if header & 32 else 1
+            interval = next(words) if header & 64 else 1
+            step = next(words) if header & 128 else 0
+            if step >= 1 << 31:
+                step -= 1 << 32
+            expected = dict(unit=unit, run=index, stream=streams[header & 7], start=start,
+                            count=repeat, interval=interval, command_word=header >> 8,
+                            address_step=step, per_token=(header >> 3) & 1,
+                            task_weight_buffer=(header >> 4) & 1, rows=rows,
+                            weight_buffer=bank, result_stream=result, weight_q_stream=weight)
+        except (IndexError, StopIteration) as exc:
+            raise ValueError(f"NMX2 unit {unit}: invalid run {index}") from exc
+        for field, value in expected.items():
+            if run.get(field) != str(value):
+                raise ValueError(f"NMX2 unit {unit} run {index}: {field} does not match image")
+    if next(words, None) is not None:
+        raise ValueError(f"NMX2 unit {unit}: unexpected trailing words")
+
+
+def check_native_exports(binary, directory, required, *, task=None):
     with (directory / "native_images.csv").open(newline="") as f:
         stores = list(csv.DictReader(f))
     meta = json.loads((directory / "program.json").read_bytes())
@@ -16,6 +49,9 @@ def check_native_exports(binary, directory, required):
     assert required <= {s["format"] for s in stores}, stores
     source = binary.read_bytes()
     seen = set()
+    mxm_counts = {}
+    vxm_count = 0
+    mxm_files = {}
     for store in stores:
         kind, unit = store["format"], int(store["unit"])
         assert (kind, unit) not in seen
@@ -27,19 +63,32 @@ def check_native_exports(binary, directory, required):
         # The v43 record starts with kind, physical unit and payload word count.
         header = struct.pack("<III", {"NMX2": 1, "NVX1": 2}[kind], unit, size)
         assert header + raw in source, (binary, store)
-        with (directory / store["runs_file"]).open(newline="") as f:
-            runs = list(csv.DictReader(f))
+        path = directory / store["runs_file"]
         if kind == "NMX2":
-            assert struct.unpack_from("<I", raw, 12)[0] == unit
-            indices = [int(r["run"]) for r in runs if int(r["unit"]) == unit]
-            assert indices and indices == list(range(len(indices)))
+            if path not in mxm_files:
+                grouped = {}
+                with path.open(newline="") as f:
+                    for row in csv.DictReader(f):
+                        grouped.setdefault(int(row["unit"]), []).append(row)
+                mxm_files[path] = grouped
+            runs = mxm_files[path].pop(unit, [])
+            _check_mxm_runs(raw, unit, runs)
+            mxm_counts[str(unit)] = len(runs)
         else:
+            with path.open(newline="") as f:
+                runs = list(csv.DictReader(f))
             rows, count = struct.unpack_from("<II", raw, 4)
+            vxm_count += count
             assert count == len(runs) and size == 3 + 25 * count
             for i, run in enumerate(runs):
                 assert int(run["pc"]) == i and int(run["task_rows"]) == rows
                 fields = tuple(int(v) for k, v in run.items() if k not in {"pc", "task_rows"})
                 assert fields == struct.unpack_from("<25I", raw, 12 + 100 * i)
+    if any(mxm_files.values()):
+        raise ValueError("NMX2 CSV contains a unit without a corresponding image")
+    if task is not None and (mxm_counts != task["mxm_runs_by_unit"] or
+                             vxm_count != task["vxm_commands"]):
+        raise ValueError("linked native instruction counts differ from the device task manifest")
     return len(stores)
 
 

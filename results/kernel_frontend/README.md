@@ -1,5 +1,26 @@
 # Kernel 前端迁移验证
 
+## 主线合并复核（2026-12-18）
+
+合入 `19a47ab` 和 `d362c64` 后，使用 CModel `09374a5`、`ftlpu-max.json`、FIFO、VS 2026、Ninja Release 和独立目录 `build-kf18-merge`。本次只复核单次调用的 BF16 输入矩阵乘，输出为 FP32，无持久状态。Qwen3.5 仅取 0.8B 第 0 层 in_proj_a 的前 128 个归约元素。两个输入都走 torch.export、Kernel、公共后端和 raw-macro CModel，`host_operations=0`。Qwen 参考按导出器记录的 NMX2 Compute 运行和每 tile 16 lane 的顺序累加，逐字节比较。
+
+```powershell
+$b = "build-kf18-merge"
+python -B compiler/tests/aten_import_test.py --build-dir $b --target-config ../FTLPU-CMODEL/config/ftlpu-max.json --out "$b/aten_verified" --device-case matmul --device-case qwen35_slice --qwen-weights tmp/models/Qwen3.5-0.8B-layer0/model.safetensors
+python -B compiler/tests/test_native_icu_export_check.py
+```
+
+`aten_verified/{matmul,qwen35_slice}/` 内有 `runtime.pipeline.csv`、`runtime_icu_programs/native_mxm_runs.csv`、实际镜像 `actual.runtime.ftlpu` 和输出。以下每对数值均为含外存 / 净窗口。总窗口从第 0 拍装载起，净窗口为设备调用区间，调用内无空闲等页。MXM 按 4 单元、VXM 按 16 槽、有效 MAC 按每 MXM 每拍 320 × 320 计算。两项的窗口及利用率与下方同输入的合并前记录一致。
+
+|算子 M×K×N|精确项|窗口拍数|净区间|MXM Compute 区间|MXM %|VXM %|有效 MAC %|另计回读拍|
+|---|---:|---:|---|---|---:|---:|---:|---:|
+|ATen MatMul 8×128×8|64|1228 / 659|[569,1228)|[1103,1111)|0.162866 / 0.303490|0 / 0|0.001629 / 0.003035|170|
+|Qwen3.5 32×128×16|512|1416 / 715|[701,1416)|[1267,1299)|0.564972 / 1.118881|0 / 0|0.011299 / 0.022378|436|
+
+**范围限制**　保留默认完整测试。将上述选择参数分别替换为 `--device-case linear` 或 `--device-case fx_sdpa`，并使用独立输出目录，可复现带偏置 Linear 和视频 SDPA 仍发射已退役分布式计算队列的问题。两者在编译阶段失败，尚无合并后设备数值。15 项 CTest 中 14 项通过，`program_load_runtime_test` 的 BARR 权重夹具在 MAX 上违反 SRAM 几何要求。`triton_native_device_test` 要求 32 通道，未在 MAX 上执行。6 项原生 ICU 导出检查通过。
+
+## 合并前的验证
+
 > 以下为合并前的本地验证记录，含并行开发中的后端改动。不能据此推断合并后原生 NMX2 路径的覆盖范围或性能。
 
 2026-12-18 在 Windows x64、VS 2026、Ninja Release、LLVM/MLIR 上使用独立目录 `build-kernel-only`。软件仓库 `8d5d9c2` 和 CModel `09374a5` 均含本地改动。LPU-MAX 使用 `../FTLPU-CMODEL/config/ftlpu-max.json`，SHA-256 为 `ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73`。旧基线为软件 `d213134` 和 CModel `c5ba286` 的本地构建。
