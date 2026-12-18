@@ -1,5 +1,6 @@
 """Require explicit BF16 rounding on both sides of a native gated product."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
@@ -34,6 +35,44 @@ def reference(gate, up):
     return expected
 
 
+def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, paired_product=True):
+    """Inspect the instructions actually accepted by the device session."""
+    with (directory / 'vxm_program.csv').open(newline='') as stream:
+        commands = list(csv.DictReader(stream))
+    original = []
+    for row in commands:
+        # Only internal stages can read Original. The first stage of each
+        # chain uses a stream or an immediate with a different encoding.
+        length = 2 << ((int(row['global']) >> 12) & 3)
+        for q in range(1, 8):
+            if q % length == 0 or not int(row['active_mask']) & (1 << q):
+                continue
+            word = int(row[f'Q{q}'])
+            rhs = (word >> (3 if q % 2 else 5)) & 3
+            if rhs == 0 and word & 7 in (1, 2, 3, 5):
+                original.append((int(row['pc']), q, word & 7))
+    repeats = [int(row['repeat']) for row in commands]
+    report['native_gate'] = dict(commands=len(commands), original_operands=original,
+                                 row_repeats=repeats)
+    if paired_rows is not None:
+        # Each side must process a different half of the rows. Numerical
+        # verification below catches a reader that replays one side twice.
+        assert paired_rows >= 4 and paired_rows % 2 == 0
+        # Short tiles keep the last FP32 product and BF16 store mirrored
+        # to avoid an extra peer copy. The test case selects its contract.
+        assert len(repeats) >= 3
+        assert all(2 * n == paired_rows for n in repeats[:-2]), (
+            'expected independent row ranges for the SiLU chain', repeats)
+        assert repeats[-2:] == [paired_rows // 2 if paired_product else paired_rows] * 2, (
+            'incorrect row ranges for product or BF16 store', repeats)
+    if check_chains:
+        # One complete word of BF16 inputs, no repeat-limit split. The
+        # stable sigmoid and Newton correction must retain the head LHS.
+        assert any(op == 5 for _, _, op in original), 'missing max with original gate'
+        assert any(q > 1 and op == 3 for _, q, op in original), 'missing Newton multiply'
+        assert len(commands) <= 11, 'gate was split into extra resident frames'
+
+
 def kernel(out, rows, width, paths):
     ty = f'tensor<{rows}x{width}xbf16>'
     return f"""module {{
@@ -53,6 +92,11 @@ def check(args, out, report):
     lanes = top['tiles_per_slice'] * top['lanes_per_tile']
     assert lanes > 32 and meta['sxm']['transpose_architecture'] == 'fifo'
     width = args.columns or lanes
+    paired = args.check_paired_rows or args.check_paired_activation
+    if (args.check_native_chains or paired) and (width != lanes or args.rows > lanes):
+        raise ValueError('Chain audit requires one full word and at most one tile of rows')
+    if paired and (args.rows < 4 or args.rows % 2):
+        raise ValueError('Paired row audit requires an even number of rows >= 4')
     shape = (args.rows, width)
     report.update(shape=shape, precision='BF16 SiLU -> FP32 multiply -> BF16', state=[])
     rng = np.random.default_rng(318)
@@ -73,6 +117,9 @@ def check(args, out, report):
     image = out / 'actual.runtime.ftlpu'
     report['runtime_sha256'] = sha(image)
     assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX1'}) > 0
+    audit_gate_frames(out / 'runtime_icu_programs', report,
+                      check_chains=args.check_native_chains or paired,
+                      paired_rows=args.rows if paired else None, paired_product=args.check_paired_rows)
     usage = report['utilization'] = measure_model_compute(
         out, timing['output_ready_cycle'], meta['throughput']['mxms_per_hemisphere'],
         lanes * lanes, {'gate_product': 0}, vxm_slots=meta['vxm']['alus'])
@@ -89,6 +136,13 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--rows', type=int, default=8)
     parser.add_argument('--columns', type=int)
+    parser.add_argument('--check-native-chains', action='store_true',
+                        help='Check the single-tile NVX1 command budget and Original operands')
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument('--check-paired-rows', action='store_true',
+                       help='Check disjoint row ranges on every NVX1 frame')
+    split.add_argument('--check-paired-activation', action='store_true',
+                       help='Check disjoint SiLU rows and a mirrored product on short tiles')
     args = parser.parse_args()
     if not __debug__ or args.rows < 1 or (args.columns is not None and args.columns < 1):
         parser.error('Positive dimensions and Python assertions are required')
