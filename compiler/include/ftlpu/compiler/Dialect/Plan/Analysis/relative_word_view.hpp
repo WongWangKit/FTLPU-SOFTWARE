@@ -83,7 +83,7 @@ std::optional<analysis::PlanarReadPlan> proveRelativeWordView(
   }
   if (required) return *required;
   auto read = analysis::planPlanarRead(rows, columns, offsets);
-  return read ? read : fail("not_one_affine_3d_domain");
+  return read ? read : fail("not_one_affine_domain");
 }
 
 // Store the first occurrence of each distinct logical row. The physical

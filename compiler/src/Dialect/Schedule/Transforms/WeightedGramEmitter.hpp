@@ -37,7 +37,7 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
     const auto mem=[&](mlir::DictionaryAttr p,int64_t byte,int64_t side,int64_t cycle,
                        llvm::StringRef opcode,int64_t address,int64_t stream,
                        int64_t count,int64_t stride=1,int64_t interval=1,int64_t bankOverride=-1) {
-        direct_domain_detail::emitMem3D(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
+        direct_domain_detail::emitMemDomain(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
             opcode,field(p,"base_row")+address,stream,count,interval,stride,1,1,0,1,1,0,-1,bankOverride<0?field(p,"bank"):bankOverride);
     };
     const auto timeline=[&](llvm::StringRef name,int64_t start,int64_t end) {
@@ -116,7 +116,7 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
         multiply(maskStart-1,count);
         for(int side=0;side<2;++side) {
             for(int b=0;b<2;++b)
-                direct_domain_detail::emitMem3D(r,loc,target,maskStart-1-id(maskTable,b)/4,
+                direct_domain_detail::emitMemDomain(r,loc,target,maskStart-1-id(maskTable,b)/4,
                     side*target.memory().slices_per_hemisphere+id(maskTable,b),"read",field(maskTable,"base_row"),
                     32+side*16+b,32,1,1,heads/2,32,0,1,1,0,-1,field(maskTable,"bank"));
             for(int b=0;b<4;++b) {
@@ -130,7 +130,7 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
         multiply(scaleStart-1,count);
         for(int side=0;side<2;++side) {
             for(int b=0;b<2;++b)
-                direct_domain_detail::emitMem3D(r,loc,target,scaleStart-1-id(table,b)/4,
+                direct_domain_detail::emitMemDomain(r,loc,target,scaleStart-1-id(table,b)/4,
                     side*target.memory().slices_per_hemisphere+id(table,b),"read",field(table,"base_row")+side,
                     32+side*16+b,32,1,heads,heads/2,32,2,1,1,0,-1,field(table,"bank"));
             for(int b=0;b<4;++b) {
@@ -165,9 +165,9 @@ mlir::LogicalResult emitWeightedGram(mlir::IRRewriter& r,kernel::VectorAluOp op,
             for(int64_t side=0;side<2;++side) {
                 const int64_t h=pair*2+1-side,queue=side*target.throughput().mxms_per_hemisphere;
                 readKey(side,h,kb,load,true);
-                attention_detail::MxmDomain3D domain;
+                attention_detail::MxmDomain domain;
                 domain.repeat_count=32;domain.repeat_weight_column_stride=1;
-                attention_detail::emitMxm3D(r,loc,load,queue,"iw",buffer,0,0,0,0,1,
+                attention_detail::emitMxmDomain(r,loc,load,queue,"iw",buffer,0,0,0,0,1,
                     "stream",true,"vector",0,"bf16","direct16","",domain,16);
                 readKey(side,h,kb,compute,false);
                 attention_detail::emitMxm(r,loc,compute,queue,"compute",buffer,0,4,side*16,

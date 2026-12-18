@@ -124,3 +124,38 @@ def test_linear_kernel_and_reference_round_trip(tmp_path):
     for op in ("transpose", "matmul", "bias_add", "swish"):
         assert f"ftlpu.kernel.{op}" in source
     torch.testing.assert_close(load_saved_program(tmp_path)(x), model(x))
+
+
+def test_batched_gated_projection_and_archive_only(tmp_path):
+    torch = pytest.importorskip("torch")
+    from ftlpu_frontend.bundle import capture_signature
+    from ftlpu_frontend.torch_export import save_program, load_saved_program
+
+    class Gate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = torch.nn.Linear(8, 16)
+            self.up = torch.nn.Linear(8, 16, bias=False)
+
+        def forward(self, x):
+            return torch.nn.functional.silu(self.gate(x)) * self.up(x)
+
+    x = torch.randn(2, 3, 8)
+    for name, model in [("gate", Gate()), ("unsupported", torch.nn.Sequential(Gate(), torch.nn.Tanh()))]:
+        root = tmp_path / name
+        root.mkdir()
+        model.eval()
+        ep = torch.export.export(model, (x,), strict=False)
+        save_program(ep, root, capture_signature(ep, model))
+        torch.testing.assert_close(load_saved_program(root)(x), model(x))
+        functions = root / "functions"
+        source = functions / "forward.mlir"
+        meta = json.loads((functions / "forward.meta").read_text())
+        assert meta["kernel"] == source.exists() == (name == "gate")
+        if source.exists():
+            ir = source.read_text()
+            assert ir.count("ftlpu.kernel.matmul") == 2
+            assert ir.count("ftlpu.kernel.bias_add") == 1
+            assert ir.count("ftlpu.kernel.reshape") == 4
+            assert 'kind = "multiply"' in ir and "tensor<2x3x16xf32>" in ir
+            assert (root / "data" / "gate.weight").is_file()

@@ -8,11 +8,11 @@ Qwen3 的 Q 投影宽度是 `16 × 128 = 2048`，K/V 投影宽度是 1024，O �
 因此使用 `2048 × 1024` 权重。Q/K 在 RoPE 前分别执行逐 head RMSNorm，参数来自
 `self_attn.q_norm.weight` 和 `self_attn.k_norm.weight`。Attention 投影不含 bias。
 
-## 生成固定 StableHLO
+## 生成固定 Kernel IR
 
 ```powershell
 python compiler/tools/generate_qwen3_0_6b_decoder_layer.py `
-  --output compiler/examples/qwen3_0_6b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+  --output compiler/examples/qwen3_0_6b_decoder_layer/decoder_layer_seq32.kernel.mlir
 ```
 
 生成器保留真实层尺寸，同时使用适合编译回归的固定参数占位符。真实 checkpoint
@@ -21,7 +21,7 @@ python compiler/tools/generate_qwen3_0_6b_decoder_layer.py `
 
 ## 编译和 C2C CModel 数值验证
 
-配置 Visual Studio 构建目录后，可用一个目标完成 StableHLO、Stream、压缩
+配置 Visual Studio 构建目录后，可用一个目标完成 Kernel IR、Stream、
 Schedule、二进制和 `ModelSession(C2cDmaSystem)` 数值闭环：
 
 ```powershell

@@ -286,7 +286,7 @@ def main() -> None:
             or integer_attr(query_source_domains[0], "outer_group_size") != 2)):
         raise AssertionError(
             "serial Q source reads should cover both product phases with "
-            f"one READ_3D per physical MEM queue: {query_source_domains}")
+            f"one MEM read per physical MEM queue: {query_source_domains}")
     merged_source_domains = [
         line for line in q_lines
         if "ftlpu.schedule.mem_transfer" in line
@@ -306,7 +306,7 @@ def main() -> None:
     if has_alternate_staging and (len(source_queues) != 32
             or any(count != 1 for count in source_queues.values())):
         raise AssertionError(
-            "serial Q should use one source READ_3D on each of 32 MEM queues: "
+            "serial Q should use one source MEM read on each of 32 MEM queues: "
             f"{source_queues}")
     for source in merged_source_domains:
         queue = (integer_attr(source, "hemisphere"),
@@ -322,7 +322,7 @@ def main() -> None:
         ]
         if interfering:
             raise AssertionError(
-                f"MEM queue {queue} switches instructions during Q source READ_3D: "
+                f"MEM queue {queue} switches instructions during Q source MEM read: "
                 f"{interfering[:2]}")
     q_mem_queues: dict[tuple[int, int, int], list[tuple[int, int, str]]] = {}
     for line in q_lines:
@@ -369,7 +369,7 @@ def main() -> None:
                    or integer_attr(line, "group_count") != 12
                    for line in east_query_writes))):
         raise AssertionError(
-            "serial Q low-half results need one WRITE_3D per E bank0 queue: "
+            "serial Q low-half results need one MEM write per E bank0 queue: "
             f"{query_write_queues}")
     all_query_iw_writes = [
         line for line in q_lines
@@ -389,7 +389,7 @@ def main() -> None:
     if has_alternate_staging and (len(query_iw_queues) != 64 or any(
             count != 1 for count in query_iw_queues.values())):
         raise AssertionError(
-            "serial Q output needs one WRITE_3D per physical Query-IW queue: "
+            "serial Q output needs one MEM write per physical Query-IW queue: "
             f"{query_iw_queues}")
 
     key_product_lines = unfused_rope_products(k_lines, "K")
@@ -433,7 +433,7 @@ def main() -> None:
                    for line in key_source_domains))):
         raise AssertionError(
             "serial K source reads should cover both phases and pairs with "
-            f"one READ_3D per head: {len(key_source_domains)}")
+            f"one MEM read per head: {len(key_source_domains)}")
     key_copied_staging = [line for line in k_lines
                           if "ftlpu.schedule.mem_transfer" in line
                           and 'opcode = "write"' in line
@@ -477,7 +477,7 @@ def main() -> None:
             if len(queues) != expected_queues or any(count != 1
                                                       for count in queues.values()):
                 raise AssertionError(
-                    f"serial {projection} {label} needs one READ_3D per "
+                    f"serial {projection} {label} needs one MEM read per "
                     f"physical queue: {queues}"
                 )
             if any(integer_attr(line, "group_count") != outer_count
@@ -489,7 +489,7 @@ def main() -> None:
 
     # The serial Q/V/K projection owns one MXM descriptor of each kind per
     # hemisphere. Raw staging writes likewise cover the whole projection in
-    # one WRITE_3D per active physical MEM queue.
+    # one MEM write per active physical MEM queue.
     serial_lines = schedules["off"].read_text(encoding="utf-8").splitlines()
     def first_projection_weight(binding: int) -> int:
         return next(index for index, line in enumerate(serial_lines)
@@ -538,7 +538,7 @@ def main() -> None:
                           integer_attr(line, "bank")) for line in writes)
         if not queues or any(count != 1 for count in queues.values()):
             raise AssertionError(
-                f"serial {name} raw result needs one WRITE_3D per "
+                f"serial {name} raw result needs one MEM write per "
                 f"physical queue: {queues}")
 
     overlapped = inspect_q(schedules["on"])

@@ -76,7 +76,7 @@ Top‑K 权重归一化沿行对 `[K,32]` 求和，每个 lane 保留一个 toke
 
 在 LPU32 的下三角求解路径中，Kernel → Plan 为系数双缓冲、反馈向量和分块乘积分别记录布局、字平面数和向量字数。若上游生成完整的双半球四平面 FP32 矩阵，求解器通过 `read_mirrored_solve_matrix` 原址读取；逆矩阵的按头分区与后续矩阵乘端口一致时使用 `read_serial_identity`。Plan → Tensor 校验并绑定这些端口及工作区。可用 `unit_lower_solve_runtime_test.py --produced-rhs` 对照分阶段和一次性编译的原始指令，并以 FP64 解检查设备输出。
 
-对于成对执行的 BF16 batch matmul，K=32 的分块在 Plan 中记录镜像操作数的读取方式，以及下一个分块从哪个半球读取 FP32 部分和。尾块补齐造成重复行时，可直接读取的行序写成相对 READ3D 域，需要整理的行显式记录搬运方式。Plan → Tensor 根据保存的决定绑定 MEM 端口，并校验累加结果的半球归属。
+对于成对执行的 BF16 batch matmul，K=32 的分块在 Plan 中记录镜像操作数的读取方式，以及下一个分块从哪个半球读取 FP32 部分和。尾块补齐造成重复行时，可直接读取的行序写成相对 MEM read 域，需要整理的行显式记录搬运方式。Plan → Tensor 根据保存的决定绑定 MEM 端口，并校验累加结果的半球归属。
 
 窄 FP32 系数矩阵按行广播时，Plan 以生产者、输出端口、源行标识可共享的 wide SXM 广播表。每个消费者记录起始 head、head 步长和每个 head 的重复行数。表保留至生产者的生命周期结束。需要从多个源行取系数的操作数显式记录 gather。
 
@@ -331,7 +331,7 @@ Stream-to-Schedule 已拆分为与 MLIR 无关的计划层和 MLIR 生成层。`
 
 Attention 分为 Projection、RoPE、Softmax、PV 和 OutputProjection 五组 planner/emitter。Planner 在不持有 `IRRewriter` 的情况下生成 projection work、QK/PV work wave 和五阶段 DAG；各阶段 emitter 只读取不可变计划并生成 Schedule IR。RoPE 虽然拥有独立 planner 和 emitter 模块，但仍在每个 Q/K projection 小块完成后立即融合执行，不会被强制串行化。Attention 物理内存布局属于 Analysis；Softmax planner 会预约 VXM/MEM 窗口并返回每个 work wave、每个半球的精确 cycle，Softmax emitter 不再持有资源调度器。
 
-FFN 使用可复用的 WeightLoad、Projection、Swish 和 DownProjection schedule builder。Gate/Up 和 Down 共用同一套 weight dequant 与 MXM load emitter。物理 16 列 SR VXM 的 SwiGLU 不依赖隐含的 `original` / `auxiliary` 保留。Gate 投影沿 West SR 路由写回：上游 Gate 副本 slice 用 `WRITE_TAP_3D` 保存第二份 BF16 Gate，下游 slice 正常写入第一份（Qwen 当前专用 slice 布局为上游 2/3、下游 0/1，具体 slice 由 target 布局给出）。两份 Gate 使用独立 MEM ICU 读出，第二份相对第一份延迟 8 周期，Up 延迟 9 周期，以补偿两个 LUT 和第一个 multiply 的流水延迟。East 链在 C0–C5 执行 negate、exp、add、reciprocal、multiply Gate、multiply Up；West 链按 C15–C10 镜像执行。中间结果始终保留 FP32，末端转 BF16，不再把 sigmoid 写回 MEM 后分阶段重读。Gate 原始输入、Gate 副本和 Up 分别使用 E8/E12/E10（West 为 W16/W20/W18）BF16 stream，避开内部 FP32 SR。该路径仍等待完整 Gate/Up 投影结果就绪，并要求两份 Gate 的驻留布局可容纳整个投影结果；不满足布局约束时编译报错。`FfnProjectionTimeline` 和 `FfnDownProjectionTimeline` 描述每个 reduction block、weight ping-pong buffer、M tile compute cycle，以及预取下一块权重时使用的 activation stream segment。过时的 compound `ftlpu.stream.ffn` 和 `ftlpu.stream.attention` 已删除；公开 Stream IR 只保留 primitive task 和 route op。
+FFN 使用可复用的 WeightLoad、Projection、Swish 和 DownProjection schedule builder。Gate/Up 和 Down 共用同一套 weight dequant 与 MXM load emitter。物理 16 列 SR VXM 的 SwiGLU 不依赖隐含的 `original` / `auxiliary` 保留。Gate 投影沿 West SR 路由写回：上游 Gate 副本 slice 用 `WriteTap` 保存第二份 BF16 Gate，下游 slice 正常写入第一份（Qwen 当前专用 slice 布局为上游 2/3、下游 0/1，具体 slice 由 target 布局给出）。两份 Gate 使用独立 MEM ICU 读出，第二份相对第一份延迟 8 周期，Up 延迟 9 周期，以补偿两个 LUT 和第一个 multiply 的流水延迟。East 链在 C0–C5 执行 negate、exp、add、reciprocal、multiply Gate、multiply Up；West 链按 C15–C10 镜像执行。中间结果始终保留 FP32，末端转 BF16，不再把 sigmoid 写回 MEM 后分阶段重读。Gate 原始输入、Gate 副本和 Up 分别使用 E8/E12/E10（West 为 W16/W20/W18）BF16 stream，避开内部 FP32 SR。该路径仍等待完整 Gate/Up 投影结果就绪，并要求两份 Gate 的驻留布局可容纳整个投影结果；不满足布局约束时编译报错。`FfnProjectionTimeline` 和 `FfnDownProjectionTimeline` 描述每个 reduction block、weight ping-pong buffer、M tile compute cycle，以及预取下一块权重时使用的 activation stream segment。过时的 compound `ftlpu.stream.ffn` 和 `ftlpu.stream.attention` 已删除；公开 Stream IR 只保留 primitive task 和 route op。
 
 ### LPU Target Model
 

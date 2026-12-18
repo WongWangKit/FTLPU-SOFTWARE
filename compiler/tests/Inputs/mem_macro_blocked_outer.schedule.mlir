@@ -1,5 +1,5 @@
 module {
-  func.func @mem_3d_blocked_outer() {
+  func.func @mem_macro_blocked_outer() {
     ftlpu.schedule.mem_transfer {
       address = 100 : i64,
       address_stride = 1 : i64,

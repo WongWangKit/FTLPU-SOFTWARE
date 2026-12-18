@@ -1,14 +1,17 @@
 # FTLPU 软件栈开发规范
 
-版本：0.3 工作草案。基线：2026-09-18 的 FTLPU-SOFTWARE 与 FTLPU-CMODEL 工作区；可执行文件格式 v32，模型包格式 v6。本文面向刚接手编译器、runtime 或 CModel 联调的开发者；读完后应能独立构建、编译并运行一层 Qwen2.5 prefill，查明当前算子的支持范围与物理映射，定位一条 ICU 指令和一次 C2C 搬运，并知道改动应落在哪一层。
-
-本文使用“必须”描述跨层契约，使用“当前”描述已实现行为，使用“待实现”描述尚未完成的硬件或算子能力。代码和 target JSON 是发生版本差异时的最终校验依据；不要用旧实验的 binary 大小、cycle 或 slice 常量替代当前目标配置。
+本文保留 2026-09-18 工作草案中的模型与性能记录，旧版本号、时延和支持范围仅供追溯。
+现行入口见[前端指南](../tools/README.frontend.md)和[仓库约定](../AGENTS.md)。
+StableHLO 和硬件 3D Loop 已废弃。Triton Kernel 经 TTIR 导入候选，MEM/SXM 使用 Macro，MXM/VXM 使用 NMX2/NVX1。
+执行时以配套的 CModel、目标 JSON 和实际生成的程序为准。
 
 ## 1 先看结论和范围
 
-FTLPU 软件栈把 StableHLO 模型计算图变成按物理 ICU 分队列的 `.ftlpu` 指令程序；`.ftlpum` 在它外面封装模型权重、调用顺序和持久状态。编译器决定数据放在哪里、沿哪条 stream 走、何时由哪条 FU 队列发射；runtime 检查 ABI、装载程序、经 DDR/C2C 搬运数据并处理 page-ready；CModel 按 cycle 解码 ICU 指令并执行 FU。硬件 ICU 不读取编译器的全局绝对 cycle。
+FTLPU 软件栈把 Kernel IR 模型计算图变成按物理 ICU 分队列的 `.ftlpu` 指令程序；`.ftlpum` 在它外面封装模型权重、调用顺序和持久状态。编译器决定数据放在哪里、沿哪条 stream 走、何时由哪条 FU 队列发射；runtime 检查 ABI、装载程序、经 DDR/C2C 搬运数据并处理 page-ready；CModel 按 cycle 解码 ICU 指令并执行 FU。硬件 ICU 不读取编译器的全局绝对 cycle。
 
-目前最完整的编译执行闭环是 Qwen2.5-1.5B、序列长度 32 的单层 prefill。单 token decode 已有数学 reference 与 KV state ABI，但编译后的 executable 尚未完成完整 KV cache read、append 和历史前缀 attention。Embedding lookup 和 LM head 在模型包中仍是显式 host operation；它们不是 ICU 指令。当前可执行参考是 CModel，RTL/芯片的下载寄存器和硬件事件协议仍待冻结。
+Qwen 的设备回归分别检查 Attention、decoder 层、带 KV Cache 的 Prefill 和连续 Decode。
+`triton_qwen_cache_device_test` 和 `triton_qwen_decode_chain_test` 检查输出及持久 KV 状态。
+这些用例只覆盖各自的形状和输入，不能据此判定全模型部署完成。
 
 | 名称 | 本文含义 | 常见误解 |
 | --- | --- | --- |
@@ -21,12 +24,12 @@ FTLPU 软件栈把 StableHLO 模型计算图变成按物理 ICU 分队列的 `.f
 
 ## 2 十分钟上手路径
 
-两个仓库应放在同一父目录：`FTLPU-SOFTWARE` 与 `FTLPU-CMODEL`。在 Windows 上使用 Visual Studio 2026 Developer PowerShell，或 MSVC 19.36 及以上工具集；需要 CMake 3.20 及以上、Ninja、Python 3、Git 和充足磁盘空间。编译器直接依赖仓库固定的 LLVM/MLIR 与 StableHLO 子模块；IREE 是参考工程，不是构建必需依赖。
+两个仓库应放在同一父目录：`FTLPU-SOFTWARE` 与 `FTLPU-CMODEL`。在 Windows 上使用 Visual Studio 2026 Developer PowerShell，或 MSVC 19.36 及以上工具集；需要 CMake 3.20 及以上、Ninja、Python 3、Git 和充足磁盘空间。编译器直接依赖仓库固定的 LLVM/MLIR 子模块；IREE 是参考工程，不是构建必需依赖。
 
 首次配置先初始化依赖，再构建 MLIR。下面命令在 `FTLPU-SOFTWARE` 根目录执行；如果已有兼容的 MLIR build，可跳过第一段并把 `FTLPU_MLIR_DIR` 指向其 `lib/cmake/mlir`。
 
 ```powershell
-git submodule update --init --recursive third_party/llvm-project third_party/stablehlo
+git submodule update --init --recursive third_party/llvm-project
 cmake -S third_party/llvm-project/llvm -B build-mlir-dev -G Ninja `
   -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=mlir `
   -DLLVM_TARGETS_TO_BUILD=Native -DLLVM_ENABLE_RTTI=ON `
@@ -39,36 +42,27 @@ cmake -S . -B build-dev -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DFTLPU_HARDWARE_CONFIG="../FTLPU-CMODEL/config/ftlpu-lpu32.json"
 cmake --build build-dev --target ftlpu_opt ftlpu_compile `
   ftlpu_binary_inspect ftlpu_icu_program_export `
-  compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test -j 8
+  compiled_stage_file_runner -j 8
 ```
 
-`FTLPU-SOFTWARE` 的 CMake 会编译所需的 CModel 静态代码并生成与 target 匹配的编译期硬件常量；单独构建 CModel 不是软件栈构建的前置步骤。改变共享 target JSON 后，必须重新配置并构建两个工程，不得复用旧 ABI 的 executable。先运行轻量回归，再编译完整单层：
+软件栈构建会编译所需的 CModel 库，并从目标配置生成编译期常量。
+修改硬件 JSON 后需重新配置并构建使用方，确保 ABI 一致。可在同一构建目录运行以下回归。
 
 ```powershell
+cmake --build build-dev --target compiled_stage_file_runner native_compute_image_test program_load_runtime_test
 ctest --test-dir build-dev --output-on-failure `
-  -R "ffn_up_3d_lowering_test|stream_fabric_scheduler_test|schedule_trace_weight_page_test"
-python compiler/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py `
-  --opt build-dev/compiler/ftlpu_opt.exe `
-  --compile build-dev/compiler/ftlpu-compile.exe `
-  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
-  --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
-  --weight-bank 1 --kv-cache-capacity 256 `
-  --output-dir build-dev/qwen2_5_seq32
-build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
-  build-dev/qwen2_5_seq32/decoder_layer.ftlpu
+  -R "triton_native_device_test|native_ffn_device_test|macro_domain_lowering_test|native_compute_image_test|program_load_runtime_test"
 ```
-
-该 Python pipeline 固定使用 `--mxm-execution vector`、`--ffn-schedule fused` 和 `--projection-rope-overlap on`，会输出 StableHLO、Stream、Schedule、Command 与最终 `.ftlpu`。最后一个命令执行 CModel 的完整单层数值检查；模型尺寸为 hidden 1536、FFN hidden 8960、12 个 query head、2 个 KV head、head dimension 128。权重使用测试 fixture；真实 checkpoint 导入是另一条部署流程，不能把此回归解释为完整 28 层模型已经运行。
 
 ## 3 仓库与代码入口
 
 | 需求 | 首先查看的代码 | 主要职责 |
 | --- | --- | --- |
-| 新增 StableHLO primitive | `compiler/src/Dialect/Kernel/Transforms/StableHloToKernel.cpp`、`compiler/src/Dialect/Kernel/Analysis` | 算子语义、pattern、SSA 图识别 |
+| 新增 Kernel 语义 | `compiler/tools/kernel_ir.py`、`compiler/src/Dialect/Kernel` | 算子语义、候选识别、SSA 验证 |
 | 分配 SRAM 或改 layout | `compiler/src/Dialect/Tensor/Transforms`、`compiler/src/Dialect/Tensor/Analysis/PhysicalMemoryAllocator.cpp` | binding、scratch、lifetime、page placement |
 | 调整片上 route | `compiler/src/Dialect/Stream/Transforms`、`compiler/src/Target/LPUTargetModel.cpp` | endpoint、stream ID、传播延迟、布局策略 |
 | 消除流水气泡或加闭式域 | `compiler/src/Dialect/Schedule/Transforms`、`compiler/src/Dialect/Schedule/Transforms/VerifySchedule.cpp` | 算子 schedule emitter、资源预留、同队列合法性 |
-| 改 ICU 指令生成 | `compiler/src/Dialect/Command/Transforms/ScheduleToCommand.cpp`、`Fu3DCommandMaterializer.cpp`、`compiler/src/Target/CommandBinary.cpp` | direct lowering、packet 构造、序列化 |
+| 改 ICU 指令生成 | `compiler/src/Dialect/Command/Transforms/ScheduleToCommand.cpp`、`MacroCommandMaterializer.cpp`、`compiler/src/Target/CommandBinary.cpp` | direct lowering、packet 构造、序列化 |
 | 改 packet 或 CModel ICU | `FTLPU-CMODEL/include/ftlpu/icu`、`FTLPU-CMODEL/include/ftlpu/core` | codec、每类 ICU decoder、FU 逐周期发射 |
 | 改 `.ftlpu` ABI | `runtime/include/ftlpu/software/runtime/binary.hpp`、`runtime/src/runtime/binary.cpp` | 版本、binding、queue、relocation 的读写 |
 | 改模型装载与执行 | `runtime/src/runtime/model_package.cpp`、`model_session.cpp`、`session_memory_planner.cpp` | `.ftlpum`、跨 invocation 生命周期、状态 |
@@ -79,11 +73,11 @@ build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
 
 ## 4 从模型到执行的交付物
 
-标准路径是 `StableHLO → Kernel IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu → ModelSession/CModel`。每一层必须只决定自己负责的事实；不能在 runtime 重新发明 schedule，也不能在硬件中出现“projection program”这样的模型专用 opcode。
+标准路径是 `Kernel IR → Plan IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu → ModelSession/CModel`。每一层必须只决定自己负责的事实；不能在 runtime 重新发明 schedule，也不能在硬件中出现“projection program”这样的模型专用 opcode。
 
 | 边界 | 必须包含的信息 | 负责检查的错误 |
 | --- | --- | --- |
-| StableHLO | 静态 shape、元素类型、broadcast、dot 和算子语义 | 不支持的动态 shape 或类型 |
+| TTIR | Triton Kernel 的候选语义与分块 | 不匹配时回退到公共 Kernel lowering |
 | Kernel IR | matmul、batch matmul、RMSNorm、RoPE、softmax、Swish、elementwise 等 primitive SSA 图 | 缺失生产者、非法 head/维度关系 |
 | Tensor IR | 物理 rank-6 地址 `[device, hemisphere, slice, bank, word, byte]`、binding 和 scratch | 容量不足、活跃值覆盖、layout 不匹配 |
 | Stream IR | MEM/FU endpoint、方向、stream 范围、route、固定 transport latency | 路由越界、来源/目的不匹配 |
@@ -92,7 +86,7 @@ build-dev/runtime/compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test.exe `
 | `.ftlpu` | target ABI、typed binding、队列、page/sync metadata、iMEM word | 版本/ABI/队列/packet 非法 |
 | `.ftlpum` | 常量、页镜像、executable 模板、命名值、持久 state、invocation | 引用悬空、shape/type 不兼容 |
 
-`ftlpu-opt` 可在任意中间 IR 停下：`ftlpu-stablehlo-to-kernel`、`-tensor`、`-stream`、`-schedule`、`-commands`；已有 Stream IR 可用 `ftlpu-stream-to-schedule`，已有 Schedule IR 可用 `ftlpu-schedule-to-commands`。标准 schedule pipeline 设置 `ftlpu.command_lowering = "direct"`、`ftlpu.icu_compression = "none"`、`ftlpu.mem_slice_program = false`。显式选择的旧压缩 pipeline 仅用于兼容和对比；产品路径不先生成逐 cycle FU 列表再反向压缩。
+`ftlpu-opt` 支持 `ftlpu-verify-kernel`、`ftlpu-kernel-to-stream`、`ftlpu-kernel-to-schedule`、`ftlpu-stream-to-schedule` 和 `ftlpu-schedule-to-commands`。原生投影和 FFN 可在 Tensor 分配后直接生成 NMX2/NVX1。
 
 ## 5 共享 target 与默认物理模型
 
@@ -131,42 +125,28 @@ Stream route 声明生产端、消费端、方向、stream 范围、物理边界
 
 ## 8 ICU 的本地执行模型
 
-每个物理 ICU 有自己的 iMEM、FIFO、PC、等待计数器和至多一个 active decoded context。整包 word 到齐且 header 合法后才激活；当前指令的最后一次 FU 发射结束前，不激活下一条。不同 ICU 可并行，同一个 MEM bank 的 `READ_3D`、`WRITE_3D`、`WRITE_TAP_3D`、`WRITE_READ_2D` 与 `MEM_WRITE_SYNC` 必须按同一个 PC 顺序执行。硬件不需要知道某条指令的“全局第几 cycle”。
+硬件 3D Loop 已删除。编译期的 repeat、wave、group 描述逻辑分块。编译器检查地址范围、队列时序和容量，在可表示的边界切分为 raw Macro 或原生计算镜像。同一 ICU 队列遵循硬件发射顺序。
 
-MEM/MXM 的公共三维循环以 counter 0 为最内层：`issue_offset = wait_cycle + i0×S0 + i1×S1 + i2×S2`，`0≤id<count[d]`。`wait_cycle` 是包激活后的相对等待；各维 stride 同时描述循环内部及循环边界的间隔。公共编码中 wait 为 24 bit，每维 `count−1` 为 16 bit、cycle stride 为 24 bit；count 范围 1..65536，最后一次 offset 必须可编码。下一包启动前的长空档优先折入下一包 wait；超过字段宽度才插独立 NOP。Schedule/Command 中的绝对 cycle 只用来计算这些本地等待。
+| 单元 | 执行格式 | 检查项 |
+| --- | --- | --- |
+| MEM / SXM | raw Macro | 物理位宽、iMEM 深度、活动上下文、地址和时间域 |
+| MXM | NMX2 | 单元号、原生程序、权重和累加器分块 |
+| VXM | NVX1 | 配置与有效运算链 |
+| C2C | DMA、RX、TX 与同步写 | 依赖、端点格式和完成事件 |
 
-| 物理队列 | 当前主要 ICU 包 | 每条包的本地 iMEM 占用 | 循环层次 |
-| --- | --- | --- | --- |
-| MEM bank | `READ_3D`、`WRITE_3D`、`WRITE_TAP_3D`、`WRITE_READ_2D` | 3 × 96 bit | 3D 仿射或写读双 2D |
-| MEM bank | `MEM_WRITE_SYNC` | 2 × 96 bit | tagged C2C vector burst |
-| MXM load | `LOAD_3D` | 2 × 128 bit | 3D；归纳 weight column/buffer |
-| MXM dequant | `DEQUANT_3D` | 2 × 128 bit | 3D；scale 固定 |
-| MXM compute | `COMPUTE_3D`、`ACCUMULATOR_READ_3D` | 2 × 128 bit | 3D；归纳 accumulator，支持 terminal mode |
-| VXM | `RUN_2D` 与 compact config | 3 × 96 bit | 外层 2D；config 自带连续 repeat |
-| SXM | `RUN_2D` 与 tile-local config | 6 × 96 bit | 外层 2D；tile/lane map 留在 payload |
-| C2C | DMA、RX、TX burst 与事件控制 | 按端点格式；RX 1 × 96 bit、DMA 2 × 96 bit | vector count 与完成事件 |
+## 9 MEM 地址与分段
 
-不能把所有 FU 强行套同一个 4D decoder。MEM/MXM 的三个硬件 counter 对应连续项、tile 和外层 group；VXM 的连续元素已在 compact config 内；SXM 的 lane map 是本地 payload；C2C 用 burst 和事件。出现第四个逻辑轴时，lowering 先尝试在字段范围内折叠，或只在 bank/page/FU 模板等真实边界切域。切域必须保持队列顺序和原 FU 时序。
-
-## 9 MEM 读写包与 WRITE_READ_2D
-
-普通 MEM 三维包包含固定 stream selector、bank-local base row、三个有符号地址 stride；blocked outer 模式再用 `outer_group_size` 与组间 stride 描述交替权重 buffer。地址为 `base + i0×a0 + i1×a1 + (i2 mod G)×a2 + floor(i2/G)×ag`；`G=1` 时就是普通三维仿射域。base row 为 13 bit，stream selector 6 bit，地址 stride 为有符号 20 bit。编译器必须验证所有迭代地址都在目标 bank 内。
-
-`WRITE_READ_2D` 为同一 bank 的每个 `(i0,i1)` 坐标各发射一次 write 和一次 read，两者共享地址域但有独立时间域：`write = start_wait+i0×Sw0+i1×Sw1`；`read = start_wait+read_start_offset+i0×Sr0+i1×Sr1`；`addr = base+i0×a0+i1×a1`。write stream 固定，read stream 可按外层坐标改变。两维 count 为 16 bit，四个 cycle stride 与 read offset 为 24 bit，base row 13 bit，两个地址 stride 为有符号 20 bit，stream 字段各 6 bit。它仍是一条 3×96-bit ICU 指令；每 cycle 至多发一条 MEM FU 指令。
-
-这个包只适用于写读迭代次数相同、地址公式相同且每个坐标恰好一次写一次读的区域。编译器必须证明时间不冲突、先写后读、读前未被覆盖、stream 数据按时到达；硬件不会通过 FIFO 空满自动重排。Q projection 的 MXM 结果写入与随后跨半球镜像读取是当前实例；不同写源、独立读写地址或多次读同一坐标应使用其他闭式包或分段域。
+编译器将 blocked outer 地址域展开为有序的仿射 Macro 模板。缺少配套 stride、地址越界或跨越排空边界时必须拒绝。分段装载须检查每段的实际物理容量。C2C 仅在前一段排空后装入下一份完整镜像，不能假设加载器支持运行中续装。
 
 `MEM_WRITE_SYNC` 与普通 MEM 指令共用 bank ICU。它携带 vector count、16-bit sync tag、SR 传播延迟、起始 row/有符号 row stride 和 24-bit 预留窗口。指令到队首后等待匹配 token 与 SR 数据；提前写完仍占有预留窗口，迟到则等最后一次 SRAM commit。后续普通 read/write 不能越过；因此 runtime 不能通过“DDR 已完成”提前推进静态计算排程。
 
 ## 10 MXM VXM SXM 与算子 direct lowering
 
-MXM 的 load、dequant、compute 分别有自己的 ICU 队列。Load 包指定 weight buffer、可归纳的 weight column、输入 stream 和数据格式；Dequant 包指定 BF16 scale；Compute 包指定 activation/result stream、accumulator base/stride、row stride、格式与 destination/clear/output mode。terminal mode 可在某个 loop 维度的最后一点切换输出/清零行为，让 reduction 末步仍在同一个闭式域内。`ACCUMULATOR_READ_3D` 从 compute ICU 独立读 accumulator，不能被误算成 MEM read。
-
-VXM `RUN_2D` 的每个外层坐标 launch 一次 96-bit compact config，config 的 `repeat_count` 再驱动连续元素；SXM `RUN_2D` 每次 launch 一个含 transpose/permute、stream 列表和 lane map 的 tile-local config。VXM 的物理列数 `N = ftlpu.target.vxm_alus` 来自共享硬件 JSON（默认 16）；当前完整软件 target 要求 `N >= 16` 且为 8 的倍数，因此东西两个方向各有 `N/2` 列，每个方向至少容纳一条完整 8 列算子链，并可按 4 列能力组扩展。`C0..C(N-1)` 都是独立可调度资源，每列分别拥有 ICU queue、decoder、current/next config 和 repeat 状态。VALU 列之间只放普通 SR：east 数据按列号递增、west 数据按列号递减传播；某列只消费指令显式列出的 lhs/rhs SR，其他 SR 数据沿普通 link 继续流动，结果按 dst SR 写入下一列。`chain_depth`、`previous`、`original`、`auxiliary` 和 `feedback` 只能存在于 lowering 前，编译器必须在 Command/ICU ISA 前把它们解析为明确 SR 号。算子 emitter 必须从 shape、placement 与闭式 timeline 直接生成这些包，不得先为每个 token/reduction 建 FU event 再扫描压缩。`ftlpu-compile` 的 direct 路径遇到旧 `CommandSequence` 会报错，防止静默退回兼容模式。
+MXM 的参数、载入和计算由 NMX2 原生程序描述。VXM 使用 NVX1。SXM transpose 遵循目标 FIFO 和完整 tile 语义。实际队列、时延和容量由编译时绑定的 CModel 配置决定。
 
 Attention 的 primitive 图包含 Q/K/V projection、Q/K RoPE、QK batch matmul、causal softmax、probability/value transpose、PV、output projection、residual 和 RMSNorm。FFN 包含 gate/up projection、Swish、multiply、down projection 与 residual。Tensor 层负责各 task 的 placement，Stream 层把真实数据路径挂在对应 task，Schedule emitter 负责 projection、RoPE、softmax、PV、FFN 等阶段的闭式域。硬件看到的始终是 MEM/MXM/VXM/SXM/C2C 本地指令。
 
-Qwen2.5 seq32 的 projection/RoPE 默认开关为 `off`：先完成 projection，再集中做 RoPE；测试 pipeline 显式使用 `on`，按输出组交叠。`on` 模式把冲突的 activation read 从 primary slice 8/9 导向 pong slice 0/1，让 MXM 48 次 reduction 维保持连续；只在真正 bank/stream/FU 模板边界切域。`WRITE_READ_2D` 在 Q 输出镜像路径中把写读合成同一 context。FFN Up 的 direct-lowering 单元测试曾以 `M=32,K=1536,N=8960` 生成 100 条 MEM 包和每类 MXM 各 2 条包；这个数是特定 placement/target 的回归观察，不是 ISA 规定。
+历史分块数据不能作为当前物理指令包数量的依据。使用实际生成的 ICU program 和 runtime pipeline 复核。
 
 ### 10.1 当前算子支持矩阵
 
@@ -189,15 +169,15 @@ Qwen2.5 seq32 的 projection/RoPE 默认开关为 `off`：先完成 projection�
 | Gate/Up/Down FFN | Gate/Up 投影、Swish、乘法、Down 投影 | MXM + VXM + MEM，必要时 SXM；组合图闭环 |
 | INT8 SwiGLU primitive | 静态 rank-2 INT8 输入、权重、输出及 scale | MXM + 量化 VXM；专用兼容路径 |
 
-StableHLO 前端会识别标准 Attention/FFN/RMSNorm 子图、rank-2 dot_general 与同形 rank-2 add/multiply。Softmax、RoPE、GQA 等由匹配的 Attention 图建立 Kernel primitive，而不是逐条直译任意 StableHLO 序列。Elementwise Multiply 虽可进入 Kernel IR，当前独立 Schedule emitter 仅接受 tile-aligned 16-bit float Add；Multiply 主要由 FFN 专用图执行。Reshape/Transpose 也不是天然零成本：布局未变时可视为 view，生产和消费所需物理布局不同则须安排 SXM/MEM/stream 转换。
+HF 和 ATen 导入共用 Kernel IR 构图逻辑。Triton Kernel 经 TTIR 导入候选。对于尚未支持的图，保留模型归档、权重和参考回放，不能声称已完成设备编译。
 
 ### 10.2 Matmul 与有权重 Projection
 
-Matmul 计算 C[m,n] = Σk A[m,k]×W[k,n]。Tensor 层将 A、W、C 放到可组成 MXM tile 的 slice/layout；Stream 层安排激活和权重从 MEM 到 MXM、结果从 MXM 回 MEM。Schedule 按 K reduction、M tile、N output group 建闭式域：参与的权重 MEM 队列发 READ_3D，MXM load/dequant/compute 队列分别发 LOAD_3D、可选 DEQUANT_3D、COMPUTE_3D，结果由 MEM WRITE_3D 或 WRITE_TAP_3D 接收。MXM accumulator 在 reduction 中保留 FP32 部分和；最后一项用 terminal mode 输出和清零。独立 accumulator 读取使用 ACCUMULATOR_READ_3D，不是 MEM read。
+Matmul 计算 C[m,n] = Σk A[m,k]×W[k,n]。编译器按 M、K、N 组织分块，规划 MEM 读写和 MXM 运算。结果由 MEM 写回，跨 K 分块的部分和由累加器保留。
 
-当前通用 W8A16 linear projection 要求 M、K 对齐 MXM tile，N 对齐两个 tile；默认 tile 为 32，常见条件是 M%32=0、K%32=0、N%64=0。BF16 activation 与 INT8 weight 且 target 能力满足时，auto 策略原子选择 MXM 本地反量化与 Block8 compute：原始 INT8 weight stream 经 DEQUANT_3D 进入 MXM，每个 32 行输出块由四次 8 行 compute 完成。条件不满足则整体回退到 VXM dequant、Direct16 load、Vector compute，不能生成半套 Block8/半套 legacy 的混合。auto、legacy、block8 是编译策略，不会开启 target 缺少的物理能力。
+通用 W8A16 projection 使用 NMX2 的权重、参数与计算程序。适用形状和尾块处理以当前目标和原生 lowering 的检查为准。旧 Block8 性能数据仅供追溯。
 
-一个 projection 在某个 MEM ICU 中能否合成一条 READ_3D，取决于地址、stream、FU 模板和相对时间能否构成合法闭式域。Qwen2.5 的 Q/K/V、O、Gate/Up 在合适队列上可跨 output group 归纳；同一 bank 若中途必须写结果、改 stream 或换模板，就只能在 lowering 时于该真实边界切域。不同 ICU 可流水重叠，同一 MEM bank 不能用两条活动粗指令交错隐藏数据搬运。
+一个 projection 在某个 MEM ICU 中能否合成一条 MEM 读取域，取决于地址、stream、FU 模板和相对时间能否构成合法闭式域。Qwen2.5 的 Q/K/V、O、Gate/Up 在合适队列上可跨 output group 归纳；同一 bank 若中途必须写结果、改 stream 或换模板，就只能在 lowering 时于该真实边界切域。不同 ICU 可流水重叠，同一 MEM bank 不能用两条活动粗指令交错隐藏数据搬运。
 
 ### 10.3 RMSNorm、Elementwise 与 FFN
 

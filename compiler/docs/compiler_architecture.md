@@ -67,7 +67,7 @@ For packed FP32 vector chains, the Plan records relative row mappings and concur
 
 An `existing_lowering` layout or handoff identifies an unfinished decision. A tile without symbolic port geometry fails during planning.
 
-For paired BF16 batch-matmul tiles with K=32, the Plan records the mirrored operand reads and how the next tile consumes the FP32 partial sum on each hemisphere. If the tail repeats rows, the Plan records the relative READ3D domain when representable or an explicit gather when needed. Plan → Tensor binds those choices to MEM ports and checks the accumulator ownership.
+For paired BF16 batch-matmul tiles with K=32, the Plan records the mirrored operand reads and how the next tile consumes the FP32 partial sum on each hemisphere. If the tail repeats rows, the Plan records the relative MEM read domain when representable or an explicit gather when needed. Plan → Tensor binds those choices to MEM ports and checks the accumulator ownership.
 
 For a narrow FP32 coefficient matrix, a wide SXM broadcast table is shared by producer, output port and source row. The Plan records the first head, head stride and row repeat at each consumer and retains the table for the producer live range. Broadcasts spanning multiple source rows carry an explicit gather.
 

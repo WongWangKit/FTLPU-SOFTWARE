@@ -69,7 +69,7 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
     if(sources[operand][side].size()!=count*chains) return function.emitError("packed update partitions must be balanced");
     for(int c=0;c<chains;++c) {
     auto input=llvm::ArrayRef<mlir::DictionaryAttr>(sources[operand][side]).slice(c*count,count);
-    // Each retained producer contributes a closed affine READ3D run. Runs
+    // Each retained producer contributes a closed affine MEM read run. Runs
     // join at the VXM input, without a temporary matrix or inactive ALUs.
     for(int64_t first=0;first<count;) {
       const auto home=input[first].getAs<mlir::DictionaryAttr>("placement");
@@ -86,7 +86,7 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
         const auto route=*target.transport_latency(target::StreamEndpoint::Mem,
             target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
         const auto skew=stream?byte/2:0;
-        direct_domain_detail::emitMem3D(r,op.getLoc(),target,start+first*ii+skew-route,
+        direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start+first*ii+skew-route,
             side*target.memory().slices_per_hemisphere+slice,"read",address-field(home,"base_row")+field(port,"base_row"),
             32+side*16+4*c+(stream?operand*2+byte%2:operand*4+byte),n,ii,stride,1,1,0,1,1,0,-1,field(port,"bank"));
       }
@@ -141,14 +141,14 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
           target::StreamEndpoint::Mem,target::StreamDirection::East,slice);
       const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,
           target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
-      direct_domain_detail::emitMem3D(r,op.getLoc(),target,start+latency+wr+b/2,
+      direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start+latency+wr+b/2,
           physical,"write",field(buf,"base_row"),(1-side)*8+2*c+b%2,count,ii,1,1,1,0,1,1,0,-1,field(buf,"bank"));
       // At each phase every scratch queue feeds exactly one conversion
       // chain. Rotate which row stripe it supplies without a MEM copy.
       const int64_t stripe=height/chains, phaseWords=count/chains;
       for(int phase=0;phase<chains;++phase) {
         const int dst=(c+phase)%chains;
-        direct_domain_detail::emitMem3D(r,op.getLoc(),target,next+start-rd+b/2+phase*phaseWords*resultII,
+        direct_domain_detail::emitMemDomain(r,op.getLoc(),target,next+start-rd+b/2+phase*phaseWords*resultII,
             physical,"read",field(buf,"base_row")+dst*stripe,32+side*16+4*dst+b%2,
             stripe,resultII,1,count/height,stripe*resultII,height,1,1,0,-1,field(buf,"bank"));
       }
@@ -162,7 +162,7 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
     const int64_t at=resultAt+route+(stream?(fp32Result?byte/2:!scratch):-1);
     const int64_t phaseWords=count/chains;
     for(int phase=0;phase<chains;++phase)
-      direct_domain_detail::emitMem3D(r,op.getLoc(),target,at+phase*phaseWords*resultII,
+      direct_domain_detail::emitMemDomain(r,op.getLoc(),target,at+phase*phaseWords*resultII,
           side*target.memory().slices_per_hemisphere+slice,"write",
           field(dest,"base_row")+((c+chains-phase)%chains)*phaseWords,
           (1-side)*8+2*c+(stream?byte%2:6+byte),phaseWords,resultII,1,1,1,0,1,1,0,-1,field(dest,"bank"));

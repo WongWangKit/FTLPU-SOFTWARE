@@ -52,52 +52,21 @@ ICU NOP，并能序列化为 `.ftlpu` 二进制队列格式。
 
 ## 编译器方向
 
-编译器主路径为：
+StableHLO 已废弃。HF 导入和支持的静态 ATen 图共用 Kernel IR 构图逻辑。
+Triton Kernel 经 TTIR 导入候选，未命中时使用同一 Kernel IR 的公共 lowering。
+模型、权重和参考结果的导入与设备编译分开。仅保存了 `.pt2` 的图仍需对应的 Kernel 语义。
 
-```text
-ONNX / PyTorch / TensorFlow
-  -> StableHLO 前端共同 IR
-  -> FTLPU kernel IR
-  -> FTLPU tensor IR
-  -> FTLPU stream IR
-  -> FTLPU schedule IR
-  -> FTLPU command IR
-  -> .ftlpu 二进制
-```
+硬件 3D Loop 已删除，禁止重新引入其 CLI、指令包或编码器。
+编译器保留多维分块、仿射地址分析、权重分页和 Macro 调度。
+MEM/SXM 生成 raw Macro，MXM/VXM 使用 NMX2/NVX1 原生镜像。
 
-StableHLO 是主要的前端/共同模型 IR 边界。IREE 作为参考编译器框架和对比工具，
-用于研究 Flow、Stream、pass pipeline 和后端插件结构。
-
-相关文档见
-[compiler/docs/compiler_architecture.zh-CN.md](compiler/docs/compiler_architecture.zh-CN.md)、
-[runtime/docs/model_package.zh-CN.md](runtime/docs/model_package.zh-CN.md)、
-[compiler/docs/qwen_kv_cache.zh-CN.md](compiler/docs/qwen_kv_cache.zh-CN.md)、
-[compiler/examples/qwen3_0_6b_decoder_layer/README.zh-CN.md](compiler/examples/qwen3_0_6b_decoder_layer/README.zh-CN.md)、
-[compiler/docs/iree_frontend_integration.zh-CN.md](compiler/docs/iree_frontend_integration.zh-CN.md)，
-示例见
-[compiler/examples/iree_frontend/simple_stablehlo.mlir](compiler/examples/iree_frontend/simple_stablehlo.mlir)。
-
-仓库还通过 [third_party/iree](third_party/iree) git submodule 跟踪 IREE，
-开发 FTLPU/LPU 后端时将其作为可检查的上游参考。
-
-示例：
+参阅[前端指南](tools/README.frontend.md)和[编译器架构](compiler/docs/compiler_architecture.zh-CN.md)。
+在仓库根目录验证 Kernel 输入可运行以下命令。
 
 ```powershell
-python compiler/tools/ftlpu-iree-import.py `
-  --input compiler/examples/iree_frontend/simple_stablehlo.mlir `
-  --output build/simple_stablehlo.common.mlir `
-  --input-format stablehlo
-```
-
-当前 ONNX 对比测试先经过 IREE ONNX importer：
-
-```powershell
-python compiler/tools/ftlpu-iree-import.py `
-  --input model.onnx `
-  --output build/model.mlir `
-  --input-format onnx `
-  --mode import-onnx `
-  --onnx-opset-version 17
+build/compiler/ftlpu_opt --pipeline ftlpu-verify-kernel `
+  --input compiler/examples/iree_frontend/simple_kernel.mlir `
+  --output build/simple.kernel.mlir
 ```
 
 ## Pipeline 波形查看器
@@ -112,7 +81,7 @@ A/B cycle 测量游标。使用说明见
 
 ## 构建
 
-MEM/MXM/SXM 统一使用 raw Macro 物理前端，VXM 使用顺序 CONFIG；旧 2D/3D 执行路径已移除。当前规范见 [ICU Macro ISA](compiler/docs/icu_macro_isa.zh-CN.md)，前端参数与历史扫描见
+MEM/SXM 的 Macro 说明见 [ICU Macro ISA](compiler/docs/icu_macro_isa.zh-CN.md)，前端参数与历史扫描见
 [Macro frontend 接入说明](docs/macro_frontend_physical_model.zh-CN.md)。
 
 CMake 默认假设 `FTLPU-CMODEL` 与本仓库位于同一父目录：

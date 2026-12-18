@@ -129,7 +129,7 @@ schedule::MemReadOp FfnEmissionContext::emitSliceRead(
         stride, hemisphere, "schedule_slice", bank);
     mlir::NamedAttrList placementAttrs(placement);
     placementAttrs.set("binding_placement", route.getPlacement());
-    return emitFfnMemRead3D(rewriter, ffn.getLoc(), value,
+    return emitFfnMemReadDomain(rewriter, ffn.getLoc(), value,
         cycle, count, stream, 1,
         slice / target.streams().mem_slices_per_register_group + 1,
         rewriter.getStringAttr(direction), rewriter.getStringAttr(role),

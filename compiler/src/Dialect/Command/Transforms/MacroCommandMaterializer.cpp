@@ -47,18 +47,6 @@ std::int64_t checked_operand_multiply(std::int64_t a, std::size_t b)
     return a * n;
 }
 
-InstructionKind instruction_kind(QueueKind kind)
-{
-    switch (kind) {
-    case QueueKind::Mem: return InstructionKind::Mem;
-    case QueueKind::MxmLoad:
-    case QueueKind::MxmCompute: return InstructionKind::Mxm;
-    case QueueKind::MxmDequant: return InstructionKind::MxmDequant;
-    default:
-        throw std::invalid_argument("Macro coarse lowering requires a MEM/MXM queue");
-    }
-}
-
 std::uint64_t native_bits(const QueueCommand& command)
 {
     return static_cast<std::uint64_t>(command.words[0])
@@ -118,72 +106,6 @@ struct Domain {
     IcuInductionTarget target;
     std::vector<Axis> axes;
 };
-
-struct Box {
-    DomainCoordinate origin {};
-    std::array<std::size_t, 3> counts {1, 1, 1};
-    std::array<std::size_t, 3> steps {1, 1, 1};
-};
-
-std::size_t packet_end(const AffineLoopDomain& loop, std::size_t cursor)
-{
-    auto end = checked_add(cursor, loop.wait_cycle);
-    for (std::size_t axis = 0; axis < 3; ++axis)
-        end = checked_add(end,
-            checked_multiply(loop.counts[axis] - 1, loop.cycle_strides[axis]));
-    return checked_add(end, 1);
-}
-
-std::vector<Box> split_boxes(const AffineLoopDomain& loop, MxmBufferSelection bufferMode,
-    std::size_t terminalDimension = AffineLoopDomain::kDimensions)
-{
-    const auto bufferAxis=bufferMode==MxmBufferSelection::Fixed?3:static_cast<std::size_t>(bufferMode)-1;
-    const auto cut=std::min(bufferAxis,terminalDimension);
-    Box base; base.counts=loop.counts;
-    if(cut>=3) return {base};
-    std::vector<Box> boxes;
-    for(std::size_t axis=cut;axis<3;++axis) base.counts[axis]=1;
-    const auto visit=[&](auto&& self,int axis,Box box)->void {
-        if(axis<static_cast<int>(cut)) { boxes.push_back(box);return; }
-        if(static_cast<std::size_t>(axis)==terminalDimension
-            && terminalDimension<bufferAxis) {
-            // A terminal policy changes only at the last coordinate. Keep
-            // the preceding contiguous coordinates in one affine box when
-            // the selected weight buffer is constant across this axis.
-            // Higher axes remain enumerated: their nonterminal and terminal
-            // boxes must execute in order, never as interleaved ICU macros.
-            const auto count=loop.counts[axis];
-            if(count>1) {
-                auto prefix=box;
-                prefix.counts[axis]=count-1;
-                self(self,axis-1,prefix);
-            }
-            box.origin.index[axis]=count-1;
-            self(self,axis-1,box);
-            return;
-        }
-        for(std::size_t i=0;i<loop.counts[axis];++i) {
-            box.origin.index[axis]=i;self(self,axis-1,box);
-        }
-    };
-    visit(visit,2,base);
-    return boxes;
-}
-
-template <typename Instruction, typename Native>
-Domain box_domain(const Instruction& instruction, const Box& box,
-    std::size_t cursor, const std::array<std::int64_t, 3>& operandStrides,
-    IcuInductionTarget target, Native expand)
-{
-    Domain domain {checked_add(checked_add(cursor,instruction.loop.start_cycle),
-                       ::ftlpu::compiler::detail::affine_issue_offset(instruction.loop, box.origin)),
-        native_command(expand(instruction, box.origin)), target, {}};
-    for (std::size_t axis = 0; axis < 3; ++axis)
-        domain.axes.push_back({box.counts[axis],
-            checked_multiply(instruction.loop.cycle_strides[axis], box.steps[axis]),
-            checked_operand_multiply(operandStrides[axis], box.steps[axis])});
-    return domain;
-}
 
 void flatten_axes(Domain& domain)
 {
@@ -384,9 +306,13 @@ mlir::LogicalResult materializeMemMacroCommand(mlir::OpBuilder& builder,mlir::Lo
         const auto emit=[&](Domain domain){emit_domain(std::move(domain),0,65536,output);};
         const auto group=address.outer_group_size;
         if(group==1 || address.outer_group_stride==checked_operand_multiply(address.outer_inner_stride,group)) {
-            Box box;box.counts=loop.counts;
-            emit(box_domain(instruction,box,0,{address.inner_stride,address.middle_stride,
-                group==1?address.outer_group_stride:address.outer_inner_stride},IcuInductionTarget::MemAddress,::ftlpu::compiler::detail::mem_domain_instruction));
+            const auto first = ::ftlpu::compiler::detail::mem_domain_instruction(instruction, {});
+            const std::array strides{address.inner_stride, address.middle_stride,
+                group == 1 ? address.outer_group_stride : address.outer_inner_stride};
+            Domain domain{loop.start_cycle, native_command(first), IcuInductionTarget::MemAddress, {}};
+            for (std::size_t axis = 0; axis < loop.counts.size(); ++axis)
+                domain.axes.push_back({loop.counts[axis], loop.cycle_strides[axis], strides[axis]});
+            emit(std::move(domain));
         } else {
             // Each complete outer group is contiguous in time. Preserve that
             // ordering rather than creating interleaving parity descriptors.
@@ -400,25 +326,6 @@ mlir::LogicalResult materializeMemMacroCommand(mlir::OpBuilder& builder,mlir::Lo
         }
         emitMacroOps(builder,location,QueueKind::Mem,queue,std::move(output),binding,access);
     });
-}
-
-mlir::LogicalResult materializeMxmLoadMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
-    std::size_t queue,const MxmLoadDomain& instruction,std::string* error)
-{
-    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
-    return mlir::failure();
-}
-mlir::LogicalResult materializeMxmDequantMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
-    std::size_t queue,const MxmDequantDomain& instruction,int64_t binding,std::string* error)
-{
-    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
-    return mlir::failure();
-}
-mlir::LogicalResult materializeMxmComputeMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
-    std::size_t queue,const MxmComputeDomain& instruction,std::string* error)
-{
-    if (error) *error = "distributed MXM macros were retired, lower through native MatMul (NMX2)";
-    return mlir::failure();
 }
 
 mlir::LogicalResult materializeSxmMacroCommand(mlir::OpBuilder& builder,mlir::Location location,
@@ -455,17 +362,4 @@ mlir::LogicalResult materializeMemTransferPair(mlir::OpBuilder& builder,mlir::Lo
     });
 }
 
-mlir::LogicalResult materializeFfnUpMacroCommands(mlir::OpBuilder& builder,mlir::Location location,
-    const schedule::FfnUp3DLoweringResult& lowering,std::string* error)
-{
-    for(const auto& c:lowering.mem_commands) {auto i=c.instruction;i.loop.start_cycle=c.cycle;
-        if(mlir::failed(materializeMemMacroCommand(builder,location,c.queue,i,-1,{},error))) return mlir::failure();}
-    for(const auto& c:lowering.mxm_load_commands) {auto i=c.instruction;i.loop.start_cycle=c.cycle;
-        if(mlir::failed(materializeMxmLoadMacroCommand(builder,location,c.queue,i,error))) return mlir::failure();}
-    for(const auto& c:lowering.mxm_dequant_commands) {auto i=c.instruction;i.loop.start_cycle=c.cycle;
-        if(mlir::failed(materializeMxmDequantMacroCommand(builder,location,c.queue,i,-1,error))) return mlir::failure();}
-    for(const auto& c:lowering.mxm_compute_commands) {auto i=c.instruction;i.loop.start_cycle=c.cycle;
-        if(mlir::failed(materializeMxmComputeMacroCommand(builder,location,c.queue,i,error))) return mlir::failure();}
-    return mlir::success();
-}
 } // namespace ftlpu::compiler::command

@@ -8,8 +8,8 @@ from .tensor_io import numpy_tensor
 
 def kernel_source(exported, capture):
     """Return None for graphs requiring a model-specific importer."""
-    from math import prod
-    from kernel_ir import Graph
+    from kernel_ir import Graph, Value
+    from torch.fx import Node
 
     graph = Graph()
     types = {value: key for key, value in DTYPES.items()}
@@ -18,7 +18,7 @@ def kernel_source(exported, capture):
     for node in exported.graph.nodes:
         if node.op == "placeholder":
             spec = specs[node.name]
-            if spec["dtype"] not in types:
+            if spec["dtype"] not in types or any(i <= 0 for i in spec["shape"]):
                 return None
             values[node] = graph.arg(*spec["shape"], dtype=types[spec["dtype"]])
             continue
@@ -26,38 +26,37 @@ def kernel_source(exported, capture):
             outputs = node.args[0]
             if not isinstance(outputs, (list, tuple)) or len(outputs) != 1 or outputs[0] not in values:
                 return None
-            return graph.module("forward", values[outputs[0]])
+            result = values[outputs[0]]
+            expected, = capture["outputs"]
+            if (result.dtype != types.get(expected["dtype"])
+                    or result.shape != tuple(expected["shape"])):
+                return None
+            return graph.module("forward", result)
         if node.op != "call_function" or node.kwargs:
             return None
-        op = str(node.target)
-        if op not in {"aten.linear.default", "aten.matmul.default", "aten.mm.default",
-                      "aten.silu.default", "aten.mul.Tensor", "aten.add.Tensor"}:
-            return None
-        x = values[node.args[0]]
-        if op == "aten.silu.default":
-            result = graph.emit("swish", [x], x.shape, x.dtype)
-        elif op in ("aten.mul.Tensor", "aten.add.Tensor"):
-            if len(node.args) != 2 or node.args[1] not in values:
+        # Bind ATen operands only. The HF importers share Graph's projection,
+        # reshape, bias and activation semantics. Never emit a partial graph.
+        args = tuple(values[arg] if isinstance(arg, Node) else arg for arg in node.args)
+        match str(node.target), args:
+            case "aten.silu.default", (Value() as x,):
+                result = graph.swish(x)
+            case ("aten.mul.Tensor" | "aten.add.Tensor") as op, (Value() as x, Value() as rhs):
+                if rhs.shape != x.shape or rhs.dtype != x.dtype:
+                    return None
+                result = graph.elem(x, rhs, "multiply" if op == "aten.mul.Tensor" else "add")
+            case ("aten.linear.default" | "aten.mm.default" | "aten.matmul.default") as op, (
+                    Value() as x, Value() as w, *extra):
+                linear = op == "aten.linear.default"
+                if extra and (not linear or len(extra) != 1):
+                    return None
+                bias = extra[0] if extra else None
+                if bias is not None and not isinstance(bias, Value):
+                    return None
+                if len(x.shape) < 2 or len(w.shape) != 2 or x.dtype != w.dtype:
+                    return None
+                result = graph.matmul(x, w, dtype=x.dtype, transpose_rhs=linear, bias=bias)
+            case _:
                 return None
-            rhs = values[node.args[1]]
-            if rhs.shape != x.shape or rhs.dtype != x.dtype:
-                return None
-            result = graph.elem(x, rhs, "multiply" if op == "aten.mul.Tensor" else "add")
-        else:
-            weight = values[node.args[1]]
-            if len(weight.shape) != 2 or len(x.shape) < 2 or x.dtype != weight.dtype:
-                return None
-            if op == "aten.linear.default":
-                weight = graph.emit("transpose", [weight], weight.shape[::-1], weight.dtype,
-                                    "permutation = array<i64: 1, 0>")
-            original = x.shape
-            if len(original) > 2:
-                x = graph.emit("reshape", [x], (prod(original[:-1]), original[-1]), x.dtype)
-            result = graph.matmul(x, weight, dtype=x.dtype)
-            if len(node.args) == 3 and node.args[2] is not None:
-                result = graph.emit("bias_add", [result, values[node.args[2]]], result.shape, x.dtype)
-            if len(original) > 2:
-                result = graph.emit("reshape", [result], (*original[:-1], result.shape[-1]), x.dtype)
         values[node] = result
     return None
 

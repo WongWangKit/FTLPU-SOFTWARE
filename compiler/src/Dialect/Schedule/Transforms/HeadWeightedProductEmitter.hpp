@@ -25,7 +25,7 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
         return outputProduct.emitError("shared-weight product requires matching native head groups and the same D value");
     const auto mem=[&](mlir::DictionaryAttr p,int byte,int side,int64_t at,llvm::StringRef opcode,
                        int64_t addr,int stream,int64_t count,int64_t stride=1,int64_t interval=1,int bank=-1) {
-        direct_domain_detail::emitMem3D(r,loc,target,at,side*target.memory().slices_per_hemisphere+id(p,byte),opcode,
+        direct_domain_detail::emitMemDomain(r,loc,target,at,side*target.memory().slices_per_hemisphere+id(p,byte),opcode,
             field(p,"base_row")+addr,stream,count,interval,stride,1,1,0,1,1,0,-1,bank<0?field(p,"bank"):bank);
     };
     llvm::SmallVector<int64_t> map;for(int i=0;i<32;++i)map.push_back(i);
@@ -40,8 +40,8 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
                 const auto ar=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,target::StreamDirection::East,id(outputLhs,b+2));
                 mem(outputLhs,b+2,side,outputCompute-ar,"read",pair*32,4+b,32);
             }
-            attention_detail::MxmDomain3D cm;cm.repeat_count=32;
-            attention_detail::emitMxm3D(r,loc,outputCompute,side,"compute",buffer,0,4,24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
+            attention_detail::MxmDomain cm;cm.repeat_count=32;
+            attention_detail::emitMxmDomain(r,loc,outputCompute,side,"compute",buffer,0,4,24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
             for(int b=0;b<4;++b) {
                 const auto back=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)
                     +*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::VxmInput,target::StreamDirection::West,0)
@@ -71,8 +71,8 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
                     const auto rd=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(value,b+2));
                     mem(value,b+2,side,captureD-rd,"read",vb*half*32+pair*32,16+b,32);
                 }
-                attention_detail::MxmDomain3D iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
-                attention_detail::emitMxm3D(r,loc,load,side,"iw",lane,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
+                attention_detail::MxmDomain iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
+                attention_detail::emitMxmDomain(r,loc,load,side,"iw",lane,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
             }
         }
         for(int64_t lane=0;lane<batch;++lane) {
@@ -95,8 +95,8 @@ mlir::LogicalResult emitHeadWeightedProduct(mlir::IRRewriter& r,kernel::VectorAl
                     mem(weight,b,side,start-1-id(weight,b)/4,"read",31*heads+h,32+side*16+2+b,kd,0);
                 // K's SXM vector spans the 32 contraction tokens. R's last row
                 // therefore multiplies lane-wise; no scalar broadcast or spill.
-                attention_detail::MxmDomain3D cm;cm.repeat_count=32;cm.wave_count=kd/32;cm.wave_interval=32;
-                attention_detail::emitMxm3D(r,loc,compute,1-side,"compute",lane,0,side*8,24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
+                attention_detail::MxmDomain cm;cm.repeat_count=32;cm.wave_count=kd/32;cm.wave_interval=32;
+                attention_detail::emitMxmDomain(r,loc,compute,1-side,"compute",lane,0,side*8,24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
                 for(int b=0;b<4;++b) {
                     // Passive central return keeps the final West-first head home.
                     const auto back=*target.transport_latency(target::StreamEndpoint::MxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,0)

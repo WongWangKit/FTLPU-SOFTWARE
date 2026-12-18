@@ -1,7 +1,13 @@
 # Kernel IR 和 PyTorch 前端
 
 编译入口是 FTLPU Kernel IR。构建编译器只需要项目指定的 LLVM、MLIR 和 CModel。
-已有的 StableHLO 文件需要重新生成，修改扩展名不能转换算子。旧归档也需要重新导出。
+StableHLO 已废弃，已有输入需要从模型重新生成。禁止恢复旧转换器或 CLI。
+HF 模型和受支持的静态 ATen 图共用 `compiler/tools/kernel_ir.py` 中的投影、变形、偏置与激活构图逻辑。
+`torch.export` 仍保存模型、权重和签名，供参考回放。以 `forward.meta` 的 `kernel` 字段区分是否生成了完整的 Kernel IR。
+
+Triton Kernel 通过 TTIR 生成候选清单，使用 `--triton-kernels` 配合 Kernel IR 输入。
+候选未命中时使用公共 lowering。编译期保留分块和分页，MEM/SXM 使用 raw Macro，
+MXM/VXM 使用 NMX2/NVX1 原生镜像。硬件 3D Loop 已删除。
 
 ## 直接编译
 
@@ -34,3 +40,18 @@ python tools/export_hf_program.py --validate-bundle out/hf
 静态、单输出的 Linear、矩阵乘、SiLU 和同形状加乘子集还可生成
 `functions/forward.mlir`。可用 `--backend-tool build/compiler/ftlpu_opt` 请求额外校验。
 不支持的图在请求后端时会报错。导出归档成功本身无法证明模型可以在设备运行。
+
+
+## 编译链路回归
+
+在已配置的 LPU32 FIFO 构建目录上运行以下命令。设备测试使用仓库内的 TTIR 候选清单和合成输入。
+若要验证实际权重提取和参考回放，请在已安装 PyTorch 和 Transformers 的环境运行最后一条命令。
+
+```powershell
+cmake --build build --target ftlpu_compile ftlpu_opt ftlpu_icu_program_export compiled_stage_file_runner ftlpu_moe_run native_compute_image_test program_load_runtime_test imem_capacity_test weight_page_plan_test
+ctest --test-dir build --output-on-failure -R "^(macro_domain_lowering|mem_macro_blocked_outer|native_compute_image|program_load_runtime|imem_capacity|weight_page_plan)_test$"
+ctest --test-dir build --output-on-failure -R "^(native_projection_device|native_ffn_device|triton_native_device|triton_attention_device|triton_qwen_cache_device|triton_qwen_decode_chain|triton_moe_multi_panel|native_moe_plan|native_moe_tile)_test$"
+python -B -m pytest -q compiler/tests/frontend_entry_test.py compiler/tests/frontend_bundle_test.py compiler/tests/frontend_weights_test.py compiler/tests/frontend_capture_test.py compiler/tests/frontend_decoder_profile_test.py
+```
+
+分段回归在编译器标记的排空边界切分 Macro，依次用 C2C 装载完整镜像。它验证跨段 SRAM 保留、装载顺序和非法切分拒绝。当前加载器不支持运行中追加镜像。

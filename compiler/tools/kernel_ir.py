@@ -46,14 +46,45 @@ class Graph:
         self.body.append(f"    {result.name} = {expr} : ({types}) -> {result.type}")
         return result
 
-    def matmul(self, x, w, scale=1., dtype="bf16"):
+    def reshape(self, x, *shape):
+        if math.prod(shape) != math.prod(x.shape):
+            raise ValueError("reshape changes element count")
+        return self.emit("reshape", [x], shape, x.dtype)
+
+    def transpose(self, x, *axes):
+        if sorted(axes) != list(range(len(x.shape))):
+            raise ValueError("invalid axis permutation")
+        permutation = ", ".join(map(str, axes))
+        return self.emit("transpose", [x], tuple(x.shape[i] for i in axes), x.dtype,
+                         f"permutation = array<i64: {permutation}>")
+
+    def bias_add(self, x, bias):
+        if bias.shape != (x.shape[-1],) or x.dtype != bias.dtype:
+            raise ValueError("incompatible projection bias")
+        return self.emit("bias_add", [x, bias], x.shape, x.dtype)
+
+    def swish(self, x):
+        return self.emit("swish", [x], x.shape, x.dtype)
+
+    def matmul(self, x, w, scale=1., dtype="bf16", *, transpose_rhs=False, bias=None):
+        """Apply a shared weight to the last axis, preserving leading axes."""
+        if len(x.shape) < 2 or len(w.shape) != 2:
+            raise ValueError("expected a matrix weight and rank >= 2 input")
+        if transpose_rhs:
+            w = self.transpose(w, 1, 0)
+        original = x.shape
+        if len(original) > 2:
+            x = self.reshape(x, math.prod(original[:-1]), original[-1])
         m, k = x.shape
         inner, n = w.shape
         if inner != k:
             raise ValueError("incompatible matmul dimensions")
         attrs = (f'k = {k} : i64, m = {m} : i64, n = {n} : i64, '
                  f'rhs_scale = {scalar(scale)}, unit = "MXM"')
-        return self.emit("matmul", [x, w], (m, n), dtype, attrs)
+        y = self.emit("matmul", [x, w], (m, n), dtype, attrs)
+        if bias is not None:
+            y = self.bias_add(y, bias)
+        return self.reshape(y, *original[:-1], n) if len(original) > 2 else y
 
     def elem(self, lhs, rhs, kind, immediate=None):
         if (lhs.shape, lhs.dtype) != (rhs.shape, rhs.dtype):
@@ -69,7 +100,7 @@ class Graph:
                           ((hidden, width), (hidden, width), (width, hidden)))
         g = self.matmul(x, gate, scales["gate"], "f32")
         u = self.matmul(x, up, scales["up"], "f32")
-        s = self.emit("swish", [g], g.shape, g.dtype)
+        s = self.swish(g)
         return self.matmul(self.elem(s, u, "multiply"), down, scales["down"])
 
     def module(self, name, result):
@@ -106,11 +137,8 @@ def decoder(*, name, hidden, intermediate, query_heads, kv_heads, head_dim, rope
                    for role, width in zip(("query", "key", "value"), widths)]
     out = g.arg(widths[0], hidden, dtype="i8")
     if attention_bias:
-        projections = [g.emit("bias_add", [v, g.arg(v.shape[1])], v.shape, v.dtype)
+        projections = [g.bias_add(v, g.arg(v.shape[1]))
                        for v in projections]
-
-    def reshape(v, *shape):
-        return g.emit("reshape", [v], shape, v.dtype)
 
     def rope(v, heads):
         attrs = (f"attention_factor = {scalar(rope_attention_factor)}, head_dim = {head_dim} : i64, "
@@ -129,14 +157,13 @@ def decoder(*, name, hidden, intermediate, query_heads, kv_heads, head_dim, rope
         return g.emit("gqa_broadcast", [v], (sequence, query_heads, head_dim), v.dtype, attrs)
 
     def transpose(v):
-        a, b, c = v.shape
-        return g.emit("transpose", [v], (b, a, c), v.dtype, "permutation = array<i64: 1, 0, 2>")
+        return g.transpose(v, 1, 0, 2)
 
     split = []
     for i, (v, heads) in enumerate(zip(projections, (query_heads, kv_heads, kv_heads))):
         if i < 2 and qk_norm:
-            v = norm(reshape(v, sequence * heads, head_dim))
-        split.append(reshape(v, sequence, heads, head_dim))
+            v = norm(g.reshape(v, sequence * heads, head_dim))
+        split.append(g.reshape(v, sequence, heads, head_dim))
     q, k, v = split
     q, k = rope(q, query_heads), rope(k, kv_heads)
     k, v = expand(k), expand(v)
@@ -146,6 +173,6 @@ def decoder(*, name, hidden, intermediate, query_heads, kv_heads, head_dim, rope
     prob = g.emit("softmax", [score], score.shape, score.dtype,
                   f"axis = -1 : i64, causal = true, scale = {scalar(head_dim ** -.5)}")
     context = g.emit("batch_matmul", [prob, v], q.shape, q.dtype, 'role = "pv", transpose_rhs = false')
-    projected = g.matmul(reshape(transpose(context), sequence, widths[0]), out, scales["output"])
+    projected = g.matmul(g.reshape(transpose(context), sequence, widths[0]), out, scales["output"])
     y = residual(x, projected)
     return g.module(name, residual(y, g.ffn(norm(y), intermediate, scales)))

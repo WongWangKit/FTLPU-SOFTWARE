@@ -51,7 +51,7 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
     const auto mem=[&](mlir::DictionaryAttr p,int byte,int side,int64_t cycle,llvm::StringRef opcode,
                        int64_t address,int stream,int64_t count,int64_t stride=1,
                        int64_t waves=1,int64_t interval=1,int64_t waveStride=0) {
-        direct_domain_detail::emitMem3D(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
+        direct_domain_detail::emitMemDomain(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
             opcode,number(p,"base_row")+address,stream,count,1,stride,waves,interval,waveStride,1,1,0,-1,number(p,"bank"));
     };
     const auto alu=[&](int64_t begin,int col,llvm::StringRef kind,llvm::StringRef lhs,int li,
@@ -181,12 +181,12 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
                 mem(k,byte,side,compute-route(E::Mem,E::MxmActivation,D::East,id(k,byte)),"read",
                     pair*width,4+byte,32,1,blocks,period,32);
             }
-            MxmDomain3D iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
+            MxmDomain iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
             iw.wave_count=blocks;iw.wave_interval=period;iw.weight_buffer_mode="toggle_dim1";
-            emitMxm3D(r,loc,load,side,"iw",buffer,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,queryPort);
+            emitMxmDomain(r,loc,load,side,"iw",buffer,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,queryPort);
             auto cm=iw;cm.repeat_weight_column_stride=0;cm.terminal_dimension=1;
             cm.terminal_accumulator_destination="stream";cm.terminal_accumulator_clear=true;cm.terminal_accumulator_output_format="bf16";
-            emitMxm3D(r,loc,compute,side,"compute",buffer,0,4,24,0,1,"sram",false,"block",0,"bf16","direct16","",cm);
+            emitMxmDomain(r,loc,compute,side,"compute",buffer,0,4,24,0,1,"sram",false,"block",0,"bf16","direct16","",cm);
             for(int byte=0;byte<2;++byte)
                 mem(score,byte,side,compute+(blocks-1)*period+pipeline+route(E::MxmResult,E::Mem,D::West,id(score,byte)),
                     "write_tap",0,56+byte,32);
@@ -289,8 +289,8 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
         const int64_t capture=begin+1+toSxm,load=capture+sxmLatency+toWeight;
         for(int side=0;side<2;++side) {
             emitSxm(r,loc,capture,side,"transpose",{(1-side)*8,(1-side)*8+1},{18,19},identity,"wide_matrix");
-            MxmDomain3D iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
-            emitMxm3D(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
+            MxmDomain iw;iw.repeat_count=32;iw.repeat_weight_column_stride=1;
+            emitMxmDomain(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
         }
         sxmFree=capture+sxmLatency+32;
         loadFree=load+32;
@@ -306,8 +306,8 @@ static mlir::FailureOr<mlir::Value> emitFlashTileCore(
         for(int side=0;side<2;++side) {
             for(int byte=0;byte<2;++byte)
                 mem(v,byte,side,compute-route(E::Mem,E::MxmActivation,D::East,id(v,byte)),"read",pair*width,4+byte,width);
-            MxmDomain3D cm;cm.repeat_count=32;cm.wave_count=blocks;cm.wave_interval=32;
-            emitMxm3D(r,loc,compute,side,"compute",0,0,4,side*16,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
+            MxmDomain cm;cm.repeat_count=32;cm.wave_count=blocks;cm.wave_interval=32;
+            emitMxmDomain(r,loc,compute,side,"compute",0,0,4,side*16,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
         }
         readVxm(inverse,4,arrival,0,4,width,0);
         alu(arrival,0,"multiply","stream_f32",0,"stream_f32",4,0.f,"fp32",-1,width,2);

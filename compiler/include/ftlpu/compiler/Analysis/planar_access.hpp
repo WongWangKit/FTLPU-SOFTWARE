@@ -24,7 +24,7 @@ struct PlanarReadPlan {
   }
 };
 
-// Prove that a logical view fits a single closed-form READ3D domain.
+// Prove that a logical view fits a single closed-form MEM read domain.
 // The input is a layout map in column-major word order, before scheduling.
 // Nonseparable, lane-changing or overly fragmented views remain explicit
 // conversions; no hardware instruction trace is generated or compressed.

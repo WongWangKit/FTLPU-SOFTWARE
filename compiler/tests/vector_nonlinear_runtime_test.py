@@ -82,7 +82,7 @@ def main():
                         'VXM.C3': 'reciprocal_lut', 'VXM.C4': 'bypass'}
                         or len(alu) != 5 or len({row['start'] for row in alu}) != 1):
                     raise AssertionError('sigmoid must execute as one physical ALU chain')
-                for direction in ('Read3D', 'Write3D'):
+                for direction in ('Read', 'Write'):
                     transfers = [row for row in trace
                                  if row['resource'].endswith('.' + direction)]
                     if len(transfers) != 4:

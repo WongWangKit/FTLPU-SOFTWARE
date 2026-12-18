@@ -51,7 +51,7 @@ mlir::LogicalResult emitPointwiseFold(mlir::IRRewriter &r,
     auto st=storageOf(homes[input]);const int64_t address=st.base+(st.access?st.access->address(row,word):word*ty.getDimSize(0)+row);
     for(int side=0;side<2;++side)for(int byte=0;byte<4;++byte) {
       auto slice=st.slice+byte;
-      direct_domain_detail::emitMem3D(r,loc,target,at-1-slice/4,side*target.memory().slices_per_hemisphere+slice,
+      direct_domain_detail::emitMemDomain(r,loc,target,at-1-slice/4,side*target.memory().slices_per_hemisphere+slice,
           "read",address,32+side*16+port+byte,1,1,0,1,1,0,1,1,0,-1,st.bank);
     }
   };
@@ -82,7 +82,7 @@ mlir::LogicalResult emitPointwiseFold(mlir::IRRewriter &r,
     }
     for(int side=0;side<2;++side)for(int byte=0;byte<(out.getElementType().isF32()?4:2);++byte) {
       auto slice=os.slice+byte;
-      direct_domain_detail::emitMem3D(r,loc,target,cursor+latency+slice/4,side*target.memory().slices_per_hemisphere+slice,"write",
+      direct_domain_detail::emitMemDomain(r,loc,target,cursor+latency+slice/4,side*target.memory().slices_per_hemisphere+slice,"write",
           os.base+word*ty.getDimSize(0)+row,(1-side)*8+6+byte,1,1,0,1,1,0,1,1,0,-1,os.bank);
     }
     cursor+=latency+(os.slice+3)/4+16;
@@ -179,7 +179,7 @@ mlir::LogicalResult emitPlanarArithmeticFusion(mlir::IRRewriter &r,
     const int64_t count=reduction?1:rows,first=last-count;
     for(int side=0;side<2;++side)for(int byte=0;byte<(out.getElementType().isF32()?4:2);++byte) {
       const auto slice=os.slice+byte;
-      direct_domain_detail::emitMem3D(r,loc,target,first+slice/4,side*target.memory().slices_per_hemisphere+slice,"write",
+      direct_domain_detail::emitMemDomain(r,loc,target,first+slice/4,side*target.memory().slices_per_hemisphere+slice,"write",
           os.base+word*count,(1-side)*8+2+byte,count,1,1,1,1,0,1,1,0,-1,os.bank);
     }
     cursor=last+(os.slice+3)/4+16;

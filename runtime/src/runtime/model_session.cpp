@@ -2935,8 +2935,8 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
   BinaryProgram runtimeProgram = without_compiled_mem_read_sync(program);
   // The linked WAIT_EVENT instructions are the hardware-visible page
   // synchronization.  The legacy CModel residency list freezes every queue
-  // at one logical cycle and can suspend a decoded 3-D domain halfway through
-  // its loop, which a physical ICU cannot do.
+  // at one logical cycle and can suspend a Macro halfway through
+  // its issue sequence, which a physical ICU cannot do.
   if (weight_pager_ && !program.common_barrier_protocol
       && !finalQueueEncoding
       && !executable_weight_transfers_.empty())

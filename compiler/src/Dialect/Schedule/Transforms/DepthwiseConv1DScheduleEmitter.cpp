@@ -143,14 +143,14 @@ mlir::LogicalResult lowerFixedChain(mlir::IRRewriter& rewriter,
     const auto mem=[&](mlir::DictionaryAttr p,int64_t plane,int64_t time,bool write,
                        int64_t address,int64_t stream,int64_t count=1,int64_t interval=1,int64_t stride=1){
         const auto slice=sliceAt(p,plane);
-        direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,time,
+        direct_domain_detail::emitMemDomain(rewriter,op.getLoc(),target,time,
             int64_t(isWest(p))*target.memory().slices_per_hemisphere+slice,
             write?"write":"read",baseRow(p)+address,stream,count,interval,stride,
             1,1,0,1,1,0,-1,bank(p));
         if(!paired && !write && stream>=32 && stream<52){
             // The shared ICU configures both fixed chains. An unused half
             // still needs a complete input Bundle; its result is discarded.
-            direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,time,
+            direct_domain_detail::emitMemDomain(rewriter,op.getLoc(),target,time,
                 int64_t(!isWest(p))*target.memory().slices_per_hemisphere+slice,
                 "read",baseRow(p)+address,stream^16,count,interval,stride,
                 1,1,0,1,1,0,-1,bank(p));
@@ -389,7 +389,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& rewriter,
             const int64_t packedStream = opcode == "read"
                 ? target.streams().streams_per_direction + stream + byte
                 : stream + byte;
-            direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+            direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                 issue, physicalQueue(p, slice), opcode,
                 baseRow(p) + addressOffset,
                 packedStream, rowCount, tileCycles, 1,
@@ -413,7 +413,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& rewriter,
             for (int64_t pair = 0; pair < lanes; ++pair)
                 for (int64_t byte = 0; byte < 2; ++byte) {
                     const int64_t slice = sliceAt(p, 2 * pair + byte);
-                    direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+                    direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                         cycle + pair * tileCycles + writeLatency(p, slice),
                         physicalQueue(p, slice), "write", baseRow(p),
                         stream + byte, target.throughput().tile_rows,
@@ -429,7 +429,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& rewriter,
                                 int64_t tap) {
         for (int64_t byte = 0; byte < 2; ++byte) {
             const int64_t slice = sliceAt(weight, 2 * tap + byte);
-            direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+            direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                 cycle - readLatency(weight, slice) - westIngressDelay,
                 physicalQueue(weight, slice), "read",
                 baseRow(weight) + tap * featureBlocks,
@@ -479,7 +479,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& rewriter,
         const int64_t sourceSlice = sliceAt(input, byte);
         const int64_t sourceGroup = sourceSlice / memGroup;
         const int64_t issue = cycle - readLatency(input, sourceSlice);
-        direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+        direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
             issue, physicalQueue(input, sourceSlice), "read", baseRow(input),
             target.streams().streams_per_direction + copyStream + byte,
             tokens, tileCycles, 1, featureBlocks, tokens * tileCycles,
@@ -489,7 +489,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& rewriter,
             const int64_t destinationGroup = destinationSlice / memGroup;
             const int64_t latency = sourceGroup + target.throughput().vxm_alus
                 + destinationGroup + 3;
-            direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+            direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                 issue + latency, physicalQueue(paddedInput, destinationSlice),
                 tap == 3 ? "write" : "write_tap", baseRow(paddedInput) + 3,
                 copyStream + byte, tokens, tileCycles, 1,

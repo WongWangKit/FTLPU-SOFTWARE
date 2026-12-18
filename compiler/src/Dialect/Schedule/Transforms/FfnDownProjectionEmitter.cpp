@@ -337,11 +337,11 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                         cursor + (count - 1) * step;
                     const int64_t currentReduction = cursor + count * step;
                     // The activation stream is consumed by the MXM domain
-                    // for the same dynamic weight page.  Keep its MEM 3-D
+                    // for the same dynamic weight page.  Keep its MEM affine
                     // loop inside that page so the linker can place one
                     // page-ready SYNC before every participating ICU.  A
                     // hardware ICU cannot stop halfway through an already
-                    // decoded 3-D loop while the next page arrives.
+                    // decoded affine loop while the next page arrives.
                     if (!sameWeightStorageDomain(outputWave,
                             previousReduction, currentReduction))
                         break;
@@ -438,7 +438,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                 if (directSingleMxm) {
                     // Delay the entire storage run by the buffer-retirement
                     // latency.  The former prelude used the undelayed first
-                    // load and split each page into two MEM 3D domains.  Its
+                    // load and split each page into two MEM domains.  Its
                     // later loads already used this offset, so moving only
                     // that prelude gives one affine domain without changing
                     // the steady-state load or compute cycles.
@@ -567,7 +567,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                 const auto dequantizedType =
                     mlir::RankedTensorType::get(rawType.getShape(),
                         activationType.getElementType());
-                FfnLoopDomain3D weightDomain;
+                FfnLoopDomain weightDomain;
                 if (serializedSlots) {
                     weightDomain.wave_count = weightRunCount;
                     weightDomain.wave_interval = weightRunInterval;
@@ -678,7 +678,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                             hiddenReductionRun(outputWave, reduction,
                                 mTile, reductionStep);
                         if (hiddenRunCount == 0) return hiddenValue;
-                        FfnLoopDomain3D slotDomain;
+                        FfnLoopDomain slotDomain;
                         if (directSingleMxm && mTileCount > 1) {
                             // A separate domain per logical output slot:
                             // slice rows, token tiles, reductions in this page.
@@ -751,8 +751,8 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                                 for (int64_t byte = 0; byte < 2; ++byte) {
                                     const int64_t slice = context.hidden_slices[
                                         2 * tokenLane + byte];
-                                    FfnLoopDomain3D domain = slotDomain;
-                                    emitFfnMemTransfer3D(rewriter,
+                                    FfnLoopDomain domain = slotDomain;
+                                    emitFfnMemTransferDomain(rewriter,
                                         ffn.getLoc(),
                                         consumerCycle + firstOffset
                                             - context.eastMxmLatency(slice),
@@ -771,7 +771,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                         for (int64_t byte = 0; byte < 2; ++byte) {
                             const int64_t slice = context.hidden_slices[
                                 2 * hiddenPair + byte];
-                            emitFfnMemTransfer3D(rewriter,
+                            emitFfnMemTransferDomain(rewriter,
                                 ffn.getLoc(),
                                 consumerCycle
                                     - context.eastMxmLatency(slice),
@@ -802,7 +802,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                         const bool finalRun =
                             directRunBegin + directRunCount
                             == reductionBlockCount;
-                        FfnMxmDomain3D domain;
+                        FfnMxmDomain domain;
                         domain.repeat_count = segment.rows;
                         domain.repeat_accumulator_address_stride = 0;
                         domain.wave_count = mTileCount;
@@ -822,14 +822,14 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                         }
                         const bool finalOnly =
                             finalRun && directRunCount == 1;
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(),
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(),
                             down0Cycle, unitBase, "compute", 0, 0,
                             segment.stream_base, 0,
                             context.down_accumulator_base + mTile * tile,
                             1, finalOnly ? "stream" : "sram", true,
                             dataFormat, finalOnly ? "bf16" : "fp32",
                             domain);
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(),
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(),
                             down1Cycle, unitBase, "compute",
                             (directRunCount & 1), 0,
                             segment.stream_base,
@@ -847,7 +847,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                                   .tiles.front().compute_cycle
                                 - computeCycle
                             : 1;
-                        FfnMxmDomain3D domain;
+                        FfnMxmDomain domain;
                         domain.repeat_count = segment.rows;
                         domain.repeat_accumulator_address_stride = 0;
                         domain.group_count = reductionBlockCount;
@@ -863,14 +863,14 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                                 "bf16";
                         }
                         const bool finalOnly = reductionBlockCount == 1;
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(), down0Cycle,
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(), down0Cycle,
                             unitBase, "compute", weightBuffer, 0,
                             segment.stream_base, 0,
                             context.down_accumulator_base + mTile * tile,
                             1, finalOnly ? "stream" : "sram", true,
                             dataFormat, finalOnly ? "bf16" : "fp32",
                             domain);
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(), down1Cycle,
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(), down1Cycle,
                             unitBase + 1, "compute", weightBuffer, 0,
                             segment.stream_base,
                             throughput.mxm_result_streams,
@@ -880,10 +880,10 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                             domain);
                     } else if (!directSingleMxm
                         && !closedComputeDomain) {
-                        FfnMxmDomain3D domain;
+                        FfnMxmDomain domain;
                         domain.repeat_count = segment.rows;
                         domain.repeat_accumulator_address_stride = 0;
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(), down0Cycle,
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(), down0Cycle,
                             unitBase, "compute",
                             singleMxm ? 0 : weightBuffer, 0,
                             segment.stream_base, 0,
@@ -893,7 +893,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                             true, dataFormat,
                             block.final_reduction ? "bf16" : "fp32",
                             domain);
-                        emitFfnMxmIssue3D(rewriter, ffn.getLoc(), down1Cycle,
+                        emitFfnMxmIssueDomain(rewriter, ffn.getLoc(), down1Cycle,
                             unitBase + (singleMxm ? 0 : 1), "compute",
                             singleMxm ? 1 : weightBuffer, 0,
                             segment.stream_base,
@@ -1021,7 +1021,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
                 write.placement, liveRows * tile);
         };
         if (closedDomain) {
-            FfnLoopDomain3D domain;
+            FfnLoopDomain domain;
             domain.wave_interval = cycleStride;
             domain.wave_address_stride = addressStride;
             // A paged placement is already split by wave. For resident
@@ -1029,7 +1029,7 @@ mlir::FailureOr<mlir::Value> emitFfnDownProjection(
             for (int64_t firstWave = 0; firstWave < waveCount; firstWave += wavesPerTile) {
                 auto write = emitWrite(writes[firstWave]);
                 domain.wave_count = std::min(wavesPerTile, waveCount - firstWave);
-                setFfnLoopDomain3D(write.getOperation(), rewriter, domain);
+                setFfnLoopDomain(write.getOperation(), rewriter, domain);
             }
         } else {
             for (const auto& write : writes)

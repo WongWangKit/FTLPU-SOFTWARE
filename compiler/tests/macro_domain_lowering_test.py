@@ -14,6 +14,13 @@ def main():
     p.add_argument('--output-dir', required=True, type=Path)
     args = p.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    for flags, message in (
+        (['--direct-ffn-up-3d'], 'unknown argument: --direct-ffn-up-3d'),
+        (['--input-stage', 'stablehlo'], 'unknown input stage: stablehlo'),
+    ):
+        rejected = subprocess.run([args.compile, *flags], text=True, capture_output=True)
+        if not rejected.returncode or message not in rejected.stderr:
+            raise AssertionError(f"retired CLI accepted or wrong diagnostic: {rejected}")
     operations = []
     # Time/address domains are deliberately not foldable except the last one.
     domains = [

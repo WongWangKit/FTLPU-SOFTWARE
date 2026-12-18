@@ -97,7 +97,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
         // parity selects the physical hidden block, while a distributed
         // layout splits only at the physical token-lane boundary.
         const auto emitTileCopy = [&](int64_t mTile, int64_t pair,
-                                      FfnLoopDomain3D outerDomain = {},
+                                      FfnLoopDomain outerDomain = {},
                                       bool directParityDomain = false) {
             const int64_t tokenBase = mTile * tile;
             const int64_t pairGroup = pair / 2;
@@ -109,7 +109,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
             const int64_t peer = sourceHemisphere;
             const auto emitCopy = [&](int64_t slice, int64_t address,
                                       int64_t firstOffset, int64_t byte,
-                                      FfnLoopDomain3D domain) {
+                                      FfnLoopDomain domain) {
                 const auto readLatency = target.transport_latency(
                     target::StreamEndpoint::Mem,
                     target::StreamEndpoint::VxmInput,
@@ -128,7 +128,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
                 mlir::NamedAttrList readAttrs(readPlacement);
                 readAttrs.set("binding_placement",
                     ffn.getHidden0Placement());
-                auto read = emitFfnMemRead3D(context.rewriter,
+                auto read = emitFfnMemReadDomain(context.rewriter,
                     ffn.getLoc(), bridgeSource,
                     bridgeInputCycle + firstOffset - *readLatency,
                     innerCount, byte, 1,
@@ -155,7 +155,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
                     context.rewriter.getStringAttr("east"),
                     ffn.getHidden0Address(), writePlacement,
                     innerCount * tile);
-                setFfnLoopDomain3D(
+                setFfnLoopDomain(
                     write.getOperation(), context.rewriter, domain);
                 lastBridgeWrite = write.getOutput();
                 const int64_t finalOffset = firstOffset
@@ -210,12 +210,12 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
                             target::StreamDirection::East, slice);
                         if (!readLatency || !writeLatency)
                             return false;
-                        emitFfnMemTransfer3D(context.rewriter, ffn.getLoc(),
+                        emitFfnMemTransferDomain(context.rewriter, ffn.getLoc(),
                             bridgeInputCycle + firstOffset - *readLatency,
                             owner, slice, "read", address, 32 + byte,
                             occurrenceCount, blockRows, 1, hiddenBank,
                             outerDomain);
-                        emitFfnMemTransfer3D(context.rewriter, ffn.getLoc(),
+                        emitFfnMemTransferDomain(context.rewriter, ffn.getLoc(),
                             bridgeInputCycle + firstOffset + *writeLatency,
                             peer, slice, "write", address, byte,
                             occurrenceCount, blockRows, 1, hiddenBank,
@@ -232,7 +232,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
                     lastBridgeWrite = bridgeSource;
                     continue;
                 }
-                FfnLoopDomain3D domain = outerDomain;
+                FfnLoopDomain domain = outerDomain;
                 domain.wave_count = occurrenceCount;
                 domain.wave_interval = blockRows;
                 domain.wave_address_stride = 1;
@@ -256,7 +256,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
             // both cycle and address affine without interleaving two coarse
             // commands on the same MEM queue.
             if (directTailParityDomain) {
-                FfnLoopDomain3D domain;
+                FfnLoopDomain domain;
                 domain.wave_count = pairCount / 2;
                 domain.wave_interval = tile;
                 domain.wave_address_stride = 4 * throughput.tile_rows;
@@ -270,7 +270,7 @@ mlir::LogicalResult emitHiddenMirrorCopies(FfnEmissionContext& context,
                      mTile < mTileCount; ++mTile) {
                     for (int64_t parity = 0;
                          parity < pairResidues; ++parity) {
-                        FfnLoopDomain3D domain;
+                        FfnLoopDomain domain;
                         domain.group_count = 1
                             + (pairCount - 1 - parity) / pairStep;
                         domain.group_interval = tile;
@@ -319,7 +319,7 @@ mlir::FailureOr<FfnSwishEmission> emitChainSwish(
         maxWrite = std::max(maxWrite, target.transport_latency(
             target::StreamEndpoint::VxmResult, target::StreamEndpoint::Mem,
             target::StreamDirection::East, slice).value());
-    // Multi-token-tile WRITE3D domains must retire completely before reuse.
+    // Multi-token-tile MEM write domains must retire completely before reuse.
     const bool streaming = context.strategy == FfnScheduleStrategy::Fused
         && context.projection_timeline.m_tile_count == 1;
     auto stopWindows = projection.common_stop_windows;
@@ -522,7 +522,7 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                             "missing completed FFN projection tile for SR replay");
                         return mlir::failure();
                     }
-                    FfnLoopDomain3D sourceDomain;
+                    FfnLoopDomain sourceDomain;
                     sourceDomain.group_count = count;
                     sourceDomain.group_interval = rows;
                     sourceDomain.group_address_stride = timeline.m_tile_count * rows;
@@ -541,10 +541,10 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                         // Read commits at the next boundary; each subsequent
                         // MEM register group costs one cycle.
                         const int64_t latency = std::abs(dstGroup - srcGroup);
-                        emitFfnMemTransfer3D(rewriter, ffn.getLoc(), nextCycle,
+                        emitFfnMemTransferDomain(rewriter, ffn.getLoc(), nextCycle,
                             hemisphere, src, "read", base+context.gate_temp_base_row, packed,
                             rows, 1, 1, context.temp_bank, sourceDomain);
-                        emitFfnMemTransfer3D(rewriter, ffn.getLoc(),
+                        emitFfnMemTransferDomain(rewriter, ffn.getLoc(),
                             nextCycle + latency, hemisphere, dst, "write",
                             replayBase+context.gate_temp_base_row, packed, samples, 1, 1, context.temp_bank);
                         copyEnd = std::max(copyEnd, nextCycle + latency + samples);
@@ -560,9 +560,9 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                             inputCycle - context.westLatency(gateSlice),
                             gateSlice, base+context.gate_temp_base_row, rows, 1, stream + byte,
                             "west", "vxm_bf16", hemi);
-                        setFfnLoopDomain3D(gateRead, rewriter, sourceDomain);
+                        setFfnLoopDomain(gateRead, rewriter, sourceDomain);
                         gateValue = gateRead.getOutput();
-                        emitFfnMemTransfer3D(rewriter, ffn.getLoc(),
+                        emitFfnMemTransferDomain(rewriter, ffn.getLoc(),
                             inputCycle + 8 - context.westLatency(replaySlice),
                             hemisphere, replaySlice, "read", replayBase+context.gate_temp_base_row,
                             32 + stream + 4 + byte, samples, 1, 1, context.temp_bank);
@@ -571,14 +571,14 @@ mlir::FailureOr<FfnSwishEmission> emitBufferedSrSwish(
                             inputCycle + 9 - context.westLatency(upSlice),
                             upSlice, base+context.up_temp_base_row, rows, 1, stream + 2 + byte,
                             "west", "vxm_bf16", hemi);
-                        setFfnLoopDomain3D(upRead, rewriter, sourceDomain);
+                        setFfnLoopDomain(upRead, rewriter, sourceDomain);
                         upValue = upRead.getOutput();
                     }
                     const auto type=ffn.getResult().getType();
                     const auto format=lpu_16bit_data_format(llvm::cast<mlir::RankedTensorType>(type).getElementType());
                     auto value=emitReplayedSiluMultiply(rewriter,ffn.getLoc(),target,type,
                         gateValue,upValue,upValue,inputCycle-1,samples,hemisphere,32+stream,format);
-                    FfnLoopDomain3D outputDomain;
+                    FfnLoopDomain outputDomain;
                     outputDomain.group_count = count;
                     outputDomain.group_interval = rows;
                     outputDomain.group_address_stride = target.throughput().tile_rows;
@@ -692,7 +692,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                 // Temporary slices change only at a storage-group boundary.
                 // Within one group, pairStep advances both the issue cycle
                 // and SRAM row by constants, so emit that complete run as
-                // one hardware 3-D domain instead of enumerating its pairs.
+                // one affine domain instead of enumerating its pairs.
                 for (int64_t pair = parity; pair < pairCount;) {
                     if (combineTailParities && parity != 0) break;
                     const int64_t tempGroup = pair / pairsPerTempGroup;
@@ -731,7 +731,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                         ((pair % pairsPerTempGroup) * mTileCount + mTile)
                         * tile;
                     const int64_t streamBase = hemisphere * 16;
-                    FfnLoopDomain3D domain;
+                    FfnLoopDomain domain;
                     if (combineTailParities) {
                         domain.wave_count = groupCount;
                         domain.wave_interval = tile;
@@ -759,7 +759,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                             gateSlice, tempBase+context.gate_temp_base_row, tile, 1,
                             streamBase + byte, "west", "vxm_bf16",
                             context.hemisphereName(hemisphere));
-                        setFfnLoopDomain3D(
+                        setFfnLoopDomain(
                             gateRead.getOperation(), context.rewriter, domain);
                         gateValue = gateRead.getOutput();
                         auto upRead = context.emitSliceRead(
@@ -769,7 +769,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                             upSlice, tempBase+context.up_temp_base_row, tile, 1,
                             streamBase + 2 + byte, "west", "vxm_bf16",
                             context.hemisphereName(hemisphere));
-                        setFfnLoopDomain3D(
+                        setFfnLoopDomain(
                             upRead.getOperation(), context.rewriter, domain);
                         upValue = upRead.getOutput();
                     }
@@ -794,7 +794,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                 repeatCount, 1);
             (void)mirroredOutput;
             if (combineTailParities) {
-                FfnLoopDomain3D domain;
+                FfnLoopDomain domain;
                 domain.wave_count = pairCount / 2;
                 domain.wave_interval = tile;
                 domain.wave_address_stride = 4 * throughput.tile_rows;
@@ -811,7 +811,7 @@ mlir::FailureOr<FfnSwishEmission> emitFfnSwish(
                 for (int64_t mTile = 0; mTile < mTileCount; ++mTile) {
                     for (int64_t parity = 0;
                          parity < pairResidues; ++parity) {
-                        FfnLoopDomain3D domain;
+                        FfnLoopDomain domain;
                         domain.group_count =
                             1 + (pairCount - 1 - parity) / pairStep;
                         domain.group_interval = tile;

@@ -14,6 +14,12 @@
 
 Python 只负责模型导入、权重、输入和参考结果；布局、分页、融合、排程和 ICU 指令由 C++ 编译器生成。CModel 只模拟硬件，不加入模型级计算。使用真实 raw-macro 指令执行，不能用 host 计算替代模型算子。
 
+### 编译链路约束
+
+- 已废弃 StableHLO。模型导入使用 FTLPU Kernel IR，Triton Kernel 经 TTIR 导入候选。未命中时走公共 Kernel lowering，禁止重新引入 StableHLO 依赖、转换 pass 或 CLI。
+- 已删除硬件 3D Loop。保留编译期多维分块、仿射地址分析和分页。MEM/SXM 使用 raw Macro，MXM/VXM 使用 NMX2/NVX1 原生镜像。禁止恢复 3D Loop 包、编码器、专用命令行旁路和对应的正向测试。
+- 历史文档和旧性能记录只供追溯。修改前端或指令生成时，至少检查 `triton_native_device_test`、`macro_domain_lowering_test`、`native_compute_image_test`、`program_load_runtime_test`。
+
 ## 4. 实现应适用于明确支持的形状范围
 
 可以按形状选择编译策略，但不能依赖测试文件名、特定权重数值或手写周期补丁。公共算子优先复用已有 lowering；模型差异集中在图识别和必要的算子语义上。

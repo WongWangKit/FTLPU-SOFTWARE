@@ -28,7 +28,7 @@ using namespace mlir;
 namespace ftlpu::compiler::schedule {
 namespace {
 
-std::optional<std::pair<int64_t, int64_t>> affine_3d_bounds(
+std::optional<std::pair<int64_t, int64_t>> affine_domain_bounds(
     int64_t base, std::array<int64_t, 3> counts,
     std::array<int64_t, 3> strides)
 {
@@ -53,7 +53,7 @@ std::optional<std::pair<int64_t, int64_t>> affine_3d_bounds(
     return std::pair<int64_t, int64_t> {minimum, maximum};
 }
 
-std::optional<std::pair<int64_t, int64_t>> blocked_outer_3d_bounds(
+std::optional<std::pair<int64_t, int64_t>> blocked_outer_bounds(
     int64_t base, std::array<int64_t, 3> counts,
     int64_t innerStride, int64_t middleStride, int64_t outerGroupSize,
     int64_t outerInnerStride, int64_t outerGroupStride)
@@ -61,7 +61,7 @@ std::optional<std::pair<int64_t, int64_t>> blocked_outer_3d_bounds(
     if (counts[0] <= 0 || counts[1] <= 0 || counts[2] <= 0
         || outerGroupSize <= 0)
         return std::nullopt;
-    auto innerBounds = affine_3d_bounds(base,
+    auto innerBounds = affine_domain_bounds(base,
         {counts[0], counts[1], 1}, {innerStride, middleStride, 0});
     if (!innerBounds) return std::nullopt;
 
@@ -115,7 +115,7 @@ std::optional<std::pair<int64_t, int64_t>> blocked_outer_3d_bounds(
     return std::pair<int64_t, int64_t> {minimum, maximum};
 }
 
-LogicalResult verify_mem_3d_address_domain(Operation* op, int64_t base,
+LogicalResult verify_mem_address_domain(Operation* op, int64_t base,
     std::array<int64_t, 3> counts, int64_t innerStride,
     int64_t middleStride, int64_t affineOuterStride, int64_t memoryRows,
     llvm::StringRef description)
@@ -136,7 +136,7 @@ LogicalResult verify_mem_3d_address_domain(Operation* op, int64_t base,
 
     std::optional<std::pair<int64_t, int64_t>> bounds;
     if (!hasAllBlockedFields) {
-        bounds = affine_3d_bounds(base, counts,
+        bounds = affine_domain_bounds(base, counts,
             {innerStride, middleStride, affineOuterStride});
     } else {
         const int64_t groupSize = outerGroupSize.getInt();
@@ -154,14 +154,14 @@ LogicalResult verify_mem_3d_address_domain(Operation* op, int64_t base,
                 "blocked outer address strides must fit signed 20-bit fields")
                 << ": outer_inner_stride=" << outerInnerStride.getInt()
                 << ", outer_group_stride=" << outerGroupStride.getInt();
-        bounds = blocked_outer_3d_bounds(base, counts, innerStride,
+        bounds = blocked_outer_bounds(base, counts, innerStride,
             middleStride, groupSize, outerInnerStride.getInt(),
             outerGroupStride.getInt());
     }
 
     if (!bounds || bounds->first < 0 || bounds->second >= memoryRows) {
         auto diagnostic = op->emitOpError()
-            << description << " 3-D address range is outside physical SRAM";
+            << description << " affine address range is outside physical SRAM";
         if (bounds)
             diagnostic << ": [" << bounds->first << ", "
                        << bounds->second << "] not in [0, "
@@ -241,7 +241,7 @@ LogicalResult verify_mem_placement(Operation* op, DictionaryAttr placement,
     if (count.getInt() <= 0)
         return op->emitOpError(
             "MEM placement instruction_count must be positive");
-    const auto bounds = affine_3d_bounds(base.getInt(),
+    const auto bounds = affine_domain_bounds(base.getInt(),
         {count.getInt(), 1, 1}, {stride.getInt(), 0, 0});
     if (!bounds || bounds->first < 0
         || bounds->second >= memory.sram_depth_rows) {
@@ -296,7 +296,7 @@ LogicalResult MemReadOp::verify()
     const auto base = placement.getAs<IntegerAttr>("base_row");
     const auto count = placement.getAs<IntegerAttr>("instruction_count");
     const auto stride = placement.getAs<IntegerAttr>("address_stride");
-    if (failed(verify_mem_3d_address_domain(*this, base.getInt(),
+    if (failed(verify_mem_address_domain(*this, base.getInt(),
             {count.getInt(), waveCount, groupCount}, stride.getInt(),
             waveAddressStride, groupAddressStride,
             targetModel->memory().sram_depth_rows, "MEM read")))
@@ -609,7 +609,7 @@ LogicalResult MxmAccumulateOp::verify()
     const int64_t accumulatorRows =
         targetModel->throughput().mxm_accumulator_blocks
         * targetModel->throughput().mxm_rows;
-    const auto bounds = affine_3d_bounds(getAccumulatorAddress(),
+    const auto bounds = affine_domain_bounds(getAccumulatorAddress(),
         {static_cast<int64_t>(getRepeatCount()), waveCount, groupCount},
         {static_cast<int64_t>(getAccumulatorStride()),
             static_cast<int64_t>(
@@ -647,7 +647,7 @@ LogicalResult MxmAccumulatorReadOp::verify()
     const int64_t accumulatorRows =
         target.throughput().mxm_accumulator_blocks
         * target.throughput().mxm_rows;
-    const auto bounds = affine_3d_bounds(getAccumulatorAddress(),
+    const auto bounds = affine_domain_bounds(getAccumulatorAddress(),
         {repeatCount, waveCount, groupCount},
         {static_cast<int64_t>(
              getRepeatAccumulatorAddressStride().value_or(0)),
@@ -710,7 +710,7 @@ LogicalResult MemWriteOp::verify()
     const auto base = placement.getAs<IntegerAttr>("base_row");
     const auto count = placement.getAs<IntegerAttr>("instruction_count");
     const auto stride = placement.getAs<IntegerAttr>("address_stride");
-    if (failed(verify_mem_3d_address_domain(*this, base.getInt(),
+    if (failed(verify_mem_address_domain(*this, base.getInt(),
             {count.getInt(), waveCount, groupCount}, stride.getInt(),
             waveAddressStride, groupAddressStride,
             target.memory().sram_depth_rows, "MEM write")))
@@ -862,7 +862,7 @@ LogicalResult MemTransferOp::verify()
             << ", group_interval=" << groupInterval
             << ", slice=" << getSlice() << ", bank=" << bank
             << ", opcode=" << getOpcode();
-    if (failed(verify_mem_3d_address_domain(*this, getAddress(),
+    if (failed(verify_mem_address_domain(*this, getAddress(),
             {static_cast<int64_t>(getRepeatCount()), waveCount,
                 groupCount},
             static_cast<int64_t>(getAddressStride()), waveAddressStride,
@@ -951,7 +951,7 @@ LogicalResult MemWriteRead2DOp::verify()
         || addressStride1 < kMinAddressStride
         || addressStride1 > kMaxAddressStride)
         return emitOpError("shared address fields exceed their packet widths");
-    const auto bounds = affine_3d_bounds(getAddress(), {count0, count1, 1},
+    const auto bounds = affine_domain_bounds(getAddress(), {count0, count1, 1},
         {addressStride0, addressStride1, 0});
     if (!bounds || bounds->first < 0
         || bounds->second >= target.memory().sram_depth_rows)
@@ -1020,18 +1020,18 @@ LogicalResult MxmIssueOp::verify()
         || groupCount <= 0 || groupInterval <= 0
         || (waveCount > 1 && waveInterval <= repeatSpan)
         || (groupCount > 1 && groupInterval <= waveSpan))
-        return emitOpError("contains an invalid MXM issue 3-D domain");
+        return emitOpError("contains an invalid MXM issue affine domain");
     const std::array<int64_t, 3> counts {
         static_cast<int64_t>(getRepeatCount()), waveCount, groupCount};
     const bool columnLoad = getWeightLoadMode().value_or("block") == "vector";
-    const auto weightColumnBounds = affine_3d_bounds(
+    const auto weightColumnBounds = affine_domain_bounds(
         columnLoad ? getWeightColumn() * target.throughput().lanes_per_tile + getWeightInnerColumn().value_or(0)
                    : getWeightColumn(), counts,
         {repeatColumnStride, waveColumnStride, groupColumnStride});
     if (!weightColumnBounds || weightColumnBounds->first < 0
         || weightColumnBounds->second >= (columnLoad
             ? target.throughput().mxm_columns : target.throughput().tile_rows))
-        return emitOpError("contains an invalid MXM issue 3-D domain");
+        return emitOpError("contains an invalid MXM issue affine domain");
     if ((getOpcode() == "iw" || decodeLoad)
         && (repeatAccumulatorStride != 0 || waveAccumulatorStride != 0
             || groupAccumulatorStride != 0))
@@ -1079,7 +1079,7 @@ LogicalResult MxmIssueOp::verify()
     if (getOpcode() == "compute" && repeatAccumulatorStride != 0)
         return emitOpError(
             "compute dimension 0 cannot induct the accumulator base because the MXM row wave applies accumulator_row_stride");
-    const auto accumulatorBounds = affine_3d_bounds(
+    const auto accumulatorBounds = affine_domain_bounds(
         getAccumulatorAddress(), counts,
         {repeatAccumulatorStride, waveAccumulatorStride,
             groupAccumulatorStride});
