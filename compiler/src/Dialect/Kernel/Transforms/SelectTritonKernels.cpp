@@ -3,6 +3,9 @@
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#if FTLPU_HAS_NMX2_PROJECTION
+#include "ftlpu/compiler/Target/native_projection.hpp"
+#endif
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -642,11 +645,19 @@ private:
             && throughput.mxm_weight_buffers == 2 && throughput.mxm_accumulator_blocks >= 2) {
             for (auto& attention : graph.attentions) {
                 kernel::MatmulOp qkv[] = {attention.query, attention.key, attention.value};
+                bool nativePrefix = false;
+#if FTLPU_HAS_NMX2_PROJECTION
+                // Explicit TTIR tiles on longer prefixes are striped by the
+                // resident solver. Never reuse a measured single-tile profile.
+                nativePrefix = !table && attention.query.getM()>32 &&
+                    target::has_resident_attention(function);
+#endif
                 const auto canUseTile = [&](unsigned mask, int64_t blockN) {
                     for (auto [i, op] : llvm::enumerate(qkv)) {
                         if ((mask & (1u << i)) == 0) continue;
                         const auto policy = target::mxm_execution_policy_from_operation(op);
-                        if (op.getM() != 32 || op.getN() % std::max<int64_t>(128, blockN)
+                        if ((!nativePrefix && op.getM()!=32) ||
+                            op.getN() % std::max<int64_t>(nativePrefix ? 64 : 128, blockN)
                             || !op.getLhs().getType().getElementType().isBF16()
                             || !op.getRhs().getType().getElementType().isInteger(8)
                             || !op.getResult().getType().getElementType().isBF16()

@@ -1057,7 +1057,7 @@ try {
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
     if (connectedKernel) {
         auto f=*module->getOps<mlir::func::FuncOp>().begin();
-        if (f->hasAttr("ftlpu.bound_resident_matmuls")) {
+        if (f->hasAttr("ftlpu.bound_resident_matmuls") || f->hasAttr("ftlpu.bound_nmx2_attention")) {
             // The native ABI packs these original arguments in CModel runtime.
             // Forward their file list, never materialize a second weight layout.
             auto files=f->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs");
@@ -1087,7 +1087,9 @@ try {
     const auto pagedWeights = std::count_if(program.bindings.begin(), program.bindings.end(),
         [](const auto& binding) { return binding.paged_weight; });
     resourcePlan << "{\n  \"strategy\": \""
-        << (selectedCompactQueryGroups>=0 ? "serial_kv" :
+        << (llvm::hasSingleElement(module->getOps<mlir::func::FuncOp>()) &&
+            (*module->getOps<mlir::func::FuncOp>().begin())->hasAttr("ftlpu.bound_nmx2_attention")
+            ? "native_attention" : selectedCompactQueryGroups>=0 ? "serial_kv" :
             !program.native_blocks.empty() ? (pagedWeights == 1 ? "native_paged_projection" : "native_paged_ffn") :
             program.native_compute_images.empty() ? "default" : "native_compute")
         << "\",\n  \"native_blocks\": " << program.native_blocks.size()

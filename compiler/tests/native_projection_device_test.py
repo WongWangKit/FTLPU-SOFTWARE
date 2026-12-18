@@ -189,6 +189,10 @@ def main():
             return
         run_case(args, work, 1, 32, 32, "matmul", "f32")
         run_case(args, work, 4, 64, 64, "matmul", "f32", bank=1)
+        # Reusing the first weight buffer can change the phase of an
+        # odd-height ACC sweep on the third K tile.
+        for rows in (29, 31):
+            run_case(args, work, rows, 8 * width, width, "matmul", "f32", bank=1, scale=0.125)
         run_case(args, work, 3, 96, 37, "transpose", "bf16")
         run_case(args, work, 2, 32, 33, "dot", "bf16")
         run_case(args, work, 2, 32, 32, "linear", "bf16")

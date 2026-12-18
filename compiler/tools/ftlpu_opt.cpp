@@ -426,6 +426,7 @@ try {
                 pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
             } else if (function->hasAttr("ftlpu.bound_native_tensor")) {
                 if (function->hasAttr("ftlpu.bound_resident_matmuls") ||
+                    function->hasAttr("ftlpu.bound_nmx2_attention") ||
                     !function.getOps<ftlpu::compiler::tensor::MoeTileTaskOp>().empty() ||
                     !function.getOps<ftlpu::compiler::tensor::PackedFp4PageTaskOp>().empty())
                     throw std::runtime_error("this bound device task uses the raw program emitter in ftlpu-compile");

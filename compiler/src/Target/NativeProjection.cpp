@@ -4,6 +4,11 @@
 #include "ftlpu/compiler/Target/native_projection.hpp"
 #include "ftlpu/compiler/Native/native_ffn.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
+#include "ftlpu/compiler/Target/attention_program.hpp"
+#include "ftlpu/compiler/Transforms/passes.hpp"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Builders.h"
 
 namespace ftlpu::compiler::target {
 using namespace mlir;
@@ -35,10 +40,9 @@ native::ProjectionPlacement placement(ArrayAttr ports) {
     return {U(number(a,"slice")),U(number(a,"bank")),U(number(a,"word"))};
 }
 
-native::ProjectionTask decode(tensor::MatmulTaskOp op) {
-    auto cfg=op.getConfig();
+native::ProjectionTask decodeStage(DictionaryAttr cfg, native::ResidentMxmPorts ports, U unit) {
     native::NativeProjection p{number(cfg,"m"),number(cfg,"k"),number(cfg,"n")};
-    p.streams=streams(cfg);
+    p.streams=ports;
     if (auto tile=cfg.getAs<DictionaryAttr>("triton_tile")) {
         p.n_panels=U(number(tile,"block_n")/mm::tile);
         p.k_panels=U(number(tile,"block_k")/mm::tile);
@@ -48,10 +52,6 @@ native::ProjectionTask decode(tensor::MatmulTaskOp op) {
     p.rhs_transposed=cfg.getAs<StringAttr>("weight_layout").getValue()=="nk";
     p.bf16_output=flag(cfg,"bf16_output");
     p.rhs_scale=cfg.getAs<FloatAttr>("rhs_scale").getValue().convertToFloat();
-    p.activation=placement(op.getLhsAllocations());
-    p.weight=placement(op.getRhsAllocations());
-    p.result=placement(op.getResultAllocations());
-    if (p.int8_weight) p.scale=placement(cfg.getAs<ArrayAttr>("scale"));
     mm::WeightLayout layout({p.m,p.k,p.n,mm::tile});
     const auto pageRows=number(cfg,"page_rows");
     const auto packing=cfg.getAs<StringAttr>("role").getValue()=="matmul"?
@@ -59,21 +59,23 @@ native::ProjectionTask decode(tensor::MatmulTaskOp op) {
     mm::PhysicalPlan plan{layout,number(cfg,"local_units"),mm::tile,
         pageRows/layout.panel_rows()*mm::tile,pageRows,number(cfg,"stripe_rows"),
         number(cfg,"k_tiles_per_page"),p.n,false,false,flag(cfg,"split_k"),flag(cfg,"keep_acc"),packing};
-    return {p,plan,U(number(cfg,"unit"))};
+    return {p,plan,unit};
 }
-} // namespace
+native::ProjectionTask decode(tensor::MatmulTaskOp op) {
+    auto cfg=op.getConfig();
+    auto result=decodeStage(cfg,streams(cfg),U(number(cfg,"unit")));
+    auto &p=result.spec;
+    p.activation=placement(op.getLhsAllocations());
+    p.weight=placement(op.getRhsAllocations());
+    p.result=placement(op.getResultAllocations());
+    if (p.int8_weight) p.scale=placement(cfg.getAs<ArrayAttr>("scale"));
+    return result;
+}
 
-std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::OperatorMap *map) {
-    auto functions=module.getOps<func::FuncOp>();
-    if (!llvm::hasSingleElement(functions)) return {};
-    auto f=*functions.begin();
-    if (!f->hasAttr("ftlpu.bound_resident_matmuls")) return {};
-    auto model=LPUTargetModel::from_operation(f);
-    if (failed(model)) throw std::invalid_argument("invalid NMX2 target");
+rt::BinaryProgram emitResidentProgram(func::FuncOp f,rt::OperatorMap *map) {
     using Task=tensor::MatmulTaskOp;
     auto result=cast<func::ReturnOp>(f.front().getTerminator()).getOperand(0).getDefiningOp<Task>();
     auto output=decode(result);
-    rt::BinaryProgram program;
     if (auto product=result.getLhs().getDefiningOp<tensor::ElementwiseTaskOp>()) {
         auto cfg=product.getConfig();
         const bool lhs=bool(product.getLhs().getDefiningOp<tensor::SwishTaskOp>());
@@ -83,11 +85,24 @@ std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::Operator
         native::SwiGLUPorts ports{gate.spec.result,up.spec.result,output.spec.activation,
             placement(cfg.getAs<ArrayAttr>("product")),placement(cfg.getAs<ArrayAttr>("cast_zero")),
             placement(cfg.getAs<ArrayAttr>("mirror"))};
-        program=native::emit_ffn({gate,up,output,ports,U(number(cfg,"scratch_rows")),
+        return native::emit_ffn({gate,up,output,ports,U(number(cfg,"scratch_rows")),
             U(number(cfg,"panel_batch")),flag(cfg,"overlap_swiglu")},map);
-    } else {
-        program=native::emit_projection(output,{map});
     }
+    return native::emit_projection(output,{map});
+}
+} // namespace
+
+#include "NativeAttentionPlan.inc"
+
+std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::OperatorMap *map) {
+    auto functions=module.getOps<func::FuncOp>();
+    if (!llvm::hasSingleElement(functions)) return {};
+    auto f=*functions.begin();
+    auto attention=f->getAttrOfType<ArrayAttr>("ftlpu.bound_nmx2_attention");
+    if (!attention && !f->hasAttr("ftlpu.bound_resident_matmuls")) return {};
+    auto model=LPUTargetModel::from_operation(f);
+    if (failed(model)) throw std::invalid_argument("invalid NMX2 target");
+    auto program=attention ? emitAttentionProgram(f,attention,map) : emitResidentProgram(f,map);
     const auto hardware=residentHardware(*model);
     if (auto barrier=module->getAttrOfType<BoolAttr>("ftlpu.common_barrier_protocol");
         barrier && barrier.getValue()) {

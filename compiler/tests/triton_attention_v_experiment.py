@@ -16,6 +16,7 @@ from triton_qwen_projection_experiment import (
     bf16, bf16_bits, export_ttir, fp32, import_projection, run, summarize_trace, write_manifest,
 )
 from make_triton_tuning_table import score, target_config_digest, write_json
+from triton_attention_device_test import attention_prefix
 
 
 COMPILER = Path(__file__).resolve().parents[1]
@@ -26,11 +27,7 @@ BLOCKS = (64, 128, 256)
 
 def attention_fixture(root):
     decoder = (COMPILER / "examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir")
-    source = decoder.read_text(encoding="utf-8")
-    start = source.index(",\n      %post_attention_norm_weight")
-    end = source.index(") ->", start)
-    source = source[:start] + source[end:source.index("    %residual1 =")]
-    source += f"    return %attention_result : tensor<{M}x{H}xbf16>\n  }}\n}}\n"
+    source = attention_prefix(decoder.read_text(encoding="utf-8"))
     (root / "attention.kernel.mlir").write_text(source, encoding="utf-8")
 
     rng = np.random.default_rng(161020)

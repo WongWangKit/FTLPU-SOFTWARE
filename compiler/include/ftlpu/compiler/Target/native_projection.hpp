@@ -5,7 +5,11 @@
 #include "mlir/IR/BuiltinOps.h"
 #include <optional>
 
+namespace ftlpu::compiler { struct PlanPassOptions; }
 namespace ftlpu::compiler::target {
+inline constexpr llvm::StringLiteral attention_plan_key = "ftlpu.plan.nmx2_attention";
+bool has_resident_attention(mlir::func::FuncOp);
+mlir::ArrayAttr plan_attention(mlir::func::FuncOp, const PlanPassOptions&);
 class LPUTargetModel;
 software::runtime::ExecutableHardwareConfig residentHardware(const LPUTargetModel& model);
 std::optional<software::runtime::BinaryProgram>

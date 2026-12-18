@@ -186,6 +186,20 @@ int main() try
         }
         validate_mxm_program(streamed,1,false);
     }
+    // All tail heights must also respect the single-ported ACC banks
+    // when a weight buffer cannot be reused on the nominal load edge.
+    for (unsigned rows=1;rows<=w;++rows) {
+        mm::ResidentTimeline timeline{64};
+        unsigned write = 0;
+        for (unsigned k=0;k<8;++k) {
+            auto t=timeline.next(rows,Format::Int8,{k==0,k==7},false);
+            if (k && t.compute_cycle<write+rows)
+                check(t.compute_cycle>=write &&
+                      (t.compute_cycle-write)%rtl::Config::accumulator_banks!=0,
+                      "ACC read collides with partial stripe writeback");
+            write=t.compute_cycle+rtl::Config::read_to_write;
+        }
+    }
     MxmProgram outputs;
     mm::append_single_row_stripe(outputs, 8, w+128, 3, mm::Axis::N, {false, true});
     validate_mxm_program(outputs, 1, false);

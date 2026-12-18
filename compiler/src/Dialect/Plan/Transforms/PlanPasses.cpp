@@ -11,6 +11,7 @@
 #if FTLPU_HAS_NMX2_PROJECTION
 #include "ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp"
+#include "ftlpu/compiler/Target/native_projection.hpp"
 #endif
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/raw_ostream.h"
@@ -84,7 +85,8 @@ bool usesLocalPlan(Function f, PlanPassOptions::Io io=PlanPassOptions::Io::FromP
     if (!f.getOps<kernel::IndexerScoreOp>().empty() || !f.getOps<kernel::Top512IndicesOp>().empty()) return true;
     if (!f->hasAttr("ftlpu.logical_inputs")) return !plan::canPlanUnboundProjection(f);
 #if FTLPU_HAS_NMX2_PROJECTION
-    if (io==PlanPassOptions::Io::Resident && plan::hasResidentWeightInputs(f)) return true;
+    if (io==PlanPassOptions::Io::Resident &&
+        (plan::hasResidentWeightInputs(f) || target::has_resident_attention(f))) return true;
 #endif
     return f.getBody().hasOneBlock() && f.front().getOperations().size()==2 &&
         llvm::isa<kernel::MoeOp,kernel::PackedFp4ProjectionOp>(f.front().front());
@@ -160,6 +162,8 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
                 if (mlir::failed(prepare_native_kernel(normalized))) { signalPassFailure(); return; }
                 auto plan=plan::planNativeFunction(normalized,residentMatmuls(normalized,options));
 #if FTLPU_HAS_NMX2_PROJECTION
+                if (auto attention=target::plan_attention(normalized,options))
+                    (*plan)->setAttr(target::attention_plan_key,attention);
                 if (auto moe = plan::planMoeMatmuls(normalized))
                     (*plan)->setAttr(plan::moe_plan_key, moe);
 #endif
@@ -237,6 +241,21 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
                     plan::bindNativeFunction(*saved,f,resident);
                     tensor::bindResidentMatmuls(f,resident,weightBank);
                     f->setAttr("ftlpu.bound_native_tensor",mlir::UnitAttr::get(ctx));
+                    return;
+                }
+                auto selected=(*saved)->getAttr(target::attention_plan_key);
+                auto policy=options;
+                if (selected && policy.io==PlanPassOptions::Io::FromPlan)
+                    policy.io=PlanPassOptions::Io::Resident;
+                auto attention=target::plan_attention(f,policy);
+                if (selected || attention) {
+                    if (attention!=selected)
+                        throw std::runtime_error("saved NMX2 attention tiles or policy require replanning");
+                    plan::bindNativeFunction(*saved,f);
+                    f->setAttr("ftlpu.bound_native_tensor",mlir::UnitAttr::get(ctx));
+                    f->setAttr("ftlpu.bound_nmx2_attention",attention);
+                    f->setAttr("ftlpu.nmx2_weight_bank",
+                               mlir::Builder(f.getContext()).getI64IntegerAttr(weightBank < 0 ? 0 : weightBank));
                     return;
                 }
 #endif
@@ -347,7 +366,8 @@ mlir::LogicalResult plan::verifyPlanSource(mlir::ModuleOp selected,mlir::ModuleO
     try {
         requireKernelInput(f);
         normalizePlanningKernel(f);
-        if (usesLocalPlan(f,selected->hasAttr("ftlpu.plan.resident_matmuls")
+        if (usesLocalPlan(f,(selected->hasAttr("ftlpu.plan.resident_matmuls") ||
+                            selected->hasAttr("ftlpu.plan.nmx2_attention"))
                 ? PlanPassOptions::Io::Resident : PlanPassOptions::Io::FromPlan)) {
             if (mlir::failed(prepare_native_kernel(f))) return mlir::failure();
             plan::bindNativeFunction(selected,f,savedResidentMatmuls(f,selected,{}));

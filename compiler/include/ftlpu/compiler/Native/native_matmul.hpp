@@ -216,14 +216,27 @@ struct ResidentTimeline {
     bool buffer = false;
     bool ping_pong = true;
     uint8_t activation_stream = 8;
+    uint32_t write_start = 0, write_rows = 0, write_base = 0;
 
-    Launch next(uint32_t rows, rtl::WeightFormat format, Reduction reduction, bool bf16) {
+    Launch next(uint32_t rows, rtl::WeightFormat format, Reduction reduction, bool bf16,
+                uint32_t accumulator = 0) {
         const bool raw = format == rtl::WeightFormat::Bf16Direct;
         const auto load = std::max(next_load, available[buffer]);
-        const uint64_t compute = std::max<uint64_t>(next_compute, uint64_t(load) + panel_lead(format));
+        uint64_t compute = std::max<uint64_t>(next_compute, uint64_t(load) + panel_lead(format));
+        // The backend reads one ACC row per cycle and writes it back after
+        // read_to_write. Buffer reuse can shift a partial M stripe by an odd
+        // number of beats. During an overlap both sweeps advance together:
+        // compare their banks at the first read, then take the first free phase.
+        while (!reduction.first && compute < uint64_t(write_start) + write_rows &&
+               (write_base + compute - write_start) % rtl::Config::accumulator_banks ==
+                   accumulator % rtl::Config::accumulator_banks)
+            ++compute;
         if (!rows || compute + rows + backend_offset() + result_latency + distance > UINT32_MAX)
             throw std::invalid_argument("resident MXM timeline overflow");
         const auto ready = uint32_t(compute);
+        write_start = ready + rtl::Config::read_to_write;
+        write_rows = reduction.last ? 0 : rows;
+        write_base = accumulator;
         // Retain the buffer until its last read. The RCU must retire the
         // preceding load before accepting another on this weight port.
         available[buffer] = ready + rows;
@@ -231,7 +244,7 @@ struct ResidentTimeline {
         next_compute = ready + std::max(rows, uint32_t(rtl::Config::read_to_write + 1));
         const bool selected = buffer;
         buffer = ping_pong && !buffer;
-        return {0,load,ready,rows,activation_stream,selected,reduction.backend(),0,bf16 && reduction.last,
+        return {0,load,ready,rows,activation_stream,selected,reduction.backend(),uint16_t(accumulator),bf16 && reduction.last,
                 format,raw ? Scale::None : Scale::ResidentFp32};
     }
 };

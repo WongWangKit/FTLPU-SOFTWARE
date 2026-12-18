@@ -1,4 +1,7 @@
 #include "ftlpu/compiler/Native/native_ffn.hpp"
+#include "ftlpu/compiler/Target/attention_program.hpp"
+#include "ftlpu/compiler/Native/resident_vector_program.hpp"
+#include "ftlpu/sxm/config.hpp"
 #include "ftlpu/compiler/Native/native_projection.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/software/runtime/vxm_top512_program.hpp"
@@ -9,6 +12,7 @@
 #include "ftlpu/compiler/Native/resident_ffn_schedule.hpp"
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace ftlpu::compiler::native {
 using namespace ftlpu::software::runtime;
@@ -147,8 +151,7 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
             info.depth = static_cast<U>(shape.live_k(block));
             const auto from = mxm.runs.size();
             const auto format = spec.int8_weight ? rtl::WeightFormat::Int8 : rtl::WeightFormat::Bf16Direct;
-            auto launch = timeline.next(m, format, reduction, spec.bf16_output);
-            launch.accumulator_row = static_cast<std::uint16_t>(accumulator);
+            auto launch = timeline.next(m, format, reduction, spec.bf16_output, accumulator);
             const auto panel = matmul::append(mxm, launch);
             record_runs(ctx, name, g, mxm, from, info);
             for (U b = 0; b < weight_bytes; ++b) {
@@ -590,4 +593,5 @@ BinaryProgram emit_ffn(const FfnTask& task, OperatorMap *map)
     return program;
 }
 
+#include "native_attention.inc"
 } // namespace ftlpu::compiler::native

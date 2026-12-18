@@ -1,0 +1,65 @@
+{
+  "sheet": "Qwen Kernel IR",
+  "order": 10000,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "",
+    "next_action": "复核合成输入用例，再按官方权重和缓存接口单独验证。",
+    "reviewer": "",
+    "software": "2ee3926 + dirty (codex/cmodel-c5ba286-base)",
+    "cmodel": "c5ba286 clean snapshot / LPU32 FIFO",
+    "evidence": "results/qwen_kernel_nmx2/qwen3/summary.json",
+    "icu": "results/qwen_kernel_nmx2/qwen3/result.runtime.ftlpu",
+    "command": "python -B compiler/tests/triton_attention_device_test.py --compile out/c5fifo/compiler/ftlpu-compile.exe --runner out/c5fifo/runtime/compiled_stage_file_runner.exe --target-config results/qwen_kernel_nmx2/qwen3/target.json --full --case qwen3 --output-dir tmp/qwen-nmx2-recheck",
+    "mac": "9.35858% / 21.33741%"
+  },
+  "data": {
+    "id": "Q3-DEC32",
+    "model": "Qwen3-0.6B",
+    "scope": "单层 decoder 冷启动 Prefill 含 QK Norm",
+    "shape": "B1 S32 H1024 Q16 KV8 D128 I3072",
+    "target": "LPU32 FIFO c5ba286",
+    "precision": "合成 W8A16 BF16 输出",
+    "result": "合成输入设备数值通过，待复核",
+    "error": 0.0004622257547453046,
+    "cosine": null,
+    "cycles": 2647924,
+    "mxm": "9.35858% / 21.33741%",
+    "vxm": "0.25498% / 0.58136%",
+    "timing": "设备调用 1161378 拍，净窗口扣除空闲等页 0 拍，调用外装载及交接 1486546 拍，诊断回读另计 18738 拍。",
+    "container_kib": 1751.1787109375,
+    "host_ops": 0,
+    "progress": "TTIR QKV 64×32，原生 NMX2 + NVX1，planar，权重预取 64 页，Plan 重放字节一致。",
+    "todo": "官方权重、跨步 KV 状态、Decode 和完整模型另验。",
+    "review": "当前工作树实测，未提交。仅此 Kernel IR 合成图。",
+    "detail": "BF16 输入、输出和 RoPE 表，INT8 权重，FP32 累加，按图中 BF16 边界比较。NRMSE 0.00046222575，最大绝对误差 0.015625。",
+    "pipeline": "runtime.pipeline.csv",
+    "segments": 120,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "首个输入装载至最后一次调用结束，含外存 / 净窗口。2 个 MXM Compute，16 个 VXM 槽。有效 MAC 按逻辑投影、QK、PV 计算。",
+    "idle": null,
+    "total_window": 2647924,
+    "net_window": 1161378
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/qwen_kernel_nmx2/qwen3/pipeline.html"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "逐层舍入参考，NRMSE < 0.03。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "执行镜像 SHA256 59537970c6120092eefc8f7ffc3a7ecfc23329fea1212a40367a68ead947a63f。逐块导出命令 out/c5fifo/runtime/ftlpu_icu_program_export.exe results/qwen_kernel_nmx2/qwen3/result.runtime.ftlpu <目录> --native-block <从 0 开始的块编号>",
+        "Codex"
+      ]
+    }
+  }
+}
