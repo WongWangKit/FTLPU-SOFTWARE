@@ -22,7 +22,7 @@ namespace ftlpu::compiler::schedule {
 namespace {
 
 using attention_detail::emitMem;
-using direct_domain_detail::emitMem3D;
+using direct_domain_detail::emitMemDomain;
 using attention_detail::emitSxm;
 using attention_detail::emitWavefrontBeat;
 using attention_detail::emitWavefrontTail;
@@ -475,10 +475,10 @@ int64_t emitDistributedMatrixTranspose(mlir::IRRewriter& rewriter,
             if(selectedHemisphere>=0 && h!=selectedHemisphere) continue;
             for(int64_t pair=0;pair<lanes;++pair) for(int64_t byte=0;byte<2;++byte) {
                 const auto src=inputSlices[2*pair+byte], dst=outputSlices[2*pair+byte];
-                emitMem3D(rewriter,location,target,captureStart+pair-readLatency(src),
+                emitMemDomain(rewriter,location,target,captureStart+pair-readLatency(src),
                     h*target.memory().slices_per_hemisphere+src,"read",baseRow(inputPlacement),
                     sourceBase+byte,tileRows,lanes,1,blockCount,tile,tileRows,1,1,0,-1,bank(inputPlacement));
-                emitMem3D(rewriter,location,target,captureStart+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+writeLatency(dst),
+                emitMemDomain(rewriter,location,target,captureStart+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+writeLatency(dst),
                     h*target.memory().slices_per_hemisphere+dst,"write",baseRow(outputPlacement),
                     outputBase+byte,tileRows,lanes,1,blockCount,tile,tileRows,1,1,0,-1,bank(outputPlacement));
             }
@@ -495,7 +495,7 @@ int64_t emitDistributedMatrixTranspose(mlir::IRRewriter& rewriter,
         for (int64_t stream = 0; stream < width; ++stream) {
             const int64_t slice =
                 inputSlices[static_cast<std::size_t>(stream)];
-            emitMem3D(rewriter, location, target,
+            emitMemDomain(rewriter, location, target,
                 captureStart - readLatency(slice),
                 hemisphere * target.memory().slices_per_hemisphere + slice,
                 "read", baseRow(inputPlacement), sourceBase + stream,
@@ -518,7 +518,7 @@ int64_t emitDistributedMatrixTranspose(mlir::IRRewriter& rewriter,
         for (int64_t stream = 0; stream < width; ++stream) {
             const int64_t slice =
                 outputSlices[static_cast<std::size_t>(stream)];
-            emitMem3D(rewriter, location, target,
+            emitMemDomain(rewriter, location, target,
                 captureStart + 1 + writeLatency(slice),
                 hemisphere * target.memory().slices_per_hemisphere + slice,
                 "write", baseRow(outputPlacement), outputBase + stream,
@@ -1091,7 +1091,7 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
              hemisphere < target.memory().hemispheres; ++hemisphere) {
             for (int64_t byte = 0; byte < 2; ++byte) {
                 const int64_t slice = memorySlices[2 * pair + byte];
-                emitMem3D(rewriter, location, target,
+                emitMemDomain(rewriter, location, target,
                     inputCycle - readLatency(slice),
                     hemisphere * target.memory().slices_per_hemisphere
                         + slice,
@@ -1119,7 +1119,7 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
                 const int64_t slice = memorySlices[byte];
                 const int64_t startCycle = outputCycle
                     + writeLatency(slice);
-                emitMem3D(rewriter, location, target,
+                emitMemDomain(rewriter, location, target,
                     startCycle,
                     destination * target.memory().slices_per_hemisphere
                         + slice,
@@ -1196,10 +1196,10 @@ int64_t emitVxmFeedbackImpl(mlir::IRRewriter& rewriter,
                 for (int64_t byte = 0; byte < 2; ++byte) {
                     const auto slice = scalarSlices[byte];
                     const auto latency = 2*(slice/target.streams().mem_slices_per_register_group)+2;
-                    emitMem3D(rewriter,location,target,scalarWriteEnd,
+                    emitMemDomain(rewriter,location,target,scalarWriteEnd,
                         side*target.memory().slices_per_hemisphere+slice,"read",scalarAddress,48+byte,
                         1,1,0,1,1,0,1,1,0,-1,bank(inputPlacement));
-                    emitMem3D(rewriter,location,target,scalarWriteEnd+latency,
+                    emitMemDomain(rewriter,location,target,scalarWriteEnd+latency,
                         (1-side)*target.memory().slices_per_hemisphere+slice,"write",scalarAddress,16+byte,
                         1,1,0,1,1,0,1,1,0,-1,bank(inputPlacement));
                     scalarReady=std::max(scalarReady,scalarWriteEnd+latency+2);
@@ -1742,7 +1742,7 @@ void emitPlanarNormWordReads(mlir::IRRewriter& rewriter, mlir::Location location
         for (int64_t byte = 0; byte < 2; ++byte) {
             const auto latency = *target.transport_latency(target::StreamEndpoint::Mem,
                 target::StreamEndpoint::SxmInput, kMemToSxmDirection, ids[byte]);
-            emitMem3D(rewriter, location, target, capture + row - latency,
+            emitMemDomain(rewriter, location, target, capture + row - latency,
                 side * target.memory().slices_per_hemisphere + ids[byte], "read",
                 word.address, kPlanarNormSxmInputStream + byte, count, 1, stride,
                 1, 1, 0, 1, 1, 0, -1, bank(word.p));
@@ -1789,10 +1789,10 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
             const int64_t pair=row%8, issue=gatherIssue[side]++;
             for(int64_t byte=0;byte<2;++byte) {
                 const int64_t dst=stageSlices[2*pair+byte],latency=ids[byte]/4+dst/4+2;
-                emitMem3D(rewriter,op->getLoc(),target,issue,
+                emitMemDomain(rewriter,op->getLoc(),target,issue,
                     sourceSide*target.memory().slices_per_hemisphere+ids[byte],"read",address,52+byte,
                     1,1,0,1,1,0,1,1,0,-1,bank(p));
-                emitMem3D(rewriter,op->getLoc(),target,issue+latency,
+                emitMemDomain(rewriter,op->getLoc(),target,issue+latency,
                     side*target.memory().slices_per_hemisphere+dst,"write",baseRow(feedbackOutput)+block*4+row/8,20+byte,
                     1,1,0,1,1,0,1,1,0,-1,bank(feedbackOutput));
                 gatherEnd=std::max(gatherEnd,issue+latency+4);
@@ -1822,7 +1822,7 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
             for(int64_t pair=0;pair<8;++pair) for(int64_t byte=0;byte<2;++byte) {
                 const int64_t dst=feedbackSlices[2*pair+byte];
                 const int64_t latency=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                emitMem3D(rewriter,op->getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency,
+                emitMemDomain(rewriter,op->getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency,
                     side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput)+block*4,32+side*16+byte,
                     4,8,1,1,1,0,1,1,0,-1,bank(feedbackInput));
                 transposeEnd=std::max(transposeEnd,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency+28);
@@ -1857,7 +1857,7 @@ mlir::FailureOr<mlir::Value> emitDirectPlanarNorm(mlir::IRRewriter& rewriter,
     for(int64_t byte=0;byte<2;++byte) {
         const auto dst=outputSlices[byte];
         const int64_t latency=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-        emitMem3D(rewriter,op->getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+latency,
+        emitMemDomain(rewriter,op->getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+latency,
             side*target.memory().slices_per_hemisphere+dst,"write",baseRow(result),32+byte,
             blocks*32,1,1,1,1,0,1,1,0,-1,bank(result));
         restored=std::max(restored,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+latency+blocks*32+4);
@@ -1924,13 +1924,13 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
         if (partitionedWords)
             emitPlanarNormWordReads(rewriter,location,target,side,firstCapture,captures[side]);
         for(int64_t byte=0;byte<2;++byte) {
-            if (!partitionedWords) emitMem3D(rewriter,location,target,
+            if (!partitionedWords) emitMemDomain(rewriter,location,target,
                 firstCapture-latency(E::Mem,E::SxmInput,D::East,inputIds[byte]),
                 side*target.memory().slices_per_hemisphere+inputIds[byte],
                 "read",baseRow(input),kPlanarNormSxmInputStream+byte,hidden,1,1,1,1,0,1,1,0,
                 inputBindingIndex(inputValue),bank(input));
             const int64_t tap=firstCapture+ftlpu::software::sxm_timing::wide_tile::output_offset+latency(E::SxmResult,E::Mem,D::West,replayIds[byte]);
-            emitMem3D(rewriter,location,target,tap,
+            emitMemDomain(rewriter,location,target,tap,
                 side*target.memory().slices_per_hemisphere+replayIds[byte],
                 "write_tap",baseRow(replay),32+side*16+byte,
                 hidden,1,1,1,1,0,1,1,0,-1,bank(replay));
@@ -1952,7 +1952,7 @@ int64_t emitStreamingPlanarNormImpl(mlir::IRRewriter& rewriter,
             attention_detail::identityMap(target),"wide_matrix",-1,-1,-1,blocks,32);
         for(int64_t byte=0;byte<2;++byte) {
             const auto write=capture+ftlpu::software::sxm_timing::wide_tile::output_offset+latency(E::SxmResult,E::Mem,D::West,resultIds[byte]);
-            emitMem3D(rewriter,location,target,write,
+            emitMemDomain(rewriter,location,target,write,
                 side*target.memory().slices_per_hemisphere+resultIds[byte],
                 "write",baseRow(result),32+byte,hidden,1,1,1,1,0,1,1,0,-1,bank(result));
             end=std::max(end,write+hidden+4);
@@ -2253,13 +2253,13 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                             for (int64_t pair = 0; pair < 8; ++pair) for (int64_t byte = 0; byte < 2; ++byte) {
                                 const auto rlat = *target.transport_latency(target::StreamEndpoint::Mem,
                                     target::StreamEndpoint::SxmInput,target::StreamDirection::East,src[2*pair+byte]);
-                                emitMem3D(rewriter,op.getLoc(),target,firstCapture+pair-rlat,
+                                emitMemDomain(rewriter,op.getLoc(),target,firstCapture+pair-rlat,
                                     side*target.memory().slices_per_hemisphere+src[2*pair+byte],"read",baseRow(source),16+byte,
                                     4,8,1,hidden/32,32,4,1,1,0,-1,bank(source));
                                 const auto dst = saved[2*pair+byte];
                                 const auto wlat = *target.transport_latency(target::StreamEndpoint::SxmResult,
                                     target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                                emitMem3D(rewriter,op.getLoc(),target,firstCapture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat,
+                                emitMemDomain(rewriter,op.getLoc(),target,firstCapture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat,
                                     side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput),32+side*16+byte,
                                     4,8,1,hidden/32,32,4,1,1,0,-1,bank(feedbackInput));
                                 allWrites = std::max(allWrites, firstCapture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat+hidden-4);
@@ -2301,11 +2301,11 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                     if(!nativePartition || stripe.getInt()!=4 || hidden!=128)
                                         return op.emitError("bank-striped L2 requires native paired D128 heads");
                                     for(int64_t parity=0;parity<2;++parity)
-                                        emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency+parity*32,
+                                        emitMemDomain(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency+parity*32,
                                             side*target.memory().slices_per_hemisphere+slice,"write",baseRow(destination)+parity*4,32+byte,
                                             4,8,1,hidden/64,64,8,1,1,0,-1,bank(destination)^parity);
                                 } else {
-                                emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency,
+                                emitMemDomain(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+latency,
                                     side*target.memory().slices_per_hemisphere+slice,"write",baseRow(destination),32+byte,
                                     4,8,1,hidden/32,32,4,1,1,0,-1,bank(destination));
                                 }
@@ -2327,9 +2327,9 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                             for (int64_t plane = 0; plane < static_cast<int64_t>(ids.size()); ++plane) {
                                 const int64_t latency = 2*(ids[plane]/target.streams().mem_slices_per_register_group)+2;
                                 const int64_t row = baseRow(result)+(block*groups.size()+g+member)*words;
-                                emitMem3D(rewriter,op.getLoc(),target,cycle,side*target.memory().slices_per_hemisphere+ids[plane],
+                                emitMemDomain(rewriter,op.getLoc(),target,cycle,side*target.memory().slices_per_hemisphere+ids[plane],
                                     "read",row,48+plane,words,1,1,1,1,0,1,1,0,-1,bank(result));
-                                emitMem3D(rewriter,op.getLoc(),target,cycle+latency,(1-side)*target.memory().slices_per_hemisphere+ids[plane],
+                                emitMemDomain(rewriter,op.getLoc(),target,cycle+latency,(1-side)*target.memory().slices_per_hemisphere+ids[plane],
                                     "write",row,16+plane,words,1,1,1,1,0,1,1,0,-1,bank(result));
                                 drain = std::max(drain,cycle+latency+words+1);
                             }
@@ -2360,10 +2360,10 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                 const auto src=slices(sources[c].p);
                                 for(int64_t plane=0;plane<16;++plane) {
                                     const auto latency=src[plane]/4+staged[plane]/4+2;
-                                    emitMem3D(rewriter,op.getLoc(),target,issue,
+                                    emitMemDomain(rewriter,op.getLoc(),target,issue,
                                         side*target.memory().slices_per_hemisphere+src[plane],"read",baseRow(sources[c].p),48+plane,
                                         4,1,1,1,1,0,1,1,0,-1,bank(sources[c].p));
-                                    emitMem3D(rewriter,op.getLoc(),target,issue+latency,
+                                    emitMemDomain(rewriter,op.getLoc(),target,issue+latency,
                                         (1-side)*target.memory().slices_per_hemisphere+staged[plane],"write",baseRow(feedbackOutput)+c*4,16+plane,
                                         4,1,1,1,1,0,1,1,0,-1,bank(feedbackOutput));
                                     drain=std::max(drain,issue+latency+5);
@@ -2385,12 +2385,12 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                                 const auto src=slices(source);
                                 for(int64_t pair=0;pair<8;++pair) for(int64_t byte=0;byte<2;++byte) {
                                     const auto rlat=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::SxmInput,target::StreamDirection::East,src[2*pair+byte]);
-                                    emitMem3D(rewriter,op.getLoc(),target,capture+pair-rlat,
+                                    emitMemDomain(rewriter,op.getLoc(),target,capture+pair-rlat,
                                         side*target.memory().slices_per_hemisphere+src[2*pair+byte],"read",baseRow(source),16+byte,
                                         4,8,1,1,1,0,1,1,0,-1,bank(source));
                                     const auto dst=saved[2*pair+byte];
                                     const auto wlat=*target.transport_latency(target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,target::StreamDirection::West,dst);
-                                    emitMem3D(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat,
+                                    emitMemDomain(rewriter,op.getLoc(),target,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat,
                                         side*target.memory().slices_per_hemisphere+dst,"write_tap",baseRow(feedbackInput)+c*4,32+side*16+byte,
                                         4,8,1,1,1,0,1,1,0,-1,bank(feedbackInput));
                                     drain=std::max(drain,capture+ftlpu::software::sxm_timing::wide_tile::output_offset+pair+wlat+28);
@@ -2460,10 +2460,10 @@ mlir::LogicalResult lowerL2NormSchedules(mlir::IRRewriter& rewriter,
                         previousSide=copy.side;
                         for(int64_t p=0;p<static_cast<int64_t>(ids.size());++p) {
                             const int64_t slice=ids[p], latency=2*(slice/target.streams().mem_slices_per_register_group)+2;
-                            emitMem3D(rewriter,op.getLoc(),target,copyCursor,
+                            emitMemDomain(rewriter,op.getLoc(),target,copyCursor,
                                 copy.side*target.memory().slices_per_hemisphere+slice,"read",
                                 baseRow(feedbackInput)+copy.destination,48+p,copy.words,1,1,1,1,0,1,1,0,-1,bank(feedbackInput));
-                            emitMem3D(rewriter,op.getLoc(),target,copyCursor+latency,
+                            emitMemDomain(rewriter,op.getLoc(),target,copyCursor+latency,
                                 (1-copy.side)*target.memory().slices_per_hemisphere+slice,"write",
                                 baseRow(feedbackInput)+copy.destination,16+p,copy.words,1,1,1,1,0,1,1,0,-1,bank(feedbackInput));
                             copyEnd=std::max(copyEnd,copyCursor+latency+copy.words+1);

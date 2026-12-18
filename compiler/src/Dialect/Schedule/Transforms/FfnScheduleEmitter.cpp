@@ -192,7 +192,7 @@ mlir::FailureOr<Native4ProjectionResult> emitNative4ProjectionBatch(
         // A Native4 wave traverses the 4x4 array diagonally.  Stream columns
         // 0..3 therefore have to enter on four consecutive cycles.  Reading
         // all 32 streams on every wave cycle overwrites columns that the
-        // preceding wave has not consumed yet.  Keep four closed-form 3D
+        // preceding wave has not consumed yet.  Keep four closed-form affine
         // domains (one per physical stream column), each spanning all output
         // waves and reductions.
         for (int64_t column = 0;
@@ -275,7 +275,7 @@ mlir::FailureOr<Native4ProjectionResult> emitNative4ProjectionBatch(
             return fail("reduction parity cannot be divided between activation pairs");
         for (int64_t pair = 0; pair < activationPairCount; ++pair) {
             for (int64_t byte = 0; byte < 2; ++byte) {
-                schedule::ffn_detail::FfnLoopDomain3D domain;
+                schedule::ffn_detail::FfnLoopDomain domain;
                 const int64_t reductionAddressStride =
                     activationDistributed16
                     ? target.throughput().tile_rows : 1;
@@ -289,7 +289,7 @@ mlir::FailureOr<Native4ProjectionResult> emitNative4ProjectionBatch(
                 const int64_t slice = activationDistributed16
                     ? activationSlices[byte]
                     : activationSlices[2 * pair + byte];
-                schedule::ffn_detail::emitFfnMemTransfer3D(rewriter,
+                schedule::ffn_detail::emitFfnMemTransferDomain(rewriter,
                     plan.getLoc(), startCycle + activationReadOffset
                         + pair * wavesPerPair * reductionInterval,
                     hemisphere, slice, "read", activationBase,
@@ -302,7 +302,7 @@ mlir::FailureOr<Native4ProjectionResult> emitNative4ProjectionBatch(
             scale, native4BindingIndex(weightRoute.getInput()).value_or(-1),
             localWaves, 1, parityCount, reductionInterval,
             2, parityPhaseSpan);
-        // Each physical MXM queue executes a single 3-D domain for the page:
+        // Group each page into a single affine schedule domain with axes
         // output wave, K position within a parity phase, then parity phase.
         // The phases are serial, so both can reuse activation buffer zero.
         // This removes the per-parity ICU packet without changing FU cycles.
@@ -366,7 +366,7 @@ mlir::FailureOr<Native4ProjectionResult> emitNative4ProjectionBatch(
                     target::StreamEndpoint::MxmResult, target::StreamEndpoint::Mem,
                     target::StreamDirection::West, tapSlice);
                 if (!tapLatency) return fail("MXM result has no MEM tap route");
-                schedule::ffn_detail::emitFfnMemTransfer3D(rewriter, plan.getLoc(),
+                schedule::ffn_detail::emitFfnMemTransferDomain(rewriter, plan.getLoc(),
                     drainCycle + *tapLatency, hemisphere, tapSlice, "write_tap",
                     outputBaseRow, target.streams().streams_per_direction + byte,
                     localWaves, 1, 1, outputBank);
@@ -494,7 +494,7 @@ mlir::FailureOr<mlir::Value> lowerNative4Ffn(
         // E uses carriers 16..31, W uses 0..15.
         const int64_t gateStream = physicalSr ? 8 + hemisphere * 8 : 0;
         for (int64_t byte = 0; byte < 2; ++byte) {
-            schedule::ffn_detail::FfnLoopDomain3D domain;
+            schedule::ffn_detail::FfnLoopDomain domain;
             domain.wave_count = localWaves;
             domain.wave_interval = 1;
             domain.wave_address_stride = 1;
@@ -511,12 +511,12 @@ mlir::FailureOr<mlir::Value> lowerNative4Ffn(
                 target::StreamEndpoint::VxmInput,
                 target::StreamDirection::West, upSlice);
             if (!gateLatency || !upLatency) return mlir::failure();
-            schedule::ffn_detail::emitFfnMemTransfer3D(rewriter,
+            schedule::ffn_detail::emitFfnMemTransferDomain(rewriter,
                 plan.getLoc(), swishInputCycle - *gateLatency, hemisphere,
                 gateSlice, "read", 0,
                 target.streams().streams_per_direction + gateStream + byte,
                 1, 1, 1, 0, domain);
-            schedule::ffn_detail::emitFfnMemTransfer3D(rewriter,
+            schedule::ffn_detail::emitFfnMemTransferDomain(rewriter,
                 plan.getLoc(), swishInputCycle + (physicalSr ? 9 : 0) - *upLatency, hemisphere,
                 upSlice, "read", 0,
                 target.streams().streams_per_direction + gateStream + 2 + byte,
@@ -529,7 +529,7 @@ mlir::FailureOr<mlir::Value> lowerNative4Ffn(
                 if (!copyLatency) return mlir::failure();
                 // Two LUTs delay sigmoid by eight cycles. The independent
                 // Gate copy and Up meet it at ALU stages 4 and 5 respectively.
-                schedule::ffn_detail::emitFfnMemTransfer3D(rewriter, plan.getLoc(),
+                schedule::ffn_detail::emitFfnMemTransferDomain(rewriter, plan.getLoc(),
                     swishInputCycle + 8 - *copyLatency, hemisphere, copySlice,
                     "read", 0, target.streams().streams_per_direction + gateStream + 4 + byte,
                     1, 1, 1, 0, domain);

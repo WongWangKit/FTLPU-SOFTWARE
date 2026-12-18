@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
 #include "llvm/Support/SaveAndRestore.h"
 #include "ftlpu/core/bf16.hpp"
@@ -2190,7 +2191,7 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
         return {concat(rowTiles)};
       }
       // FP32 pointwise consumers of wide projection pages run one packed
-      // channel word at a time. A channel coefficient row uses READ3D stride 0.
+      // channel word at a time. A channel coefficient row uses MEM read stride 0.
       if (auto op = llvm::dyn_cast<fc::kernel::VectorAluOp>(operation);
           op && op->hasAttr("ftlpu.vector_require_fp32") && !op.getReduce() &&
           !op.getUseImmediate() && (op.getKind()=="add" || op.getKind()=="multiply") &&
@@ -3635,11 +3636,11 @@ public:
   void set(mlir::Operation *o, llvm::StringRef name, I n) {
     o->setAttr(name, b.getI64IntegerAttr(n));
   }
-  void mem(I cycle, mlir::DictionaryAttr p, I plane, std::string opcode,
+  mlir::Operation *mem(I cycle, mlir::DictionaryAttr p, I plane, std::string opcode,
            I address, I stream, std::array<I, 3> count = {1, 1, 1},
            std::array<I, 3> stride = {0, 0, 0},
            std::array<I, 3> interval = {1, 1, 1}) {
-    emit("mem_transfer", J{{"cycle", cycle},
+    return emit("mem_transfer", J{{"cycle", cycle},
                            {"hemisphere", I(text(p, "hemisphere") == "west")},
                            {"slice", slices(p).at(plane)},
                            {"bank", field(p, "bank")},
@@ -3939,7 +3940,7 @@ public:
     auto best=regions(indices,offsets);
     // These physical queues are disjoint (overlap was handled above), so
     // independent destination words need not follow logical tensor order.
-    // Plan a source- or destination-major traversal before forming the 3D
+    // Plan a source- or destination-major traversal before forming the affine
     // domain. A token/head/feature view can otherwise fragment one affine
     // address map into thousands of tiny copies and pipeline drains.
     if(batchRows && std::set<I>(offsets.begin(),offsets.end()).size()==offsets.size()) {
@@ -5049,7 +5050,7 @@ public:
                    : key.first == -3 ? I(planner.nodes.size()) : 0;
     I dead = last.count(key) ? last.at(key) : planner.nodes.size();
     // A directly consumed producer is read concurrently with that consumer's
-    // weight domain. Disjoint SRAM rows do not permit two READ3Ds on one ICU.
+    // weight domain. Disjoint SRAM rows do not permit two MEM reads on one ICU.
     // Prove this at producer placement, before the consumer adopts its home.
     struct ConsumerQueue { mlir::DictionaryAttr home; fc::analysis::MemoryAccessInterval access; };
     std::vector<ConsumerQueue> consumerConcurrentQueues;
@@ -6529,7 +6530,7 @@ public:
             for (size_t p=0;p<sourceSlices.size();++p)
               inward &= sourceSlices[p]/s.group > destSlices[p]/s.group;
             // Ring wrap and row replacement split an otherwise contiguous
-            // source. Every disjoint READ3D run admits the same local tap.
+            // source. Every disjoint MEM read run admits the same local tap.
             if (inward) {
               auto far=s.change(dst,J{{"hemisphere",llvm::StringRef(h)=="west"?"east":"west"}});
               s.copy(from,far,words,offsets,true);
@@ -11621,7 +11622,7 @@ public:
                             std::pair{"group_count", "group_interval"}})
             span += (integer(copy, axis.first, 1) - 1) *
                     integer(copy, axis.second, 1);
-          // A native WS result has a complete WRITE3D domain. Its span
+          // A native WS result has a complete MEM write domain. Its span
           // already counts the M rows; only the superlane skew is left.
           auto transfer=llvm::dyn_cast<fc::schedule::MemTransferOp>(copy);
           const bool nativeDrain=tightSerial && transfer && transfer.getOpcode()=="write" &&
@@ -11752,7 +11753,7 @@ public:
         s.cursor = parallelEnd + 96;
       } else {
         // Native WS reduction timelines cover both the ACC tail and final
-        // writes. The linker also accounts for every relocated WRITE3D span
+        // writes. The linker also accounts for every relocated MEM write span
         // and skew in end. Avoid a second generic drain on these pages;
         // the next page still gets its full runtime-validated ingress guard.
         const auto tiles=node.function.getOps<fc::schedule::NativeW8TileOp>();

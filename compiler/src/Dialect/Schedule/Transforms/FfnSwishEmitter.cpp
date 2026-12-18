@@ -31,7 +31,7 @@ mlir::Value emitFfnSwishResultTile(mlir::IRRewriter& rewriter,
     llvm::ArrayRef<int64_t> hiddenSlices, mlir::Value output,
     int64_t inputCycle, int64_t mTile, int64_t pair,
     int64_t sourceHemisphere, int64_t rowCount, bool mirroredBroadcast,
-    FfnLoopDomain3D outerDomain, bool directParityDomain,
+    FfnLoopDomain outerDomain, bool directParityDomain,
     int64_t pipelineLatency)
 {
     // The eight active SwiGLU columns are followed by eight passive columns
@@ -67,7 +67,7 @@ mlir::Value emitFfnSwishResultTile(mlir::IRRewriter& rewriter,
     const auto emitWrite = [&](int64_t slice, int64_t address,
                                int64_t firstRow, int64_t byte,
                                int64_t hemisphere, int64_t stream,
-                               FfnLoopDomain3D domain,
+                               FfnLoopDomain domain,
                                llvm::StringRef kind) {
         const auto latency = target.transport_latency(
             target::StreamEndpoint::VxmResult,
@@ -83,12 +83,12 @@ mlir::Value emitFfnSwishResultTile(mlir::IRRewriter& rewriter,
             innerCount, stream + byte, 1, 0,
             rewriter.getStringAttr("east"), plan.getHidden0Address(),
             placement, innerCount * tile);
-        setFfnLoopDomain3D(write.getOperation(), rewriter, domain);
+        setFfnLoopDomain(write.getOperation(), rewriter, domain);
         lastHidden = write.getOutput();
     };
 
     if (!distributed16) {
-        FfnLoopDomain3D domain = outerDomain;
+        FfnLoopDomain domain = outerDomain;
         for (int64_t byte = 0; byte < 2; ++byte) {
             const int64_t slice = hiddenSlices[2 * (nblock % 2) + byte];
             const int64_t address = hiddenBaseRow
@@ -125,7 +125,7 @@ mlir::Value emitFfnSwishResultTile(mlir::IRRewriter& rewriter,
                     target::StreamEndpoint::Mem,
                     target::StreamDirection::East, slice);
                 if (!latency) continue;
-                emitFfnMemTransfer3D(rewriter, plan.getLoc(),
+                emitFfnMemTransferDomain(rewriter, plan.getLoc(),
                     inputCycle + tokenLane + kVxmSwishLatency + *latency
                         + egressCommitPhase,
                     destination, slice, "write", address,
@@ -135,7 +135,7 @@ mlir::Value emitFfnSwishResultTile(mlir::IRRewriter& rewriter,
             lastHidden = output;
             continue;
         }
-        FfnLoopDomain3D domain = outerDomain;
+        FfnLoopDomain domain = outerDomain;
         domain.wave_count = occurrenceCount;
         domain.wave_interval = blockRows;
         domain.wave_address_stride = 1;

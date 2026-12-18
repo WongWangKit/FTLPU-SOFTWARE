@@ -151,7 +151,7 @@ private:
                     else if (p == value_) offset = localHeads * blocks * tokens;
                     else if (p == decay_ || p == beta_) offset = localHeads;
                 }
-                direct_domain_detail::emitMem3D(rewriter_,op_.getLoc(),target_,
+                direct_domain_detail::emitMemDomain(rewriter_,op_.getLoc(),target_,
                     cycle+(write?1:-1)*(slice/target_.streams().mem_slices_per_register_group),
                     side*target_.memory().slices_per_hemisphere+slice,
                     write?"write":"read",baseRow(p)+address+offset,
@@ -208,7 +208,7 @@ private:
                     const auto latency=write
                         ?target_.transport_latency(endpoint,target::StreamEndpoint::Mem,target::StreamDirection::West,slice).value()
                         :target_.transport_latency(target::StreamEndpoint::Mem,endpoint,target::StreamDirection::East,slice).value();
-                    direct_domain_detail::emitMem3D(rewriter_,loc,target_,cycle+(write?latency:-latency),
+                    direct_domain_detail::emitMemDomain(rewriter_,loc,target_,cycle+(write?latency:-latency),
                         side*target_.memory().slices_per_hemisphere+slice,write?"write":"read",
                         baseRow(p)+address,stream+byte,count,1,stride,1,1,0,1,1,0,-1,bank(p));
                 }
@@ -221,7 +221,7 @@ private:
                 alu(t-1,1,"bypass","previous","immediate",1,true,false,false,true);
                 for(int64_t side=0;side<2;++side)for(int64_t byte=0;byte<2;++byte){
                     const auto slice=sliceAt(p,plane+byte);
-                    direct_domain_detail::emitMem3D(rewriter_,loc,target_,t+2+slice/4,
+                    direct_domain_detail::emitMemDomain(rewriter_,loc,target_,t+2+slice/4,
                         side*target_.memory().slices_per_hemisphere+slice,"write",baseRow(p)+address,
                         (1-side)*8+byte,1,1,0,1,1,0,1,1,0,-1,bank(p));
                 }
@@ -241,7 +241,7 @@ private:
                 for(int64_t side=0;side<2;++side){
                     for(int64_t row=0;row<8;++row)for(int64_t byte=0;byte<2;++byte){
                         const auto& p=constants[row]; const auto slice=sliceAt(p.p,p.plane+byte);
-                        direct_domain_detail::emitMem3D(rewriter_,loc,target_,t-edge+slice/4,
+                        direct_domain_detail::emitMemDomain(rewriter_,loc,target_,t-edge+slice/4,
                             side*target_.memory().slices_per_hemisphere+slice,"read",baseRow(p.p)+p.address,
                             16+2*row+byte,1,1,0,1,1,0,1,1,0,-1,bank(p.p));
                     }
@@ -264,7 +264,7 @@ private:
                     }
                     for(int64_t byte=0;byte<2;++byte){
                         const auto slice=sliceAt(product_,byte);
-                        direct_domain_detail::emitMem3D(rewriter_,loc,target_,t+5+edge-slice/4,
+                        direct_domain_detail::emitMemDomain(rewriter_,loc,target_,t+5+edge-slice/4,
                             side*target_.memory().slices_per_hemisphere+slice,"write",baseRow(product_)+lane,
                             32+byte,1,1,0,1,1,0,1,1,0,-1,bank(product_));
                     }
@@ -375,7 +375,7 @@ private:
                             int64_t count,int64_t stride,int64_t stream,target::StreamEndpoint endpoint){
             const auto latency=target_.transport_latency(target::StreamEndpoint::Mem,endpoint,
                 target::StreamDirection::East,slice).value();
-            direct_domain_detail::emitMem3D(rewriter_,loc,target_,cycle-latency,
+            direct_domain_detail::emitMemDomain(rewriter_,loc,target_,cycle-latency,
                 side*target_.memory().slices_per_hemisphere+slice,"read",address,stream,
                 count,1,stride,1,1,0,1,1,0,-1,0);
         };
@@ -415,7 +415,7 @@ private:
                         const auto slice=out.pair+byte;
                         const auto latency=target_.transport_latency(target::StreamEndpoint::MxmResult,
                             target::StreamEndpoint::Mem,target::StreamDirection::West,slice).value();
-                        direct_domain_detail::emitMem3D(rewriter_,loc,target_,compute+target_.mxm_first_result_latency()+latency,
+                        direct_domain_detail::emitMemDomain(rewriter_,loc,target_,compute+target_.mxm_first_result_latency()+latency,
                             side*target_.memory().slices_per_hemisphere+slice,"write",out.base+mb*32*out.words()+nb,32+byte,
                             32,1,out.words(),1,1,0,1,1,0,-1,0);
                     }
@@ -437,7 +437,7 @@ private:
         int64_t cursor=64;
         const auto emitMem=[&](int64_t cycle,int64_t side,int64_t slice,int64_t memoryBank,
                 bool write,int64_t address,int64_t count,int64_t stride,int64_t stream){
-            direct_domain_detail::emitMem3D(rewriter_,loc,target_,cycle,
+            direct_domain_detail::emitMemDomain(rewriter_,loc,target_,cycle,
                 side*target_.memory().slices_per_hemisphere+slice,write?"write":"read",
                 address,stream,count,1,stride,1,1,0,1,1,0,-1,memoryBank);
         };
@@ -508,7 +508,7 @@ private:
             for(const auto& issue:epoch.program.mem){
                 const auto& m=issue.instruction;
                 if(m.address.outer_group_size!=1)throw std::runtime_error("native GDN non-affine domain");
-                direct_domain_detail::emitMem3D(rewriter_,loc,target_,start+issue.cycle,
+                direct_domain_detail::emitMemDomain(rewriter_,loc,target_,start+issue.cycle,
                     issue.side*target_.memory().slices_per_hemisphere+issue.slice,
                     m.opcode==MemDomainOperation::Read?"read":"write",m.address.base_address,
                     // The public runtime uses the fixed cross-hemisphere VXM

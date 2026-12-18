@@ -48,6 +48,4 @@ std::unique_ptr<mlir::Pass> create_assign_weight_bank_pass(
 std::unique_ptr<mlir::Pass> create_compress_schedule_pass();
 std::unique_ptr<mlir::Pass> create_verify_schedule_pass();
 std::unique_ptr<mlir::Pass> create_lower_schedule_to_command_pass();
-std::unique_ptr<mlir::Pass>
-create_lower_standalone_ffn_up_to_3d_command_pass();
 } // namespace ftlpu::compiler

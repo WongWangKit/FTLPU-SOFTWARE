@@ -576,7 +576,7 @@ def main() -> None:
                                 or integer_attr(line, "outer_inner_stride") != 4
                                 or integer_attr(line, "outer_group_stride") != 384):
                             raise AssertionError(
-                                "QKV weight READ_3D lost its blocked outer "
+                                "QKV weight MEM read lost its blocked outer "
                                 f"output-group address: {line.strip()}"
                             )
                     if binding == 5:
@@ -757,7 +757,7 @@ def main() -> None:
     if len([command for commands in softmax_mem_commands.values()
             for command in commands]) > 68 or softmax_mem_workload != 15_360:
         raise AssertionError(
-            "Softmax MEM work axis is not represented by maximal closed 3-D "
+            "Softmax MEM work axis is not represented by maximal closed affine "
             "domains: "
             f"instructions={sum(len(commands) for commands in softmax_mem_commands.values())}, "
             f"expanded_work={softmax_mem_workload}"
@@ -961,7 +961,7 @@ def main() -> None:
             or qkv_weight_workloads != expected_qkv_weight_workloads
             or qkv_weight_domains != expected_qkv_weight_domains):
         raise AssertionError(
-            "QKV weight READ_3D domains lost the complete reduction/half "
+            "QKV weight READ_affine domains lost the complete reduction/half "
             "merge: "
             f"reads={qkv_weight_reads}, workloads={qkv_weight_workloads}, "
             f"domains={qkv_weight_domains}"
@@ -988,7 +988,7 @@ def main() -> None:
             or o_projection_weight_workload != 73_728
             or o_projection_weight_domains != {(48, 24): 16}):
         raise AssertionError(
-            "O-projection weight reads were not emitted as one maximal 3-D "
+            "O-projection weight reads were not emitted as one maximal affine "
             "domain per physical MEM queue: "
             f"reads={o_projection_weight_reads}, "
             f"workload={o_projection_weight_workload}, "
@@ -1004,7 +1004,7 @@ def main() -> None:
             or ffn_projection_weight_workloads
             != expected_projection_workloads):
         raise AssertionError(
-            "Gate/Up weight reads were not emitted as maximal closed 3-D "
+            "Gate/Up weight reads were not emitted as maximal closed affine "
             f"domains: observed={ffn_projection_weight_reads}, "
             f"expected={expected_projection_reads}, "
             f"workloads={ffn_projection_weight_workloads}, "
@@ -1030,7 +1030,7 @@ def main() -> None:
     if ([count for _, count in ordered_activation_pages]
             != [140, 140]):
         raise AssertionError(
-            "Gate/Up activation READ_3D domains are not one full projection "
+            "Gate/Up activation READ_affine domains are not one full projection "
             "per bank-resident page: "
             f"observed={ordered_activation_pages}"
         )
@@ -1060,7 +1060,7 @@ def main() -> None:
                 and direct_swish_write_workloads
                 != expected_direct_swish_workloads):
             raise AssertionError(
-                "FFN direct Swish WRITE_3D domains do not cover W6/W7 and "
+                "FFN direct Swish WRITE_affine domains do not cover W6/W7 and "
                 "E14/E15 exactly: "
                 f"total_output_workload={total_swish_workload}, "
                 f"observed={direct_swish_write_workloads}, "

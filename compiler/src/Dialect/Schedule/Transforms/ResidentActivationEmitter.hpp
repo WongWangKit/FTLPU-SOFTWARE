@@ -50,9 +50,9 @@ mlir::LogicalResult emitResidentActivation(mlir::IRRewriter& r,kernel::VectorAlu
             for (int64_t side=0;side<2;++side) {
                 const auto edge=at+side*(rows+hop);
                 const auto base=out.base+side*rows;
-                direct_domain_detail::emitMem3D(r,loc,target,edge,side*perSide+slice,
+                direct_domain_detail::emitMemDomain(r,loc,target,edge,side*perSide+slice,
                     "read",base,reverse+20+b,rows,1,1,1,1,0,1,1,0,-1,out.bank);
-                direct_domain_detail::emitMem3D(r,loc,target,edge+hop,(1-side)*perSide+slice,
+                direct_domain_detail::emitMemDomain(r,loc,target,edge+hop,(1-side)*perSide+slice,
                     "write",base,20+b,rows,1,1,1,1,0,1,1,0,-1,out.bank);
             }
         }
@@ -76,7 +76,7 @@ mlir::LogicalResult emitResidentActivation(mlir::IRRewriter& r,kernel::VectorAlu
             const auto row=access.offset+(offset/access.rowChunk)*access.groupStride+
                 (offset%access.rowChunk)*access.rowStride;
             const int64_t chunk=std::min<int64_t>(count,access.rowChunk);
-            direct_domain_detail::emitMem3D(r,loc,target,at,side*perSide+slice,
+            direct_domain_detail::emitMemDomain(r,loc,target,at,side*perSide+slice,
                 read?"read":"write",p.base+row,stream,chunk,ii,access.rowStride,
                 count/chunk,ii*chunk,access.groupStride,1,1,0,-1,p.bank);
         };
@@ -244,7 +244,7 @@ mlir::LogicalResult emitResidentActivation(mlir::IRRewriter& r,kernel::VectorAlu
                 access.rowChunk=std::min<int64_t>(rows,access.rowChunk);
             }
             const auto physicalSide=read?side:1-side;
-            direct_domain_detail::emitMem3D(r,loc,target,edge+(read?-latency:latency),
+            direct_domain_detail::emitMemDomain(r,loc,target,edge+(read?-latency:latency),
                 physicalSide*target.memory().slices_per_hemisphere+slice,read?"read":"write",
                 storage.base+access.offset,stream,access.rowChunk,interval,access.rowStride,
                 rows/access.rowChunk,interval*access.rowChunk,access.groupStride,

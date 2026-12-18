@@ -589,7 +589,7 @@ int64_t AttentionScheduleEmitter::emitSoftmax(
     emitPlannedTransfers(normalizeTransfers);
     // Probability-pack slices that are not used by score, exp, or mask have
     // one write per work and no intervening command on their physical ICU.
-    // Plan the complete work axis before emitting its native 3-D domain.
+    // Plan the complete work axis before emitting its native affine domain.
     std::sort(pendingPackWrites.begin(), pendingPackWrites.end(),
         [](const ProbabilityPackWrite& lhs,
             const ProbabilityPackWrite& rhs) {
@@ -622,7 +622,7 @@ int64_t AttentionScheduleEmitter::emitSoftmax(
                 < std::tie(rhs.queue, rhs.bank, rhs.cycle, rhs.opcode);
         });
     for (const PlannedMemTransfer& transfer : deferredMemTransfers) {
-        direct_domain_detail::emitMem3D(
+        direct_domain_detail::emitMemDomain(
             rewriter_, op_.getLoc(), target_, transfer.cycle,
             transfer.queue, transfer.opcode, transfer.address,
             transfer.stream, transfer.repeat_count,
@@ -694,13 +694,13 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
                         const auto wr = target_.transport_latency(target::StreamEndpoint::SxmResult,
                             target::StreamEndpoint::Mem, target::StreamDirection::West, destination);
                         if (!rd || !wr) return -1;
-                        direct_domain_detail::emitMem3D(rewriter_, op_.getLoc(), target_,
+                        direct_domain_detail::emitMemDomain(rewriter_, op_.getLoc(), target_,
                             start + pair - *rd, h * target_.memory().slices_per_hemisphere + source,
                             "read", layout.probabilityPackAddress(work->query_head, work->query_block, 0),
                             16 + byte, tileRows, lanes, 1, tokenBlocks, tile, tileRows,
                             1, 1, 0, -1, packBank);
                         const int64_t writeStart = start + ftlpu::software::sxm_timing::wide_tile::output_offset + pair + *wr;
-                        direct_domain_detail::emitMem3D(rewriter_, op_.getLoc(), target_,
+                        direct_domain_detail::emitMemDomain(rewriter_, op_.getLoc(), target_,
                             writeStart, h * target_.memory().slices_per_hemisphere + destination,
                             "write", layout.probabilityDiagonalAddress(work->query_head, work->query_block, 0, 0),
                             32 + byte, tileRows, lanes, 1, tokenBlocks, tile, tileRows,
@@ -814,7 +814,7 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
             const int64_t readLatency = memToSxm
                 - packSlice
                     / target_.streams().mem_slices_per_register_group;
-            direct_domain_detail::emitMem3D(
+            direct_domain_detail::emitMemDomain(
                 rewriter_, op_.getLoc(), target_, capture - readLatency,
                 hemisphere * target_.memory().slices_per_hemisphere
                     + packSlice,
@@ -829,7 +829,7 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
                 target::StreamEndpoint::Mem,
                 target::StreamDirection::West, diagonalSlice);
             if (!writeLatency) return -1;
-            direct_domain_detail::emitMem3D(
+            direct_domain_detail::emitMemDomain(
                 rewriter_, op_.getLoc(), target_,
                 capture + 1 + *writeLatency,
                 hemisphere * target_.memory().slices_per_hemisphere
@@ -853,7 +853,7 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
                 const int64_t latency = memToSxm
                     - slice
                         / target_.streams().mem_slices_per_register_group;
-                direct_domain_detail::emitMem3D(
+                direct_domain_detail::emitMemDomain(
                     rewriter_, op_.getLoc(), target_, capture - latency,
                     hemisphere * target_.memory().slices_per_hemisphere
                         + slice,
@@ -888,7 +888,7 @@ int64_t AttentionScheduleEmitter::emitProbabilityTranspose(int64_t packEnd)
                     target::StreamEndpoint::Mem,
                     target::StreamDirection::West, slice);
                 if (!latency) return -1;
-                direct_domain_detail::emitMem3D(
+                direct_domain_detail::emitMemDomain(
                     rewriter_, op_.getLoc(), target_,
                     capture + 1 + *latency,
                     hemisphere * target_.memory().slices_per_hemisphere

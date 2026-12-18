@@ -1,13 +1,13 @@
 # Qwen2.5-1.5B decoder 层
 
-本目录提供 `seq_len=32` 和 `seq_len=128` 两套Kernel IR decoder 层输入。
+本目录提供 `seq_len=32` 和 `seq_len=128` 两套 Kernel IR decoder 层输入。
 两者均采用 Qwen2.5-1.5B 的真实尺寸：hidden size 1536、intermediate size
 8960、12 个 Q head、2 个 KV head、head dimension 128、RoPE theta 1,000,000，
 以及 RMSNorm epsilon 1e-6。
 
-## 当前 seq32 状态
+## 历史 seq32 数据
 
-完整层流程现在把Kernel IR 依次 lower 到 Plan IR、Tensor IR、Stream IR，
+以下记录早于 NMX2 迁移。完整层流程从 Kernel IR 依次 lower 到 Tensor IR、Stream IR，
 再直接生成各功能单元的闭式 Schedule 域和 raw hardware Command 包。标准路径固定
 设置 `ftlpu.command_lowering = "direct"`、`ftlpu.icu_compression = "none"` 和
 `ftlpu.mem_slice_program = false`；不会先生成逐 cycle 细指令再做压缩。
@@ -22,7 +22,7 @@
 | 序列化物理队列数 | 226 |
 | Raw FU 域总数 | 19,876 |
 | 逻辑 ICU 指令总数 | 38,880 = 19,876 条工作包 + 19,004 条时长 NOP |
-| MEM READ/WRITE_3D / WRITE_READ_2D / MXM load / dequant / compute 域 | 17,944 / 384 / 292 / 232 / 226 |
+| MEM read/write / WRITE_READ_2D / MXM load / dequant / compute 域 | 17,944 / 384 / 292 / 232 / 226 |
 | VXM / SXM 域 | 662 / 136 |
 | 物理 iMEM word | 78,290 |
 | counter 展开后的工作量 | 6,652,186 次发射 |
@@ -67,7 +67,7 @@ direct lowering 阶段拆域，并由 VXM 流水延迟结果，保证 read 域�
 write 域。
 
 每个物理 `(hemisphere, slice, bank)` MEM ICU 只有一份 iMEM、一个指令 FIFO 和一个
-PC。`READ_3D`、`WRITE_3D`、`WRITE_TAP_3D` 以及外部链接进来的
+PC。`MEM read`、`MEM write`、`WriteTap` 以及外部链接进来的
 `MEM_WRITE_SYNC` 都在这一个队列中执行。SRAM 即使有独立读写端口，也不能交错执行
 两条 ICU 粗指令。RoPE pair 域和发生别名的 residual 域由各自 schedule emitter
 直接按硬件顺序生成，因此每个队列最多只需要一个 live FU-domain context。CModel
@@ -121,17 +121,17 @@ RoPE staging 地址；最后一次写入完成后，才统一读取这些结果�
 K projection 和 K RoPE 也按同样顺序执行。`on` 模式保留按输出组交叠的
 projection/RoPE 流水。这个开关控制 projection 与 RoPE 的跨阶段重叠；已有的
 MXM 内部执行流水和动态 C2C 页面传输并不由它控制。分阶段使用 `ftlpu-opt` 时，
-可在 Kernel IR 到 Stream 阶段设置一次；后续工具会从 IR 中继承
+可在 Kernel 到 Stream 阶段设置一次；后续工具会从 IR 中继承
 `ftlpu.projection_rope_overlap` 属性，也可以再次用命令行显式覆盖。
 
 seq32 串行 Q RoPE 会先把所有 A/B 乘积写入现有的按 head 分配的 product SRAM，
 再统一执行 combine 和 Query-IW 写回。12 个 head、每个 head 两组 rotary pair 的
-源数据读取合成每个物理 staging MEM 队列一条 `READ_3D`（`counts=(4,2,24)`）；
+源数据读取合成每个物理 staging MEM 队列一条 `MEM read`（`counts=(4,2,24)`）；
 该读取域执行期间不会插入同队列的结果写入。随后 Query-IW 的结果写回也合成
-每个物理 bank 队列一条 `WRITE_3D`（`counts=(4,2,12)`）。
+每个物理 bank 队列一条 `MEM write`（`counts=(4,2,12)`）。
 
 在 seq32 串行配置下，Q、K、V projection 的激活和权重读取现已直接 lower
-为每个参与的物理 MEM ICU 各一条 `READ_3D`。第三维覆盖全部输出半组：Q 为
+为每个参与的物理 MEM ICU 各一条 `MEM read`。第三维覆盖全部输出半组：Q 为
 24，K/V 各为 4。V 的跨半球输出搬运也移到完整 V projection 之后，避免打断
 读取域；C2C 权重页同步及结果写入仍是独立的 MEM ICU 指令。
 
@@ -177,7 +177,7 @@ python compiler/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py `
 ```powershell
 python compiler/tests/qwen2_5_1_5b_decode_reference_test.py
 ctest --test-dir build-ftlpu-vs2026-direct -C Release `
-  -R "resident_matmul_plan_test|standalone_ffn_up_native_compile_test|ffn_swish_emitter_test|schedule_trace_weight_page_test" `
+  -R "macro_domain_lowering_test|native_ffn_device_test|ffn_swish_emitter_test|schedule_trace_weight_page_test" `
   --output-on-failure
 ```
 
@@ -206,7 +206,7 @@ build-ftlpu-vs2026-direct/runtime/ftlpu_icu_program_export.exe `
 counter 展开工作量。每个 `*.icu.csv` 对应一个物理 ICU；每行是一条 ICU 粗指令，
 包含物理 `pc_word`、循环域、解码字段和完整 96/128-bit 原始编码。没有静态任务的
 ICU 也保留为空文件。每个物理 `(hemisphere, slice, bank)` MEM ICU 只有一个 CSV，
-`READ_3D`、`WRITE_3D`、`WRITE_TAP_3D` 和 `MEM_WRITE_SYNC` 按 PC 顺序放在同一文件中。
+`MEM read`、`MEM write`、`WriteTap` 和 `MEM_WRITE_SYNC` 按 PC 顺序放在同一文件中。
 带 `_read.icu.csv` 或 `_write.icu.csv` 后缀的是统一前的旧导出；重新运行 exporter 时会
 先清掉输出目录内残留的 `*.icu.csv`。这个基础镜像的 C2C 文件为空，因为它只包含
 静态计算程序和 page-use metadata，尚未由 `ModelSession` 链接动态 C2C 指令。

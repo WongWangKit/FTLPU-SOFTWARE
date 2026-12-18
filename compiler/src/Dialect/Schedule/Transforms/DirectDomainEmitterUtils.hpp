@@ -10,7 +10,7 @@ namespace ftlpu::compiler::schedule::direct_domain_detail {
 // Materialize exactly one operator-owned MEM domain.  Unlike emitMem(), this
 // helper never inspects an earlier operation and therefore cannot choose a
 // loop dimension from incidental emission order.
-inline void emitMem3D(mlir::IRRewriter& rewriter, mlir::Location location,
+inline void emitMemDomain(mlir::IRRewriter& rewriter, mlir::Location location,
     const target::LPUTargetModel& target, int64_t cycle, int64_t queue,
     llvm::StringRef opcode, int64_t address, int64_t packedStream,
     int64_t repeatCount, int64_t repeatInterval, int64_t addressStride,

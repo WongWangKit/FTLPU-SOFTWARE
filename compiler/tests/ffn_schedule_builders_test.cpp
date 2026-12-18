@@ -29,7 +29,7 @@ void checkAffineProjection()
     const auto buffers = static_cast<std::size_t>(
         target.throughput().mxm_weight_buffers);
     // Check every output-pair boundary, including the startup pair. The
-    // same closed 3-D load domain must remain legal for one or several
+    // same closed affine load domain must remain legal for one or several
     // activation tiles.
     for (int64_t tokens : {tile, 2 * tile, 4 * tile}) {
         auto projection = schedule::planFfnProjectionTimeline(
@@ -43,7 +43,7 @@ void checkAffineProjection()
         for (std::size_t index = 0; index < blocks.size(); ++index) {
             require(blocks[index].weight_compute_cycle
                         - blocks[index].dequant_start == lead,
-                "dual-MXM load phase changed within a direct 3-D domain");
+                "dual-MXM load phase changed within a direct affine domain");
             if (index >= buffers)
                 require(blocks[index].dequant_start
                         >= blocks[index - buffers].tiles.back().compute_cycle

@@ -75,12 +75,10 @@ th{background:#edf2f7}a{color:#24589a}p{line-height:1.7}</style>
 <h1>LPU32 prefill：1 / 8 条权重 stream 对照</h1>
 <p>单 MXM、W8A16、K=128、N=64，8 个权重块，两个 weight buffer 交替复用。
 真实 MEM → SR → MXM → ACC → MEM 数据通路；全部输出与 CPU 参考以及 8-stream 基线比较。</p>
-<p>seq32 / seq64：单 stream 没有增加稳态空泡，首次计算晚 28 cycles。
-seq16：单 stream 每次块切换等待 16 cycles，7 次切换共 112 cycles。</p>
 <table><tr><th>Tokens</th><th>权重 streams</th><th>首次计算 cycle</th><th>计算发射 cycles</th>
 <th>内部空泡 cycles</th><th>最大绝对误差</th><th>实际流水</th></tr>ROWS</table>
 <p>范围：输入预先驻留 MEM，不含 DDR/C2C、完整 decoder 层或编译器 direct lowering。
-单 stream 使用 LOAD_COLUMN_3D，8-stream 使用 FU 兼容路径；未裁减物理 SR 数量。流水中的 MXM Compute 表示 tile0 计算发射，
+流水中的 MXM Compute 表示 tile0 计算发射，
 MEM 行展示所有 tile 的实际传输。</p><p><a href="summary.json">数值与周期报告</a> / <a href="test.log">运行日志</a></p></html>'''
     (out / 'index.html').write_text(page.replace('ROWS', ''.join(rows)), encoding='utf-8')
     print(out / 'index.html')

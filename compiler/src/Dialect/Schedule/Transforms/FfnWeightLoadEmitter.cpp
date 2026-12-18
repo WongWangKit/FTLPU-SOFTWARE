@@ -17,8 +17,8 @@ int64_t functionArgumentIndex(mlir::Value value) {
 
 } // namespace
 
-void setFfnLoopDomain3D(mlir::Operation* operation,
-    mlir::OpBuilder& builder, FfnLoopDomain3D domain) {
+void setFfnLoopDomain(mlir::Operation* operation,
+    mlir::OpBuilder& builder, FfnLoopDomain domain) {
   assert(domain.wave_count > 0 && domain.wave_interval > 0
       && domain.group_count > 0 && domain.group_interval > 0
       && "FFN loop domains require positive counts and intervals");
@@ -44,24 +44,24 @@ void setFfnLoopDomain3D(mlir::Operation* operation,
   }
 }
 
-MemReadOp emitFfnMemRead3D(mlir::IRRewriter& rewriter,
+MemReadOp emitFfnMemReadDomain(mlir::IRRewriter& rewriter,
     mlir::Location location, mlir::Value input, int64_t cycle,
     int64_t duration, int64_t streamBase, int64_t streamCount,
     int64_t registerId, mlir::StringAttr direction, mlir::StringAttr role,
     mlir::DictionaryAttr address, mlir::DictionaryAttr placement,
-    int64_t bytes, FfnLoopDomain3D domain) {
+    int64_t bytes, FfnLoopDomain domain) {
   auto read = rewriter.create<MemReadOp>(location, input, cycle, duration,
       streamBase, streamCount, registerId, direction, role, address,
       placement, bytes);
-  setFfnLoopDomain3D(read.getOperation(), rewriter, domain);
+  setFfnLoopDomain(read.getOperation(), rewriter, domain);
   return read;
 }
 
-MemTransferOp emitFfnMemTransfer3D(mlir::IRRewriter& rewriter,
+MemTransferOp emitFfnMemTransferDomain(mlir::IRRewriter& rewriter,
     mlir::Location location, int64_t cycle, int64_t hemisphere,
     int64_t slice, llvm::StringRef opcode, int64_t address,
     int64_t packedStream, int64_t repeatCount, int64_t repeatInterval,
-    int64_t addressStride, int64_t bank, FfnLoopDomain3D domain,
+    int64_t addressStride, int64_t bank, FfnLoopDomain domain,
     int64_t addressBinding, llvm::StringRef addressBindingAccess,
     int64_t weightPage, int64_t logicalBaseRow) {
   mlir::OperationState state(location, MemTransferOp::getOperationName());
@@ -117,14 +117,14 @@ MemTransferOp emitFfnMemTransfer3D(mlir::IRRewriter& rewriter,
   return llvm::cast<MemTransferOp>(rewriter.create(state));
 }
 
-MxmIssueOp emitFfnMxmIssue3D(mlir::IRRewriter& rewriter,
+MxmIssueOp emitFfnMxmIssueDomain(mlir::IRRewriter& rewriter,
     mlir::Location location, int64_t cycle, int64_t unit,
     llvm::StringRef opcode, int64_t weightBuffer, int64_t weightColumn,
     int64_t activationStream, int64_t outputStream,
     int64_t accumulatorAddress, int64_t accumulatorRowStride,
     llvm::StringRef accumulatorDestination, bool accumulatorClear,
     llvm::StringRef dataFormat, llvm::StringRef accumulatorOutputFormat,
-    const FfnMxmDomain3D& domain) {
+    const FfnMxmDomain& domain) {
   mlir::OperationState state(location, MxmIssueOp::getOperationName());
   state.addAttributes({
       rewriter.getNamedAttr("cycle", rewriter.getI64IntegerAttr(cycle)),
@@ -207,9 +207,9 @@ MxmLoadOp emitFfnWeightTile(
     float scale, int64_t startCycle, int64_t baseRow, int64_t hemisphere,
     int64_t localMxm, int64_t unit, int64_t weightBuffer, bool localDequant,
     int64_t bank, int64_t pageIndex, int64_t logicalBaseRow,
-    mlir::DictionaryAttr bindingPlacement, FfnLoopDomain3D domain,
+    mlir::DictionaryAttr bindingPlacement, FfnLoopDomain domain,
     llvm::StringRef weightBufferMode,
-    std::optional<FfnLoopDomain3D> mxmControlDomain,
+    std::optional<FfnLoopDomain> mxmControlDomain,
     bool emitMxmControl, int64_t weightSyncGroup) {
   const auto &throughput = target.throughput();
   const int64_t duration = throughput.mxm_rows / throughput.lanes_per_tile;
@@ -253,7 +253,7 @@ MxmLoadOp emitFfnWeightTile(
         attributes.set("logical_base_row",
                        rewriter.getI64IntegerAttr(logicalBaseRow + (columnLoad ? duration - 1 : 0)));
       }
-      auto read = emitFfnMemRead3D(
+      auto read = emitFfnMemReadDomain(
           rewriter, location, rawRoute.getInput(), startCycle - latency + (columnLoad ? stream : 0), duration,
           streamBase + (columnLoad ? 0 : stream), 1,
           slice / target.streams().mem_slices_per_register_group + 1,
@@ -267,7 +267,7 @@ MxmLoadOp emitFfnWeightTile(
 
     if (!emitMxmControl)
       return MxmLoadOp {};
-    const FfnLoopDomain3D control = mxmControlDomain.value_or(domain);
+    const FfnLoopDomain control = mxmControlDomain.value_or(domain);
     mlir::OperationState dequantState(location,
                                       MxmDequantOp::getOperationName());
     dequantState.addAttributes({
@@ -350,7 +350,7 @@ MxmLoadOp emitFfnWeightTile(
       attributes.set("logical_base_row",
                      rewriter.getI64IntegerAttr(logicalBaseRow));
     }
-    auto read = emitFfnMemRead3D(
+    auto read = emitFfnMemReadDomain(
         rewriter, location, rawRoute.getInput(), startCycle - latency, duration, stream,
         1, slice / target.streams().mem_slices_per_register_group + 1,
         rewriter.getStringAttr(directionName),

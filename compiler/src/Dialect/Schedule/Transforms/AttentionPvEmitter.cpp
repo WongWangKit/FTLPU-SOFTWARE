@@ -189,7 +189,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                     const auto rd = target_.transport_latency(target::StreamEndpoint::Mem,
                         target::StreamEndpoint::SxmInput, target::StreamDirection::East, slice);
                     if (!rd) return int64_t{-1};
-                    direct_domain_detail::emitMem3D(rewriter_, op_.getLoc(), target_,
+                    direct_domain_detail::emitMemDomain(rewriter_, op_.getLoc(), target_,
                         capture + pair - *rd,
                         hemisphere * target_.memory().slices_per_hemisphere + slice,
                         "read", layout.valuePackAddress(kvHead, localMxm, keyBlock, 0),
@@ -204,10 +204,10 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                 target::StreamEndpoint::MxmWeight, target::StreamDirection::East, 0);
             if (!route) return int64_t{-1};
             const int64_t load = capture + ftlpu::software::sxm_timing::wide_tile::output_offset + *route;
-            MxmDomain3D domain;
+            MxmDomain domain;
             domain.repeat_count = tile;
             domain.repeat_weight_column_stride = 1;
-            emitMxm3D(rewriter_, op_.getLoc(), load, hemisphere, "iw",
+            emitMxmDomain(rewriter_, op_.getLoc(), load, hemisphere, "iw",
                 localMxm % target_.throughput().mxm_weight_buffers,
                 0, 0, 0, 0, 1, "stream", true, "vector", 0,
                 dataFormat, "direct16", "", domain, 18);
@@ -220,7 +220,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                 const int64_t latency = memToSxm
                     - slice
                         / target_.streams().mem_slices_per_register_group;
-                direct_domain_detail::emitMem3D(
+                direct_domain_detail::emitMemDomain(
                     rewriter_, op_.getLoc(), target_, capture - latency,
                     hemisphere * target_.memory().slices_per_hemisphere
                         + slice,
@@ -310,7 +310,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
         // The context destinations are disjoint from the PV input queues
         // when groupPvMemory is true. Plan the complete output windows before
         // lowering them, so a physical MEM ICU can execute an entire affine
-        // context write as one non-preemptible 3D instruction.
+        // context write as one non-preemptible Macro sequence.
         struct ContextWriteWindow {
             int64_t cycle;
             int64_t queue;
@@ -333,7 +333,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
         for (const auto& wave : waves) {
             // With one query tile, every head block replays the same
             // probability address on its physical MEM queue.  Retain the
-            // planned compute starts and lower them as one 3D domain after
+            // planned compute starts and lower them as one affine domain after
             // the wave has been timed.  Keep separate domains when value and
             // probability share a physical MEM queue.
             std::array<std::vector<int64_t>, 2> probabilityStarts;
@@ -437,7 +437,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                                 target::StreamDirection::East,
                                                 slice);
                                         if (!latency) return -1;
-                                        direct_domain_detail::emitMem3D(
+                                        direct_domain_detail::emitMemDomain(
                                             rewriter_, op_.getLoc(), target_,
                                             hemisphereCompute + row - *latency,
                                             hemisphere
@@ -502,7 +502,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                             32 + byte,
                                             layout.contextBank(headBlock), false});
                                     else
-                                        direct_domain_detail::emitMem3D(
+                                        direct_domain_detail::emitMemDomain(
                                             rewriter_, op_.getLoc(), target_,
                                             writeCycle, queue, "write",
                                             address, 32 + byte, contextCount(queryBlock), 1, 1,
@@ -555,7 +555,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                             packedStream,
                                             layout.contextBank(headBlock), local});
                                     else
-                                        direct_domain_detail::emitMem3D(
+                                        direct_domain_detail::emitMemDomain(
                                             rewriter_, op_.getLoc(), target_,
                                             writeCycle, queue,
                                             local ? "write_tap" : "write",
@@ -765,7 +765,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                     }
                 }
                 if (outerGroupSize > 1) {
-                    attention_detail::emitMem3D(rewriter_, op_.getLoc(),
+                    attention_detail::emitMemDomain(rewriter_, op_.getLoc(),
                         first.cycle, first.queue, "read", first.address,
                         first.stream, first.repeatCount,
                         first.repeatInterval, first.addressStride,
@@ -774,7 +774,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                         first.bank, -1, -1, outerGroupSize,
                         outerInnerStride, outerGroupStride);
                 } else {
-                    direct_domain_detail::emitMem3D(rewriter_, op_.getLoc(),
+                    direct_domain_detail::emitMemDomain(rewriter_, op_.getLoc(),
                         target_, first.cycle, first.queue, "read",
                         first.address, first.stream,
                         first.repeatCount, first.repeatInterval,
@@ -819,7 +819,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                         ++end;
                     }
                 }
-                direct_domain_detail::emitMem3D(
+                direct_domain_detail::emitMemDomain(
                     rewriter_, op_.getLoc(), target_, first.cycle,
                     first.queue, first.tap ? "write_tap" : "write",
                     first.address, first.stream, tile, 1, 1,
@@ -891,7 +891,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                         target::StreamEndpoint::MxmActivation,
                                         target::StreamDirection::East,
                                         slice);
-                                    direct_domain_detail::emitMem3D(
+                                    direct_domain_detail::emitMemDomain(
                                         rewriter_, op_.getLoc(), target_,
                                         computeCycle + row - latency,
                                         hemisphere
@@ -986,7 +986,7 @@ int64_t AttentionScheduleEmitter::emitPv(int64_t transposeEnd)
                                         const bool preserveStream =
                                             !sourceLocalContext
                                             && local;
-                                        direct_domain_detail::emitMem3D(
+                                        direct_domain_detail::emitMemDomain(
                                             rewriter_, op_.getLoc(), target_,
                                             writeCycle,
                                             destinationHemisphere

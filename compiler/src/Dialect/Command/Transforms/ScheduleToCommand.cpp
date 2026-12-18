@@ -1,4 +1,3 @@
-#include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
 #include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/vxm/program.hpp"
@@ -158,7 +157,7 @@ std::size_t as_size(int64_t value, llvm::StringRef field)
     return static_cast<std::size_t>(value);
 }
 
-AffineLoopDomain loop_3d(int64_t cycle, int64_t innerCount,
+AffineLoopDomain affine_loop_domain(int64_t cycle, int64_t innerCount,
     int64_t innerInterval, int64_t middleCount = 1,
     int64_t middleInterval = 1, int64_t outerCount = 1,
     int64_t outerInterval = 1)
@@ -184,7 +183,7 @@ AffineLoopDomain loop_3d(int64_t cycle, int64_t innerCount,
     };
 }
 
-MemAddressPattern mem_address_3d(mlir::Operation* operation,
+MemAddressPattern mem_address_pattern(mlir::Operation* operation,
     std::size_t baseAddress, int64_t innerStride, int64_t middleStride,
     int64_t affineOuterStride)
 {
@@ -204,37 +203,6 @@ MemAddressPattern mem_address_3d(mlir::Operation* operation,
         middleStride,
         as_size(outerGroupSize.getInt(), "MEM outer group size"),
         outerInnerStride.getInt(), outerGroupStride.getInt());
-}
-
-MxmDataFormat mxm_data_format(llvm::StringRef value)
-{
-    if (value == "bf16") return MxmDataFormat::BFloat16;
-    if (value == "fp16") return MxmDataFormat::Float16;
-    throw std::runtime_error("MXM data format must be fp16 or bf16");
-}
-
-MxmAccumulatorOutputFormat mxm_accumulator_format(llvm::StringRef value)
-{
-    if (value == "bf16") return MxmAccumulatorOutputFormat::BFloat16;
-    if (value == "fp32") return MxmAccumulatorOutputFormat::Float32;
-    throw std::runtime_error("MXM accumulator format must be fp32 or bf16");
-}
-
-MxmAccumulatorDestination mxm_destination(llvm::StringRef value)
-{
-    return value == "stream"
-        ? MxmAccumulatorDestination::Stream
-        : MxmAccumulatorDestination::Sram;
-}
-
-MxmBufferSelection mxm_buffer_mode(llvm::StringRef value)
-{
-    if (value.empty() || value == "fixed") return MxmBufferSelection::Fixed;
-    if (value == "toggle_dim0") return MxmBufferSelection::ToggleDimension0;
-    if (value == "toggle_dim1") return MxmBufferSelection::ToggleDimension1;
-    if (value == "toggle_dim2") return MxmBufferSelection::ToggleDimension2;
-    throw std::runtime_error(
-        "MXM buffer mode must be fixed or toggle_dim0/1/2");
 }
 
 void require_materialized(mlir::LogicalResult result,
@@ -313,11 +281,11 @@ mlir::LogicalResult create_sxm_command(mlir::OpBuilder& builder,
 void create_mem_transfer_command(mlir::OpBuilder& builder,
     schedule::MemTransferOp op, const target::LPUTargetModel& target)
 {
-    const auto loop = loop_3d(op.getCycle(), op.getRepeatCount(),
+    const auto loop = affine_loop_domain(op.getCycle(), op.getRepeatCount(),
         op.getRepeatInterval(), op.getWaveCount().value_or(1),
         op.getWaveInterval().value_or(1), op.getGroupCount().value_or(1),
         op.getGroupInterval().value_or(1));
-    const auto address = mem_address_3d(op.getOperation(),
+    const auto address = mem_address_pattern(op.getOperation(),
         as_size(op.getAddress(), "MEM address"),
         static_cast<int64_t>(op.getAddressStride()),
         static_cast<int64_t>(op.getWaveAddressStride().value_or(0)),
@@ -375,144 +343,6 @@ void create_mem_write_read_2d_command(mlir::OpBuilder& builder,
         op.getLoc(), as_size(op.getCycle(), "MEM write/read cycle"),
         as_size(queue, "MEM write/read queue"), instruction, &error),
         "MEM write/read", error);
-}
-
-void create_mxm_issue_command(mlir::OpBuilder& builder, schedule::MxmIssueOp op)
-{
-    if (op.getOpcode() == "is_load_activation"
-        || op.getOpcode() == "is_stream_compute") {
-        // Keep the decode MXM fields explicit in Command IR. The final Macro
-        // materializer consumes their affine schedule directly; the
-        // binary lowering encodes this op directly and never reconstructs it
-        // from per-cycle FU issues.
-        mlir::OperationState state(op.getLoc(),
-            command::MxmOp::getOperationName());
-        state.addAttributes({
-            builder.getNamedAttr("cycle", op.getCycleAttr()),
-            builder.getNamedAttr("queue", op.getUnitIdAttr()),
-            builder.getNamedAttr("opcode", op.getOpcodeAttr()),
-            builder.getNamedAttr("weight_buffer", op.getWeightBufferAttr()),
-            builder.getNamedAttr("weight_column", op.getWeightColumnAttr()),
-            builder.getNamedAttr("activation_stream_base",
-                op.getActivationStreamBaseAttr()),
-            builder.getNamedAttr("output_stream_base",
-                op.getOutputStreamBaseAttr()),
-            builder.getNamedAttr("repeat_count", op.getRepeatCountAttr()),
-            builder.getNamedAttr("repeat_interval",
-                op.getRepeatIntervalAttr()),
-            builder.getNamedAttr("accumulator_address",
-                op.getAccumulatorAddressAttr()),
-            builder.getNamedAttr("accumulator_row_stride",
-                op.getAccumulatorRowStrideAttr()),
-            builder.getNamedAttr("accumulator_destination",
-                op.getAccumulatorDestinationAttr()),
-            builder.getNamedAttr("accumulator_clear",
-                op.getAccumulatorClearAttr()),
-        });
-        const auto copy = [&](llvm::StringRef name) {
-            if (auto attr = op->getAttr(name)) state.addAttribute(name, attr);
-        };
-        copy("data_format");
-        copy("accumulator_output_format");
-        copy("weight_load_mode");
-        copy("weight_inner_column");
-        copy("weight_input_mode");
-        copy("weight_stream_base");
-        copy("is_mode");
-        copy("wave_count");
-        copy("wave_interval");
-        copy("wave_weight_column_stride");
-        copy("wave_accumulator_address_stride");
-        copy("group_count");
-        copy("group_interval");
-        builder.create(state);
-        return;
-    }
-    const auto loop = loop_3d(op.getCycle(), op.getRepeatCount(),
-        op.getRepeatInterval(), op.getWaveCount().value_or(1),
-        op.getWaveInterval().value_or(1), op.getGroupCount().value_or(1),
-        op.getGroupInterval().value_or(1));
-    const auto queue = as_size(op.getUnitId(), "MXM queue");
-    std::string error;
-    if (op.getOpcode() == "iw") {
-        const bool columnLoad = op.getWeightLoadMode().value_or("block") == "vector";
-        auto instruction = MxmLoadDomain::Load(loop,
-            as_size(op.getWeightBuffer(), "weight buffer"),
-            mxm_buffer_mode(op.getWeightBufferMode().value_or("fixed")),
-            as_size(op.getWeightColumn(), "weight column"),
-            {static_cast<int64_t>(
-                 op.getRepeatWeightColumnStride().value_or(0)),
-                static_cast<int64_t>(
-                    op.getWaveWeightColumnStride().value_or(0)),
-                static_cast<int64_t>(
-                    op.getGroupWeightColumnStride().value_or(0))},
-            as_size(op.getWeightStreamBase().value_or(0),
-                "weight stream base"),
-            mxm_weight_input_mode(
-                op.getWeightInputMode().value_or("direct16")));
-        if (columnLoad) {
-            instruction.opcode = MxmLoadDomainOperation::LoadColumn;
-            instruction.weight_column_base = instruction.weight_column_base * hw::kLanesPerTile
-                + op.getWeightInnerColumn().value_or(0);
-        }
-        require_materialized(command::materializeMxmLoadMacroCommand(builder,
-            op.getLoc(), queue, instruction, &error), "MXM load", error);
-        return;
-    }
-    const auto destination = mxm_destination(op.getAccumulatorDestination());
-    const auto outputFormat = mxm_accumulator_format(
-        op.getAccumulatorOutputFormat().value_or("fp32"));
-    if (op.getOpcode() == "accumulator_read") {
-        auto instruction = MxmComputeDomain::AccumulatorRead(loop,
-            as_size(op.getOutputStreamBase(), "MXM output stream"),
-            as_size(op.getAccumulatorAddress(), "accumulator address"),
-            {static_cast<int64_t>(
-                 op.getRepeatAccumulatorAddressStride().value_or(0)),
-                static_cast<int64_t>(
-                    op.getWaveAccumulatorAddressStride().value_or(0)),
-                static_cast<int64_t>(
-                    op.getGroupAccumulatorAddressStride().value_or(0))},
-            op.getAccumulatorClear(), outputFormat, destination);
-        require_materialized(command::materializeMxmComputeMacroCommand(builder,
-            op.getLoc(), queue, instruction, &error), "MXM accumulator read",
-            error);
-        return;
-    }
-    if (op.getOpcode() != "compute")
-        throw std::runtime_error("unsupported direct MXM opcode");
-    const MxmComputeMode mode {destination, op.getAccumulatorClear(),
-        outputFormat};
-    const MxmComputeMode terminalMode {
-        mxm_destination(op.getTerminalAccumulatorDestination().value_or(
-            op.getAccumulatorDestination())),
-        op.getTerminalAccumulatorClear().value_or(op.getAccumulatorClear()),
-        mxm_accumulator_format(
-            op.getTerminalAccumulatorOutputFormat().value_or(
-                op.getAccumulatorOutputFormat().value_or("fp32")))};
-    auto instruction = MxmComputeDomain::Compute(loop,
-        as_size(op.getWeightBuffer(), "weight buffer"),
-        mxm_buffer_mode(op.getWeightBufferMode().value_or("fixed")),
-        as_size(op.getActivationStreamBase(), "activation stream"),
-        as_size(op.getOutputStreamBase(), "output stream"),
-        as_size(op.getAccumulatorAddress(), "accumulator address"),
-        {static_cast<int64_t>(
-             op.getRepeatAccumulatorAddressStride().value_or(0)),
-            static_cast<int64_t>(
-                op.getWaveAccumulatorAddressStride().value_or(0)),
-            static_cast<int64_t>(
-                op.getGroupAccumulatorAddressStride().value_or(0))},
-        as_size(op.getAccumulatorRowStride(), "accumulator row stride"),
-        mxm_data_format(op.getDataFormat().value_or("fp16")), mode,
-        static_cast<std::size_t>(op.getTerminalDimension().value_or(
-            MxmComputeDomain::kNoTerminalDimension)), terminalMode);
-    require_materialized(command::materializeMxmComputeMacroCommand(builder,
-        op.getLoc(), queue, instruction, &error), "MXM compute", error);
-}
-
-void create_mxm_dequant_command(
-    mlir::OpBuilder& builder, schedule::MxmDequantOp op)
-{
-    throw std::invalid_argument("MXM dequantization requires NMX2 parameter lowering");
 }
 
 void lower_native_matmul_tiles(mlir::OpBuilder& builder, mlir::Location loc,
@@ -650,35 +480,36 @@ public:
             return;
         }
 
+        // Reject obsolete distributed schedules before mutating any IR.
+        // NMX2 tiles already carry their native routing and launch metadata.
+        auto checked = function.walk([](mlir::Operation* op) {
+            if (!llvm::isa<schedule::MxmLoadOp, schedule::MxmComputeOp,
+                           schedule::MxmAccumulatorReadOp, schedule::MxmIssueOp,
+                           schedule::MxmDequantOp, schedule::MxmAccumulateOp>(op))
+                return mlir::WalkResult::advance();
+            op->emitError("distributed MXM schedules cannot be encoded. "
+                          "Compile from Kernel IR for native NMX2 lowering");
+            return mlir::WalkResult::interrupt();
+        });
+        if (checked.wasInterrupted()) {
+            signalPassFailure();
+            return;
+        }
+
         llvm::SmallVector<schedule::MemReadOp> reads;
-        llvm::SmallVector<schedule::MxmLoadOp> loads;
-        llvm::SmallVector<schedule::MxmComputeOp> computes;
-        llvm::SmallVector<schedule::MxmAccumulatorReadOp> accumulator_reads;
         llvm::SmallVector<schedule::VxmOp> vxms;
         llvm::SmallVector<schedule::SxmOp> sxms;
         llvm::SmallVector<schedule::MemTransferOp> mem_transfers;
         llvm::SmallVector<schedule::MemWriteRead2DOp> mem_write_reads;
-        llvm::SmallVector<schedule::MxmIssueOp> mxm_issues;
         llvm::SmallVector<schedule::NativeW8TileOp> native_tiles;
         llvm::SmallVector<schedule::NativeVxmFramesOp> native_frames;
         function.walk([&](schedule::NativeVxmFramesOp op) { native_frames.push_back(op); });
         function.walk([&](schedule::NativeW8TileOp op) { native_tiles.push_back(op); });
-        llvm::SmallVector<schedule::MxmDequantOp> mxm_dequants;
         llvm::SmallVector<schedule::BindingOp> bindings;
         llvm::SmallVector<schedule::TimelineOp> timelines;
         llvm::SmallVector<schedule::MemWriteOp> writes;
-        llvm::SmallVector<schedule::MxmAccumulateOp> accumulates;
         function.walk([&](schedule::MemReadOp op) {
             reads.push_back(op);
-        });
-        function.walk([&](schedule::MxmLoadOp op) {
-            loads.push_back(op);
-        });
-        function.walk([&](schedule::MxmComputeOp op) {
-            computes.push_back(op);
-        });
-        function.walk([&](schedule::MxmAccumulatorReadOp op) {
-            accumulator_reads.push_back(op);
         });
         function.walk([&](schedule::VxmOp op) {
             vxms.push_back(op);
@@ -692,12 +523,6 @@ public:
         function.walk([&](schedule::MemWriteRead2DOp op) {
             mem_write_reads.push_back(op);
         });
-        function.walk([&](schedule::MxmIssueOp op) {
-            mxm_issues.push_back(op);
-        });
-        function.walk([&](schedule::MxmDequantOp op) {
-            mxm_dequants.push_back(op);
-        });
         function.walk([&](schedule::BindingOp op) {
             bindings.push_back(op);
         });
@@ -707,16 +532,9 @@ public:
         function.walk([&](schedule::MemWriteOp op) {
             writes.push_back(op);
         });
-        function.walk([&](schedule::MxmAccumulateOp op) {
-            accumulates.push_back(op);
-        });
-        if (reads.empty() && loads.empty() && computes.empty()
-            && accumulator_reads.empty() && vxms.empty() && sxms.empty()
-            && mem_transfers.empty() && mxm_issues.empty() && native_tiles.empty() && native_frames.empty()
-            && mem_write_reads.empty()
-            && mxm_dequants.empty()
-            && bindings.empty() && timelines.empty() && writes.empty()
-            && accumulates.empty()) {
+        if (reads.empty() && vxms.empty() && sxms.empty() && mem_transfers.empty()
+            && native_tiles.empty() && native_frames.empty() && mem_write_reads.empty()
+            && bindings.empty() && timelines.empty() && writes.empty()) {
             function.emitError("requires Schedule IR operations");
             signalPassFailure();
             return;
@@ -928,7 +746,7 @@ public:
         builder.setInsertionPointToStart(&function.getBody().front());
         for (const auto& [key, interval] : weightPages) {
             (void)key;
-            // Direct MEM_3D domains carry their address binding rather than
+            // Direct MEM domains carry their address binding rather than
             // an SSA MemRead's binding_placement. Preserve the input binding's
             // prefetch policy for both forms of lowering.
             bool runtimePrefetch = interval.runtimePrefetch;
@@ -1026,19 +844,6 @@ public:
                     * element_type_bytes(type.getElementType()),
                 placement.getDictionary(&getContext()));
         }
-        llvm::SmallVector<int64_t> loadRepeatCounts;
-        loadRepeatCounts.reserve(loads.size());
-        for (schedule::MxmLoadOp load : loads) {
-            int64_t repeatCount = load.getDuration();
-            if (auto read =
-                    load.getInput()
-                        .getDefiningOp<schedule::MemReadOp>())
-                repeatCount = placement_integer(
-                    read.getPlacement(), "instruction_count");
-            if (load.getWeightLoadMode().value_or("block") == "vector")
-                repeatCount = load.getDuration();
-            loadRepeatCounts.push_back(repeatCount);
-        }
         for (schedule::MemTransferOp transfer : mem_transfers) {
             builder.setInsertionPointAfter(transfer);
             create_mem_transfer_command(builder, transfer, target);
@@ -1048,16 +853,6 @@ public:
             builder.setInsertionPointAfter(transfer);
             create_mem_write_read_2d_command(builder, transfer, target);
             transfer.erase();
-        }
-        for (schedule::MxmIssueOp mxm : mxm_issues) {
-            builder.setInsertionPointAfter(mxm);
-            create_mxm_issue_command(builder, mxm);
-            mxm.erase();
-        }
-        for (schedule::MxmDequantOp dequant : mxm_dequants) {
-            builder.setInsertionPointAfter(dequant);
-            create_mxm_dequant_command(builder, dequant);
-            dequant.erase();
         }
         for (schedule::VxmOp vxm : vxms) {
             builder.setInsertionPointAfter(vxm);
@@ -1133,13 +928,13 @@ public:
                 const int64_t packedStream = (west_stream ? 32 : 0)
                     + static_cast<int64_t>(read.getStreamBase())
                     + static_cast<int64_t>(index);
-                const auto loop = loop_3d(cycle, count, read.getRepeatInterval().value_or(1),
+                const auto loop = affine_loop_domain(cycle, count, read.getRepeatInterval().value_or(1),
                     read.getWaveCount().value_or(1),
                     read.getWaveInterval().value_or(1),
                     read.getGroupCount().value_or(1),
                     read.getGroupInterval().value_or(1));
                 const auto instruction = MemAddressDomain::Read(loop,
-                    mem_address_3d(read.getOperation(),
+                    mem_address_pattern(read.getOperation(),
                         as_size(command_base, "MEM read address"), stride,
                         static_cast<int64_t>(
                             read.getWaveAddressStride().value_or(0)),
@@ -1156,164 +951,6 @@ public:
             }
         }
 
-        for (std::size_t loadIndex = 0;
-             loadIndex < loads.size(); ++loadIndex) {
-            schedule::MxmLoadOp load = loads[loadIndex];
-            builder.setInsertionPointAfter(load);
-            const int64_t repeat_count =
-                loadRepeatCounts[loadIndex];
-            const bool columnLoad = load.getWeightLoadMode().value_or("block") == "vector";
-            const int64_t columnsPerWave = columnLoad
-                ? target.throughput().mxm_rows : target.throughput().tile_rows;
-            const int64_t fullWaves = repeat_count / columnsPerWave;
-            const int64_t tailColumns = repeat_count % columnsPerWave;
-            const auto materializeLoadDomain = [&](int64_t startOffset,
-                                                   int64_t innerCount,
-                                                   int64_t waveCount) {
-                // The compiler emits one rectangular full-wave domain and,
-                // when needed, one tail domain instead of enumerating weight
-                // columns. West-to-east pulses reach the column controls in
-                // reverse physical order within each wave.
-                const auto loop = loop_3d(load.getCycle() + startOffset,
-                    innerCount, 1, waveCount, columnsPerWave,
-                    load.getGroupCount().value_or(1),
-                    load.getGroupInterval().value_or(1));
-                auto instruction = MxmLoadDomain::Load(loop,
-                    as_size(load.getWeightBuffer(), "weight buffer"),
-                    mxm_buffer_mode(
-                        load.getWeightBufferMode().value_or("fixed")),
-                    as_size(columnLoad ? 0 : columnsPerWave - 1, "weight column"),
-                    {columnLoad ? 1 : -1, 0, 0},
-                    as_size(load.getStreamBase(), "weight stream base"),
-                    mxm_weight_input_mode(
-                        load.getWeightInputMode().value_or("direct16")));
-                if (columnLoad) instruction.opcode = MxmLoadDomainOperation::LoadColumn;
-                std::string error;
-                require_materialized(
-                    command::materializeMxmLoadMacroCommand(builder,
-                        load.getLoc(), as_size(load.getUnitId(), "MXM queue"),
-                        instruction, &error), "MXM load", error);
-            };
-            if (fullWaves > 0)
-                materializeLoadDomain(0, columnsPerWave, fullWaves);
-            if (tailColumns > 0)
-                materializeLoadDomain(
-                    fullWaves * columnsPerWave, tailColumns, 1);
-        }
-        for (schedule::MxmComputeOp compute : computes) {
-            schedule::MxmAccumulateOp accumulator;
-            for (mlir::Operation* user : compute.getResult().getUsers()) {
-                if (auto candidate = llvm::dyn_cast<schedule::MxmAccumulateOp>(user)) {
-                    if (accumulator) {
-                        compute.emitError("must have exactly one accumulator consumer");
-                        signalPassFailure();
-                        return;
-                    }
-                    accumulator = candidate;
-                }
-            }
-            if (!accumulator) {
-                for (mlir::Operation* operation = compute->getNextNode();
-                     operation; operation = operation->getNextNode()) {
-                    auto candidate =
-                        llvm::dyn_cast<schedule::MxmAccumulateOp>(
-                            operation);
-                    if (!candidate
-                        || candidate.getStreamBase()
-                            != compute.getOutputStreamBase()
-                        || candidate.getUnitId() != compute.getUnitId())
-                        continue;
-                    accumulator = candidate;
-                    break;
-                }
-            }
-            if (!accumulator) {
-                compute.emitError("requires an accumulator consumer");
-                signalPassFailure();
-                return;
-            }
-            builder.setInsertionPointAfter(compute);
-            const auto destination = accumulator.getDestination() == "local"
-                ? MxmAccumulatorDestination::Sram
-                : MxmAccumulatorDestination::Stream;
-            const auto outputFormat = mxm_accumulator_format(
-                accumulator.getAccumulatorOutputFormat().value_or("fp32"));
-            const MxmComputeMode mode {destination, true, outputFormat};
-            const MxmComputeMode terminalMode {
-                mxm_destination(compute
-                    .getTerminalAccumulatorDestination()
-                    .value_or(accumulator.getDestination() == "local"
-                            ? "sram" : "stream")),
-                compute.getTerminalAccumulatorClear().value_or(true),
-                mxm_accumulator_format(compute
-                    .getTerminalAccumulatorOutputFormat()
-                    .value_or(accumulator
-                        .getAccumulatorOutputFormat().value_or("fp32")))};
-            const int64_t groupCount = compute.getGroupCount().value_or(
-                accumulator.getGroupCount().value_or(1));
-            const int64_t groupInterval = compute.getGroupInterval().value_or(
-                accumulator.getGroupInterval().value_or(1));
-            const int64_t groupAccumulatorStride =
-                compute.getGroupAccumulatorAddressStride().value_or(
-                    accumulator
-                        .getGroupAccumulatorAddressStride().value_or(0));
-            auto instruction = MxmComputeDomain::Compute(
-                loop_3d(compute.getCycle(), compute.getDuration(), 1,
-                    compute.getWaveCount().value_or(1),
-                    compute.getWaveInterval().value_or(1), groupCount,
-                    groupInterval),
-                as_size(compute.getWeightBuffer(), "weight buffer"),
-                mxm_buffer_mode(
-                    compute.getWeightBufferMode().value_or("fixed")),
-                as_size(compute.getActivationStreamBase(),
-                    "activation stream"),
-                as_size(compute.getOutputStreamBase(), "output stream"),
-                as_size(accumulator.getAccumulatorAddress(),
-                    "accumulator address"),
-                {0, static_cast<int64_t>(compute
-                        .getWaveAccumulatorAddressStride().value_or(0)),
-                    groupAccumulatorStride},
-                as_size(accumulator.getAccumulatorStride(),
-                    "accumulator row stride"),
-                mxm_data_format(compute.getDataFormat().value_or("fp16")),
-                mode, static_cast<std::size_t>(
-                    compute.getTerminalDimension().value_or(
-                        MxmComputeDomain::kNoTerminalDimension)),
-                terminalMode);
-            std::string error;
-            require_materialized(command::materializeMxmComputeMacroCommand(
-                builder, compute.getLoc(),
-                as_size(compute.getUnitId(), "MXM queue"), instruction,
-                &error), "MXM compute", error);
-        }
-        for (schedule::MxmAccumulatorReadOp read : accumulator_reads) {
-            builder.setInsertionPointAfter(read);
-            auto instruction = MxmComputeDomain::AccumulatorRead(
-                loop_3d(read.getCycle(), read.getRepeatCount().value_or(1),
-                    read.getRepeatInterval().value_or(1),
-                    read.getWaveCount().value_or(1),
-                    read.getWaveInterval().value_or(1),
-                    read.getGroupCount().value_or(1),
-                    read.getGroupInterval().value_or(1)),
-                as_size(read.getOutputStreamBase(), "output stream"),
-                as_size(read.getAccumulatorAddress(), "accumulator address"),
-                {static_cast<int64_t>(
-                     read.getRepeatAccumulatorAddressStride().value_or(0)),
-                    static_cast<int64_t>(
-                        read.getWaveAccumulatorAddressStride().value_or(0)),
-                    static_cast<int64_t>(
-                        read.getGroupAccumulatorAddressStride().value_or(0))},
-                read.getClear(),
-                read.getDataFormat().value_or("fp32") == "bf16"
-                    ? MxmAccumulatorOutputFormat::BFloat16
-                    : MxmAccumulatorOutputFormat::Float32,
-                MxmAccumulatorDestination::Stream);
-            std::string error;
-            require_materialized(command::materializeMxmComputeMacroCommand(
-                builder, read.getLoc(),
-                as_size(read.getUnitId(), "MXM queue"), instruction,
-                &error), "MXM accumulator read", error);
-        }
         for (schedule::MemWriteOp write : writes) {
             const auto slices = placement_slices(write.getPlacement());
             const int64_t base_row = placement_integer(write.getPlacement(), "base_row");
@@ -1338,12 +975,12 @@ public:
                     + write.getStreamBase()
                     + static_cast<int64_t>(index);
                 const auto instruction = MemAddressDomain::Write(
-                    loop_3d(write.getCycle(), count, 1,
+                    affine_loop_domain(write.getCycle(), count, 1,
                         write.getWaveCount().value_or(1),
                         write.getWaveInterval().value_or(1),
                         write.getGroupCount().value_or(1),
                         write.getGroupInterval().value_or(1)),
-                    mem_address_3d(write.getOperation(),
+                    mem_address_pattern(write.getOperation(),
                         as_size(base_row, "MEM write address"), stride,
                         static_cast<int64_t>(
                             write.getWaveAddressStride().value_or(0)),
@@ -1368,13 +1005,8 @@ public:
         // Stream route aliases they consume, and aliases before bindings.
         llvm::SmallVector<mlir::Operation*> lowered_ops;
         function.walk([&](mlir::Operation* op) {
-            if (llvm::isa<schedule::MemReadOp, schedule::MxmLoadOp,
-                    schedule::MxmComputeOp,
-                    schedule::MxmAccumulatorReadOp, schedule::VxmOp,
-                    schedule::SxmOp,
-                    schedule::MemTransferOp, schedule::MxmIssueOp,
-                    schedule::MxmDequantOp,
-                    schedule::MxmAccumulateOp, schedule::MemWriteOp,
+            if (llvm::isa<schedule::MemReadOp, schedule::VxmOp, schedule::SxmOp,
+                    schedule::MemTransferOp, schedule::MemWriteOp,
                     schedule::BindingOp, schedule::TimelineOp,
                     stream::RouteOp, stream::DequantizeOp>(op))
                 lowered_ops.push_back(op);

@@ -21,7 +21,7 @@ python compiler/tools/generate_qwen3_0_6b_decoder_layer.py `
 
 ## 编译和 C2C CModel 数值验证
 
-配置 Visual Studio 构建目录后，可用一个目标完成 Kernel IR、Stream、压缩
+配置 Visual Studio 构建目录后，可用一个目标完成 Kernel IR、Stream、
 Schedule、二进制和 `ModelSession(C2cDmaSystem)` 数值闭环：
 
 ```powershell

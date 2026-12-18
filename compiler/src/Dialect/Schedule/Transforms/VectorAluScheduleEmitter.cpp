@@ -453,7 +453,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         const auto read=[&](int64_t issue,int64_t row,int64_t port,int64_t count) {
             for(int64_t side=0;side<2;++side) for(int64_t byte=0;byte<(fullInput?4:2);++byte) {
                 const auto slice=lhsStorage.slice+first+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,issue-slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,issue-slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"read",lhsStorage.base+row,
                     32+side*16+port+byte,count,1,1,1,1,0,1,1,0,-1,lhsStorage.bank);
             }
@@ -461,7 +461,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         const auto write=[&](int64_t issue,int64_t row,int64_t count) {
             for(int64_t side=0;side<2;++side) for(int64_t byte=0;byte<4;++byte) {
                 const auto slice=outStorage.slice+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,issue+slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,issue+slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+row,
                     (1-side)*8+6+byte,count,1,1,1,1,0,1,1,0,-1,outStorage.bank);
             }
@@ -475,7 +475,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                 const int64_t loadAt=latch-10, plane=rhsType.getElementType().isF32() && !fullScale?2:0;
                 for(int64_t side=0;side<2;++side) for(int64_t byte=0;byte<(fullScale?4:2);++byte) {
                     const auto slice=rhsStorage.slice+plane+byte;
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,loadAt-slice/4,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,loadAt-slice/4,
                         side*target.memory().slices_per_hemisphere+slice,"read",rhsStorage.base+i,
                         32+side*16+byte,1,1,0,1,1,0,1,1,0,-1,rhsStorage.bank);
                 }
@@ -542,7 +542,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                         const int64_t at=capture+ftlpu::software::sxm_timing::wide_tile::output_offset+*target.transport_latency(
                             target::StreamEndpoint::SxmResult,target::StreamEndpoint::Mem,
                             target::StreamDirection::West,slice);
-                        direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
+                        direct_domain_detail::emitMemDomain(r,op.getLoc(),target,at,
                             side*target.memory().slices_per_hemisphere+slice,"write",
                             outStorage.base,36+byte,heads,1,1,tokens,pitch,heads,1,1,0,-1,outStorage.bank);
                         transposeEnd=std::max(transposeEnd,at+(tokens-1)*pitch+32+4);
@@ -571,13 +571,13 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             for(int64_t side=0;side<2;++side) {
                 for(int64_t byte=0;byte<(fullInput?4:2);++byte) {
                     const auto slice=lhsStorage.slice+byte;
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,begin-1-slice/4,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,begin-1-slice/4,
                         side*target.memory().slices_per_hemisphere+slice,"read",lhsStorage.base+word*count,
                         32+side*16+byte,count,1,1,1,1,0,1,1,0,-1,lhsStorage.bank);
                 }
                 for(int64_t byte=0;byte<4;++byte) {
                     const auto slice=outStorage.slice+byte;
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,begin+latency+count-1+slice/4,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,begin+latency+count-1+slice/4,
                         side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+word,
                         (1-side)*8+2+byte,1,1,0,1,1,0,1,1,0,-1,outStorage.bank);
                 }
@@ -641,13 +641,13 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         for(int64_t side=0;side<2;++side) {
             for(int64_t byte=0;byte<(fullInput?4:2);++byte) {
                 const auto slice=lhsStorage.slice+first+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,begin-1-slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,begin-1-slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"read",lhsStorage.base+word*count,
                     32+side*16+byte,count,1,1,1,1,0,1,1,0,-1,lhsStorage.bank);
             }
             for(int64_t byte=0;byte<4;++byte) {
                 const auto slice=outStorage.slice+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,begin+2+slice/4+(scan?0:count-1),
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,begin+2+slice/4+(scan?0:count-1),
                     side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+word*(scan?count:1),
                     (1-side)*8+byte,scan?count:1,1,1,1,1,0,1,1,0,-1,outStorage.bank);
             }
@@ -690,7 +690,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             const bool bc=rhs && ty.getDimSize(1)==1, br=rhs && ty.getDimSize(0)==1;
             for(int64_t side=0;side<2;++side)for(int64_t byte=0;byte<(ty.getElementType().isF32()?4:2);++byte) {
                 const auto slice=st.slice+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,start-1-slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start-1-slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"read",st.base,
                     32+side*16+port+byte,cols,1,bc?0:1,
                     rows,op.getReduce()?interval:cols,br?0:ty.getDimSize(1),1,1,0,-1,st.bank);
@@ -750,7 +750,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         for(int64_t side=0;side<2;++side)for(int64_t byte=0;byte<(outType.getElementType().isF32()?4:2);++byte) {
             if (!outStorage.both && side!=int64_t(outStorage.west)) continue;
             const auto slice=outStorage.slice+byte;
-            direct_domain_detail::emitMem3D(r,op.getLoc(),target,start+latency+slice/4+(op.getReduce()?cols-1:0),
+            direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start+latency+slice/4+(op.getReduce()?cols-1:0),
                 side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base,(1-side)*8+6+byte,
                 op.getReduce()?1:count,1,1,op.getReduce()?rows:1,op.getReduce()?interval:1,
                 op.getReduce()?1:0,1,1,0,-1,outStorage.bank);
@@ -800,10 +800,10 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                 const int64_t row=st.base+(side==valuePhase?0:half);
                 for(int64_t byte=0; byte<(type.getElementType().isF32()?4:2); ++byte) {
                     const int64_t slice=st.slice+byte, latency=2*(slice/4)+2;
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,cursor,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,cursor,
                         side*target.memory().slices_per_hemisphere+slice,"read",row,48+byte,
                         half,1,1,1,1,0,1,1,0,-1,st.bank);
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,cursor+latency,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,cursor+latency,
                         (1-side)*target.memory().slices_per_hemisphere+slice,"write",row,16+byte,
                         half,1,1,1,1,0,1,1,0,-1,st.bank);
                     drain=std::max(drain,cursor+latency+half+1);
@@ -856,13 +856,13 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                 }
                 if(st.broadcastRowRepeat) {
                     const int64_t heads=lhsType.getDimSize(0)/st.broadcastRowRepeat;
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,start-1-slice/4,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start-1-slice/4,
                         side*target.memory().slices_per_hemisphere+slice,"read",st.base+st.broadcastHeadBase,
                         32+side*16+port+byte,st.broadcastRowRepeat,1,0,
                         heads,st.broadcastRowRepeat,st.broadcastHeadStride,packedColumns,lhsType.getDimSize(0),0,-1,st.bank);
                     continue;
                 }
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,start-1-slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start-1-slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"read",st.base+(partition && !st.tokenPartition && !broadcast && side!=phase?half:0),
                     32+side*16+port+byte,partition?half:lhsType.getDimSize(0),1,broadcast?0:1,
                     packedColumns,lhsType.getDimSize(0),rowCoefficient && port==rhsPort?0:type.getDimSize(0),1,1,0,-1,st.bank);
@@ -931,7 +931,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                             target::StreamEndpoint::Mem,target::StreamDirection::West,slice);
                     // SXM emits each complete transposed group in producer
                     // order. The write addresses can place either group first.
-                    direct_domain_detail::emitMem3D(r,op.getLoc(),target,at,
+                    direct_domain_detail::emitMemDomain(r,op.getLoc(),target,at,
                         side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+(reverseGroups?tile:0),
                         resultStream+byte,tile,1,1,packedColumns,tile,reverseGroups?-tile:tile,1,1,0,-1,outStorage.bank);
                     end=std::max(end,at+packedColumns*tile);
@@ -950,7 +950,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
         for(int64_t side=firstSide;side<endSide;++side)
             for(int64_t byte=0;byte<(outType.getElementType().isF32()?4:2);++byte) {
                 const auto slice=outStorage.slice+byte;
-                direct_domain_detail::emitMem3D(r,op.getLoc(),target,start+latency+slice/4,
+                direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start+latency+slice/4,
                     side*target.memory().slices_per_hemisphere+slice,"write",outStorage.base+(partition && !exported && side==phase?half:0),
                     (1-side)*8+6+byte,count,1,1,1,1,0,1,1,0,-1,outStorage.bank);
             }
@@ -1015,7 +1015,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
                 const int64_t slice = storage.slice + byte;
                 const auto latency = target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::VxmInput, target::StreamDirection::West, slice).value();
-                direct_domain_detail::emitMem3D(r, op.getLoc(), target,
+                direct_domain_detail::emitMemDomain(r, op.getLoc(), target,
                     cursor - latency, slice + (storage.west ? target.memory().slices_per_hemisphere : 0),
                     "read", storage.base + firstAddress,
                     target.streams().streams_per_direction + stream + byte,
@@ -1064,7 +1064,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
             const int64_t slice = outStorage.slice + byte;
             const auto latency = target.transport_latency(target::StreamEndpoint::VxmResult,
                 target::StreamEndpoint::Mem, target::StreamDirection::East, slice).value();
-            direct_domain_detail::emitMem3D(r, op.getLoc(), target,
+            direct_domain_detail::emitMemDomain(r, op.getLoc(), target,
                 resultCycle + latency, slice + (outStorage.west ? target.memory().slices_per_hemisphere : 0),
                 "write", outStorage.base + (op.getReduce() ? pass : 0), outputStream + byte,
                 op.getReduce() ? 1 : count, tileCycles, 1,

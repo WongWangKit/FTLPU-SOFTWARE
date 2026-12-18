@@ -181,12 +181,12 @@ int64_t emitRopeNormTranspose(
         for (int64_t stream = 0; stream < width; ++stream) {
           const int64_t rawSlice = rawSlices[(stream+2*headBlock)%width];
           const int64_t inputSlice = rawToPacked ? rawSlice : packedSlices[stream];
-          emitMem3D(rewriter,location,captureStart+local-readLatency(inputSlice),
+          emitMemDomain(rewriter,location,captureStart+local-readLatency(inputSlice),
               hemisphere*target.memory().slices_per_hemisphere+inputSlice,
               "read",rawToPacked ? rawAddress : packedAddress,sourceBase+stream,
               tileRows,1,1,"sram",-1,1,1,0,1,1,0,rawToPacked ? rawBank : packedBank);
           const int64_t outputSlice = rawToPacked ? packedSlices[stream] : rawSlice;
-          emitMem3D(rewriter,location,captureStart+local+1+writeLatency(outputSlice),
+          emitMemDomain(rewriter,location,captureStart+local+1+writeLatency(outputSlice),
               hemisphere*target.memory().slices_per_hemisphere+outputSlice,
               "write",rawToPacked ? packedAddress : rawAddress,outputBase+stream,
               tileRows,1,1,"sram",-1,1,1,0,1,1,0,rawToPacked ? packedBank : rawBank);
@@ -590,7 +590,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           const int64_t vxmSrTraversal = 0;
           const int64_t writeCycle = stagingCycle + 1
               + destinationLatency + vxmSrTraversal;
-          emitMem3D(
+          emitMemDomain(
               rewriter_, op_.getLoc(), writeCycle,
               hemisphere * target_.memory().slices_per_hemisphere +
                   destinationSlice,
@@ -869,7 +869,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           const int64_t groupStride = count > 2 ? weightAddress(first + 2, hemisphere) - base : 0;
           for (int64_t stream = 0; stream < 8; ++stream) {
             const int64_t slice = slices[stream];
-            emitMem3D(rewriter_, op_.getLoc(),
+            emitMemDomain(rewriter_, op_.getLoc(),
                 phaseStart + first * halfInterval - weightReadLatency(slice) + (columnLoad ? stream : 0),
                 hemisphere * target_.memory().slices_per_hemisphere + slice,
                 "read", base + (columnLoad ? weightReadRows - 1 : 0),
@@ -921,7 +921,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     target::StreamEndpoint::Mem,
                     target::StreamEndpoint::MxmActivation,
                     target::StreamDirection::East, slice);
-            emitMem3D(
+            emitMemDomain(
                 rewriter_, op_.getLoc(),
                 phaseStart + weightLoadCycles + loadToIw - readToActivation,
                 hemisphere * target_.memory().slices_per_hemisphere + slice,
@@ -1194,7 +1194,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         const auto emitWeightReadDomain =
             [&](const PendingWeightReadDomain &domain, int64_t groupCount,
                 int64_t groupInterval, int64_t groupAddressStride) {
-              emitMem3D(
+              emitMemDomain(
                   rewriter_, op_.getLoc(), domain.cycle, domain.queue, "read",
                   domain.address + (columnLoad ? weightReadRows - 1 : 0), domain.packedStream, weightReadRows, columnLoad ? 8 : 1, columnLoad ? -1 : 1, "sram",
                   domain.addressBinding, hiddenBlocks,
@@ -1357,7 +1357,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         pending.valid = false;
                       } else {
                         flushPendingWeightRead(pending);
-                        emitMem3D(
+                        emitMemDomain(
                             rewriter_, op_.getLoc(), current.cycle,
                             current.queue, "read", current.address + (columnLoad ? weightReadRows - 1 : 0),
                             current.packedStream, weightReadRows, columnLoad ? 8 : 1, columnLoad ? -1 : 1, "sram",
@@ -1373,7 +1373,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 if (localDequant &&
                     (!mergeProjectionMxm ||
                      (outputGroup == 0 && half == 0)))
-                  emitMxmDequant3D(
+                  emitMxmDequantDomain(
                       rewriter_, op_.getLoc(), dequantStart, hemisphere,
                       projectionScales[projection], weightLoadCycles, 1, weightDomainCount,
                       projectionReductionInterval,
@@ -1395,7 +1395,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     selectedWeightBuffers > 2
                         ? 1
                         : weightDomainCount;
-                MxmDomain3D loadDomain;
+                MxmDomain loadDomain;
                 loadDomain.wave_count = weightLoadCycles;
                 loadDomain.wave_interval = 1;
                 loadDomain.wave_weight_column_stride = columnLoad ? 1 : -1;
@@ -1415,7 +1415,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       localDequant ? "int8_dequant_bf16" : llvm::StringRef{},
                       localDequant ? weightStreamBase : -1);
                 } else {
-                  emitMxm3D(
+                  emitMxmDomain(
                       rewriter_, op_.getLoc(), dequantStart + loadToIw,
                       hemisphere, "iw", weightBuffer, columnLoad ? 0 : weightLoadCycles - 1, 0, 0, 0, 1, "stream",
                       true, columnLoad ? "vector" : "block", 0, dataFormat,
@@ -1521,7 +1521,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                             target::StreamEndpoint::Mem,
                             target::StreamEndpoint::MxmActivation,
                             target::StreamDirection::East, slice);
-                        emitMem3D(rewriter_, op_.getLoc(),
+                        emitMemDomain(rewriter_, op_.getLoc(),
                             firstCompute + block * computeSpacing + lane - latency,
                             hemisphere * target_.memory().slices_per_hemisphere + slice,
                             "read", inputBase + (reductionBlock + block * hiddenBlocks) * target_.throughput().tile_rows,
@@ -1553,7 +1553,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                 target::StreamEndpoint::Mem,
                                 target::StreamEndpoint::MxmActivation,
                                 target::StreamDirection::East, slice);
-                        emitMem3D(
+                        emitMemDomain(
                             rewriter_, op_.getLoc(),
                             firstCompute + segment.begin - readToActivation,
                             hemisphere *
@@ -1580,7 +1580,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                               target::StreamEndpoint::Mem,
                               target::StreamEndpoint::MxmActivation,
                               target::StreamDirection::East, slice);
-                      emitMem3D(
+                      emitMemDomain(
                           rewriter_, op_.getLoc(),
                           firstCompute - readToActivation,
                           hemisphere *
@@ -1611,7 +1611,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                      (outputGroup == 0 && half == 0))) {
                   const bool terminalDomain =
                       computeDomainIncludesFinal && computeDomainCount > 1;
-                  MxmDomain3D computeDomain;
+                  MxmDomain computeDomain;
                   computeDomain.repeat_count = projectionRows;
                   computeDomain.repeat_accumulator_address_stride = 0;
                   computeDomain.wave_count = tokenBlocks;
@@ -1641,7 +1641,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                          resultStreamBase, half * accumulatorHalfStride, dataFormat},
                         finalOnly);
                   } else {
-                    emitMxm3D(
+                    emitMxmDomain(
                         rewriter_, op_.getLoc(), firstCompute, hemisphere,
                         "compute", weightBuffer, 0, activationStreamBase,
                         resultStreamBase, half * accumulatorHalfStride, 1,
@@ -1708,7 +1708,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                      : layout.ropeBank();
                   for (int64_t byte = 0; byte < 2; ++byte) {
                     const int64_t cosineSlice = ropeSlices[byte];
-                    emitMem3D(
+                    emitMemDomain(
                         rewriter_, op_.getLoc(),
                         firstVxmInput - vxmInputReadLatency(cosineSlice),
                         cosineSlice, "read",
@@ -1723,7 +1723,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         0, 1, 1, 0,
                         directRopeBank);
                     const int64_t sineSlice = ropeSlices[2 + byte];
-                    emitMem3D(
+                    emitMemDomain(
                         rewriter_, op_.getLoc(),
                         firstVxmInput - vxmInputReadLatency(sineSlice),
                         sineSlice, "read",
@@ -1768,7 +1768,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                destination < target_.memory().hemispheres;
                                ++destination) {
                             const int64_t source = 1 - destination;
-                            emitMem3D(
+                            emitMemDomain(
                                 rewriter_, op_.getLoc(), cycle,
                                 destination *
                                         target_.memory().slices_per_hemisphere +
@@ -1804,7 +1804,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                              destination < target_.memory().hemispheres;
                              ++destination) {
                           const int64_t source = 1 - destination;
-                          emitMem3D(
+                          emitMemDomain(
                               rewriter_, op_.getLoc(), cycle,
                               destination *
                                       target_.memory().slices_per_hemisphere +
@@ -1889,7 +1889,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                             // The two output halves form dimension 1; all
                             // heads form dimension 2. Each physical queue
                             // keeps its own half timing and address offset.
-                            emitMem3D(
+                            emitMemDomain(
                                 rewriter_, op_.getLoc(), domainCycle,
                                 hemisphere *
                                         target_.memory().slices_per_hemisphere +
@@ -1964,7 +1964,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         if (offset == 0 && (directProjectionInput || tokenBlock == 0) &&
                             (!mergeValueBias ||
                              (outputGroup == 0 && half == 0)))
-                          emitMem3D(
+                          emitMemDomain(
                               rewriter_, op_.getLoc(),
                               vxmInputCycle - vxmInputReadLatency(slice),
                               hemisphere *
@@ -2005,7 +2005,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                           const int64_t cycle = outputCycle + latency;
                           if (!mergeProjectionMxm ||
                               (outputGroup == 0 && half == 0))
-                            emitMem3D(
+                            emitMemDomain(
                                 rewriter_, op_.getLoc(), cycle,
                                 (1 - hemisphere) *
                                         target_.memory()
@@ -2062,7 +2062,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         const int64_t cycle = resultCycle + latency;
                         if (!mergeProjectionMxm ||
                             (outputGroup == 0 && half == 0))
-                          emitMem3D(
+                          emitMemDomain(
                               rewriter_, op_.getLoc(), cycle,
                               hemisphere *
                                       target_.memory().slices_per_hemisphere +
@@ -2213,7 +2213,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     {readCycle, readQueue, address, 32 + stream,
                      valueBank, false});
               else
-                emitMem3D(rewriter_, op_.getLoc(), readCycle, readQueue,
+                emitMemDomain(rewriter_, op_.getLoc(), readCycle, readQueue,
                           "read", address, 32 + stream, blockIssues, 1, 1,
                           "sram", -1, tokenBlocks, blockIssues,
                           blockIssues, 1, 1, 0, valueBank);
@@ -2234,7 +2234,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     {writeCycle, writeQueue, address, stream,
                      valueBank, true});
               else
-                emitMem3D(rewriter_, op_.getLoc(), writeCycle, writeQueue,
+                emitMemDomain(rewriter_, op_.getLoc(), writeCycle, writeQueue,
                            "write", address, stream, blockIssues, 1, 1,
                           "sram", -1, tokenBlocks, blockIssues,
                           blockIssues, 1, 1, 0, valueBank);
@@ -2274,7 +2274,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                   pendingValueCopies[first + 1].address - base.address ==
                       blockIssues;
               if (affinePair) {
-                emitMem3D(rewriter_, op_.getLoc(), base.cycle, base.queue,
+                emitMemDomain(rewriter_, op_.getLoc(), base.cycle, base.queue,
                           base.write ? "write" : "read", base.address,
                           base.stream, blockIssues, 1, 1, "sram", -1, 2,
                           pendingValueCopies[first + 1].cycle - base.cycle,
@@ -2282,7 +2282,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               } else {
                 for (size_t index = first; index < end; ++index) {
                   const auto &copy = pendingValueCopies[index];
-                  emitMem3D(rewriter_, op_.getLoc(), copy.cycle, copy.queue,
+                  emitMemDomain(rewriter_, op_.getLoc(), copy.cycle, copy.queue,
                             copy.write ? "write" : "read", copy.address,
                             copy.stream, blockIssues, 1, 1, "sram", -1, 1,
                             1, 0, 1, 1, 0, copy.bank);
@@ -2345,7 +2345,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                              int64_t address, int64_t sr,
                                              int64_t bank) {
               if (currentTokens % tile == 0) {
-                emitMem3D(rewriter_, op_.getLoc(), cycle, queue, opcode,
+                emitMemDomain(rewriter_, op_.getLoc(), cycle, queue, opcode,
                     address, sr, blockIssues, 1, 1, "sram", -1,
                     tokenBlocks, blockIssues, tile, 1, 1, 0, bank);
                 return;
@@ -2357,7 +2357,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                 const auto count = packedTokenLaneRows(
                     validTokensInBlock(tokenBlock), tokenLane, blockRows);
                 if (count == 0) continue;
-                emitMem3D(rewriter_, op_.getLoc(), cycle + tokenBlock * blockIssues,
+                emitMemDomain(rewriter_, op_.getLoc(), cycle + tokenBlock * blockIssues,
                     queue, opcode, address + tokenBlock * tile, sr,
                     count, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, bank);
               }
@@ -2429,9 +2429,9 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                   rewriter_.create(state);
                 } else {
                   // Layouts with a different row or stream permutation stay
-                  // on the ordinary direct MEM3D lowering path.
+                  // on the ordinary direct MEM lowering path.
                   for (int64_t part = 0; part < 2; ++part) {
-                    emitMem3D(
+                    emitMemDomain(
                         rewriter_, op_.getLoc(), pending.writeCycle[part],
                         sourceHemisphere * memory.slices_per_hemisphere +
                             slice,
@@ -2440,7 +2440,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                         target_.throughput().tile_rows,
                         target_.throughput().mxm_block_rows, 1, "sram", -1,
                         1, 1, 0, 1, 1, 0, sourceStagingBank);
-                    emitMem3D(
+                    emitMemDomain(
                         rewriter_, op_.getLoc(), pending.readCycle[part],
                         sourceHemisphere * memory.slices_per_hemisphere +
                             slice,
@@ -2701,7 +2701,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           };
           const auto read = [&](int64_t input, int64_t hemisphere, int64_t slice, int64_t bank,
                                 int64_t address, int64_t stream, int64_t binding) {
-            emitMem3D(rewriter_, op_.getLoc(), input - vxmInputReadLatency(slice),
+            emitMemDomain(rewriter_, op_.getLoc(), input - vxmInputReadLatency(slice),
                 hemisphere * memory.slices_per_hemisphere + slice, "read", address, stream,
                 1, 1, 0, "sram", binding, 1, 1, 0, 1, 1, 0, bank);
           };
@@ -2753,7 +2753,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                              stagingBankFor(block, hemisphere), address + row, stream, -1);
                         read(input, hemisphere, biasSlices[2 * biasPair + byte], biasBank,
                              biasAddress(biasBlock), stream + 2, functionArgumentIndex(projectionBias));
-                        emitMem3D(rewriter_, op_.getLoc(), input + productPipelineLatency + latency,
+                        emitMemDomain(rewriter_, op_.getLoc(), input + productPipelineLatency + latency,
                             hemisphere * memory.slices_per_hemisphere + productSlice,
                             "write", layout.ropeProductAddress(kind, head, pair, product, token),
                             (1 - hemisphere) * 8 + 2 + slot * 4 + byte,
@@ -2793,7 +2793,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
           const bool pairBlockDomain = false;
           // Serial Q keeps mirror-table and bias reads on dedicated slices.
           // Those two queues stay idle between rotary pairs, so their reads
-          // can use one non-preemptible 3D descriptor across both pairs even
+          // can use one non-preemptible Macro sequence across both pairs even
           // though product and Query-IW queues cannot.
           const bool keyPairDomains =
               kind == AttentionProjectionKind::Key && !pairPipeline && tokenBlocks == 1 &&
@@ -2871,7 +2871,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                                  pairOffset * pairAddressStride;
                   }
                   if (affine) {
-                    emitMem3D(rewriter_, op_.getLoc(), base.cycle, base.queue,
+                    emitMemDomain(rewriter_, op_.getLoc(), base.cycle, base.queue,
                               "read", base.address, base.stream,
                               ropeRowsPerLane, 1, 1, "sram",
                               -1, 2, phaseCycleStride, 0, pairCount,
@@ -2879,7 +2879,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                   } else {
                     for (size_t index = first; index < end; ++index) {
                       const auto &read = pendingSourceReads[index];
-                      emitMem3D(rewriter_, op_.getLoc(), read.cycle,
+                      emitMemDomain(rewriter_, op_.getLoc(), read.cycle,
                                 read.queue, "read", read.address,
                                 read.stream, ropeRowsPerLane,
                                 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0,
@@ -3207,7 +3207,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       // operand's reads, even when its issue cycles are idle.
                       for (int64_t tokenBlock = 0; tokenBlock < tokenBlocks;
                            ++tokenBlock)
-                        emitMem3D(rewriter_, op_.getLoc(),
+                        emitMemDomain(rewriter_, op_.getLoc(),
                                   cycle + tokenBlock * tile, queue,
                                   "read", address + tokenBlock * tile,
                                   packedStream, ropeRowsPerLane, 1, 1,
@@ -3250,7 +3250,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                          inputCycle - firstPairMirrorTableInput});
                     continue;
                   }
-                  emitMem3D(
+                  emitMemDomain(
                       rewriter_, op_.getLoc(), domainCycle, queue,
                       "read",
                       mirror ? layout.ropeMirrorAddress(
@@ -3286,7 +3286,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                   for (int64_t hemisphere = 0; hemisphere < memory.hemispheres; ++hemisphere)
                     for (int64_t byte = 0; byte < 2; ++byte) {
                       const auto slice = biasSlices[2 * pair + byte];
-                      emitMem3D(rewriter_, op_.getLoc(),
+                      emitMemDomain(rewriter_, op_.getLoc(),
                           inputCycle + phase * phaseInterval - 10 - vxmInputReadLatency(slice),
                           hemisphere * memory.slices_per_hemisphere + slice,
                           "read", biasAddress(block), 32 + hemisphere * 16 + half * 8 + byte,
@@ -3354,7 +3354,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                     // starts at a fixed interval. Product A lives on the
                     // scratch bank separate from the RoPE table, so its MEM
                     // queues have no intervening table reads. Lower their
-                    // complete head/pair domain directly to one 3D command.
+                    // complete head/pair domain directly to one Macro sequence.
                     const bool mergeSerialProductWrites =
                         serialQueryProductsFirst && compactProductLayout &&
                         !pairBlockDomain && tokenBlocks == 1 && product < 2 &&
@@ -3388,7 +3388,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                           directSplitRope && source != productSource
                               ? target_.throughput().vxm_alus - 2 - 2 * slot
                               : 0;
-                      emitMem3D(
+                      emitMemDomain(
                           rewriter_, op_.getLoc(),
                           domainOutputCycle +
                               parity * target_.throughput().tile_rows + latency +
@@ -3525,7 +3525,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                       productSlice(product, firstToken, byte);
                   // Query's low products and all Key products use scratch
                   // read queues that are untouched between the two rotary
-                  // pair-block combines.  Make pairBlock the outer MEM3D
+                  // pair-block combines.  Make pairBlock the outer MEM
                   // counter.  Query's high products share their queues with
                   // the next normal-table read and therefore stay split.
                   const bool pairCombineDomain =
@@ -3580,7 +3580,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                           : 0;
                   for (int64_t hemisphere = 0;
                        hemisphere < memory.hemispheres; ++hemisphere)
-                    emitMem3D(
+                    emitMemDomain(
                         rewriter_, op_.getLoc(),
                         domainCombineInput + firstToken * tileRows -
                             vxmInputReadLatency(slice),
@@ -3672,7 +3672,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                source * 8 + half * 2 + byte, bank, head,
                                pairBlock});
                         } else {
-                          emitMem3D(
+                          emitMemDomain(
                               rewriter_, op_.getLoc(), domainCycle, queue,
                               "write", baseAddress,
                                source * 8 + half * 2 + byte,
@@ -3737,7 +3737,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                 int64_t rowCount) {
                               if (laneCount <= 0 || rowCount <= 0)
                                 return;
-                              emitMem3D(
+                              emitMemDomain(
                                   rewriter_, op_.getLoc(),
                                   domainCycle + firstLane * tileRows,
                                   queue, "write",
@@ -3751,7 +3751,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                        blockRows - partialLanes,
                                        fullRows);
                       } else {
-                        emitMem3D(
+                        emitMemDomain(
                             rewriter_, op_.getLoc(), domainCycle,
                             queue, "write", baseAddress, stream,
                             tileRows, 1, blockRows, "sram", -1,
@@ -3869,7 +3869,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
               affine = busyEnd <= base.cycle || busyStart >= mergedEnd;
             }
             if (affine) {
-              emitMem3D(rewriter_, op_.getLoc(), base.cycle, base.queue,
+              emitMemDomain(rewriter_, op_.getLoc(), base.cycle, base.queue,
                         "read", base.address, base.stream,
                         ropeRowsPerLane, 1, blockRows,
                         "sram", -1, ropeLaneCount,
@@ -3879,7 +3879,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             } else {
               for (size_t index = first; index < end; ++index) {
                 const auto &table = pendingQueryMirrorTables[index];
-                emitMem3D(rewriter_, op_.getLoc(), table.cycle,
+                emitMemDomain(rewriter_, op_.getLoc(), table.cycle,
                           table.queue, "read", table.address,
                           table.stream,
                           ropeRowsPerLane, 1, blockRows,
@@ -3951,7 +3951,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                            read.pairBlock * pairAddressStride;
             }
             if (affine) {
-              emitMem3D(
+              emitMemDomain(
                   rewriter_, op_.getLoc(), base.cycle, base.queue,
                   "read", base.address, base.stream,
                   ropeRowsPerLane, 1, 1, "sram", -1,
@@ -3961,7 +3961,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             } else {
               for (size_t index = first; index < end; ++index) {
                 const auto &read = pendingQuerySourceReads[index];
-                emitMem3D(rewriter_, op_.getLoc(), read.cycle, read.queue,
+                emitMemDomain(rewriter_, op_.getLoc(), read.cycle, read.queue,
                           "read", read.address, read.stream,
                           ropeRowsPerLane, 1, 1, "sram", -1,
                           1, 1, 0, 1, 1, 0, read.bank);
@@ -4023,7 +4023,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
                                             write.pairBlock * pairAddressStride;
             }
             if (affine) {
-              emitMem3D(rewriter_, op_.getLoc(), base.cycle, base.queue,
+              emitMemDomain(rewriter_, op_.getLoc(), base.cycle, base.queue,
                         "write", base.address, base.stream,
                         ropeRowsPerLane, 1, 1, "sram", -1,
                         2, pairCycleStride, pairAddressStride, headCount,
@@ -4035,7 +4035,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
             } else {
               for (size_t index = first; index < end; ++index) {
                 const auto &write = pendingQueryIwWrites[index];
-                emitMem3D(rewriter_, op_.getLoc(), write.cycle, write.queue,
+                emitMemDomain(rewriter_, op_.getLoc(), write.cycle, write.queue,
                           "write", write.address, write.stream,
                           ropeRowsPerLane, 1, 1, "sram", -1,
                           1, 1, 0, 1, 1, 0, write.bank);
@@ -4732,7 +4732,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
                  static_cast<int64_t>(waveIndex), phases, reductionCount,
                  iwReductionInterval, -1, reductionAddressStride});
           } else {
-            emitMem3D(rewriter_, op_.getLoc(), cycle, queue, "read",
+            emitMemDomain(rewriter_, op_.getLoc(), cycle, queue, "read",
                       queryAddress, packedStream, phases, 1, -1, "sram",
                       -1, reductionCount, iwReductionInterval,
                       reductionAddressStride, 1, 1, 0, bank);
@@ -4742,7 +4742,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
 
       if (target_.throughput().mxm_weight_buffers <= 2) {
         if (!mergeQkMxmWaves || waveIndex == 0) {
-          MxmDomain3D iwDomain;
+          MxmDomain iwDomain;
           if (mergeQkMxmWaves) {
             iwDomain.repeat_count = phases;
             iwDomain.repeat_interval = 1;
@@ -4763,7 +4763,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
                 target_.throughput().mxm_weight_buffers == 2)
               iwDomain.weight_buffer_mode = "toggle_dim2";
           }
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(), firstReductionIw, mxm, "iw", 0,
               firstSourcePhase, 0, 0, 0, 1, "stream", true, "block", 0,
               dataFormat, llvm::StringRef{}, llvm::StringRef{}, iwDomain,
@@ -4771,11 +4771,11 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
         }
       } else {
         for (int64_t reduction = 0; reduction < headBlocks; ++reduction) {
-          MxmDomain3D iwDomain;
+          MxmDomain iwDomain;
           iwDomain.wave_count = phases;
           iwDomain.wave_interval = 1;
           iwDomain.wave_weight_column_stride = -1;
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(),
               firstReductionIw + reduction * iwReductionInterval, mxm, "iw",
               reduction % target_.throughput().mxm_weight_buffers,
@@ -4820,7 +4820,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
                  static_cast<int64_t>(waveIndex), tile, reductionCount,
                  computeReductionInterval, 1, reductionAddressStride});
           } else {
-            emitMem3D(rewriter_, op_.getLoc(), cycle, queue, "read",
+            emitMemDomain(rewriter_, op_.getLoc(), cycle, queue, "read",
                       address, activationStream + byte, tile, 1, 1,
                       "sram", -1, keyBlocks, issue, tile,
                       reductionCount, computeReductionInterval,
@@ -4831,7 +4831,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
 
       if (target_.throughput().mxm_weight_buffers <= 2) {
         if (!mergeQkMxmWaves || waveIndex == 0) {
-          MxmDomain3D computeDomain;
+          MxmDomain computeDomain;
           computeDomain.repeat_count = tile;
           computeDomain.repeat_accumulator_address_stride = 0;
           if (mergeQkMxmWaves) {
@@ -4859,7 +4859,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
             computeDomain.terminal_accumulator_clear = true;
             computeDomain.terminal_accumulator_output_format = dataFormat;
           }
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(), firstComputeCycle, mxm, "compute", 0,
               0, activationStream, outputStream,
               layout.scoreAccumulatorAddress(work->query_head,
@@ -4871,13 +4871,13 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
       } else {
         for (int64_t reduction = 0; reduction < headBlocks; ++reduction) {
           const bool finalReduction = reduction + 1 == headBlocks;
-          MxmDomain3D computeDomain;
+          MxmDomain computeDomain;
           computeDomain.repeat_count = tile;
           computeDomain.repeat_accumulator_address_stride = 0;
           computeDomain.wave_count = keyBlocks;
           computeDomain.wave_interval = issue;
           computeDomain.wave_accumulator_address_stride = tile;
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(),
               firstComputeCycle + reduction * computeReductionInterval, mxm,
               "compute", reduction % target_.throughput().mxm_weight_buffers,
@@ -4904,7 +4904,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
               slice);
           if (!latency)
             continue;
-          emitMem3D(
+          emitMemDomain(
               rewriter_, op_.getLoc(),
               finalComputeCycle + target_.mxm_first_result_latency() + *latency,
               work->hemisphere * target_.memory().slices_per_hemisphere + slice,
@@ -4920,7 +4920,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
   // Each physical Query-IW or K-activation queue sees one input domain per
   // Each physical Query-IW or K-activation queue sees one input domain per
   // QK wave. The wave plan has already reserved the exact FU issue windows;
-  // emit a single outer 3D loop only when the whole per-queue sequence is
+  // emit a single outer loop only when the whole per-queue sequence is
   // affine in both time and SRAM address.
   const auto emitPendingQkInputs = [&](auto &pending) {
     std::sort(pending.begin(), pending.end(), [](const auto &a, const auto &b) {
@@ -4957,7 +4957,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
                      base.address + wave * outerAddressStride;
       }
       if (affine) {
-        emitMem3D(rewriter_, op_.getLoc(), base.cycle, base.queue, "read",
+        emitMemDomain(rewriter_, op_.getLoc(), base.cycle, base.queue, "read",
                   base.address, base.stream, base.innerCount, 1,
                   base.innerAddressStride, "sram", -1, base.middleCount,
                   base.middleInterval, base.middleAddressStride,
@@ -4965,7 +4965,7 @@ mlir::LogicalResult AttentionScheduleEmitter::emitQk(
       } else {
         for (size_t index = first; index < end; ++index) {
           const auto &read = pending[index];
-          emitMem3D(rewriter_, op_.getLoc(), read.cycle, read.queue, "read",
+          emitMemDomain(rewriter_, op_.getLoc(), read.cycle, read.queue, "read",
                     read.address, read.stream, read.innerCount, 1,
                     read.innerAddressStride, "sram", -1, read.middleCount,
                     read.middleInterval, read.middleAddressStride,

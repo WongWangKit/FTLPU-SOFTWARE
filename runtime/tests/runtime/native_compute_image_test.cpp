@@ -10,6 +10,70 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+template<class F>
+void rejects(F action, const char* message) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+std::string serialize(const rt::BinaryProgram& program) {
+    std::ostringstream stream(std::ios::binary);
+    rt::write_binary_program(program, stream);
+    return stream.str();
+}
+
+void check_pages(rt::BinaryProgram leaf) {
+    leaf.max_cycle = 160;
+    rt::BinaryProgram container;
+    container.target_abi = leaf.target_abi;
+    container.max_cycle = 2 * leaf.max_cycle;
+    rt::BinaryBinding weight;
+    weight.paged_weight = true;
+    weight.page_count = weight.page_bank_count = 2;
+    weight.shape = {64, 32};
+    weight.byte_size = 64 * 32;
+    weight.instruction_count = weight.page_rows = 32;
+    weight.slices = {0};
+    weight.hemisphere_mask = 1;
+    container.bindings.push_back(weight);
+    for (std::uint16_t page : {0, 1}) {
+        leaf.weight_page_uses = {{0, page, page, 0, leaf.max_cycle}};
+        container.native_blocks.push_back(leaf);
+    }
+    const auto bytes = serialize(container);
+    std::istringstream stream(bytes, std::ios::binary);
+    const auto decoded = rt::read_binary_program(stream);
+    require(decoded.native_blocks.size() == 2, "lost native launch block");
+    for (unsigned page = 0; page < 2; ++page) {
+        const auto& block = decoded.native_blocks[page];
+        require(block.weight_page_uses.size() == 1 && block.weight_page_uses[0].page_index == page
+                && block.weight_page_uses[0].bank == page && block.max_cycle == leaf.max_cycle
+                && block.native_compute_images.size() == 2
+                && block.native_compute_images.front().words == leaf.native_compute_images.front().words,
+                "page order, bank or native image changed");
+    }
+    auto invalid = [&](auto mutate, const char* message) {
+        auto bad = container;
+        mutate(bad.native_blocks.back());
+        rejects([&] { serialize(bad); }, message);
+    };
+    invalid([](auto& b) { b.weight_page_uses[0].page_index = 2; }, "accepted past-end page");
+    invalid([](auto& b) { b.weight_page_uses[0].bank = 0; }, "accepted wrong page bank");
+    invalid([](auto& b) { --b.weight_page_uses[0].release_cycle; }, "accepted early page release");
+    invalid([](auto& b) { b.weight_page_uses.push_back(b.weight_page_uses[0]); }, "duplicate binding");
+    invalid([](auto& b) { b.native_blocks.emplace_back(); }, "accepted nested native blocks");
+    --container.max_cycle;
+    rejects([&] { serialize(container); }, "accepted inconsistent native cycle total");
+    const auto truncated = std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size() - 1);
+    rejects([&] { (void)rt::read_binary_program(truncated); }, "accepted truncated native block");
+}
+
 int main() try {
     rt::BinaryProgram source;
     source.target_abi = rt::executable_target_abi(source.hardware);
@@ -23,6 +87,18 @@ int main() try {
     command.resident.config.words[1] = 1u | (3u << 3);
     command.immediate[0] = 0x3c00;
     source.native_compute_images.push_back({rt::NativeComputeImage::Kind::Vxm, 0, encode_vxm_program_image(VxmProgram{{{128, command, false}}}, 1)});
+    check_pages(source);
+    for (std::size_t index : {0u, 1u}) {
+        auto bad = source;
+        bad.native_compute_images[index].words.pop_back();
+        rejects([&] { serialize(bad); }, "accepted short native image");
+        bad = source;
+        bad.native_compute_images[index].unit ^= 1;
+        rejects([&] { serialize(bad); }, "accepted wrong native destination");
+        bad = source;
+        bad.native_compute_images.push_back(source.native_compute_images[index]);
+        rejects([&] { serialize(bad); }, "accepted duplicate native destination");
+    }
     rt::QueueProgram mem{rt::QueueKind::Mem, 0, {}};
     for (const bool delay3 : {false, true}) {
         const auto native = isa::encode_mem_instruction(MemInstruction::Read(0, 2).with_delay3(delay3));

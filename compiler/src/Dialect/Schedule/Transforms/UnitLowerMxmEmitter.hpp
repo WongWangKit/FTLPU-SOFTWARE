@@ -70,7 +70,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
     };
     const auto mem=[&](mlir::DictionaryAttr p,int b,int side,int64_t cycle,llvm::StringRef opcode,
                        int64_t offset,int stream,int64_t count=32) {
-        direct_domain_detail::emitMem3D(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,b),
+        direct_domain_detail::emitMemDomain(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,b),
             opcode,field(p,"base_row")+offset,stream,count,1,1,1,1,0,1,1,0,-1,field(p,"bank"));
     };
     const auto timeline=[&](llvm::StringRef name,int64_t start,int64_t end) {
@@ -113,8 +113,8 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 if(newWeights)mem(tile,byte,side,load-iw,"read",0,16+byte);
                 mem(a,byte+2,side,compute-ar,"read",externalA?address(a,pair,side):0,4+byte);
             }
-            attention_detail::MxmDomain3D domain;domain.repeat_count=32;domain.repeat_weight_column_stride=1;
-            if(newWeights)attention_detail::emitMxm3D(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",domain,16);
+            attention_detail::MxmDomain domain;domain.repeat_count=32;domain.repeat_weight_column_stride=1;
+            if(newWeights)attention_detail::emitMxmDomain(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",domain,16);
             attention_detail::emitMxm(r,loc,compute,side,"compute",0,0,4,add?side*16:24,
                 32,1,0,1,final?"stream":"sram",final,"block",0,"bf16","direct16",final?"fp32":"");
         }
@@ -268,12 +268,12 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                           const auto delay=target.transport_latency(target::StreamEndpoint::Mem,
                               target::StreamEndpoint::SxmInput,target::StreamDirection::East,id(source,byte));
                           if(!delay)return op.emitError("segmented RHS requires a MEM-to-SXM route");
-                          direct_domain_detail::emitMem3D(r,loc,target,capture+(begin%k/32)*period-*delay,
+                          direct_domain_detail::emitMemDomain(r,loc,target,capture+(begin%k/32)*period-*delay,
                               side*target.memory().slices_per_hemisphere+id(source,byte),"read",
                               field(source,"base_row"),16+byte,32,1,1,count/32,period,32,1,1,0,-1,field(source,"bank"));
                       }
                   } else {
-                      direct_domain_detail::emitMem3D(r,loc,target,capture-rd,
+                      direct_domain_detail::emitMemDomain(r,loc,target,capture-rd,
                           side*target.memory().slices_per_hemisphere+id(rhs,byte),"read",
                           field(rhs,"base_row")+(partition(rhs)?0:logicalSide*k),16+byte,
                           32,1,1,tiles,period,32,1,1,0,-1,field(rhs,"bank"));
@@ -286,7 +286,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                     emitPlanarReadDomain(r,loc,target,activationCycle,physicalSlice,field(lhs,"base_row"),
                         activationBase+byte,field(lhs,"bank"),read,jobs,period);
                 } else
-                    direct_domain_detail::emitMem3D(r,loc,target,activationCycle,physicalSlice,"read",
+                    direct_domain_detail::emitMemDomain(r,loc,target,activationCycle,physicalSlice,"read",
                         field(lhs,"base_row")+(partition(lhs)?0:logicalSide*32),activationBase+byte,
                         32,1,1,jobs,period,blocks>1?0:(partition(lhs)?32:64),1,1,0,-1,field(lhs,"bank"));
                 if(direct)op->getPrevNode()->setAttr("delay3",r.getBoolAttr(true));
@@ -300,14 +300,14 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                         compiler::matmul::Reduction{true, true}.part(t % tiles, tiles), 0, nativeNarrow && t + 1 == jobs);
                 }
             } else {
-            attention_detail::MxmDomain3D iw;
+            attention_detail::MxmDomain iw;
             iw.repeat_count=32;iw.repeat_weight_column_stride=1;
             iw.wave_count=tiles;iw.wave_interval=period;iw.weight_buffer_mode="toggle_dim1";
-            attention_detail::emitMxm3D(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
+            attention_detail::emitMxmDomain(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
             auto cm=iw;cm.repeat_weight_column_stride=0;
             cm.terminal_dimension=1;cm.terminal_accumulator_destination="stream";
             cm.terminal_accumulator_clear=true;cm.terminal_accumulator_output_format="fp32";
-            attention_detail::emitMxm3D(r,loc,compute,side,"compute",0,0,4,epilogue?side*16:24,0,1,
+            attention_detail::emitMxmDomain(r,loc,compute,side,"compute",0,0,4,epilogue?side*16:24,0,1,
                 "sram",false,"block",0,"bf16","direct16","",cm);
             }
             for(int byte=0;byte<4;++byte) {
@@ -319,7 +319,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                 if(blocks==1)
                     mem(out,byte,1-side,arrival+wr,"write",partition(out)?0:(1-side)*32,epilogue?side*8+byte:resultBase+byte);
                 else
-                    direct_domain_detail::emitMem3D(r,loc,target,arrival+wr,
+                    direct_domain_detail::emitMemDomain(r,loc,target,arrival+wr,
                         (1-side)*target.memory().slices_per_hemisphere+id(out,byte),"write",
                         field(out,"base_row")+(partition(out)?0:(1-side)*32),resultBase+byte,
                         32,1,1,blocks,period,partition(out)?32:64,1,1,0,-1,field(out,"bank"));
@@ -371,14 +371,14 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
             if(opcode=="read")if(auto source=analysis::decodePlanarRead(p)) {
                 if(half!=1)llvm::report_fatal_error("planar matrix access requires one head per hemisphere");
                 auto access=analysis::slicePlanarRows(*source,(logicalSide<0?side:logicalSide)*rows,rows);
-                if(!access)llvm::report_fatal_error("matrix row view cannot form READ3D");
+                if(!access)llvm::report_fatal_error("matrix row view cannot form MEM read");
                 if(!blockStride)access->columnStride=0;
                 emitPlanarReadDomain(r,loc,target,at,
                     side*target.memory().slices_per_hemisphere+id(p,byte),field(p,"base_row"),
                     stream,field(p,"bank"),*access,blocks);
                 return;
             }
-            direct_domain_detail::emitMem3D(r,loc,target,at,
+            direct_domain_detail::emitMemDomain(r,loc,target,at,
                 side*target.memory().slices_per_hemisphere+id(p,byte),opcode,
                 field(p,"base_row")+(partition(p)?0:(logicalSide<0?side:logicalSide)*rows),stream,
                 32,1,1,blocks,32,blockStride,half,blocks*32,32,-1,field(p,"bank"));
@@ -405,7 +405,7 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                         const auto delay=target.transport_latency(target::StreamEndpoint::Mem,
                             target::StreamEndpoint::MxmActivation,target::StreamDirection::East,slice);
                         if(!delay)return op.emitError("missing distributed MEM-to-MXM route");
-                        direct_domain_detail::emitMem3D(r,loc,target,compute+residue-*delay,
+                        direct_domain_detail::emitMemDomain(r,loc,target,compute+residue-*delay,
                             side*target.memory().slices_per_hemisphere+slice,"read",base,
                             4+byte,4,8,1,blocks,32,0,1,1,0,-1,field(lhs,"bank"));
                     }
@@ -415,16 +415,16 @@ mlir::LogicalResult emitUnitLowerMxm(mlir::IRRewriter& r,kernel::VectorAluOp op,
                     domainMem(lhs,byte+lhsPlane,side,compute-ar,"read",4+byte,0,lhsHead);
                 }
             }
-            attention_detail::MxmDomain3D iw;
+            attention_detail::MxmDomain iw;
             iw.repeat_count=32;iw.repeat_weight_column_stride=1;
             iw.wave_count=jobs;iw.wave_interval=32;iw.weight_buffer_mode="toggle_dim1";
-            attention_detail::emitMxm3D(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
+            attention_detail::emitMxmDomain(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",iw,18);
             auto cm=iw;cm.repeat_weight_column_stride=0;
-            attention_detail::emitMxm3D(r,loc,compute,side,"compute",0,0,4,epilogue?side*16:24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
+            attention_detail::emitMxmDomain(r,loc,compute,side,"compute",0,0,4,epilogue?side*16:24,0,1,"stream",true,"block",0,"bf16","direct16","fp32",cm);
             for(int byte=0;byte<4;++byte) {
                 if(epilogue) {
                     const int logicalSide=inputEastFirst?side:1-side;
-                    direct_domain_detail::emitMem3D(r,loc,target,arrival-1-id(prior,byte)/4,
+                    direct_domain_detail::emitMemDomain(r,loc,target,arrival-1-id(prior,byte)/4,
                         side*target.memory().slices_per_hemisphere+id(prior,byte),"read",
                         field(prior,"base_row")+(partition(prior)?0:logicalSide*rows),32+side*16+4+byte,
                         32,1,1,blocks,32,partition(prior)?rows:heads*32,half,blocks*32,32,-1,field(prior,"bank"));

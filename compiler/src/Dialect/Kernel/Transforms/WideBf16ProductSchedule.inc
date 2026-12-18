@@ -9,6 +9,9 @@ using WideAccess=std::tuple<WidePort,I,I>;
 std::vector<WideAccess> wideWaveAccess;
 
 I wideWaveCapacity() const {
+  // Direct BF16 uses a fixed raw weight port pair. Concurrent panels
+  // cannot reuse the same physical ports.
+  if (fc::target::NativeProjectionTiming::fits(s.target)) return 1;
   const auto &ports=s.target.streams();
   const I sides=s.target.memory().hemispheres, units=s.target.throughput().mxms_per_hemisphere;
   if (!planner.mxmBufferOverlap || sides!=2 ||
@@ -115,7 +118,30 @@ void planWideBf16Product(I ni) {
   node.out.push_back(allocate({ni,0},node.outputs[0],"east",1,{},busy));
 }
 
+// NMX2 shifts in a full panel in descending column order. Unobserved
+// high columns reuse the final live column. The K lanes are unchanged.
+WideWordReads nativePanelReads(const WideWordReads &columns,I n) const {
+  const I width=fc::matmul::tile;
+  if (n<1 || n>width) throw std::invalid_argument("BF16 panel width out of range");
+  WideWordReads reads;
+  I pending=n;
+  for (auto it=columns.rbegin();it!=columns.rend();++it) {
+    if (it->count<1 || it->beat+it->count!=pending)
+      throw std::invalid_argument("noncontiguous BF16 panel");
+    const I address=it->address+it->stride*(it->count-1);
+    if (reads.empty() && width>n) reads.push_back({it->home,0,address,width-n,0});
+    reads.push_back({it->home,width-pending,address,it->count,-it->stride});
+    pending-=it->count;
+  }
+  if (pending) throw std::invalid_argument("incomplete BF16 panel");
+  return reads;
+}
+
 void emitWideBf16Product(I ni) {
+  using Timing=fc::target::NativeProjectionTiming;
+  using RawConfig=ftlpu::rtl::Config;
+  constexpr auto format=ftlpu::rtl::WeightFormat::Bf16Direct;
+  const bool native=Timing::fits(s.target);
   auto &node=planner.nodes[ni];
   using E=fc::target::StreamEndpoint;
   using D=fc::target::StreamDirection;
@@ -131,18 +157,22 @@ void emitWideBf16Product(I ni) {
   if (!lane.slot) {wideWaveStart=s.cursor;wideWaveAccess.clear();}
   I begin=wave?wideWaveStart:s.cursor;
   const I side=lane.slot%2, local=lane.slot/2, unit=side*s.target.throughput().mxms_per_hemisphere+local;
-  const I activation=wave?4*local:4, weight=wave?4*local+2:16;
-  const I result=wave?4*((wideWaveCapacity()+1)/2+lane.slot):24;
+  const I activation=native?8:wave?4*local:4, weight=wave?4*local+2:16;
+  const I result=native?16:wave?4*((wideWaveCapacity()+1)/2+lane.slot):24;
   auto dest=node.out.front();
   auto latency=[&](E from,E to,D dir,I slice){return s.target.transport_latency(from,to,dir,slice).value();};
   auto writeDelay=[&](I id) -> I {
+    if (native) return Timing::resultOffset()+Timing::writeOffset(id);
     if (side) return s.target.throughput().accumulator_to_vxm_latency+latency(E::VxmBridgeResult,E::Mem,D::East,id);
     return s.target.mxm_first_result_latency()+latency(E::MxmResult,E::Mem,D::West,id);
+  };
+  auto readDelay=[&](E port,I id) -> I {
+    return native?Timing::hop(id):latency(E::Mem,port,D::East,id);
   };
   auto lead=[&](const WideWordReads &runs,E port) {
     I result=1;
     for (const auto &r:runs) for (I id:slices(r.home))
-      result=std::max(result,1+latency(E::Mem,port,D::East,id)-r.beat);
+      result=std::max(result,1+readDelay(port,id)-r.beat);
     return result;
   };
   auto shared=[](const WideWordReads &a,const WideWordReads &b) {
@@ -150,20 +180,28 @@ void emitWideBf16Product(I ni) {
     return false;
   };
   auto read=[&](const WideWordReads &runs,E port,I at,I stream) {
-    for (const auto &r:runs) for (I byte=0;byte<2;++byte)
-      s.mem(at+r.beat-latency(E::Mem,port,D::East,slices(r.home)[byte]),r.home,byte,"read",
-            r.address,stream+byte,{r.count,1,1},{r.stride,0,0});
+    for (const auto &r:runs) for (I byte=0;byte<2;++byte) {
+      const I wire=native && port==E::MxmWeight ?
+          (byte?RawConfig::raw_weight_hi:RawConfig::raw_weight_lo) : stream+byte;
+      auto *transfer=s.mem(at+r.beat-readDelay(port,slices(r.home)[byte]),r.home,byte,"read",
+                           r.address,wire,{r.count,1,1},{r.stride,0,0});
+      if (native) transfer->setAttr("delay3",s.b.getBoolAttr(true));
+    }
   };
   I nextLoad=begin, previousCompute=begin;
   for (I k=0; k<blocks; ++k) {
-    const auto &a=operands[2*k], &b=operands[2*k+1];
+    const auto &a=operands[2*k];
+    const auto panel=native?nativePanelReads(operands[2*k+1],cols):WideWordReads{};
+    const auto &b=native?panel:operands[2*k+1];
     const I weightLead=lead(b,E::MxmWeight),activationLead=lead(a,E::MxmActivation);
     // A shared SRAM queue must finish the preceding activation READ3D first.
     I load=nextLoad+weightLead;
     if (k && (!planner.mxmBufferOverlap || shared(operands[2*k-2],b)))
       load=std::max(load,previousCompute+rows+weightLead);
-    I compute=std::max(load+cols,begin+activationLead);
-    if (shared(a,b)) compute=std::max(compute,load+cols+activationLead);
+    const I fill=native?I(fc::matmul::panel_lead(format)):cols;
+    I compute=std::max(load+fill,begin+activationLead);
+    if (native && k) compute=std::max(compute,previousCompute+rows+I(RawConfig::read_to_write));
+    if (shared(a,b)) compute=std::max(compute,load+fill+activationLead);
     if (k) compute=std::max(compute,previousCompute+std::max<I>(rows,s.target.throughput().mxm0_accumulator_latency));
     if (wave) {
       // Plan complete READ3D/WRITE3D bursts before issuing any domain.
@@ -204,7 +242,15 @@ void emitWideBf16Product(I ni) {
       if (!iw && last) op["accumulator_output_format"]=node.outputs[0].dtype=="f32"?"fp32":"bf16";
       s.emit("mxm_issue",std::move(op));
     };
-    issue(true); issue(false);
+    if (native) {
+      const fc::schedule::MatmulPorts ports{unit,0,activation,
+          I(ftlpu::StreamId::West(result).packed()),{1,2,3,4,5}};
+      fc::schedule::emitMatmulTile(s.b,s.loc,ports,load,load,compute,rows,
+          planner.mxmBufferOverlap && (k%2),format,fc::matmul::Reduction{true,true}.part(k,blocks),
+          0,node.outputs[0].dtype=="bf16");
+    } else {
+      issue(true); issue(false);
+    }
     previousCompute=compute;
     nextLoad=compute;
   }

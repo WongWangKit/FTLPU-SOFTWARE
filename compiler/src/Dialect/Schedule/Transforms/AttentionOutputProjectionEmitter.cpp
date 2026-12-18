@@ -365,7 +365,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
     for (int64_t hemisphere = 0;
          hemisphere < target_.memory().hemispheres; ++hemisphere) {
       const int64_t loadCycle = base.dequantStartCycles[0] + (columnLoad ? 0 : hemisphere * 8);
-      emitMxmDequant3D(
+      emitMxmDequantDomain(
           rewriter_, op_.getLoc(), loadCycle,
           hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
           outputWeightScale, weightLoadCycles, 1, reductionBlocks,
@@ -550,7 +550,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           if (useOutputGroupCounter && outputGroup != 0)
             return true;
 
-          emitMem3D(
+          emitMemDomain(
               rewriter_, op_.getLoc(), cycle,
               hemisphere * target_.memory().slices_per_hemisphere + slice,
               "read", address, hemisphere * 2 + byte, op_.getSeqLen(), 1, 1,
@@ -589,7 +589,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
                   target::StreamEndpoint::Mem,
                   target::StreamEndpoint::MxmActivation,
                   target::StreamDirection::East, slice);
-              emitMem3D(
+              emitMemDomain(
                   rewriter_, op_.getLoc(),
                   firstComputeCycles[static_cast<std::size_t>(reduction)] -
                       latency,
@@ -684,7 +684,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
         if (reductionDomainCount != 0 && weightOutputGroupCount != 0) {
           for (int64_t stream = 0; stream < 8; ++stream) {
             const int64_t slice = selectedWeightSlices[stream];
-            emitMem3D(
+            emitMemDomain(
                 rewriter_, op_.getLoc(), loadCycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
                 hemisphere * target_.memory().slices_per_hemisphere + slice,
                 "read",
@@ -701,7 +701,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
         }
         if (reductionDomainCount != 0 && localDequant &&
             !mergeMxmOutputGroups)
-          emitMxmDequant3D(
+          emitMxmDequantDomain(
               rewriter_, op_.getLoc(), loadCycle,
               hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
               outputWeightScale, weightLoadCycles, 1, reductionDomainCount,
@@ -739,7 +739,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
               target_.throughput().mxm_weight_buffers > 2
                   ? 1
                   : reductionDomainCount;
-          MxmDomain3D loadDomain;
+          MxmDomain loadDomain;
           loadDomain.wave_count = weightLoadCycles;
           loadDomain.wave_interval = 1;
           loadDomain.wave_weight_column_stride = columnLoad ? 1 : -1;
@@ -748,7 +748,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           if (loadGroupCount > 1 &&
               target_.throughput().mxm_weight_buffers == 2)
             loadDomain.weight_buffer_mode = "toggle_dim2";
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(), loadCycle + loadToIw,
               hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
               "iw", weightBuffer, columnLoad ? 0 : weightLoadCycles - 1, 0, 0, 0, 1, "stream", true,
@@ -773,7 +773,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           const bool includesFinal =
               reductionBlock + computeGroupCount == reductionBlocks;
           const bool finalOnly = includesFinal && computeGroupCount == 1;
-          MxmDomain3D computeDomain;
+          MxmDomain computeDomain;
           computeDomain.repeat_count = projectionRows;
           computeDomain.repeat_accumulator_address_stride = 0;
           computeDomain.wave_count = tokenBlocks;
@@ -790,7 +790,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
             computeDomain.terminal_accumulator_clear = true;
             computeDomain.terminal_accumulator_output_format = dataFormat;
           }
-          emitMxm3D(
+          emitMxmDomain(
               rewriter_, op_.getLoc(), firstCompute,
               hemisphere * target_.throughput().mxms_per_hemisphere + localMxm,
               "compute", weightBuffer, 0, hemisphere * 2, resultStreamBase,
@@ -817,7 +817,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
           const bool remoteResult = hemisphere != destinationHemisphere;
           if ((!partitionedResult || !remoteResult) &&
               (!mergeResultOutputGroups || outputGroup == 0))
-            emitMem3D(
+            emitMemDomain(
                 rewriter_, op_.getLoc(), localWriteCycle,
                 hemisphere * target_.memory().slices_per_hemisphere + slice,
                 remoteResult ? "write_tap" : "write",
@@ -835,7 +835,7 @@ int64_t AttentionScheduleEmitter::emitOutputProjection(
             const int64_t remoteWriteCycle =
                 resultCycle + *remoteLatency;
             if (!mergeResultOutputGroups || outputGroup == 0)
-              emitMem3D(
+              emitMemDomain(
                   rewriter_, op_.getLoc(), remoteWriteCycle,
                   destinationHemisphere * target_.memory().slices_per_hemisphere + slice, "write",
                   layout.resultAddress(outputGroup, 0), resultStreamBase + byte,
@@ -901,7 +901,7 @@ int64_t AttentionScheduleEmitter::emitOutputGate(int64_t start) {
           const auto read = [&](int64_t slice, int64_t address, int64_t bank, int64_t stream) {
             const int64_t latency = *target_.transport_latency(target::StreamEndpoint::Mem,
                 target::StreamEndpoint::VxmInput, target::StreamDirection::West, slice);
-            emitMem3D(rewriter_, op_.getLoc(), beat-latency,
+            emitMemDomain(rewriter_, op_.getLoc(), beat-latency,
                 h*target_.memory().slices_per_hemisphere+slice, "read", address,
                 32+stream, rows, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, bank);
           };
@@ -911,7 +911,7 @@ int64_t AttentionScheduleEmitter::emitOutputGate(int64_t start) {
           const int64_t latency = *target_.transport_latency(target::StreamEndpoint::VxmResult,
               target::StreamEndpoint::Mem, target::StreamDirection::East, ds);
           const int64_t write = beat + chainResultLatency + latency;
-          emitMem3D(rewriter_, op_.getLoc(), write,
+          emitMemDomain(rewriter_, op_.getLoc(), write,
               (1-h)*target_.memory().slices_per_hemisphere+ds, "write",
               dest.contextAddress(head,block,0), outputStream+byte,
               rows,1,1,"sram",-1,1,1,0,1,1,0,get(result,"bank"));

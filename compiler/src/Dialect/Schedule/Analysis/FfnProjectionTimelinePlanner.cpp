@@ -71,7 +71,7 @@ mlir::FailureOr<FfnProjectionTimeline> planFfnProjectionTimeline(
     // Keep one affine load phase across every output pair. A pair-boundary
     // compute gap can make its first two buffers safe earlier, but using
     // that temporary slack changes the reduction-domain interval at every
-    // pair, not just at program startup. The direct 3-D emitter needs the
+    // pair, not just at program startup. The direct affine emitter needs the
     // steady-state phase for the whole resident domain.
     const int64_t dualMxmLoadDelay = localWeightDequant && !singleMxm
             && throughput.mxm_prefill_weight_streams != 1

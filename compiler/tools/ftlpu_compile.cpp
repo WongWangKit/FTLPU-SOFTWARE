@@ -96,7 +96,6 @@ struct Args {
         ftlpu::compiler::target::IcuCompressionMode::RawMacro};
     bool icu_compression_specified{false};
     bool verify_icu_issues{false};
-    bool direct_ffn_up_3d{false};
     bool common_barrier{false};
     bool emit_plan{false};
     bool require_resolved_handoffs{false};
@@ -174,8 +173,6 @@ Args parse_args(int argc, char** argv)
             args.common_barrier = true;
         else if (argument == "--verify-icu-issues")
             args.verify_icu_issues = true;
-        else if (argument == "--direct-ffn-up-3d")
-            args.direct_ffn_up_3d = true;
         else if (argument == "--icu-macro-schedule") {
             args.icu_compression =
                 ftlpu::compiler::target::IcuCompressionMode::RawMacro;
@@ -262,7 +259,6 @@ Args parse_args(int argc, char** argv)
             "[--common-barrier (raw-macro synchronization)] "
 
             "[--verify-icu-issues] "
-            "[--direct-ffn-up-3d (standalone, SRAM-preloaded)] "
             "[--ffn-schedule tail|fused] "
             "[--attention-schedule tail|fused] "
             "[--projection-rope-overlap on|off] [--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
@@ -270,7 +266,7 @@ Args parse_args(int argc, char** argv)
             "[--triton-attention-projections q|k|v|qkv|qkvo] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
     const bool acceptsPlan=args.input_stage==InputStage::Kernel;
-    if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan || args.direct_ffn_up_3d))
+    if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan))
         throw std::runtime_error("--input-plan requires a Kernel input and executable output");
     if (args.require_resolved_handoffs && !acceptsPlan)
         throw std::runtime_error("--require-resolved-handoffs needs Kernel input");
@@ -280,8 +276,7 @@ Args parse_args(int argc, char** argv)
         throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
     if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
             && args.triton.manifest.empty())
-        || (!args.triton.manifest.empty() && (args.direct_ffn_up_3d
-            || (args.input_stage != InputStage::Kernel))))
+        || (!args.triton.manifest.empty() && args.input_stage != InputStage::Kernel))
         throw std::runtime_error("Triton selection requires a manifest and a Kernel input");
     if (!args.triton.tuning_table.empty() && (args.triton.block_n || !args.triton.loop_order.empty()))
         throw std::runtime_error("--triton-tuning selects its own configuration; omit explicit tile and loop options");
@@ -398,7 +393,7 @@ bool lower_csa2(mlir::ModuleOp module, const Args& args,
         (top && top.getPhysicalPorts() != csa2Ports(builder, false)))
         throw std::runtime_error("CSA2 Tensor ports conflict with the executable ABI");
     if (!configured_target ||
-        args.weight_bank >= 0 || args.direct_ffn_up_3d ||
+        args.weight_bank >= 0 ||
         args.verify_icu_issues || args.common_barrier ||
         !args.triton.manifest.empty())
         throw std::runtime_error("CSA2 requires its configured LPU32 FIFO SXM target and placement");
@@ -525,7 +520,7 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         if (moe.getOperand(i) != block.getArgument(i))
             throw std::runtime_error("MoE operands must follow the function ABI order");
 
-    if (args.weight_bank >= 0 || args.verify_icu_issues || args.direct_ffn_up_3d)
+    if (args.weight_bank >= 0 || args.verify_icu_issues)
         throw std::runtime_error("MoE tile uses its own fixed packed-macro schedule and bank placement");
 
     auto config = ftlpu::compiler::plan::moeConfig(moe);
@@ -727,25 +722,6 @@ try {
         return llvm::isa<ftlpu::compiler::kernel::IndexerScoreOp,ftlpu::compiler::kernel::Top512IndicesOp>(op)
             ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
     }).wasInterrupted();
-    if (args.direct_ffn_up_3d
-        && args.input_stage != InputStage::Stream)
-        throw std::runtime_error(
-            "--direct-ffn-up-3d requires --input-stage stream");
-    if (args.direct_ffn_up_3d && args.weight_bank >= 0)
-        throw std::runtime_error(
-            "--direct-ffn-up-3d takes banks from explicit route placement; do not pass --weight-bank");
-    if (args.direct_ffn_up_3d) {
-        std::size_t functionCount = 0;
-        bool declaration = false;
-        for (mlir::func::FuncOp function :
-             module->getOps<mlir::func::FuncOp>()) {
-            ++functionCount;
-            declaration |= function.isDeclaration();
-        }
-        if (functionCount != 1 || declaration)
-            throw std::runtime_error(
-                "--direct-ffn-up-3d requires exactly one defined function");
-    }
     if (!args.target_config.empty()
         || args.input_stage == InputStage::Stream)
         (*module)->setAttr("ftlpu.target", target.to_attribute(&context));
@@ -779,8 +755,7 @@ try {
         args.ffn_schedule == ftlpu::compiler::FfnScheduleStrategy::Fused ? "fused" : "tail"));
     const auto existingLowering =
         (*module)->getAttrOfType<mlir::StringAttr>("ftlpu.command_lowering");
-    const bool directLowering = args.direct_ffn_up_3d
-        || args.input_stage != InputStage::Command
+    const bool directLowering = args.input_stage != InputStage::Command
         || (existingLowering && existingLowering.getValue() == "direct");
     auto requestedCompression = args.icu_compression;
     bool hasCompressionMode = args.icu_compression_specified;
@@ -807,16 +782,13 @@ try {
     (*module)->setAttr("ftlpu.command_lowering",
         mlir::StringAttr::get(&context,
             directLowering ? "direct" : "legacy"));
-    if (args.direct_ffn_up_3d)
-        (*module)->setAttr("ftlpu.external_sram_preload",
-            mlir::BoolAttr::get(&context, true));
 
 #if FTLPU_HAS_NMX2_PROJECTION
     // Only the public resident ABI has a single set of caller-owned planar ports.
     // The Plan pass selects its implementation after seeing the complete graph.
     // A manifest describes candidates, not a port contract. The Plan pass
     // inspects the selected Kernel attributes (or the unannotated fallback).
-    if (!args.direct_ffn_up_3d && !args.emitDeviceTasks &&
+    if (!args.emitDeviceTasks &&
         args.mxm_execution_policy != ftlpu::compiler::target::MxmExecutionPolicy::Is &&
         effectiveCompression == ftlpu::compiler::target::IcuCompressionMode::RawMacro)
         planningOptions.io = PlanIo::Resident;
@@ -868,7 +840,7 @@ try {
             if (target.to_attribute(&context)!=load_target({}).to_attribute(&context) ||
                 target.memory().bytes_per_word!=32 || packed.getInput().getType().getDimSize(0)!=1 ||
                 packed.getWeights().getType().getDimSize(0)!=32 ||
-                args.weight_bank>=0 || args.direct_ffn_up_3d ||
+                args.weight_bank>=0 ||
                 args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
                 throw std::runtime_error("packed FP4 page requires the configured LPU32 WS target and M1/N32");
             std::ostringstream body;
@@ -896,7 +868,7 @@ try {
 #endif
         if (lower_moe(*module, args)) return 0;
     }
-    const bool canRetrySerialWeights=args.input_plan.empty() && !args.direct_ffn_up_3d
+    const bool canRetrySerialWeights=args.input_plan.empty()
         && (args.input_stage==InputStage::Kernel)
         && effectiveCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro;
     mlir::OwningOpRef<mlir::ModuleOp> sourceModule;
@@ -910,14 +882,7 @@ try {
     // command lowering and verify the resulting Command IR once afterward.
     passes.enableVerifier(false);
     if (args.pass_timing) passes.enableTiming();
-    if (args.direct_ffn_up_3d) {
-        // This is an intentionally isolated production path for one Up
-        // projection. It consumes shape/placement/timeline directly and must
-        // never pass through fine Schedule IR or ScheduleCompression.
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::
-                create_lower_standalone_ffn_up_to_3d_command_pass());
-    } else if (args.input_stage == InputStage::Kernel) {
+    if (args.input_stage == InputStage::Kernel) {
         if (!args.triton.manifest.empty())
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
@@ -948,15 +913,14 @@ try {
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
     }
-    if (!args.direct_ffn_up_3d
-        && (args.input_stage == InputStage::Kernel
-            || args.input_stage == InputStage::Stream))
+    if (args.input_stage == InputStage::Kernel
+        || args.input_stage == InputStage::Stream)
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_stream_to_schedule_pass(
                 args.ffn_schedule, args.attention_schedule,
                 args.pass_timing,
                 projectionRopeOverlapEnabled));
-    if (!args.direct_ffn_up_3d && args.weight_bank >= 0
+    if (args.weight_bank >= 0
         && args.input_stage != InputStage::Command)
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_assign_weight_bank_pass(
@@ -964,21 +928,19 @@ try {
     // Direct lowering consumes the loop domains emitted by each operator.
     // Schedule compression is a legacy compatibility path for pre-existing
     // Command IR and must not participate in hardware command generation.
-    if (!args.direct_ffn_up_3d
-        && args.input_stage != InputStage::VerifiedSchedule
+    if (args.input_stage != InputStage::VerifiedSchedule
         && args.input_stage != InputStage::Command)
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_verify_schedule_pass());
     if (args.emitDeviceTasks) {
-        if (args.direct_ffn_up_3d || args.input_stage==InputStage::Command)
+        if (args.input_stage==InputStage::Command)
             throw std::invalid_argument("device-task emission requires a physical Schedule");
         if (mlir::failed(passes.run(loweringModule)))
             throw std::runtime_error("device-task Schedule lowering failed");
         writeDeviceTaskImages(loweringModule,args.output,args.verify_icu_issues,args.deviceTaskInputs);
         return ftlpu::software::runtime::BinaryProgram{};
     }
-    if (!args.direct_ffn_up_3d
-        && args.input_stage != InputStage::Command)
+    if (args.input_stage != InputStage::Command)
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_schedule_to_command_pass());
     if (args.pass_timing) llvm::errs() << "compile: running lowering and verification passes\n";

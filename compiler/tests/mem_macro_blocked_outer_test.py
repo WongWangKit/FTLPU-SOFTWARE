@@ -54,6 +54,23 @@ def main() -> None:
     if rejected.returncode == 0 or "must be specified together" not in rejected.stderr:
         raise RuntimeError("partial blocked-outer MEM metadata was not rejected")
 
+    # Distributed MXM schedule metadata must never turn into a Macro packet.
+    obsolete = args.output_dir / "distributed.schedule.mlir"
+    obsolete.write_text("""module {
+  func.func @distributed() {
+    ftlpu.schedule.mxm_dequant {
+      cycle = 32 : i64, repeat_count = 4 : i64, repeat_interval = 1 : i64,
+      scale = 1.0 : f32, unit_id = 0 : i64
+    }
+    return
+  }
+}
+""", encoding="utf-8")
+    rejected = run(args.opt, obsolete, args.output_dir / "distributed.command.mlir",
+                   args.target_config)
+    if not rejected.returncode or "native NMX2 lowering" not in rejected.stderr:
+        raise RuntimeError(f"expected NMX2 diagnostic, got {rejected.stderr}")
+
 
 if __name__ == "__main__":
     main()

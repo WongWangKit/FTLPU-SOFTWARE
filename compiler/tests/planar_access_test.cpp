@@ -10,7 +10,7 @@ static void check(bool ok,const char *message) {
 int main() {
   // Cover whole matrix views, sliced heads, repeated tokens, reversed rows,
   // column slices and nested views. Expected addresses come from the source
-  // layout equations, independently of the READ3D factorization chosen.
+  // layout equations, independently of the MEM read factorization chosen.
   for(int rows:{2,4,16,32,64})for(int columns:{1,2,4})
     for(int chunk=1;chunk<=rows;chunk*=2)for(int inner:{0,1,-1,4}) {
       std::vector<int64_t> addresses;

@@ -79,7 +79,7 @@ struct GraphWeightPaging {
 
     // A native operator supplies its scratch width and preferred location.
     // Avoid a reserved page queue regardless of disjoint row addresses:
-    // WRITE_SYNC cannot interrupt an executing READ3D on the same MEM ICU.
+    // WRITE_SYNC cannot interrupt an executing MEM read on the same MEM ICU.
     int64_t scratchSlice(int64_t preferred, int64_t width,
                          int64_t limit) const {
         if (width <= 0 || width > limit) throw std::runtime_error("invalid scratch group");

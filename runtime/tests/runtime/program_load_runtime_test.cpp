@@ -56,13 +56,13 @@ rt::BinaryProgram copy_program()
     program.bindings.push_back(input);
     return program;
 }
-std::vector<std::uint8_t> output(TspSliceSystem& system)
+std::vector<std::uint8_t> output(TspSliceSystem& system, std::size_t base = 200)
 {
     std::vector<std::uint8_t> bytes;
     for (std::size_t row = 0; row < 4; ++row)
         for (std::size_t b = 0; b < 32; ++b)
             bytes.push_back(system.read_mem_sram_lane_byte(Hemisphere::West,
-                0,0,b/hw::kLanesPerTile,200+row,b%hw::kLanesPerTile));
+                0,0,b/hw::kLanesPerTile,base+row,b%hw::kLanesPerTile));
     return bytes;
 }
 
@@ -74,44 +74,56 @@ void segmented_copy_regression()
     for(const auto& q:one.queues)
         program.hardware.icu_mem_imem_depth=std::max(program.hardware.icu_mem_imem_depth,
             static_cast<std::uint32_t>(q.physical_slots));
-    for(auto& q:program.queues) {
-        const auto first=q.commands.front();
-        for(auto offset:{60u,120u}) {
-            auto command=first;command.extension_words[1]+=offset;q.commands.push_back(command);
-        }
+    for (unsigned part : {1u, 2u}) {
+        program.queues[0].commands.push_back(macro(
+            MemInstruction::Read(100, StreamId::West(0)), 60 * part + 4));
+        program.queues[1].commands.push_back(macro(
+            MemInstruction::Write(200 + 4 * part, StreamId::East(0)), 60 * part + 6));
     }
     program.common_barrier_protocol=true;program.max_cycle=136;
     program.timelines={{"imem.drain.copy0",0,60},{"imem.drain.copy1",60,120}};
-    require(rt::plan_compute_imem_segments(program).size()==3,"copy fixture must use three MEM images");
+    const auto segments = rt::plan_compute_imem_segments(program);
+    require(segments.size() == 3, "copy fixture must use three MEM images");
+    for (const auto& segment : segments)
+        require(rt::analyze_physical_imem(segment).fits(), "segment exceeds physical iMEM");
+    auto broken = program;
+    broken.common_barrier_protocol = false;
+    rejects([&] { (void)rt::plan_compute_imem_segments(broken); });
+    broken = program;
+    broken.timelines.clear();
+    rejects([&] { (void)rt::plan_compute_imem_segments(broken); });
+    broken = program;
+    broken.timelines.front().end_cycle = 5; // Splits the first four-read Macro.
+    rejects([&] { (void)rt::plan_compute_imem_segments(broken); });
     auto system=std::make_unique<C2cDmaSystem>();
     rt::CModelRuntime runtime(*system);
-    runtime.load_direct(program);
-    auto replacement=rt::prepare_program_images(rt::plan_compute_imem_segments(program).front(),0x400000).front().descriptor;
-    replacement.generation=runtime.execution_generation();
-    const auto assertRejectedUnchanged=[&](ProgramImage image) {
-        const auto cycle=system->cycle();
-        const auto generation=runtime.execution_generation();
-        const auto accepted=system->program_loader().statistics().request_accepted;
-        rejects([&]{system->program_loader().submit({image},cycle);});
-        require(system->cycle()==cycle && runtime.execution_generation()==generation
-            && system->program_loader().statistics().request_accepted==accepted
-            && !system->chip().icu().program_loading(),
-            "rejected reload mutated the active program");
-    };
-    assertRejectedUnchanged(replacement); // Target ICU still has an active image.
+    // C2C has no in-flight continuation contract. Submit complete images
+    // only at drained boundaries, keeping DDR time and SRAM across launches.
+    rejects([&] { runtime.load_timed(program); });
+    require(system->cycle() == 0, "oversized launch changed device state");
     std::vector<std::uint8_t> input(128);
-    for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<std::uint8_t>(i*37+11);
-    runtime.upload_input(0,input);
-    runtime.run_cycles(40);
-    require(!runtime.kernel_done(),"completed segment was mistaken for a completed program");
-    auto invalid=replacement;++invalid.generation;
-    assertRejectedUnchanged(invalid);
-    invalid=replacement;invalid.storage=ProgramStorage::TransportImem;
-    assertRejectedUnchanged(invalid);
-    runtime.run_cycles(97);
-    require(runtime.imem_reload_count()==2 && output(system->chip())==input,
-        "MEM reload lost SRAM data or a later segment");
-    require(runtime.run_until_complete(1000),"last MEM image did not complete");
+    for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<std::uint8_t>(i * 37 + 11);
+    std::size_t elapsed = 0;
+    for (std::size_t part = 0; part < segments.size(); ++part) {
+        auto image = segments[part];
+        if (!part) image.bindings = program.bindings;
+        const auto before = system->cycle();
+        runtime.load_timed(image, 0x400000 + part * 0x10000);
+        if (!part) runtime.upload_input(0, input);
+        rejects([&] { runtime.load_timed(image); });
+        runtime.run_cycles(image.max_cycle);
+        require(runtime.run_until_complete(1000), "segment did not drain");
+        const auto& stats = runtime.program_load_statistics();
+        require(stats.request_accepted == before && stats.images.size() == 2
+                && stats.effective_bytes && system->cycle() > before + image.max_cycle,
+                "missing segment load or discontinuous physical time");
+        elapsed += image.max_cycle;
+        require(output(system->chip(), 200 + 4 * part) == input, "missing segmented MEM write");
+    }
+    // The source names the last issue cycle. The split intervals are half-open.
+    require(elapsed == program.max_cycle + 1, "wrong segment duration total");
+    require(output(system->chip()) == input, "later loads discarded earlier SRAM results");
 }
 
 void native_program_load()
@@ -331,6 +343,7 @@ int main(int argc,char** argv) try
     check("BARR transport",barr_transport_roundtrip);
     check("QCTL",qctl_and_empty_controls);
     check("native program storage",native_program_load);
+    check("segmented MEM reload", segmented_copy_regression);
     auto program = copy_program();
     const auto images = rt::prepare_program_images(program.queues,0x100000);
     require(images.size() == 2 && images[0].bytes.size() % 12 == 0,

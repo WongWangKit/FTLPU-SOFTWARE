@@ -13,7 +13,7 @@
 
 namespace ftlpu::compiler::schedule::attention_detail {
 
-struct MxmDomain3D {
+struct MxmDomain {
   int64_t repeat_count = 1;
   int64_t repeat_interval = 1;
   int64_t repeat_weight_column_stride = 0;
@@ -59,7 +59,7 @@ void emitMemWave(mlir::IRRewriter &rewriter, mlir::Location location,
 // Emit one hardware MEM loop descriptor.  The three domains map directly to
 // the three counters in read domain/write domain/tap-write domain; callers do not need to
 // enumerate their logical rows before Schedule IR is formed.
-void emitMem3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMemDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                int64_t cycle, int64_t queue, llvm::StringRef opcode,
                int64_t address, int64_t packedStream, int64_t repeatCount,
                int64_t repeatInterval, int64_t addressStride,
@@ -96,7 +96,7 @@ void emitMxm(mlir::IRRewriter &rewriter, mlir::Location location, int64_t cycle,
 // Emit one physical MXM load domain, compute domain, or accumulator-read domain
 // descriptor. Every loop axis and operand induction is supplied by the
 // operator lowering; this helper never reconstructs a domain from prior ops.
-void emitMxm3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMxmDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                int64_t cycle, int64_t queue, llvm::StringRef opcode,
                int64_t weightBuffer, int64_t weightColumn,
                int64_t activationStream, int64_t outputStream,
@@ -105,7 +105,7 @@ void emitMxm3D(mlir::IRRewriter &rewriter, mlir::Location location,
                llvm::StringRef weightLoadMode, int64_t weightInnerColumn,
                llvm::StringRef dataFormat, llvm::StringRef weightInputMode,
                llvm::StringRef accumulatorOutputFormat,
-               const MxmDomain3D &domain, int64_t weightStreamBase = -1);
+               const MxmDomain &domain, int64_t weightStreamBase = -1);
 
 void emitMxmWave(mlir::IRRewriter &rewriter, mlir::Location location,
                  int64_t cycle, int64_t queue, llvm::StringRef opcode,
@@ -133,7 +133,7 @@ void emitMxmDequantWave(mlir::IRRewriter &rewriter, mlir::Location location,
                         int64_t waveCount, int64_t waveInterval,
                         int64_t scaleBinding = -1);
 
-void emitMxmDequant3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMxmDequantDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                       int64_t cycle, int64_t unitId, float scale,
                       int64_t repeatCount, int64_t repeatInterval,
                       int64_t waveCount, int64_t waveInterval,

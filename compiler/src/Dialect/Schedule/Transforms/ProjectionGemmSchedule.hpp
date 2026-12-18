@@ -28,7 +28,7 @@ struct ProjectionGemmSchedule {
                 bool columnLoad, llvm::StringRef inputMode,
                 int64_t weightStream = -1,
                 llvm::StringRef destination = "stream") const {
-    attention_detail::emitMxm3D(rewriter, loc, cycle, binding.queue, "iw",
+    attention_detail::emitMxmDomain(rewriter, loc, cycle, binding.queue, "iw",
         binding.weightBuffer, columnLoad ? 0 : columns - 1, 0, 0, 0, 1,
         destination, true, columnLoad ? "vector" : "block", 0,
         binding.format, inputMode, {}, load(columns, columnLoad), weightStream);
@@ -40,21 +40,21 @@ struct ProjectionGemmSchedule {
                    llvm::StringRef partialFormat = "fp32",
                    llvm::StringRef outputFormat = {}) const {
     const auto terminalFormat = outputFormat.empty() ? binding.format : outputFormat;
-    attention_detail::emitMxm3D(rewriter, loc, cycle, binding.queue, "compute",
+    attention_detail::emitMxmDomain(rewriter, loc, cycle, binding.queue, "compute",
         binding.weightBuffer, 0, binding.activationStream, binding.outputStream,
         binding.accumulatorAddress, 1, finalOnly ? "stream" : "sram",
         finalOnly, "block", 0, binding.format, {},
         finalOnly ? terminalFormat : partialFormat, compute(terminalFormat));
   }
 
-  attention_detail::MxmDomain3D load(int64_t columns,
+  attention_detail::MxmDomain load(int64_t columns,
                                    bool columnLoad = false) const {
     auto domain = loop(columns);
     domain.repeat_weight_column_stride = columnLoad ? 1 : -1;
     return domain;
   }
 
-  attention_detail::MxmDomain3D compute(llvm::StringRef format) const {
+  attention_detail::MxmDomain compute(llvm::StringRef format) const {
     auto domain = loop(rows);
     // Every output group drains on its own last K block, not on last N.
     domain.terminal_dimension = 1;
@@ -65,8 +65,8 @@ struct ProjectionGemmSchedule {
   }
 
 private:
-  attention_detail::MxmDomain3D loop(int64_t inner) const {
-    attention_detail::MxmDomain3D domain;
+  attention_detail::MxmDomain loop(int64_t inner) const {
+    attention_detail::MxmDomain domain;
     domain.repeat_count = inner;
     domain.wave_count = reductions;
     domain.wave_interval = reductionInterval;

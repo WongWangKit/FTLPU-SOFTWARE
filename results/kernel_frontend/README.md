@@ -1,5 +1,7 @@
 # Kernel 前端迁移验证
 
+> 以下为合并前的本地验证记录，含并行开发中的后端改动。不能据此推断合并后原生 NMX2 路径的覆盖范围或性能。
+
 2026-12-18 在 Windows x64、VS 2026、Ninja Release、LLVM/MLIR 上使用独立目录 `build-kernel-only`。软件仓库 `8d5d9c2` 和 CModel `09374a5` 均含本地改动。LPU-MAX 使用 `../FTLPU-CMODEL/config/ftlpu-max.json`，SHA-256 为 `ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73`。旧基线为软件 `d213134` 和 CModel `c5ba286` 的本地构建。
 
 ## 复现

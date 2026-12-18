@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ftlpu/compiler/Dialect/Schedule/Analysis/ffn_up_3d_lowering.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/affine_domains.hpp"
 
 #include "mlir/IR/Builders.h"
@@ -30,30 +29,6 @@ mlir::LogicalResult materializeMemTransferPair(
     std::size_t cycle, std::size_t queue,
     const MemTransferPairDomain& instruction,
     std::string* error = nullptr);
-
-mlir::LogicalResult materializeMxmLoadMacroCommand(mlir::OpBuilder& builder,
-    mlir::Location location, std::size_t queue,
-    const MxmLoadDomain& instruction,
-    std::string* error = nullptr);
-
-mlir::LogicalResult materializeMxmDequantMacroCommand(mlir::OpBuilder& builder,
-    mlir::Location location, std::size_t queue,
-    const MxmDequantDomain& instruction,
-    int64_t scaleBinding = -1,
-    std::string* error = nullptr);
-
-mlir::LogicalResult materializeMxmComputeMacroCommand(mlir::OpBuilder& builder,
-    mlir::Location location, std::size_t queue,
-    const MxmComputeDomain& instruction,
-    std::string* error = nullptr);
-
-// Materializes already-lowered hardware instructions as raw Command IR
-// packets. This boundary accepts no Schedule operations or fine issue list.
-mlir::LogicalResult materializeFfnUpMacroCommands(mlir::OpBuilder& builder,
-    mlir::Location location,
-    const schedule::FfnUp3DLoweringResult& lowering,
-    std::string* error = nullptr);
-
 
 mlir::LogicalResult materializeSxmMacroCommand(mlir::OpBuilder& builder,
     mlir::Location location, bool transpose, std::size_t queue,

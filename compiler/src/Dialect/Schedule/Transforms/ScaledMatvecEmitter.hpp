@@ -204,7 +204,7 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
         auto mem=[&](mlir::DictionaryAttr p,int64_t byte,int64_t side,int64_t cycle,
                      llvm::StringRef opcode,int64_t address,int64_t stream,
                      int64_t count=1,int64_t stride=1,int64_t interval=1) {
-            direct_domain_detail::emitMem3D(r,loc,target,cycle,
+            direct_domain_detail::emitMemDomain(r,loc,target,cycle,
                 side*target.memory().slices_per_hemisphere+id(p,byte),opcode,base(p)+address,
                 stream,count,interval,stride,1,1,0,1,1,0,-1,bank(p));
         };
@@ -291,13 +291,13 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                 for(int64_t side=0;side<2;++side) {
                     for(int b=0;b<bytes;++b)
                         mem(saved,b,side,start+depth+1+id(saved,b)/4,"write_tap",address,(1-side)*8+tailStream+b,32);
-                    attention_detail::MxmDomain3D load;
+                    attention_detail::MxmDomain load;
                     load.repeat_count=32;load.repeat_weight_column_stride=1;
                     const auto vxmToMxm=*target.transport_latency(target::StreamEndpoint::VxmResult,
                         target::StreamEndpoint::Mem,target::StreamDirection::East,0)
                         + *target.transport_latency(target::StreamEndpoint::Mem,
                         target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
-                    attention_detail::emitMxm3D(r,loc,start+depth+vxmToMxm,
+                    attention_detail::emitMxmDomain(r,loc,start+depth+vxmToMxm,
                         side*target.throughput().mxms_per_hemisphere,"iw",weightBuffer,0,
                         0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",load,
                         (1-side)*8+tailStream+high);
@@ -491,9 +491,9 @@ mlir::LogicalResult lowerScaledMatvecSchedules(mlir::IRRewriter& r,
                         const auto forward=*target.transport_latency(target::StreamEndpoint::VxmResult,target::StreamEndpoint::Mem,target::StreamDirection::East,0)
                             + *target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmWeight,target::StreamDirection::East,0);
                         const int64_t loadCycle=start+4+forward,compute=loadCycle+32;
-                        attention_detail::MxmDomain3D domain;
+                        attention_detail::MxmDomain domain;
                         domain.repeat_count=32;domain.repeat_weight_column_stride=1;
-                        attention_detail::emitMxm3D(r,loc,loadCycle,side*target.throughput().mxms_per_hemisphere,
+                        attention_detail::emitMxmDomain(r,loc,loadCycle,side*target.throughput().mxms_per_hemisphere,
                             "iw",weightBuffer,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",domain,(1-side)*8+2+high);
                         for(int b=0;b<2;++b) {
                             const auto latency=*target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,target::StreamDirection::East,id(query,b));

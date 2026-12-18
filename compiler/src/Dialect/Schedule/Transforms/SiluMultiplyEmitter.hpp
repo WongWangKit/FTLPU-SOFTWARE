@@ -77,7 +77,7 @@ mlir::LogicalResult emitNativeSiluMultiply(mlir::IRRewriter& r,
             const auto slice=llvm::cast<mlir::IntegerAttr>(ids[byte]).getInt();
             const auto latency=*target.transport_latency(target::StreamEndpoint::Mem,
                 target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
-            direct_domain_detail::emitMem3D(r,loc,target,start-latency,
+            direct_domain_detail::emitMemDomain(r,loc,target,start-latency,
                 side*target.memory().slices_per_hemisphere+slice,"read",base,
                 32+side*16+operand*2+byte,half,1,rowStride,blocks,half,blockStride,
                 1,1,0,-1,field(p,"bank"));
@@ -98,7 +98,7 @@ mlir::LogicalResult emitNativeSiluMultiply(mlir::IRRewriter& r,
                 const auto slice=llvm::cast<mlir::IntegerAttr>(slices[byte]).getInt();
                 const auto latency=*target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
-                direct_domain_detail::emitMem3D(r,loc,target,start+first-latency,
+                direct_domain_detail::emitMemDomain(r,loc,target,start+first-latency,
                     side*target.memory().slices_per_hemisphere+slice,"read",address,
                     32+side*16+operand*2+byte,n,1,stride,1,1,0,1,1,0,-1,field(home,"bank"));
             }
@@ -117,7 +117,7 @@ mlir::LogicalResult emitNativeSiluMultiply(mlir::IRRewriter& r,
         const auto slice=llvm::cast<mlir::IntegerAttr>(ids[byte]).getInt();
         const auto route=*target.transport_latency(target::StreamEndpoint::VxmResult,
             target::StreamEndpoint::Mem,target::StreamDirection::East,slice);
-        direct_domain_detail::emitMem3D(r,loc,target,start+latency-1+route,
+        direct_domain_detail::emitMemDomain(r,loc,target,start+latency-1+route,
             side*target.memory().slices_per_hemisphere+slice,"write",field(out,"base_row"),
             (1-side)*8+6+byte,count,1,1,1,1,0,1,1,0,-1,field(out,"bank"));
         end=std::max(end,start+latency-1+route+count+3);

@@ -165,7 +165,7 @@ def main():
             trace_cycles = max(end_cycle(r) for r in trace)
             first_mxm = min(int(r['start']) for r in trace if r['resource'].startswith('MXM.'))
             initial_copies = [r for r in trace if r['resource'].startswith('MEM.')
-                and r['resource'].endswith(('Read3D', 'Write3D')) and end_cycle(r) <= first_mxm]
+                and r['resource'].endswith(('.Read', '.Write')) and end_cycle(r) <= first_mxm]
             assert not initial_copies, 'FFN ingress retained a pre-compute MEM layout copy'
             # Weight queues join the hardware rendezvous after WRITE_SYNC;
             # they must not replay nominal transfer slack as a NOP.

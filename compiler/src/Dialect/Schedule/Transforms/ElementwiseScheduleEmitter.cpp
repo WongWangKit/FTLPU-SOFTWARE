@@ -82,7 +82,7 @@ void emitMemColumnDomain(mlir::IRRewriter& rewriter,
     int64_t columnAddressStride, int64_t bank, bool splitColumns)
 {
     if (!splitColumns) {
-        direct_domain_detail::emitMem3D(rewriter, location, target,
+        direct_domain_detail::emitMemDomain(rewriter, location, target,
             cycle, queue, opcode, address, packedStream,
             repeatCount, repeatInterval, addressStride,
             waveCount, waveInterval, waveAddressStride,
@@ -96,7 +96,7 @@ void emitMemColumnDomain(mlir::IRRewriter& rewriter,
         // Aliasing input/output queues also alternate inside each token
         // tile. Retire one contiguous pair before another opcode uses it.
         for (int64_t wave = 0; wave < waveCount; ++wave)
-            direct_domain_detail::emitMem3D(rewriter, location, target,
+            direct_domain_detail::emitMemDomain(rewriter, location, target,
                 cycle + column * columnInterval + wave * waveInterval,
                 queue, opcode,
                 address + column * columnAddressStride
@@ -931,7 +931,7 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                         const int64_t readCycle = bridgeCycle + pair
                                 - passiveReadLatency(
                                     source->slices[byte]);
-                        direct_domain_detail::emitMem3D(
+                        direct_domain_detail::emitMemDomain(
                             rewriter, op.getLoc(), target, readCycle,
                             validOutputHemisphere
                                     * target.memory()
@@ -946,7 +946,7 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                             sourceColumnAddressStride, -1, source->bank);
                         const int64_t mirrorWriteCycle = bridgeCycle + pair
                             + bridgeWriteLatency(mirror->slices[byte]);
-                        direct_domain_detail::emitMem3D(
+                        direct_domain_detail::emitMemDomain(
                             rewriter, op.getLoc(), target, mirrorWriteCycle,
                             mirrorOutputHemisphere
                                     * target.memory()
@@ -972,7 +972,7 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                     for (int64_t byte = 0; byte < 2; ++byte) {
                         const int64_t persistentWriteCycle = bridgeCycle
                             + bridgeWriteLatency(persistent->slices[byte]);
-                        direct_domain_detail::emitMem3D(
+                        direct_domain_detail::emitMemDomain(
                             rewriter, op.getLoc(), target,
                             persistentWriteCycle,
                             mirrorOutputHemisphere
@@ -1030,7 +1030,7 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                     ? vxmCycle + outputPipelineLatency : secondOutputCycle;
                 const int64_t physicalStreamBase =
                     (1 - outputHemisphere) * 8;
-                direct_domain_detail::emitMem3D(
+                direct_domain_detail::emitMemDomain(
                     rewriter, op.getLoc(), target,
                     pairCycle + eastLatency(slice),
                     outputHemisphere
@@ -1056,12 +1056,12 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                 passiveReadLatency(result->slices[1]));
             for(int64_t byte=0;byte<2;++byte) {
                 const int64_t slice=result->slices[byte];
-                direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,
+                direct_domain_detail::emitMemDomain(rewriter,op.getLoc(),target,
                     bridgeCycle-passiveReadLatency(slice),
                     firstOutputHemisphere*target.memory().slices_per_hemisphere+slice,
                     "read",result->row,32+bridgeStream+byte,rows,1,1,1,1,0,1,1,0,-1,result->bank);
                 const int64_t writeCycle=bridgeCycle+bridgeWriteLatency(slice);
-                direct_domain_detail::emitMem3D(rewriter,op.getLoc(),target,writeCycle,
+                direct_domain_detail::emitMemDomain(rewriter,op.getLoc(),target,writeCycle,
                     (1-firstOutputHemisphere)*target.memory().slices_per_hemisphere+slice,
                     "write",result->row,bridgeStream+byte,rows,1,1,1,1,0,1,1,0,-1,result->bank);
                 cycle=std::max(cycle,writeCycle+rows+1);
@@ -1073,13 +1073,13 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                     passiveReadLatency(result->slices[1]));
             for (int64_t byte = 0; byte < 2; ++byte) {
                 const int64_t slice = result->slices[byte];
-                direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+                direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                     bridgeCycle - passiveReadLatency(slice),
                     firstOutputHemisphere * target.memory().slices_per_hemisphere + slice,
                     "read", physicalOutputRow, 32 + bridgeStream + byte,
                     rows, 1, 1, 1, 1, 0, 1, 1, 0, -1, result->bank);
                 const int64_t writeCycle = bridgeCycle + bridgeWriteLatency(slice);
-                direct_domain_detail::emitMem3D(rewriter, op.getLoc(), target,
+                direct_domain_detail::emitMemDomain(rewriter, op.getLoc(), target,
                     writeCycle,
                     result->hemisphere * target.memory().slices_per_hemisphere + slice,
                     "write", result->row, bridgeStream + byte,

@@ -20,7 +20,7 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
     const auto partition=[](mlir::DictionaryAttr p){return p.getAs<mlir::StringAttr>("kind").getValue().starts_with("token_partition");};
     const auto mem=[&](mlir::DictionaryAttr p,int64_t byte,int64_t side,int64_t cycle,
                       llvm::StringRef opcode,int64_t address,int64_t stream,int64_t count=1,int64_t stride=1) {
-        direct_domain_detail::emitMem3D(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
+        direct_domain_detail::emitMemDomain(r,loc,target,cycle,side*target.memory().slices_per_hemisphere+id(p,byte),
             opcode,field(p,"base_row")+address,stream,count,1,stride,1,1,0,1,1,0,-1,field(p,"bank"));
     };
     const auto timeline=[&](llvm::StringRef name,int64_t start,int64_t end) {
@@ -62,8 +62,8 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
         }
         for(int bank=0;bank<2;++bank)for(int side=0;side<2;++side)for(int b=0;b<4;++b)
             ready=std::max(ready,writeOffset[bank][side][b]+heads+1+id(homes[bank],b)/4);
-        // A bank is reused two tokens later. Its previous READ3D must finish
-        // before its next WRITE3D begins, including asymmetric SR distances.
+        // A bank is reused two tokens later. Its previous MEM read must finish
+        // before its next MEM write begins, including asymmetric SR distances.
         for(int bank=0;bank<2;++bank)for(int side=0;side<2;++side)for(int b=0;b<4;++b)
             period=std::max(period,(ready-1-id(homes[bank],b)/4+work-writeOffset[bank][side][b]+1)/2);
         const auto firstCapture=cursor+32;
@@ -123,11 +123,11 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                 }
             }
             for(int side=0;side<2;++side)for(int b=0;b<4;++b) {
-                direct_domain_detail::emitMem3D(r,loc,target,start-1-id(coefficients,b)/4,
+                direct_domain_detail::emitMemDomain(r,loc,target,start-1-id(coefficients,b)/4,
                     side*target.memory().slices_per_hemisphere+id(coefficients,b),"read",
                     field(coefficients,"base_row")+side,32+side*16+4+b,
                     blocks,1,0,half,blocks,2,1,1,0,-1,field(coefficients,"bank"));
-                direct_domain_detail::emitMem3D(r,loc,target,start+3+id(out,b)/4,
+                direct_domain_detail::emitMemDomain(r,loc,target,start+3+id(out,b)/4,
                     (1-side)*target.memory().slices_per_hemisphere+id(out,b),"write",
                     field(out,"base_row")+t,side*8+b,
                     blocks,1,rows,half,blocks,32,1,1,0,-1,field(out,"bank"));
@@ -157,7 +157,7 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
             alu(start-1,2,"bypass","previous",0,"immediate",0,0,count);
             alu(start-1,3,"bypass","previous",0,"immediate",0,0,count,false,false,true,2);
             for(int side=0;side<2;++side)for(int byte=0;byte<4;++byte)
-                direct_domain_detail::emitMem3D(r,loc,target,start+5+id(out,byte)/4,
+                direct_domain_detail::emitMemDomain(r,loc,target,start+5+id(out,byte)/4,
                     side*target.memory().slices_per_hemisphere+id(out,byte),"write",
                     field(out,"base_row")+16,(1-side)*8+2+byte,
                     16,1,1,half*blocks,16,32,1,1,0,-1,field(out,"bank"));
@@ -189,8 +189,8 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                         mem(weightTile,byte,side,load-iw,"read",0,16+byte,32);
                         mem(lhs,byte+2,side,compute-ar,"read",(partition(lhs)?pair:side*half+pair)*32+16,4+byte,16);
                     }
-                    attention_detail::MxmDomain3D domain;domain.repeat_count=32;domain.repeat_weight_column_stride=1;
-                    attention_detail::emitMxm3D(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",domain,16);
+                    attention_detail::MxmDomain domain;domain.repeat_count=32;domain.repeat_weight_column_stride=1;
+                    attention_detail::emitMxmDomain(r,loc,load,side,"iw",0,0,0,0,0,1,"stream",true,"vector",0,"bf16","direct16","",domain,16);
                     attention_detail::emitMxm(r,loc,compute,side,"compute",0,0,4,24,
                         16,1,0,1,"stream",true,"block",0,"bf16","direct16","fp32");
                 }
@@ -239,7 +239,7 @@ mlir::LogicalResult emitUnitLowerSolve(mlir::IRRewriter& r,kernel::VectorAluOp o
                         firstRead=std::min(firstRead,at-rd);
                         mem(lhs,byte,side,at-rd,"read",(partition(lhs)?pair:side*half+pair)*32+row,16+b,32,0);
                         mem(dst,byte,1-side,at+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+first,"write",0,24+b,row-first);
-                        // The whole WRITE3D retires before this bank's READ3D.
+                        // The whole MEM write retires before this bank's MEM read.
                         ready[row]=std::max(ready[row],at+ftlpu::software::sxm_timing::wide_tile::output_offset+wr+row+id(dst,byte)/4+target.throughput().tile_rows-1);
                         coefficientDrain=std::max(coefficientDrain,at+ftlpu::software::sxm_timing::wide_tile::execution_cycles+wr);
                     }

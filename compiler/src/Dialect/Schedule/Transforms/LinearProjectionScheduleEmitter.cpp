@@ -370,7 +370,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const auto latency=target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::MxmActivation,target::StreamDirection::East,ids[byte]);
                 if(!latency)throw std::runtime_error("native projection input route is unavailable");
-                emitMem3D(rewriter,op.getLoc(),computeCycle+group*groupPeriod+first*period-*latency,
+                emitMemDomain(rewriter,op.getLoc(),computeCycle+group*groupPeriod+first*period-*latency,
                     hemisphere*target.memory().slices_per_hemisphere+ids[byte],"read",base,
                     activationStream+byte,m,1,rowStep,"sram",-1,stop-first,period,blockStep,
                     wholeReduction?outputGroups:1,groupPeriod,0,bank);
@@ -480,7 +480,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             busyPeriod = interval.getInt();
             busyCount = count.getInt();
             for (int64_t burst = 0; burst < busyCount; ++burst) {
-                emitMem3D(rewriter, loc, busyStart + burst * busyPeriod, weightSlices.front(), "read",
+                emitMemDomain(rewriter, loc, busyStart + burst * busyPeriod, weightSlices.front(), "read",
                     memory.sram_depth_rows - busyLength, target.streams().streams_per_direction - 1,
                     busyLength, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, weightBank);
             }
@@ -517,7 +517,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                     }
                                 }
                             }
-                            MxmDomain3D load;
+                            MxmDomain load;
                             load.repeat_count = 4;
                             load.repeat_weight_column_stride = -1;
                             load.wave_count = loads;
@@ -541,22 +541,22 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 const int64_t loadCycle = computeCycle - lead;
                                 for (int64_t stream = 0; stream < 8; ++stream) {
                                     const auto slice = weightSlices[stream];
-                                    emitMem3D(rewriter, loc, loadCycle - weightReadLatency(slice), base + slice,
+                                    emitMemDomain(rewriter, loc, loadCycle - weightReadLatency(slice), base + slice,
                                         "read", weightBase + (outputGroup * reductionBlocks + reduction) * 4,
                                         stream, 4, 1, 1, "sram", weightBinding,
                                         loads, period, weightStrides[inner], 1, 1, 0, weightBank);
                                 }
-                                emitMxmDequant3D(rewriter, loc, loadCycle, hemi, scale, 4, 1,
+                                emitMxmDequantDomain(rewriter, loc, loadCycle, hemi, scale, 4, 1,
                                     loads, period, 1, 1, weightBinding);
-                                emitMxm3D(rewriter, loc, loadCycle, hemi, "iw", buffer, 3,
+                                emitMxmDomain(rewriter, loc, loadCycle, hemi, "iw", buffer, 3,
                                     0, 0, 0, 1, "sram", true, "supercell", 0, dataFormat,
                                     "int8_dequant_bf16", {}, load);
-                                emitMxm3D(rewriter, loc, computeCycle, hemi, "compute", buffer, 0,
+                                emitMxmDomain(rewriter, loc, computeCycle, hemi, "compute", buffer, 0,
                                     activationStream, 0, accumulator, 1, allFinish ? "stream" : "sram",
                                     allFinish, "supercell", 0, dataFormat, {},
                                     allFinish ? dataFormat : llvm::StringRef{}, compute);
                                 for (std::size_t byte = 0; byte < inputSlices.size(); ++byte) {
-                                    emitMem3D(rewriter, loc, computeCycle - inputLatency[byte],
+                                    emitMemDomain(rewriter, loc, computeCycle - inputLatency[byte],
                                         base + inputSlices[byte], "read", inputBase + reduction * m + rowStart,
                                         activationStream + byte, tile, 1, 1, "sram", inputBinding,
                                         runSize, period, inputStrides[inner], 1, 1, 0, inputBank);
@@ -564,7 +564,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                     const int64_t write = computeCycle + resultLatency[byte]
                                         + (inner == 2 ? (runSize - 1) * period : 0);
                                     const int64_t writeCount = inner == 2 ? 1 : runSize;
-                                    emitMem3D(rewriter, loc, write, base + resultSlices[byte], "write",
+                                    emitMemDomain(rewriter, loc, write, base + resultSlices[byte], "write",
                                         resultBase + outputGroup * m + rowStart,
                                         target.streams().streams_per_direction + byte, tile, 1, 1, "sram", -1,
                                         writeCount, period, outputStrides[inner], 1, 1, 0, resultBank);
@@ -914,36 +914,36 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 for(int64_t phase=0;phase<stripes;++phase) {
                                     const auto s=parallelIw?(phase+local)%stripes:phase;
                                     const auto offset=parallelIw?phase*rowsPerLoad:(columnLoad?s:0);
-                                    emitMem3D(rewriter,op.getLoc(),iwStart+offset-weightReadLatency(weightSlices[s]),
+                                    emitMemDomain(rewriter,op.getLoc(),iwStart+offset-weightReadLatency(weightSlices[s]),
                                         base+weightSlices[s],"read",weightBase+(group*reductionBlocks+kTile)*rowsPerLoad
                                             +(columnLoad?rowsPerLoad-1:0),weightPort+(columnLoad?0:s),
                                         rowsPerLoad,columnLoad&&!parallelIw?stripes:1,columnLoad?-1:1,"sram",weightBinding,
                                         1,1,0,1,1,0,weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt(),weightPage);
                                     if (parallelIw) {
-                                        MxmDomain3D iw;
+                                        MxmDomain iw;
                                         iw.repeat_count=rowsPerLoad;
                                         iw.repeat_weight_column_stride=stripes;
                                         const auto lanes=target.throughput().lanes_per_tile;
-                                        emitMxm3D(rewriter,op.getLoc(),iwStart+offset,unit,"iw",buffer,s/lanes,0,0,0,1,
+                                        emitMxmDomain(rewriter,op.getLoc(),iwStart+offset,unit,"iw",buffer,s/lanes,0,0,0,1,
                                             "sram",true,"vector",s%lanes,dataFormat,weightInputMode,{},iw,weightPort);
                                     }
                                 }
                                 emitMxmDequant(rewriter,op.getLoc(),iwStart,unit,1.f,loadIssues);
                                 op->getPrevNode()->setAttr("use_scale_register",rewriter.getUnitAttr());
                                 if (!parallelIw) {
-                                    MxmDomain3D iw;
+                                    MxmDomain iw;
                                     iw.repeat_count=loadIssues;
                                     iw.repeat_weight_column_stride=columnLoad?1:-1;
-                                    emitMxm3D(rewriter,op.getLoc(),iwStart,unit,"iw",buffer,columnLoad?0:loadIssues-1,0,0,
+                                    emitMxmDomain(rewriter,op.getLoc(),iwStart,unit,"iw",buffer,columnLoad?0:loadIssues-1,0,0,
                                         0,1,"sram",true,columnLoad?"vector":"block",0,dataFormat,weightInputMode,{},iw,weightPort);
                                 }
                             }
-                            MxmDomain3D rows;
+                            MxmDomain rows;
                             rows.repeat_count=m;
                             // A striped result gives each co-located MXM its own bank
                             // and reverse SRs. Both then consume the same activation wave.
                             const auto outputStream=writeStream+(splitResultBanks?local*resultBytes:0);
-                            emitMxm3D(rewriter,op.getLoc(),compute+(final && !splitResultBanks?local*m:0),unit,"compute",buffer,0,
+                            emitMxmDomain(rewriter,op.getLoc(),compute+(final && !splitResultBanks?local*m:0),unit,"compute",buffer,0,
                                 activation,outputStream,accumulatorAddress-stripeIndex*m,1,final?"stream":"sram",final,
                                 "block",0,dataFormat,{},fp32Partial?"fp32":dataFormat,rows);
                         }
@@ -957,7 +957,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             auto d=target.transport_latency(target::StreamEndpoint::Mem,target::StreamEndpoint::MxmActivation,
                                 target::StreamDirection::East,slice);
                             if(!d)return mlir::failure();
-                            emitMem3D(rewriter,op.getLoc(),compute-*d,base+slice,"read",activationRow,
+                            emitMemDomain(rewriter,op.getLoc(),compute-*d,base+slice,"read",activationRow,
                                 activation+byte,m,1,rowStride?rowStride.getInt():1,"sram",nativeInputs?-1:inputBinding,
                                 final && !splitResultBanks?sideCount:1,m,0,1,1,0,
                                 activationHome.getAs<mlir::IntegerAttr>("bank").getInt());
@@ -1024,7 +1024,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     const auto activation = activationStreamFor(side);
                     for (int64_t s = 0; s < stripes; ++s) {
                         const auto slice = weightSlices[s];
-                        emitMem3D(rewriter, op.getLoc(), start - weightReadLatency(slice) + (columnLoad ? s : 0),
+                        emitMemDomain(rewriter, op.getLoc(), start - weightReadLatency(slice) + (columnLoad ? s : 0),
                             base + slice, "read", weightBase + first * reductionBlocks * rowsPerLoad
                                 + (columnLoad ? rowsPerLoad - 1 : 0),
                             weightStreamBase + (columnLoad ? 0 : s), rowsPerLoad,
@@ -1046,7 +1046,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 const auto delay = target.transport_latency(target::StreamEndpoint::Mem,
                                     target::StreamEndpoint::MxmActivation, target::StreamDirection::East, planes[byte]);
                                 if (!delay) return mlir::failure();
-                                emitMem3D(rewriter, op.getLoc(), compute + block * interval - *delay,
+                                emitMemDomain(rewriter, op.getLoc(), compute + block * interval - *delay,
                                     base + planes[byte], "read", address, activation + byte, m, 1,
                                     stride ? stride.getInt() : 1, "sram", -1,
                                     block + 1 == reductionBlocks ? count : 1, m, 0, 1, 1, 0, bank);
@@ -1058,12 +1058,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             target::StreamEndpoint::MxmActivation, target::StreamDirection::East, slice);
                         if (!delay) return mlir::failure();
                         const auto bank = inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
-                        emitMem3D(rewriter, op.getLoc(), compute - *delay, base + slice, "read",
+                        emitMemDomain(rewriter, op.getLoc(), compute - *delay, base + slice, "read",
                             inputBase, activation + byte, m, 1, 1, "sram", inputBinding,
                             reductionBlocks - 1, interval, m, 1, 1, 0, bank);
                         // Terminal results share the output route. Replay only
                         // the last K activation so each MXM drains in order.
-                        emitMem3D(rewriter, op.getLoc(), terminal - *delay, base + slice, "read",
+                        emitMemDomain(rewriter, op.getLoc(), terminal - *delay, base + slice, "read",
                             inputBase + (reductionBlocks - 1) * m, activation + byte, m, 1, 1,
                             "sram", inputBinding, count, m, 0, 1, 1, 0, bank);
                     }
@@ -1073,21 +1073,21 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         projection_detail::ProjectionGemmSchedule g{m,reductionBlocks,1,interval,1};
                         projection_detail::ProjectionGemmSchedule::Binding b{
                             unit,0,activation,resultStream,accumulatorAddress,dataFormat};
-                        emitMxmDequant3D(rewriter, op.getLoc(), iw, unit, scaleFor(side),
+                        emitMxmDequantDomain(rewriter, op.getLoc(), iw, unit, scaleFor(side),
                             loadIssues, 1, reductionBlocks, interval, 1, 1, scaleBinding);
                         g.emitLoad(rewriter, op.getLoc(), iw, b, loadIssues, columnLoad,
                             weightInputMode, weightStreamBase, "sram");
-                        MxmDomain3D partial;
+                        MxmDomain partial;
                         partial.repeat_count = m;
                         partial.wave_count = reductionBlocks - 1;
                         partial.wave_interval = interval;
                         partial.weight_buffer_mode = "toggle_dim1";
-                        emitMxm3D(rewriter, op.getLoc(), compute, unit, "compute", 0, 0, activation,
+                        emitMxmDomain(rewriter, op.getLoc(), compute, unit, "compute", 0, 0, activation,
                             resultStream, accumulatorAddress, 1, "sram", false, "block", 0,
                             dataFormat, {}, "fp32", partial);
-                        MxmDomain3D finalRows;
+                        MxmDomain finalRows;
                         finalRows.repeat_count = m;
-                        emitMxm3D(rewriter, op.getLoc(), terminal + local * m, unit, "compute",
+                        emitMxmDomain(rewriter, op.getLoc(), terminal + local * m, unit, "compute",
                             (reductionBlocks - 1) % 2, 0, activation, resultStream, accumulatorAddress,
                             1, "stream", true, "block", 0, dataFormat, {},
                             fp32Partial ? "fp32" : dataFormat, finalRows);
@@ -1098,7 +1098,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             target::StreamEndpoint::Mem, target::StreamDirection::West, slice);
                         if (!delay) return mlir::failure();
                         const auto write = terminal + target.mxm_first_result_latency() + *delay;
-                        emitMem3D(rewriter, op.getLoc(), write, base + slice, "write", resultBase + first * m,
+                        emitMemDomain(rewriter, op.getLoc(), write, base + slice, "write", resultBase + first * m,
                             target.streams().streams_per_direction + resultStream + byte,
                             count * m, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, resultBank);
                         end = std::max(end, write + count * m);
@@ -1122,7 +1122,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             const int64_t activationStream = activationStreamFor(hemisphere);
             for (int64_t stream = 0; stream < stripes; ++stream) {
                 const int64_t slice = weightSlices[stream];
-                emitMem3D(rewriter, op.getLoc(), weightCycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
+                emitMemDomain(rewriter, op.getLoc(), weightCycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
                     hemisphere * target.memory().slices_per_hemisphere + slice,
                     "read", weightBase + (columnLoad ? rowsPerLoad - 1 : 0),
                     weightStreamBase + (columnLoad ? 0 : stream), rowsPerLoad,
@@ -1138,12 +1138,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 // partials in K order; only terminal K converts the output.
                 for (int64_t group = 0; group < outputGroups; ++group)
                     for (int64_t reduction = 0; reduction < reductionBlocks; ++reduction)
-                        emitMxmDequant3D(rewriter, op.getLoc(),
+                        emitMxmDequantDomain(rewriter, op.getLoc(),
                             weightCycle + group * groupPeriod + reduction * period,
                             unit, blockScaleFor(hemisphere, group, reduction),
                             loadIssues, 1, 1, 1, 1, 1, -1);
             } else {
-                emitMxmDequant3D(rewriter, op.getLoc(), weightCycle, unit, scaleFor(hemisphere),
+                emitMxmDequantDomain(rewriter, op.getLoc(), weightCycle, unit, scaleFor(hemisphere),
                     loadIssues, 1, reductionBlocks, period, outputGroups, groupPeriod, scaleBinding);
             }
             const projection_detail::ProjectionGemmSchedule gemm{
@@ -1158,7 +1158,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const auto latency = target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::MxmActivation, target::StreamDirection::East, slice);
                 if (!latency) return mlir::failure();
-                emitMem3D(rewriter, op.getLoc(), computeCycle - *latency,
+                emitMemDomain(rewriter, op.getLoc(), computeCycle - *latency,
                     hemisphere * target.memory().slices_per_hemisphere + slice,
                     "read", inputBase, activationStream + byte, m, 1, 1,
                     "sram", inputBinding, reductionBlocks, period, m,
@@ -1181,12 +1181,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     if (!local || !bridge) return mlir::failure();
                     // Let the first half flow passively to the opposite MEM;
                     // consume the second half at the local result destination.
-                    emitMem3D(rewriter, op.getLoc(), resultCycle + half + *local,
+                    emitMemDomain(rewriter, op.getLoc(), resultCycle + half + *local,
                         slice, "write", resultBase, target.streams().streams_per_direction + byte,
                         m - half, 1, 1, "sram", -1, 1, 1, 0, 1, 1, 0, resultBank);
                     const int64_t delay = target.throughput().accumulator_to_vxm_latency
                         - target.mxm_first_result_latency() + *bridge;
-                    emitMem3D(rewriter, op.getLoc(), resultCycle + delay,
+                    emitMemDomain(rewriter, op.getLoc(), resultCycle + delay,
                         target.memory().slices_per_hemisphere + slice,
                         "write", resultBase, byte, half, 1, 1, "sram", -1,
                         1, 1, 0, 1, 1, 0, resultBank);
@@ -1198,7 +1198,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const auto latency = target.transport_latency(target::StreamEndpoint::MxmResult,
                     target::StreamEndpoint::Mem, target::StreamDirection::West, slice);
                 if (!latency) return mlir::failure();
-                emitMem3D(rewriter, op.getLoc(), computeCycle + (reductionBlocks - 1) * period
+                emitMemDomain(rewriter, op.getLoc(), computeCycle + (reductionBlocks - 1) * period
                         + target.mxm_first_result_latency() + *latency,
                     hemisphere * target.memory().slices_per_hemisphere + slice,
                     replicated ? "write_tap" : "write", resultBase,
@@ -1211,7 +1211,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     if (!bridge) return mlir::failure();
                     const auto delay = target.throughput().accumulator_to_vxm_latency
                         - target.mxm_first_result_latency() + *bridge;
-                    emitMem3D(rewriter, op.getLoc(), computeCycle+(reductionBlocks-1)*period
+                    emitMemDomain(rewriter, op.getLoc(), computeCycle+(reductionBlocks-1)*period
                         +target.mxm_first_result_latency()+delay,
                         (1-hemisphere)*target.memory().slices_per_hemisphere+slice,
                         "write",resultBase,byte,m,1,1,"sram",-1,
@@ -1254,7 +1254,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             const int64_t activationStream = activationStreamFor(hemisphere);
             for (int64_t stream = 0; stream < 8; ++stream) {
                 const int64_t slice = weightSlices[stream];
-                emitMem3D(rewriter, op.getLoc(),
+                emitMemDomain(rewriter, op.getLoc(),
                     weightCycle - weightReadLatency(slice)
                         + (columnLoad ? stream : 0),
                     hemisphere * target.memory().slices_per_hemisphere + slice,
@@ -1267,7 +1267,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt(),
                     weightPage);
             }
-            emitMxmDequant3D(rewriter, op.getLoc(), weightCycle, unit,
+            emitMxmDequantDomain(rewriter, op.getLoc(), weightCycle, unit,
                 scaleFor(hemisphere), columnLoad ? 32 : 4, 1,
                 reductionBlocks, period, outputGroups, groupPeriod,
                 scaleBinding);
@@ -1283,7 +1283,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     target::StreamEndpoint::MxmActivation,
                     target::StreamDirection::East, slice);
                 if (!latency) return mlir::failure();
-                emitMem3D(rewriter, op.getLoc(), computeCycle - *latency,
+                emitMemDomain(rewriter, op.getLoc(), computeCycle - *latency,
                     hemisphere * target.memory().slices_per_hemisphere + slice,
                     "read", inputBase, activationStream + byte,
                     m, 1, 1, "sram", inputBinding,
@@ -1291,7 +1291,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     outputGroups, groupPeriod, 0,
                     inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
             }
-            MxmDomain3D computeDomain;
+            MxmDomain computeDomain;
             computeDomain.repeat_count = tile;
             computeDomain.wave_count = tokenBlocks;
             computeDomain.wave_interval = tile;
@@ -1307,7 +1307,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             computeDomain.terminal_accumulator_output_format = dataFormat;
             for (int64_t outputGroup = 0;
                  outputGroup < outputGroups; ++outputGroup) {
-                emitMxm3D(rewriter, op.getLoc(),
+                emitMxmDomain(rewriter, op.getLoc(),
                     computeCycle + outputGroup * groupPeriod, unit,
                     "compute", 0, 0, activationStream, resultStream,
                     accumulatorBase, 1, "sram", false, "block", 0,
@@ -1320,7 +1320,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     target::StreamEndpoint::Mem,
                     target::StreamDirection::West, slice);
                 if (!latency) return mlir::failure();
-                emitMem3D(rewriter, op.getLoc(),
+                emitMemDomain(rewriter, op.getLoc(),
                     computeCycle + (reductionBlocks - 1) * period
                         + target.mxm_first_result_latency() + *latency,
                     hemisphere * target.memory().slices_per_hemisphere + slice,
@@ -1385,16 +1385,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const int64_t activationStream = 8 + hemi * 2;
                 for (int64_t stream = 0; stream < 8; ++stream) {
                     const auto slice = weightSlices[stream];
-                    emitMem3D(rewriter, op.getLoc(), nextLoad - weightReadLatency(slice),
+                    emitMemDomain(rewriter, op.getLoc(), nextLoad - weightReadLatency(slice),
                         base + slice, "read", weightBase + first * reductionBlocks * 4,
                         stream, 4, 1, 1, "sram", weightBinding,
                         groupsPerTile, stepPeriod, reductionBlocks * 4,
                         reductionBlocks, reductionPeriod, 4,
                         weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
                 }
-                emitMxmDequant3D(rewriter, op.getLoc(), nextLoad, unit, scale, 4, 1,
+                emitMxmDequantDomain(rewriter, op.getLoc(), nextLoad, unit, scale, 4, 1,
                     groupsPerTile, stepPeriod, reductionBlocks, reductionPeriod, weightBinding);
-                MxmDomain3D load;
+                MxmDomain load;
                 load.repeat_count = 4;
                 load.repeat_weight_column_stride = -1;
                 load.wave_count = groupsPerTile;
@@ -1402,7 +1402,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 load.group_count = reductionBlocks;
                 load.group_interval = reductionPeriod;
                 load.weight_buffer_mode = toggle;
-                emitMxm3D(rewriter, op.getLoc(), nextLoad, unit, "iw", buffer,
+                emitMxmDomain(rewriter, op.getLoc(), nextLoad, unit, "iw", buffer,
                     3, 0, 0, 0, 1, "sram", true, "supercell", 0, dataFormat,
                     execution->weight_input_mode(), {}, load);
                 auto compute = load;
@@ -1413,7 +1413,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 compute.terminal_accumulator_destination = "stream";
                 compute.terminal_accumulator_clear = true;
                 compute.terminal_accumulator_output_format = dataFormat;
-                emitMxm3D(rewriter, op.getLoc(), computeCycle, unit, "compute", buffer,
+                emitMxmDomain(rewriter, op.getLoc(), computeCycle, unit, "compute", buffer,
                     0, activationStream, 0, accumulatorBase, 1, "sram", false, "supercell", 0,
                     dataFormat, {}, {}, compute);
                 for (int64_t byte = 0; byte < 2; ++byte) {
@@ -1426,14 +1426,14 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         target::StreamEndpoint::MxmResult, target::StreamEndpoint::Mem,
                         target::StreamDirection::West, resultSlice);
                     if (!inputLatency || !resultLatency) return mlir::failure();
-                    emitMem3D(rewriter, op.getLoc(), computeCycle - *inputLatency,
+                    emitMemDomain(rewriter, op.getLoc(), computeCycle - *inputLatency,
                         base + inputSlice, "read", inputBase, activationStream + byte,
                         m, 1, 1, "sram", inputBinding, groupsPerTile, stepPeriod, 0,
                         reductionBlocks, reductionPeriod, m,
                         inputPlacement.getAs<mlir::IntegerAttr>("bank").getInt());
                     const auto write = computeCycle + (reductionBlocks - 1) * reductionPeriod
                         + target.mxm_first_result_latency() + *resultLatency;
-                    emitMem3D(rewriter, op.getLoc(), write, base + resultSlice, "write",
+                    emitMemDomain(rewriter, op.getLoc(), write, base + resultSlice, "write",
                         resultBase + first * m, target.streams().streams_per_direction + byte,
                         m, 1, 1, "sram", -1, groupsPerTile, stepPeriod, m, 1, 1, 0, resultBank);
                     lastWrite = std::max(lastWrite, write + (groupsPerTile - 1) * stepPeriod + m);
@@ -1485,7 +1485,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     + (outputGroup * reductionBlocks + reduction) * 4;
                 for (int64_t stream = 0; stream < 8; ++stream) {
                     const int64_t slice = weightSlices[stream];
-                    emitMem3D(rewriter, op.getLoc(), cycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
+                    emitMemDomain(rewriter, op.getLoc(), cycle - weightReadLatency(slice) + (columnLoad ? stream : 0),
                         hemisphere * target.memory().slices_per_hemisphere + slice,
                         "read", address + (columnLoad ? 3 : 0),
                         columnLoad ? columnWeightStream : localDequant ? localMxm * target.throughput().mxm_int8_load_streams_per_cycle + stream
@@ -1514,10 +1514,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             hemi, hemi, -1, 8, 4, 1);
                     }
                 }
-                MxmDomain3D loadDomain;
+                MxmDomain loadDomain;
                 loadDomain.repeat_count = columnLoad ? 32 : 4;
                 loadDomain.repeat_weight_column_stride = columnLoad ? 1 : -1;
-                emitMxm3D(rewriter, op.getLoc(), cycle + (localDequant ? 0 : weightToIw),
+                emitMxmDomain(rewriter, op.getLoc(), cycle + (localDequant ? 0 : weightToIw),
                     unit, "iw", weightBuffer, columnLoad ? 0 : 3, 0, 0, 0, 1,
                     localDequant ? "sram" : "stream", true, columnLoad ? "vector" : "block", 0,
                     dataFormat, weightInputMode, {}, loadDomain,
@@ -1576,10 +1576,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                  ++hemisphere) {
                 const int64_t outputStream = 0;
                 const int64_t readCycle = phaseStart + accumulatorLatency;
-                MxmDomain3D readDomain;
+                MxmDomain readDomain;
                 readDomain.repeat_count = m;
                 readDomain.repeat_accumulator_address_stride = 1;
-                emitMxm3D(rewriter, op.getLoc(), readCycle,
+                emitMxmDomain(rewriter, op.getLoc(), readCycle,
                     hemisphere * target.throughput().mxms_per_hemisphere + localMxm,
                     "accumulator_read", 0, 0, 0, outputStream, accumulatorAddress, 1,
                     "stream", true, "block", 0, dataFormat, {}, dataFormat, readDomain);
@@ -1588,7 +1588,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     const auto latency = target.transport_latency(target::StreamEndpoint::MxmResult,
                         target::StreamEndpoint::Mem, target::StreamDirection::West, slice);
                     if (!latency) return mlir::failure();
-                    emitMem3D(rewriter, op.getLoc(), readCycle + *latency,
+                    emitMemDomain(rewriter, op.getLoc(), readCycle + *latency,
                         hemisphere * target.memory().slices_per_hemisphere + slice, "write",
                         resultBase + outputGroup * m,
                         target.streams().streams_per_direction + outputStream + byte,

@@ -255,12 +255,11 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             error = "c2c must be a JSON object";
             return mlir::failure();
         }
-        // Match hw::kIcuIsaLayoutVersion for the requested geometry, even
-        // when native compute images are loaded separately from MEM/SXM.
-        model.icu_memory_.macro_encoding_version =
-            model.throughput_.lanes_per_tile > 8 ? 3 :
-            model.memory_.bytes_per_word > 32 || model.throughput_.tile_rows > 4
-                || model.throughput_.mxm_accumulator_blocks * model.memory_.bytes_per_word > 8192 ? 2 : 1;
+        // The CModel ABI selects its packet layout by physical vector width.
+        // Use the build's version directly when targeting the linked hardware.
+        const auto width = model.memory_.bytes_per_word;
+        model.icu_memory_.macro_encoding_version = width == hw::kPhysicalVectorBytes
+            ? hw::kIcuIsaLayoutVersion : (width > 32 ? 2 : 1);
         const auto* streamBindings = streamTopology->getObject("bindings");
         const auto* memBinding = streamBindings ? streamBindings->getObject("mem") : nullptr;
         if (!memBinding || !read_required(memBinding,

@@ -176,7 +176,7 @@ int main() try
             require(schedule::requestsRawMacroBarriers(graph.output.getOperation(),resized),
                 "raw-macro paging must author common windows without an explicit CLI flag");
         rewriter.setInsertionPointToEnd(block);
-        schedule::attention_detail::emitMem3D(rewriter,builder.getUnknownLoc(),
+        schedule::attention_detail::emitMemDomain(rewriter,builder.getUnknownLoc(),
             0,sliceCount+3,"read",0,0,1,1,0,"sram",-1,1,1,0,1,1,0,0);
         auto read=llvm::cast<schedule::MemTransferOp>(&block->back());
         require(read.getHemisphere()==1 && read.getSlice()==3,

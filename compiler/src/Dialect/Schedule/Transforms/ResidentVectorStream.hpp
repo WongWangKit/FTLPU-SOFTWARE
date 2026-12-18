@@ -134,7 +134,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 const int64_t slice=h.slice+byte;
                 const auto delay=target.transport_latency(read?E::Mem:E::VxmResult,
                     read?E::VxmInput:E::Mem,read?D::West:D::East,slice).value();
-                direct_domain_detail::emitMem3D(r,loc,target,edge+(read?-delay:delay)+byte/2,
+                direct_domain_detail::emitMemDomain(r,loc,target,edge+(read?-delay:delay)+byte/2,
                     (read?side:1-side)*target.memory().slices_per_hemisphere+slice,
                     read?"read":"write",h.base+offset,first+byte%2,n,period,stride,
                     1,1,0,1,1,0,-1,h.bank);
@@ -190,7 +190,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 analysis::PlanarReadPlan{count,columns,0,count,1,0,broadcast?1:count};
             const auto physicalSide=read?side:1-side;
             const int64_t chunk=broadcast?count:access.rowChunk;
-            direct_domain_detail::emitMem3D(r,loc,target,edge+(read?-delay:delay),
+            direct_domain_detail::emitMemDomain(r,loc,target,edge+(read?-delay:delay),
                 physicalSide*target.memory().slices_per_hemisphere+slice,read?"read":tap?"write_tap":"write",
                 storage.base+access.offset+column*access.columnStride,stream,chunk,ii,broadcast?0:access.rowStride,
                 count/chunk,ii*chunk,access.groupStride,

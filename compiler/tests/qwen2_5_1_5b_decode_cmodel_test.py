@@ -313,7 +313,7 @@ def main() -> None:
             for line in domains
         ):
             raise AssertionError(
-                "native4 MXM reductions are not covered by one 3-D K-loop "
+                "native4 MXM reductions are not covered by one affine K-loop "
                 f"descriptor per page: waves={local_waves}, "
                 f"expected_interval={expected_interval}"
             )
@@ -340,7 +340,7 @@ def main() -> None:
              "group_count", "group_interval")
         )
         if sorted(map(domain_shape, dequants)) != sorted(map(domain_shape, computes)):
-            raise AssertionError(f"unit {unit} dequant does not cover each FFN 3-D K-loop")
+            raise AssertionError(f"unit {unit} dequant does not cover each FFN affine K-loop")
         drains = [line for line in schedule_lines
                   if "ftlpu.schedule.mxm_issue" in line
                   and 'opcode = "accumulator_read"' in line
@@ -390,7 +390,7 @@ def main() -> None:
             for line in output_weight_reads
         ):
             raise AssertionError(
-                f"{schedule} does not keep one closed-form O-weight READ_3D per "
+                f"{schedule} does not keep one closed-form O-weight MEM read per "
                 "hemisphere/ICU"
             )
     elif not output_weight_reads or any(
@@ -398,7 +398,7 @@ def main() -> None:
         or integer_attr(line, "weight_page", -1) < 0
         for line in output_weight_reads
     ):
-        raise AssertionError(f"{schedule} has no paged LPU16 O-weight READ_3D")
+        raise AssertionError(f"{schedule} has no paged LPU16 O-weight MEM read")
     command_text = command.read_text(encoding="utf-8")
     require(command_text, 'ftlpu.command_lowering = "direct"', command)
     require(command_text, 'role = "state.kv.key"', command)

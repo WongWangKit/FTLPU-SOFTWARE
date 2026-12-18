@@ -82,7 +82,7 @@ int64_t emitDistributedActivationStaging(mlir::IRRewriter &rewriter,
         const auto latency = target.transport_latency(target::StreamEndpoint::Mem,
             target::StreamEndpoint::VxmInput, target::StreamDirection::West, slice);
         if (!latency) return -1;
-        emitMem3D(rewriter, location, beat+lane-*latency,
+        emitMemDomain(rewriter, location, beat+lane-*latency,
             h*target.memory().slices_per_hemisphere+slice,"read",get(source,"base_row"),
             32+h*16+byte,4,8,1,"sram",-1,rows/tile,tile,blocks*4,
             blocks,rows,4,get(source,"bank"));
@@ -98,7 +98,7 @@ int64_t emitDistributedActivationStaging(mlir::IRRewriter &rewriter,
       // The passive bridge connects the two MEM fabrics at the VXM input
       // boundary. No ALU traversal or arithmetic result latency is involved.
       const auto cycle = beat+*latency;
-      emitMem3D(rewriter,location,cycle,h*target.memory().slices_per_hemisphere+slice,
+      emitMemDomain(rewriter,location,cycle,h*target.memory().slices_per_hemisphere+slice,
           "write",get(destination,"base_row"),(1-h)*16+byte,blocks*rows,1,1,
           "sram",-1,1,1,0,1,1,0,get(destination,"bank"));
       end = std::max(end,cycle+blocks*rows);
@@ -112,13 +112,13 @@ void emitMem(mlir::IRRewriter &rewriter, mlir::Location location, int64_t cycle,
              int64_t addressStride, llvm::StringRef destination,
              int64_t addressBinding, int64_t bank, int64_t weightPage,
              int64_t logicalBaseRow) {
-  emitMem3D(rewriter, location, cycle, queue, opcode, address, packedStream,
+  emitMemDomain(rewriter, location, cycle, queue, opcode, address, packedStream,
             repeatCount, repeatInterval, addressStride, destination,
             addressBinding, 1, 1, 0, 1, 1, 0, bank, weightPage,
             logicalBaseRow, 1, 0, 0);
 }
 
-void emitMem3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMemDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                int64_t cycle, int64_t queue, llvm::StringRef opcode,
                int64_t address, int64_t packedStream, int64_t repeatCount,
                int64_t repeatInterval, int64_t addressStride,
@@ -216,7 +216,7 @@ void emitDistributedActivationStagingReads(
         const int64_t sourceLatency = *target.transport_latency(
             target::StreamEndpoint::Mem, target::StreamEndpoint::VxmInput,
             target::StreamDirection::West, sourceSlice);
-        emitMem3D(rewriter, location, stagingCycle + tokenLane - sourceLatency,
+        emitMemDomain(rewriter, location, stagingCycle + tokenLane - sourceLatency,
                   hemisphere * target.memory().slices_per_hemisphere + sourceSlice,
                   "read", inputBase, 32 + hemisphere * 16 + byte,
                   tokenWaves, 8, 1, "sram", -1, tokenBlocks, tile,
@@ -245,13 +245,13 @@ void emitMemWave(mlir::IRRewriter &rewriter, mlir::Location location,
                  llvm::StringRef destination, int64_t addressBinding,
                  int64_t waveCount, int64_t waveInterval,
                  int64_t waveAddressStride, int64_t bank) {
-  emitMem3D(rewriter, location, cycle, queue, opcode, address, packedStream,
+  emitMemDomain(rewriter, location, cycle, queue, opcode, address, packedStream,
             repeatCount, repeatInterval, addressStride, destination,
             addressBinding, waveCount, waveInterval, waveAddressStride,
             1, 1, 0, bank);
 }
 
-void emitMxm3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMxmDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                int64_t cycle, int64_t queue, llvm::StringRef opcode,
                int64_t weightBuffer, int64_t weightColumn,
                int64_t activationStream, int64_t outputStream,
@@ -260,7 +260,7 @@ void emitMxm3D(mlir::IRRewriter &rewriter, mlir::Location location,
                llvm::StringRef weightLoadMode, int64_t weightInnerColumn,
                llvm::StringRef dataFormat, llvm::StringRef weightInputMode,
                llvm::StringRef accumulatorOutputFormat,
-               const MxmDomain3D &domain, int64_t weightStreamBase) {
+               const MxmDomain &domain, int64_t weightStreamBase) {
   mlir::OperationState state(location, MxmIssueOp::getOperationName());
   state.addAttributes({
       rewriter.getNamedAttr("cycle", rewriter.getI64IntegerAttr(cycle)),
@@ -361,7 +361,7 @@ void emitMxmWave(mlir::IRRewriter &rewriter, mlir::Location location,
                  int64_t groupCount, int64_t groupInterval,
                  int64_t waveAccumulatorAddressStride,
                  int64_t weightStreamBase) {
-  MxmDomain3D domain;
+  MxmDomain domain;
   domain.repeat_count = repeatCount;
   domain.repeat_interval = repeatInterval;
   domain.wave_count = waveCount;
@@ -370,7 +370,7 @@ void emitMxmWave(mlir::IRRewriter &rewriter, mlir::Location location,
   domain.wave_accumulator_address_stride = waveAccumulatorAddressStride;
   domain.group_count = groupCount;
   domain.group_interval = groupInterval;
-  emitMxm3D(rewriter, location, cycle, queue, opcode, weightBuffer,
+  emitMxmDomain(rewriter, location, cycle, queue, opcode, weightBuffer,
             weightColumn, activationStream, outputStream, accumulatorAddress,
             accumulatorRowStride, accumulatorDestination, accumulatorClear,
             weightLoadMode, weightInnerColumn, dataFormat, weightInputMode,
@@ -441,12 +441,12 @@ void emitMxmDequantWave(mlir::IRRewriter &rewriter, mlir::Location location,
                         int64_t repeatCount, int64_t repeatInterval,
                         int64_t waveCount, int64_t waveInterval,
                         int64_t scaleBinding) {
-  emitMxmDequant3D(rewriter, location, cycle, unitId, scale, repeatCount,
+  emitMxmDequantDomain(rewriter, location, cycle, unitId, scale, repeatCount,
                    repeatInterval, waveCount, waveInterval, 1, 1,
                    scaleBinding);
 }
 
-void emitMxmDequant3D(mlir::IRRewriter &rewriter, mlir::Location location,
+void emitMxmDequantDomain(mlir::IRRewriter &rewriter, mlir::Location location,
                       int64_t cycle, int64_t unitId, float scale,
                       int64_t repeatCount, int64_t repeatInterval,
                       int64_t waveCount, int64_t waveInterval,
