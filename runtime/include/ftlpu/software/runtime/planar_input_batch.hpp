@@ -1,0 +1,135 @@
+#pragma once
+
+#include "ftlpu/software/runtime/c2c_weight_pager.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
+#include "ftlpu/software/runtime/weight_page_builder.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+namespace ftlpu::software::runtime {
+
+// Keep the next free address representable, even when the final vector
+// itself would fit at the top of DDR. Check the entire image before writing.
+inline std::uint64_t checked_c2c_image_end(
+    std::uint64_t start, std::span<const PackedWeightSegment> segments)
+{
+    for (const auto& segment : segments) {
+        const auto count = std::uint64_t(segment.vector_count);
+        if (count > (std::numeric_limits<std::uint64_t>::max() - start) /
+                        hw::kPhysicalVectorBytes)
+            throw std::overflow_error("C2C staging address overflow");
+        start += count * hw::kPhysicalVectorBytes;
+    }
+    return start;
+}
+
+// Standalone uploads may contain more MEM queues than encodable RX lanes.
+// The pager assigns lanes again. Preserve the SR base of the configured
+// fabric and let independent queues share only its encodable prefix.
+inline std::size_t configure_host_input_routes(C2cWeightPage& page, std::size_t configured)
+{
+    if (!configured || configured > hw::kWestStreams ||
+        configured > hw::kC2cStreamsPerDirection || !page.fabric_streams.empty())
+        throw std::logic_error("invalid host input fabric");
+    const auto count = encodableC2cRoutes(configured);
+    if (!count) throw std::logic_error("no encodable C2C input lane");
+    if (count < configured)
+        for (std::size_t lane = 0; lane < count; ++lane)
+            page.fabric_streams.push_back(static_cast<std::uint16_t>(
+                hw::kWestStreams - configured + lane));
+    return count;
+}
+
+// Only the temporary DDR layout changes. Each span points into an existing
+// packed host image, which must outlive submission. No SRAM padding is sent.
+struct PlanarInputBatch {
+    std::vector<C2cWeightPage> pages;
+    std::vector<std::span<const std::uint8_t>> fragments;
+    std::uint64_t bytes{};
+};
+
+// One descriptor per physical MEM queue per page. Adjacent row ranges share
+// a descriptor, holes start another page. Refuse aliases before touching DDR.
+inline std::optional<PlanarInputBatch> plan_planar_input_batch(
+    std::span<const PackedWeightImage> images, std::uint16_t bank,
+    const ExecutableHardwareConfig& hardware, std::uint64_t ddr)
+{
+    const auto lanes = encodableC2cRoutes(hardware.c2c_streams_per_direction);
+    if (images.size() < 2 || bank >= hardware.banks_per_slice || !lanes ||
+        hardware.c2c_streams_per_direction > hw::kC2cStreamsPerDirection)
+        return std::nullopt;
+    struct Part {
+        PackedWeightSegment segment;
+        std::span<const std::uint8_t> bytes;
+    };
+    auto next = ddr;
+    for (const auto& image : images)
+        next = checked_c2c_image_end(next, image.segments);
+    std::vector<Part> parts;
+    for (const auto& image : images) {
+        if (image.segments.empty()) return std::nullopt;
+        for (const auto& s : image.segments) {
+            const auto size = std::uint64_t(s.vector_count) * hw::kPhysicalVectorBytes;
+            if (!size || s.hemisphere >= hardware.hemispheres || s.hemisphere >= hw::kHemispheres ||
+                s.slice >= hardware.slices_per_hemisphere || s.slice >= hw::kMemSliceColumns ||
+                std::uint64_t(s.base_row) + s.vector_count > hardware.sram_depth_rows ||
+                s.byte_offset > image.data.size() || size > image.data.size() - s.byte_offset)
+                return std::nullopt;
+            parts.push_back({s, std::span<const std::uint8_t>(image.data).subspan(s.byte_offset, size)});
+        }
+    }
+    std::ranges::sort(parts, {}, [](const Part& p) {
+        return std::tuple{p.segment.hemisphere, p.segment.slice, p.segment.base_row};
+    });
+    PlanarInputBatch result;
+    std::array<std::size_t, hw::kHemispheres> used{};
+    std::size_t wave = 0;
+    const PackedWeightSegment* previous = nullptr;
+    for (const auto& part : parts) {
+        const auto& s = part.segment;
+        const bool same = previous && previous->hemisphere == s.hemisphere && previous->slice == s.slice;
+        const auto end = same ? previous->base_row + previous->vector_count : 0;
+        if (s.base_row < end)
+            return std::nullopt;
+        if (same && s.base_row == end) {
+            result.pages[wave].segments.back().vector_count += s.vector_count;
+        } else {
+            if (same) ++wave;
+            else {
+                wave = 0;
+                if (++used[s.hemisphere] > lanes) return std::nullopt;
+            }
+            if (wave == result.pages.size()) {
+                result.pages.emplace_back();
+                result.pages.back().bank = bank;
+            }
+            result.pages[wave].segments.push_back({static_cast<Hemisphere>(s.hemisphere), s.slice,
+                bank, s.base_row, static_cast<std::uint16_t>(used[s.hemisphere]-1), ddr, s.vector_count});
+        }
+        result.fragments.push_back(part.bytes);
+        ddr += part.bytes.size();
+        result.bytes += part.bytes.size();
+        previous = &s;
+    }
+    if (result.pages.size() >= images.size()) return std::nullopt;
+    // Each active DMA queue ends with one completion SYNC. Each page
+    // is submitted and drained separately, with at most one packet per RX.
+    for (const auto& page : result.pages) {
+        std::array<std::size_t, hw::kHemispheres> packets{};
+        for (const auto& segment : page.segments) {
+            const auto count = ++packets[static_cast<std::size_t>(segment.hemisphere)];
+            if (count * C2cDmaIcuPacket::kWordCount + 1 > hw::kIcuC2cImemDepth)
+                return std::nullopt;
+        }
+    }
+    return result;
+}
+
+} // namespace ftlpu::software::runtime

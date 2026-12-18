@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
+#include "ftlpu/software/runtime/planar_input_batch.hpp"
 
 #include "ftlpu/icu/instruction.hpp"
 
@@ -112,6 +113,84 @@ BinaryProgram common_paging_program()
     auto extraQueues=extra.encode_queues();
     for(auto& q:extraQueues) if(!q.commands.empty()) program.queues.push_back(std::move(q));
     return program;
+}
+
+void test_planar_input_batch()
+{
+    ExecutableHardwareConfig hardware;
+    constexpr auto bytes = hw::kPhysicalVectorBytes;
+    const auto image = [](std::uint16_t side, std::uint16_t slice, std::uint32_t row,
+                          std::uint8_t value) {
+        PackedWeightImage data;
+        data.data.assign(hw::kPhysicalVectorBytes, value);
+        data.segments.push_back({0, side, slice, row, 1});
+        return data;
+    };
+    const auto routes = encodableC2cRoutes(hw::kC2cStreamsPerDirection);
+    require(routes && !encodableC2cRoutes(0) && encodableC2cRoutes(1)==1,
+            "endpoint route count ignored configured width");
+    if (routes < hardware.slices_per_hemisphere && routes < hardware.c2c_streams_per_direction) {
+        std::vector<PackedWeightImage> wide;
+        for (std::size_t i=0; i<=routes; ++i)
+            wide.push_back(image(0, static_cast<std::uint16_t>(i), 0, 1));
+        require(!plan_planar_input_batch(wide, 0, hardware, 0),
+                "batch assigned an unencodable C2C endpoint");
+        C2cWeightPage single;
+        single.bank = 0;
+        require(configure_host_input_routes(single, hardware.c2c_streams_per_direction) == routes,
+                "standalone input route count changed");
+        for (std::size_t i = 0; i <= routes; ++i)
+            single.segments.push_back({Hemisphere::East, static_cast<std::uint16_t>(i),
+                0, 0, 0, i * bytes, 1});
+        const auto lowered = lower_c2c_weight_page_to_icu(single, SystemHardwareConfiguration{});
+        require(lowered.segments.size() == routes + 1, "standalone input dropped a queue");
+        std::array<bool, hw::kC2cStreamsPerDirection> seen{};
+        for (const auto& segment : lowered.segments) {
+            const auto rx = C2cIcuPacketCodec::decode_rx(segment.rx);
+            require(rx.lane < routes && rx.fabric_stream ==
+                        hw::kWestStreams - hardware.c2c_streams_per_direction + rx.lane,
+                    "standalone input assigned invalid RX lane or moved the SR base");
+            seen[rx.lane] = true;
+        }
+        require(std::count(seen.begin(), seen.end(), true) == routes,
+                "standalone input lost usable RX lanes");
+        wide.pop_back();
+        const auto full = plan_planar_input_batch(wide, 0, hardware, 0);
+        require(full && full->pages.size()==1 && full->pages.front().segments.size()==routes,
+                "last encodable endpoint should be usable");
+    }
+    // Out of row order, two hemispheres and a hole that must not be written.
+    std::vector inputs{image(0, 0, 11, 1), image(1, 0, 10, 2),
+                       image(0, 0, 10, 3), image(0, 0, 14, 4), image(0, 1, 11, 5)};
+    const auto batch = plan_planar_input_batch(inputs, 0, hardware, 4*bytes);
+    require(batch && batch->pages.size() == 2 && batch->bytes == 5*bytes,
+            "input batching changed the number of physical bytes");
+    const auto& main = batch->pages.front().segments;
+    require(main.size() == 3 && main.front().base_row == 10 &&
+            main.front().vector_count == 2 && main.front().ddr4_address == 4*bytes &&
+            batch->fragments[0][0] == 3 && batch->fragments[1][0] == 1 &&
+            main[1].ddr4_address == 7*bytes && main[2].hemisphere == Hemisphere::West,
+            "input batching lost payload order or physical destinations");
+    const auto& tail = batch->pages.back().segments;
+    require(tail.size() == 1 && tail.front().base_row == 14 && tail.front().vector_count == 1 &&
+            tail.front().ddr4_address == 6*bytes, "batch filled a hole in live SRAM");
+    const auto limit = std::numeric_limits<std::uint64_t>::max();
+    bool rejected = false;
+    try {
+        (void)plan_planar_input_batch(inputs, 0, hardware, limit - (5 * bytes - 1));
+    } catch (const std::overflow_error&) { rejected = true; }
+    require(rejected, "overflow in batch must not silently select the standalone path");
+    rejected = false;
+    try {
+        (void)checked_c2c_image_end(limit - (bytes - 1), inputs.front().segments);
+    } catch (const std::overflow_error&) { rejected = true; }
+    require(rejected && checked_c2c_image_end(limit - bytes, inputs.front().segments) == limit,
+            "standalone next free address wrapped or legal range rejected");
+    hardware.c2c_streams_per_direction = 1;
+    require(!plan_planar_input_batch(inputs, 0, hardware, 0), "batch exceeded C2C lane count");
+    hardware.c2c_streams_per_direction = hw::kC2cStreamsPerDirection;
+    inputs.push_back(image(0, 0, 10, 6));
+    require(!plan_planar_input_batch(inputs, 0, hardware, 0), "batch reordered aliasing writes");
 }
 
 void test_native_overlap_prefix()
@@ -313,6 +392,7 @@ void test_common_paging_linker()
 
 } // namespace
 int main() try {
+    test_planar_input_batch();
     test_native_overlap_prefix();
     test_common_paging_linker();
     std::cout<<"c2c_weight_ping_pong_test passed: all-of, repeated pages, relink, SRAM protection, Macro preservation\n";

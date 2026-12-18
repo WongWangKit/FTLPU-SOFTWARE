@@ -218,6 +218,8 @@ private:
         const ExecutableHardwareConfig& hardware);
     ExecutableHardwareConfig effective_external_transport(
         const ExecutableHardwareConfig& hardware) const;
+    void submit_input_page(const C2cWeightPage&, const std::string& resource, std::string detail);
+    bool try_batch_planar_inputs(const BinaryProgram&, const SessionInvocationPlan&);
     void upload_binding_through_c2c(
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,

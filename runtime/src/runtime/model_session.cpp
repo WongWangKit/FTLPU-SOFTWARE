@@ -1,5 +1,7 @@
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/common_page_storage.hpp"
+#include "ftlpu/software/runtime/planar_input_batch.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ftlpu/software/runtime/moe_tile_execution.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
@@ -820,6 +822,92 @@ void ModelSession::configure_external_transport(
       *c2c_system_, ddr.transfer_channels);
 }
 
+void ModelSession::submit_input_page(const C2cWeightPage& page, const std::string& traceResource,
+                                     std::string traceDetail) {
+  if (!c2c_system_->can_load_program()) {
+    const auto& loader=c2c_system_->program_loader();
+    throw std::logic_error("input C2C program cannot start: "+traceDetail
+        +" cycle="+std::to_string(c2c_system_->cycle())+" loader_busy="+std::to_string(loader.busy())
+        +" started="+std::to_string(loader.started())+" kernel_done="+std::to_string(loader.kernel_done())
+        +" queues_done="+std::to_string(c2c_system_->chip().icu().program_queues_done())
+        +" fu_drained="+std::to_string(c2c_system_->chip().program_resources_drained())
+        +" ddr_drained="+std::to_string(c2c_system_->ddr4().drained()));
+  }
+  c2c_system_->clear_completed_program();
+  weight_pager_->enqueue(page);
+  pre_execution_icu_programs_.push_back(
+      weight_pager_->last_enqueued_program());
+  const std::size_t beginCycle = c2c_system_->cycle();
+  std::size_t vectors = 0;
+  for (const auto &segment : page.segments)
+    vectors += segment.vector_count;
+  const std::size_t transferCycles = wait_for_standalone_weight_page(
+      std::max<std::size_t>(4096, vectors * 64));
+  if (execution_trace_enabled_ && transferCycles != 0) {
+    runtime_.record_execution_trace_interval(
+        0, static_cast<std::int64_t>(transferCycles),
+        traceResource, std::move(traceDetail));
+  }
+  stats_.c2c_ingress_cycles += c2c_system_->cycle() - beginCycle;
+  stats_.c2c_ingress_bytes += vectors * hw::kPhysicalVectorBytes;
+  weight_pager_->retire();
+}
+
+bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const SessionInvocationPlan& plan) {
+  if (!weight_pager_ || !c2c_system_ || !program.common_barrier_protocol ||
+      program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
+      !plan.states.empty() || !prefetched_inputs_.empty() ||
+      std::getenv("FTLPU_DISABLE_PLANAR_INPUT_BATCH")) return false;
+  // Look at the complete input list before reordering any uploads. Never
+  // move a write across a copy, table lookup, resident alias or stored DDR input.
+  std::vector<const SessionInputPlan*> hosts;
+  std::optional<std::uint16_t> bank;
+  for (const auto& input : plan.inputs) {
+    const auto& b = find_binding(program, BindingAccess::Input, input.binding_index);
+    if (ddr_inputs_.contains(input.value) || table_inputs_.contains(input.value) ||
+        indexed_weights_.contains(input.value) || b.role == "prefetch.input") return false;
+    if (input.transfer == SessionTransferKind::WeightPage && b.paged_weight) continue;
+    if (input.transfer != SessionTransferKind::HostUpload || b.paged_weight ||
+        (b.layout != BindingLayout::Fp16PairPlanar && b.layout != BindingLayout::Fp32QuadPlanar &&
+         b.layout != BindingLayout::Fp32ScalarBroadcastPlanar) || (bank && *bank != b.bank))
+      return false;
+    bank = b.bank;
+    hosts.push_back(&input);
+  }
+  if (hosts.size() < 2) return false;
+  std::vector<PackedWeightImage> images;
+  std::string ids;
+  for (const auto* input : hosts) {
+    const auto& b = find_binding(program, BindingAccess::Input, input->binding_index);
+    images.push_back(pack_binding_image(b, resolve_value(input->value), program.hardware));
+    if (!ids.empty()) ids += '+';
+    ids += std::to_string(b.index);
+  }
+  const auto batch = plan_planar_input_batch(images, *bank, program.hardware, executable_ddr4_address_);
+  if (!batch) return false;
+
+  auto address = executable_ddr4_address_;
+  for (auto data : batch->fragments) {
+    for (std::size_t offset = 0; offset < data.size(); offset += hw::kPhysicalVectorBytes) {
+      C2cVector payload;
+      for (std::size_t byte = 0; byte < hw::kPhysicalVectorBytes; ++byte)
+        payload.payload[byte / hw::kLanesPerTile][byte % hw::kLanesPerTile] = data[offset + byte];
+      c2c_system_->ddr4().initialize_vector(address, payload);
+      address += hw::kPhysicalVectorBytes;
+    }
+  }
+  executable_ddr4_address_ = address;
+  std::size_t wave = 0;
+  for (const auto& page : batch->pages) {
+    std::size_t bytes = 0;
+    for (const auto& s : page.segments) bytes += s.vector_count * hw::kPhysicalVectorBytes;
+    submit_input_page(page, "C2C.HostInput", "bindings=" + ids + " wave=" +
+        std::to_string(wave++) + " physical_bytes=" + std::to_string(bytes));
+  }
+  stats_.host_uploads += hosts.size();
+  return true;
+}
+
 void ModelSession::upload_binding_through_c2c(
     const BinaryBinding &binding, std::span<const std::uint8_t> data,
     const ExecutableHardwareConfig &hardware, std::string traceResource,
@@ -847,6 +935,8 @@ void ModelSession::upload_binding_through_c2c(
   if (image.segments.empty())
     throw std::logic_error("packed C2C input has no physical SRAM segments");
 
+  if (!stored)
+    checked_c2c_image_end(executable_ddr4_address_, image.segments);
   const bool striped=binding.layout==BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16;
   for(std::uint16_t parity=0;parity<(striped?2:1);++parity) {
   const auto transferBank=static_cast<std::uint16_t>(binding.bank^parity);
@@ -855,7 +945,7 @@ void ModelSession::upload_binding_through_c2c(
   std::array<std::array<std::uint64_t, hw::kC2cStreamsPerDirection>,
              hw::kHemispheres>
       laneLoads{};
-  const std::size_t laneCount = hardware.c2c_streams_per_direction;
+  const auto laneCount = configure_host_input_routes(page, hardware.c2c_streams_per_direction);
   for (std::size_t i = 0; i < image.segments.size(); ++i) {
     const auto& source = image.segments[i];
     const auto sourceBank=binding.bank ^ (striped?((source.base_row-binding.base_row)/4)%2:0);
@@ -891,39 +981,9 @@ void ModelSession::upload_binding_through_c2c(
     if (!stored) executable_ddr4_address_ += bytes;
   }
 
-  if (!c2c_system_->can_load_program()) {
-    const auto& loader=c2c_system_->program_loader();
-    throw std::logic_error("input C2C program cannot start: binding="+std::to_string(binding.index)
-        +" cycle="+std::to_string(c2c_system_->cycle())+" loader_busy="+std::to_string(loader.busy())
-        +" started="+std::to_string(loader.started())+" kernel_done="+std::to_string(loader.kernel_done())
-        +" queues_done="+std::to_string(c2c_system_->chip().icu().program_queues_done())
-        +" fu_drained="+std::to_string(c2c_system_->chip().program_resources_drained())
-        +" ddr_drained="+std::to_string(c2c_system_->ddr4().drained()));
-  }
-  c2c_system_->clear_completed_program();
-  weight_pager_->enqueue(page);
-  pre_execution_icu_programs_.push_back(
-      weight_pager_->last_enqueued_program());
-  const std::size_t beginCycle = c2c_system_->cycle();
-  std::size_t vectors = 0;
-  for (const auto &segment : page.segments)
-    vectors += segment.vector_count;
-  const std::size_t transferCycles = wait_for_standalone_weight_page(
-      std::max<std::size_t>(4096, vectors * 64));
-  if (execution_trace_enabled_ && transferCycles != 0) {
-    auto transferDetail=traceDetail;
-    if (!transferDetail.empty())
-      transferDetail += ' ';
-    transferDetail += "binding=" + std::to_string(binding.index) +
-                   " role=" + binding.role +
-                   " bytes=" + std::to_string(binding.byte_size);
-    runtime_.record_execution_trace_interval(
-        0, static_cast<std::int64_t>(transferCycles),
-        traceResource, std::move(transferDetail));
-  }
-  stats_.c2c_ingress_cycles += c2c_system_->cycle() - beginCycle;
-  stats_.c2c_ingress_bytes += vectors * hw::kPhysicalVectorBytes;
-  weight_pager_->retire();
+  submit_input_page(page, traceResource, traceDetail + (traceDetail.empty() ? "" : " ") +
+      "binding=" + std::to_string(binding.index) + " role=" + binding.role +
+      " bytes=" + std::to_string(binding.byte_size));
   }
 }
 
@@ -972,7 +1032,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       static_cast<std::size_t>(binding.byte_size), 0);
   PackedWeightImage image = pack_binding_image(binding, zero, hardware);
   const auto retainedBase = executable_ddr4_address_;
-  if (retained) executable_ddr4_address_ += image.data.size();
+
   const auto segmentBank=[&](const PackedWeightSegment& segment) {
     return binding.bank ^ (binding.layout==BindingLayout::Fp16MxmBankStripedBlock4PartitionDistributed16 ? ((segment.base_row-binding.base_row)/4)%2 : 0);
   };
@@ -1032,7 +1092,18 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
           "KV-cache page-out has no compiler-authored MEM_READ_SYNC");
   }
 
-  const std::size_t laneCount = hardware.c2c_streams_per_direction;
+  const std::size_t laneCount = encodableC2cRoutes(hardware.c2c_streams_per_direction);
+  if (!laneCount) throw std::logic_error("no encodable C2C output lane");
+  for (const auto& read : compiledReads)
+    if (read.instruction.stream_id().index() >= laneCount)
+      throw std::logic_error("compiled MEM_READ_SYNC route cannot be encoded");
+  if (retained) {
+    if (image.data.size() > std::numeric_limits<std::uint64_t>::max() - retainedBase)
+      throw std::overflow_error("C2C retained output address overflow");
+    executable_ddr4_address_ += image.data.size();
+  } else {
+    checked_c2c_image_end(executable_ddr4_address_, image.segments);
+  }
   const std::uint64_t effectiveBandwidth =
       static_cast<std::uint64_t>(
           runtimeHardware.ddr_peak_bandwidth_mbytes_per_second) *
@@ -2694,7 +2765,10 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   stats_.state_page_in_bytes += statePageInBytes;
   report("persistent state paged in");
 
+  const bool batchedInputs = try_batch_planar_inputs(program, invocation_plan);
+  if (batchedInputs) report("batched planar host inputs");
   for (const SessionInputPlan &input : invocation_plan.inputs) {
+    if (batchedInputs && input.transfer == SessionTransferKind::HostUpload) continue;
     const auto& destinationBinding = find_binding(program, BindingAccess::Input, input.binding_index);
     if (const auto stored = ddr_inputs_.find(input.value); stored != ddr_inputs_.end()) {
       if (destinationBinding.paged_weight || destinationBinding.role == "prefetch.input")
