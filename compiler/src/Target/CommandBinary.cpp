@@ -10,6 +10,7 @@
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 
 #include "ftlpu/core/instruction_codec.hpp"
+#include "ftlpu/software/runtime/native_issue_window.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
@@ -1695,9 +1696,12 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
             throw std::runtime_error("Raw Macro paging requires the common barrier target capability");
         program.common_barrier_protocol = program.hardware.common_barrier_encoding_version == 1;
         const auto overlapPolicy=module->getAttrOfType<mlir::BoolAttr>("ftlpu.common_transport_overlap");
+        // Native programs can overlap before admission or at proved MXM-only drains.
+        // The linker and loader independently check actual stops and SR/MEM leases.
         program.transport_overlap_protocol = program.common_barrier_protocol
             && !program.weight_page_uses.empty() && program.hardware.common_transport_overlap_version == 1
-            && (!overlapPolicy || overlapPolicy.getValue());
+            && (!overlapPolicy || overlapPolicy.getValue())
+            && software::runtime::native_page_overlap_supported(program);
         if (compressionMode == IcuCompressionMode::RawMacro)
             lower_direct_raw_macro(program);
         if (requiresDirectLowering) {

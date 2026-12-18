@@ -234,22 +234,15 @@ make_common_drain_validator(const BinaryProgram& program)
     // deliberately conservative drain cost. The compiler's ingress timeline
     // promises that live cross-operator values have reached stable storage.
     const auto& hwc = program.hardware;
-    const auto longestFu = std::max({hwc.mem_to_sxm_latency,
-        hwc.mem_to_mxm_latency, hwc.mxm0_accumulator_latency,
-        hwc.mxm1_accumulator_latency, hwc.accumulator_to_vxm_latency,
-        hwc.accumulator_read_to_vxm_latency, hwc.swiglu_write_latency,
-        hwc.qk_iw_to_compute_latency, hwc.vxm_weight_to_iw_latency});
-    const std::size_t guard = static_cast<std::size_t>(hwc.system_register_columns)
-        + hwc.mem_boundary_register_columns + hwc.mxm_pipeline_rows
-        + hwc.tile_rows + longestFu;
+    const auto guard = common_compute_drain_guard(hwc);
     struct Entry {
         CommonIssueDomain domain;
-        QueueKind kind;
+        std::string resource;
         std::size_t index, last;
     };
     std::vector<Entry> entries;
     const auto check = [&](const CommonIssueDomain& domain,
-                            const QueueProgram& queue) {
+                            const char* resource, std::size_t index) {
         auto last = domain.start;
         for (std::size_t axis = 0; axis < domain.counts.size(); ++axis) {
             const auto count = domain.counts[axis], stride = domain.strides[axis];
@@ -259,7 +252,7 @@ make_common_drain_validator(const BinaryProgram& program)
                 throw std::overflow_error("common-stop final issue cycle overflows");
             last += (count - 1) * stride;
         }
-        entries.push_back({domain, queue.kind, queue.index, last});
+        entries.push_back({domain, resource, index, last});
     };
     for (const auto& queue : program.queues) {
         if (queue.kind == QueueKind::C2cDma || queue.kind == QueueKind::C2cRx
@@ -276,7 +269,7 @@ make_common_drain_validator(const BinaryProgram& program)
             if (is_macro_schedule_command(command)) {
                 const auto macro = decode_macro_schedule_command(command);
                 check({macro.start_cycle, {macro.inner_count, macro.outer_count, 1},
-                    {macro.inner_interval, macro.outer_interval, 1}}, queue);
+                    {macro.inner_interval, macro.outer_interval, 1}}, queue_kind_name(queue.kind), queue.index);
                 ++pc; continue;
             }
             const auto opcode = isa::decode_icu_command_opcode(command.command);
@@ -284,10 +277,21 @@ make_common_drain_validator(const BinaryProgram& program)
                 || opcode != isa::IcuCommandOpcode::Instruction
                 || command.instruction_kind == InstructionKind::None)
                 throw std::logic_error("common-stop computation contains an unmapped Native synchronization/control instruction");
-            check({cursor}, queue);
+            check({cursor}, queue_kind_name(queue.kind), queue.index);
             previous = cursor++; hasPrevious = true; ++pc;
         }
     }
+    // Native stores are independent of the queue list. A resident run can
+    // still be active between repeats, even when its SR ports look idle.
+    // Keep the entire run outside the drain guard. The runtime also checks
+    // the actual fabric and FU tails before releasing the transport.
+    visit_native_issue_windows(program, [&](const char* name, std::size_t unit,
+                                            std::uint64_t begin, std::uint64_t last) {
+        if (last >= std::numeric_limits<std::size_t>::max())
+            throw std::overflow_error("native common-stop issue window overflows");
+        check({static_cast<std::size_t>(begin), {static_cast<std::size_t>(last - begin + 1), 1, 1}},
+              name, unit);
+    });
     // Compute queues stay immutable while schedule_common appends transport
     // controls. Decode once; retain the exact affine intersection test for
     // every candidate domain rather than weakening the drained-stop proof.
@@ -299,7 +303,7 @@ make_common_drain_validator(const BinaryProgram& program)
             if (entry.domain.start < stop && entry.last >= begin
                 && common_domain_intersects(entry.domain, begin, stop))
                 throw std::logic_error("unsafe common stop: computation is still in the drain window: queue="
-                    + std::string(queue_kind_name(entry.kind)) + "["
+                    + entry.resource + "["
                     + std::to_string(entry.index) + "] stop=" + std::to_string(stop)
                     + " drain_begin=" + std::to_string(begin));
     };
@@ -758,16 +762,11 @@ C2cWeightPageFence C2cWeightPager::schedule_common(
             || index > std::numeric_limits<std::uint32_t>::max())
             throw std::logic_error("common paging references an invalid weight-page use instance");
         const auto& use = binary.weight_page_uses[index];
-        const auto name = "c2c.window.binding:" + std::to_string(use.binding_index)
-            + ".page:" + std::to_string(use.page_index);
-        auto window = binary.timelines.end();
-        for (auto candidate = binary.timelines.begin(); candidate != binary.timelines.end(); ++candidate)
-            if (candidate->name == name && candidate->end_cycle <= use.ready_cycle
-                && (window == binary.timelines.end() || candidate->end_cycle > window->end_cycle))
-                window = candidate;
-        if (window == binary.timelines.end() || window->start_cycle >= window->end_cycle
+        const auto* window = common_page_window(binary, use);
+        if (!window || window->start_cycle >= window->end_cycle
             || window->end_cycle > std::numeric_limits<std::uint32_t>::max())
-            throw std::logic_error("unsafe common stop: missing or invalid exclusive compiler ingress candidate: " + name);
+            throw std::logic_error("unsafe common stop: missing or invalid exclusive compiler ingress candidate: "
+                "c2c.window.binding:" + std::to_string(use.binding_index) + ".page:" + std::to_string(use.page_index));
         ingressBegin = std::max(ingressBegin, static_cast<std::size_t>(window->start_cycle));
         stop = std::min(stop, static_cast<std::size_t>(window->end_cycle));
     }

@@ -1,5 +1,6 @@
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/common_overlap.hpp"
 
 #include "ftlpu/icu/instruction.hpp"
 
@@ -113,6 +114,100 @@ BinaryProgram common_paging_program()
     return program;
 }
 
+void test_native_overlap_prefix()
+{
+    auto program = common_paging_program();
+    MxmProgramImage image;
+    image.rows = 2;
+    image.program.runs.push_back({MxmStream::Compute, 513, 1, 400, 0, 0, true, false});
+    program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, 0,
+        encode_mxm_program_image(image)});
+    require(first_native_issue(program) == 512, "NMX2 first edge is one based");
+    require(!native_prefix_covers_pages(program), "late repeated page enabled program-wide overlap");
+    program.weight_page_uses.pop_back();
+    require(native_prefix_covers_pages(program), "safe native prefix not selected");
+    const CommonOverlapCalendar calendar(program);
+    const std::array<std::size_t, 1> queues{timing_mem_queue()};
+    const auto lease = calendar.select(512, 0, queues);
+    require(lease.launch > 0 && lease.launch < 512, "native prefix lost MEM port reservation");
+    calendar.validate(lease.launch, 512, queues, lease.streams);
+    const auto rejects = [](auto action) {
+        try { action(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    require(rejects([&]{ calendar.validate(0, 512, queues, lease.streams); }),
+        "native prefix accepted MEM contention");
+    require(rejects([&]{ (void)calendar.select(513, 0, queues); }),
+        "overlap planner crossed first NMX2 admission");
+    require(rejects([&]{ calendar.validate(513, 513, queues, lease.streams); }),
+        "loader accepted forged native stop even with launch equal to stop");
+
+    // A terminal fence after the final MXM run may borrow only routes
+    // that are disjoint from the full native phase (result W16..W19).
+    auto producer = program;
+    producer.queues.clear();
+    producer.address_relocations.clear();
+    const CommonOverlapCalendar terminal(producer);
+    const auto end = static_cast<std::uint32_t>(producer.max_cycle - 1);
+    const auto spare = terminal.select(end, 0, queues);
+    require(spare.launch == 0, "terminal MXM lease lost unused SR routes");
+    terminal.validate(0, end, queues, spare.streams);
+    const std::array<std::uint16_t,1> result{16};
+    require(rejects([&]{ terminal.validate(0, end, queues, result); }),
+        "terminal transport overwrote an MXM result");
+    require(rejects([&]{ terminal.validate(0, end - 1, queues, spare.streams); }),
+        "early stop was mistaken for a terminal fence");
+
+    auto multi = common_paging_program();
+    auto later = image;
+    later.program.runs.push_back({MxmStream::Compute, 1601, 1, 1, 0});
+    multi.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, 0,
+        encode_mxm_program_image(later)});
+    require(!native_prefix_covers_pages(multi) && native_page_overlap_supported(multi),
+        "drained multi-page NMX2 program did not qualify");
+    const CommonOverlapCalendar interior(multi);
+    const auto refill = interior.select(1536, 1024, queues);
+    require(refill.launch >= 1024 && refill.launch < 1536,
+        "internal page ignored previous use or serialized the whole transfer");
+    interior.validate(refill.launch, 1536, queues, refill.streams);
+    require(rejects([&]{ interior.validate(refill.launch, 1536, queues, result); }),
+        "internal page borrowed an active result stream");
+    require(rejects([&]{ (void)interior.select(1535, 1024, queues); }),
+        "accepted an undeclared stop between MXM panels");
+    auto crossed = multi;
+    crossed.timelines.back().start_cycle = 520;
+    crossed.timelines.back().end_cycle = 800;
+    require(!native_page_overlap_supported(crossed),
+        "a gap inside a repeated NMX2 descriptor was treated as drained");
+    require(rejects([&]{ (void)CommonOverlapCalendar(crossed).select(800, 0, queues); }),
+        "loader trusted a forged stop in an NMX2 repeat gap");
+    auto shortGuard = multi;
+    shortGuard.timelines.back().start_cycle = 1535;
+    require(!native_page_overlap_supported(shortGuard), "short ingress guard accepted");
+
+    VxmCommand command;
+    command.resident.config.active[0] = command.resident.config.active[1] = true;
+    command.resident.config.words[0] = (1u << 3) | (1u << 5);
+    command.resident.config.words[1] = 1u | (3u << 3);
+    command.immediate[0] = 0x3c00;
+    command.resident.count = 2;
+    command.resident.interval = 4;
+    program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+        encode_vxm_program_image(VxmProgram{{{320, command, true}}}, 3)});
+    require(first_native_issue(program) == 320 && !native_prefix_covers_pages(program),
+        "earlier zero-based NVX1 admission did not constrain the mixed program");
+    require(!native_page_overlap_supported(program), "mixed program borrowed an unproved NVX1 tail");
+    std::uint64_t vxmLast = 0;
+    visit_native_issue_windows(program, [&](const char* name, auto, auto, auto last) {
+        if (std::string(name) == "NVX1") vxmLast = last;
+    });
+    require(vxmLast == 340, "NVX1 per-token repeat interval lost");
+    const CommonOverlapCalendar mixed(program);
+    mixed.validate(lease.launch, 320, queues, lease.streams);
+    require(rejects([&]{ mixed.validate(lease.launch, 512, queues, lease.streams); }),
+        "an encoded repeat interval does not prove resident drain");
+}
+
 void test_common_paging_linker()
 {
     auto system = std::make_unique<C2cDmaSystem>();
@@ -170,6 +265,25 @@ void test_common_paging_linker()
             && std::ranges::all_of(relinked.weight_page_uses, [](const auto& use) {
                 return use.transport_launch_event_id == 0;
             }), "common relink retained stale barriers or transport instances");
+    // Exercise the actual common linker on both target geometries. The
+    // weight page is eligible before admission, even at the exact boundary.
+    auto prefix = common_paging_program();
+    prefix.weight_page_uses.resize(1);
+    MxmProgramImage prefixImage;
+    prefixImage.program.runs.push_back({MxmStream::Compute, 513, 1, 1, 0});
+    prefix.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, 0,
+        encode_mxm_program_image(prefixImage)});
+    prefix.transport_overlap_protocol = native_prefix_covers_pages(prefix);
+    C2cWeightPager early(*system);
+    early.begin_schedule(prefix);
+    static_cast<void>(early.schedule(prefix, timing_page(), 100, 200, 512,
+        0x11000, 0x31000, 100, first));
+    early.finalize_schedule(prefix);
+    require(prefix.transport_overlap_protocol && prefix.barriers.size() == 1
+            && prefix.barriers.front().stop_cycle == 512
+            && prefix.weight_page_uses.front().transport_launch_cycle == 100,
+        "native prefix link lost the early transfer or moved the consumer fence");
+
     auto missing = common_paging_program();
     missing.timelines.clear();
     rejected(std::move(missing), 100, "common paging accepted an unproved ingress candidate");
@@ -181,6 +295,14 @@ void test_common_paging_linker()
     instruction.extension_words.clear();
     active.queues.front().commands.front() = encode_macro_schedule_command(instruction, schedule);
     rejected(std::move(active), 100, "common paging accepted an in-flight producer in the drain window");
+    // The second token issues at 500 even though the run starts well
+    // before the guard. The native image has no legacy MXM queue PCs.
+    auto native = common_paging_program();
+    MxmProgramImage image;
+    image.rows = 2;
+    image.program.runs.push_back({MxmStream::Compute, 100, 1, 400, 0, 0, true, false});
+    native.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, 0, encode_mxm_program_image(image)});
+    rejected(std::move(native), 100, "common paging missed a native per-token issue before the stop");
     auto liveStorage = common_paging_program();
     liveStorage.address_relocations.front().binding_access = BindingAccess::Internal;
     rejected(std::move(liveStorage), 100,
@@ -191,6 +313,7 @@ void test_common_paging_linker()
 
 } // namespace
 int main() try {
+    test_native_overlap_prefix();
     test_common_paging_linker();
     std::cout<<"c2c_weight_ping_pong_test passed: all-of, repeated pages, relink, SRAM protection, Macro preservation\n";
     return 0;

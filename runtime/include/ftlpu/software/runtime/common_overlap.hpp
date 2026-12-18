@@ -2,6 +2,7 @@
 
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/core/instruction_codec.hpp"
+#include "ftlpu/software/runtime/native_issue_window.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -34,15 +35,49 @@ public:
           stream_issues_(streams_), stream_spans_(streams_)
     {
         const auto& h = program.hardware;
-        guard_ = static_cast<std::uint64_t>(h.system_register_columns)
-            + h.mem_boundary_register_columns + h.mxm_pipeline_rows + h.tile_rows
-            + std::max({h.mem_to_sxm_latency, h.mem_to_mxm_latency,
-                h.mxm0_accumulator_latency, h.mxm1_accumulator_latency,
-                h.accumulator_to_vxm_latency, h.accumulator_read_to_vxm_latency,
-                h.swiglu_write_latency, h.qk_iw_to_compute_latency,
-                h.vxm_weight_to_iw_latency});
+        guard_ = drain_guard(h);
         if (!streams_ || streams_ != hw::kWestStreams || !lanes_ || lanes_ > streams_)
             throw std::invalid_argument("unsupported overlap SR geometry");
+        // An MXM-only producer can also attach a final page fence after
+        // every native run and its drain guard. NVX1 backpressure prevents
+        // inferring a final tick from repeat intervals alone.
+        native_begin_ = first_native_issue(program);
+        if (!program.native_compute_images.empty() && program.max_cycle &&
+            std::ranges::all_of(program.native_compute_images, [](const auto& image) {
+                return image.kind == NativeComputeImage::Kind::Mxm;
+            })) {
+            std::uint64_t last = 0;
+            visit_native_issue_windows(program, [&](const char*, auto, auto, auto end) {
+                last = std::max(last, end);
+            });
+            if (program.max_cycle - 1 > last + guard_) terminal_stop_ = program.max_cycle - 1;
+            if (auto stops = drained_mxm_page_stops(program)) mxm_stops_ = std::move(*stops);
+            if (terminal_stop_ || !mxm_stops_.empty()) {
+                // Reserve each port for the entire native phase, including
+                // repeat gaps. Transport uses westbound byte streams. Weight
+                // port IDs are local, so reserve them in either orientation.
+                const auto reserve = [&](std::size_t base, std::size_t width) {
+                    if (base >= streams_ || width > streams_ - base)
+                        throw std::invalid_argument("invalid native MXM stream range");
+                    for (std::size_t i = 0; i < width; ++i)
+                        stream_issues_[base+i].add(native_begin_, last);
+                };
+                for (const auto& image : program.native_compute_images) {
+                    const auto mxm = decode_mxm_program_image(image.words);
+                    const auto& p = mxm.program;
+                    reserve(p.weight_q_stream, 1);
+                    reserve(rtl::Config::raw_weight_lo, 1);
+                    reserve(rtl::Config::raw_weight_hi, 1);
+                    for (auto stream : p.parameter_streams) reserve(stream, 1);
+                    if (p.result_stream >= streams_)
+                        reserve(p.result_stream - streams_, 4);
+                    for (const auto& run : p.runs) if (run.stream == MxmStream::Compute) {
+                        const auto stream = rtl::ComputeInstruction::decode(run.word).activation_stream;
+                        if (stream >= streams_) reserve(stream - streams_, 2);
+                    }
+                }
+            }
+        }
         auto computation = program;
         std::set<std::pair<QueueKind,std::size_t>> queue_ids;
         std::erase_if(computation.queues, [&](const auto& q) {
@@ -124,9 +159,14 @@ public:
         for (auto& [q,v]:mem_issues_) v.normalize();
     }
 
+    static std::uint64_t drain_guard(const ExecutableHardwareConfig& h) {
+        return common_compute_drain_guard(h);
+    }
+
     Selection select(std::uint32_t stop,std::uint64_t earliest,
                      std::span<const std::size_t> queues) const
     {
+        check_native_stop(stop);
         for (const auto q:queues) if (const auto it=mem_issues_.find(q);it!=mem_issues_.end())
             earliest=std::max(earliest,release(it->second,stop,tile_rows_));
         std::vector<std::uint64_t> available(streams_);
@@ -145,6 +185,7 @@ public:
                   std::span<const std::size_t> queues,
                   std::span<const std::uint16_t> streams) const
     {
+        check_native_stop(stop);
         if (std::max(release(all_issues_,stop,guard_),crossing_release(all_spans_,stop,guard_))>stop)
             throw std::invalid_argument("unsafe overlap stop: computation has no full drain window");
         if (launch>stop || streams.empty() || streams.size()>lanes_)
@@ -158,6 +199,12 @@ public:
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
     }
 private:
+    std::set<std::uint64_t> mxm_stops_;
+    std::uint64_t native_begin_{}, terminal_stop_{};
+    void check_native_stop(std::uint32_t stop) const {
+        if (stop > native_begin_ && stop != terminal_stop_ && !mxm_stops_.contains(stop))
+            throw std::invalid_argument("overlap stop crosses native compute admission");
+    }
     using Span=std::pair<std::uint64_t,std::uint64_t>;
     static std::uint64_t crossing_release(const std::vector<Span>& spans,
                                          std::uint32_t stop,std::uint64_t guard) {
