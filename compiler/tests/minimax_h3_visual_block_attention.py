@@ -43,7 +43,7 @@ def visual_linear(graph, label, value, store, tile):
     return graph.linear("visual." + label, value, (*quantize(weight, tile), bias))
 
 
-def build_qkv(graph, hidden, store, cfg, source_cfg, grid, tile, start=0):
+def build_qkv(graph, hidden, store, cfg, source_cfg, grid, tile, start=0, *, q_only=False):
     total, h, d, freq, theta, eps, suffix = geometry(cfg, source_cfg, grid)
     s = hidden["shape"][0]
     width = h * d
@@ -56,7 +56,7 @@ def build_qkv(graph, hidden, store, cfg, source_cfg, grid, tile, start=0):
     pos = graph.constant("visual.rope.positions", rotary_coordinates(grid, suffix, torch.bfloat16)[start:start+s], "f32")
     ones = graph.constant("visual.head_norm.weight", np.ones(d, dtype="<f4"), "f32")
     qkv = []
-    for tag in ("q", "k", "v"):
+    for tag in (("q",) if q_only else ("q", "k", "v")):
         name = "visual." + tag
         projected = visual_linear(graph, "attn.to_" + tag, x, store, tile)
         if tag != "v":
@@ -105,10 +105,11 @@ def attention_output_reference(hidden, ctx, store, plan, tile, hardware):
     return narrow(hidden + narrow(out * scale))
 
 
-def reference_attention(hidden, store, cfg, source_cfg, grid, plan, tile=320, hardware=True, *, qkv_only=False, start=0):
+def reference_attention(hidden, store, cfg, source_cfg, grid, plan, tile=320, hardware=True, *,
+                        qkv_only=False, start=0, q_only=False):
     total, h, d, freq, theta, eps, suffix = geometry(cfg, source_cfg, grid)
     s = hidden.shape[0]
-    if start < 0 or start+s > total or (not qkv_only and s != total):
+    if start < 0 or start+s > total or (not (q_only or qkv_only) and s != total):
         raise ValueError("invalid visual attention reference token range")
     width = h*d
     def narrow(x):
@@ -121,13 +122,13 @@ def reference_attention(hidden, store, cfg, source_cfg, grid, plan, tile=320, ha
     x = narrow(rms(hidden, store.read(PREFIX + "norm1.weight")))
     pos = rotary_coordinates(grid, suffix, torch.bfloat16 if hardware else torch.float32)[start:start+s]
     qkv = []
-    for tag in ("q","k","v"):
+    for tag in (("q",) if q_only else ("q", "k", "v")):
         y = linear_reference("attn.to_" + tag, x, store, plan, tile, hardware).reshape(s,h,d)
         if tag != "v":
             norm = rms(y.reshape(-1,d), np.ones(d, dtype="<f4")).reshape(s,h,d)
             y = torch.from_numpy(rotate(norm.numpy(), pos, freq, theta, hardware))
         qkv.append(y.numpy())
-    if qkv_only:
+    if q_only or qkv_only:
         return tuple(qkv)
     ctx = torch.from_numpy(context(*qkv, tile, hardware)).reshape(s,width)
     return attention_output_reference(hidden, ctx, store, plan, tile, hardware)
