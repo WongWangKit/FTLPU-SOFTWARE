@@ -188,7 +188,7 @@ flowchart LR
 
 ## 真实 SmolLM2 单层 Golden
 
-`import_hf_decoder_layer.py` 不依赖 PyTorch，直接读取标准 Llama-compatible `config.json` 和 safetensors checkpoint。它可以抽取任意 decoder layer，将 Hugging Face Linear 权重转置为 StableHLO 使用的布局，执行对称 per-tensor INT8 量化，并生成 NumPy 参考结果。
+`import_hf_decoder_layer.py` 不依赖 PyTorch，直接读取标准 Llama-compatible `config.json` 和 safetensors checkpoint。它可以抽取任意 decoder layer，将 Hugging Face Linear 权重转置为 Kernel RHS 布局，执行对称 per-tensor INT8 量化，并生成 NumPy 参考结果。
 
 SmolLM2-135M 第 0 层、`seq_len=128` 测试包包含：
 

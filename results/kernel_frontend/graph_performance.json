@@ -1,0 +1,322 @@
+{
+  "aten/matmul": {
+    "previous": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1228,
+        "cycles": 1228,
+        "mxm": 0.0016286644951140066,
+        "vxm": 0.0,
+        "mac": 1.6286644951140064e-05
+      },
+      "net": {
+        "cycles": 659,
+        "invocation_cycles": 659,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 569,
+        "mxm_slot_cycles": 8,
+        "mxm": 0.0030349013657056147,
+        "vxm_slot_cycles": 0,
+        "vxm": 0.0,
+        "mac": 3.0349013657056145e-05
+      },
+      "diagnostic": 170,
+      "logical_macs": 8192,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "a8d0fac4de8938e4d8cae44ebab8292db54c6146c2a723f8aa32107df7ed0404",
+        "actual.0.bin": "479e38f2cc0bd47152bb1d275dc70e7a8189814a5296c326368dafd4b9a4c7d1",
+        "test.ftlpu": "ed45f741f4999014cb151dacac4eafbf4c9e05a42fcd4095ff5d483d242672d0",
+        "actual.runtime.ftlpu": "ed45f741f4999014cb151dacac4eafbf4c9e05a42fcd4095ff5d483d242672d0",
+        "runtime_icu_programs/index.csv": "0f03ade9df04ce957e5f9aebad0c950af46d8af408eddefeae886ed6815163b8"
+      }
+    },
+    "current": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1228,
+        "cycles": 1228,
+        "mxm": 0.0016286644951140066,
+        "vxm": 0.0,
+        "mac": 1.6286644951140064e-05
+      },
+      "net": {
+        "cycles": 659,
+        "invocation_cycles": 659,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 569,
+        "mxm_slot_cycles": 8,
+        "mxm": 0.0030349013657056147,
+        "vxm_slot_cycles": 0,
+        "vxm": 0.0,
+        "mac": 3.0349013657056145e-05
+      },
+      "diagnostic": 170,
+      "logical_macs": 8192,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "a8d0fac4de8938e4d8cae44ebab8292db54c6146c2a723f8aa32107df7ed0404",
+        "actual.0.bin": "479e38f2cc0bd47152bb1d275dc70e7a8189814a5296c326368dafd4b9a4c7d1",
+        "test.ftlpu": "ed45f741f4999014cb151dacac4eafbf4c9e05a42fcd4095ff5d483d242672d0",
+        "actual.runtime.ftlpu": "ed45f741f4999014cb151dacac4eafbf4c9e05a42fcd4095ff5d483d242672d0",
+        "runtime_icu_programs/index.csv": "0f03ade9df04ce957e5f9aebad0c950af46d8af408eddefeae886ed6815163b8"
+      }
+    }
+  },
+  "aten/linear": {
+    "previous": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1870,
+        "cycles": 1870,
+        "mxm": 0.0042780748663101605,
+        "vxm": 0.0021390374331550803,
+        "mac": 8.556149732620321e-05
+      },
+      "net": {
+        "cycles": 1184,
+        "invocation_cycles": 1184,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 686,
+        "mxm_slot_cycles": 32,
+        "mxm": 0.006756756756756757,
+        "vxm_slot_cycles": 64,
+        "vxm": 0.0033783783783783786,
+        "mac": 0.00013513513513513514
+      },
+      "diagnostic": 372,
+      "logical_macs": 65536,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "6d84a48ee6408328f80102eb2c9695acdbf44429353df31b49d4b424ab67ea07",
+        "actual.0.bin": "23be5a1728955a53e8970d4c5960d428acdbf53b8f10f392ce465a63baac56b9",
+        "test.ftlpu": "8e1c31c47da7e4ba8d023f9adac3af820ea10112bb04e8154714f27194168d19",
+        "actual.runtime.ftlpu": "8e1c31c47da7e4ba8d023f9adac3af820ea10112bb04e8154714f27194168d19",
+        "runtime_icu_programs/index.csv": "2445c0f41e5a930304d97a02dc6d5f0d64ee1197de5de7adffbb4bec153de539"
+      }
+    },
+    "current": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1870,
+        "cycles": 1870,
+        "mxm": 0.0042780748663101605,
+        "vxm": 0.0021390374331550803,
+        "mac": 8.556149732620321e-05
+      },
+      "net": {
+        "cycles": 1184,
+        "invocation_cycles": 1184,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 686,
+        "mxm_slot_cycles": 32,
+        "mxm": 0.006756756756756757,
+        "vxm_slot_cycles": 64,
+        "vxm": 0.0033783783783783786,
+        "mac": 0.00013513513513513514
+      },
+      "diagnostic": 372,
+      "logical_macs": 65536,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "6d84a48ee6408328f80102eb2c9695acdbf44429353df31b49d4b424ab67ea07",
+        "actual.0.bin": "23be5a1728955a53e8970d4c5960d428acdbf53b8f10f392ce465a63baac56b9",
+        "test.ftlpu": "8e1c31c47da7e4ba8d023f9adac3af820ea10112bb04e8154714f27194168d19",
+        "actual.runtime.ftlpu": "8e1c31c47da7e4ba8d023f9adac3af820ea10112bb04e8154714f27194168d19",
+        "runtime_icu_programs/index.csv": "2445c0f41e5a930304d97a02dc6d5f0d64ee1197de5de7adffbb4bec153de539"
+      }
+    }
+  },
+  "video": {
+    "previous": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 35770,
+        "cycles": 35770,
+        "mxm": 0.0031800391389432484,
+        "vxm": 0.00916620072686609,
+        "mac": 2.5711140620631816e-05
+      },
+      "net": {
+        "cycles": 31434,
+        "invocation_cycles": 31434,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 4336,
+        "mxm_slot_cycles": 455,
+        "mxm": 0.003618693134822167,
+        "vxm_slot_cycles": 5246,
+        "vxm": 0.010430584717185214,
+        "mac": 2.925773048291659e-05
+      },
+      "diagnostic": 176,
+      "logical_macs": 376704,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "523a9c3dfb5d6e922309ee463f545f1ebc782dd9301b340447d7d3ae58ec0630",
+        "actual.0.bin": "c85d1fcb25760aacd4e1d9758135ece17778cce4b7a008083a415f8e686cc136",
+        "test.ftlpu": "491e742d71bfcf5cad4d79ef843856afd06ab244eac1817cd0058a98a634018c",
+        "actual.runtime.ftlpu": "491e742d71bfcf5cad4d79ef843856afd06ab244eac1817cd0058a98a634018c",
+        "runtime_icu_programs/index.csv": "2eed8f4364754f01c1c26d1f3465223222645a53a39047faa9e1bcfcadf36b27"
+      }
+    },
+    "current": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 33343,
+        "cycles": 33343,
+        "mxm": 0.0034115106619080466,
+        "vxm": 0.009833398314488798,
+        "mac": 2.758262603844885e-05
+      },
+      "net": {
+        "cycles": 29007,
+        "invocation_cycles": 29007,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 4336,
+        "mxm_slot_cycles": 455,
+        "mxm": 0.0039214672320474365,
+        "vxm_slot_cycles": 5246,
+        "vxm": 0.011303306098527942,
+        "mac": 3.1705708966801115e-05
+      },
+      "diagnostic": 176,
+      "logical_macs": 376704,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "7283d0eabf860310677ed503c072357268a30f166b6a59506b37a56daa7d6d27",
+        "actual.0.bin": "c85d1fcb25760aacd4e1d9758135ece17778cce4b7a008083a415f8e686cc136",
+        "test.ftlpu": "63d81ef5aa4fcfae7c435deacd7576873ed5f34df3cbd3e6b112931d04d4c3d9",
+        "actual.runtime.ftlpu": "63d81ef5aa4fcfae7c435deacd7576873ed5f34df3cbd3e6b112931d04d4c3d9",
+        "runtime_icu_programs/index.csv": "dc6e50157cbfbae54c4c2ecc2a5371db26f8ed58da628ef3f81d8002623b56cb"
+      }
+    }
+  },
+  "aten/qwen35_slice": {
+    "previous": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1416,
+        "cycles": 1416,
+        "mxm": 0.005649717514124294,
+        "vxm": 0.0,
+        "mac": 0.00011299435028248587
+      },
+      "net": {
+        "cycles": 715,
+        "invocation_cycles": 715,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 701,
+        "mxm_slot_cycles": 32,
+        "mxm": 0.011188811188811189,
+        "vxm_slot_cycles": 0,
+        "vxm": 0.0,
+        "mac": 0.00022377622377622378
+      },
+      "diagnostic": 436,
+      "logical_macs": 65536,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "dd93293b98a421150b9434b2ba05401964c629328031abfdc73c0c29753a2142",
+        "actual.0.bin": "445e672e223f57f16f2c8798d42466b4a71c4ac1c9420d625deb48a6080d1876",
+        "test.ftlpu": "0a927f4f354d5b133ca5ff1a36b0fff2efa44fae447162c1850bdb3264150878",
+        "actual.runtime.ftlpu": "0a927f4f354d5b133ca5ff1a36b0fff2efa44fae447162c1850bdb3264150878",
+        "runtime_icu_programs/index.csv": "3f25c6b3c72c66b2ae939367defcd6978741b392f22dfd65f67a46151ac9d379"
+      }
+    },
+    "current": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 1416,
+        "cycles": 1416,
+        "mxm": 0.005649717514124294,
+        "vxm": 0.0,
+        "mac": 0.00011299435028248587
+      },
+      "net": {
+        "cycles": 715,
+        "invocation_cycles": 715,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 701,
+        "mxm_slot_cycles": 32,
+        "mxm": 0.011188811188811189,
+        "vxm_slot_cycles": 0,
+        "vxm": 0.0,
+        "mac": 0.00022377622377622378
+      },
+      "diagnostic": 436,
+      "logical_macs": 65536,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "dd93293b98a421150b9434b2ba05401964c629328031abfdc73c0c29753a2142",
+        "actual.0.bin": "445e672e223f57f16f2c8798d42466b4a71c4ac1c9420d625deb48a6080d1876",
+        "test.ftlpu": "0a927f4f354d5b133ca5ff1a36b0fff2efa44fae447162c1850bdb3264150878",
+        "actual.runtime.ftlpu": "0a927f4f354d5b133ca5ff1a36b0fff2efa44fae447162c1850bdb3264150878",
+        "runtime_icu_programs/index.csv": "3f25c6b3c72c66b2ae939367defcd6978741b392f22dfd65f67a46151ac9d379"
+      }
+    }
+  },
+  "aten/fx_sdpa": {
+    "previous": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 35770,
+        "cycles": 35770,
+        "mxm": 0.0031800391389432484,
+        "vxm": 0.00916620072686609,
+        "mac": 2.5711140620631816e-05
+      },
+      "net": {
+        "cycles": 31434,
+        "invocation_cycles": 31434,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 4336,
+        "mxm_slot_cycles": 455,
+        "mxm": 0.003618693134822167,
+        "vxm_slot_cycles": 5246,
+        "vxm": 0.010430584717185214,
+        "mac": 2.925773048291659e-05
+      },
+      "diagnostic": 176,
+      "logical_macs": 376704,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "523a9c3dfb5d6e922309ee463f545f1ebc782dd9301b340447d7d3ae58ec0630",
+        "actual.0.bin": "c85d1fcb25760aacd4e1d9758135ece17778cce4b7a008083a415f8e686cc136",
+        "test.ftlpu": "36d73beeba1770efcb569adff4594ca89f1691f5b3a885ba64f8d54f7eacada5",
+        "actual.runtime.ftlpu": "36d73beeba1770efcb569adff4594ca89f1691f5b3a885ba64f8d54f7eacada5",
+        "runtime_icu_programs/index.csv": "2eed8f4364754f01c1c26d1f3465223222645a53a39047faa9e1bcfcadf36b27"
+      }
+    },
+    "current": {
+      "total": {
+        "start_cycle": 0,
+        "end_cycle_exclusive": 33343,
+        "cycles": 33343,
+        "mxm": 0.0034115106619080466,
+        "vxm": 0.009833398314488798,
+        "mac": 2.758262603844885e-05
+      },
+      "net": {
+        "cycles": 29007,
+        "invocation_cycles": 29007,
+        "idle_page_wait_cycles": 0,
+        "outside_invocation_cycles": 4336,
+        "mxm_slot_cycles": 455,
+        "mxm": 0.0039214672320474365,
+        "vxm_slot_cycles": 5246,
+        "vxm": 0.011303306098527942,
+        "mac": 3.1705708966801115e-05
+      },
+      "diagnostic": 176,
+      "logical_macs": 376704,
+      "host_operations": 0,
+      "hashes": {
+        "runtime.pipeline.csv": "7283d0eabf860310677ed503c072357268a30f166b6a59506b37a56daa7d6d27",
+        "actual.0.bin": "c85d1fcb25760aacd4e1d9758135ece17778cce4b7a008083a415f8e686cc136",
+        "test.ftlpu": "ffb41f90107ee3cd12918a37e0e17ff1764efd528da1aad96e756f1eac5ca471",
+        "actual.runtime.ftlpu": "ffb41f90107ee3cd12918a37e0e17ff1764efd528da1aad96e756f1eac5ca471",
+        "runtime_icu_programs/index.csv": "dc6e50157cbfbae54c4c2ecc2a5371db26f8ed58da628ef3f81d8002623b56cb"
+      }
+    }
+  }
+}

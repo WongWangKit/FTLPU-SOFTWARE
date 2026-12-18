@@ -65,24 +65,18 @@ current hand-written LPU IR syntax used by the runtime test.
 The compiler direction is:
 
 ```text
-ONNX / PyTorch / TensorFlow
-  -> StableHLO as the frontend common IR
-  -> FTLPU kernel IR
-  -> FTLPU tensor IR
-  -> FTLPU stream IR
-  -> FTLPU schedule IR
-  -> .ftlpu binary
+torch.export (FX/ATen) / graph.json / Kernel MLIR
+  -> ftlpu.kernel -> Plan -> Tensor -> Stream -> Schedule -> Command
+  -> .ftlpu
 ```
 
-StableHLO is the primary frontend/common model IR boundary. IREE is kept as a
-reference compiler framework and comparison tool for Flow, Stream, pass
-pipelines, and backend plugin structure.
+The C++ compiler accepts Kernel MLIR. Use `ftlpu-graph-compile --emit-kernel` to import logical graphs. See [frontend usage and supported operators](compiler/FRONTENDS.zh-CN.md).
 
 See [compiler/docs/compiler_architecture.md](compiler/docs/compiler_architecture.md),
 [runtime/docs/model_package.md](runtime/docs/model_package.md),
 [compiler/docs/qwen_kv_cache.md](compiler/docs/qwen_kv_cache.md),
 [compiler/docs/iree_frontend_integration.md](compiler/docs/iree_frontend_integration.md), and
-[compiler/examples/iree_frontend/simple_stablehlo.mlir](compiler/examples/iree_frontend/simple_stablehlo.mlir).
+[compiler/examples/iree_frontend/simple_kernel.mlir](compiler/examples/iree_frontend/simple_kernel.mlir).
 
 The repository also tracks IREE as a git submodule under
 [third_party/iree](third_party/iree). We use it as an inspectable upstream
@@ -91,10 +85,8 @@ reference while developing the FTLPU/LPU backend.
 Example:
 
 ```powershell
-python compiler/tools/ftlpu-iree-import.py `
-  --input compiler/examples/iree_frontend/simple_stablehlo.mlir `
-  --output build/simple_stablehlo.common.mlir `
-  --input-format stablehlo
+build/compiler/ftlpu_opt --input compiler/examples/iree_frontend/simple_kernel.mlir `
+  --pipeline ftlpu-kernel-to-plan --output build/matmul.plan.mlir
 ```
 
 Current ONNX comparison tests go through IREE's ONNX importer first:

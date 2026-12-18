@@ -22,7 +22,7 @@ def compile_executables(
     *,
     opt: Path,
     compiler: Path,
-    stablehlo: Path,
+    kernel: Path,
     target_configs: list[Path],
     output_dir: Path,
     ffn_schedule: str,
@@ -64,9 +64,9 @@ def compile_executables(
             f"lower executable variant {index} to Stream IR",
             [
                 str(opt),
-                "--input", str(stablehlo),
+                "--input", str(kernel),
                 "--output", str(stream_ir),
-                "--pipeline", "ftlpu-stablehlo-to-stream",
+                "--pipeline", "ftlpu-kernel-to-stream",
             ] + common,
         )
         run_phase(
@@ -110,8 +110,8 @@ def main() -> None:
         help="ftlpu-compile used to serialize compressed schedules",
     )
     parser.add_argument(
-        "--stablehlo", type=Path,
-        help="parameterized decoder-layer StableHLO input",
+        "--kernel", type=Path,
+        help="parameterized decoder-layer Kernel input",
     )
     parser.add_argument(
         "--target-config", type=Path, action="append",
@@ -219,7 +219,7 @@ def main() -> None:
             "--pack-model-weights is required by --c2c-weight-paging"
         )
     compile_options = (
-        args.opt, args.compile, args.stablehlo, args.target_config
+        args.opt, args.compile, args.kernel, args.target_config
     )
     compile_requested = any(value for value in compile_options)
     if compile_requested:
@@ -227,9 +227,9 @@ def main() -> None:
             raise ValueError(
                 "--executable cannot be combined with compiler options"
             )
-        if not all((args.opt, args.compile, args.stablehlo)):
+        if not all((args.opt, args.compile, args.kernel)):
             raise ValueError(
-                "--opt, --compile, and --stablehlo are required when "
+                "--opt, --compile, and --kernel are required when "
                 "compiling executables"
             )
         if not args.target_config or len(args.target_config) not in (
@@ -247,7 +247,7 @@ def main() -> None:
         executables = compile_executables(
             opt=args.opt,
             compiler=args.compile,
-            stablehlo=args.stablehlo,
+            kernel=args.kernel,
             target_configs=target_configs,
             output_dir=args.output_dir,
             ffn_schedule=args.ffn_schedule,

@@ -70,7 +70,7 @@ def main():
         folder.mkdir(exist_ok=True)
         options = ["--target-config", args.target_config.resolve(), "--mxm-execution", "vector"]
         if linear:
-            options += ["--input", native_dir / "projection.stablehlo.mlir", "--verify-icu-issues"]
+            options += ["--input", native_dir / "projection.kernel.mlir", "--verify-icu-issues"]
         else:
             kernel = folder / "ffn.kernel.mlir"
             command([graph_compile, "--input", native_dir / "logical/decoder_layer.graph.json",

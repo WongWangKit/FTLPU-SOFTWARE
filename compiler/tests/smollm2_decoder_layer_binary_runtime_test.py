@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compiles and runs a complete standard-StableHLO decoder layer."""
+"""Compiles and runs a complete standard-Kernel decoder layer."""
 
 import argparse
 import os
@@ -48,9 +48,9 @@ def main() -> None:
     binary = args.output_dir / "decoder_layer.ftlpu"
     trace = args.output_dir / "decoder_layer.runtime.csv"
     pipeline = args.output_dir / "decoder_layer.pipeline.svg"
-    run_phase("stablehlo-to-schedule", [
+    run_phase("kernel-to-schedule", [
         str(args.opt), "--input", str(args.input), "--output",
-        str(schedule_ir), "--pipeline", "ftlpu-stablehlo-to-schedule",
+        str(schedule_ir), "--pipeline", "ftlpu-kernel-to-schedule",
         "--ffn-schedule", "tail",
         "--mxm-execution", args.mxm_execution,
         "--target-config", str(args.target_config),

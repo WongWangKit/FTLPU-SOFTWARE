@@ -12,7 +12,7 @@ import sys
 
 import numpy as np
 
-from triton_qwen_projection_experiment import bf16, bf16_bits, run, stablehlo, summarize_trace, trace_intervals
+from triton_qwen_projection_experiment import bf16, bf16_bits, run, kernel, summarize_trace, trace_intervals
 from import_triton_w8a16 import import_projection, write_manifest
 from make_triton_tuning_table import target_config_digest
 from triton_w8a16_kernel import export_ttir
@@ -205,8 +205,8 @@ def main():
     weight.tofile(root / "weight.i8")
     inputs = root / "inputs.txt"
     inputs.write_text(f"{root / 'input.bf16'}\n{root / 'weight.i8'}\n", encoding="utf-8")
-    source = root / "projection.stablehlo.mlir"
-    ir = stablehlo(scale, m, n, k)
+    source = root / "projection.kernel.mlir"
+    ir = kernel(scale, m, n, k)
     if args.sram_pressure:
         fields = ", ".join(f"{key} = {value} : i64" for key, value in PRESSURE.items())
         ir = ir.replace("module {", "module attributes {ftlpu.linear_weight_bank_reservation = "
@@ -242,7 +242,7 @@ def main():
         binary = folder / "projection.ftlpu"
         schedule = folder / "projection.schedule.mlir"
         trace = folder / "execution.csv"
-        run([opt, *options, "--pipeline", "ftlpu-stablehlo-to-schedule", "--output", schedule],
+        run([opt, *options, "--pipeline", "ftlpu-kernel-to-schedule", "--output", schedule],
             folder / "schedule.log")
         run([compiler, *options, "--verify-icu-issues", "--output", binary], folder / "compile.log")
         runtime = run([runner, binary, inputs, folder / "result", trace], folder / "runtime.log")

@@ -17,7 +17,7 @@ def bf16(x):
     return ((bits + 32767 + ((bits >> 16) & 1)) & np.uint32(0xffff0000)).view("<f4")
 
 
-def kernel(m, k, h, n, weight, intermediate, output, scales):
+def kernel(m, k, h, n, weight, intermediate, output, scales, *, transpose_gate_down=False):
     x = f"tensor<{m}x{k}xbf16>"
     w = f"tensor<{k}x{h}x{weight}>"
     d = f"tensor<{h}x{n}x{weight}>"
@@ -28,9 +28,15 @@ def kernel(m, k, h, n, weight, intermediate, output, scales):
         return (f'"ftlpu.kernel.matmul"({lhs}, {rhs}) {{m = {rows} : i64, n = {cols} : i64, '
                 f'k = {inner} : i64, rhs_scale = {scale} : f32, unit = "MXM"}} : {types}')
 
+    gate, down, views = f"%g: {w}", f"%d: {d}", ""
+    if transpose_gate_down:
+        g_nk, d_nk = f"tensor<{h}x{k}x{weight}>", f"tensor<{n}x{h}x{weight}>"
+        gate, down = f"%gate_nk: {g_nk}", f"%down_nk: {d_nk}"
+        views = (f'%g = "ftlpu.kernel.transpose"(%gate_nk) {{permutation=array<i64: 1, 0>}} : ({g_nk}) -> {w}\n    '
+                 f'%d = "ftlpu.kernel.transpose"(%down_nk) {{permutation=array<i64: 1, 0>}} : ({d_nk}) -> {d}\n    ')
     return f"""module {{
-  func.func @ffn(%x: {x}, %g: {w}, %u: {w}, %d: {d}) -> {y} {{
-    %gate = {matmul('%x', '%g', m, h, k, scales[0], f'({x}, {w}) -> {z}')}
+  func.func @ffn(%x: {x}, {gate}, %u: {w}, {down}) -> {y} {{
+    {views}%gate = {matmul('%x', '%g', m, h, k, scales[0], f'({x}, {w}) -> {z}')}
     %up = {matmul('%x', '%u', m, h, k, scales[1], f'({x}, {w}) -> {z}')}
     %s = ftlpu.kernel.swish %gate : ({z}) -> {z}
     %a = ftlpu.kernel.elementwise %up, %s {{kind = "multiply"}} : ({z}, {z}) -> {z}
@@ -106,35 +112,9 @@ def check_linear(args, work):
         path = work / f"input{index}.bin"
         np.fromfile(path, dtype=np.int8).reshape(shape).T.tofile(path)
     source = work / "linear.mlir"
-    source.write_text("""module {
-  func.func @linear(%x: tensor<3x64xbf16>, %g: tensor<64x64xi8>, %u: tensor<64x64xi8>,
-                    %d: tensor<35x64xi8>) -> tensor<3x35xbf16> {
-    %xf = stablehlo.convert %x : (tensor<3x64xbf16>) -> tensor<3x64xf32>
-    %gf = stablehlo.convert %g : (tensor<64x64xi8>) -> tensor<64x64xf32>
-    %uf = stablehlo.convert %u : (tensor<64x64xi8>) -> tensor<64x64xf32>
-    %df = stablehlo.convert %d : (tensor<35x64xi8>) -> tensor<35x64xf32>
-    %gs = stablehlo.constant dense<0.03125> : tensor<64x64xf32>
-    %us = stablehlo.constant dense<0.0625> : tensor<64x64xf32>
-    %ds = stablehlo.constant dense<0.125> : tensor<35x64xf32>
-    %gw = stablehlo.multiply %gf, %gs : tensor<64x64xf32>
-    %uw = stablehlo.multiply %uf, %us : tensor<64x64xf32>
-    %dw = stablehlo.multiply %df, %ds : tensor<35x64xf32>
-    %gate = stablehlo.dot_general %xf, %gw, contracting_dims = [1] x [1]
-      : (tensor<3x64xf32>, tensor<64x64xf32>) -> tensor<3x64xf32>
-    %up = stablehlo.dot_general %xf, %uw, contracting_dims = [1] x [0]
-      : (tensor<3x64xf32>, tensor<64x64xf32>) -> tensor<3x64xf32>
-    %sigmoid = stablehlo.logistic %gate : tensor<3x64xf32>
-    %silu = stablehlo.multiply %sigmoid, %gate : tensor<3x64xf32>
-    %hidden = stablehlo.multiply %up, %silu : tensor<3x64xf32>
-    %down = stablehlo.dot_general %hidden, %dw, contracting_dims = [1] x [1]
-      : (tensor<3x64xf32>, tensor<35x64xf32>) -> tensor<3x35xf32>
-    %result = stablehlo.convert %down : (tensor<3x35xf32>) -> tensor<3x35xbf16>
-    return %result : tensor<3x35xbf16>
-  }
-}
-""", encoding="utf-8")
+    source.write_text(kernel(*spec, transpose_gate_down=True), encoding="utf-8")
     binary = work / "linear.ftlpu"
-    subprocess.run([args.compile, "--input-stage", "stablehlo", "--input", source,
+    subprocess.run([args.compile, "--input-stage", "kernel", "--input", source,
                     "--output", binary, "--target-config", args.target_config,
                     "--verify-icu-issues"], check=True)
     assert b"NVX1" in binary.read_bytes()
@@ -280,7 +260,7 @@ def main():
             assert int.from_bytes(binary.read_bytes()[8:12], "little") == 44
         for shape, error in [((1, 32, 33, 32), "NMX2 FFN requires tile-aligned input and hidden dimensions"),
                              ((32, 8224, 32, 32), "resident SRAM"),
-                             ((32, 32, 32, 8193), "resident SRAM")]:
+                             ((32, 32, 32, 8193), "NMX2 result exceeds resident planar SRAM capacity")]:
             compile_case(args, work, (*shape, "i8", "f32", "bf16", scales), "fused", 0, error)
 
 

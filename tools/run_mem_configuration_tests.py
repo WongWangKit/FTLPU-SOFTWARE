@@ -110,7 +110,7 @@ def main():
     qwen_runner = runner.with_name('compiled_qwen_real_decoder_layer_runtime_test' + extension)
     exporter = runner.with_name('ftlpu_icu_program_export' + extension)
     py = sys.executable
-    example = ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir'
+    example = ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir'
     def script(name, *args):
         return [py, str(ROOT / 'compiler/tests' / name), *map(str, args)]
     common = ['--build-dir', toolchain, '--target-config', target, '--output-dir', out]

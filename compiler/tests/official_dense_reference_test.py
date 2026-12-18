@@ -52,7 +52,7 @@ def main():
         source = d / 'layer.mlir'
         source.write_text(source_ir(config, 'official_mini'), encoding='utf-8')
         before = source
-        for stage in ('ftlpu-stablehlo-to-stream', 'ftlpu-stream-to-schedule', 'ftlpu-schedule-to-commands'):
+        for stage in ('ftlpu-kernel-to-stream', 'ftlpu-stream-to-schedule', 'ftlpu-schedule-to-commands'):
             after = d / (stage + '.mlir')
             subprocess.run([str(a.tool), '--input', str(before), '--output', str(after),
                 '--pipeline', stage, '--target-config', str(a.target_config), '--weight-bank', '1',

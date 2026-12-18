@@ -7,8 +7,9 @@
 ## Lowering 边界
 
 ```text
-StableHLO
+graph.json
   -> ftlpu.kernel
+  -> ftlpu.plan
   -> ftlpu.tensor
   -> ftlpu.stream
   -> ftlpu.schedule
@@ -91,7 +92,7 @@ Runtime 不直接调用 MEM 或 MXM datapath，因此未来硬件 runtime 可以
 
 ## 320x320 GEMM 回归
 
-端到端回归把 StableHLO matmul 编译为 Command IR 和二进制，上传两个
+端到端回归把 Kernel IR matmul 编译为 Command IR 和二进制，上传两个
 320x320 int8 矩阵，在 CModel 上执行，下载 320x320 int32 结果，并将全部
 102,400 个元素与 CPU reference 比较。
 

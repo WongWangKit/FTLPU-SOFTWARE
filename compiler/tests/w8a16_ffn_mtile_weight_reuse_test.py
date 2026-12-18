@@ -11,7 +11,7 @@ def lower(tool: Path, source: Path, output: Path,
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [str(tool), "--input", str(source), "--output", str(output),
-         "--pipeline", "ftlpu-stablehlo-to-schedule",
+         "--pipeline", "ftlpu-kernel-to-schedule",
          "--mxm-execution", "legacy",
          "--target-config", str(target_config)],
         check=True,

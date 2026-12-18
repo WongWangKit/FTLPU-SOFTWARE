@@ -2,18 +2,18 @@
   "sheet": "Qwen4",
   "order": 1001,
   "tracking": {
-    "owner": "",
-    "stage": "未登记",
-    "updated": "2026-12-15",
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-18",
     "blocker": "",
-    "next_action": "复核固定版本并接入上游投影及下游计算，禁止推断整层通过",
+    "next_action": "固定版本复核 Kernel，对照范围仅为缩放前点积。",
     "reviewer": "",
-    "software": "1d7d1b8 dirty",
-    "cmodel": "42fac5e",
-    "evidence": "out/model-regression/20261215T150918274449Z/Q4-QK-MAX/data",
-    "icu": "out/model-regression/20261215T150918274449Z/Q4-QK-MAX/data/runtime_icu_programs/index.csv",
-    "command": "python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir build-max --case Q4-QK-MAX",
-    "mac": "0.01103% / 0.04116%"
+    "software": "8d5d9c2 dirty",
+    "cmodel": "09374a5 dirty",
+    "evidence": "out/model-regression/20261218T063141398303Z/Q4-QK-MAX/data",
+    "icu": "out/model-regression/20261218T063141398303Z/Q4-QK-MAX/data/runtime_icu_programs/index.csv",
+    "command": "python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir build-kernel-only --case Q4-QK-MAX",
+    "mac": "0.01260% / 0.07707%"
   },
   "data": {
     "id": "Q4-QK-MAX",
@@ -25,13 +25,13 @@
     "result": "点积实测通过",
     "error": 0,
     "cosine": null,
-    "cycles": 5814,
-    "mxm": "0.03440% / 0.12837%",
+    "cycles": 5089,
+    "mxm": "0.03930% / 0.24038%",
     "vxm": "0.00000% / 0.00000%",
-    "timing": "QKᵀ 4×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4256,5814)。 含外存 [0,5814)，回读另计 180 拍。4 MXM、16 VXM 槽，净窗口扣除 0 拍空闲等页。",
+    "timing": "QKᵀ 4×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4257,5089)。 含外存 [0,5089)，回读另计 212 拍。4 MXM、16 VXM 槽，净窗口 832 拍，扣除 0 拍空闲等页。",
     "container_kib": 1.4912109375,
     "host_ops": 0,
-    "progress": "2052 个 FP32 与独立参考逐字节一致。直接执行与会话回放一致。",
+    "progress": "Kernel 与 baseline 各 2052 个 FP32 值和独立参考逐字节一致，直接执行与会话回放一致。运行镜像和流水相同。",
     "todo": "合成整数输入。验证缩放前 QKᵀ 的 2052 个 FP32 值逐字节一致、host 算子为零。无持久状态，不含打分归约、选块或 Softmax。",
     "review": "工作区有改动，待固定版本复核",
     "detail": null,
@@ -41,20 +41,20 @@
     "step3": null,
     "trace_scope": "合成 BF16 单算子，输入装载至输出就绪",
     "idle": null,
-    "total_window": 5814,
-    "net_window": 1558
+    "total_window": 5089,
+    "net_window": 832
   },
   "meta": {
     "pipeline": {
-      "url": "FTLPU-SOFTWARE/out/model-regression/20261215T150918274449Z/Q4-QK-MAX/data/pipeline.html",
+      "url": "FTLPU-SOFTWARE/out/model-regression/20261218T063141398303Z/Q4-QK-MAX/data/pipeline.html",
       "comment": [
-        "CSV SHA-256 689b111c8aa90cd06f99a20d5aee10c02b22e057d37a639bf31a87eec103751d",
+        "CSV SHA-256 871d59c0ebfc252b0fdc73cd837cdb3350603f4de62dda9eb82ea472ed1c0d25，baseline 对照 out/model-regression/20261218T051021282932Z/Q4-QK-MAX/data",
         "Codex"
       ]
     },
     "target": {
       "comment": [
-        "ftlpu-max.json SHA-256 f4a468a29f7242f7e5ec04b5d877673a5d95714bce6acb848fa6f059e61587ee",
+        "ftlpu-max.json SHA-256 ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
         "Codex"
       ]
     },

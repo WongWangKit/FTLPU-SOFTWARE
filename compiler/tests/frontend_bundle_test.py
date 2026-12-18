@@ -1,4 +1,4 @@
-"""Logical mapping and native bundle corruption tests; no XLA runtime needed."""
+"""Logical mapping and saved archive corruption tests."""
 
 from __future__ import annotations
 
@@ -35,91 +35,57 @@ def native_bundle(tmp_path):
         ],
         "outputs": [{"kind": "USER_OUTPUT", "name": "add", "shape": [1, 3], "dtype": "float32"}],
     }
-    for directory in ("data", "functions", "constants"):
-        (tmp_path / directory).mkdir()
-    for item in capture["inputs"][:3]:
-        with (tmp_path / "data" / item["target"]).open("wb") as stream:
-            np.save(stream, np.zeros(item["shape"], dtype=np.float32))
-    with (tmp_path / "constants" / "0").open("wb") as stream:
-        np.save(stream, np.asarray([2.0], dtype=np.float32))
-    meta = {
-        "name": "forward", "stablehlo_version": "0.0.0",
-        "input_signature": [{"shape": shape, "dtype": "float32", "dynamic_dims": []}
-                            for shape in ([3], [1, 2], [2, 3], [1])],
-        "output_signature": [{"shape": [1, 3], "dtype": "float32"}],
-        # The ABI deliberately differs from the capture and state dict order.
-        "input_locations": [
-            {"type_": "parameter", "name": "model.bias", "position": -1},
-            {"type_": "input_arg", "name": "", "position": 0},
-            {"type_": "parameter", "name": "model.weight", "position": -1},
-            {"type_": "constant", "name": "", "position": 0},
-        ],
-        "unused_inputs": [[{"type_": "input_arg", "name": "", "position": 1},
-                           {"shape": [1, 2], "dtype": "float32"}]],
-    }
-    write_json(tmp_path / "functions" / "forward.meta", meta)
-    (tmp_path / "functions" / "forward.mlir").write_text(
-        "module { func.func public @main(%b: tensor<3xf32>, %x: tensor<1x2xf32>, "
-        "%w: tensor<2x3xf32>, %c: tensor<1xf32>) -> tensor<1x3xf32> {\n"
-        "%0 = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0], "
-        "precision = [DEFAULT, DEFAULT] : (tensor<1x2xf32>, tensor<2x3xf32>) -> tensor<1x3xf32>\n"
-        "return %0 : tensor<1x3xf32> } }", encoding="utf-8")
-    # An opaque presence fixture, not claimed to be executable bytecode.
-    (tmp_path / "functions" / "forward.bytecode").write_bytes(b"fixture")
+    (tmp_path / "capture.pt2").write_bytes(b"archive fixture")
+    (tmp_path / "capture_graph.txt").write_text("graph")
     write_json(tmp_path / "capture_signature.json", capture)
     write_json(tmp_path / "configuration.json", config)
-    (tmp_path / "capture_graph.txt").write_text("fixture", encoding="utf-8")
-    create_manifest(tmp_path, config, capture, {}, {}, {"quantization": "none", "transformations": []})
+    create_manifest(tmp_path, config, capture, {}, {}, {})
     return tmp_path
 
 
-def test_mapping_uses_exporter_locations(native_bundle):
+def test_mapping_uses_signature_locations(native_bundle):
     manifest = validate_bundle(native_bundle)
-    states = {item["name"]: item for item in manifest["tensors"]}
-    assert states["model.weight"]["function_arguments"] == [{"function": "forward", "position": 2}]
-    assert states["model.bias"]["function_arguments"] == [{"function": "forward", "position": 0}]
-    assert states["model.unused"]["binding"] == "not_a_function_argument"
-    assert states["model.weight"]["hf_names"] == ["weight", "tied_weight"]
-    assert manifest["functions"][0]["unused_input_positions"] == [1]
-    assert manifest["outputs"][0]["shape"] == [1, 3]
+    assert [t["position"] for t in manifest["tensors"]] == [0, 1, 2]
+    assert [x["name"] for x in manifest["functions"][0]["arguments"]] == ["x", "mask"]
+    assert manifest["functions"][0]["outputs"][0]["shape"] == [1, 3]
 
 
-@pytest.mark.parametrize("corruption", ["missing", "shape", "dtype", "ir_input", "ir_output",
-                                        "location", "unused", "manifest", "constant", "extra_state", "bytecode"])
+@pytest.mark.parametrize("corruption", [
+    "missing", "content", "empty", "shape", "dtype", "output", "location", "duplicate",
+    "manifest", "constant", "extra", "unsupported_kind", "mutation"])
 def test_corrupt_bundle_rejected(native_bundle, corruption):
     root = native_bundle
+    archive = root / "capture.pt2"
+    path = root / "capture_signature.json"
+    capture = json.loads(path.read_text())
+    args = capture["inputs"]
     if corruption == "missing":
-        (root / "functions" / "forward.bytecode").unlink()
-    elif corruption == "bytecode":
-        (root / "functions" / "forward.bytecode").write_bytes(b"different-bytecode")
-    elif corruption in ("shape", "dtype"):
-        with (root / "data" / "model.weight").open("wb") as stream:
-            np.save(stream, np.zeros([3, 2] if corruption == "shape" else [2, 3],
-                                     dtype=np.float16 if corruption == "dtype" else np.float32))
-    elif corruption.startswith("ir_"):
-        path = root / "functions" / "forward.mlir"
-        text = path.read_text(encoding="utf-8")
-        text = text.replace("tensor<3xf32>", "tensor<4xf32>") if corruption == "ir_input" else text.replace(
-            "-> tensor<1x3xf32>", "-> tensor<1x3xf16>", 1)
-        path.write_text(text, encoding="utf-8")
-    elif corruption in ("location", "unused"):
-        path = root / "functions" / "forward.meta"
-        meta = json.loads(path.read_text())
-        if corruption == "location":
-            meta["input_locations"][0]["name"] = "missing.bias"
-        else:
-            meta["unused_inputs"] = []
-        write_json(path, meta)
+        archive.unlink()
+    elif corruption in ("content", "empty"):
+        archive.write_bytes(b"changed" if corruption == "content" else b"")
     elif corruption == "manifest":
         path = root / "manifest.json"
-        manifest = json.loads(path.read_text())
-        manifest["tensors"][0]["function_arguments"][0]["position"] = 0
-        write_json(path, manifest)
+        capture = json.loads(path.read_text())
+        capture["tensors"][0]["position"] = 99
+    elif corruption == "shape":
+        args[-1]["shape"] = [2, 1]
+    elif corruption == "dtype":
+        args[-1]["dtype"] = "float16"
+    elif corruption == "output":
+        capture["outputs"][0]["shape"] = [1, 4]
+    elif corruption == "location":
+        args[0]["target"] = None
+    elif corruption == "duplicate":
+        args[0]["name"] = args[1]["name"]
     elif corruption == "constant":
-        (root / "constants" / "0").unlink()
-    else:
-        with (root / "data" / "extra").open("wb") as stream:
-            np.save(stream, np.zeros([1]))
+        args[0]["kind"] = "CONSTANT_TENSOR"
+    elif corruption == "extra":
+        args.append(dict(args[0], name="extra"))
+    elif corruption == "unsupported_kind":
+        args[0]["kind"] = "UNKNOWN"
+    elif corruption == "mutation":
+        capture["outputs"][0]["kind"] = "BUFFER_MUTATION"
+    write_json(path, capture)
     with pytest.raises(ValueError):
         validate_bundle(root)
 
@@ -175,10 +141,7 @@ def test_seal_detects_parameter_value_change(native_bundle):
     }})
     seal_bundle(root)
     validate_bundle(root)
-    # A changed value has the same NPY header and IR ABI. Content integrity
-    # must still invalidate the previously verified artifact.
-    with (root / "data" / "model.weight").open("wb") as stream:
-        np.save(stream, np.ones([2, 3], dtype=np.float32))
+    (root / "validation/reference_0.npy").write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum mismatch"):
         validate_bundle(root)
 

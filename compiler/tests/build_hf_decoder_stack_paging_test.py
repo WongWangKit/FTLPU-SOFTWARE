@@ -80,7 +80,7 @@ def main() -> None:
                 "--model-dir", str(model),
                 "--opt", str(root / "ftlpu_opt"),
                 "--compile", str(root / "ftlpu_compile"),
-                "--stablehlo", str(root / "decoder.stablehlo.mlir"),
+                "--kernel", str(root / "decoder.kernel.mlir"),
                 "--target-config", str(root / "target.json"),
                 "--pack-model-weights", str(root / "pack_weights"),
                 "--c2c-weight-paging",
@@ -111,7 +111,7 @@ def main() -> None:
             if command[policy + 1] != "vector":
                 raise RuntimeError("decoder executable did not use Vector MXM")
             pipeline = command.index("--pipeline")
-            if command[pipeline + 1] != "ftlpu-stablehlo-to-stream":
+            if command[pipeline + 1] != "ftlpu-kernel-to-stream":
                 raise RuntimeError("decoder executable skipped Stream IR")
 
         schedule_commands = [

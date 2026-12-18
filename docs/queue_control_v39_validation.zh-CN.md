@@ -102,10 +102,10 @@ SOFTWARE 8 项、CModel 3 项相关回归通过。旧 BARR/v37/v38 读写和执�
 
 原始产物目录：`E:/Fudan_University/internship/timesintelli/LPU/work/FTLPU-SOFTWARE/out/queue-control-v39`。小型日志、汇总 JSON、逐队列 CSV 和复现脚本归档在 [evidence/queue-control-v39](evidence/queue-control-v39/)；大 CSV 和二进制留在原始产物目录，可用工程 csv_viewer 查看。
 
-编译输入为 `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq32.stablehlo.mlir` 和 seq128 对应文件。共同选项：
+编译输入为 `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq32.kernel.mlir` 和 seq128 对应文件。共同选项：
 
 ```text
-ftlpu-compile --input <mlir> --output <ftlpu> --input-stage stablehlo
+ftlpu-compile --input <mlir> --output <ftlpu> --input-stage kernel
   --target-config <CM main>/config/ftlpu-lpu32.json --weight-bank 1
   --kv-cache-capacity 256 --mxm-execution vector
   --projection-rope-overlap off --ffn-schedule tail

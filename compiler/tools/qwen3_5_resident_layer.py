@@ -29,7 +29,7 @@ class ResidentGraph:
         if not cached:
             kernel.write_text(source,encoding='utf-8')
             command=[str(self.opt),'--input',str(kernel),'--output',str(schedule),
-                '--pipeline','ftlpu-stablehlo-to-schedule']
+                '--pipeline','ftlpu-kernel-to-schedule']
             if self.target_config:command.extend(['--target-config',str(self.target_config)])
             result=subprocess.run(command,capture_output=True,text=True)
             if result.returncode: raise RuntimeError(f'{name}: {result.stderr}')

@@ -22,7 +22,7 @@ def main():
             "--output",
             str(args.output),
             "--pipeline",
-            "ftlpu-stablehlo-to-tensor",
+            "ftlpu-kernel-to-tensor",
         ],
         check=True,
     )

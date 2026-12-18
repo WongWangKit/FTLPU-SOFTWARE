@@ -55,10 +55,10 @@ def make_case(root, role, bn, descriptors):
 def execute(case, args, root, common):
     name, role, bn, folder, flags = case
     schedule = folder / "attention.schedule.mlir"
-    run([args.opt, *common, *flags, "--pipeline", "ftlpu-stablehlo-to-schedule",
+    run([args.opt, *common, *flags, "--pipeline", "ftlpu-kernel-to-schedule",
          "--output", schedule], folder / "schedule.log")
     commands = folder / "attention.commands.mlir"
-    run([args.opt, *common, *flags, "--pipeline", "ftlpu-stablehlo-to-commands",
+    run([args.opt, *common, *flags, "--pipeline", "ftlpu-kernel-to-commands",
          "--output", commands], folder / "commands.log")
     binary = folder / "attention.ftlpu"
     run([args.compile, *common, *flags, "--output", binary], folder / "compile.log")
@@ -129,7 +129,7 @@ def main():
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     expected = attention_fixture(root)
-    common = ["--input", root / "attention.stablehlo.mlir", "--weight-bank", 1,
+    common = ["--input", root / "attention.kernel.mlir", "--weight-bank", 1,
               "--attention-schedule", "fused", "--projection-rope-overlap", "off",
               "--mxm-execution", "vector", "--target-config", args.target_config,
               "--icu-compression", args.icu_compression]

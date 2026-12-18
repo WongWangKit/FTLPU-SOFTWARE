@@ -8,8 +8,9 @@ boundary.
 ## Lowering Boundary
 
 ```text
-StableHLO
+graph.json
   -> ftlpu.kernel
+  -> ftlpu.plan
   -> ftlpu.tensor
   -> ftlpu.stream
   -> ftlpu.schedule
@@ -99,7 +100,7 @@ same queue and timing contract that a future hardware runtime will use.
 
 ## 320x320 GEMM Regression
 
-The end-to-end regression compiles StableHLO matmul to Command IR and binary,
+The end-to-end regression compiles Kernel IR matmul to Command IR and binary,
 uploads two 320x320 int8 matrices, executes the CModel, downloads a 320x320
 int32 result, and compares all 102,400 elements with a CPU reference.
 

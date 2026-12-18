@@ -155,7 +155,7 @@ def canonicalize_glm_qk(weight: np.ndarray, head_dim: int,
 
 
 def quantize_linear(weight: np.ndarray) -> tuple[np.ndarray, float]:
-    # Hugging Face stores Linear weights as [out, in]; StableHLO consumes [in, out].
+    # Hugging Face stores Linear weights as [out, in]; Kernel consumes [in, out].
     maximum = float(np.max(np.abs(weight)))
     scale = maximum / 127.0 if maximum else 1.0
     quantized = np.clip(np.rint(weight / scale), -127, 127).astype(np.int8)

@@ -197,7 +197,7 @@ This keeps algorithmic constants in the compiler/runtime ABI while avoiding larg
 
 ## Real SmolLM2 layer golden
 
-`import_hf_decoder_layer.py` reads a standard Llama-compatible `config.json` and safetensors checkpoint without PyTorch. It extracts any decoder layer, transposes Hugging Face Linear weights to StableHLO layout, applies symmetric per-tensor INT8 quantization, and emits a NumPy reference.
+`import_hf_decoder_layer.py` reads a standard Llama-compatible `config.json` and safetensors checkpoint without PyTorch. It extracts any decoder layer, transposes Hugging Face Linear weights to the Kernel RHS layout, applies symmetric per-tensor INT8 quantization, and emits a NumPy reference.
 
 The SmolLM2-135M layer-0, sequence-length-128 test packages:
 

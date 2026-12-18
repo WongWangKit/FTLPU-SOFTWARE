@@ -82,10 +82,11 @@ def main():
     full = decoder_config(dict(raw, hidden_size=4096, ffn_hidden_size=13696,
         num_attention_heads=32, multi_query_group_num=2, kv_channels=128, rope_ratio=1))
     ir = source_ir(full, 'glm4_9b')
-    assert '%query_bias: tensor<4096xbf16>' in ir
-    assert '%attention_query_biased' in ir and 'tensor<32x32x64xf32>' in ir
+    assert '%arg6: tensor<4096xbf16>' in ir
+    assert ir.count('ftlpu.kernel.bias_add') == 3 and 'rotary_dim=64:i64' in ir
+    assert ir.count('inverse_frequencies=dense<') == 2 and 'tensor<32xf32>' in ir
     assert 'tensor<4096x13696xi8>' in ir
-    assert 'dense<1.562500e-07>' in ir
+    assert 'epsilon=1.562500000e-07:f32' in ir
     print('GLM-4 fused weights/bias, partial RoPE and dense graph import passed')
 
 

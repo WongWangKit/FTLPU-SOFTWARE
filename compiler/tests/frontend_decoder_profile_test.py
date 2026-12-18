@@ -130,8 +130,8 @@ def test_failed_saved_numerics_retains_every_output(tmp_path):
         _compare(wrapped, exported, inputs, bad_program, 1e-4, 1e-5, tmp_path,
                  "legacy_bf16_checkpoint")
     report = json.loads((tmp_path / "validation/numerical_comparison.json").read_text())
-    assert report["stablehlo"]["status"] == "failed"
-    assert report["stablehlo"]["violations"] == 1
-    assert report["stablehlo"]["maximum_error_flat_index"] == 15
-    actual = torch_tensor(np.load(tmp_path / "validation/stablehlo_0.npy"), "bfloat16")
+    assert report["archive"]["status"] == "failed"
+    assert report["archive"]["violations"] == 1
+    assert report["archive"]["maximum_error_flat_index"] == 15
+    actual = torch_tensor(np.load(tmp_path / "validation/archive_0.npy"), "bfloat16")
     assert actual.shape == inputs[0].shape and actual[-1] == 0.5

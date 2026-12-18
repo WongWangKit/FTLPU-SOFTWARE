@@ -54,6 +54,18 @@ Tensor lowerBlockQuantizedActivation(const std::string &name,const Tensor &input
 Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
     const Tensor &weight,const Tensor &output) {
   const I m=input.shape[0],k=input.shape[1],n=weight.shape[1];
+  // A pair of bound matrices can feed the same planar WS product as QK.
+  // Form the NK view and pad only the reduction axis, before ingress.
+  // The result has exactly M rows and N live lanes, including short tails.
+  const I word=target.memory().bytes_per_word;
+  if (input.external() && weight.external() && input.dtype=="bf16" && weight.dtype=="bf16" &&
+      (output.dtype=="f32" || output.dtype=="bf16") &&
+      word>32 && word==target.throughput().mxm_rows && target.streams().streams_per_direction>=28 &&
+      m>0 && m<=word && n>0 && n<=word && k>0 && k<=word) {
+    auto lhs=join(sliceColumns(input,0,word,true),name+".lhs",true);
+    auto rhs=join(sliceColumns(deltaTranspose(weight),0,word,true),name+".rhs",true);
+    return wideProduct(name,{lhs},{rhs},output.dtype);
+  }
   if(input.dtype!="bf16" || weight.dtype!="bf16" || k%32 || n<1 || (n!=1 && n%32) || m<1)
     throw std::runtime_error("native BF16 projection requires positive M, K32, and scalar or N32 output");
   if(m>32) {

@@ -25,7 +25,7 @@ main()
   -> 输出 IR 或二进制
 ```
 
-工具入口不应知道 StableHLO 如何变成 Schedule IR。
+工具入口不应知道 Kernel IR 如何变成 Schedule IR。
 
 ### Session 与 Invocation 分离
 
@@ -78,7 +78,7 @@ FTLPU 应提供：
 
 ```text
 Start
-StableHLOInput
+GraphInput
 Kernel
 Tensor
 Stream
@@ -141,7 +141,7 @@ pass 和 named pipeline。
 - 每个主要 lowering 边界之后运行 verifier；
 - 每个 pass 有 lit/FileCheck 风格测试。
 
-`stablehlo-to-kernel,kernel-to-tensor,tensor-to-stream` 作为原型可以由一个函数中
+`kernel-to-plan,plan-to-tensor,tensor-to-stream` 作为原型可以由一个函数中
 的字符串分支处理，但正式后端不能停留在这种结构。
 
 ### Target Backend 是接口
@@ -323,7 +323,7 @@ src/Pipelines/Pipelines.cpp
 ```cpp
 enum class PipelinePhase {
   Start,
-  StableHLOInput,
+  GraphInput,
   Kernel,
   Tensor,
   Stream,
@@ -372,7 +372,7 @@ Target/FtlpuCModel/
 ### 第 5 步：实现 MLIR Dialect
 
 编译器现在直接使用 MLIR C++ API。第一个 production boundary 是
-`stablehlo.dot_general -> ftlpu.kernel.matmul`，由已注册的 `KernelDialect`
+`graph.json matmul -> ftlpu.kernel.matmul`，由已注册的 `KernelDialect`
 和 `OperationPass<func::FuncOp>` 实现。后续 Tensor、Stream、Schedule 和
 Executable 层必须遵循相同模式，不能重新引入仅文本的中间表示。
 
@@ -397,7 +397,7 @@ Executable 层必须遵循相同模式，不能重新引入仅文本的中间表
 
 ```text
 Dialect/Kernel/IR/KernelDialect.cpp
-Dialect/Kernel/Transforms/StableHloToKernel.cpp
+tools/ftlpu_graph_compile.cpp
 Transforms/passes.hpp
 tools/ftlpu_opt.cpp (MLIRContext + PassManager)
 ```

@@ -1,4 +1,4 @@
-"""Small model-to-StableHLO connection layer; physical binding belongs to the backend."""
+"""Model importers. Import ftlpu_frontend.aten for the direct torch.export path."""
 
 from .pipeline import export_model
 

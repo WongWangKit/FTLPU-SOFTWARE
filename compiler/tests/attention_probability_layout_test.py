@@ -20,15 +20,10 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    source = (Path(__file__).resolve().parents[1] / "examples"
-              / "qwen2_5_1_5b_decoder_layer" / "decoder_layer_seq32.stablehlo.mlir")
-    text = generate(source, name="probability_overlap", hidden=2176,
+    text = generate(name="probability_overlap", hidden=2176,
                     intermediate=1536, query_heads=9, kv_heads=3, head_dim=128,
-                    rope_theta=10000.0, rms_norm_eps=1e-5)
-    # This head size uses 64 rotary pairs, so 32 denotes only the token
-    # extent in tensor shapes and slice limits of this generated fixture.
-    text = text.replace("32x", "128x").replace("array<i64: 32,", "array<i64: 128,")
-    input_path = args.output_dir / "decoder.stablehlo.mlir"
+                    rope_theta=10000.0, rms_norm_eps=1e-5, rows=128)
+    input_path = args.output_dir / "decoder.kernel.mlir"
     input_path.write_text(text, encoding="utf-8")
     target = json.loads(args.target_config.read_text(encoding="utf-8-sig"))
     target["mem"]["rows_per_bank"] = 32768
@@ -37,7 +32,7 @@ def main() -> None:
     output_path = args.output_dir / "decoder.tensor.mlir"
     result = subprocess.run([
         str(args.tool), "--input", str(input_path), "--output", str(output_path),
-        "--pipeline", "ftlpu-stablehlo-to-tensor", "--mxm-execution", "ws",
+        "--pipeline", "ftlpu-kernel-to-tensor", "--mxm-execution", "ws",
         "--weight-bank", "0", "--target-config", str(target_path),
     ], capture_output=True, text=True)
     if result.returncode:

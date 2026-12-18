@@ -4,7 +4,7 @@
 
 ## 编译器接入 · Indexer 与 Top-512
 
-`ftlpu-opt` 从规范 StableHLO 子图分别识别 `ftlpu.kernel.indexer_score` 和 `ftlpu.kernel.top512_indices`。前者匹配 BF16 输入扩展到 FP32 后的点积、ReLU、头权重乘法及跨头求和。后者匹配对分数和原始位置做稳定降序排序、截取前 512 项、再按位置升序输出。
+输入 Kernel MLIR 显式指定 `ftlpu.kernel.indexer_score` 和 `ftlpu.kernel.top512_indices`。前者计算 BF16 输入扩展到 FP32 后的点积、ReLU、头权重乘法及跨头求和。后者对分数和原始位置做稳定降序排序、截取前 512 项、再按位置升序输出。
 
 `ftlpu-compile` 支持分别降低这两个 kernel，也支持直接相连的单函数。CSA2 执行计划包含 Indexer 的 MXM/VXM 分块程序和首轮 Radix 指令片段。后续 Radix 轮由运行时根据每轮选桶记录继续调度。连接执行时，VXM 把 FP32 分数写到 West SRAM bank 0 的 slice 40–43，Radix 从同一地址读取。合成用例的中间分数在最终索引回传后才读回做诊断。
 

@@ -76,10 +76,10 @@ def main() -> None:
     bf16 = "xbf16>" in source
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(args.input, args.output_dir / "ffn.stablehlo.mlir")
+    shutil.copyfile(args.input, args.output_dir / "ffn.kernel.mlir")
 
     kernel = lower(args.tool, args.input, args.output_dir / "ffn.kernel.mlir",
-                   "ftlpu-stablehlo-to-kernel")
+                   "ftlpu-kernel-to-kernel")
     require(kernel, ["ftlpu.kernel.matmul", "ftlpu.kernel.swish",
                      "ftlpu.kernel.elementwise", "k = 64 : i64",
                      "n = 128 : i64", "n = 64 : i64"], "Kernel")
@@ -89,7 +89,7 @@ def main() -> None:
         raise AssertionError("FFN must contain gate, up, and down matmuls")
 
     tensor = lower(args.tool, args.input, args.output_dir / "ffn.tensor.mlir",
-                   "ftlpu-stablehlo-to-tensor")
+                   "ftlpu-kernel-to-tensor")
     kernel_file = args.output_dir / "ffn.kernel.mlir"
     plan_file = args.output_dir / "ffn.plan.mlir"
     plan = lower(args.tool, kernel_file, plan_file, "ftlpu-kernel-to-plan")
@@ -118,7 +118,7 @@ def main() -> None:
         raise AssertionError("Tensor IR must not contain the legacy compound FFN op")
 
     stream = lower(args.tool, args.input, args.output_dir / "ffn.stream.mlir",
-                   "ftlpu-stablehlo-to-stream")
+                   "ftlpu-kernel-to-stream")
     require(stream, ["ftlpu.stream.matmul_task", "ftlpu.stream.swish_task",
                      "ftlpu.stream.elementwise_task",
                      'kind = "multiply"', 'kind = "add_quant"',
@@ -132,7 +132,7 @@ def main() -> None:
         raise AssertionError("Stream IR must not contain the legacy compound FFN op")
 
     schedule = lower(args.tool, args.input, args.output_dir / "ffn.schedule.mlir",
-                     "ftlpu-stablehlo-to-schedule")
+                     "ftlpu-kernel-to-schedule")
     schedule_ops = (
         ["ftlpu.schedule.mem_transfer", "ftlpu.schedule.mxm_issue",
          "ftlpu.schedule.mxm_dequant", "ftlpu.schedule.vxm"]
@@ -147,7 +147,7 @@ def main() -> None:
                            'cast_target = "bf16"'], "BF16 Schedule")
 
     command = lower(args.tool, args.input, args.output_dir / "ffn.command.mlir",
-                    "ftlpu-stablehlo-to-commands")
+                    "ftlpu-kernel-to-commands")
     if bf16 and "ftlpu.command.macro " in command:
         require(command, ["ftlpu.command.binding", "ftlpu.command.vxm",
                           'element_type = "bf16"', 'cast_target = "bf16"',

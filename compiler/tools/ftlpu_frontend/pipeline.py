@@ -5,14 +5,13 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import platform
-import re
 import subprocess
 import time
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
-from .bundle import DTYPES, capture_signature, create_manifest, seal_bundle, validate_bundle, write_json
+from .bundle import capture_signature, create_manifest, seal_bundle, validate_bundle, write_json
 from .config import effective_config
 
 
@@ -24,7 +23,7 @@ def require_empty_output(path: Path) -> None:
 
 def tool_versions() -> dict:
     result = {"python": platform.python_version(), "platform": platform.platform()}
-    for name in ("torch", "torch-xla", "transformers", "safetensors", "numpy", "ml_dtypes"):
+    for name in ("torch", "transformers", "safetensors", "numpy", "ml_dtypes"):
         try:
             result[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -77,19 +76,6 @@ class Report:
             self.log(stage=name, status=item["status"], elapsed_seconds=item["elapsed_seconds"])
 
 
-def torch_xla_export(exported, output: Path):
-    """Keep the original torch.export -> XLA conversion and save defaults."""
-    from torch_xla.stablehlo import exported_program_to_stablehlo
-
-    program = exported_program_to_stablehlo(exported)
-    # Preserve available IR even when native serialization subsequently fails.
-    text = program.get_stablehlo_text()
-    if text is not None:
-        (output / "conversion.mlir").write_text(text, encoding="utf-8")
-    program.save(str(output))
-    return program
-
-
 def _numerics(config, checkpoint, capture, loaded_state_dtypes=None) -> dict:
     loaded = {item["dtype"] for item in capture["inputs"] if item["kind"] in ("PARAMETER", "BUFFER")}
     dtype_names = {"BF16": "bfloat16", "F16": "float16", "F32": "float32"}
@@ -109,7 +95,7 @@ def _numerics(config, checkpoint, capture, loaded_state_dtypes=None) -> dict:
     return {"checkpoint_storage": checkpoint,
             "requested_load_dtype": config["load_dtype"], "observed_state_dtypes": sorted(loaded),
             "quantization": config["quantization"], "transformations": transformations,
-            "export_compute_policy": "torch_xla_defaults_preserve_captured_operations"}
+            "export_compute_policy": "preserve_captured_operations"}
 
 
 def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
@@ -135,7 +121,7 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
             relative = f"validation/reference_{index}.npy"
             np.save(output / relative, array, allow_pickle=False)
             metrics["reference_outputs"].append({"file": relative, "shape": list(array.shape), "dtype": str(array.dtype)})
-    for label, result in (("capture", captured), ("stablehlo", converted)):
+    for label, result in (("capture", captured), ("archive", converted)):
         values, tree = tree_flatten(result)
         if tree != reference_tree or len(values) != len(reference_values):
             raise ValueError(f"{label} output structure differs from framework output")
@@ -150,7 +136,7 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
                 np.save(output / relative, array, allow_pickle=False)
                 metrics["actual_outputs"].append({"file": relative, "shape": list(array.shape),
                                                    "dtype": str(array.dtype), "stage": label})
-            if label == "stablehlo" and criterion == "legacy_bf16_checkpoint":
+            if label == "archive" and criterion == "legacy_bf16_checkpoint":
                 if actual.dtype != torch.bfloat16 or expected.dtype != torch.bfloat16:
                     raise ValueError("existing BF16 criterion applies only to BF16 outputs")
                 from .profile_validation import check_legacy_bf16
@@ -177,11 +163,11 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
 
 def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=False,
                  rtol=1e-4, atol=1e-5, backend_tool=None,
-                 backend_pipeline="ftlpu-stablehlo-to-kernel", loaded_model=None,
+                 backend_pipeline="ftlpu-kernel-to-plan", loaded_model=None,
                  inputs_override=None, input_provenance=None, prepared_entry=None) -> dict:
     """Export one model. An alternate exporter is a callable(ep, output).
 
-    It writes the same native metadata/NPY/MLIR layout and may return a callable
+    It writes capture.pt2 and may return a callable
     for numerical verification. No registry or plugin lifecycle is required.
     """
     output = Path(output)
@@ -190,7 +176,7 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
     report.log(output=str(output.resolve()), tool_versions=report.value["tool_versions"])
     with report.stage("configuration"):
         config = effective_config(config)
-        if exporter is None and config["exporter"] != "torch_xla":
+        if exporter is None and config["exporter"] != "torch_export":
             raise ValueError("alternate exporters require export_model(..., exporter=callable)")
         report.value["effective_configuration"] = config
         write_json(output / "configuration.json", config)
@@ -226,18 +212,6 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
         with torch.inference_mode():
             exported = torch.export.export(wrapped, inputs, strict=config["strict"])
         (output / "capture_graph.txt").write_text(str(exported.graph_module), encoding="utf-8")
-        if config["quantization"] != "none":
-            try:
-                torch.export.save(exported, output / "capture.pt2")
-                report.value["capture_archive"] = {"status": "passed", "file": "capture.pt2"}
-            except Exception as error:
-                # HF masking utilities may emit a non-serializable, unused
-                # functorch initialization node. The native XLA bundle remains
-                # self-contained; preserve the actual archive error separately.
-                (output / "capture.pt2").unlink(missing_ok=True)
-                (output / "capture_archive_error.txt").write_text(traceback.format_exc(), encoding="utf-8")
-                report.value["capture_archive"] = {
-                    "status": "unavailable", "error": str(error), "traceback": "capture_archive_error.txt"}
         capture = capture_signature(exported, model if config["quantization"] == "none" else wrapped)
         if config["quantization"] != "none":
             roles_by_target = {entry["target"]: entry for entry in wrapped.profile["roles"].values()}
@@ -271,18 +245,10 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             from .profile_validation import save_profile_evidence
             report.value["profile_comparison"] = save_profile_evidence(model, wrapped, inputs, output)
     with report.stage("conversion"):
-        has_bf16_state = any(item.get("dtype") == "bfloat16" and item["kind"] != "USER_INPUT"
-                            for item in capture["inputs"])
-        if exporter is None and has_bf16_state:
-            from .xla_compat import export_bf16
-            program = export_bf16(exported, output)
-            numerics["serialization_adapter"] = {
-                "scope": "torch-xla 2.9 BF16 states", "native_save": True,
-                "export_weights": False, "state_source": "captured graph signature",
-                "encoding": "native NumPy BF16 V2 with explicit capture/exporter dtype",
-            }
+        if exporter is None:
+            torch.export.save(exported, output / "capture.pt2")
         else:
-            program = (exporter or torch_xla_export)(exported, output)
+            program = exporter(exported, output)
     with report.stage("bundle_validation"):
         manifest = create_manifest(output, config, capture, source, report.value["tool_versions"], numerics)
         if config["quantization"] != "none":
@@ -302,25 +268,14 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             manifest["input_provenance"] = "input_provenance.json"
             write_json(output / "manifest.json", manifest)
         manifest = validate_bundle(output)
-        # Describe observed IR ABI dtypes, including mixed precision. There is
-        # no fictional global W8A16/export dtype or physical memory layout.
-        manifest["numerics"]["export_signature_dtypes"] = sorted({
-            spec["dtype"] for func in manifest["functions"]
-            for spec in func["arguments"] + func["outputs"]})
-        manifest["numerics"]["export_tensor_dtypes"] = sorted({
-            DTYPES.get(dtype, dtype) for dtype in re.findall(
-                r"tensor<(?:[0-9]+x)*([a-z][a-z0-9]*)>",
-                (output / manifest["functions"][0]["mlir"]).read_text(encoding="utf-8"))})
-        write_json(output / "manifest.json", manifest)
         report.log(manifest=str((output / "manifest.json").resolve()),
-                   functions=manifest["functions"][0]["mlir"],
-                   parameters=len(manifest["tensors"]), constants=len(manifest["constants"]))
+                   archive=manifest["capture_archive"], parameters=len(manifest["tensors"]),
+                   constants=len(manifest["constants"]))
     report.value["numerical_verification"] = {"status": "not_requested"}
     if verify_numerics:
         with report.stage("numerical_verification"):
             if exporter is None:
-                from .xla_compat import load_saved_program
-                program = load_saved_program(output)
+                program = torch.export.load(output / manifest["capture_archive"]).module()
             if not callable(program):
                 raise ValueError("exporter did not provide an executable program for verification")
             report.value["numerical_verification"] = {"status": "passed", **_compare(
@@ -328,7 +283,13 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
     report.value["backend_verification"] = {"status": "not_requested"}
     if backend_tool is not None:
         with report.stage("backend") as stage:
-            command = [str(backend_tool), "--input", str(output / manifest["functions"][0]["mlir"]),
+            from .aten import import_exported_program
+            tool = Path(backend_tool).resolve()
+            compiler = tool.with_name("ftlpu-graph-compile" + tool.suffix)
+            names = [item["name"] for item in capture["inputs"] if item["kind"] == "USER_INPUT"]
+            kernel = import_exported_program(exported, dict(zip(names, inputs, strict=True)),
+                                             output / "kernel", graph_compiler=compiler)
+            command = [str(tool), "--input", str(kernel),
                        "--output", str(output / "backend.mlir"), "--pipeline", backend_pipeline]
             stage["command"] = command
             result = subprocess.run(command, capture_output=True)
@@ -336,7 +297,9 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             (output / "backend.stderr.txt").write_bytes(result.stderr)
             stage["returncode"] = result.returncode
             if result.returncode != 0:
-                raise RuntimeError(f"backend failed with exit code {result.returncode}; see backend.stderr.txt")
+                detail = result.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"backend failed with exit code {result.returncode}: "
+                                   f"{detail[:1200]} (see backend.stderr.txt)")
             if not (output / "backend.mlir").is_file():
                 raise RuntimeError("backend reported success without producing backend.mlir")
             report.value["backend_verification"] = {"status": "passed", "pipeline": backend_pipeline}

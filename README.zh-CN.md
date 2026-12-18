@@ -55,18 +55,12 @@ ICU NOP，并能序列化为 `.ftlpu` 二进制队列格式。
 编译器主路径为：
 
 ```text
-ONNX / PyTorch / TensorFlow
-  -> StableHLO 前端共同 IR
-  -> FTLPU kernel IR
-  -> FTLPU tensor IR
-  -> FTLPU stream IR
-  -> FTLPU schedule IR
-  -> FTLPU command IR
-  -> .ftlpu 二进制
+torch.export (FX/ATen) / graph.json / Kernel MLIR
+  -> ftlpu.kernel -> Plan -> Tensor -> Stream -> Schedule -> Command
+  -> .ftlpu
 ```
 
-StableHLO 是主要的前端/共同模型 IR 边界。IREE 作为参考编译器框架和对比工具，
-用于研究 Flow、Stream、pass pipeline 和后端插件结构。
+模型导入器生成逻辑图，C++ 编译器负责布局、存储分配、排程和 ICU 指令。参见[前端用法和支持范围](compiler/FRONTENDS.zh-CN.md)。
 
 相关文档见
 [compiler/docs/compiler_architecture.zh-CN.md](compiler/docs/compiler_architecture.zh-CN.md)、
@@ -75,7 +69,7 @@ StableHLO 是主要的前端/共同模型 IR 边界。IREE 作为参考编译器
 [compiler/examples/qwen3_0_6b_decoder_layer/README.zh-CN.md](compiler/examples/qwen3_0_6b_decoder_layer/README.zh-CN.md)、
 [compiler/docs/iree_frontend_integration.zh-CN.md](compiler/docs/iree_frontend_integration.zh-CN.md)，
 示例见
-[compiler/examples/iree_frontend/simple_stablehlo.mlir](compiler/examples/iree_frontend/simple_stablehlo.mlir)。
+[compiler/examples/iree_frontend/simple_kernel.mlir](compiler/examples/iree_frontend/simple_kernel.mlir)。
 
 仓库还通过 [third_party/iree](third_party/iree) git submodule 跟踪 IREE，
 开发 FTLPU/LPU 后端时将其作为可检查的上游参考。
@@ -83,10 +77,8 @@ StableHLO 是主要的前端/共同模型 IR 边界。IREE 作为参考编译器
 示例：
 
 ```powershell
-python compiler/tools/ftlpu-iree-import.py `
-  --input compiler/examples/iree_frontend/simple_stablehlo.mlir `
-  --output build/simple_stablehlo.common.mlir `
-  --input-format stablehlo
+build/compiler/ftlpu_opt --input compiler/examples/iree_frontend/simple_kernel.mlir `
+  --pipeline ftlpu-kernel-to-plan --output build/matmul.plan.mlir
 ```
 
 当前 ONNX 对比测试先经过 IREE ONNX importer：

@@ -1,4 +1,4 @@
-"""HF interface and torch.export tests; XLA conversion is tested separately."""
+"""HF interface and torch.export tests; PyTorch conversion is tested separately."""
 
 from __future__ import annotations
 
@@ -128,8 +128,7 @@ def test_conversion_failure_keeps_capture_and_original_error(tmp_path, monkeypat
     assert "original conversion error" in (tmp_path / "error.txt").read_text()
 
 
-def test_hf_xla_bundle_and_serialized_numerical_verification(tmp_path, monkeypatch):
-    pytest.importorskip("torch_xla")
+def test_hf_archive_bundle_and_serialized_numerical_verification(tmp_path, monkeypatch):
     checkpoint = tmp_path / "checkpoint"
     source = transformers.LlamaForCausalLM(transformers.LlamaConfig(
         vocab_size=32, hidden_size=32, intermediate_size=48, num_hidden_layers=1,
@@ -140,7 +139,7 @@ def test_hf_xla_bundle_and_serialized_numerical_verification(tmp_path, monkeypat
                                  {"name": "input_ids", "shape": [1, 4], "dtype": "int64", "fill": 1},
                                  {"name": "attention_mask", "shape": [1, 4], "dtype": "int64", "fill": 1}]},
                             tmp_path / "bundle", verify_numerics=True)
-    assert manifest["schema_version"] == 1 and manifest["tensors"]
+    assert manifest["schema_version"] == 2 and manifest["tensors"]
     assert json.loads((tmp_path / "bundle" / "report.json").read_text())["status"] == "passed"
     from ftlpu_frontend import hf
     from tools.run_saved_hf_bundle import run_saved_bundle
@@ -152,4 +151,4 @@ def test_hf_xla_bundle_and_serialized_numerical_verification(tmp_path, monkeypat
     monkeypatch.setattr(torch.export, "export", unexpected)
     reuse = run_saved_bundle(tmp_path / "bundle")
     assert reuse["status"] == "passed" and reuse["hf_loading"] is False
-    assert reuse["torch_capture"] is False and reuse["stablehlo_conversion"] is False
+    assert reuse["torch_capture"] is False and reuse["kernel_compilation"] is False

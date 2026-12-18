@@ -13,7 +13,7 @@ Schedule 仿射域直接生成 MacroOp，不先生成 FU 流再压缩。
 SXM 使用现有固定 frontend 参数；LPU32 context 上限分别为 Transpose 256 bit、Permute 384 bit。
 
 ```text
-ftlpu-compile --input model.stablehlo.mlir --input-stage stablehlo --output program.ftlpu --target-config target.json --icu-compression raw-macro --verify-icu-issues
+ftlpu-compile --input model.kernel.mlir --input-stage kernel --output program.ftlpu --target-config target.json --icu-compression raw-macro --verify-icu-issues
 macro_frontend_fetch_sweep program.ftlpu
 ```
 

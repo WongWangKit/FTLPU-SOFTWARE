@@ -12,17 +12,14 @@ model dimensions:
 - weight storage: symmetric per-tensor INT8
 - compute/output format: BF16
 
-The lowering is not model-specific. Standard StableHLO expresses an INT8
-weight conversion, scalar dequantization, and `dot_general`. The compiler
-recognizes this as a generic W8A16 linear projection.
+The generic W8A16 projection uses `ftlpu.kernel.matmul` with `rhs_scale` for INT8 weight dequantization.
 
 ## Lowering
 
 The pipeline is:
 
 ```text
-StableHLO dot_general
-  -> ftlpu.kernel.matmul (M/N/K and rhs_scale)
+ftlpu.kernel.matmul (M/N/K and rhs_scale)
   -> ftlpu.tensor.projection_task kind="linear"
   -> ftlpu.stream.projection_task
   -> exact-cycle Schedule IR
@@ -81,7 +78,6 @@ The generated artifacts are under:
 ```text
 build-ftlpu-vs2026/compiler/ftlpu_lower/smollm2_135m_lm_head/
   data/
-  ir/stablehlo/
   ir/kernel/
   ir/tensor/
   ir/stream/

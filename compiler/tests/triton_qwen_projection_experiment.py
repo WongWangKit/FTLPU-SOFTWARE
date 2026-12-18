@@ -1,4 +1,4 @@
-"""Compare a Qwen3 expert projection through StableHLO and offline Triton."""
+"""Compare a Qwen3 expert projection through Kernel and offline Triton."""
 
 import argparse
 import csv
@@ -25,15 +25,10 @@ def fp32(words):
     return (words.astype(np.uint32) << 16).view(np.float32)
 
 
-def stablehlo(scale, m, n, k):
+def kernel(scale, m, n, k):
     return f"""module {{
   func.func @projection(%a: tensor<{m}x{k}xbf16>, %w: tensor<{k}x{n}xi8>) -> tensor<{m}x{n}xbf16> {{
-    %weight = stablehlo.convert %w : (tensor<{k}x{n}xi8>) -> tensor<{k}x{n}xbf16>
-    %scale = stablehlo.constant dense<{scale:.9e}> : tensor<bf16>
-    %broadcast = stablehlo.broadcast_in_dim %scale, dims = [] : (tensor<bf16>) -> tensor<{k}x{n}xbf16>
-    %dequant = stablehlo.multiply %weight, %broadcast : tensor<{k}x{n}xbf16>
-    %result = stablehlo.dot_general %a, %dequant, contracting_dims = [1] x [0], precision = [] :
-      (tensor<{m}x{k}xbf16>, tensor<{k}x{n}xbf16>) -> tensor<{m}x{n}xbf16>
+    %result = "ftlpu.kernel.matmul"(%a, %w) <{{k = {k} : i64, m = {m} : i64, n = {n} : i64, rhs_scale = {scale:.9e} : f32, unit = "MXM"}}> : (tensor<{m}x{k}xbf16>, tensor<{k}x{n}xi8>) -> tensor<{m}x{n}xbf16>
     return %result : tensor<{m}x{n}xbf16>
   }}
 }}
@@ -168,11 +163,11 @@ def main():
     inputs.write_text(f"{root / 'input.bf16'}\n{root / 'weight.i8'}\n", encoding="utf-8")
     base = root / "baseline"
     base.mkdir(exist_ok=True)
-    source = base / "projection.stablehlo.mlir"
-    source.write_text(stablehlo(scale, m, n, k), encoding="utf-8")
+    source = base / "projection.input.mlir"
+    source.write_text(kernel(scale, m, n, k), encoding="utf-8")
     baseline_kernel = base / "projection.kernel.mlir"
     run([args.opt.resolve(), "--input", source, "--output", baseline_kernel,
-         "--pipeline", "ftlpu-stablehlo-to-kernel"], base / "kernel.log")
+         "--pipeline", "ftlpu-kernel-to-kernel"], base / "kernel.log")
     projections = []
     for block in args.block_n:
         case = root / f"triton-n{block}"
@@ -198,11 +193,11 @@ def main():
         if block is not None:
             selection = ["--triton-kernels", manifest, "--triton-block-n", block]
             run([args.opt.resolve(), "--input", source, "--output",
-                 case / "projection.kernel.mlir", "--pipeline", "ftlpu-stablehlo-to-kernel",
+                 case / "projection.kernel.mlir", "--pipeline", "ftlpu-kernel-to-kernel",
                  *target, *selection], case / "kernel.log")
         for level in ("stream", "schedule", "commands"):
             run([args.opt.resolve(), "--input", source, "--output", case / f"projection.{level}.mlir",
-                 "--pipeline", f"ftlpu-stablehlo-to-{level}", "--mxm-execution", "vector",
+                 "--pipeline", f"ftlpu-kernel-to-{level}", "--mxm-execution", "vector",
                  *target, *selection],
                 case / f"{level}.log")
         schedule = case / "projection.schedule.mlir"

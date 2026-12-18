@@ -30,7 +30,7 @@ def main() -> None:
     args = parser.parse_args()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    run(args.tool, args.input, args.output, "ftlpu-stablehlo-to-stream")
+    run(args.tool, args.input, args.output, "ftlpu-kernel-to-stream")
     text = args.output.read_text(encoding="utf-8")
 
     expected_counts = {
@@ -55,7 +55,6 @@ def main() -> None:
         "ftlpu.stream.attention",
         "ftlpu.tensor.attention",
         "ftlpu.kernel.attention",
-        "stablehlo.",
     )
     present = [operation for operation in forbidden if operation in text]
     if present:
@@ -91,7 +90,7 @@ def main() -> None:
         raise AssertionError("attention Stream tasks are not connected by the expected SSA DAG")
 
     roundtrip = args.output.with_suffix(".roundtrip.mlir")
-    run(args.tool, args.output, roundtrip, "ftlpu-stablehlo-to-kernel")
+    run(args.tool, args.output, roundtrip, "ftlpu-kernel-to-kernel")
     roundtrip_text = roundtrip.read_text(encoding="utf-8")
     for operation, expected in expected_counts.items():
         if roundtrip_text.count(operation) != expected:

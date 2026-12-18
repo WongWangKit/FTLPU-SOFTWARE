@@ -1,285 +1,111 @@
-#!/usr/bin/env python3
-"""Generate a seq32 dense decoder StableHLO graph, optionally with QKV bias."""
-
-from __future__ import annotations
-
+"""Generate a static W8A16 decoder in public Kernel IR."""
 import argparse
-import math
-import re
 from pathlib import Path
+import re
 
 
-def format_float(value: float) -> str:
-    return f"{value:.6e}"
+class Kernel:
+    def __init__(self, name, rows, hidden, scales=None):
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.$]*", name):
+            raise ValueError("invalid MLIR function name")
+        self.name, self.rows, self.hidden = name, rows, hidden
+        self.inputs, self.body, self.types = [], [], {}
+        self.scales = scales
+        self.x = self.argument(f"{rows}x{hidden}xbf16")
+
+    def argument(self, spec):
+        name = f"%arg{len(self.inputs)}"
+        self.types[name] = f"tensor<{spec}>"
+        self.inputs.append(f"{name}: {self.types[name]}")
+        return name
+
+    def op(self, kind, args, result=None, attrs=""):
+        name = f"%{len(self.body)}"
+        self.types[name] = f"tensor<{result}>" if result else self.types[args[0]]
+        signature = ", ".join(self.types[arg] for arg in args)
+        self.body.append(f'    {name} = "ftlpu.kernel.{kind}"({", ".join(args)}) '
+                         f'{{{attrs}}} : ({signature}) -> {self.types[name]}')
+        return name
+
+    def linear(self, x, w, role, dtype="bf16"):
+        k, n, _ = self.types[w][7:-1].split("x")
+        scale = self.scales[role] if self.scales is not None else 1.
+        return self.op("matmul", [x, w], f"{self.rows}x{n}x{dtype}",
+                       f'm={self.rows}:i64, k={k}:i64, n={n}:i64, unit="MXM", rhs_scale={scale:.9e}:f32')
+
+    def ffn(self, x, intermediate):
+        gate, up = (self.argument(f"{self.hidden}x{intermediate}xi8") for _ in range(2))
+        down = self.argument(f"{intermediate}x{self.hidden}xi8")
+        g = self.linear(x, gate, "gate", "f32")
+        u = self.linear(x, up, "up", "f32")
+        product = self.op("elementwise", [self.op("swish", [g]), u], attrs='kind="multiply"')
+        return self.linear(product, down, "down")
+
+    def module(self, result):
+        ty = self.types[result]
+        return "\n".join(["module {", f"  func.func @{self.name}({', '.join(self.inputs)}) -> {ty} {{",
+                          *self.body, f"    return {result} : {ty}", "  }", "}", ""])
 
 
-def section_replace(text: str, begin: str, end: str, old: str, new: str) -> str:
-    first = text.index(begin)
-    last = text.index(end, first)
-    return text[:first] + text[first:last].replace(old, new) + text[last:]
+def generate(*, name: str, hidden: int, intermediate: int, query_heads: int,
+             kv_heads: int, head_dim: int, rope_theta: float, rms_norm_eps: float,
+             residual_scale: float = 1., rotary_dim=None, rope_attention_factor=1.,
+             attention_bias=False, inverse_frequencies=None, qk_norm=False, rows=32) -> str:
+    if min(hidden, intermediate, query_heads, kv_heads, head_dim, rows) < 1 or query_heads % kv_heads:
+        raise ValueError("invalid dimensions or grouped query geometry")
+    rotary = head_dim if rotary_dim is None else rotary_dim
+    if head_dim % 2 or rotary % 2 or not 0 < rotary <= head_dim:
+        raise ValueError("invalid rotary width")
+    graph = Kernel(name, rows, hidden)
+    arg, op = graph.argument, graph.op
+    q, k, d = query_heads, kv_heads, head_dim
+    widths = [q*d, k*d, k*d]
 
+    def norm(x, width):
+        return op("rms_norm", [x, arg(f"{width}xbf16")],
+                  attrs=f"axis=-1:i64, epsilon={rms_norm_eps:.9e}:f32")
 
-def transform_tensor_types(
-    text: str,
-    *,
-    hidden: int,
-    intermediate: int,
-    query_heads: int,
-    kv_heads: int,
-    head_dim: int,
-) -> str:
-    half = head_dim // 2
-    kv_width = kv_heads * head_dim
-    groups = query_heads // kv_heads
+    def residual(x, y):
+        if residual_scale != 1.:
+            y = op("elementwise", [y, y], attrs=f'kind="multiply", rhs_immediate={residual_scale:.9e}:f32')
+        return op("elementwise", [x, y], attrs='kind="add"')
 
-    def transform(match: re.Match[str]) -> str:
-        body = match.group(1)
-        shaped = re.fullmatch(r"([0-9x]+)x(bf16|f32|i8|i32|i1)", body)
-        if shaped is None:
-            return match.group(0)
-        dims = [int(value) for value in shaped.group(1).split("x")]
-        original = list(dims)
-        for index, value in enumerate(original):
-            if value == 1536:
-                dims[index] = hidden
-            elif value == 8960:
-                dims[index] = intermediate
-            elif value == 256:
-                dims[index] = kv_width
-            elif value == 12:
-                dims[index] = query_heads
-            elif value == 128:
-                dims[index] = head_dim
-            elif value == 64:
-                dims[index] = half
-            elif value == 6:
-                dims[index] = groups
-            elif value == 2:
-                is_rope_pair = index == len(original) - 1 and (
-                    index > 0 and original[index - 1] == 64
-                )
-                if not is_rope_pair:
-                    dims[index] = kv_heads
-        return "tensor<" + "x".join(str(value) for value in dims) + (
-            "x" + shaped.group(2) + ">"
-        )
-
-    return re.sub(r"tensor<([^>]+)>", transform, text)
-
-
-def generate(
-    source: Path,
-    *,
-    name: str,
-    hidden: int,
-    intermediate: int,
-    query_heads: int,
-    kv_heads: int,
-    head_dim: int,
-    rope_theta: float,
-    rms_norm_eps: float,
-    residual_scale: float = 1.0,
-    rotary_dim: int | None = None,
-    rope_attention_factor: float = 1.0,
-    attention_bias: bool = False,
-) -> str:
-    if query_heads % kv_heads:
-        raise ValueError("query heads must be divisible by KV heads")
-    if head_dim % 2:
-        raise ValueError("head dimension must be even")
-    text = source.read_text(encoding="utf-8")
-    text = text.replace("qwen2_5_1_5b_decoder_layer_seq32", name)
-
-    if not attention_bias:
-        for line in (
-            "      %query_bias: tensor<1536xbf16>,\n",
-            "      %key_bias: tensor<256xbf16>,\n",
-            "      %value_bias: tensor<256xbf16>,\n",
-        ):
-            text = text.replace(line, "")
-        bias_begin = text.index("    %attention_query_bias_2d")
-        heads_begin = text.index("    %attention_query_heads", bias_begin)
-        text = text[:bias_begin] + text[heads_begin:]
-        text = text.replace("%attention_query_biased", "%attention_query_2d")
-        text = text.replace("%attention_key_biased", "%attention_key_2d")
-        text = text.replace("%attention_value_biased", "%attention_value_2d")
-
-    text = transform_tensor_types(
-        text,
-        hidden=hidden,
-        intermediate=intermediate,
-        query_heads=query_heads,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-    )
-    query_width = query_heads * head_dim
-    if query_width != hidden:
-        hidden_square = f"{hidden}x{hidden}"
-        query_weight_shape = f"{hidden}x{query_width}"
-        output_weight_shape = f"{query_width}x{hidden}"
-        text = text.replace(
-            f"%query_weight: tensor<{hidden_square}xi8>",
-            f"%query_weight: tensor<{query_weight_shape}xi8>",
-        )
-        text = text.replace(
-            f"%output_weight: tensor<{hidden_square}xi8>",
-            f"%output_weight: tensor<{output_weight_shape}xi8>",
-        )
-        text = section_replace(
-            text, "%attention_query_weight_bf16",
-            "%attention_key_weight_bf16", hidden_square,
-            query_weight_shape,
-        )
-        text = section_replace(
-            text, "%attention_output_weight_bf16",
-            "%attention_query_2d", hidden_square,
-            output_weight_shape,
-        )
-        query_begin = text.index("    %attention_query_2d")
-        key_begin = text.index("    %attention_key_2d", query_begin)
-        query_section = text[query_begin:key_begin]
-        query_section = query_section.replace(hidden_square, query_weight_shape)
-        query_section = query_section.replace(
-            f"tensor<32x{hidden}xbf16>",
-            f"tensor<32x{query_width}xbf16>",
-        )
-        # The dot input remains hidden-wide even though its result is wider.
-        query_section = query_section.replace(
-            f"(tensor<32x{query_width}xbf16>, "
-            f"tensor<{query_weight_shape}xbf16>)",
-            f"(tensor<32x{hidden}xbf16>, "
-            f"tensor<{query_weight_shape}xbf16>)",
-        )
-        text = text[:query_begin] + query_section + text[key_begin:]
-
-        text = text.replace(
-            "%attention_query_heads = stablehlo.reshape %attention_query_2d :\n"
-            f"        (tensor<32x{hidden}xbf16>)",
-            "%attention_query_heads = stablehlo.reshape %attention_query_2d :\n"
-            f"        (tensor<32x{query_width}xbf16>)",
-        )
-        context_begin = text.index("    %attention_context_shd")
-        residual_begin = text.index("    %residual1", context_begin)
-        context = text[context_begin:residual_begin]
-        context = context.replace(
-            f"tensor<32x{hidden}xbf16>",
-            f"tensor<32x{query_width}xbf16>",
-        )
-        context = context.replace(
-            f"tensor<{hidden_square}xbf16>",
-            f"tensor<{output_weight_shape}xbf16>",
-        )
-        context = context.replace(
-            f"tensor<32x{query_width}xbf16>, "
-            f"tensor<{output_weight_shape}xbf16>) -> "
-            f"tensor<32x{query_width}xbf16>",
-            f"tensor<32x{query_width}xbf16>, "
-            f"tensor<{output_weight_shape}xbf16>) -> "
-            f"tensor<32x{hidden}xbf16>",
-        )
-        text = text[:context_begin] + context + text[residual_begin:]
-    half = head_dim // 2
-    groups = query_heads // kv_heads
-    text = text.replace(
-        "array<i64: 32, 12, 64,", f"array<i64: 32, {query_heads}, {half},"
-    )
-    text = text.replace(
-        "array<i64: 32, 2, 64,", f"array<i64: 32, {kv_heads}, {half},"
-    )
-    text = text.replace(
-        "dense<1.536000e+03>", f"dense<{format_float(float(hidden))}>"
-    )
-    text = text.replace(
-        "dense<1.000000e+06>", f"dense<{format_float(rope_theta)}>"
-    )
-    text = text.replace(
-        "dense<-1.562500e-02>",
-        f"dense<{format_float(-2.0 / head_dim)}>",
-    )
-    text = text.replace(
-        "dense<8.838835e-02>",
-        f"dense<{format_float(1.0 / math.sqrt(head_dim))}>",
-    )
-    text = text.replace(
-        "dense<1.000000e-06>", f"dense<{format_float(rms_norm_eps)}>"
-    )
-    expected = (
-        f"tensor<32x{query_heads}x{head_dim}xbf16>",
-        f"tensor<32x{kv_heads}x{groups}x{head_dim}xbf16>",
-        f"tensor<{hidden}x{query_width}xi8>",
-        f"tensor<{query_width}x{hidden}xi8>",
-        f"tensor<{hidden}x{intermediate}xi8>",
-    )
-    missing = [marker for marker in expected if marker not in text]
-    if missing:
-        raise ValueError(f"generated decoder is missing shape markers: {missing}")
-    if residual_scale != 1.0:
-        shape = f"tensor<32x{hidden}xbf16>"
-        for result, source in (("residual1", "attention_result"), ("result", "ffn_result")):
-            marker = f"    %{result} = stablehlo.add"
-            offset = text.index(marker)
-            scalar = f"{source}_residual_scale"
-            scaled = f"{source}_residual_scaled"
-            prefix = (
-                f"    %{scalar} = stablehlo.constant dense<{format_float(residual_scale)}> : {shape}\n"
-                f"    %{scaled} = stablehlo.multiply %{source}, %{scalar} : {shape}\n"
-            )
-            suffix = text[offset:]
-            suffix = suffix.replace(f"%{source}", f"%{scaled}", 1)
-            text = text[:offset] + prefix + suffix
-    rotary_dim = head_dim if rotary_dim is None else rotary_dim
-    if not 0 < rotary_dim <= head_dim or rotary_dim % 2:
-        raise ValueError("rotary_dim must be positive, even and <= head_dim")
-    if rotary_dim != head_dim:
-        start = text.index("    %attention_frequency_index")
-        end = text.index("    %attention_query_f32", start)
-        table = text[start:end]
-        table = re.sub(rf"(?<![0-9]){head_dim // 2}(?=x|xf32|x1|>)", str(rotary_dim // 2), table)
-        # Replace the scalar exponent denominator, not the attention scale.
-        table = table.replace(format_float(-2.0 / head_dim), format_float(-2.0 / rotary_dim))
-        text = text[:start] + table + text[end:]
-        start = text.index("    %attention_query_f32")
-        end = text.index("    %attention_key_grouped", start)
-        ops = []
-        half, tail = rotary_dim // 2, head_dim - rotary_dim
-        for role, heads, result in (("query", query_heads, "attention_query_rope"),
-                                    ("key", kv_heads, "attention_key_rope_kv")):
-            stem = f"attention_{role}"
-            full = f"tensor<32x{heads}x{head_dim}xf32>"
-            part = f"tensor<32x{heads}x{half}xf32>"
-            ops.append(f"    %{stem}_f32 = stablehlo.convert %{stem}_heads : (tensor<32x{heads}x{head_dim}xbf16>) -> {full}\n")
-            for suffix, begin, stop, width in (("low", 0, half, half), ("high", half, rotary_dim, half), ("tail", rotary_dim, head_dim, tail)):
-                ops.append(f'    %{stem}_{suffix} = "stablehlo.slice"(%{stem}_f32) {{start_indices = array<i64: 0, 0, {begin}>, limit_indices = array<i64: 32, {heads}, {stop}>, strides = array<i64: 1, 1, 1>}} : ({full}) -> tensor<32x{heads}x{width}xf32>\n')
-            for product, value, trig in (("lc", "low", "cos"), ("hs", "high", "sin"), ("hc", "high", "cos"), ("ls", "low", "sin")):
-                ops.append(f"    %{stem}_{product} = stablehlo.multiply %{stem}_{value}, %attention_{trig}_{'q' if role == 'query' else 'k'} : {part}\n")
-            ops.append(f"    %{stem}_rl = stablehlo.subtract %{stem}_lc, %{stem}_hs : {part}\n")
-            ops.append(f"    %{stem}_rh = stablehlo.add %{stem}_hc, %{stem}_ls : {part}\n")
-            ops.append(f'    %{stem}_rope_f32 = "stablehlo.concatenate"(%{stem}_rl, %{stem}_rh, %{stem}_tail) {{dimension = 2 : i64}} : ({part}, {part}, tensor<32x{heads}x{tail}xf32>) -> {full}\n')
-            ops.append(f"    %{result} = stablehlo.convert %{stem}_rope_f32 : ({full}) -> tensor<32x{heads}x{head_dim}xbf16>\n")
-        text = text[:start] + ''.join(ops) + text[end:]
-    if rope_attention_factor != 1.0:
-        for trig, operation in (("cos", "cosine"), ("sin", "sine")):
-            marker = f"    %attention_{trig} = stablehlo.{operation} %attention_angle : tensor<32x{rotary_dim // 2}xf32>"
-            shape = f"tensor<32x{rotary_dim // 2}xf32>"
-            text = text.replace(marker,
-                f"    %attention_{trig}_raw = stablehlo.{operation} %attention_angle : {shape}\n"
-                f"    %attention_{trig}_factor_scalar = stablehlo.constant dense<{format_float(rope_attention_factor)}> : tensor<f32>\n"
-                f"    %attention_{trig}_factor = stablehlo.broadcast_in_dim %attention_{trig}_factor_scalar, dims = [] : (tensor<f32>) -> {shape}\n"
-                f"    %attention_{trig} = stablehlo.multiply %attention_{trig}_raw, %attention_{trig}_factor : {shape}")
-    return text
+    x = norm(graph.x, hidden)
+    projected = [graph.linear(x, arg(f"{hidden}x{width}xi8"), role)
+                 for width, role in zip(widths, ("query", "key", "value"))]
+    output_weight = arg(f"{q*d}x{hidden}xi8")
+    if attention_bias:
+        projected = [op("bias_add", [v, arg(f"{w}xbf16")]) for v, w in zip(projected, widths)]
+    values = []
+    for i, (v, count) in enumerate(zip(projected, [q, k, k])):
+        if qk_norm and i < 2:
+            v = norm(op("reshape", [v], f"{rows*count}x{d}xbf16"), d)
+        values.append(op("reshape", [v], f"{rows}x{count}x{d}xbf16"))
+    for i, count in enumerate([q, k]):
+        attrs = (f"heads={count}:i64, head_dim={d}:i64, rotary_dim={rotary}:i64, "
+                 f"theta={rope_theta:.9e}:f32, attention_factor={rope_attention_factor:.9e}:f32")
+        if inverse_frequencies is not None:
+            if len(inverse_frequencies) != rotary//2:
+                raise ValueError("RoPE frequency length mismatch")
+            freq = ", ".join(f"{float(v):.9e}" for v in inverse_frequencies)
+            attrs += f", inverse_frequencies=dense<[{freq}]>:tensor<{rotary//2}xf32>"
+        values[i] = op("rope", [values[i]], attrs=attrs)
+    for i in (1, 2):
+        values[i] = op("gqa_broadcast", [values[i]], f"{rows}x{q}x{d}xbf16",
+                       f"kv_heads={k}:i64, query_heads={q}:i64")
+    perm = "permutation=array<i64: 1, 0, 2>"
+    query, key, value = [op("transpose", [v], f"{q}x{rows}x{d}xbf16", perm) for v in values]
+    scores = op("batch_matmul", [query, key], f"{q}x{rows}x{rows}xbf16", 'role="qk", transpose_rhs=true')
+    probs = op("softmax", [scores], attrs=f"axis=-1:i64, causal=true, scale={d**-.5:.9e}:f32")
+    context = op("batch_matmul", [probs, value], f"{q}x{rows}x{d}xbf16", 'role="pv", transpose_rhs=false')
+    context = op("transpose", [context], f"{rows}x{q}x{d}xbf16", perm)
+    context = op("reshape", [context], f"{rows}x{q*d}xbf16")
+    x = residual(graph.x, graph.linear(context, output_weight, "output"))
+    return graph.module(residual(x, graph.ffn(norm(x, hidden), intermediate)))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    here = Path(__file__).resolve().parent
-    parser.add_argument(
-        "--source",
-        type=Path,
-        default=(
-            here.parent / "examples" / "qwen2_5_1_5b_decoder_layer"
-            / "decoder_layer_seq32.stablehlo.mlir"
-        ),
-    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--hidden-size", type=int, required=True)
@@ -294,7 +120,6 @@ def main() -> None:
     parser.add_argument("--rope-attention-factor", type=float, default=1.0)
     args = parser.parse_args()
     text = generate(
-        args.source,
         name=args.name,
         hidden=args.hidden_size,
         intermediate=args.intermediate_size,

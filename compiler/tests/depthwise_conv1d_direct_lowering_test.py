@@ -33,18 +33,18 @@ def main() -> None:
     args = parser.parse_args()
 
     tensor = run(args.tool, args.input, args.output_dir / "conv.tensor.mlir",
-                 "ftlpu-stablehlo-to-tensor")
+                 "ftlpu-kernel-to-tensor")
     require(tensor, ["ftlpu.tensor.depthwise_conv1d_task",
                      'lowering = "direct_closed_form"',
                      "scratch_allocations"], "Tensor IR")
 
     stream = run(args.tool, args.input, args.output_dir / "conv.stream.mlir",
-                 "ftlpu-stablehlo-to-stream")
+                 "ftlpu-kernel-to-stream")
     require(stream, ["ftlpu.stream.depthwise_conv1d_task",
                      "input_stream_base", "weight_stream_base"], "Stream IR")
 
     schedule = run(args.tool, args.input, args.output_dir / "conv.schedule.mlir",
-                   "ftlpu-stablehlo-to-schedule")
+                   "ftlpu-kernel-to-schedule")
     require(schedule, ["ftlpu.schedule.mem_transfer",
                        "ftlpu.schedule.vxm",
                        'opcode = "multiply"',
@@ -78,7 +78,7 @@ def main() -> None:
         raise AssertionError("model-specific operation leaked into hardware IR")
 
     command = run(args.tool, args.input, args.output_dir / "conv.command.mlir",
-                  "ftlpu-stablehlo-to-commands")
+                  "ftlpu-kernel-to-commands")
     require(command, ["ftlpu.command.macro",
                       "ftlpu.command.vxm",
                       'name = "depthwise_conv1d"'], "Command IR")

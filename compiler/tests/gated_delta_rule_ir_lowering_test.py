@@ -27,7 +27,7 @@ def main() -> None:
 
     tensor = lower(args.tool, args.input,
                    args.output_dir / "delta.tensor.mlir",
-                   "ftlpu-stablehlo-to-tensor")
+                   "ftlpu-kernel-to-tensor")
     for required in (
         "ftlpu.tensor.gated_delta_rule_task",
         'kind = "fp32_quad_planar"',
@@ -41,7 +41,7 @@ def main() -> None:
 
     stream = lower(args.tool, args.input,
                    args.output_dir / "delta.stream.mlir",
-                   "ftlpu-stablehlo-to-stream")
+                   "ftlpu-kernel-to-stream")
     for required in (
         "ftlpu.stream.gated_delta_rule_task",
         "input_stream_bases",
@@ -55,7 +55,7 @@ def main() -> None:
 
     schedule = lower(args.tool, args.input,
                      args.output_dir / "delta.schedule.mlir",
-                     "ftlpu-stablehlo-to-schedule")
+                     "ftlpu-kernel-to-schedule")
     for required in (
         "ftlpu.schedule.mem_transfer",
         "ftlpu.schedule.vxm",
@@ -70,7 +70,7 @@ def main() -> None:
 
     command = lower(args.tool, args.input,
                     args.output_dir / "delta.command.mlir",
-                    "ftlpu-stablehlo-to-commands")
+                    "ftlpu-kernel-to-commands")
     for required in (
         "ftlpu.command.macro",
         "ftlpu.command.vxm",

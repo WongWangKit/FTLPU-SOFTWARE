@@ -72,7 +72,7 @@ void requireKernelInput(Function f) {
             for (auto field:op->getAttrs()) requireSymbolicField(field,name);
         if (name.starts_with("ftlpu.plan.") || name.starts_with("ftlpu.tensor.") ||
             name.starts_with("ftlpu.stream.") || name.starts_with("ftlpu.schedule.") ||
-            name.starts_with("ftlpu.command.") || name.starts_with("stablehlo."))
+            name.starts_with("ftlpu.command."))
             throw std::runtime_error("expected Kernel IR before memory planning, found "+name.str());
     });
 }

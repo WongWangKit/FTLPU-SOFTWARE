@@ -17,7 +17,7 @@ def main(tool):
         config = directory / "target.json"
         output = directory / "lowered.mlir"
         command = [tool, "--input", source, "--output", output,
-                   "--target-config", config, "--pipeline", "ftlpu-stablehlo-to-kernel"]
+                   "--target-config", config, "--pipeline", "ftlpu-kernel-to-kernel"]
         for memory, rate, percent in [
             ({}, 51200, 90),
             ({legacy: 25600, efficiency: 80}, 25600, 80),

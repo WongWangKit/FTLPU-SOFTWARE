@@ -85,14 +85,14 @@ def main() -> None:
                         default="tail")
     args = parser.parse_args()
 
-    stablehlo = args.input.read_text(encoding="utf-8")
+    kernel = args.input.read_text(encoding="utf-8")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(args.input, args.output_dir / "ffn.stablehlo.mlir")
-    require(stablehlo, ["tensor<32x576xbf16>", "tensor<576x1536xi8>",
-                        "tensor<1536x576xi8>", "stablehlo.logistic"], "StableHLO")
+    shutil.copyfile(args.input, args.output_dir / "ffn.input.mlir")
+    require(kernel, ["tensor<32x576xbf16>", "tensor<576x1536xi8>",
+                        "tensor<1536x576xi8>", "ftlpu.kernel.swish"], "Kernel")
 
     kernel = run(args.tool, args.input, args.output_dir / "ffn.kernel.mlir",
-                 "ftlpu-stablehlo-to-kernel", args.ffn_schedule)
+                 "ftlpu-kernel-to-kernel", args.ffn_schedule)
     require(kernel, ["ftlpu.kernel.matmul", "ftlpu.kernel.swish",
                      "ftlpu.kernel.elementwise", "k = 576 : i64",
                      "n = 1536 : i64", "n = 576 : i64"], "Kernel")
@@ -102,7 +102,7 @@ def main() -> None:
         raise AssertionError("FFN must contain gate, up, and down matmuls")
 
     tensor = run(args.tool, args.input, args.output_dir / "ffn.tensor.mlir",
-                 "ftlpu-stablehlo-to-tensor", args.ffn_schedule)
+                 "ftlpu-kernel-to-tensor", args.ffn_schedule)
     require(tensor, ["ftlpu.tensor.matmul_task", "ftlpu.tensor.swish_task",
                      "ftlpu.tensor.elementwise_task",
                      "result_allocations = []", "base_row = 0 : i64",
@@ -116,7 +116,7 @@ def main() -> None:
         raise AssertionError("Tensor IR must not contain the legacy compound FFN op")
 
     stream = run(args.tool, args.input, args.output_dir / "ffn.stream.mlir",
-                 "ftlpu-stablehlo-to-stream", args.ffn_schedule)
+                 "ftlpu-kernel-to-stream", args.ffn_schedule)
     require(stream, ["ftlpu.stream.matmul_task", "ftlpu.stream.swish_task",
                      "ftlpu.stream.elementwise_task",
                      'kind = "multiply"', 'kind = "add_quant"',
@@ -129,7 +129,7 @@ def main() -> None:
         raise AssertionError("Stream IR must not contain the legacy compound FFN op")
 
     schedule = run(args.tool, args.input, args.output_dir / "ffn.schedule.mlir",
-                   "ftlpu-stablehlo-to-schedule", args.ffn_schedule)
+                   "ftlpu-kernel-to-schedule", args.ffn_schedule)
     require(schedule, ["ftlpu.schedule.mem_transfer",
                        "ftlpu.schedule.mxm_issue",
                        "ftlpu.schedule.mxm_dequant",
@@ -194,7 +194,7 @@ def main() -> None:
                 "Fused Schedule")
 
     command = run(args.tool, args.input, args.output_dir / "ffn.command.mlir",
-                  "ftlpu-stablehlo-to-commands", args.ffn_schedule)
+                  "ftlpu-kernel-to-commands", args.ffn_schedule)
     require(command, ["ftlpu.command.binding", "ftlpu.command.mem",
                       "ftlpu.command.mxm", "ftlpu.command.vxm",
                       'element_type = "bf16"',

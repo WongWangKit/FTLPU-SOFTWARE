@@ -21,7 +21,7 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
     a.output.parent.mkdir(parents=True,exist_ok=True)
-    source=a.output.with_suffix('.stablehlo.mlir')
+    source=a.output.with_suffix('.kernel.mlir')
     source.write_text(source_ir_for_fixture(a.model),encoding='utf-8')
     subprocess.run([str(a.compiler), '--input',str(source),'--output',str(a.output),
         '--target-config',str(a.target_config),'--weight-bank','1',

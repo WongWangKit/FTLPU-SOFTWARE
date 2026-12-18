@@ -32,15 +32,15 @@ def main() -> None:
     args = parser.parse_args()
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    example = Path(__file__).resolve().parents[1] / 'examples/rmsnorm/rmsnorm_32x1536.stablehlo.mlir'
-    stablehlo = output / 'rmsnorm_1x1536.stablehlo.mlir'
+    example = Path(__file__).resolve().parents[1] / 'examples/rmsnorm/rmsnorm_32x1536.kernel.mlir'
+    kernel = output / 'rmsnorm_1x1536.kernel.mlir'
     source = example.read_text(encoding='utf-8')
     source = source.replace('32x1536', '1x1536').replace('tensor<32x', 'tensor<1x')
-    stablehlo.write_text(source, encoding='utf-8')
+    kernel.write_text(source, encoding='utf-8')
     schedule = output / 'rmsnorm_1x1536.schedule.mlir'
     binary = output / 'rmsnorm_1x1536.ftlpu'
-    run([str(args.opt.resolve()), '--input', str(stablehlo), '--output', str(schedule),
-         '--pipeline', 'ftlpu-stablehlo-to-schedule', '--target-config',
+    run([str(args.opt.resolve()), '--input', str(kernel), '--output', str(schedule),
+         '--pipeline', 'ftlpu-kernel-to-schedule', '--target-config',
          str(args.target_config.resolve()), '--weight-bank', '1'],
         output / 'compile-schedule.log')
     run([str(args.compile.resolve()), '--input', str(schedule), '--input-stage',

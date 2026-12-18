@@ -1,0 +1,330 @@
+{
+  "current": {
+    "Q4-QK-MAX": {
+      "path": "out/model-regression/20261218T063141398303Z/Q4-QK-MAX/data",
+      "perf": {
+        "id": "Q4-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "871d59c0ebfc252b0fdc73cd837cdb3350603f4de62dda9eb82ea472ed1c0d25",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 262656,
+          "ready_exclusive": 5089,
+          "readback_cycles": 212,
+          "inputs_sha256": "078f15af73549cbbaaa2bf93747d06573112a4bcaa6e8a3125c6b20399cf78d0",
+          "source": "QKᵀ 4×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4257,5089)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 5089,
+          "cycles": 5089,
+          "mxm": 0.00039300451955197487,
+          "vxm": 0.0,
+          "mac": 0.00012600707408135195
+        },
+        "net": {
+          "cycles": 832,
+          "invocation_cycles": 832,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 4257,
+          "mxm_slot_cycles": 8,
+          "mxm": 0.002403846153846154,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 0.000770733173076923
+        }
+      },
+      "summary": {
+        "shape": [
+          4,
+          128,
+          513
+        ],
+        "exact_fp32": 2052,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "7844e887fca1e4a32b61718fa1017ad6a4118e008103cf522613ca26b66d730c",
+        "actual.0.bin": "e36e85ca7ff22f8cda2493e110eac9931d0185b4e1db069495d88b4135b7b940",
+        "actual.runtime.ftlpu": "7844e887fca1e4a32b61718fa1017ad6a4118e008103cf522613ca26b66d730c",
+        "runtime_icu_programs/index.csv": "df4e4f68bbe74fe9f41a89663d37d9f2b8681db9be31addacaac24b160991e3c"
+      }
+    },
+    "DS-QK-MAX": {
+      "path": "out/model-regression/20261218T063141398303Z/DS-QK-MAX/data",
+      "perf": {
+        "id": "DS-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "e1389d5363d9fc957268914df8a18c66cb6b06f60545da47e1579b75cf4bda7d",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 2101248,
+          "ready_exclusive": 5231,
+          "readback_cycles": 1200,
+          "inputs_sha256": "31797fd71dc4060bc6f37b3bcf2aace2d211546b13862183937ffc69878bea96",
+          "source": "QKᵀ 32×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4371,5231)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 5231,
+          "cycles": 5231,
+          "mxm": 0.003058688587268209,
+          "vxm": 0.0,
+          "mac": 0.0009806920282928694
+        },
+        "net": {
+          "cycles": 860,
+          "invocation_cycles": 860,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 4371,
+          "mxm_slot_cycles": 64,
+          "mxm": 0.018604651162790697,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 0.005965116279069768
+        }
+      },
+      "summary": {
+        "shape": [
+          32,
+          128,
+          513
+        ],
+        "exact_fp32": 16416,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "3060f7e09512c654e4102c848c2c6802d96f9b8c3b77902f51a7fa395042848a",
+        "actual.0.bin": "6e042077af2c799a54c1a8c869bd4dd51c8d57267b39042ea2a300491ed071f7",
+        "actual.runtime.ftlpu": "3060f7e09512c654e4102c848c2c6802d96f9b8c3b77902f51a7fa395042848a",
+        "runtime_icu_programs/index.csv": "d02970d4ca1f1c54fe8f0fab63a0ebc7e8501d6ca83fbc741f99b0992620fdf5"
+      }
+    },
+    "H3-JOINT-QK-MAX": {
+      "path": "out/model-regression/20261218T063141398303Z/H3-JOINT-QK-MAX/data",
+      "perf": {
+        "id": "H3-JOINT-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "0b2480d15e7b2453a7c67a2a57de2c995c677de9e8e89eacc0b008e480c71a9d",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 8192,
+          "ready_exclusive": 2737,
+          "readback_cycles": 212,
+          "inputs_sha256": "07e1671ce957511fdd9bc2eb450dba38caa69c0f65bf1c2bc77b86c7ec276ce9",
+          "source": "QKᵀ 8×128×8，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [2221,2737)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 2737,
+          "cycles": 2737,
+          "mxm": 0.0007307270734380709,
+          "vxm": 0.0,
+          "mac": 7.3072707343807085e-06
+        },
+        "net": {
+          "cycles": 516,
+          "invocation_cycles": 516,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 2221,
+          "mxm_slot_cycles": 8,
+          "mxm": 0.003875968992248062,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 3.875968992248062e-05
+        }
+      },
+      "summary": {
+        "shape": [
+          8,
+          128,
+          8
+        ],
+        "exact_fp32": 64,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "26d53e413938e6d616baab40a795869244b5d565930996c6355cd99e853ac489",
+        "actual.0.bin": "1d675ef60523f119c8b95dfc336043820a7e69e175e852b56b7f9947308b9eea",
+        "actual.runtime.ftlpu": "26d53e413938e6d616baab40a795869244b5d565930996c6355cd99e853ac489",
+        "runtime_icu_programs/index.csv": "b9ddef95cab4cd1bd48343f2dde7743309fb5f3ce4ef1f8648bf42df6b3dc2e9"
+      }
+    }
+  },
+  "previous": {
+    "Q4-QK-MAX": {
+      "path": "out/model-regression/20261218T051021282932Z/Q4-QK-MAX/data",
+      "perf": {
+        "id": "Q4-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "871d59c0ebfc252b0fdc73cd837cdb3350603f4de62dda9eb82ea472ed1c0d25",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 262656,
+          "ready_exclusive": 5089,
+          "readback_cycles": 212,
+          "inputs_sha256": "078f15af73549cbbaaa2bf93747d06573112a4bcaa6e8a3125c6b20399cf78d0",
+          "source": "QKᵀ 4×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4257,5089)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 5089,
+          "cycles": 5089,
+          "mxm": 0.00039300451955197487,
+          "vxm": 0.0,
+          "mac": 0.00012600707408135195
+        },
+        "net": {
+          "cycles": 832,
+          "invocation_cycles": 832,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 4257,
+          "mxm_slot_cycles": 8,
+          "mxm": 0.002403846153846154,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 0.000770733173076923
+        }
+      },
+      "summary": {
+        "shape": [
+          4,
+          128,
+          513
+        ],
+        "exact_fp32": 2052,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "7844e887fca1e4a32b61718fa1017ad6a4118e008103cf522613ca26b66d730c",
+        "actual.0.bin": "e36e85ca7ff22f8cda2493e110eac9931d0185b4e1db069495d88b4135b7b940",
+        "actual.runtime.ftlpu": "7844e887fca1e4a32b61718fa1017ad6a4118e008103cf522613ca26b66d730c",
+        "runtime_icu_programs/index.csv": "df4e4f68bbe74fe9f41a89663d37d9f2b8681db9be31addacaac24b160991e3c"
+      }
+    },
+    "DS-QK-MAX": {
+      "path": "out/model-regression/20261218T051021282932Z/DS-QK-MAX/data",
+      "perf": {
+        "id": "DS-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "e1389d5363d9fc957268914df8a18c66cb6b06f60545da47e1579b75cf4bda7d",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 2101248,
+          "ready_exclusive": 5231,
+          "readback_cycles": 1200,
+          "inputs_sha256": "31797fd71dc4060bc6f37b3bcf2aace2d211546b13862183937ffc69878bea96",
+          "source": "QKᵀ 32×128×513，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [4371,5231)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 5231,
+          "cycles": 5231,
+          "mxm": 0.003058688587268209,
+          "vxm": 0.0,
+          "mac": 0.0009806920282928694
+        },
+        "net": {
+          "cycles": 860,
+          "invocation_cycles": 860,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 4371,
+          "mxm_slot_cycles": 64,
+          "mxm": 0.018604651162790697,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 0.005965116279069768
+        }
+      },
+      "summary": {
+        "shape": [
+          32,
+          128,
+          513
+        ],
+        "exact_fp32": 16416,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "3060f7e09512c654e4102c848c2c6802d96f9b8c3b77902f51a7fa395042848a",
+        "actual.0.bin": "6e042077af2c799a54c1a8c869bd4dd51c8d57267b39042ea2a300491ed071f7",
+        "actual.runtime.ftlpu": "3060f7e09512c654e4102c848c2c6802d96f9b8c3b77902f51a7fa395042848a",
+        "runtime_icu_programs/index.csv": "d02970d4ca1f1c54fe8f0fab63a0ebc7e8501d6ca83fbc741f99b0992620fdf5"
+      }
+    },
+    "H3-JOINT-QK-MAX": {
+      "path": "out/model-regression/20261218T051021282932Z/H3-JOINT-QK-MAX/data",
+      "perf": {
+        "id": "H3-JOINT-QK-MAX",
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73",
+        "trace_sha256": "0b2480d15e7b2453a7c67a2a57de2c995c677de9e8e89eacc0b008e480c71a9d",
+        "contract": "124f277b77a6f52349ece35d7f0b3c78e415370e206fb67f1273aca4d0433ff6",
+        "meta": {
+          "mxm_per_side": 2,
+          "vxm_slots": 16,
+          "mac_per_mxm_cycle": 102400,
+          "logical_macs": 8192,
+          "ready_exclusive": 2737,
+          "readback_cycles": 212,
+          "inputs_sha256": "07e1671ce957511fdd9bc2eb450dba38caa69c0f65bf1c2bc77b86c7ec276ce9",
+          "source": "QKᵀ 8×128×8，输入 x.bin、w.bin。按硬件拓扑和实际流水，调用 [2221,2737)。"
+        },
+        "total": {
+          "start_cycle": 0,
+          "end_cycle_exclusive": 2737,
+          "cycles": 2737,
+          "mxm": 0.0007307270734380709,
+          "vxm": 0.0,
+          "mac": 7.3072707343807085e-06
+        },
+        "net": {
+          "cycles": 516,
+          "invocation_cycles": 516,
+          "idle_page_wait_cycles": 0,
+          "outside_invocation_cycles": 2221,
+          "mxm_slot_cycles": 8,
+          "mxm": 0.003875968992248062,
+          "vxm_slot_cycles": 0,
+          "vxm": 0.0,
+          "mac": 3.875968992248062e-05
+        }
+      },
+      "summary": {
+        "shape": [
+          8,
+          128,
+          8
+        ],
+        "exact_fp32": 64,
+        "host_operations": 0,
+        "target_hash": "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
+      },
+      "hashes": {
+        "projection.ftlpu": "26d53e413938e6d616baab40a795869244b5d565930996c6355cd99e853ac489",
+        "actual.0.bin": "1d675ef60523f119c8b95dfc336043820a7e69e175e852b56b7f9947308b9eea",
+        "actual.runtime.ftlpu": "26d53e413938e6d616baab40a795869244b5d565930996c6355cd99e853ac489",
+        "runtime_icu_programs/index.csv": "b9ddef95cab4cd1bd48343f2dde7743309fb5f3ce4ef1f8648bf42df6b3dc2e9"
+      }
+    }
+  }
+}

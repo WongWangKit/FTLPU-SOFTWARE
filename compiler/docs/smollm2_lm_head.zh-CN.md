@@ -12,15 +12,12 @@ LM-head 权重，覆盖完整模型尺寸：
 - 权重存储：对称 per-tensor INT8
 - 计算和输出格式：BF16
 
-lowering 不是 SmolLM2 专用逻辑。输入使用标准 StableHLO 表达 INT8 权重
-转换、标量反量化和 `dot_general`，compiler 将其识别为通用 W8A16
-linear projection。
+通用 W8A16 线性投影使用 `ftlpu.kernel.matmul`，`rhs_scale` 指定 INT8 权重的反量化系数。
 
 ## Lowering 流程
 
 ```text
-StableHLO dot_general
-  -> ftlpu.kernel.matmul（M/N/K 和 rhs_scale）
+ftlpu.kernel.matmul（M/N/K 和 rhs_scale）
   -> ftlpu.tensor.projection_task kind="linear"
   -> ftlpu.stream.projection_task
   -> 精确 cycle 的 Schedule IR
@@ -78,7 +75,6 @@ cmake --build build-ftlpu-vs2026 --config Release --target smollm2_135m_lm_head_
 ```text
 build-ftlpu-vs2026/compiler/ftlpu_lower/smollm2_135m_lm_head/
   data/
-  ir/stablehlo/
   ir/kernel/
   ir/tensor/
   ir/stream/

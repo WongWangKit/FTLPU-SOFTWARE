@@ -37,7 +37,7 @@ def main() -> None:
     args = parser.parse_args()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    run(args.tool, args.input, args.output, "ftlpu-stablehlo-to-tensor")
+    run(args.tool, args.input, args.output, "ftlpu-kernel-to-tensor")
     text = args.output.read_text(encoding="utf-8")
 
     expected_counts = {
@@ -57,7 +57,6 @@ def main() -> None:
     forbidden = (
         "ftlpu.tensor.attention",
         "ftlpu.kernel.attention",
-        "stablehlo.",
     )
     present = [operation for operation in forbidden if operation in text]
     if present:
@@ -135,7 +134,7 @@ def main() -> None:
         raise AssertionError(f"Tensor attention physical layout is missing: {missing}")
 
     roundtrip = args.output.with_suffix(".roundtrip.mlir")
-    run(args.tool, args.output, roundtrip, "ftlpu-stablehlo-to-kernel")
+    run(args.tool, args.output, roundtrip, "ftlpu-kernel-to-kernel")
     roundtrip_text = roundtrip.read_text(encoding="utf-8")
     for operation, expected in expected_counts.items():
         if roundtrip_text.count(operation) != expected:
@@ -147,7 +146,7 @@ def main() -> None:
             args.tool,
             args.input,
             legacy_output,
-            "ftlpu-stablehlo-to-tensor",
+            "ftlpu-kernel-to-tensor",
             args.legacy_target_config,
         )
         legacy_text = legacy_output.read_text(encoding="utf-8")

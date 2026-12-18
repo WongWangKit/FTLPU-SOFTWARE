@@ -299,7 +299,7 @@ int64_t AttentionScheduleEmitter::emitProjections() {
         projectionHeadBlocks * layout.ropeStagingHeadStride();
     if (!rows || rows.getInt() < requiredRows) {
       op_.emitError("serial Q/K projection requires a full-head RoPE "
-                    "staging allocation; rerun StableHLO-to-Stream with "
+                    "staging allocation; rerun Kernel-to-Stream with "
                     "--projection-rope-overlap off");
       return -1;
     }

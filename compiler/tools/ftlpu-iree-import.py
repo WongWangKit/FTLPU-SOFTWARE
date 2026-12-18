@@ -14,7 +14,6 @@ from pathlib import Path
 
 
 SUPPORTED_INPUTS = {
-    "stablehlo",
     "tosa",
     "linalg",
     "mlir",
@@ -78,7 +77,7 @@ def main(argv):
     parser.add_argument(
         "--input-format",
         choices=sorted(SUPPORTED_INPUTS),
-        default="stablehlo",
+        default="mlir",
         help="Frontend MLIR dialect boundary.",
     )
     parser.add_argument(

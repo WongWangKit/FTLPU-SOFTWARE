@@ -1,13 +1,13 @@
 # Qwen2.5-1.5B decoder 层
 
-本目录提供 `seq_len=32` 和 `seq_len=128` 两套标准 StableHLO decoder 层输入。
+本目录提供 `seq_len=32` 和 `seq_len=128` 两套Kernel IR decoder 层输入。
 两者均采用 Qwen2.5-1.5B 的真实尺寸：hidden size 1536、intermediate size
 8960、12 个 Q head、2 个 KV head、head dimension 128、RoPE theta 1,000,000，
 以及 RMSNorm epsilon 1e-6。
 
 ## 当前 seq32 状态
 
-完整层流程现在把标准 StableHLO 依次 lower 到 Kernel IR、Tensor IR、Stream IR，
+完整层流程现在把Kernel IR 依次 lower 到 Plan IR、Tensor IR、Stream IR，
 再直接生成各功能单元的闭式 Schedule 域和 raw hardware Command 包。标准路径固定
 设置 `ftlpu.command_lowering = "direct"`、`ftlpu.icu_compression = "none"` 和
 `ftlpu.mem_slice_program = false`；不会先生成逐 cycle 细指令再做压缩。
@@ -121,7 +121,7 @@ RoPE staging 地址；最后一次写入完成后，才统一读取这些结果�
 K projection 和 K RoPE 也按同样顺序执行。`on` 模式保留按输出组交叠的
 projection/RoPE 流水。这个开关控制 projection 与 RoPE 的跨阶段重叠；已有的
 MXM 内部执行流水和动态 C2C 页面传输并不由它控制。分阶段使用 `ftlpu-opt` 时，
-可在 StableHLO 到 Stream 阶段设置一次；后续工具会从 IR 中继承
+可在 Kernel IR 到 Stream 阶段设置一次；后续工具会从 IR 中继承
 `ftlpu.projection_rope_overlap` 属性，也可以再次用命令行显式覆盖。
 
 seq32 串行 Q RoPE 会先把所有 A/B 乘积写入现有的按 head 分配的 product SRAM，
@@ -139,17 +139,17 @@ seq32 串行 Q RoPE 会先把所有 A/B 乘积写入现有的按 head 分配的 
 
 ```powershell
 build-ftlpu-vs2026-direct/compiler/ftlpu_opt.exe `
-  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --output build-ftlpu-vs2026-direct/qwen2_5_seq32_serial.schedule.mlir `
-  --pipeline ftlpu-stablehlo-to-schedule `
+  --pipeline ftlpu-kernel-to-schedule `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --weight-bank 0 --mxm-execution vector `
   --projection-rope-overlap off
 
 build-ftlpu-vs2026-direct/compiler/ftlpu_opt.exe `
-  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --output build-ftlpu-vs2026-direct/qwen2_5_seq32_overlap.schedule.mlir `
-  --pipeline ftlpu-stablehlo-to-schedule `
+  --pipeline ftlpu-kernel-to-schedule `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --weight-bank 0 --mxm-execution vector `
   --projection-rope-overlap on
@@ -165,7 +165,7 @@ build-ftlpu-vs2026-direct/compiler/ftlpu_opt.exe `
 python compiler/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py `
   --opt build-ftlpu-vs2026-direct/compiler/ftlpu_opt.exe `
   --compile build-ftlpu-vs2026-direct/compiler/ftlpu-compile.exe `
-  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --input compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --weight-bank 1 `
   --kv-cache-capacity 256 `
@@ -177,7 +177,7 @@ python compiler/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py `
 ```powershell
 python compiler/tests/qwen2_5_1_5b_decode_reference_test.py
 ctest --test-dir build-ftlpu-vs2026-direct -C Release `
-  -R "ffn_up_3d_lowering_test|standalone_ffn_up_3d_compile_test|ffn_swish_emitter_test|schedule_trace_weight_page_test" `
+  -R "resident_matmul_plan_test|standalone_ffn_up_native_compile_test|ffn_swish_emitter_test|schedule_trace_weight_page_test" `
   --output-on-failure
 ```
 

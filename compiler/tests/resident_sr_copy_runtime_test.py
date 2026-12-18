@@ -15,7 +15,7 @@ def main():
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     probe=out/'probe.schedule.mlir'
     subprocess.run([str(a.opt.resolve()),'--input',str(Path(__file__).parent/'Inputs/depthwise_conv1d_kernel4.kernel.mlir'),
-                    '--pipeline','ftlpu-stablehlo-to-schedule','--output',str(probe)],check=True)
+                    '--pipeline','ftlpu-kernel-to-schedule','--output',str(probe)],check=True)
     header=probe.read_text().splitlines()[0]
     target=parse_attr(header[header.index('ftlpu.target = ')+15:-3])
     rng=np.random.default_rng(35516)

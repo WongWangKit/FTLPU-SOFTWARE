@@ -40,7 +40,7 @@ def main() -> None:
         "--input",
         type=Path,
         default=repo / "results" / "qwen2_5_decoder_layer_decode"
-        / "decoder.stablehlo.mlir",
+        / "decoder.kernel.mlir",
     )
     parser.add_argument(
         "--target-config",

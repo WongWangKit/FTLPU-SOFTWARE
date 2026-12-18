@@ -7,9 +7,7 @@ source files by hand. IREE is a large MLIR-based compiler/runtime project, and
 the parts useful for FTLPU are its compiler architecture patterns and reference
 lowering path.
 
-StableHLO is the primary frontend/common model IR boundary for the FTLPU
-compiler. IREE is a reference framework and comparison tool, not the required
-long-term backend dependency.
+FTLPU uses `ftlpu.kernel` as its frontend boundary. IREE is optional for comparison.
 
 ## What To Reuse
 
@@ -25,25 +23,18 @@ The primary FTLPU compiler path should be:
 
 ```text
 model / frontend graph
-  -> StableHLO
-  -> FTLPU common tensor IR
+  -> graph.json
+  -> FTLPU Kernel IR
+  -> FTLPU Plan IR
+  -> FTLPU tensor IR
   -> FTLPU stream IR
   -> FTLPU schedule IR
+  -> FTLPU command IR
   -> .ftlpu binary
   -> CModel runtime
 ```
 
-## Common IR Boundary
-
-For the first implementation, the common IR boundary is textual MLIR using
-standard MLIR plus ML model dialects:
-
-- `builtin`, `func`, `arith`, `tensor`
-- `stablehlo` or `tosa` for frontend operator semantics
-- `linalg` for structured compute after legalization
-
-The LPU backend should not consume framework-specific graph files directly.
-Instead, it should consume StableHLO or the first FTLPU-owned common tensor IR.
+Use `ftlpu-graph-compile --emit-kernel` to emit Kernel MLIR and `ftlpu-compile --input-stage kernel` to read it. IREE staging files need a separate conversion before this step.
 
 ## Why A Submodule
 
@@ -64,17 +55,15 @@ The current repository now includes:
 
 ```text
 compiler/tools/ftlpu-iree-import.py
-compiler/examples/iree_frontend/simple_stablehlo.mlir
+compiler/examples/iree_frontend/simple_kernel.mlir
 third_party/iree
-third_party/iree_frontend/README.md
-third_party/iree_frontend/iree_frontend_manifest.json
 ```
 
 `compiler/tools/ftlpu-iree-import.py` is the first reference adapter. It can:
 
-- accept already-imported StableHLO/TOSA/Linalg MLIR;
+- accept already-imported TOSA/Linalg MLIR;
 - invoke IREE's `iree-import-onnx` tool for ONNX protobuf inputs;
-- copy StableHLO/TOSA/Linalg MLIR into the FTLPU common-IR staging format;
+- copy TOSA/Linalg MLIR into the reference staging format;
 - optionally invoke an installed `iree-compile` to lower to an IREE stage;
 - generate a command in dry-run mode for environments without IREE installed.
 
@@ -100,15 +89,6 @@ python compiler/tools/ftlpu-iree-import.py `
   --iree-stage flow `
   --onnx-opset-version 17
 ```
-
-## Milestones
-
-1. Keep ONNX-to-IREE Flow tests as reference coverage.
-2. Accept StableHLO MLIR as the primary frontend/common IR.
-3. Add shape/layout validation for LPU constraints.
-4. Lower StableHLO matmul/elementwise/post-op patterns to `ftlpu.stream`.
-5. Schedule `ftlpu.stream` to `ftlpu.schedule`.
-6. Emit `.ftlpu` binary and run through CModel runtime.
 
 ## IREE Source Areas To Study
 

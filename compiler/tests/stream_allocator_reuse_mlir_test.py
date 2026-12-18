@@ -22,7 +22,7 @@ def main():
             "--output",
             str(args.output),
             "--pipeline",
-            "ftlpu-stablehlo-to-stream",
+            "ftlpu-kernel-to-stream",
         ],
         check=True,
     )

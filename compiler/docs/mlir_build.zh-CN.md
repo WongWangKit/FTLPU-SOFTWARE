@@ -2,14 +2,10 @@
 
 [English](mlir_build.md) | [简体中文](mlir_build.zh-CN.md)
 
-`ftlpu_compiler` 直接使用 C++ MLIR API。它不会用文本解析器解析 StableHLO，
-也不会把编译器状态保存在自定义 C++ 结构体中。
-
-FTLPU 自行固定 LLVM/MLIR 和 StableHLO submodule 的版本。IREE 仅作为参考编译器，
-不在 FTLPU 编译器依赖链中。首次使用时初始化直接依赖：
+编译器使用 C++ MLIR API，构建时只需初始化 LLVM/MLIR 子模块。
 
 ```powershell
-git submodule update --init --recursive third_party/llvm-project third_party/stablehlo
+git submodule update --init --recursive third_party/llvm-project
 ```
 
 先构建 MLIR，再使用其 package 目录配置 FTLPU：
@@ -33,7 +29,7 @@ cmake -S . -B build-ftlpu-vs2026 -G Ninja `
   -DFTLPU_MLIR_DIR="$PWD/build-mlir-vs2026/lib/cmake/mlir"
 cmake --build build-ftlpu-vs2026 --target ftlpu_opt -j 8
 ctest --test-dir build-ftlpu-vs2026 --output-on-failure `
-  -R stablehlo_matmul_320_to_ftlpu_kernel_mlir_test
+  -R kernel_matmul_320_to_ftlpu_kernel_mlir_test
 ```
 
 固定的 LLVM revision 使用 VS2019 19.29 构建 `mlir-tblgen` 会失败。请使用
@@ -41,7 +37,4 @@ Visual Studio 2026，或带 MSVC 19.36 及以上工具集的新版 VS2022。
 应在 VS2026 developer command prompt 中执行这些命令；Ninja 可以避免 CMake
 generator 与 Visual Studio IDE 版本耦合。
 
-第一个可用 pass 是 `ftlpu-stablehlo-to-kernel`。它以 MLIR 方式解析 StableHLO，
-把 `stablehlo.dot_general` 重写成 `ftlpu.kernel.matmul`，并保留 SSA tensor
-操作数和结果。Tensor、Stream、Schedule 和可执行 dialect 都通过同一个 pass
-manager 上的 MLIR pass 实现。
+默认输入是 Kernel MLIR。可用 `ftlpu_opt --pipeline ftlpu-kernel-to-plan` 导出 Plan。

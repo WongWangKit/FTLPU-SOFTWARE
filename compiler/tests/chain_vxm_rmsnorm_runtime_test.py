@@ -25,7 +25,7 @@ def main():
     args = parser.parse_args()
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).resolve().parents[1] / 'examples/rmsnorm/rmsnorm_32x1536.stablehlo.mlir'
+    source = Path(__file__).resolve().parents[1] / 'examples/rmsnorm/rmsnorm_32x1536.kernel.mlir'
     binary = out / 'rmsnorm.ftlpu'
     compile_command=[str(args.compile.resolve()), '--input', str(source),
                     '--target-config', str(args.target_config.resolve()),

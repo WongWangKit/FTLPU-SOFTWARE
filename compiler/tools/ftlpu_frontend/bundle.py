@@ -1,8 +1,4 @@
-"""Versioned index over XLA's native save directory and logical ABI checks.
-
-The text reader only recognizes static ranked tensor function signatures. It
-does not verify the MLIR operation body; use stablehlo-opt for that check.
-"""
+"""Logical tensor mapping and integrity checks for a torch.export archive."""
 
 from __future__ import annotations
 
@@ -26,14 +22,14 @@ def tensor_spec(tensor) -> dict:
     if not hasattr(tensor, "shape") or not hasattr(tensor, "dtype"):
         raise ValueError("entry must use only tensor inputs and outputs")
     if any(type(dim) is not int for dim in tensor.shape):
-        raise ValueError("dynamic shapes are not supported by bundle v1")
+        raise ValueError("dynamic shapes are not supported by bundle v2")
     return {"shape": list(tensor.shape), "dtype": str(tensor.dtype).removeprefix("torch.")}
 
 
 def capture_signature(exported, model=None) -> dict:
     # Some torch versions retain mutable ATen operations until functionalizing
-    # the graph. Inspect that signature too: XLA performs functionalization and
-    # then discards mutation outputs. Do not mistake an in-place local tensor
+    # the graph. Check that signature too so that the importer never
+    # discards mutation outputs. Do not mistake an in-place local tensor
     # operation (e.g. mask construction) for a model-state mutation.
     if any(node.op == "call_function" and getattr(getattr(node.target, "_schema", None), "is_mutable", False)
            for node in exported.graph.nodes):
@@ -69,7 +65,7 @@ def capture_signature(exported, model=None) -> dict:
     nodes = {node.name: node for node in exported.graph.nodes}
     outputs = []
     for spec in exported.graph_signature.output_specs:
-        # XLA currently removes BUFFER_MUTATION outputs. Silently losing them
+        # Silently losing BUFFER_MUTATION outputs
         # would change state semantics. A wrapper can expose state as tensors.
         if spec.kind.name != "USER_OUTPUT":
             raise ValueError(f"exporter cannot preserve {spec.kind.name}; expose state as "
@@ -120,7 +116,7 @@ def ir_signature(text: str) -> dict:
     entries = list(re.finditer(r"func\.func\s+(?:(public|private)\s+)?@([\w.$-]+)\s*\(", text))
     public = [entry for entry in entries if entry[1] != "private"]
     if len(public) != 1:
-        raise ValueError("expected exactly one public StableHLO entry function")
+        raise ValueError("expected exactly one public MLIR entry function")
     entry = public[0]
     begin = entry.end() - 1
     end = _close(text, begin)
@@ -162,131 +158,44 @@ def _array_spec(path: Path, expected_dtype=None) -> dict:
 
 def _signature(spec: dict) -> dict:
     if spec.get("dynamic_dims") or any(type(dim) is not int for dim in spec["shape"]):
-        raise ValueError("dynamic exporter signatures are unsupported in bundle v1")
+        raise ValueError("dynamic exporter signatures are unsupported in bundle v2")
     return {"shape": spec["shape"], "dtype": spec["dtype"]}
 
 
-def native_index(root: Path, capture: dict, configured_inputs: list[dict]) -> dict:
-    """Join graph targets to actual function argument positions from .meta."""
-    states = {item["target"]: item for item in capture["inputs"] if item["kind"] != "USER_INPUT"}
-    users = [item for item in capture["inputs"] if item["kind"] == "USER_INPUT"]
-    if len(users) != len(configured_inputs):
-        raise ValueError("configured input count differs from captured tensor inputs")
-    for user, configured in zip(users, configured_inputs):
-        if _signature(user) != _signature(configured):
-            raise ValueError(f"configured input signature mismatch: {configured['name']}")
-    tensors = []
-    for target, spec in states.items():
-        relative = "data/" + target
-        actual = _array_spec(_file(root, relative), spec["dtype"])
-        if _signature(actual) != _signature(spec):
-            raise ValueError(f"saved parameter shape/dtype mismatch: {target}")
-        tensors.append({"name": target, "kind": spec["kind"], "hf_names": spec.get("hf_names", []),
-                        "file": relative, **actual, "function_arguments": []})
-        if spec["kind"] == "BUFFER":
-            tensors[-1]["persistent"] = spec.get("persistent")
-    state_files = {path.relative_to(root).as_posix() for path in (root / "data").rglob("*") if path.is_file()}
-    if state_files != {item["file"] for item in tensors}:
-        raise ValueError("native state inventory differs from captured states; unknown exporter schema")
-    constants = []
-    if (root / "constants").exists():
-        for path in sorted((root / "constants").iterdir(), key=lambda p: p.name):
-            if not path.is_file() or not path.name.isdecimal():
-                raise ValueError(f"unsupported constant artifact: {path}")
-            constants.append({"position": int(path.name), "file": f"constants/{path.name}",
-                              **_array_spec(path)})
-    if sorted(item["position"] for item in constants) != list(range(len(constants))):
-        raise ValueError("native constants must have contiguous indices")
-    constants_by_pos = {item["position"]: item for item in constants}
-    tensors_by_name = {item["name"]: item for item in tensors}
-    functions = []
-    for path in sorted((root / "functions").glob("*.meta")):
-        meta = json.loads(path.read_text(encoding="utf-8"))
-        name = meta["name"]
-        if path.name != name + ".meta":
-            raise ValueError("metadata filename and function name disagree")
-        mlir = f"functions/{name}.mlir"
-        bytecode = f"functions/{name}.bytecode"
-        _file(root, bytecode)
-        abi = ir_signature(_file(root, mlir).read_text(encoding="utf-8"))
-        input_specs = [_signature(spec) for spec in meta["input_signature"]]
-        output_specs = [_signature(spec) for spec in meta["output_signature"]]
-        if abi["inputs"] != input_specs or abi["outputs"] != output_specs:
-            raise ValueError(f"exporter metadata disagrees with actual IR signature: {name}")
-        if output_specs != [_signature(spec) for spec in capture["outputs"]]:
-            raise ValueError("exported outputs differ from captured outputs")
-        locations = meta["input_locations"]
-        if len(locations) != len(input_specs):
-            raise ValueError("input_locations does not cover every function argument")
-        arguments, used_users = [], set()
-        for position, (location, spec) in enumerate(zip(locations, input_specs)):
-            argument = {"position": position, **spec, "source": location}
-            kind = location["type_"]
-            if kind == "parameter":
-                target = location["name"]
-                if target not in tensors_by_name:
-                    raise ValueError(f"metadata references uncaptured state: {target}")
-                tensor = tensors_by_name[target]
-                if spec != _signature(tensor):
-                    raise ValueError(f"function argument signature differs from parameter: {target}")
-                tensor["function_arguments"].append({"function": name, "position": position})
-            elif kind == "input_arg":
-                index = location["position"]
-                if type(index) is not int or not 0 <= index < len(users):
-                    raise ValueError(f"invalid user input location: {index}")
-                if spec != _signature(users[index]):
-                    raise ValueError("function argument differs from captured user input")
-                argument["input_name"] = configured_inputs[index]["name"]
-                used_users.add(index)
-            elif kind == "constant":
-                constant = constants_by_pos.get(location["position"])
-                if constant is not None and spec["dtype"] == "bfloat16":
-                    constant.update(_array_spec(_file(root, constant["file"]), spec["dtype"]))
-                if constant is None or spec != _signature(constant):
-                    raise ValueError("constant location is missing or has wrong signature")
-            else:
-                raise ValueError(f"unknown exporter input location kind: {kind}")
-            arguments.append(argument)
-        unused = set()
-        for location, signature in meta.get("unused_inputs", []):
-            index = location["position"]
-            if location["type_"] != "input_arg" or type(index) is not int or not 0 <= index < len(users):
-                raise ValueError("invalid unused input metadata")
-            if index in unused or index in used_users or _signature(signature) != _signature(users[index]):
-                raise ValueError("inconsistent unused input metadata")
-            unused.add(index)
-        if used_users | unused != set(range(len(users))):
-            raise ValueError("exporter metadata omits user input locations")
-        functions.append({"name": name, "ir_entry": abi["name"], "mlir": mlir,
-                          "bytecode": bytecode, "metadata": path.relative_to(root).as_posix(),
-                          "arguments": arguments, "outputs": output_specs,
-                          "unused_input_positions": sorted(unused),
-                          "input_pytree": meta.get("input_pytree_spec"),
-                          "output_pytree": meta.get("output_pytree_spec"),
-                          "artifact_sha256": {relative: hashlib.sha256(_file(root, relative).read_bytes()).hexdigest()
-                                              for relative in (mlir, bytecode)},
-                          "exporter_stablehlo_version": meta.get("stablehlo_version")})
-    if len(functions) != 1:
-        raise ValueError("bundle v1 expects one exported function")
-    for tensor in tensors:
-        tensor["binding"] = "function_argument" if tensor["function_arguments"] else "not_a_function_argument"
-        if not tensor["function_arguments"]:
-            tensor["binding_reason"] = "not_referenced_by_exporter_metadata"
-    return {"functions": functions, "tensors": tensors, "constants": constants,
-            "inputs": [{"position": index, "capture_name": user["name"],
-                        **{key: config[key] for key in ("name", "shape", "dtype")}}
-                       for index, (user, config) in enumerate(zip(users, configured_inputs))],
-            "outputs": capture["outputs"]}
+def archive_index(root: Path, capture: dict, configured_inputs: list[dict]) -> dict:
+    archive = _file(root, "capture.pt2")
+    if not archive.stat().st_size:
+        raise ValueError("empty torch.export archive")
+    inputs = capture["inputs"]
+    if len({item["name"] for item in inputs}) != len(inputs):
+        raise ValueError("duplicate input in capture signature")
+    users = [item for item in inputs if item["kind"] == "USER_INPUT"]
+    if [_signature(x) for x in users] != [_signature(x) for x in configured_inputs]:
+        raise ValueError("configured input shape/dtype differs from capture")
+    if not capture["outputs"] or any(item["kind"] != "USER_OUTPUT" for item in capture["outputs"]):
+        raise ValueError("expected explicit tensor outputs")
+    tensors, constants = [], []
+    for position, item in enumerate(inputs):
+        if item["kind"] == "USER_INPUT":
+            continue
+        if item["kind"] not in ("PARAMETER", "BUFFER", "CONSTANT_TENSOR") or not item.get("target"):
+            raise ValueError("missing lifted tensor target")
+        dest = constants if item["kind"] == "CONSTANT_TENSOR" else tensors
+        dest.append(dict(item, position=position))
+    return {"capture_archive": "capture.pt2", "archive_sha256": _sha256(archive),
+            "signature_sha256": _sha256(_file(root, "capture_signature.json")),
+            "tensors": tensors, "constants": constants,
+            "functions": [{"name": "forward", "arguments": users, "outputs": capture["outputs"]}]}
 
 
 def create_manifest(root: Path, config: dict, capture: dict, source: dict,
                     versions: dict, numerics: dict) -> dict:
-    manifest = {"schema": "ftlpu.frontend.bundle", "schema_version": 1,
+    manifest = {"schema": "ftlpu.frontend.bundle", "schema_version": 2,
                 "exporter": config["exporter"], "model_source": source,
                 "configuration": config, "tool_versions": versions, "numerics": numerics,
-                "validation_scope": "native tensor headers, logical mapping, text IR signature, graph artifact digests",
+                "validation_scope": "torch.export archive, static capture signature and lifted tensor mapping",
                 "capture_signature": "capture_signature.json",
-                "capture_graph": "capture_graph.txt", **native_index(root, capture, config["inputs"])}
+                "capture_graph": "capture_graph.txt", **archive_index(root, capture, config["inputs"])}
     write_json(root / "manifest.json", manifest)
     return manifest
 
@@ -294,14 +203,14 @@ def create_manifest(root: Path, config: dict, capture: dict, source: dict,
 def validate_bundle(root: Path) -> dict:
     root = Path(root)
     manifest = json.loads(_file(root, "manifest.json").read_text(encoding="utf-8"))
-    if manifest["schema"] != "ftlpu.frontend.bundle" or manifest["schema_version"] != 1:
+    if manifest["schema"] != "ftlpu.frontend.bundle" or manifest["schema_version"] != 2:
         raise ValueError("unsupported bundle manifest version")
     capture = json.loads(_file(root, manifest["capture_signature"]).read_text(encoding="utf-8"))
     _file(root, manifest["capture_graph"])
-    actual = native_index(root, capture, manifest["configuration"]["inputs"])
+    actual = archive_index(root, capture, manifest["configuration"]["inputs"])
     for key, value in actual.items():
         if manifest[key] != value:
-            raise ValueError(f"manifest {key} differs from native artifacts and capture signature")
+            raise ValueError(f"manifest {key} differs from the exported archive and capture signature")
     if "backend_profile" in manifest:
         if "capture_archive" in manifest:
             _file(root, manifest["capture_archive"])
@@ -341,9 +250,6 @@ def _sha256(path: Path) -> str:
 
 def _sealed_files(manifest: dict, verification: dict) -> set[str]:
     paths = {"manifest.json", "configuration.json", manifest["capture_signature"], manifest["capture_graph"]}
-    paths.update(item["file"] for item in manifest["tensors"] + manifest["constants"])
-    for function in manifest["functions"]:
-        paths.update(function[key] for key in ("mlir", "bytecode", "metadata"))
     paths.update(item["file"] for item in verification["reference_outputs"])
     paths.update(item["file"] for item in verification.get("actual_outputs", []))
     if "backend_profile" in manifest:

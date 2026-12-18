@@ -31,7 +31,7 @@ def main() -> None:
     pipeline = args.output_dir / "ffn.pipeline.svg"
     compile_command = [
         str(args.opt), "--input", str(args.input), "--output", str(commands),
-        "--pipeline", "ftlpu-stablehlo-to-commands",
+        "--pipeline", "ftlpu-kernel-to-commands",
         "--ffn-schedule", args.ffn_schedule,
         "--mxm-execution", args.mxm_execution,
     ]
@@ -63,7 +63,7 @@ def main() -> None:
     source = args.input.read_text(encoding="utf-8")
     sequence_match = re.search(r"tensor<(\d+)x\d+xbf16>", source)
     if not sequence_match:
-        raise RuntimeError("cannot determine FFN sequence length from StableHLO input")
+        raise RuntimeError("cannot determine FFN sequence length from Kernel input")
     subprocess.run([
         sys.executable, str(renderer), str(trace), str(pipeline),
         "--sequence-length", sequence_match.group(1),

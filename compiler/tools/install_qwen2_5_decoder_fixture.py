@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installs a generated Qwen2.5 decoder StableHLO fixture into the source tree."""
+"""Installs a generated Qwen2.5 decoder Kernel fixture into the source tree."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def main() -> None:
     args = parser.parse_args()
     text = args.input.read_text(encoding="utf-8")
     required = ("tensor<128x1536xbf16>", "tensor<1536x8960xi8>",
-                "tensor<128x12x128xbf16>", "dense<1.000000e+06>")
+                "tensor<128x12x128xbf16>", "theta = 1.000000e+06")
     missing = [marker for marker in required if marker not in text]
     if missing:
         raise ValueError(f"input is not the expected Qwen fixture: {missing}")

@@ -247,7 +247,6 @@ def linear_and_conv_ports(opt, root, target):
 
 
 def ffn_weight_ports(opt, root, target):
-    fixture = Path(__file__).resolve().parents[1] / "examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir"
     for label, rows, mode, config, layout in [
         ("multi_ws", 32, "ws", [], "w8a16_mxm_weight_replicated"),
         ("single_ws", 32, "ws", ["--target-config", target], "w8a16_mxm_weight_wave_striped"),
@@ -256,10 +255,9 @@ def ffn_weight_ports(opt, root, target):
         folder = root / label
         folder.mkdir()
         flags = ["--mxm-execution", mode, *config]
-        source = folder / "ffn.stablehlo.mlir"
-        source.write_text(fixture.read_text().replace("tensor<32x", f"tensor<{rows}x"))
         kernel, plan, physical, one = (folder / name for name in ("kernel.mlir", "plan.mlir", "physical.mlir", "one.mlir"))
-        run(opt, "ftlpu-stablehlo-to-kernel", source, kernel, *flags)
+        from native_ffn_device_test import kernel as ffn_kernel
+        kernel.write_text(ffn_kernel(rows, 64, 128, 64, "i8", "f32", "bf16", (1.0,) * 3))
         run(opt, "ftlpu-kernel-to-plan", kernel, plan, *flags)
         ir = plan.read_text()
         for role in ("gate_weight", "up_weight", "down_weight"):

@@ -22,7 +22,7 @@ def main() -> None:
             "--output",
             str(args.output),
             "--pipeline",
-            "ftlpu-stablehlo-to-stream",
+            "ftlpu-kernel-to-stream",
         ],
         text=True,
         capture_output=True,

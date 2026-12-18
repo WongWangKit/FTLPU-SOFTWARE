@@ -7,7 +7,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-FIXTURE = HERE / "Inputs/csa2_indexer_top512.stablehlo.mlir"
+FIXTURE = HERE / "Inputs/csa2_indexer_top512.kernel.mlir"
 GOLDEN = ROOT / "results/csa2_top512/radix_fused_roundtrip_validation.json"
 
 
@@ -181,18 +181,17 @@ def main():
     parser.add_argument("--radix-trace-dir", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    frontend = args.output / "csa2.stablehlo.mlir"
+    frontend = args.output / "csa2.input.mlir"
     kernel = args.output / "csa2.kernel.mlir"
     executable = args.output / "csa2.plan"
     frontend.write_text(FIXTURE.read_text().replace("16384", str(args.candidates)))
-    run(args.opt, "--input", frontend, "--output", kernel,
-        "--pipeline", "ftlpu-stablehlo-to-kernel")
+    run(args.opt, "--input", frontend, "--output", kernel, "--pipeline", "ftlpu-kernel-to-kernel")
     ir = kernel.read_text()
     if (ir.count("ftlpu.kernel.indexer_score") != 1 or
-            ir.count("ftlpu.kernel.top512_indices") != 1 or "stablehlo." in ir):
+            ir.count("ftlpu.kernel.top512_indices") != 1):
         raise RuntimeError(f"CSA2 recognition did not produce two connected kernels:\n{ir}")
 
-    run(args.compile, "--input", frontend, "--output", executable)
+    run(args.compile, "--input-stage", "kernel", "--input", kernel, "--output", executable)
     executable = check_plan_replay(args, kernel, executable, connected=True)
     trace = ["--radix-trace-dir", args.radix_trace_dir] if args.radix_trace_dir else []
     result = json.loads(run(args.runner, "--compiled", executable, *trace))

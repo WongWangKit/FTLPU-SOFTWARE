@@ -14,7 +14,7 @@ def lower(tool: Path, source: Path, output: Path,
         str(tool),
         "--input", str(source),
         "--output", str(output),
-        "--pipeline", "ftlpu-stablehlo-to-kernel",
+        "--pipeline", "ftlpu-kernel-to-kernel",
     ]
     if target_config is not None:
         command.extend(["--target-config", str(target_config)])

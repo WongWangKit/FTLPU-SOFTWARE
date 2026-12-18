@@ -23,7 +23,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [str(args.tool), "--input", str(args.input), "--output", str(args.output),
-         "--pipeline", "ftlpu-stablehlo-to-schedule"],
+         "--pipeline", "ftlpu-kernel-to-schedule"],
         check=True,
     )
     lines = args.output.read_text(encoding="utf-8").splitlines()

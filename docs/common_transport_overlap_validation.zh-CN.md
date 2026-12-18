@@ -142,8 +142,8 @@ OUT=E:/Fudan_University/internship/timesintelli/LPU/work/FTLPU-SOFTWARE/out/main
 
 ```powershell
 $seq = 32 # 再以 128 运行
-$inputFile = "$SOFTWARE/compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq${seq}.stablehlo.mlir"
-$argsCommon = @('--input', $inputFile, '--input-stage', 'stablehlo',
+$inputFile = "$SOFTWARE/compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq${seq}.kernel.mlir"
+$argsCommon = @('--input', $inputFile, '--input-stage', 'kernel',
   '--target-config', "$CMODEL/config/ftlpu-lpu32.json", '--weight-bank', '1',
   '--kv-cache-capacity', '256', '--mxm-execution', 'vector',
   '--projection-rope-overlap', 'off', '--ffn-schedule', 'tail')

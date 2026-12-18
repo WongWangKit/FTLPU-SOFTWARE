@@ -129,7 +129,7 @@ def main() -> None:
         ]
         subprocess.run([
             str(args.opt), "--input", str(args.input), "--output",
-            str(stream), "--pipeline", "ftlpu-stablehlo-to-stream",
+            str(stream), "--pipeline", "ftlpu-kernel-to-stream",
             *(["--projection-rope-overlap", "on"] if setting == "on" else []),
             *common,
         ], check=True)
@@ -178,7 +178,7 @@ def main() -> None:
     ]
     subprocess.run([
         str(args.opt), "--input", str(args.input), "--output",
-        str(split_stream), "--pipeline", "ftlpu-stablehlo-to-stream",
+        str(split_stream), "--pipeline", "ftlpu-kernel-to-stream",
         *split_common,
     ], check=True)
     subprocess.run([

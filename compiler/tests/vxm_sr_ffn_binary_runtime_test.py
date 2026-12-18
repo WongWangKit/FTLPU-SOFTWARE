@@ -23,7 +23,7 @@ def main():
         binary = args.output_dir / f"ffn_{strategy}.ftlpu"
         subprocess.run([
             str(args.compile), "--input", str(args.input), "--output", str(binary),
-            "--input-stage", "stablehlo", "--target-config", str(args.target_config),
+            "--input-stage", "kernel", "--target-config", str(args.target_config),
             "--weight-bank", "1", "--mxm-execution", "ws",
             "--ffn-schedule", strategy,
         ], check=True, env=env)

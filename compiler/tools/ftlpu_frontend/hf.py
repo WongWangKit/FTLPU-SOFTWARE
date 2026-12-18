@@ -91,7 +91,6 @@ def checkpoint_metadata(model, config):
     # Use the loader's resolved snapshot, including its actual commit. A local
     # non-Safetensors source is explicitly unknown rather than inferred from
     # loaded tensors (which have already undergone dtype conversion).
-    from transformers.utils.hub import cached_file
 
     if config["load_options"].get("use_safetensors") is False:
         return {"status": "unknown", "reason": "HF loading explicitly selects a non-Safetensors checkpoint"}
@@ -99,6 +98,7 @@ def checkpoint_metadata(model, config):
     if root.is_dir():
         root = root / config["load_options"].get("subfolder", "")
     else:
+        from transformers.utils.hub import cached_file
         resolved = cached_file(config["model"], "config.json",
                                revision=getattr(model.config, "_commit_hash", None) or config["revision"],
                                local_files_only=True,

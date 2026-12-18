@@ -15,7 +15,7 @@ $resultRoot = if ($ResultRoot) {
     Join-Path $repoRoot "results\qwen2_5_decoder_layer_decode"
 }
 $sweepRoot = Join-Path $resultRoot "sweep"
-$sourceStablehlo = Join-Path $resultRoot "decoder.stablehlo.mlir"
+$sourceKernel = Join-Path $resultRoot "decoder.kernel.mlir"
 $fixture = Join-Path $resultRoot "fixture"
 $baseConfig = Join-Path (Split-Path -Parent $repoRoot) "FTLPU-CMODEL\config\ftlpu-lpu32.json"
 $optimizer = Join-Path $repoRoot "build-ftlpu-vs2026-direct\compiler\ftlpu_opt.exe"
@@ -30,7 +30,7 @@ if ($MaxParallel -le 0) {
 if ($PastLen % 32 -ne 0) {
     throw "PastLen must be a positive multiple of 32"
 }
-foreach ($path in @($sourceStablehlo, $fixture, $baseConfig, $optimizer, $compiler, $runner)) {
+foreach ($path in @($sourceKernel, $fixture, $baseConfig, $optimizer, $compiler, $runner)) {
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Required sweep input does not exist: $path"
     }
@@ -91,8 +91,8 @@ foreach ($combination in $combinations) {
     )
     $log = @()
     $steps = @()
-    $steps += ,(@($optimizer, "--input", $sourceStablehlo, "--output", $streamPath,
-        "--pipeline", "ftlpu-stablehlo-to-stream") + $common)
+    $steps += ,(@($optimizer, "--input", $sourceKernel, "--output", $streamPath,
+        "--pipeline", "ftlpu-kernel-to-stream") + $common)
     $steps += ,(@($optimizer, "--input", $streamPath, "--output", $schedulePath,
         "--pipeline", "ftlpu-stream-to-schedule") + $common)
     $steps += ,(@($optimizer, "--input", $schedulePath, "--output", $commandPath,
