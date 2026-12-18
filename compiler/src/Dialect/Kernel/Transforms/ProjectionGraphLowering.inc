@@ -541,7 +541,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     Tensor result = output; result.shape = {rowCount, width};
     // A full-K page is already the last reduction. Honor the same Plan
     // decision as a paged ACC chain, never narrowing an exposed FP32 sum.
-    if (narrowFinalPageSum && target.throughput().native_vxm_activations &&
+    if (narrowFinalPageSum && fc::target::NativeProjectionTiming::fits(target) &&
         blockScales && weight.dtype=="i8" && input.dtype=="bf16" &&
         !quantizeActivation && output.dtype=="f32")
       result.dtype="bf16";

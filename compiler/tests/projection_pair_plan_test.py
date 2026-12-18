@@ -6,11 +6,16 @@ import subprocess
 import tempfile
 
 
-def check(args, root, width, blocks, paired):
+def check(args, root, width, blocks, paired, *, direct_columns=None):
     # The K panel fits on one unit but not two. A channel tail leaves
     # the sibling idle and must preserve the same program-wide SR binding.
     m, k = width, blocks * width - width // 5
     n = 4 * width + width // 2 if paired else 2 * width
+    rounded = paired or direct_columns is not None
+    if direct_columns is not None:
+        # A single full-K sweep ends in MXM. The private final cast is
+        # independent of VXM activation opcodes, also on the N tail.
+        k, n = width, direct_columns
     x, w = f'tensor<{m}x{k}xbf16>', f'tensor<{k}x{n}xi8>'
     acc, out = f'tensor<{m}x{n}xf32>', f'tensor<{m}x{n}xbf16>'
     scales = ', '.join(['0.125'] * (blocks * ((n + width - 1) // width)))
@@ -22,9 +27,9 @@ def check(args, root, width, blocks, paired):
     wh.write_bytes(b'\x01' * (k * n))
     inputs = json.dumps([hx.as_posix(), wh.as_posix()])
     # Also exercise a public FP32 result without a second N group.
-    result = out if paired else acc
+    result = out if rounded else acc
     terminator = f'    return %0 : {acc}'
-    if paired:
+    if rounded:
         terminator = f"""    %1 = ftlpu.kernel.vector_alu %0, %0 {{ftlpu.logical_name = "round", ftlpu.logical_region = 1 : i64, immediate = 0.0 : f32, kind = "cast", reduce = false, use_immediate = true}} : ({acc}, {acc}) -> {out}
     return %1 : {out}"""
     body = f'''module {{
@@ -46,7 +51,7 @@ def check(args, root, width, blocks, paired):
     if paired and not (counts[0] >= 2 and counts[0] == counts[1]):
         raise AssertionError('K chain and tail use inconsistent weight ports')
     if not paired and counts != (0, 0):
-        raise AssertionError('two-column projection must not reserve sibling ports')
+        raise AssertionError('narrow projection must not reserve sibling ports')
 
     def replay(saved):
         return subprocess.run(base + ['--input-plan', saved, '--verify-icu-issues',
@@ -57,9 +62,12 @@ def check(args, root, width, blocks, paired):
     good = replay(plan)
     if good.returncode:
         raise AssertionError((good.returncode, good.stdout[-800:]))
-    if not paired:
-        return
     tasks = json.loads((root / 'tasks.json').read_bytes())
+    if not paired:
+        if rounded and (len(tasks) != 1 or tasks[0]['weight_page_uses'] != 1 or
+                        tasks[0]['vxm_commands'] != 0):
+            raise AssertionError('direct MXM drain must perform the private BF16 cast')
+        return
     if len(tasks) != 1 or tasks[0]['weight_page_uses'] != 6:
         raise AssertionError('expected six K pages in a single invocation')
     # The emitter validates each serialized iMEM against the logical issues.
@@ -95,3 +103,7 @@ if __name__ == '__main__':
             root = Path(tmp) / ('paired' if mode else 'narrow')
             root.mkdir()
             check(args, root, width, blocks, mode)
+        for columns in (width // 2, width, 2 * width):
+            root = Path(tmp) / f'direct-{columns}'
+            root.mkdir()
+            check(args, root, width, 1, False, direct_columns=columns)
