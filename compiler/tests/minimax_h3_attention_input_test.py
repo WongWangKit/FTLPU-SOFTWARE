@@ -19,6 +19,7 @@ from torch.nn import functional as F
 from wan_pre_ffn_test import (Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph,
                               ordered_projection, projection_k_page_width, recorded_metrics)
 from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
+from native_mxm_reference import ordered_native_gemm
 from wan_hardware_reference import normalized
 sys.path.insert(0, str(ROOT / "tools"))
 from lpu32_trace_utilization import measure_model_compute, vxm_bypass
@@ -52,7 +53,11 @@ def record_h3_utilization(out, target, runtime, nodes):
     word = topo["tiles_per_slice"] * topo["lanes_per_tile"] * target["mem"]["bytes_per_lane"]
     macs_per_cycle = throughput.get("mxm_rows", word) * throughput.get("mxm_columns", word)
     usage = measure_model_compute(out, runtime["output_ready_cycle"], throughput["mxms_per_hemisphere"],
-                                  macs_per_cycle, work)
+                                  macs_per_cycle, work, vxm_slots=target["vxm"]["alus"])
+    for name in ("input_to_output_ready", "compute_window"):
+        window = usage[name]
+        if window["cycles"]:
+            window["useful_mac"] = sum(work.values()) / (window["cycles"] * usage["mxm_count"] * macs_per_cycle)
     (out / "fu_utilization.json").write_text(json.dumps(usage, indent=2) + "\n")
     return usage
 
@@ -125,10 +130,48 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def fixture(directory):
-    prov = json.loads((directory / "provenance.json").read_text())
+def native_lanes(out, target):
+    """Select the reference from the executed ICU images, including when rescoring."""
+    manifest = out / "runtime_icu_programs/native_images.csv"
+    if not manifest.is_file():
+        return None
+    with manifest.open(encoding="utf-8-sig", newline="") as stream:
+        if not any(row["format"] == "NMX2" for row in csv.DictReader(stream)):
+            return None
+    return target["topology"]["lanes_per_tile"]
+
+
+def projection_reference_order(x, weights, tile, page_width, lanes):
+    # NMX2 rounds the supercell dot once, not each individual MAC.
+    if lanes is None:
+        return ordered_projection(x, weights, tile, page_width)
+    if page_width is None or page_width >= x.shape[1]:
+        return ordered_native_gemm(x, weights, tile, lanes)
+    if page_width <= 0 or page_width % tile:
+        raise ValueError("invalid reduction page width")
+    result = None
+    for start in range(0, x.shape[1], page_width):
+        sl = slice(start, start + page_width)
+        partial = ordered_native_gemm(x[:, sl], weights[sl], tile, lanes)
+        result = partial if result is None else result + partial
+    return result
+
+
+DIT_SHARD_SHA256 = "2d847200c45c09dd7f973c1b096663068408ef851ee0b3711d059b6dc5dcd028"
+
+
+def fixture(directory, dit_shard=None):
+    """Use the original layer-0 shard or a previously verified per-layer subset."""
     cfg = json.loads((directory / "config.json").read_text())
-    store = SafeTensorFile(directory / "model.safetensors")
+    if dit_shard is None:
+        prov = json.loads((directory / "provenance.json").read_text())
+        store = SafeTensorFile(directory / "model.safetensors")
+    else:
+        prov = dict(repo="MiniMaxAI/MiniMax-H3", layer=0,
+                    revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
+                    config_sha256="74c11bff524336576096993cbfcdcdc2ef4fa2fa4409df693bdcbc6c666282ae",
+                    subset_sha256=DIT_SHARD_SHA256)
+        store = SafeTensorFile(dit_shard)
     if (prov["repo"] != "MiniMaxAI/MiniMax-H3"
             or cfg["_class_name"] != "MiniMaxH3Transformer3DModel"
             or file_hash(store.path) != prov["subset_sha256"]
@@ -140,13 +183,37 @@ def fixture(directory):
         key = prefix + name + ".weight"
         shape = [width] if name.startswith("norm") else [heads * width, cfg["hidden_size"]]
         if (store.header[key]["shape"] != shape or store.header[key]["dtype"] != "BF16"
-                or not prov["tensors"][key]["file"].startswith("transformer/")):
+                or (dit_shard is None and not prov["tensors"][key]["file"].startswith("transformer/"))):
             raise ValueError("unexpected FL2VA source or geometry for " + key)
+    if dit_shard is not None:
+        meta = store.header[prefix + "to_out.0.weight"]
+        if meta["shape"] != [cfg["hidden_size"], heads * width] or meta["dtype"] != "BF16":
+            raise ValueError("unexpected FL2VA output weight")
     return cfg, prov, lambda name: store.read(prefix + name + ".weight")
 
 
-def projection_reference(out, directory, seed, tokens):
-    cfg, prov, weight = fixture(directory)
+def projection_values(x, codes, scales, tile, page_width, lanes, dtype):
+    """Score independent output columns with bounded CPU scratch storage."""
+    if dtype == "f32":
+        rhs = dequantized_nk(codes, scales, tile)
+        return (projection_reference_order(x, rhs.T.numpy(), tile, page_width, lanes),
+                F.linear(torch.from_numpy(x), rhs).numpy())
+    expected = np.empty((len(x), codes.shape[1]), dtype="<f4")
+    reference = np.empty_like(expected)
+    for first in range(0, codes.shape[1], tile):
+        cols = slice(first, first + tile)
+        block = first // tile
+        rhs = dequantized_nk(codes[:, cols], scales[block:block+1], tile)
+        expected[:, cols] = projection_reference_order(x, rhs.T.numpy(), tile, page_width, lanes)
+        reference[:, cols] = F.linear(torch.from_numpy(x), rhs).numpy()
+    # The accumulator remains FP32 across the full K reduction. The only
+    # output conversion is the logical cast that consumes that accumulator.
+    return (torch.from_numpy(expected).bfloat16().float().numpy(),
+            torch.from_numpy(reference).bfloat16().float().numpy())
+
+
+def projection_reference(out, directory, seed, tokens, dit_shard=None):
+    cfg, prov, weight = fixture(directory, dit_shard)
     rng = np.random.default_rng(seed)
     shape = (tokens, cfg["hidden_size"])
     x = torch.from_numpy(rng.standard_normal(shape, dtype="float32")).bfloat16().float()
@@ -300,6 +367,8 @@ def main():
     cli.add_argument("--case", required=True, choices=("head_norm", "q", "qkv"))
     cli.add_argument("--tokens", type=int, default=8)
     cli.add_argument("--q-columns", type=int, help="test complete leading output tiles of the official Q matrix")
+    cli.add_argument("--output-dtype", choices=("f32", "bf16"), default="f32",
+                     help="--case q only: optionally return the BF16 cast instead of the FP32 accumulator")
     cli.add_argument("--seed", type=int, default=20261126)
     cli.add_argument("--connected", action="store_true",
                      help="lower the logical graph through the public connected Kernel-to-Schedule planner")
@@ -313,15 +382,20 @@ def main():
     cli.add_argument("--graph-fixture", type=Path,
                      help="verify and reuse a recorded graph.json and its exact official input files")
     mode = cli.add_mutually_exclusive_group()
-    mode.add_argument("--reference-only", action="store_true", help="measure Q/K/V quantization on CPU independently of CModel")
+    mode.add_argument("--reference-only", action="store_true", help="prepare Q or compare Q/K/V on CPU without CModel")
     mode.add_argument("--score-existing", action="store_true", help="verify the fixture and rescore recorded CModel outputs")
     mode.add_argument("--compile-only", action="store_true", help="verify raw-macro issues and stop before CModel execution")
     mode.add_argument("--plan-only", action="store_true", help="export the shared Kernel-to-Plan MLIR for these official inputs")
     cli.add_argument("--weights", type=Path, default=ROOT.parent / "outputs/minimax_h3_fl2va/block0_qkv")
+    cli.add_argument("--dit-shard", type=Path, help="official H3 DiT shard 1; --weights supplies config.json")
     cli.add_argument("--out", type=Path)
     cli.add_argument("--target", type=Path, default=ROOT.parent / "FTLPU-CMODEL/config/ftlpu-max.json")
     cli.add_argument("--build", type=Path, default=ROOT / "build-max")
     args = cli.parse_args()
+    if args.output_dtype != "f32" and args.case != "q":
+        cli.error("BF16 output is only available for --case q")
+    if args.reference_only and args.case == "head_norm":
+        cli.error("--reference-only requires --case q or qkv")
     if args.require_resident_stripes:
         args.require_projection_overlap = True
     if args.input_plan:
@@ -337,6 +411,8 @@ def main():
     if args.q_columns is not None and (args.case != "q" or args.q_columns <= 0):
         cli.error("--q-columns requires --case q and a positive output width")
     case_name = args.case if args.q_columns is None else f"q_n{args.q_columns}"
+    if args.output_dtype == "bf16":
+        case_name += "_bf16"
     result_name = f"{case_name}_s{args.tokens}" + ("_compile" if args.compile_only else "")
     if args.connected:
         result_name += "_connected"
@@ -344,19 +420,19 @@ def main():
         result_name += "_plan"
     if args.input_plan:
         result_name += "_replay"
+    if args.reference_only and args.case == "q":
+        result_name += "_reference"
     out = (args.out or ROOT / "results/minimax_h3_fl2va_lpu_max" / result_name).resolve()
     out.mkdir(exist_ok=True, parents=True)
     if args.input_plan and args.score_existing:
         previous = json.loads((out/"summary.json").read_bytes())
         if previous.get("input_plan_sha256") != file_hash(args.input_plan):
             raise ValueError("recorded lowering did not use the supplied Plan")
-    if args.reference_only:
-        if args.case != "qkv":
-            cli.error("--reference-only compares W8 projection weights and requires --case qkv")
-        projection_reference(out, args.weights, args.seed, args.tokens)
+    if args.reference_only and args.case == "qkv":
+        projection_reference(out, args.weights, args.seed, args.tokens, args.dit_shard)
         return
     report = dict(status="running", case=args.case, tokens=args.tokens, seed=args.seed,
-                  compiler_entry="connected_kernel" if args.connected else "logical_graph",
+                  compiler_entry="connected_kernel", command=sys.argv, output_dtype=args.output_dtype,
                   inputs="seeded BF16 operator boundary", persistent_state=[], checks={},
                   rtol=.008, atol=2e-5, relative_l2_limit=.001)
     def save():
@@ -366,7 +442,7 @@ def main():
         if args.input_plan:
             report["compiler_entry"] = "saved_plan"
             report["input_plan_sha256"] = file_hash(args.input_plan)
-        cfg, prov, weight = fixture(args.weights)
+        cfg, prov, weight = fixture(args.weights, args.dit_shard)
         heads, width, dim = cfg["num_attention_heads"], cfg["attention_head_dim"], cfg["hidden_size"]
         target = json.loads(args.target.read_text(encoding="utf-8-sig"))
         tile = target["topology"]["tiles_per_slice"] * target["topology"]["lanes_per_tile"]
@@ -405,7 +481,12 @@ def main():
                 codes, scales = quantize(weight("to_" + tag)[:columns], tile)
                 w = graph.constant(tag, codes, "i8")
                 attrs = f'm={args.tokens}:i64,k={dim}:i64,n={columns}:i64,unit="MXM",'+scale_attributes(scales)
-                outputs.append(graph.op("to_" + tag, "matmul", [a, w], attrs, [args.tokens, columns], "f32"))
+                result = graph.op("to_" + tag, "matmul", [a, w], attrs, [args.tokens, columns], "f32")
+                if args.output_dtype == "bf16":
+                    result = graph.op("q_bf16", "vector_alu", [result, result],
+                                      'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false',
+                                      result["shape"], "bf16")
+                outputs.append(result)
                 fields[tag] = scales
         graph.save(outputs)
         if source != out:
@@ -416,10 +497,31 @@ def main():
             else:
                 shutil.copyfile(source_graph, out / "graph.json")
         report["graph_sha256"] = file_hash(out / "graph.json")
+        if args.case == "q":
+            report.update(scope="Single DiT Q projection only; no Q/K normalization, RoPE or attention",
+                          input_sha256=file_hash(source / "hidden.bf16"),
+                          weight_sha256=file_hash(source / "q.i8"),
+                          scales_sha256=hashlib.sha256(scales.astype("<f4", copy=False).tobytes()).hexdigest(),
+                          tensor=f'transformer_blocks.{prov["layer"]}.attn.to_q.weight')
         save()
+        if args.reference_only:
+            lanes = target["topology"]["lanes_per_tile"]
+            expected, _ = projection_values(x, codes, scales, tile, None, lanes, args.output_dtype)
+            path = out / ("expected." + args.output_dtype)
+            (bf16_bits(expected) if args.output_dtype == "bf16" else expected).tofile(path)
+            raw = weight("to_q")[:columns]
+            full = x @ raw.T
+            report.update(status="reference_only", compiler_entry="logical_graph_only",
+                          reference_order="NMX2 supercell dot, FP32 lane sums, FP32 K-tile accumulation",
+                          native_mxm_lanes=lanes, reference_elements=expected.size,
+                          expected_sha256=file_hash(path),
+                          checkpoint_bf16_sha256=hashlib.sha256(bf16_bits(raw).tobytes()).hexdigest(),
+                          reference_vs_checkpoint_fp32=compare(expected.ravel(), full.ravel(),
+                                                               report["rtol"], report["atol"]))
+            return
         title = "MiniMax H3 " + args.case
         if args.plan_only:
-            report["plan"] = export_projection_plan(args.build, args.target, out, len(outputs), args.connected)
+            report["plan"] = export_projection_plan(args.build, args.target, out, len(outputs), True)
             if args.require_direct_page_sums:
                 verifier = args.build.resolve() / "compiler" / ("ftlpu_opt.exe" if os.name == "nt" else "ftlpu_opt")
                 report["page_sums"] = require_direct_page_sums(out, verifier=verifier)
@@ -427,7 +529,8 @@ def main():
             return
         if args.compile_only:
             execute_graph(args.build, args.target, out, title, progress=True,
-                          connected=args.connected, compile_only=True, input_plan=args.input_plan)
+                          connected=True, direct_compile=args.input_plan is None,
+                          compile_only=True, input_plan=args.input_plan)
             if args.require_direct_page_sums:
                 report["page_sums"] = require_direct_page_sums(out, json.loads((out/"graph_plan.json").read_bytes()),
                                                                plan_path=args.input_plan)
@@ -435,7 +538,8 @@ def main():
             return
         report["runtime"] = (recorded_metrics(args.target,out,title) if args.score_existing else
                              execute_graph(args.build,args.target,out,title,progress=True,
-                                           connected=args.connected,input_plan=args.input_plan))
+                                           connected=True, direct_compile=args.input_plan is None,
+                                           input_plan=args.input_plan))
         plan = json.loads((out/"graph_plan.json").read_bytes())
         if args.require_direct_page_sums:
             report["page_sums"] = require_direct_page_sums(out, plan, plan_path=args.input_plan)
@@ -465,8 +569,16 @@ def main():
                     or any(not v["second_unit_cycles"] or v["second_unit_cycles"] != v["simultaneous_cycles"]
                            for v in ports["paired_drains"].values())):
                 raise ValueError(f"projection overlap missing in actual FU issues: {ports}")
+        lanes = native_lanes(out, target)
+        report["native_mxm_lanes"] = lanes
         for i, (tag, field) in enumerate(fields.items()):
-            device = np.fromfile(out / f"actual.{i}.bin", "<f4")
+            path = out / f"actual.{i}.bin"
+            if args.output_dtype == "bf16":
+                if path.stat().st_size != args.tokens * columns * 2 or lanes is None:
+                    raise ValueError("expected a BF16 Q output and an executed NMX2 image")
+                device = (np.fromfile(path, "<u2").astype("<u4") << 16).view("<f4")
+            else:
+                device = np.fromfile(path, "<f4")
             if args.case == "head_norm":
                 x, gamma = field
                 expected = normalized(x, gamma, eps, tile)
@@ -474,17 +586,24 @@ def main():
                 checkpoint_reference = reference
             else:
                 w = weight("to_" + tag)[:columns]
+                if args.case == "q":
+                    report["checkpoint_bf16_sha256"] = hashlib.sha256(bf16_bits(w).tobytes()).hexdigest()
                 codes = np.fromfile(source / (tag + ".i8"), "i1").reshape(dim, columns)
-                dequant = dequantized_nk(codes, field, tile)
-                expected = ordered_projection(x,dequant.T.numpy(),tile,projection_k_page_width(plan,"to_"+tag))
-                reference = F.linear(torch.from_numpy(x), dequant).numpy()
+                expected, reference = projection_values(x, codes, field, tile,
+                                                        projection_k_page_width(plan, "to_"+tag),
+                                                        lanes, args.output_dtype)
                 checkpoint_reference = F.linear(torch.from_numpy(x), torch.from_numpy(w)).numpy()
+                if args.output_dtype == "bf16":
+                    report.update(expected_sha256=hashlib.sha256(bf16_bits(expected).tobytes()).hexdigest(),
+                                  actual_sha256=file_hash(path))
             def score(ref):
                 return compare(device, ref.ravel(), report["rtol"], report["atol"])
             result = dict(name=tag, elements=device.size, hardware=score(expected),
                           pytorch_same_precision=score(reference), checkpoint_fp32=score(checkpoint_reference))
+            result["bit_differences"] = int(np.count_nonzero(device.view("<u4") != expected.ravel().view("<u4")))
             report["checks"][tag] = result
         if any(c["hardware"]["relative_l2"] > report["relative_l2_limit"] or
+               (args.output_dtype == "bf16" and c["bit_differences"]) or
                c["hardware"]["outside_tolerance"] for c in report["checks"].values()):
             raise ValueError("output exceeds predeclared tolerance against the hardware-order reference")
         report["status"] = "passed"

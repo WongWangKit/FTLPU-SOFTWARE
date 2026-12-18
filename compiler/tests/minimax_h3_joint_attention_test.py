@@ -2,15 +2,19 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
+import sys
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from minimax_h3_attention_input_test import (ROOT, export_projection_plan, file_hash, fixture,
+                                            native_lanes, projection_reference_order,
                                             record_h3_utilization, verify_connected_replay)
 from wan_pre_ffn_test import (Graph, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_gemm,
-                              ordered_projection, projection_k_page_width, recorded_metrics)
+                              projection_k_page_width, recorded_metrics)
+from native_mxm_reference import ordered_native_gemm
 from wan_hardware_reference import normalized, probabilities
 from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
 
@@ -47,7 +51,11 @@ def rotate(x, pos, freq_dim, theta, narrow):
     return torch.cat((rotated,a[...,cos.shape[-1]:]),dim=-1).float().numpy()
 
 
-def context(q,k,v,word,hardware,narrow_prob=False,*,causal=False,query_position=0):
+def context(q,k,v,word,hardware,narrow_prob=False,*,causal=False,query_position=0,lanes=None):
+    def gemm(a, b):
+        if lanes is None:
+            return ordered_gemm(a, b, word)
+        return ordered_native_gemm(a, b, word, lanes)
     result = []
     if q.shape[1] % k.shape[1] or k.shape[:2] != v.shape[:2]:
         raise ValueError("invalid grouped query attention geometry")
@@ -56,11 +64,11 @@ def context(q,k,v,word,hardware,narrow_prob=False,*,causal=False,query_position=
     for h in range(q.shape[1]):
         kv = h // (q.shape[1] // k.shape[1])
         if hardware:
-            dot = ordered_gemm(q[:,h],k[:,kv].T,word)
+            dot = gemm(q[:,h],k[:,kv].T)
             if causal:
                 dot[future] = -1e30
             prob = bf16(probabilities(dot,q.shape[-1]**-.5,word))
-            result.append(ordered_gemm(prob,v[:,kv],word))
+            result.append(gemm(prob,v[:,kv]))
         else:
             logits = torch.from_numpy(q[:,h]) @ torch.from_numpy(k[:,kv]).T
             if causal:
@@ -84,6 +92,8 @@ def main():
                      metavar=("TEXT","STEREO_STEPS","FRAMES","PATCH_H","PATCH_W"))
     cli.add_argument("--source",type=Path,default=ROOT/"results/minimax_h3_fl2va_lpu_max/qkv_s8")
     cli.add_argument("--weights",type=Path,default=ROOT.parent/"outputs/minimax_h3_fl2va/block0_qkv")
+    cli.add_argument("--dit-shard",type=Path,help="official shard 1 for Q/K/V/O; --weights supplies config.json")
+    cli.add_argument("--graph-fixture",type=Path,help="validate and reuse existing logical inputs without copying weights")
     cli.add_argument("--out-weights",type=Path,default=ROOT.parent/"outputs/minimax_h3_fl2va/block0_out")
     cli.add_argument("--target",type=Path,default=ROOT.parent/"FTLPU-CMODEL/config/ftlpu-max.json")
     cli.add_argument("--build",type=Path,default=ROOT/"build-max")
@@ -96,6 +106,7 @@ def main():
     out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
     report=dict(status="running",phase="preparing",endpoint=args.endpoint,checks={},persistent_state=[],
+                command=sys.argv, compiler_entry="saved_plan" if args.input_plan or args.connected else "connected_kernel",
                 rtol=.008,atol=2e-5,relative_l2_limit=.001,packed_shape=args.packed_shape)
     def save():
         tmp=out/"summary.tmp"
@@ -103,7 +114,7 @@ def main():
         tmp.replace(out/"summary.json")
     save()
     try:
-        cfg,prov,weight=fixture(args.weights)
+        cfg,prov,weight=fixture(args.weights,args.dit_shard)
         src=None if args.from_hidden else json.loads((args.source/"summary.json").read_bytes())
         pos=packed_grid(*args.packed_shape)
         tokens=len(pos)
@@ -126,7 +137,8 @@ def main():
                       seed=args.seed if src is None else src["seed"],target_sha256=file_hash(args.target),
                       input="seeded BF16 hidden" if src is None else "accepted projection accumulators rounded to BF16",position_ids=pos.tolist(),
                       mask="single noncausal document, all rows valid",source_outputs_sha256={})
-        graph=Graph(out,args.score_existing)
+        folder=args.graph_fixture.resolve() if args.graph_fixture else out
+        graph=Graph(folder,args.score_existing or args.graph_fixture is not None)
         coords=graph.constant("positions",pos,"f32")
         narrow,full,device_nodes={}, {}, {}
         framework={}
@@ -194,14 +206,18 @@ def main():
                                                   word,False,narrow_prob=True))
             outputs.append(ctx);keys.append("context")
         if args.endpoint=="output":
-            p=json.loads((args.out_weights/"provenance.json").read_bytes())
-            path=args.out_weights/"model.safetensors"
-            tag=f'transformer_blocks.{prov["layer"]}.attn.to_out.0.weight'
-            if (p["repo"]!=prov["repo"] or p["layer"]!=prov["layer"] or p["revision"]!=prov["revision"] or
-                    file_hash(path)!=p["subset_sha256"] or p["config_sha256"]!=prov["config_sha256"] or
-                    p["tensors"][tag]["dtype"]!="BF16"):
-                raise ValueError("output projection source mismatch")
-            w=SafeTensorFile(path).read(tag)
+            if args.dit_shard:
+                p=prov
+                w=weight("to_out.0")
+            else:
+                p=json.loads((args.out_weights/"provenance.json").read_bytes())
+                path=args.out_weights/"model.safetensors"
+                tag=f'transformer_blocks.{prov["layer"]}.attn.to_out.0.weight'
+                if (p["repo"]!=prov["repo"] or p["layer"]!=prov["layer"] or p["revision"]!=prov["revision"] or
+                        file_hash(path)!=p["subset_sha256"] or p["config_sha256"]!=prov["config_sha256"] or
+                        p["tensors"][tag]["dtype"]!="BF16"):
+                    raise ValueError("output projection source mismatch")
+                w=SafeTensorFile(path).read(tag)
             if w.shape!=(cfg["hidden_size"],heads*width): raise ValueError("output projection shape mismatch")
             codes,scales=quantize(w,word)
             x=graph.reshape("join_heads",ctx,(tokens,heads*width))
@@ -217,9 +233,16 @@ def main():
         if args.from_hidden and args.endpoint!="rope":
             outputs,keys=outputs[-1:],keys[-1:]
         graph.save(outputs)
+        if folder != out:
+            if args.score_existing:
+                if file_hash(folder/"graph.json") != file_hash(out/"graph.json"):
+                    raise ValueError("recorded graph differs from the supplied attention fixture")
+            else:
+                shutil.copyfile(folder/"graph.json",out/"graph.json")
+        report["graph_sha256"]=file_hash(out/"graph.json")
         report["phase"]="compile / CModel";save()
         title=f"H3 {args.endpoint}, {tokens} tokens, {heads} heads"
-        compile_args = {}
+        compile_args = dict(connected=True,direct_compile=True)
         if args.input_plan:
             report["plan"] = dict(file=str(args.input_plan.resolve()),sha256=file_hash(args.input_plan))
             compile_args = dict(connected=True,input_plan=args.input_plan)
@@ -238,18 +261,20 @@ def main():
         if not args.score_existing:
             verify_connected_replay(out, report.get("plan"))
         plan=json.loads((out/"graph_plan.json").read_bytes())
+        lanes=native_lanes(out,target)
+        report["native_mxm_lanes"]=lanes
         if args.from_hidden:
             for tag in ("q","k","v"):
                 c,s=quantize(weight("to_"+tag)[:heads*width],word)
-                acc=ordered_projection(hidden,dequantized_nk(c,s,word).T.numpy(),
-                                       word,projection_k_page_width(plan,"to_"+tag))
+                acc=projection_reference_order(hidden,dequantized_nk(c,s,word).T.numpy(),
+                                               word,projection_k_page_width(plan,"to_"+tag),lanes)
                 x=bf16(acc.reshape(shape))
                 narrow[tag]=x if tag=="v" else rotate(normalized(x,weight("norm_"+tag),eps,word),pos,fd,theta,True)
         if args.endpoint!="rope":
-            narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True))
+            narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
         if args.endpoint=="output":
-            narrow["out_acc"]=ordered_projection(narrow["context"].reshape(tokens,-1),
-                dequantized_nk(codes,scales,word).T.numpy(),word,projection_k_page_width(plan,"to_out"))
+            narrow["out_acc"]=projection_reference_order(narrow["context"].reshape(tokens,-1),
+                dequantized_nk(codes,scales,word).T.numpy(),word,projection_k_page_width(plan,"to_out"),lanes)
         report["compute_utilization"] = record_h3_utilization(out, target, report["runtime"], graph.nodes)
         for i,tag in enumerate(keys):
             p=out/f"actual.{i}.bin"
