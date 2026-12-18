@@ -42,15 +42,15 @@ public:
         // every native run and its drain guard. NVX1 backpressure prevents
         // inferring a final tick from repeat intervals alone.
         native_begin_ = first_native_issue(program);
-        if (!program.native_compute_images.empty() && program.max_cycle &&
-            std::ranges::all_of(program.native_compute_images, [](const auto& image) {
-                return image.kind == NativeComputeImage::Kind::Mxm;
-            })) {
+        if (!program.native_compute_images.empty() && program.max_cycle) {
+            const bool mxm_only = std::ranges::all_of(program.native_compute_images,
+                [](const auto& image) { return image.kind == NativeComputeImage::Kind::Mxm; });
             std::uint64_t last = 0;
             visit_native_issue_windows(program, [&](const char*, auto, auto, auto end) {
                 last = std::max(last, end);
             });
-            if (program.max_cycle - 1 > last + guard_) terminal_stop_ = program.max_cycle - 1;
+            if (mxm_only && program.max_cycle - 1 > last + guard_)
+                terminal_stop_ = program.max_cycle - 1;
             if (auto stops = drained_mxm_page_stops(program)) mxm_stops_ = std::move(*stops);
             if (terminal_stop_ || !mxm_stops_.empty()) {
                 // Reserve each port for the entire native phase, including
@@ -63,6 +63,7 @@ public:
                         stream_issues_[base+i].add(native_begin_, last);
                 };
                 for (const auto& image : program.native_compute_images) {
+                    if (image.kind != NativeComputeImage::Kind::Mxm) continue;
                     const auto mxm = decode_mxm_program_image(image.words);
                     const auto& p = mxm.program;
                     reserve(p.weight_q_stream, 1);

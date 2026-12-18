@@ -285,6 +285,45 @@ void test_native_overlap_prefix()
     mixed.validate(lease.launch, 320, queues, lease.streams);
     require(rejects([&]{ mixed.validate(lease.launch, 512, queues, lease.streams); }),
         "an encoded repeat interval does not prove resident drain");
+
+    // Both MXM panels precede this vector suffix. Repeated page 0 must
+    // still use the later ingress window and keep the result SR reserved.
+    auto suffix = multi;
+    suffix.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+        encode_vxm_program_image(VxmProgram{{{1728, command, true}}}, 3)});
+    require(!native_prefix_covers_pages(suffix) && native_page_overlap_supported(suffix),
+        "a later NVX1 command prevented a drained NMX2 page lease");
+    const CommonOverlapCalendar prefix(suffix);
+    const auto mixed_refill = prefix.select(1536, 1024, queues);
+    require(mixed_refill.launch == refill.launch && mixed_refill.streams == refill.streams,
+        "a later NVX1 command changed the prefix lease");
+    prefix.validate(mixed_refill.launch, 1536, queues, mixed_refill.streams);
+    require(rejects([&]{ prefix.validate(mixed_refill.launch, 1536, queues, result); }),
+        "mixed prefix transport borrowed an MXM result");
+    require(rejects([&]{ (void)prefix.select(end, 0, queues); }),
+        "inferred a terminal fence from a backpressured NVX1 tail");
+    // Preserve the original inclusive boundary for a page that is ready
+    // before *any* native instruction is issued. Only new interior stops
+    // require the stricter pre-NVX1 proof.
+    auto boundary = program;
+    boundary.native_compute_images.back().words =
+        encode_vxm_program_image(VxmProgram{{{512, command, true}}}, 3);
+    require(native_prefix_covers_pages(boundary) && native_page_overlap_supported(boundary),
+        "native admission boundary changed for a prefix-only transfer");
+    auto at_stop = suffix;
+    at_stop.native_compute_images.back().words =
+        encode_vxm_program_image(VxmProgram{{{1536, command, true}}}, 3);
+    require(!native_page_overlap_supported(at_stop),
+        "NVX1 admission coincident with the final rendezvous was accepted");
+    require(rejects([&]{ (void)CommonOverlapCalendar(at_stop).select(1536, 1024, queues); }),
+        "mixed calendar ignored the first NVX1 command");
+    auto late_use = suffix;
+    late_use.weight_page_uses.back().ready_cycle = 1730;
+    require(!native_page_overlap_supported(late_use),
+        "consumer beyond NVX1 admission reused an earlier ingress window");
+    crossed.native_compute_images.push_back(suffix.native_compute_images.back());
+    require(!native_page_overlap_supported(crossed),
+        "NVX1 suffix masked an NMX2 descriptor crossing the stop");
 }
 
 void test_common_paging_linker()
@@ -362,6 +401,39 @@ void test_common_paging_linker()
             && prefix.barriers.front().stop_cycle == 512
             && prefix.weight_page_uses.front().transport_launch_cycle == 100,
         "native prefix link lost the early transfer or moved the consumer fence");
+
+    // Exercise the real linker, including repeated binding/page resolution
+    // and the release floor on the second use. NVX1 starts after both stops.
+    auto paired = common_paging_program();
+    auto panels = prefixImage;
+    panels.program.runs.push_back({MxmStream::Compute, 1601, 1, 1, 0});
+    paired.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, 0,
+        encode_mxm_program_image(panels)});
+    VxmCommand tail;
+    tail.resident.config.active[0] = tail.resident.config.active[1] = true;
+    tail.resident.config.words[0] = (1u << 3) | (1u << 5);
+    tail.resident.config.words[1] = 1u | (3u << 3);
+    tail.immediate[0] = 0x3c00;
+    tail.resident.count = 2;
+    tail.resident.interval = 4;
+    paired.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+        encode_vxm_program_image(VxmProgram{{{1728, tail, true}}}, 3)});
+    paired.transport_overlap_protocol = native_page_overlap_supported(paired);
+    require(paired.transport_overlap_protocol, "mixed prefix overlap not selected");
+    C2cWeightPager mixed_linker(*system);
+    mixed_linker.begin_schedule(paired);
+    static_cast<void>(mixed_linker.schedule(paired, timing_page(), 100, 200, 512,
+        0x11000, 0x31000, 100, first));
+    static_cast<void>(mixed_linker.schedule(paired, otherPage, 100, 200, 512,
+        0x11001, 0x31001, 100, second));
+    static_cast<void>(mixed_linker.schedule(paired, timing_page(), 1100, 1200, 1536,
+        0x11002, 0x31002, 1100, repeat));
+    static_cast<void>(mixed_linker.coalesce_page_ready_events());
+    mixed_linker.finalize_schedule(paired);
+    const auto launch = paired.weight_page_uses[2].transport_launch_cycle;
+    require(paired.barriers.size() == 2 && paired.barriers[0].stop_cycle == 512
+            && paired.barriers[1].stop_cycle == 1536 && launch >= 1100 && launch < 1536,
+        "mixed page link lost the release boundary or serialized the second lease");
 
     auto missing = common_paging_program();
     missing.timelines.clear();

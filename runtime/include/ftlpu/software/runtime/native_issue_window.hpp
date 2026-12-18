@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ftlpu::software::runtime {
 
@@ -98,12 +99,12 @@ inline const BinaryTimeline* common_page_window(const BinaryProgram& program,
 
 // A stop inside a multi-page task must be a declared page rendezvous. Each
 // NMX2 descriptor owns its entire admission-to-last-issue span, including
-// repeat gaps. NVX1 backpressure has no such fixed end, so mixed tasks keep
-// the prefix rule. The MEM/SR calendar and actual drain checks still apply.
+// repeat gaps. NVX1 backpressure has no such fixed end. A mixed task
+// qualifies for interior stops only when every use precedes the first NVX1
+// command. The MEM/SR calendar and actual drain checks still apply.
 inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const BinaryProgram& program)
 {
-    if (program.native_compute_images.empty() ||
-        !std::ranges::all_of(program.native_compute_images, [](const auto& image) {
+    if (!std::ranges::any_of(program.native_compute_images, [](const auto& image) {
             return image.kind == NativeComputeImage::Kind::Mxm;
         })) return std::nullopt;
     const auto guard = common_compute_drain_guard(program.hardware);
@@ -116,11 +117,18 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
         stops.insert(window->end_cycle);
     }
     bool valid = true;
-    visit_native_issue_windows(program, [&](const char*, auto, auto begin, auto last) {
+    auto first_vector = std::numeric_limits<std::uint64_t>::max();
+    visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
+        if (std::string_view(kind) == "NVX1") {
+            first_vector = std::min(first_vector, begin);
+            return;
+        }
         const auto stop = stops.upper_bound(begin);
         if (stop != stops.end() && last >= *stop - guard) valid = false;
     });
-    if (!valid) return std::nullopt;
+    if (!valid || std::ranges::any_of(program.weight_page_uses, [&](const auto& use) {
+            return use.ready_cycle >= first_vector;
+        })) return std::nullopt;
     return stops;
 }
 
