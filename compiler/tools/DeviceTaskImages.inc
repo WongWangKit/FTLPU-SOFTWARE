@@ -45,11 +45,19 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
     });
     // Compact and native VXM use distinct frontends. Split at the last
     // fully drained tile between incompatible groups.
-    constexpr uint64_t compactVxm=UINT64_MAX;
+    constexpr uint64_t compactVxm=UINT64_MAX, nativeVxm=UINT64_MAX-1;
     std::map<uint64_t,bool> formats;
     module.walk([&](mlir::Operation *op) {
         auto type=op->getName().getStringRef();
         if(type=="ftlpu.schedule.vxm")++launches[scheduleField(op,"cycle")][compactVxm];
+        // append_frames emits one NVX1 command per independent frame.
+        // Resident repeats are encoded inside that command.
+        if(type=="ftlpu.schedule.native_vxm_frames") {
+            const auto frames=scheduleField(op,"frames");
+            if (!frames || frames>ftlpu::kVxmProgramMaxRuns)
+                throw std::runtime_error("one indivisible VXM frame domain exceeds the native image budget");
+            launches[scheduleField(op,"cycle")][nativeVxm]+=frames;
+        }
         if(type=="ftlpu.schedule.native_vxm_frames" || type=="ftlpu.schedule.vxm")
             formats.emplace(scheduleField(op,"cycle"),type=="ftlpu.schedule.native_vxm_frames");
     });
@@ -104,7 +112,8 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
                 for (const auto &[unit,cost]:next->second) portion[unit]+=cost;
             bool split=false;
             for (const auto &[unit,cost]:portion) {
-                const auto limit=unit==compactVxm?ftlpu::hw::kIcuVxmImemDepth:ftlpu::kMxmProgramMaxRuns;
+                const auto limit=unit==compactVxm ? ftlpu::hw::kIcuVxmImemDepth :
+                    unit==nativeVxm ? ftlpu::kVxmProgramMaxRuns : ftlpu::kMxmProgramMaxRuns;
                 if (cost>limit)
                     throw std::runtime_error("no complete Plan drain within compute instruction budget");
                 split|=used[unit]+cost>limit;
@@ -187,6 +196,9 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
                     last+=(scheduleField(op,count,1)-1)*scheduleField(op,interval);
             } else if (type=="ftlpu.schedule.native_vxm_frames") {
                 last+=(scheduleField(op,"frames")-1)*scheduleField(op,"frame_interval");
+                const auto repeats=scheduleField(op,"resident_count",1);
+                if (!repeats) throw std::runtime_error("invalid native VXM repeat count");
+                last+=(repeats-1)*scheduleField(op,"resident_interval",1);
             } else if (type=="ftlpu.schedule.native_w8_tile") {
                 last+=scheduleField(op,"compute_offset")+fc::matmul::backend_offset()+scheduleField(op,"tokens")-1;
             } else throw std::runtime_error("device-task boundary analysis does not support "+type.str());

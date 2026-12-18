@@ -12,6 +12,7 @@
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Native/native_matmul.hpp"
+#include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Target/packed_fp4_page.hpp"
 #if FTLPU_HAS_NMX2_PROJECTION
