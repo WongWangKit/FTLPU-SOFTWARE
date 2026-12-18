@@ -52,7 +52,7 @@ def trace_metrics(trace):
     return counts
 
 
-def measure(directory, baseline):
+def measure(directory, baseline, intermediate):
     for name in ("selected.csv", "assignments.csv", "groups.csv", "output.bf16", "expert_swiglu.bf16"):
         if (directory / name).read_bytes() != (baseline / name).read_bytes():
             raise AssertionError(f"{directory}: changed {name}")
@@ -60,7 +60,7 @@ def measure(directory, baseline):
     timing = json.loads((directory / "cycles.json").read_text())
     verification = json.loads((directory / "verification.json").read_text())
     swiglu_rows = sum(int(task["valid_rows"]) for task in tasks)
-    assert (directory / "expert_swiglu.bf16").stat().st_size == swiglu_rows * 32 * 2
+    assert (directory / "expert_swiglu.bf16").stat().st_size == swiglu_rows * intermediate * 2
     expert_cycles = sum(int(task["end"]) - int(task["begin"]) for task in tasks)
     return dict(bf16_equal=True, route_bits_equal=True, tasks=len(tasks),
                 swiglu_bit_exact_rows=swiglu_rows,
@@ -79,6 +79,8 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--fixtures", type=Path, help="token32/top3, otherwise use small synthetic routes")
+    parser.add_argument("--hidden", type=int, default=32)
+    parser.add_argument("--intermediate", type=int, default=32)
     parser.add_argument("--manifest", type=Path, help="offline verified Rows=1..4 TTIR manifest")
     parser.add_argument("--tuning-table", type=Path)
     opts = parser.parse_args()
@@ -97,6 +99,7 @@ def experiment(opts):
     out.mkdir(exist_ok=True, parents=True)
     if not opts.manifest:
         run([sys.executable, tests.parent / "tools/triton_moe_expert.py", "--reuse-gate-weight",
+             "--hidden", opts.hidden, "--intermediate", opts.intermediate,
              "--output-dir", out / "reuse-ttir"], out / "ttir.log")
         opts.manifest = out / "reuse-ttir/triton-kernels.json"
     summary = {}
@@ -104,8 +107,8 @@ def experiment(opts):
         data = (opts.fixtures or out) / name
         if not opts.fixtures:
             data.mkdir(exist_ok=True)
-            fixture(data, 32)
-            (data / "moe.kernel.mlir").write_text(kernel(32))
+            hidden = fixture(data, opts.intermediate, opts.hidden)
+            (data / "moe.kernel.mlir").write_text(kernel(opts.intermediate, h=opts.hidden))
         command = [opts.compiler, "--input", data / "moe.kernel.mlir", "--input-stage", "kernel",
                    "--target-config", opts.target_config]
         for case, width in (("baseline", 2), ("reuse", 4)):
@@ -117,18 +120,35 @@ def experiment(opts):
             ir = plan.read_text()
             assert f"task_rows = {width} " in ir
             tokens = int(re.search(r"tokens = (\d+) ", ir)[1])
+            h = int(re.search(r"hidden = (\d+) ", ir)[1])
+            f = int(re.search(r"intermediate = (\d+) ", ir)[1])
             run([*cmd, "--output", binary], folder / "compile.log")
             replay = folder / "replay.ftlpu"
             run([*cmd, "--input-plan", plan, "--output", replay], folder / "replay.log")
-            assert replay.read_bytes() == binary.read_bytes() and binary.read_bytes().count(b"NMX2") == 3
+            image = binary.read_bytes()
+            assert replay.read_bytes() == image and b"NVX1" in image
+            if width == 4:
+                assert "NMX2 task_rows=4 reuse_gate_weight=1" in (folder / "compile.log").read_text()
             operands = data / "operands.bf16"
             activation = folder / "hidden.bf16"
-            activation.write_bytes(operands.read_bytes()[:tokens*32*2])
+            activation.write_bytes(operands.read_bytes()[:tokens*h*2])
             run([opts.runner, binary, operands, folder, "--session", activation, "--trace-mode", "full"],
                 folder / "run.log")
             compare(data / "reference.npz", folder, task_rows=width)
-            row = measure(folder, out / name / "baseline")
-            assert row["mxm_weight_loads"] == 2 * row["tasks"]
+            row = measure(folder, out / name / "baseline", f)
+            assert image.count(b"NMX2") == 3 * row["weight_pages"]
+            assert row["mxm_weight_loads"] == 2 * row["tasks"] * (h//32) * (f//32)
+            if not opts.fixtures:
+                import numpy as np
+                assignments = read_csv(folder / "assignments.csv")
+                refs = []
+                for task in read_csv(folder / "tasks.csv"):
+                    start = int(task["assignment_base"])
+                    for r in assignments[start:start+int(task["valid_rows"])]:
+                        refs.append(hidden[int(r["expert"]), int(r["token"])])
+                bits = np.fromfile(folder / "expert_swiglu.bf16", dtype="<u2")
+                actual = (bits.astype("<u4") << 16).view("<f4").reshape(-1, f)
+                np.testing.assert_allclose(actual, refs, rtol=0.01, atol=1e-6)
             if width == 4:
                 ref = summary[name]["baseline"]
                 assert row["weight_c2c_bytes"] == ref["weight_c2c_bytes"]
@@ -139,7 +159,7 @@ def experiment(opts):
             u = measure_trace(folder, None, vxm_slots=16, trace_name="pipeline.csv")
             # Router (including shared gate), then Gate, Up and Down per assignment.
             experts = int(re.search(r"experts = (\d+) ", ir)[1])
-            macs = tokens*32*(experts+1) + row["swiglu_bit_exact_rows"]*3*32*32
+            macs = tokens*h*(experts+1) + row["swiglu_bit_exact_rows"]*3*h*f
             for window in ("input_to_output_ready", "compute_window"):
                 u[window]["logical_mac"] = macs/(2*32*32*u[window]["cycles"])
             readback = sum(int(r["end"])-int(r["start"]) for r in read_csv(folder / "pipeline.csv")

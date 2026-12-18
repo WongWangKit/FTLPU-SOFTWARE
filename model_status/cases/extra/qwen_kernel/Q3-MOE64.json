@@ -1,0 +1,65 @@
+{
+  "sheet": "Qwen Kernel IR",
+  "order": 10000,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "",
+    "next_action": "跨专家组和跨权重页的复用另验。",
+    "reviewer": "",
+    "software": "1545a7b + dirty (codex/cmodel-c5ba286-base)",
+    "cmodel": "c5ba286 clean snapshot / LPU32 FIFO",
+    "evidence": "results/qwen_kernel_nmx2/multi/moe-reuse/summary.json",
+    "icu": "results/qwen_kernel_nmx2/multi/moe-reuse/moe.ftlpu",
+    "command": "python -B compiler/tests/triton_moe_experiment.py --compiler out/c5fifo/compiler/ftlpu-compile.exe --runner out/c5fifo/runtime/ftlpu-moe-run.exe --hidden 64 --intermediate 64 --manifest compiler/tests/Inputs/triton_moe_reuse_64x64.json --target-config results/qwen_kernel_nmx2/multi/target.json --output-dir tmp/qwen-multi/recheck-Q3-MOE64",
+    "mac": "0.10300% / 0.10308%"
+  },
+  "data": {
+    "id": "Q3-MOE64",
+    "model": "Qwen3-Next",
+    "scope": "多面板稀疏 MoE 单层含共享专家，合成图",
+    "shape": "T5 E4 K2 H64 F64 共享1",
+    "target": "LPU32 FIFO c5ba286",
+    "precision": "BF16 激活与权重",
+    "result": "合成输入设备数值通过，待复核",
+    "error": 0.00166420079767704,
+    "cosine": null,
+    "cycles": 88136,
+    "mxm": "0.10779% / 0.10787%",
+    "vxm": "0.03404% / 0.03406%",
+    "timing": "调用 88067 拍，扣除明确标记空闲等页 0 拍，调用外装载及交接 69 拍，最终回读另计 180 拍。",
+    "container_kib": 16.1328125,
+    "host_ops": null,
+    "progress": "K 与 F 各 2 面板，同专家每任务 1 至 4 行。任务 9 → 6，Gate/Up 装载 72 → 48，含外存 89996 → 88136 拍。",
+    "todo": "跨专家组和跨权重页的复用另验。",
+    "review": "本轮未提交工作树实测，Plan 重放字节一致。",
+    "detail": "参考相对 L2 0.0016642，最大误差 0.000244141。路由 ID 10/10，15 行 SwiGLU 和最终输出与两行基线逐位相同。权重传输均为 123520 字节。",
+    "pipeline": "runtime.pipeline.csv",
+    "segments": 1,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "含外存 / 净窗口，2 个 MXM Compute，16 个 VXM 槽，逻辑 MAC 包含路由、共享门和三次专家投影。",
+    "idle": null,
+    "total_window": 88136,
+    "net_window": 88067
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/qwen_kernel_nmx2/multi/moe-reuse/pipeline.html"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "相对 L2 < 0.025，最大绝对误差小于参考峰值的 3%。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "镜像及 SHA256 清单 results/qwen_kernel_nmx2/multi/moe-reuse/icu.txt，复现和对照见 results/qwen_kernel_nmx2/multi/README.md。",
+        "Codex"
+      ]
+    }
+  }
+}

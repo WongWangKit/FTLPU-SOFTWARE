@@ -35,7 +35,7 @@ def prepare(folder):
 
 
 
-def decode_fixture(prefill, folder):
+def decode_fixture(prefill, folder, seed=715):
     folder.mkdir(parents=True, exist_ok=True)
     source = (prefill / "kernel.mlir").read_text()
     # Include the flattened query/key norm matrices and both score axes.
@@ -43,7 +43,7 @@ def decode_fixture(prefill, folder):
     source = source.replace("tensor<64x128x", "tensor<2x128x").replace("m = 32 :", "m = 1 :")
     (folder / "kernel.mlir").write_text(source)
     inputs = (prefill / "inputs.txt").read_text().splitlines()
-    x = bf16_bits(np.random.default_rng(715).normal(0, .3, (1, 128)))
+    x = bf16_bits(np.random.default_rng(seed).normal(0, .3, (1, 128)))
     x.tofile(folder / "token.bin")
     inputs[0] = str(folder / "token.bin")
     (folder / "inputs.txt").write_text("\n".join(inputs) + "\n")
@@ -81,9 +81,7 @@ def cached_reference(args):
 
 
 
-def measure(folder, arrays, reference, live):
-    sys.path.insert(0, str(COMPILER.parent / "tools"))
-    from lpu32_trace_utilization import measure_trace
+def check_values(folder, arrays, reference, live):
     rows = 1 if live > 32 else 32
     ref = reference[0][live-rows:live]
     raw = np.fromfile(folder / "result.0.bin", "<u2").reshape(ref.shape)
@@ -94,29 +92,36 @@ def measure(folder, arrays, reference, live):
         state = np.fromfile(folder / f"result.state.kv.{name}.bin", "<u2").reshape(64, 128)
         assert np.array_equal(state[:live], bf16_bits(expected[:live])), name
         assert not state[live:].any()
+    macs = rows * sum(w.size for w in arrays[1:] if w.ndim == 2) + 2*rows*live*256
+    return dict(macs=macs, nrmse=float(error), max_abs=float(np.max(np.abs(actual-ref))),
+                live=live, kv_bit_exact=True, image_bytes=(folder / "device.ftlpu").stat().st_size)
+
+
+def measure(folder, arrays, reference, live):
+    sys.path.insert(0, str(COMPILER.parent / "tools"))
+    from lpu32_trace_utilization import measure_trace
+    metrics = check_values(folder, arrays, reference, live)
     with (folder / "pipeline.csv").open(encoding="utf-8-sig", newline="") as stream:
         events = [r for r in csv.DictReader(stream) if r["resource"].startswith("C2C.State")
                   or r["resource"] == "C2C.HostOutput"]
     ready = max(int(r["end"]) for r in events if r["resource"] == "C2C.StatePageOut")
     assert int(events[-1]["start"]) == ready and events[-1]["resource"] == "C2C.HostOutput"
     u = measure_trace(folder, ready, vxm_slots=16, trace_name="pipeline.csv")
-    macs = rows * sum(w.size for w in arrays[1:] if w.ndim == 2) + 2*rows*live*256
+    macs = metrics["macs"]
     for key in ("input_to_output_ready", "compute_window"):
         u[key]["logical_mac"] = macs / (2 * 32 * 32 * u[key]["cycles"])
-    u.update(macs=macs, mxm_units=2, vxm_slots=16, readback=int(events[-1]["end"])-ready,
-             nrmse=float(error), max_abs=float(np.max(np.abs(actual-ref))),
-             live=live, kv_bit_exact=True, image_bytes=(folder / "device.ftlpu").stat().st_size)
+    u.update(metrics, mxm_units=2, vxm_slots=16, readback=int(events[-1]["end"])-ready)
     (folder / "summary.json").write_text(json.dumps(u, indent=2))
-    print(folder, ready, error, flush=True)
+    print(folder, ready, u["nrmse"], flush=True)
     return ready, u["image_bytes"]
 
 
-def execute(args, folder, bn, prefix=None):
-    decode = prefix is not None
+def compile_step(args, folder, bn, past):
+    decode = past > 0
     cmd = [args.compile, "--input", folder / "kernel.mlir", "--target-config", args.target_config,
            "--weight-bank", "1", "--mxm-execution", "ws", "--kv-cache-capacity", "64"]
     if decode:
-        cmd += ["--decode-past-len", "32", "--decode-current-len", "1"]
+        cmd += ["--decode-past-len", str(past), "--decode-current-len", "1"]
     if bn:
         manifest = args.manifests / "qwen3_kv.json"
         cmd += ["--triton-kernels", manifest, "--triton-block-n", str(bn),
@@ -136,6 +141,12 @@ def execute(args, folder, bn, prefix=None):
         stale = cmd.copy()
         stale[stale.index("--decode-past-len")+1] = "31"
         run(folder, "stale", [*stale, "--input-plan", plan, "--output", replay], "require replanning", failure=True)
+    return image
+
+
+def execute(args, folder, bn, prefix=None):
+    decode = prefix is not None
+    image = compile_step(args, folder, bn, 32 if decode else 0)
     env = os.environ.copy()
     env.pop("FTLPU_FILE_RUNNER_KV_PREFIX", None)
     if decode:
@@ -155,6 +166,67 @@ def execute(args, folder, bn, prefix=None):
         for index in range(epochs):
             run(folder, f"icu{index}", [args.exporter, folder / "result.runtime.ftlpu",
                                        folder / "icu" / str(index), "--native-block", str(index)])
+
+
+def summarize_chain(root, metrics):
+    sys.path.insert(0, str(COMPILER.parent / "tools"))
+    from lpu32_trace_utilization import measure_trace
+    with (root / "pipeline.csv").open(encoding="utf-8-sig", newline="") as stream:
+        events = list(csv.DictReader(stream))
+    # Session markers can be run-length encoded. Count every actual transfer.
+    def spans(resource):
+        result = []
+        for r in events:
+            if r["resource"] != resource:
+                continue
+            for j in range(int(r["outer_count"])):
+                for i in range(int(r["inner_count"])):
+                    offset = i*int(r["inner_interval"]) + j*int(r["outer_interval"])
+                    result.append((int(r["start"])+offset, int(r["end"])+offset))
+        return sorted(result)
+    reads, writes = spans("C2C.StatePageIn"), spans("C2C.StatePageOut")
+    outputs = spans("C2C.HostOutput")
+    assert len(writes) == len(outputs) == len(metrics) and len(reads) == 2*len(metrics)
+    for i, item in enumerate(metrics):
+        start, ready = reads[2*i][0], writes[i][1]
+        assert outputs[i][0] == ready and (not i or start >= outputs[i-1][1])
+        item.update(start=start, ready=ready, readback=outputs[i][1]-ready)
+    ready = writes[-1][1]
+    u = measure_trace(root, ready, vxm_slots=16, trace_name="pipeline.csv")
+    macs = sum(m["macs"] for m in metrics)
+    for key in ("input_to_output_ready", "compute_window"):
+        u[key]["logical_mac"] = macs/(2*32*32*u[key]["cycles"])
+    u.update(macs=macs, mxm_units=2, vxm_slots=16, steps=metrics,
+             readback=metrics[-1]["readback"], host_operations=0)
+    (root / "summary.json").write_text(json.dumps(u, indent=2))
+    print("KV steps", [(m["live"], m["nrmse"]) for m in metrics], "ready", ready)
+
+
+def chain(args):
+    root = args.output_dir.resolve()
+    pre = root / "prefill"
+    pre.mkdir(parents=True, exist_ok=True)
+    arrays = fixture(pre, True, True)
+    folders = [pre]
+    compile_step(args, pre, 64, 0)
+    cmd = [args.runner, "--kv-chain", pre / "device.ftlpu", pre / "inputs.txt", pre / "result",
+           root / "pipeline.csv"]
+    for i in range(args.decode_steps):
+        folder = root / f"decode{i+1}"
+        folders.append(folder)
+        token = decode_fixture(pre, folder, 715+i)
+        arrays[0] = np.concatenate([arrays[0], token])
+        compile_step(args, folder, 128, 32+i)
+        cmd += [folder / "device.ftlpu", folder / "token.bin", folder / "result"]
+    if args.decode_steps > 1:
+        run(root, "skip-window", [*cmd[:6], *cmd[9:12]], "consecutive native windows", failure=True)
+    run(root, "run", cmd, "host_operations=0")
+    log = (root / "run.log").read_text()
+    for event in ("state_page_ins", "state_page_outs"):
+        assert int(re.search(event + r"=(\d+)", log)[1]) == 2*len(folders)
+    reference = cached_reference(arrays)
+    metrics = [check_values(folder, arrays, reference, 32+i) for i, folder in enumerate(folders)]
+    summarize_chain(root, metrics)
 
 
 def test(args):
@@ -181,6 +253,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("prepare", "compile", "runner", "exporter", "target-config", "manifests", "output-dir"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--decode-steps", type=int, choices=range(1, 33),
+                        help="run one prefix and this many Decode steps in one ModelSession")
     args = parser.parse_args()
     if args.prepare:
         prepare(args.prepare)
@@ -190,4 +264,7 @@ if __name__ == "__main__":
             sys.exit(77)
         with tempfile.TemporaryDirectory() as tmp:
             args.output_dir = args.output_dir or Path(tmp)
-            test(args)
+            if args.decode_steps:
+                chain(args)
+            else:
+                test(args)

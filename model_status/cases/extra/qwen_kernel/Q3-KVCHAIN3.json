@@ -1,0 +1,65 @@
+{
+  "sheet": "Qwen Kernel IR",
+  "order": 10000,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "",
+    "next_action": "动态窗口、跨页 KV 和真实权重另验。",
+    "reviewer": "",
+    "software": "1545a7b + dirty (codex/cmodel-c5ba286-base)",
+    "cmodel": "c5ba286 clean snapshot / LPU32 FIFO",
+    "evidence": "results/qwen_kernel_nmx2/multi/chain/summary.json",
+    "icu": "results/qwen_kernel_nmx2/multi/chain/icu.txt",
+    "command": "python -B compiler/tests/triton_qwen_cache_device_test.py --compile out/c5fifo/compiler/ftlpu-compile.exe --runner out/c5fifo/runtime/compiled_stage_file_runner.exe --manifests compiler/tests/Inputs --decode-steps 3 --target-config results/qwen_kernel_nmx2/multi/target.json --output-dir tmp/qwen-multi/recheck-Q3-KVCHAIN3",
+    "mac": "1.01246% / 1.37466%"
+  },
+  "data": {
+    "id": "Q3-KVCHAIN3",
+    "model": "Qwen3-0.6B",
+    "scope": "单层 decoder，单会话 Prefill 后连续三步 Decode，合成图",
+    "shape": "B1 S32+1+1+1 H128 Q2 KV1 D128 I256 C64",
+    "target": "LPU32 FIFO c5ba286",
+    "precision": "W8A16 BF16 KV",
+    "result": "合成输入设备数值通过，待复核",
+    "error": 7.549321162514389e-05,
+    "cosine": null,
+    "cycles": 359667,
+    "mxm": "1.22558% / 1.66401%",
+    "vxm": "0.40176% / 0.54548%",
+    "timing": "调用 264902 拍，扣除明确标记空闲等页 0 拍，调用外装载及交接 94765 拍，最终回读另计 102 拍。",
+    "container_kib": 645.63671875,
+    "host_ops": 0,
+    "progress": "同一 ModelSession，4 次调用，71 个原生块，8 次状态读入和 8 次写回。TTIR QKVO 与 Gate/Up、SwiGLU、Down，Prefill BN64，Decode BN128。",
+    "todo": "动态窗口、跨页 KV 和真实权重另验。",
+    "review": "本轮未提交工作树实测，Plan 重放字节一致。",
+    "detail": "最大逐步 NRMSE 取自 Prefill，最大绝对误差 0.00390625。第 33、34、35 行输出误差均为零。每步 BF16 K/V 全部有效行逐位匹配且未来槽为零。首个状态装载至最终状态写回，含中间回读。",
+    "pipeline": "runtime.pipeline.csv",
+    "segments": 71,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "含外存 / 净窗口，2 个 MXM Compute，16 个 VXM 槽，逻辑 MAC 包含投影、QK 与 PV。",
+    "idle": null,
+    "total_window": 359667,
+    "net_window": 264902
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/qwen_kernel_nmx2/multi/chain/pipeline.html"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "逐步 NRMSE < 0.03，逐位核对状态。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "镜像及 SHA256 清单 results/qwen_kernel_nmx2/multi/chain/icu.txt，复现和对照见 results/qwen_kernel_nmx2/multi/README.md。",
+        "Codex"
+      ]
+    }
+  }
+}

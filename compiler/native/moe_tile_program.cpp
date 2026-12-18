@@ -523,9 +523,8 @@ static MoeTilePlan constrained_tile(const MoeTileConfig &request, const MoeTileP
   if (config.gate_direct || config.retime_gate_reuse)
     throw std::invalid_argument("NMX2 does not support legacy direct Gate or task retiming");
   if (config.gate_weight_reuse || (selected && selected->task_rows == 4 && config.task_rows == kMoeTileRows)) {
-    if (grouped || config.hidden_width != kMoeTileWidth || config.expert_width != kMoeTileWidth ||
-        !config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate)
-      throw std::invalid_argument("NMX2 expert reuse requires single-panel normalized Qwen routing");
+    if (grouped || !config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate)
+      throw std::invalid_argument("NMX2 expert reuse requires a resident expert table and normalized Qwen routing");
     config.task_rows = 4;
   }
   // Compact single-row stripes bound descriptor growth on large H.

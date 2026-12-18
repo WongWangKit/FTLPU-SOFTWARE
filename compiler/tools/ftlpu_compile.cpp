@@ -343,11 +343,13 @@ void select_moe_profile(
         return;
     }
     bool matched = false;
+    const auto context = "lpu32/nmx2/bf16/h" + std::to_string(config.hidden_width)
+        + "/f" + std::to_string(config.expert_width) + "/rows4/softmax/sigmoid";
     for (const auto& entry : *profiles) {
         const auto* profile = entry.getAsObject();
         if (!profile)
             throw std::runtime_error("invalid Triton MoE profile");
-        if (profile->getString("context") != "lpu32/nmx2/bf16/h32/f32/rows4/softmax/sigmoid")
+        if (profile->getString("context") != llvm::StringRef(context))
             continue;
         const auto* shape = profile->getArray("shape");
         const auto baseline = profile->getInteger("baseline_cycles");
@@ -455,9 +457,6 @@ void select_moe_template(ftlpu::compiler::kernel::MoeOp moe, const Args& args,
 {
     auto config = ftlpu::compiler::plan::moeConfig(moe);
     const auto h = config.hidden_width, intermediate = config.expert_width;
-    constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
-    if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
-        throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
 
     if (!args.triton.manifest.empty()) {
         const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
@@ -468,13 +467,13 @@ void select_moe_template(ftlpu::compiler::kernel::MoeOp moe, const Args& args,
         const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
         if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
             || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
-            || expert->getInteger("h") != width || expert->getInteger("f") != width
+            || expert->getInteger("h") != h || expert->getInteger("f") != intermediate
             || !rows || (rows->size() != 2 && rows->size() != 4)
             || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
             || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
             || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
             || !expert->getBoolean("reuse_gate_weight") || args.triton.block_n || !args.triton.loop_order.empty())
-            throw std::runtime_error("expected one verified BF16 Gate/Up expert template with verified row masks");
+            throw std::runtime_error("expected a BF16 Gate/Up expert matching H, F and verified row masks");
         for (auto [i,row] : llvm::enumerate(*rows))
             if (row.getAsInteger() != static_cast<int64_t>(i+1))
                 throw std::runtime_error("Triton expert requires consecutive masks from one row");

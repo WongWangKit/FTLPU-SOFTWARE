@@ -45,9 +45,79 @@ static std::pair<std::uint32_t,std::uint64_t> parse_ddr_reference(std::string_vi
     return {output,offset};
 }
 
+// A single package owns the cache throughout a prefix and its continuation.
+// The compiler specializes each launch for its valid window. The immutable
+// inputs are shared, while each step has its own activation and output.
+static void append_decode_steps(ModelPackage& package, int count, char** steps,
+        std::vector<std::pair<std::string,std::vector<std::uint8_t>>>& inputs) {
+    auto& first = package.invocations.front();
+    if (package.states.size()!=2 || first.outputs.size()!=1 ||
+        first.states.size()!=2 || std::getenv("FTLPU_FILE_RUNNER_KV_PREFIX"))
+        throw std::invalid_argument("KV chain must start with a fresh cached prefix");
+    const auto& prefix = package.executables.front().program;
+    const auto act = std::ranges::find_if(prefix.bindings, [](const auto& b) {
+        return b.access==BindingAccess::Input && b.role=="activation";
+    });
+    if (act==prefix.bindings.end() || act->shape.size()!=2 || act->shape[0]<=1)
+        throw std::invalid_argument("KV chain requires a multi-row activation first");
+    auto positions = [](const BinaryProgram& p) {
+        for (const auto& b:p.bindings)
+            if (b.initializer==BindingInitializer::RopeTable) return b.shape.at(0);
+        throw std::invalid_argument("missing native RoPE positions");
+    };
+    const auto start = positions(prefix);
+    if (start!=act->shape.front() || start+count > package.states.front().max_tokens)
+        throw std::invalid_argument("KV chain exceeds cache capacity or has an invalid prefix");
+    const auto activationIndex = act->index;
+    const auto abi = prefix.target_abi;
+    for (int i=0; i<count; ++i, steps+=3) {
+        auto program = read_binary_program(steps[0]);
+        if (program.target_abi!=abi || program.native_blocks.empty() || positions(program)!=start+i+1)
+            throw std::invalid_argument("KV chain requires consecutive native windows on the same target");
+        auto invocation = package.invocations.front();
+        invocation.name = "decode"+std::to_string(i+1);
+        invocation.executable_index = static_cast<std::uint32_t>(package.executables.size());
+        for (const auto& state:package.states) {
+            if (std::ranges::none_of(program.bindings, [&](const auto& b) {
+                return b.access==BindingAccess::Internal && b.role==state.name &&
+                       b.shape==state.shape && b.element_type==state.element_type;
+            })) throw std::invalid_argument("KV state mismatch across invocations");
+        }
+        const auto input = std::ranges::find_if(program.bindings, [&](const auto& b) {
+            return b.access==BindingAccess::Input && b.index==activationIndex && b.role=="activation";
+        });
+        const auto output = std::ranges::find_if(program.bindings, [&](const auto& b) {
+            return b.access==BindingAccess::Output && b.index==invocation.outputs.front().binding_index;
+        });
+        if (input==program.bindings.end() || input->shape.at(0)!=1 || output==program.bindings.end())
+            throw std::invalid_argument("KV chain expects one-token Decode");
+        auto& x = invocation.inputs.at(activationIndex).value;
+        auto& y = invocation.outputs.front().value;
+        x = invocation.name+".input";
+        y = invocation.name+".output";
+        package.values.push_back({x,input->element_type,input->shape,true,false});
+        package.values.push_back({y,output->element_type,output->shape,false,true});
+        std::ifstream token(steps[1],std::ios::binary);
+        if (!token) throw std::runtime_error("missing Decode input");
+        inputs.emplace_back(x,std::vector<std::uint8_t>(std::istreambuf_iterator<char>(token),{}));
+        package.executables.push_back({invocation.name,std::move(program)});
+        package.invocations.push_back(std::move(invocation));
+    }
+}
+
+static void save_cache_step(ModelSession& session, const std::string& prefix) {
+    session.write_last_linked_program(prefix+".runtime.ftlpu");
+    for (const auto& state:session.package().states) {
+        const auto data=session.read_state(state.name);
+        std::ofstream out(prefix+"."+state.name+".bin",std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),data.size());
+        if (!out) throw std::runtime_error("cannot write state "+state.name);
+    }
+}
+
 // Generic harness: no model arithmetic, shape transforms or reference outputs.
 // Each compiled stage executes its actual ICU program against C2C-uploaded bindings.
-static int run_stage(int argc, char** argv, HandoffContext* handoff) {
+static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0) {
     using namespace ftlpu::software::runtime;
     constexpr auto sxmArchitecture = ftlpu::kDefaultSxmArchitecture;
     if (const char* value = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
@@ -64,6 +134,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
 #endif
 #endif
     const auto program = read_binary_program(argv[1]);
+    if (steps && program.native_blocks.empty()) throw std::invalid_argument("expected a native KV prefix");
     const auto capacity = analyze_physical_imem(program);
     for (const auto& queue : capacity.queues)
         if (queue.physical_slots > queue.depth)
@@ -163,6 +234,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
             cacheNames.push_back(b.role);
         }
         package.invocations.push_back(invocation);
+        if (steps) append_decode_steps(package, steps, argv+5, initialInputs);
         std::unique_ptr<ftlpu::C2cDmaSystem> localDma;
         auto& dma = handoff ? handoff->dma : localDma;
         if (!dma) dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{}, 16,
@@ -258,13 +330,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
             } catch (...) {}
             throw;
         }
-        session.write_last_linked_program(std::string(argv[3]) + ".runtime.ftlpu");
-        for (const auto &name:cacheNames) {
-            const auto data=session.read_state(name);
-            std::ofstream out(std::string(argv[3])+"."+name+".bin",std::ios::binary);
-            out.write(reinterpret_cast<const char*>(data.data()),data.size());
-            if (!out) throw std::runtime_error("cannot write state "+name);
-        }
+        save_cache_step(session,argv[3]);
         session.write_pre_execution_icu_programs(std::string(argv[3]) + ".pre_execution");
         if (argc == 5) session.write_execution_trace_csv(argv[4]);
         dumpDiagnosticSram();
@@ -299,6 +365,17 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
             std::ofstream file(std::string(argv[3]) + "." + std::to_string(b.index) + ".bin", std::ios::binary);
             file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
+        for (int i=1;i<=steps;++i) {
+            session.run_invocation_to_completion(i);
+            const auto& output=session.package().invocations.at(i).outputs.front();
+            const auto& bytes=session.value(output.value);
+            const std::string base=argv[4+3*i];
+            save_cache_step(session,base);
+            std::ofstream out(base+"."+std::to_string(output.binding_index)+".bin",std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            if (!out) throw std::runtime_error("cannot write Decode output");
+        }
+        if (steps) session.write_execution_trace_csv(argv[4]);
         if (handoff) {
             handoff->next_address = session.first_free_ddr_address();
             std::ofstream spans(std::string(argv[3]) + ".ddr_handoff.tsv");
@@ -334,6 +411,8 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
                   << " imem_reload_cycles=" << stats.imem_reload_cycles
                   << " imem_reload_count=" << stats.imem_reload_count
                   << " synchronized_writes=" << stats.weight_page_synchronized_writes
+                  << " state_page_ins=" << stats.state_page_ins
+                  << " state_page_outs=" << stats.state_page_outs
                   << " host_operations=" << stats.host_operations
                   << " table_input_rows=" << stats.table_input_rows
                   << " table_input_cycles=" << stats.table_input_cycles
@@ -394,6 +473,11 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
 }
 
 int main(int argc, char** argv) try {
+    if (argc >= 2 && std::string_view(argv[1]) == "--kv-chain") {
+        if (argc<9 || (argc-6)%3)
+            throw std::invalid_argument("--kv-chain prefill inputs result trace [decode token result]...");
+        return run_stage(5,argv+1,nullptr,(argc-6)/3);
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "--replay-ddr-store")
         return replay_ddr_store(argc,argv);
     if (argc < 2 || std::string_view(argv[1]) != "--handoff") return run_stage(argc,argv,nullptr);
