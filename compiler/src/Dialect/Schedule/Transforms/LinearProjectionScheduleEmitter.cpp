@@ -694,8 +694,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         // MXM ingress on distinct high forward routes. RX
                         // independently leases reverse SRs at runtime.
                         const bool activationWindow=op.getConfig().contains("resident_activation_overlap");
-                        const int64_t weightStream = activationWindow ? (paired && g ? 26 : 24)
-                            : paired && g ? 6 : productWindow ? 4 : 0;
+                        const bool siblingWeight=owners.local(g)==1 &&
+                            (paired || op.getConfig().contains("reserved_sibling_weight"));
+                        const int64_t weightStream = activationWindow ? (siblingWeight ? 26 : 24)
+                            : siblingWeight ? 6 : productWindow ? 4 : 0;
                         const int64_t activationPort=activationWindow?30:productWindow?14:8;
                         // Keep both output pairs below the VXM's second hemisphere
                         // input ports while the activation and projection overlap.

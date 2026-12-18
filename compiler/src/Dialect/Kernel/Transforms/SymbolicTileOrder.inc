@@ -104,7 +104,7 @@ static void schedulePairedWindowLookahead(Planner &p,std::vector<Tensor> &output
 static const llvm::StringRef projectionOverlapFlags[]={
     "projection_solve_overlap","projection_conv_overlap","activation_page_overlap",
     "paired_sum_overlap","projection_vector_overlap","projection_consumer_overlap",
-    "paired_w8_stripes","paired_planar_drain","paired_activation_ports","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
+    "paired_w8_stripes","reserved_sibling_weight","paired_planar_drain","paired_activation_ports","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
 
 // Keep the K order and physical owner fixed across a page boundary.
 // Intervening activation tiles may not touch the accumulator or drain
@@ -591,6 +591,20 @@ static I residentPlaneGroups(const fc::target::GraphWeightPaging &paging) {
   return paging.slice_base>=2*paging.slice_count ? 2 : 1;
 }
 
+// The same capability check applies to new and replayed plans. A
+// serialized tile order may select a legal single-unit schedule, but a
+// paired sweep needs both weight ports for the entire native program.
+static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
+  const auto &hw=p.target.throughput();
+  const auto m=cfg.getAs<mlir::IntegerAttr>("m"), n=cfg.getAs<mlir::IntegerAttr>("n");
+  return cfg.contains("acc_reduction") && hw.mxms_per_hemisphere==2 &&
+      (hw.mxm_prefill_weight_streams>=2 || p.nativeW8SiblingPorts()) &&
+      hw.mxm_weight_buffers==2 && p.target.supports_mxm_weight_activation_overlap() &&
+      m && n && m.getInt()==hw.mxm_rows && n.getInt()==4*hw.mxm_rows &&
+      !cfg.contains("graph_live_output_columns") &&
+      fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap;
+}
+
 static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
   verifyAccReductions(p);
   mlir::Builder b(&p.context);
@@ -694,6 +708,12 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
     }
   }
   if(ends.size()>1 && !keepPages)pairedDrain=false;
+  // The program binds a single weight stream per unit, including the
+  // final odd group and subsequent projections with a narrower page.
+  const bool privatePorts=p.nativeW8SiblingPorts();
+  bool reserveSibling=false;
+  if(privatePorts)for(auto &node:p.nodes)if(node.function)
+    node.function.walk([&](fc::tensor::ProjectionTaskOp t){reserveSibling|=supportsPairedSweep(p,t.getConfig());});
   llvm::SmallVector<mlir::Attribute> ordered;
   for (auto &n:p.nodes) {
     mlir::NamedAttrList info;
@@ -732,14 +752,10 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
         // planes into two independent four-plane sweeps, at equal total size.
         const auto &hw=p.target.throughput();
         const auto cfg=task.getConfig();
-        if (cfg.contains("acc_reduction") && hw.mxms_per_hemisphere==2 &&
-            hw.mxm_prefill_weight_streams>=2 && hw.mxm_weight_buffers==2 &&
-            p.target.supports_mxm_weight_activation_overlap() &&
-            cfg.getAs<mlir::IntegerAttr>("m").getInt()==hw.mxm_rows &&
-            cfg.getAs<mlir::IntegerAttr>("n").getInt()==4*hw.mxm_rows &&
-            !cfg.contains("graph_live_output_columns") &&
-            fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap)
+        if (supportsPairedSweep(p,cfg))
           flags.set("paired_w8_stripes",b.getBoolAttr(true));
+        else if (reserveSibling && n.inputs.size()>=2 && n.inputs[1].dtype=="i8")
+          flags.set("reserved_sibling_weight",b.getBoolAttr(true));
         // A packed projection has internal BF16 consumers. The two local
         // groups can share one activation read on the last K block when
         // all consumers can select the owning bank of each N word.
@@ -804,6 +820,8 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
   }
   applyGraphOrder(p,outputs,permutation);
   mlir::Builder b(&p.context);
+  bool hasPaired=false, hasReservation=false, missingReservation=false;
+  const bool privatePorts=p.nativeW8SiblingPorts();
   for (auto [i,n]:llvm::enumerate(p.nodes)) {
     auto cfg=llvm::cast<mlir::DictionaryAttr>(order[i]);
     auto fail=[&] { throw std::runtime_error("invalid saved overlap constraints at "+n.name); };
@@ -869,6 +887,15 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       auto saved=llvm::dyn_cast<mlir::DictionaryAttr>(projections[index++]); if (!saved) fail();
       mlir::NamedAttrList attrs(task.getConfig());
       if (!saved || saved.get("acc_reduction")!=attrs.get("acc_reduction")) fail();
+      const auto paired=saved.getAs<mlir::BoolAttr>("paired_w8_stripes");
+      const auto reserved=saved.getAs<mlir::BoolAttr>("reserved_sibling_weight");
+      const bool w8=n.inputs.size()>=2 && n.inputs[1].dtype=="i8";
+      if (paired && (!paired.getValue() || reserved || !supportsPairedSweep(p,task.getConfig())))
+        fail();
+      if (reserved && (!reserved.getValue() || !privatePorts || !w8)) fail();
+      hasPaired|=bool(paired);
+      hasReservation|=bool(reserved);
+      missingReservation|=w8 && !paired && !reserved;
       for (auto key:projectionOverlapFlags) attrs.erase(key);
       for (auto a:saved) {
         if (a.getName().getValue()=="acc_reduction") continue;
@@ -887,6 +914,8 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     });
     if (index!=size_t(solve.size())) fail();
   }
+  if ((hasReservation && !hasPaired) || (privatePorts && hasPaired && missingReservation))
+    throw std::runtime_error("inconsistent sibling weight ports in saved Plan; return to planning");
   if (auto sizes=plan->getAttrOfType<mlir::ArrayAttr>("ftlpu.plan.activation_commands_per_task")) {
     llvm::SmallVector<I> observed;
     I commands=0;

@@ -1,3 +1,16 @@
+// Each local NMX2 unit keeps its own weight stream for the entire
+// invocation. Reserve it even on targets that describe weight bandwidth
+// as a shared stream count, including the odd final column group.
+bool nativeW8SiblingPorts() const {
+  const auto &h=target.throughput();
+  return h.mxms_per_hemisphere==2 && h.mxm_weight_buffers==2 &&
+      target.streams().streams_per_direction==32 && target.memory().hemispheres==2 &&
+      target.attention_output_weight_slices().size()==8 &&
+      (h.mxm_prefill_weight_streams>=2 ||
+       (h.mxm_prefill_weight_streams==1 && h.mxm_int8_load_streams_per_cycle==1)) &&
+      fc::target::NativeProjectionTiming::fits(target) && target.supports_mxm_weight_activation_overlap();
+}
+
 // Shared logical projection planning. Quantization is an input policy; weight
 // residency splits N only. Every native projection retains the complete K
 // reduction in the existing MXM accumulator, including block-scaled FP8.
@@ -290,7 +303,20 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   limits.max_rows=fp8 || singleTile || (segmentedActivation && attributes.get("acc_reduction"))
       ? tile : resources.acc_rows;
   limits.staged_input=singleTile && !fp8 && !(segmentedActivation && attributes.get("acc_reduction"));
-  const auto physical=mm::plan(weights,resources,limits);
+  // Only substitute for a complete reduction. Existing spilled FP32
+  // partial sums must retain their original rounding boundaries.
+  auto physical=mm::plan(weights,resources,limits);
+  if (!physical.split_k && physical.columns_per_page && m==tile &&
+      throughput.mxm_prefill_weight_streams==1 && nativeW8SiblingPorts() &&
+      paging.overlap && limits.can_retain_acc &&
+      input.dtype=="bf16" && weight.dtype=="i8" && weight.external() &&
+      !fp8 && !quantizeActivation && !attributes.get("acc_reduction") && limits.allow_bands) {
+    auto candidate=limits;
+    candidate.parallel_columns=true;
+    candidate.weight_streams=throughput.mxms_per_hemisphere;
+    auto paired=mm::plan(weights,resources,candidate);
+    if(paired.paired && paired.keep_acc && paired.split_k && n>2*tile) physical=paired;
+  }
   const I columnsPerItem=physical.columns_per_item, columnsPerPage=physical.columns_per_page;
   const I groupKTiles=physical.k_tiles_per_page, groupK=groupKTiles*tile;
   const auto localUnits=physical.local_units;
