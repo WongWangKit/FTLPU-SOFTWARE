@@ -37,7 +37,6 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
-#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -61,7 +60,6 @@ namespace {
 #include "DeviceTaskImages.inc"
 
 enum class InputStage {
-    StableHlo,
     Kernel,
     Stream,
     Schedule,
@@ -79,7 +77,7 @@ struct Args {
     std::filesystem::path logical_inputs;
     std::filesystem::path target_config;
     std::string sxm_architecture;
-    InputStage input_stage{InputStage::StableHlo};
+    InputStage input_stage{InputStage::Kernel};
     bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
@@ -106,7 +104,6 @@ struct Args {
 
 InputStage parse_input_stage(const std::string& value)
 {
-    if (value == "stablehlo") return InputStage::StableHlo;
     if (value == "kernel") return InputStage::Kernel;
     if (value == "stream") return InputStage::Stream;
     if (value == "schedule") return InputStage::Schedule;
@@ -244,7 +241,7 @@ Args parse_args(int argc, char** argv)
     if (args.input.empty() || args.output.empty())
         throw std::runtime_error(
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
-            "[--input-stage stablehlo|kernel|stream|schedule|verified-schedule|command] "
+            "[--input-stage kernel|stream|schedule|verified-schedule|command] "
             "[--logical-inputs logical-tensor-files.txt (kernel input)] "
             "[--emit-plan (write symbolic Plan IR before physical allocation)] "
             "[--emit-device-tasks (output a manifest of images at planned drains)] "
@@ -265,20 +262,20 @@ Args parse_args(int argc, char** argv)
             "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
             "[--triton-attention-projections q|k|v|qkv] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
-    const bool acceptsPlan=args.input_stage==InputStage::Kernel || args.input_stage==InputStage::StableHlo;
+    const bool acceptsPlan=args.input_stage==InputStage::Kernel;
     if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan || args.direct_ffn_up_3d))
-        throw std::runtime_error("--input-plan requires a Kernel or StableHLO input and executable output");
+        throw std::runtime_error("--input-plan requires a Kernel input and executable output");
     if (args.require_resolved_handoffs && !acceptsPlan)
-        throw std::runtime_error("--require-resolved-handoffs needs Kernel or StableHLO input");
+        throw std::runtime_error("--require-resolved-handoffs needs Kernel input");
     if (args.emit_plan && !acceptsPlan)
-        throw std::runtime_error("--emit-plan requires a Kernel or StableHLO input");
+        throw std::runtime_error("--emit-plan requires a Kernel input");
     if (args.triton.reuse_weights && args.triton.loop_order.empty())
         throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
     if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
             && args.triton.manifest.empty())
         || (!args.triton.manifest.empty() && (args.direct_ffn_up_3d
-            || (args.input_stage != InputStage::StableHlo && args.input_stage != InputStage::Kernel))))
-        throw std::runtime_error("Triton selection requires a manifest and a StableHLO or Kernel input");
+            || (args.input_stage != InputStage::Kernel))))
+        throw std::runtime_error("Triton selection requires a manifest and a Kernel input");
     if (!args.triton.tuning_table.empty() && (args.triton.block_n || !args.triton.loop_order.empty()))
         throw std::runtime_error("--triton-tuning selects its own configuration; omit explicit tile and loop options");
     if (!args.triton.attention_projections.empty()
@@ -646,7 +643,6 @@ try {
     Args args = parse_args(argc, argv);
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect,
-        mlir::stablehlo::StablehloDialect,
         ftlpu::compiler::kernel::KernelDialect,
         ftlpu::compiler::tensor::TensorDialect,
         ftlpu::compiler::stream::StreamDialect,
@@ -713,9 +709,6 @@ try {
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
     const auto target = load_target(args.target_config);
-    if (args.input_stage == InputStage::StableHlo)
-        for (auto function : module->getOps<mlir::func::FuncOp>())
-            ftlpu::compiler::recognize_csa2_kernels(function);
     const bool hasCsa2 = module->walk([](mlir::Operation *op) {
         return llvm::isa<ftlpu::compiler::kernel::IndexerScoreOp,ftlpu::compiler::kernel::Top512IndicesOp>(op)
             ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
@@ -740,7 +733,6 @@ try {
                 "--direct-ffn-up-3d requires exactly one defined function");
     }
     if (!args.target_config.empty()
-        || args.input_stage == InputStage::StableHlo
         || args.input_stage == InputStage::Stream)
         (*module)->setAttr("ftlpu.target", target.to_attribute(&context));
     if (args.weight_bank >= target.memory().banks_per_slice)
@@ -808,12 +800,6 @@ try {
     else
         planningOptions.io = PlanIo::Scheduled;
 #endif
-    if (args.input_stage==InputStage::StableHlo && (hasCsa2 || args.emit_plan || !args.input_plan.empty())) {
-        mlir::PassManager frontend(&context);
-        frontend.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
-        if (mlir::failed(frontend.run(*module))) return 1;
-        args.input_stage=InputStage::Kernel;
-    }
     if (args.emit_plan) {
         mlir::PassManager passes(&context);
         if (!args.triton.manifest.empty())
@@ -881,7 +867,7 @@ try {
         if (lower_moe(*module, args)) return 0;
     }
     const bool canRetrySerialWeights=args.input_plan.empty() && !args.direct_ffn_up_3d
-        && (args.input_stage==InputStage::StableHlo || args.input_stage==InputStage::Kernel)
+        && (args.input_stage==InputStage::Kernel)
         && effectiveCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro;
     mlir::OwningOpRef<mlir::ModuleOp> sourceModule;
     if(canRetrySerialWeights)
@@ -889,14 +875,6 @@ try {
     ftlpu::software::runtime::OperatorMap runs;
     const auto lowerProgram=[&](mlir::ModuleOp loweringModule) {
         runs.clear();
-    if (args.input_stage == InputStage::StableHlo) {
-        mlir::PassManager frontend(&context);
-        if (args.pass_timing) frontend.enableTiming();
-        frontend.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
-        if (mlir::failed(frontend.run(loweringModule)))
-            throw std::runtime_error("StableHLO to Kernel lowering failed");
-    }
     mlir::PassManager passes(&context);
     // Verify the operator-owned closed-form Schedule IR once before direct
     // command lowering and verify the resulting Command IR once afterward.
@@ -909,7 +887,7 @@ try {
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::
                 create_lower_standalone_ffn_up_to_3d_command_pass());
-    } else if (args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel) {
+    } else if (args.input_stage == InputStage::Kernel) {
         if (!args.triton.manifest.empty())
             passes.addPass(
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
@@ -928,12 +906,20 @@ try {
             return std::move(*program);
         }
 #endif
+        // NMX2 accepts INT8 weights with BF16 activations. The historical
+        // integer dot product has no equivalent integer accumulator path.
+        loweringModule.walk([](ftlpu::compiler::tensor::MatmulOp op) {
+            const auto type = mlir::cast<mlir::RankedTensorType>(op.getLhs().getType());
+            if (type.getElementType().isInteger(8))
+                throw std::invalid_argument(
+                    "NMX2 does not support INT8 activations with INT32 accumulation");
+        });
         passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
     }
     if (!args.direct_ffn_up_3d
-        && (args.input_stage == InputStage::StableHlo || args.input_stage == InputStage::Kernel
+        && (args.input_stage == InputStage::Kernel
             || args.input_stage == InputStage::Stream))
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_stream_to_schedule_pass(

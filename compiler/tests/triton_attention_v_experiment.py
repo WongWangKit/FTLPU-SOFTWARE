@@ -25,13 +25,13 @@ BLOCKS = (64, 128, 256)
 
 
 def attention_fixture(root):
-    decoder = (COMPILER / "examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir")
+    decoder = (COMPILER / "examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir")
     source = decoder.read_text(encoding="utf-8")
     start = source.index(",\n      %post_attention_norm_weight")
     end = source.index(") ->", start)
     source = source[:start] + source[end:source.index("    %residual1 =")]
     source += f"    return %attention_result : tensor<{M}x{H}xbf16>\n  }}\n}}\n"
-    (root / "attention.stablehlo.mlir").write_text(source, encoding="utf-8")
+    (root / "attention.kernel.mlir").write_text(source, encoding="utf-8")
 
     rng = np.random.default_rng(161020)
     x = bf16(rng.normal(0, .3, (M, H)).astype(np.float32))
@@ -111,9 +111,9 @@ def main():
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     expected = attention_fixture(root)
-    source = root / "attention.stablehlo.mlir"
+    source = root / "attention.kernel.mlir"
     common = ["--input", source, "--weight-bank", 1, "--attention-schedule", "fused",
-              "--projection-rope-overlap", "off", "--mxm-execution", "vector",
+              "--projection-rope-overlap", "off", "--mxm-execution", "ws",
               "--target-config", args.target_config]
     os.environ["FTLPU_FILE_RUNNER_MODEL_SESSION"] = "1"
     records, descriptors, images = [], [], {}
@@ -131,11 +131,11 @@ def main():
             write_manifest(manifest, [projection])
             flags = ["--triton-kernels", manifest, "--triton-block-n", bn]
         schedule = folder / "attention.schedule.mlir"
-        run([args.opt, *common, *flags, "--pipeline", "ftlpu-stablehlo-to-schedule",
+        run([args.opt, *common, *flags, "--pipeline", "ftlpu-kernel-to-schedule",
              "--output", schedule], folder / "schedule.log")
         abi, value_reads, remaining = read_schedule(schedule)
         commands = folder / "attention.commands.mlir"
-        run([args.opt, *common, *flags, "--pipeline", "ftlpu-stablehlo-to-commands",
+        run([args.opt, *common, *flags, "--pipeline", "ftlpu-kernel-to-commands",
              "--output", commands], folder / "commands.log")
         layout = read_command_layout(commands)
         binary = folder / "attention.ftlpu"

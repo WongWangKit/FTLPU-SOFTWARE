@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def run(tool: Path, input_path: Path, output_path: Path, pipeline: str) -> None:
+def run(tool: Path, input_path: Path, output_path: Path, pipeline: str, target_config: Path | None = None) -> None:
     subprocess.run(
         [
             str(tool),
@@ -17,6 +17,7 @@ def run(tool: Path, input_path: Path, output_path: Path, pipeline: str) -> None:
             str(output_path),
             "--pipeline",
             pipeline,
+            *(["--target-config", str(target_config), "--weight-bank", "1"] if target_config else []),
         ],
         check=True,
     )
@@ -27,10 +28,11 @@ def main() -> None:
     parser.add_argument("--tool", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--target-config", type=Path, required=True)
     args = parser.parse_args()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    run(args.tool, args.input, args.output, "ftlpu-stablehlo-to-stream")
+    run(args.tool, args.input, args.output, "ftlpu-kernel-to-stream", args.target_config)
     text = args.output.read_text(encoding="utf-8")
 
     expected_counts = {
@@ -91,7 +93,7 @@ def main() -> None:
         raise AssertionError("attention Stream tasks are not connected by the expected SSA DAG")
 
     roundtrip = args.output.with_suffix(".roundtrip.mlir")
-    run(args.tool, args.output, roundtrip, "ftlpu-stablehlo-to-kernel")
+    run(args.tool, args.output, roundtrip, "ftlpu-verify-kernel")
     roundtrip_text = roundtrip.read_text(encoding="utf-8")
     for operation, expected in expected_counts.items():
         if roundtrip_text.count(operation) != expected:

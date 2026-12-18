@@ -21,7 +21,7 @@ func.func @decoder({args}) -> {results} attributes {{ftlpu.artifact_directory = 
 %o, %s = ftlpu.kernel.gated_delta_rule {operands} {{heads = 1 : i64, key_dim = 128 : i64, value_dim = 128 : i64}} : ({', '.join(types)}) -> {results}
 return %o, %s : {types[0]}, {types[-1]}
 }} }}''')
-for name,cmd in [('compile',[a.compile,'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config,'--mxm-execution','vector','--icu-compression','raw-macro']),('execution',[a.runner,binary,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'])]:
+for name,cmd in [('compile',[a.compile,'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config,'--mxm-execution','ws','--icu-compression','raw-macro']),('execution',[a.runner,binary,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'])]:
  with (out/f'{name}.log').open('w') as log:subprocess.run(list(map(str,cmd)),stdout=log,stderr=subprocess.STDOUT,check=True,env={**os.environ,"FTLPU_FILE_RUNNER_MODEL_SESSION":"1","FTLPU_SESSION_PROGRESS":"1"})
 actual=[(np.fromfile(out/'actual.0.bin','<u2').astype('u4')<<16).view('f4').reshape(t,d),np.fromfile(out/'actual.1.bin','<f4').reshape(d,d)]
 schedule=(out/'decoder_layer.schedule.mlir').read_text()

@@ -43,7 +43,7 @@ def main() -> None:
               "--weight-bank", "1", "--kv-cache-capacity", "256",
               "--mxm-execution", "ws", "--projection-rope-overlap", "off"]
     for source, destination, pipeline in (
-        (args.input, stream, "ftlpu-stablehlo-to-stream"),
+        (args.input, stream, "ftlpu-kernel-to-stream"),
         (stream, schedule, "ftlpu-stream-to-schedule"),
     ):
         subprocess.run([str(args.opt), "--input", str(source), "--output",

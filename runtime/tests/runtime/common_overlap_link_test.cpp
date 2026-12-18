@@ -36,10 +36,7 @@ int main(int argc,char** argv) try {
                     std::cout<<"expanded MEM queue="<<q.index<<" macros="<<macros<<" native="<<native<<" nops="<<nops<<" issues="<<issues<<'\n';
                 }
             } else {
-                const auto before=budget;
-                const auto runs=inspect_mxm_macro_runs(program,q,budget);
-                if(runs) compact+=before-budget;
-                else expanded+=issues;
+                expanded += issues;
             }
         }
         std::cout<<"compact_work="<<compact<<" expanded_work="<<expanded<<" total="<<compact+expanded<<'\n';

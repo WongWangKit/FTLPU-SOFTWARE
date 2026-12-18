@@ -6,10 +6,8 @@
 #include "ftlpu/software/runtime/schedule_trace.hpp"
 #include "ftlpu/software/runtime/vxm_topk_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 #include "ftlpu/software/runtime/stream_timing.hpp"
 #include "../../examples/moe_native_weights.hpp"
-#endif
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -251,7 +249,6 @@ static void scenario(bool timed) {
 static void vxm_producer() {
   rt::IcuProgram producer;
   rt::BinaryProgram p;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   // Drive the two mirrored native chains with zero BF16 inputs and add
   // the same FP32 bias to every lane. FP32 returns in two 16-bit beats.
   VxmCommand command;
@@ -280,26 +277,6 @@ static void vxm_producer() {
         InstructionControlUnit::mem_queue(Hemisphere::West, b, 0),
         MemInstruction::Write(400, StreamId::East(b % 2)));
   }
-#else
-  VxmLaneAluInstruction head;
-  head.operation = VxmAluOpcode::Bypass;
-  head.lhs = VxmLaneOperand::Imm(0.75f);
-  head.rhs = VxmLaneOperand::Imm(0.75f);
-  head.precision = VxmAluPrecision::Float32;
-  head.output_type = VxmCastTarget::Float32;
-  auto tail = head;
-  tail.lhs = VxmLaneOperand::Previous();
-  tail.output_stream = 0;
-  producer.emit_vxm(0, 0, VxmChainDepth::Two, head);
-  producer.emit_vxm(0, 1, VxmChainDepth::Two, tail);
-  // Conditional taps capture the physical VXM result at its MEM boundary;
-  // all subsequent routing runs after this statically drained producer phase.
-  for (std::size_t byte = 0; byte < 4; ++byte)
-    for (std::size_t cycle = 1; cycle < 24; ++cycle)
-      producer.emit_mem(
-          cycle, InstructionControlUnit::mem_queue(Hemisphere::West, byte, 0),
-          MemInstruction::WriteTap(400, StreamId::East(byte)));
-#endif
   p.queues = producer.encode_queues();
   p.max_cycle = 128;
   rt::RoutingProgramBuilder builder(p);
@@ -1091,20 +1068,10 @@ static void standalone_vxm_topk(bool masked, bool import = false) {
   check(vxm_queue != loaded.queues.end() &&
         rt::decode_vxm_topk_command(vxm_queue->commands.back()) == instruction,
         "standalone VXM TOPK codec roundtrip");
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   // The standalone TOPK opcode is still supported by direct queue 0
   // injection. The program loader rejects all compact VXM images. Timed
   // routing uses SELECT_VXM, exercised with both workspace layouts below.
   rejects([&] { (void)rt::prepare_program_images(loaded, 0); });
-#else
-  const auto images = rt::prepare_program_images(loaded, 0);
-  const auto vxm_image = std::ranges::find_if(images, [](const auto& entry) {
-    return entry.descriptor.kind == IcuMacroQueueKind::Vxm;
-  });
-  check(vxm_image != images.end() && vxm_image->descriptor.word_count() == 2,
-        "VXM TOPK must occupy one physical i-MEM word");
-
-#endif
   SystemHardwareConfiguration hardware;
   hardware.routing.enabled = import;
   auto system = std::make_unique<C2cDmaSystem>(
@@ -1144,12 +1111,7 @@ static void standalone_vxm_topk(bool masked, bool import = false) {
       for (std::size_t feature = 0; feature < 32; ++feature)
         put(chip, activations, row, feature, static_cast<std::uint32_t>(1 + row * 32 + feature));
   }
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   runtime.load(loaded);
-#else
-  if (masked) runtime.load_timed(loaded);
-  else runtime.load(loaded);
-#endif
   check(runtime.run_until_complete(40000), "standalone VXM TOPK did not drain");
   for (std::size_t row = 0; row < rows; ++row)
     for (std::size_t rank = 0; rank < k; ++rank) {
@@ -1187,7 +1149,6 @@ static void standalone_vxm_topk(bool masked, bool import = false) {
             << " cycles=" << chip.cycle() << '\n';
 }
 
-#if __has_include("ftlpu/sxm/native_packet.hpp")
 static void native_parameter_trace() {
   // Direct BF16 expert weights never exercise the parameter port. Stop at
   // launch, before the next edge would need the parameter data streams.
@@ -1208,14 +1169,11 @@ static void native_parameter_trace() {
   check(trace.native_issues().size() == 1 &&
         trace.native_issues()[0].resource == "MXM.E0.Parameter", "missing NMX2 parameter launch");
 }
-#endif
 
 #include "expert_macro_cases.hpp"
 int main() {
   try {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     native_parameter_trace();
-#endif
     scenario(false);
     scenario(true);
     vxm_producer();

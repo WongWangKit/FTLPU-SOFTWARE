@@ -72,7 +72,6 @@ private:
         if (bucket_profile.active())
           bucket_profile.observe(*chip);
         if (trace_mxm_) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
           const auto& out = chip->mxm_unit(mxm_unit).core().output();
           const bool load = !out.load.empty() && out.load.front().has_value();
           const bool compute = !out.compute.empty() && out.compute.front().has_value();
@@ -80,26 +79,11 @@ private:
           frame_.mxm.compute += compute;
           frame_.mxm.read += !out.result.empty() && out.result.front().values.has_value();
           frame_.mxm.overlap += load && compute;
-#else
-          const auto action =
-              chip->icu().mxm_load_iq(mxm_unit).last_trace().action;
-          const auto &control = chip->mxm_unit(mxm_unit).control();
-          const bool load = action == IcuQueueAction::MacroIssue;
-          const bool compute = control.compute_active(0);
-          frame_.mxm.load += load;
-          frame_.mxm.compute += compute;
-          frame_.mxm.read += control.accumulator_read_pulse(0).has_value();
-          frame_.mxm.overlap += load && compute;
-#endif
         }
         if (!trace_writeback_)
           return;
         for (U tile = 0; tile < hw::kTileRows; ++tile)
-#if __has_include("ftlpu/sxm/native_packet.hpp")
           if (!chip->vxm_unit().outputs_at(tile).empty())
-#else
-          if (chip->vxm_unit().output_at(tile))
-#endif
             frame_.last_output = cycle;
         for (const auto &store :
              chip->mem_array(Hemisphere::West).executed_transfers()) {
@@ -616,7 +600,6 @@ int main(int argc, char **argv) try {
                            : argc > 2 ? std::stoul(argv[2]) : 32;
   const U dim = compiled ? (indexer ? indexer->dimension : 128)
                          : argc > 3 ? std::stoul(argv[3]) : 128;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   if (roundtrip) {
     // Each candidate group reduces all heads with one repeated command.
     for (const auto &tile : indexer->tiles) {
@@ -644,7 +627,6 @@ int main(int argc, char **argv) try {
         !program.runs[1].command.resident.output_each)
       throw std::runtime_error("native VXM command lost or retimed during composition");
   }
-#endif
   const std::string_view backend = compiled ? "mxm" : argc > 4 ? argv[4] : "vxm";
   const bool use_mxm = backend == "mxm";
   const std::string_view selection = compiled ? "adjacent-verify"
@@ -757,15 +739,8 @@ int main(int argc, char **argv) try {
         for (U lane = 0; lane < lanes; ++lane) {
           const float key = keys[((group + local) * lanes + lane) * dim + d];
           if (use_mxm) {
-#if __has_include("ftlpu/sxm/native_packet.hpp")
             const U slot = (local * blocks + d / mxm_dim) * mxm_dim + mxm_dim - 1 - lane;
             device.write_mxm_bf16(0, mxm_input_row + slot, d % mxm_dim, key);
-#else
-            const U slot = (local * blocks + d / mxm_dim) * iw_per_block +
-                           lane / columns_per_iw;
-            device.write_mxm_bf16(2 * (lane % columns_per_iw),
-                                  mxm_input_row + slot, d % mxm_dim, key);
-#endif
           } else {
             device.write(key_group, local * dim + d, lane,
                          std::bit_cast<U>(key));
@@ -776,11 +751,7 @@ int main(int argc, char **argv) try {
         const auto dot = tile ? device.execute(tile->dot, false, false, true)
                               : device.execute(mxm_dot_page(slab, heads, blocks),
                                                false, false, true);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
         const U expected_loads = slab * blocks;
-#else
-        const U expected_loads = slab * blocks * iw_per_block;
-#endif
         if (dot.mxm.load != expected_loads ||
             dot.mxm.compute != slab * blocks * heads ||
             dot.mxm.read != slab * heads)

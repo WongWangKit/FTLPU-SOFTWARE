@@ -66,7 +66,7 @@ def main():
         if not a.validate_only and not a.run_only:
             logical=graph.write(out/'logical_graph',finals)
             for command in ([str(a.graph_compile.resolve()),'--input',str(logical),'--output',str(kernel),'--emit-kernel'],
-                [str(a.compile.resolve()),'--input',str(kernel),'--input-stage','kernel','--output',str(binary),'--mxm-execution','vector','--pass-timing','--icu-compression',a.icu_compression]):
+                [str(a.compile.resolve()),'--input',str(kernel),'--input-stage','kernel','--output',str(binary),'--mxm-execution','ws','--pass-timing','--icu-compression',a.icu_compression]):
                 with (out/('import.log' if '--emit-kernel' in command else 'compile.log')).open('w') as log:
                     subprocess.run(command+['--target-config',str(a.target_config.resolve())],stdout=log,stderr=subprocess.STDOUT,check=True)
                 if '--emit-kernel' in command:

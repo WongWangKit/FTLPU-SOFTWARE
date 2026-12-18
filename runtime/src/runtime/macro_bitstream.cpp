@@ -387,32 +387,21 @@ QueueCommand make_command(const MacroRecord& record)
     return encode_macro_schedule_command(std::move(command), record.schedule);
 }
 
-struct MxmMacroRecord {
-    std::uint64_t instruction{0};
-    IcuMacroSchedule schedule{};
-};
-
 bool is_sxm_macro_kind(QueueKind kind)
 {
     return kind == QueueKind::SxmTranspose || kind == QueueKind::SxmPermute;
 }
 
-bool is_mxm_macro_kind(QueueKind kind)
-{
-    return kind == QueueKind::MxmLoad || kind == QueueKind::MxmCompute ||
-           kind == QueueKind::MxmDequant || is_sxm_macro_kind(kind);
-}
 
-
-bool compact_mxm_delta(const MxmMacroDelta& delta)
+bool compact_sxm_delta(const SxmMacroDelta& delta)
 {
     return fits_unsigned(delta.start_cycle, kCompactStartDeltaBits) &&
            fits_signed(delta.operand, kCompactAddressDeltaBits);
 }
 
-void write_mxm_delta(BitWriter& writer, const MxmMacroDelta& delta,
-                     const MxmMacroBitstream& image,
-                     MxmMacroBitstreamStats& stats)
+void write_sxm_delta(BitWriter& writer, const SxmMacroDelta& delta,
+                     const SxmMacroBitstream& image,
+                     SxmMacroBitstreamStats& stats)
 {
     for (std::size_t i = 0; i < image.delta_count; ++i) {
         if (image.deltas[i].start_cycle == delta.start_cycle &&
@@ -424,7 +413,7 @@ void write_mxm_delta(BitWriter& writer, const MxmMacroDelta& delta,
     }
     writer.bits(0x1f, 5);
     ++stats.escaped_transitions;
-    if (compact_mxm_delta(delta)) {
+    if (compact_sxm_delta(delta)) {
         writer.bit(false);
         writer.bits(delta.start_cycle, kCompactStartDeltaBits);
         write_signed(writer, delta.operand, kCompactAddressDeltaBits);
@@ -436,14 +425,14 @@ void write_mxm_delta(BitWriter& writer, const MxmMacroDelta& delta,
     }
 }
 
-MxmMacroDelta read_mxm_delta(BitReader& reader, const MxmMacroBitstream& image)
+SxmMacroDelta read_sxm_delta(BitReader& reader, const SxmMacroBitstream& image)
 {
     const auto symbol = read_prefix(reader);
     if (symbol < image.delta_count)
         return image.deltas[symbol];
     if (symbol != 7)
         throw std::runtime_error(
-            "MXM Macro delta code references a missing dictionary entry");
+            "SXM Macro delta code references a missing dictionary entry");
     if (!reader.bit())
         return {static_cast<std::uint32_t>(reader.bits(kCompactStartDeltaBits)),
                 static_cast<std::int32_t>(
@@ -453,9 +442,9 @@ MxmMacroDelta read_mxm_delta(BitReader& reader, const MxmMacroBitstream& image)
 }
 
 
-MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
+SxmMacroBitstream encode_sxm_macro_bitstream_impl(const QueueProgram& queue)
 {
-    MxmMacroBitstream image;
+    SxmMacroBitstream image;
     image.kind=queue.kind;
     image.command_count=static_cast<std::uint32_t>(queue.commands.size());
     image.stats.command_count=image.command_count;
@@ -522,7 +511,7 @@ MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
             }
             ++image.stats.compact_template_runs;
         }
-        for(std::size_t j=i;j<end;++j) if(j) write_mxm_delta(writer,
+        for(std::size_t j=i;j<end;++j) if(j) write_sxm_delta(writer,
             {static_cast<std::uint32_t>(records[j].second.start_cycle-records[j-1].second.start_cycle),0},image,image.stats);
         ++image.stats.run_count;i=end;
     }
@@ -531,7 +520,7 @@ MxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
     return image;
 }
 
-QueueProgram decode_sxm_macro_bitstream(const MxmMacroBitstream& image,std::size_t index)
+QueueProgram decode_sxm_macro_bitstream_impl(const SxmMacroBitstream& image,std::size_t index)
 {
     if(image.version!=1 || image.delta_count>image.deltas.size()) throw std::invalid_argument("invalid SXM Macro image");
     QueueProgram queue{image.kind,index,{}};
@@ -571,7 +560,7 @@ QueueProgram decode_sxm_macro_bitstream(const MxmMacroBitstream& image,std::size
         }
         for(std::size_t i=0;i<count;++i) {
             if(!queue.commands.empty()) {
-                auto delta=read_mxm_delta(reader,image);
+                auto delta=read_sxm_delta(reader,image);
                 if(delta.operand) throw std::runtime_error("SXM Macro operand delta must be zero");
                 cycle+=delta.start_cycle;
             }
@@ -772,19 +761,19 @@ QueueProgram decode_mem_macro_bitstream(const MemMacroBitstream& image,
     return queue;
 }
 
-MxmMacroBitstream encode_mxm_macro_bitstream(const QueueProgram& queue)
+SxmMacroBitstream encode_sxm_macro_bitstream(const QueueProgram& queue)
 {
     if (is_sxm_macro_kind(queue.kind))
-        return encode_sxm_macro_bitstream(queue);
+        return encode_sxm_macro_bitstream_impl(queue);
     throw std::invalid_argument("native MXM requires NMX2 images");
 }
 
-QueueProgram decode_mxm_macro_bitstream(const MxmMacroBitstream& image,
+QueueProgram decode_sxm_macro_bitstream(const SxmMacroBitstream& image,
                                         std::size_t queue_index)
 {
     if (is_sxm_macro_kind(image.kind))
-        return decode_sxm_macro_bitstream(image,queue_index);
-    throw std::invalid_argument("incompatible legacy MXM/SXM macro image");
+        return decode_sxm_macro_bitstream_impl(image,queue_index);
+    throw std::invalid_argument("incompatible legacy SXM macro image");
 }
 
 namespace {
@@ -922,21 +911,21 @@ QueueProgram decode_mem_macro_imem(const PackedMacroImemImage& packed,
     return decode_mem_macro_bitstream(image, queue_index);
 }
 
-PackedMacroImemImage pack_mxm_macro_imem(const MxmMacroBitstream& image,
+PackedMacroImemImage pack_sxm_macro_imem(const SxmMacroBitstream& image,
                                          bool enable,
                                          bool valid)
 {
-    const auto wordBits=is_sxm_macro_kind(image.kind)?hw::kIcuSxmInstructionBits:kMxmIcuImemWordBits;
+    constexpr auto wordBits = hw::kIcuSxmInstructionBits;
     if (image.command_count > kIcuQueueControlMaxCommandCount)
         throw std::invalid_argument(
-            "MXM Macro command count does not fit the physical control word");
-    if (!is_mxm_macro_kind(image.kind))
-        throw std::invalid_argument("invalid MXM Macro queue kind");
+            "SXM Macro command count does not fit the physical control word");
+    if (!is_sxm_macro_kind(image.kind))
+        throw std::invalid_argument("invalid SXM Macro queue kind");
     if (image.delta_count > image.deltas.size())
-        throw std::invalid_argument("invalid MXM Macro delta dictionary size");
+        throw std::invalid_argument("invalid SXM Macro delta dictionary size");
     if (image.command_count == 0 &&
         (image.delta_count != 0 || image.bit_count != 0))
-        throw std::invalid_argument("empty MXM Macro image has a payload");
+        throw std::invalid_argument("empty SXM Macro image has a payload");
 
     BitWriter writer;
     writer.bits(encode_icu_queue_control(
@@ -959,25 +948,25 @@ PackedMacroImemImage pack_mxm_macro_imem(const MxmMacroBitstream& image,
     return result;
 }
 
-QueueProgram decode_mxm_macro_imem(const PackedMacroImemImage& packed,
+QueueProgram decode_sxm_macro_imem(const PackedMacroImemImage& packed,
                                    QueueKind kind,
                                    std::size_t queue_index)
 {
-    if (!is_mxm_macro_kind(kind))
-        throw std::invalid_argument("invalid MXM Macro queue kind");
-    const auto wordBits=is_sxm_macro_kind(kind)?hw::kIcuSxmInstructionBits:kMxmIcuImemWordBits;
+    if (!is_sxm_macro_kind(kind))
+        throw std::invalid_argument("invalid SXM Macro queue kind");
+    constexpr auto wordBits = hw::kIcuSxmInstructionBits;
     validate_packed_image(packed, wordBits);
     BitReader reader(packed.bytes, packed.software_valid_bit_length);
     const auto control = read_control_word(reader, wordBits);
 
-    MxmMacroBitstream image;
+    SxmMacroBitstream image;
     image.kind = kind;
     image.command_count = control.command_count;
     if (image.command_count != 0) {
         image.delta_count = static_cast<std::uint8_t>(reader.bits(3));
         if (image.delta_count > image.deltas.size())
             throw std::invalid_argument(
-                "invalid MXM Macro inline dictionary size");
+                "invalid SXM Macro inline dictionary size");
         for (std::size_t i = 0; i < image.delta_count; ++i) {
             image.deltas[i].start_cycle =
                 static_cast<std::uint32_t>(reader.bits(kCompactStartDeltaBits));
@@ -990,9 +979,9 @@ QueueProgram decode_mxm_macro_imem(const PackedMacroImemImage& packed,
             body.bit(reader.bit());
         image.bytes = body.take();
     } else if (reader.remaining() != 0) {
-        throw std::invalid_argument("empty MXM Macro i-MEM has payload bits");
+        throw std::invalid_argument("empty SXM Macro i-MEM has payload bits");
     }
-    return decode_mxm_macro_bitstream(image, queue_index);
+    return decode_sxm_macro_bitstream(image, queue_index);
 }
 
 } // namespace ftlpu::software::runtime

@@ -103,12 +103,12 @@ def main() -> None:
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    stablehlo = args.output_dir / "decoder_layer.stablehlo.mlir"
+    kernel_source = args.output_dir / "decoder_layer.kernel.mlir"
     stream = args.output_dir / "decoder_layer.stream.mlir"
     schedule = args.output_dir / "decoder_layer.schedule.mlir"
     command = args.output_dir / "decoder_layer.command.mlir"
     binary = args.output_dir / "decoder_layer.ftlpu"
-    shutil.copyfile(args.input, stablehlo)
+    shutil.copyfile(args.input, kernel_source)
 
     common = [
         "--mxm-execution", "ws", "--ffn-schedule", args.ffn_schedule,
@@ -119,9 +119,9 @@ def main() -> None:
     if args.kv_cache_capacity:
         common += ["--kv-cache-capacity", str(args.kv_cache_capacity)]
     run([
-        str(args.opt), "--input", str(stablehlo), "--output", str(stream),
-        "--pipeline", "ftlpu-stablehlo-to-stream", *common,
-    ], "stablehlo-to-stream")
+        str(args.opt), "--input", str(kernel_source), "--output", str(stream),
+        "--pipeline", "ftlpu-kernel-to-stream", *common,
+    ], "kernel-to-stream")
     run([
         str(args.opt), "--input", str(stream), "--output", str(schedule),
         "--pipeline", "ftlpu-stream-to-schedule", *common,

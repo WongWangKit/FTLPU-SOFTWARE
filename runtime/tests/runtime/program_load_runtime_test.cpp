@@ -1,3 +1,4 @@
+#include "native_program_fixture.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
@@ -81,23 +82,6 @@ void segmented_copy_regression()
     }
     program.common_barrier_protocol=true;program.max_cycle=136;
     program.timelines={{"imem.drain.copy0",0,60},{"imem.drain.copy1",60,120}};
-    // A selected VXM queue disappears in the last image. Clearing it must
-    // use an empty Native image, never a packed Macro header.
-    program.hardware.icu_vxm_imem_depth=2;
-    for(std::size_t alu=6;alu<8;++alu) {
-        VxmLaneAluInstruction lane{};
-        lane.operation=VxmAluOpcode::Bypass;
-        lane.lhs=alu==6?VxmLaneOperand::Imm(1.f):VxmLaneOperand::Previous();
-        lane.rhs=VxmLaneOperand::Imm(1.f);
-        const auto bits=isa::encode_vxm_instruction(alu,VxmChainDepth::Two,lane);
-        rt::QueueProgram q{rt::QueueKind::Vxm,alu,{}};
-        for(auto wait:{16u,59u}) {
-            q.commands.push_back({isa::encode_icu_nop(wait)});
-            q.commands.push_back({0,rt::InstructionKind::Vxm,3,
-                {std::uint32_t(bits.control),std::uint32_t(bits.control>>32),bits.immediate_bits,0}});
-        }
-        program.queues.push_back(std::move(q));
-    }
     require(rt::plan_compute_imem_segments(program).size()==3,"copy fixture must use three MEM images");
     auto system=std::make_unique<C2cDmaSystem>();
     rt::CModelRuntime runtime(*system);
@@ -108,7 +92,7 @@ void segmented_copy_regression()
         const auto cycle=system->cycle();
         const auto generation=runtime.execution_generation();
         const auto accepted=system->program_loader().statistics().request_accepted;
-        rejects([&]{system->program_loader().submit({image},cycle,true);});
+        rejects([&]{system->program_loader().submit({image},cycle);});
         require(system->cycle()==cycle && runtime.execution_generation()==generation
             && system->program_loader().statistics().request_accepted==accepted
             && !system->chip().icu().program_loading(),
@@ -127,191 +111,34 @@ void segmented_copy_regression()
     runtime.run_cycles(97);
     require(runtime.imem_reload_count()==2 && output(system->chip())==input,
         "MEM reload lost SRAM data or a later segment");
-    require(system->chip().icu().vxm_iq(6).imem_occupancy()==0
-        && system->chip().icu().vxm_iq(7).imem_occupancy()==0,
-        "empty reload retained an obsolete VXM image");
     require(runtime.run_until_complete(1000),"last MEM image did not complete");
 }
 
-rt::QueueCommand mxm_macro(MxmControlInstruction instruction, std::size_t start,
-    std::size_t count, std::int64_t stride, IcuInductionTarget target)
+void native_program_load()
 {
-    const auto encoded = isa::encode_mxm_instruction(instruction);
-    rt::QueueCommand command{static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        rt::InstructionKind::Mxm,2,
-        {static_cast<std::uint32_t>(encoded),static_cast<std::uint32_t>(encoded >> 32),0,0}};
-    return rt::encode_macro_schedule_command(std::move(command),
-        IcuMacroSchedule{start,count,1,stride,1,1,0,target});
+    rt::BinaryProgram program;
+    program.max_cycle = 256;
+    program.native_compute_images = {test::parameter_image(0, 80), test::vector_image({128})};
+    const auto images = rt::prepare_program_images(program, 0x10000);
+    require(images.size() == 2 && images[0].descriptor.storage == ProgramStorage::NativeMxm
+            && images[1].descriptor.storage == ProgramStorage::NativeVxm,
+            "native loader used split queues");
+    for (const auto& image : images) {
+        require(image.descriptor.word_count() > 0, "empty native image");
+        require(image.bytes.size() == image.descriptor.word_count() * image.descriptor.word_bytes(),
+                "native loader changed image size");
+    }
+    for (auto& image : program.native_compute_images) {
+        image.words.front() ^= 1;
+        rejects([&] { (void)rt::prepare_program_images(program, 0x10000); });
+        image.words.front() ^= 1;
+    }
 }
 
-void numerical_mxm_regression()
-{
-    segmented_copy_regression();
-    rt::BinaryProgram program;
-    require(hw::kMemSliceColumns>=16,"IWDirect16 regression needs sixteen MEM weight source slices");
-    constexpr auto activationSlice=hw::kMemSliceColumns-2;
-    const auto latency = [](std::size_t slice) {
-        return hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns + 1
-            - slice / hw::kMemSlicesPerGroup;
-    };
-    for (std::size_t slice = 0; slice < 16; ++slice)
-        program.queues.push_back({rt::QueueKind::Mem,
-            InstructionControlUnit::mem_queue(Hemisphere::East,slice,0),
-            {macro(MemInstruction::Read(64,StreamId::East(slice)),20-latency(slice),4)}});
-    for (std::size_t slice = 0; slice < hw::kMxmInt8LoadStreamsPerCycle; ++slice)
-        program.queues[slice].commands.push_back(
-            macro(MemInstruction::Read(90,StreamId::East(slice)),35-latency(slice),1));
-    for (std::size_t byte = 0; byte < 2; ++byte) {
-        const auto index=InstructionControlUnit::mem_queue(Hemisphere::East,activationSlice+byte,0);
-        const auto command=macro(MemInstruction::Read(80,StreamId::East(byte)),30-latency(activationSlice+byte),1);
-        // Small targets may reuse a weight source after its read completes;
-        // keep exactly one program for each physical ICU queue.
-        auto found=std::find_if(program.queues.begin(),program.queues.end(),[&](const auto& q) {
-            return q.kind==rt::QueueKind::Mem && q.index==index;
-        });
-        if(found==program.queues.end())program.queues.push_back({rt::QueueKind::Mem,index,{command}});
-        else found->commands.push_back(command);
-    }
-    program.queues.push_back({rt::QueueKind::MxmLoad,0,
-        {mxm_macro(MxmControlInstruction::IWDirect16(0,0),20,4,1,
-            IcuInductionTarget::MxmWeightColumn),
-         mxm_macro(MxmControlInstruction::IW(1,0),35,1,0,IcuInductionTarget::None)}});
-    program.queues.push_back({rt::QueueKind::MxmCompute,0,
-        {mxm_macro(MxmControlInstruction::Compute(0,0,0,hw::kMxmAccumulatorRows/2,1,
-            MxmAccumulatorDestination::Sram,MxmDataFormat::BFloat16),30,1,0,
-            IcuInductionTarget::None)}});
-    rt::QueueCommand scale{static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        rt::InstructionKind::MxmDequant,1,
-        {isa::encode_mxm_dequant_instruction(MxmDequantInstruction::Scale(0.125f)),0,0,0}};
-    program.queues.push_back({rt::QueueKind::MxmDequant,0,
-        {rt::encode_macro_schedule_command(std::move(scale),IcuMacroSchedule{35})}});
-    program.max_cycle = 48;
-    const auto weight = [](std::size_t row, std::size_t column) {
-        return static_cast<float>(static_cast<int>((row*5+column*3)%23)-11)/16.0f;
-    };
-    const auto activation = [](std::size_t row) {
-        return static_cast<float>(static_cast<int>((row*7)%17)-8)/8.0f;
-    };
-    const auto initialize = [&](TspSliceSystem& system) {
-        for (std::size_t row = 0; row < hw::kMxmRows; ++row) {
-            for (std::size_t col = 0; col < hw::kMxmColumns; ++col) {
-                const auto bits = Bf16::from_float(weight(row,col)).bits();
-                for (std::size_t byte = 0; byte < 2; ++byte)
-                    system.initialize_mem_sram_lane_byte(Hemisphere::East,
-                        (col%hw::kMxmSupercellColumns)*2+byte,0,
-                        row/hw::kLanesPerTile,64+col/hw::kMxmSupercellColumns,
-                        row%hw::kLanesPerTile,static_cast<std::uint8_t>(bits>>(byte*8)));
-            }
-            const auto bits = Bf16::from_float(activation(row)).bits();
-            for (std::size_t byte = 0; byte < 2; ++byte)
-                system.initialize_mem_sram_lane_byte(Hemisphere::East,activationSlice+byte,0,
-                    row/hw::kLanesPerTile,80,row%hw::kLanesPerTile,
-                    static_cast<std::uint8_t>(bits>>(byte*8)));
-            for (std::size_t col = 0; col < hw::kMxmSupercellColumns; ++col)
-                system.initialize_mem_sram_lane_byte(Hemisphere::East,col,0,
-                    row/hw::kLanesPerTile,90,row%hw::kLanesPerTile,
-                    static_cast<std::uint8_t>(static_cast<int>((row*13+col*7)%31)-15));
-        }
-    };
-    auto direct = std::make_unique<TspSliceSystem>();
-    rt::CModelRuntime reference(*direct);
-    reference.load_direct(program); initialize(*direct); reference.run_cycles(49);
-    auto system = std::make_unique<C2cDmaSystem>();
-    rt::CModelRuntime timed(*system);
-    timed.load_timed(program); initialize(system->chip()); timed.run_cycles(49);
-    for (std::size_t col = 0; col < hw::kMxmColumns; ++col) {
-        float expected = 0;
-        for (std::size_t row = 0; row < hw::kMxmRows; ++row)
-            expected += Bf16::from_float(weight(row,col)).to_float()
-                * Bf16::from_float(activation(row)).to_float();
-        const auto actual = system->chip().mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col);
-        require(std::fabs(actual-expected) <= 1.0e-5f
-            && actual == direct->mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col),
-            "timed MEM/MXM BF16 matrix-vector numerical regression failed");
-    }
-    require(timed.program_load_statistics().images.size() == program.queues.size(),
-        "numerical program did not load all MEM/MXM/dequant queues");
-    for (std::size_t row = 0; row < hw::kMxmRows; ++row)
-        for (std::size_t col = 0; col < hw::kMxmSupercellColumns; ++col) {
-            const auto expected = Bf16::from_float(
-                static_cast<float>(static_cast<int>((row*13+col*7)%31)-15)*0.125f).bits();
-            require(system->chip().mxm_unit(0).array().cell(row/hw::kLanesPerTile,0)
-                    .weight_bits(1,row%hw::kLanesPerTile,col) == expected,
-                "timed MXM INT8 dequant numerical regression failed");
-        }
-    // Force MEM/MXM image reloads without changing the device's physical
-    // depths. A second pass must consume the preserved SRAM and reproduce
-    // the exact accumulator result across a real DDR instruction load.
-    auto segmented=program;
-    segmented.common_barrier_protocol=true;
-    segmented.max_cycle=448;
-    segmented.timelines={{"imem.drain.test.0",0,200},{"imem.drain.test.1",200,400}};
-    const auto singleReport=rt::analyze_physical_imem(program);
-    segmented.hardware.icu_mem_imem_depth=0;
-    segmented.hardware.icu_mxm_imem_depth=0;
-    for(const auto& q:singleReport.queues) {
-        auto& depth=q.kind==rt::QueueKind::Mem ? segmented.hardware.icu_mem_imem_depth : segmented.hardware.icu_mxm_imem_depth;
-        depth=std::max(depth,static_cast<std::uint32_t>(q.physical_slots));
-    }
-    for(auto& q:segmented.queues) {
-        const auto first=q.commands;
-        for(auto offset:{200u,400u})for(auto cmd:first) {
-            cmd.extension_words[1]+=offset;q.commands.push_back(std::move(cmd));
-        }
-    }
-    const auto parts=rt::plan_compute_imem_segments(segmented);
-    require(parts.size()==3,"MEM/MXM fixture did not require three images");
-    bool memReload=false,mxmReload=false;
-    for(const auto& q:parts.front().queues) {
-        memReload|=q.kind==rt::QueueKind::Mem;mxmReload|=q.kind==rt::QueueKind::MxmLoad;
-    }
-    require(memReload && mxmReload,"fixture must reload both MEM and MXM");
-    auto continuous=segmented;
-    continuous.hardware=program.hardware;
-    auto continuousSystem=std::make_unique<TspSliceSystem>();
-    rt::CModelRuntime continuousRuntime(*continuousSystem);
-    if(!artifactDirectory.empty())continuousRuntime.enable_execution_trace();
-    continuousRuntime.load_direct(continuous);initialize(*continuousSystem);continuousRuntime.run_cycles(449);
-    auto reloadedSystem=std::make_unique<C2cDmaSystem>();
-    rt::CModelRuntime reloaded(*reloadedSystem);
-    if(!artifactDirectory.empty()) reloaded.enable_execution_trace();
-    reloaded.load_direct(segmented);initialize(reloadedSystem->chip());
-    reloaded.run_cycles(449);
-    require(reloaded.imem_reload_count()==2 && reloaded.imem_reload_cycles()>0,
-        "reload DMA time was omitted");
-    std::cout << "segmented MEM/MXM logical=" << reloaded.logical_cycles()
-              << " physical=" << reloaded.physical_cycles()
-              << " reload=" << reloaded.imem_reload_cycles() << '\n';
-    require(reloaded.physical_cycles()==reloaded.logical_cycles()+reloaded.imem_reload_cycles(),
-        "reload did not freeze the logical clock for exactly its physical duration");
-    for(std::size_t col=0;col<hw::kMxmColumns;++col)
-        require(reloadedSystem->chip().mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col)
-            ==continuousSystem->mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col),
-            "segmented MEM/MXM matrix-vector result differs");
-    if(!artifactDirectory.empty()) {
-        std::filesystem::create_directories(artifactDirectory);
-        rt::write_binary_program(segmented,artifactDirectory/"program.ftlpu");
-        reloaded.write_execution_trace_csv(artifactDirectory/"runtime.pipeline.csv");
-        continuousRuntime.write_execution_trace_csv(artifactDirectory/"continuous.pipeline.csv");
-        std::ofstream values(artifactDirectory/"accumulator.csv");
-        values << "column,continuous_fp32,reloaded_fp32\n" << std::setprecision(9);
-        for(std::size_t col=0;col<hw::kMxmColumns;++col)
-            values << col << ','
-                << continuousSystem->mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col) << ','
-                << reloadedSystem->chip().mxm_unit(0).accumulator().value(hw::kMxmAccumulatorRows/2,col) << '\n';
-        std::ofstream summary(artifactDirectory/"summary.json");
-        summary << "{\n  \"status\": \"passed\",\n  \"scope\": \"MEM/MXM hardware reload regression; not a model test\",\n"
-            << "  \"reload_count\": " << reloaded.imem_reload_count()
-            << ",\n  \"reload_cycles\": " << reloaded.imem_reload_cycles()
-            << ",\n  \"logical_cycles\": " << reloaded.logical_cycles()
-            << ",\n  \"physical_cycles\": " << reloaded.physical_cycles()
-            << ",\n  \"accumulator_max_abs_error\": 0\n}\n";
-    }
-}
 void all_physical_formats() {
     rt::BinaryProgram program;
-    for(unsigned kind=0;kind<10;++kind) {
-        rt::QueueProgram queue{static_cast<rt::QueueKind>(kind),0,{}};
+    for (auto kind : {rt::QueueKind::Mem, rt::QueueKind::C2cDma, rt::QueueKind::C2cTx, rt::QueueKind::C2cRx}) {
+        rt::QueueProgram queue{kind,0,{}};
         for(unsigned i=0;i<5;++i) queue.commands.push_back(rt::encode_icu_control_raw_word(IcuControlInstruction::Nop(3)));
         if(queue.kind==rt::QueueKind::C2cDma) {
             const auto packet=rt::encode_c2c_dma_icu_packet(C2cIcuPacketCodec::encode(
@@ -322,8 +149,9 @@ void all_physical_formats() {
     }
     program.transport_queues={{rt::QueueKind::Mem,1,{rt::encode_icu_control_raw_word(IcuControlInstruction::Nop(4)),
         rt::encode_icu_control_raw_word(IcuControlInstruction::Nop(2)),rt::encode_icu_control_raw_word(IcuControlInstruction::Nop(1))}}};
+    program.native_compute_images = {test::parameter_image(0, 80), test::vector_image({128})};
     const auto images=rt::prepare_program_images(program,0x10000);
-    require(images.size()==11,"not all Native/transport formats were physicalized");
+    require(images.size()==7,"not all Native/transport formats were physicalized");
     auto system=std::make_unique<C2cDmaSystem>();
     std::vector<ProgramImage> descriptors;
     for(const auto& image:images) {
@@ -502,7 +330,7 @@ int main(int argc,char** argv) try
     check("all formats",all_physical_formats);
     check("BARR transport",barr_transport_roundtrip);
     check("QCTL",qctl_and_empty_controls);
-    check("MXM numerical",numerical_mxm_regression);
+    check("native program storage",native_program_load);
     auto program = copy_program();
     const auto images = rt::prepare_program_images(program.queues,0x100000);
     require(images.size() == 2 && images[0].bytes.size() % 12 == 0,
@@ -550,7 +378,7 @@ int main(int argc,char** argv) try
 
     require(runtime.run_until_complete(1000),"second copy did not drain");
     auto invalid = program;
-    invalid.queues.push_back({rt::QueueKind::Vxm,InstructionControlUnit::kVxmQueues,{rt::QueueCommand{}}});
+    invalid.queues.push_back({rt::QueueKind::Mem,InstructionControlUnit::kMemQueues,{rt::QueueCommand{}}});
     const auto before = system->cycle();
     rejects([&] { runtime.load_timed(invalid); });
     require(system->cycle() == before && system->program_loader().started(),

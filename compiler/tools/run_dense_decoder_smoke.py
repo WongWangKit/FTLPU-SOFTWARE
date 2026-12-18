@@ -64,7 +64,7 @@ def main() -> None:
     compile_commands = []
     if args.compiler:
         from compile_dense_decoder_case import source_ir_for_fixture
-        source = model_work / "decoder.stablehlo.mlir"
+        source = model_work / "decoder.kernel.mlir"
         source.write_text(source_ir_for_fixture(args.model), encoding="utf-8")
         args.executable = args.executable or model_work / "decoder.ftlpu"
         compile_commands.append(("compile", [str(args.compiler),

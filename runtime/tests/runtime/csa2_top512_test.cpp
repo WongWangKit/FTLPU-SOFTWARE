@@ -75,7 +75,9 @@ public:
             do {
                 rig.rcu.tick(rig.mem, rig.sr);
                 // All merge views are in the east hemisphere.
-                rig.mem[0].evaluate_control_port();
+                rig.sr[0].begin_cycle();
+                rig.mem[0].evaluate(rig.sr[0]);
+                rig.sr[0].commit_cycle();
                 if (++cycles - start > 100'000) throw std::runtime_error("isolated SELECT stalled");
             } while (!rig.rcu.take_completion());
             controller_cycles += cycles - start;

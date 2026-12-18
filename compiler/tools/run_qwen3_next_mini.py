@@ -104,7 +104,7 @@ class Stage:
 
 def compile_stage(tools, target, kernel, binary):
     run([tools['compile'], '--input', kernel, '--input-stage', 'kernel',
-         '--output', binary, '--target-config', target, '--mxm-execution', 'vector',
+         '--output', binary, '--target-config', target, '--mxm-execution', 'ws',
          '--projection-rope-overlap', 'off', '--icu-compression', 'raw-macro'],
         binary.with_suffix('.compile.log'))
 

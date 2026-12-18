@@ -10,7 +10,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $workspaceRoot = Split-Path -Parent $repoRoot
 $resultRoot = Join-Path $repoRoot "results"
 $loweringDir = Join-Path $workspaceRoot "projection_rope_run\ttft_sweep_direct"
-$sourceStablehlo = Join-Path $workspaceRoot "projection_rope_run\page_aligned\decoder_layer.stablehlo.mlir"
+$sourceKernel = Join-Path $workspaceRoot "projection_rope_run\page_aligned\decoder_layer.kernel.mlir"
 $sourceStream = Join-Path $loweringDir "decoder_layer.stream.mlir"
 $sourceSchedule = Join-Path $loweringDir "decoder_layer.schedule.mlir"
 $sourceCommand = Join-Path $loweringDir "decoder_layer.command.mlir"
@@ -20,7 +20,7 @@ $compiler = Join-Path $repoRoot "build-ftlpu-vs2026-direct\compiler\ftlpu-compil
 $runner = Join-Path $PSScriptRoot "run_qwen2_5_decoder_layer_prefill.ps1"
 $summaryPath = Join-Path $resultRoot "qwen2_5_decoder_layer_prefill_sweep.csv"
 
-foreach ($path in @($sourceStablehlo, $baseConfig, $optimizer, $compiler, $runner)) {
+foreach ($path in @($sourceKernel, $baseConfig, $optimizer, $compiler, $runner)) {
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Required sweep input does not exist: $path"
     }
@@ -65,7 +65,7 @@ $loweringTarget = Join-Path `
     (Join-Path $resultRoot $loweringCombination.Name) "target.json"
 $loweringLog = Join-Path $loweringDir "lowering.log"
 $commonLoweringArgs = @(
-    "--mxm-execution", "vector",
+    "--mxm-execution", "ws",
     "--ffn-schedule", "fused",
     "--projection-rope-overlap", "off",
     "--target-config", $loweringTarget,
@@ -73,22 +73,22 @@ $commonLoweringArgs = @(
     "--kv-cache-capacity", "256"
 )
 $loweringOutput = & $optimizer `
-    --input $sourceStablehlo `
+    --input $sourceKernel `
     --output $sourceStream `
-    --pipeline ftlpu-stablehlo-to-stream `
+    --pipeline ftlpu-kernel-to-stream `
     @commonLoweringArgs 2>&1
 $loweringExitCode = $LASTEXITCODE
 if ($loweringOutput) {
     $loweringOutput | Set-Content -LiteralPath $loweringLog -Encoding utf8
 }
 if ($loweringExitCode -ne 0) {
-    throw "StableHLO-to-stream lowering failed; see $loweringLog"
+    throw "Kernel-to-stream lowering failed; see $loweringLog"
 }
 $loweringOutput = & $optimizer `
     --input $sourceStream `
     --output $sourceSchedule `
     --pipeline ftlpu-stream-to-schedule `
-    --mxm-execution vector `
+    --mxm-execution ws `
     --ffn-schedule fused `
     --projection-rope-overlap off `
     --target-config $loweringTarget `
@@ -105,7 +105,7 @@ $loweringOutput = & $optimizer `
     --input $sourceSchedule `
     --output $sourceCommand `
     --pipeline ftlpu-schedule-to-commands `
-    --mxm-execution vector `
+    --mxm-execution ws `
     --ffn-schedule fused `
     --projection-rope-overlap off `
     --target-config $loweringTarget `
@@ -135,7 +135,7 @@ foreach ($combination in $combinations) {
             --output $programPath `
             --input-stage command `
             --target-config $configPath `
-            --mxm-execution vector `
+            --mxm-execution ws `
             --weight-bank 1 `
             --kv-cache-capacity 256 2>&1
         $compileExitCode = $LASTEXITCODE

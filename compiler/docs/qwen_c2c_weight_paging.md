@@ -153,7 +153,7 @@ scales with segments rather than 32-byte vectors.
   prefetches to finish with zero layer-boundary wait cycles.
 - `weight_page_builder_test` compares a bank-1 host upload and offline page image byte for byte and proves bank 0 is untouched.
 - `qwen_weight_page_builder_test` packs the real Qwen2.5-1.5B Q/K/V/O, two norm, and gate/up/down shapes into one 47.625 MiB page with 176 contiguous C2C segments; every row stays within one 32768-row bank.
-- `qwen2_5_1_5b_paged_weight_layout_test` lowers standard StableHLO through Tensor and Stream IR and checks bank, slice, row ranges, including the head-dimension-128 attention weight formula.
+- `qwen2_5_1_5b_paged_weight_layout_test` lowers Kernel IR through Tensor and Stream IR and checks bank, slice, row ranges, including the head-dimension-128 attention weight formula.
 - `build_hf_decoder_stack_paging_test` checks that the generic stack builder
   lowers through Stream IR and compressed Schedule IR, compiles alternating
   bank variants, assigns consecutive layers to them, and invokes offline C2C
@@ -168,7 +168,7 @@ scales with segments rather than 32-byte vectors.
   runtime trace contains no `ICU.PageReadyWait` rows.
 - The real Qwen2.5-1.5B layer-0 seq-len-32 executable passes all 49,152 output
   values against the hardware-arithmetic golden with maximum absolute error
-  0.015625 and MAE 0.000332287. Checkpoint Q/K/V biases are ordinary StableHLO
+  0.015625 and MAE 0.000332287. Checkpoint Q/K/V biases are ordinary Kernel IR
   broadcast-plus-add operands: Q/K bias uses explicit VXM multiply and add columns in the RoPE product, while
   V follows `MXM BF16 stream -> VXM bias add -> distributed16 MEM`.
 
@@ -188,16 +188,16 @@ python compiler/tools/build_hf_decoder_stack.py `
   --model-dir .cache/hf/Qwen2.5-1.5B `
   --opt build-ftlpu-vs2026/compiler/ftlpu_opt.exe `
   --compile build-ftlpu-vs2026/compiler/ftlpu-compile.exe `
-  --stablehlo compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --kernel compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --pack-model-weights build-ftlpu-vs2026/runtime/ftlpu-pack-model-weights.exe `
   --c2c-weight-paging --layer-count 2 --seq-len 32 `
-  --mxm-execution vector --ffn-schedule fused `
+  --mxm-execution ws --ffn-schedule fused `
   --output-dir build-ftlpu-vs2026/qwen_two_layer `
   --output build-ftlpu-vs2026/qwen_two_layer/qwen_two_layer.paged.ftlpum
 ```
 
-The command lowers the same generic decoder through StableHLO, Stream IR, and
+The command lowers the same generic decoder through Kernel IR, Stream IR, and
 compressed Schedule IR, then directly emits two bank-specialized binaries.
 It imports consecutive HF layers, packs alternating C2C pages, and keeps
 `hidden.1` device-resident between the two invocations. Run the numerical

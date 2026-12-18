@@ -147,19 +147,12 @@ def native_bf16_reference(checkpoint, seq_len=32):
 def source_ir(config, name):
     head = attention_head_dim(config)
     inv, amplitude, rotary = rope_parameters(config, 32)
-    text = generate(ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir',
+    text = generate(ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir',
         name=name, hidden=int(config['hidden_size']), intermediate=int(config['intermediate_size']),
         query_heads=int(config['num_attention_heads']), kv_heads=int(config['num_key_value_heads']),
         head_dim=head, rope_theta=rope_theta_value(config), rms_norm_eps=float(config['rms_norm_eps']),
-        rotary_dim=rotary, rope_attention_factor=amplitude, residual_scale=residual_scale(config),
+        rotary_dim=rotary, frequencies=inv, rope_attention_factor=amplitude, residual_scale=residual_scale(config),
         attention_bias=bool(config.get('attention_bias', config.get('model_type') == 'qwen2')))
-    # Emit the exact configured frequency vector in the mathematical graph.
-    # The compiler extracts it into native constant-table binding metadata.
-    values = ', '.join(f'{float(v):.9e}' for v in inv)
-    text, count = re.subn(r'%attention_inverse_frequency = stablehlo.power[^\n]+\n\s*tensor<\d+xf32>',
-        f'%attention_inverse_frequency = stablehlo.constant dense<[{values}]> : tensor<{len(inv)}xf32>', text)
-    if count != 1:
-        raise ValueError('could not emit exact model RoPE frequency vector')
     return text
 
 def run_model(a, model):
@@ -192,7 +185,7 @@ def run_model(a, model):
         shutil.copy2(checkpoint / 'provenance.json', d / 'provenance.json')
         shutil.copy2(checkpoint / 'config.json', d / 'config.json')
         config = decoder_config(json.loads((checkpoint / 'config.json').read_text()))
-        source = work / 'decoder.stablehlo.mlir'
+        source = work / 'decoder.kernel.mlir'
         source.write_text(source_ir(config, model), encoding='utf-8')
         golden, program, package = work / 'golden', work / 'decoder.ftlpu', work / (model + '.ftlpum')
         environment = os.environ.copy()

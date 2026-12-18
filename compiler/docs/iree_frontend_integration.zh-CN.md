@@ -5,7 +5,7 @@
 本仓库通过 git submodule 跟踪 IREE，而不是手工复制部分源文件。IREE 是大型的
 MLIR 编译器/runtime 项目，FTLPU 主要借鉴其编译器架构和参考 lowering 路径。
 
-StableHLO 是 FTLPU 编译器主要的前端/共同模型 IR 边界。IREE 是参考框架和对比
+FTLPU Kernel IR 是 FTLPU 编译器主要的前端/共同模型 IR 边界。IREE 是参考框架和对比
 工具，不是长期后端的必要依赖。
 
 ## 可复用的内容
@@ -22,7 +22,6 @@ FTLPU 编译器主路径应为：
 
 ```text
 模型 / 前端计算图
-  -> StableHLO
   -> FTLPU common tensor IR
   -> FTLPU stream IR
   -> FTLPU schedule IR
@@ -35,10 +34,10 @@ FTLPU 编译器主路径应为：
 第一版共同 IR 使用标准 MLIR 和 ML 模型 dialect 的文本格式：
 
 - `builtin`、`func`、`arith`、`tensor`；
-- 用 `stablehlo` 或 `tosa` 表达前端算子语义；
+- 用 `ftlpu.kernel` 或 `tosa` 表达前端算子语义；
 - legalization 后用 `linalg` 表达结构化计算。
 
-LPU 后端不应直接消费框架专用计算图文件，而应消费 StableHLO 或 FTLPU 自有的
+LPU 后端不应直接消费框架专用计算图文件，而应消费 FTLPU Kernel IR 或 FTLPU 自有的
 第一层 common tensor IR。
 
 ## 为什么使用 Submodule
@@ -59,7 +58,7 @@ Submodule 保留上游历史，便于更新和检查完整编译器源码；在 
 
 ```text
 compiler/tools/ftlpu-iree-import.py
-compiler/examples/iree_frontend/simple_stablehlo.mlir
+compiler/examples/iree_frontend/simple_kernel.mlir
 third_party/iree
 third_party/iree_frontend/README.md
 third_party/iree_frontend/iree_frontend_manifest.json
@@ -67,9 +66,9 @@ third_party/iree_frontend/iree_frontend_manifest.json
 
 `compiler/tools/ftlpu-iree-import.py` 是第一版参考适配器，可以：
 
-- 接收已经导入的 StableHLO/TOSA/Linalg MLIR；
+- 接收已经导入的 TOSA/Linalg MLIR；
 - 对 ONNX protobuf 输入调用 IREE 的 `iree-import-onnx`；
-- 把 StableHLO/TOSA/Linalg MLIR 复制到 FTLPU common-IR 暂存格式；
+- 把 TOSA/Linalg MLIR 复制到 FTLPU common-IR 暂存格式；
 - 可选调用已安装的 `iree-compile` lowering 到某个 IREE stage；
 - 在未安装 IREE 的环境中用 dry-run 生成命令。
 
@@ -99,9 +98,9 @@ python compiler/tools/ftlpu-iree-import.py `
 ## 里程碑
 
 1. 保留 ONNX 到 IREE Flow 测试作为参考覆盖。
-2. 以 StableHLO MLIR 作为主要前端/共同 IR。
+2. 以 FTLPU Kernel IR MLIR 作为主要前端/共同 IR。
 3. 增加 LPU 约束所需的 shape/layout 验证。
-4. 将 StableHLO matmul、elementwise 和 post-op 模式 lower 到 `ftlpu.stream`。
+4. 将 FTLPU Kernel IR matmul、elementwise 和 post-op 模式 lower 到 `ftlpu.stream`。
 5. 将 `ftlpu.stream` 调度为 `ftlpu.schedule`。
 6. 生成 `.ftlpu` 并通过 CModel runtime 执行。
 

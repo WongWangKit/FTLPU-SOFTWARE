@@ -18,7 +18,7 @@ def main() -> None:
         str(args.tool),
         "--input", str(args.input),
         "--output", str(args.output),
-        "--pipeline", "ftlpu-stablehlo-to-tensor",
+        "--pipeline", "ftlpu-kernel-to-tensor",
         "--target-config", str(args.target_config),
     ], check=True)
     text = args.output.read_text(encoding="utf-8")

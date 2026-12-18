@@ -1,4 +1,4 @@
-"""Small model-to-StableHLO connection layer; physical binding belongs to the backend."""
+"""Small model-to-torch.export connection layer; physical binding belongs to the backend."""
 
 from .pipeline import export_model
 

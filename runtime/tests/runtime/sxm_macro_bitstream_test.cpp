@@ -19,11 +19,11 @@ void check(const SxmInstruction& instruction, rt::QueueKind kind, IcuMacroQueueK
     append(576, 16, 2);
     append(896, 16, 2);
     append(1216, 3, 327);
-    const auto image = rt::encode_mxm_macro_bitstream(program);
+    const auto image = rt::encode_sxm_macro_bitstream(program);
     if (!image.stats.compact_template_runs || !image.stats.extended_template_runs || !image.delta_count)
         throw std::runtime_error("missing compact, extended, or dictionary coverage");
-    const auto packed = rt::pack_mxm_macro_imem(image);
-    const auto decoded = rt::decode_mxm_macro_imem(packed, kind, 0);
+    const auto packed = rt::pack_sxm_macro_imem(image);
+    const auto decoded = rt::decode_sxm_macro_imem(packed, kind, 0);
     if (decoded.commands.size() != program.commands.size())
         throw std::runtime_error("command count changed");
     using Word = typename Queue::RawImemWord;
@@ -55,8 +55,8 @@ int main() try {
     const auto command = rt::encode_macro_schedule_command(
         rt::encode_sxm_command(fifo), {256, 2, hw::kPhysicalVectorBytes, 0, 1, 1, 0, IcuInductionTarget::None});
     const auto kind = rt::QueueKind::SxmTranspose;
-    const auto packed = rt::pack_mxm_macro_imem(rt::encode_mxm_macro_bitstream({kind, 0, {command}}));
-    const auto decoded = rt::decode_mxm_macro_imem(packed, kind, 0);
+    const auto packed = rt::pack_sxm_macro_imem(rt::encode_sxm_macro_bitstream({kind, 0, {command}}));
+    const auto decoded = rt::decode_sxm_macro_imem(packed, kind, 0);
     if (rt::decode_sxm_command(decoded.commands.at(0)).opcode != SxmOpcode::FifoTranspose)
         throw std::runtime_error("FIFO opcode lost");
     if constexpr (hw::config::kSxmUseFifo) {

@@ -50,19 +50,9 @@ public:
                 || q.kind == QueueKind::C2cTx) return true;
             if (!queue_ids.emplace(q.kind,q.index).second)
                 throw std::runtime_error("binary contains a duplicate computation ICU queue");
-            if (const auto runs=inspect_mxm_macro_runs(program,q,max_issues)) {
-                for (const auto& run:*runs) {
-                    all_issues_.add(run.first,run.last,run.stride);
-                    if (run.result_stream) {
-                        const auto base=*run.result_stream % streams_;
-                        if (h.mxm_result_streams > streams_-base)
-                            throw std::invalid_argument("overlap proof MXM result SR range is invalid");
-                        for (std::size_t i=0;i<h.mxm_result_streams;++i)
-                            stream_issues_[base+i].add(run.first,run.last,run.stride);
-                    }
-                }
-                return true;
-            }
+            if (q.kind == QueueKind::MxmLoad || q.kind == QueueKind::MxmCompute ||
+                q.kind == QueueKind::MxmDequant)
+                throw std::invalid_argument("expected NMX2 image instead of legacy MXM queue");
             if (q.kind != QueueKind::Mem) return false;
             const auto runs = inspect_mem_macro_runs(program, q, max_issues);
             if (!runs) return false;

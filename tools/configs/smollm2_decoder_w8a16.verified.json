@@ -9,5 +9,5 @@
   "inputs": [{"name": "hidden_states", "shape": [128, 576], "dtype": "bfloat16", "fill": 0}],
   "quantization": "legacy_w8a16_bf16",
   "verification": "legacy_bf16_checkpoint",
-  "exporter": "torch_xla"
+  "exporter": "torch_export"
 }

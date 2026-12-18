@@ -1,3 +1,4 @@
+#include "ftlpu/core/bf16.hpp"
 #include "direct_macro_fixture.hpp"
 #include "ftlpu/compiler/Target/vector32_triangular_schedule.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
@@ -11,11 +12,11 @@
 
 using namespace ftlpu;
 float round_bf16(float x) {
-    return VxmDataFormat::bf16_bits_to_float(VxmDataFormat::float_to_bf16_bits(x));
+    return Bf16::from_float(x).to_float();
 }
 void store(TspSliceSystem& system, std::size_t side, std::size_t pair,
            std::size_t address, std::size_t c, float x) {
-    const auto bits=VxmDataFormat::float_to_bf16_bits(x);
+    const auto bits=Bf16::from_float(x).bits();
     for (std::size_t byte=0; byte<2; ++byte)
         system.initialize_mem_sram_lane_byte(static_cast<Hemisphere>(side),pair+byte,
             c/hw::kLanesPerTile,address,c%hw::kLanesPerTile,
@@ -80,7 +81,6 @@ int main(int argc, char** argv) try {
 
     const auto plan=compiler::schedule_vector32_triangular_solve(width,packed);
     test::DirectMacroFixture macroFixture;
-    std::array<std::size_t,8> vxm_cursor{};
     for (const auto& issue : plan.mem) {
         const auto q=InstructionControlUnit::mem_queue(static_cast<Hemisphere>(issue.side),issue.slice);
         const auto& instruction=issue.instruction;
@@ -92,22 +92,17 @@ int main(int argc, char** argv) try {
     }
     std::size_t sxm_cursor[2][2]{};
     for (const auto& issue : plan.sxm) {
-        const bool permute=issue.instruction.opcode==SxmOpcode::Permute;
+        const bool permute=issue.instruction.opcode==SxmOpcode::VectorRotate;
         macroFixture.sxm(issue.side,issue.cycle,issue.count,issue.interval,issue.instruction);
         program << "SXM." << issue.side << '.' << (permute?"Permute":"Transpose")
             << ',' << issue.cycle << ",MACRO," << issue.count << ",0,0\n";
     }
-    for (const auto& issue : plan.vxm) {
-        auto instruction=issue.instruction;
-        if(issue.cycle-vxm_cursor[issue.queue])system->icu().enqueue_vxm_nop(issue.queue,issue.cycle-vxm_cursor[issue.queue]);
-        system->icu().enqueue_vxm(issue.queue,instruction);
-        vxm_cursor[issue.queue]=issue.cycle+1;
-        program << "VXM." << issue.queue << ',' << issue.cycle << ",CONFIG,1,0,0\n";
-    }
+    macroFixture.vector = plan.resident;
+    for (const auto& run : macroFixture.vector.runs)
+        program << "VXM," << run.start << ",NVX1," << run.command.resident.count << ",0,0\n";
     macroFixture.load(system->icu());
     std::ofstream debug(out/"execution.log");
     std::array<std::size_t,InstructionControlUnit::kMemQueues> observed_mem{};
-    std::array<std::size_t,2> observed_vxm{};
     std::size_t observed_sxm[2][2]{};
     std::size_t multiply=0, add=0, mem_reads=0, mem_writes=0;
     for (std::size_t cycle=0; cycle<plan.end_cycle; ++cycle) {
@@ -127,7 +122,7 @@ int main(int argc, char** argv) try {
                     << ".S" << transfer.mem_slice << ".B" << transfer.bank << ".T" << transfer.tile
                     << ',' << (write?"write":"read") << " address=" << transfer.address << '\n';
             }
-            for (std::size_t slice=0; slice<10; ++slice) {
+            for (std::size_t slice=0; slice<14; ++slice) {
                 const auto queue=InstructionControlUnit::mem_queue(hemi,slice);
                 const auto count=system->icu().mem_iq(queue).issued_count();
                 if (count==observed_mem[queue]) continue;
@@ -146,18 +141,8 @@ int main(int argc, char** argv) try {
                 }
             }
         }
-        for (std::size_t queue=0; queue<2; ++queue) {
-            const auto count=system->icu().vxm_iq(queue).issued_count();
-            if (count==observed_vxm[queue]) continue;
-            observed_vxm[queue]=count;
-            if (const auto& inst=system->icu().vxm_iq(queue).last_dispatched(); inst)
-                dispatch << cycle << ",VXM." << queue << ','
-                    << VxmLane::operation_name(VxmCompactInstructionCodec::decode(queue,*inst).instruction.operation)
-                    << ",0\n";
-        }
         for (auto stage : {0u,1u,8u,9u}) {
-            const auto& trace=system->vxm_unit().superlane(0).lane(0).last_trace()[stage];
-            if (trace.state==VxmLaneAluTraceState::Executed) {
+            if (system->vxm_unit().arithmetic_stages(0) & (1u << stage)) {
                 (stage%8==0?multiply:add)++;
                 pipeline << cycle << ',' << cycle+1 << ",VXM.C" << stage << ','
                     << (stage%8==0?"multiply":"add_acc") << '\n';
@@ -173,7 +158,7 @@ int main(int argc, char** argv) try {
                 bits |= std::uint16_t(system->read_mem_sram_lane_byte(
                     static_cast<Hemisphere>((c/32)%2),b,(c%32)/hw::kLanesPerTile,
                     i*blocks+c/64,c%hw::kLanesPerTile))<<(8*b);
-            const float got=VxmDataFormat::bf16_bits_to_float(bits);
+            const float got=Bf16::from_bits(bits).to_float();
             actual.write(reinterpret_cast<const char*>(&got),sizeof(got));
             if (got!=expected[i*width+c]) {
                 if (mismatches<8) std::cerr << "row="<<i<<" c="<<c<<" got="<<got<<" expected="<<expected[i*width+c]<<'\n';
@@ -185,7 +170,7 @@ int main(int argc, char** argv) try {
                 static_cast<Hemisphere>(issue.side),issue.slice)).done())
             throw std::runtime_error("MEM program has not retired");
     if (!system->vxm_unit().idle()) throw std::runtime_error("VXM has not drained");
-    if (mem_writes!=rows*width/32*hw::kTileRows*2+(packed?496*2*hw::kTileRows*2:0))
+    if (mem_writes!=rows*width/32*hw::kTileRows*6+(packed?496*2*hw::kTileRows*2:0))
         throw std::runtime_error("unexpected partial-result SRAM writes");
     std::ofstream summary(out/"summary.json");
     summary << "{\"status\":\"" << (mismatches?"failed":"passed") << "\",\"mismatches\":" << mismatches

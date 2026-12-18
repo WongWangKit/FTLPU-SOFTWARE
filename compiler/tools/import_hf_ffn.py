@@ -89,50 +89,12 @@ def target_swiglu(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
     return bf16((reciprocal * gate) * up)
 
 
-def stablehlo_text(seq_len: int, hidden: int, intermediate: int,
-                   scales: dict[str, float]) -> str:
-    def scaled_weight(role: str, rows: int, columns: int) -> str:
-        return f"""    %{role}_f = stablehlo.convert %{role}_w :
-        (tensor<{rows}x{columns}xi8>) -> tensor<{rows}x{columns}xf32>
-    %{role}_scale = stablehlo.constant dense<{scales[role]:.9e}> : tensor<f32>
-    %{role}_scale_b = stablehlo.broadcast_in_dim %{role}_scale, dims = [] :
-        (tensor<f32>) -> tensor<{rows}x{columns}xf32>
-    %{role}_scaled = stablehlo.multiply %{role}_f, %{role}_scale_b :
-        tensor<{rows}x{columns}xf32>"""
-
-    return f"""module {{
-  func.func @hf_ffn_layer0_seq{seq_len}(
-      %x: tensor<{seq_len}x{hidden}xbf16>,
-      %gate_w: tensor<{hidden}x{intermediate}xi8>,
-      %up_w: tensor<{hidden}x{intermediate}xi8>,
-      %down_w: tensor<{intermediate}x{hidden}xi8>)
-      -> tensor<{seq_len}x{hidden}xbf16> {{
-    %x_f = stablehlo.convert %x :
-        (tensor<{seq_len}x{hidden}xbf16>) -> tensor<{seq_len}x{hidden}xf32>
-{scaled_weight('gate', hidden, intermediate)}
-{scaled_weight('up', hidden, intermediate)}
-{scaled_weight('down', intermediate, hidden)}
-    %gate = stablehlo.dot_general %x_f, %gate_scaled,
-      contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] :
-      (tensor<{seq_len}x{hidden}xf32>, tensor<{hidden}x{intermediate}xf32>)
-        -> tensor<{seq_len}x{intermediate}xf32>
-    %up = stablehlo.dot_general %x_f, %up_scaled,
-      contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] :
-      (tensor<{seq_len}x{hidden}xf32>, tensor<{hidden}x{intermediate}xf32>)
-        -> tensor<{seq_len}x{intermediate}xf32>
-    %sigmoid = stablehlo.logistic %gate : tensor<{seq_len}x{intermediate}xf32>
-    %silu = stablehlo.multiply %gate, %sigmoid : tensor<{seq_len}x{intermediate}xf32>
-    %hidden = stablehlo.multiply %silu, %up : tensor<{seq_len}x{intermediate}xf32>
-    %down = stablehlo.dot_general %hidden, %down_scaled,
-      contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] :
-      (tensor<{seq_len}x{intermediate}xf32>, tensor<{intermediate}x{hidden}xf32>)
-        -> tensor<{seq_len}x{hidden}xf32>
-    %result = stablehlo.convert %down :
-        (tensor<{seq_len}x{hidden}xf32>) -> tensor<{seq_len}x{hidden}xbf16>
-    return %result : tensor<{seq_len}x{hidden}xbf16>
-  }}
-}}
-"""
+def kernel_text(seq_len: int, hidden: int, intermediate: int,
+                scales: dict[str, float]) -> str:
+    from kernel_ir import Graph
+    graph = Graph()
+    y = graph.ffn(graph.arg(seq_len, hidden), intermediate, scales)
+    return graph.module(f"hf_ffn_layer0_seq{seq_len}", y)
 
 
 def main() -> None:
@@ -173,8 +135,8 @@ def main() -> None:
     write_bf16(args.output_dir / "golden.bf16.bin", golden)
     for role, value in weights.items():
         value.tofile(args.output_dir / f"{role}.i8.bin")
-    (args.output_dir / "ffn.stablehlo.mlir").write_text(
-        stablehlo_text(args.seq_len, hidden, intermediate, scales),
+    (args.output_dir / "ffn.kernel.mlir").write_text(
+        kernel_text(args.seq_len, hidden, intermediate, scales),
         encoding="utf-8")
     metadata = {
         "model": args.model_dir.name,

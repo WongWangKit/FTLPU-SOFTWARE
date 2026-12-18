@@ -16,27 +16,15 @@ def module(m, k, n, form, output, scale=1.0, quantized=False):
     nk = f"tensor<{n}x{k}x{dtype}>"
     weight = kn if form in ("matmul", "dot") else nk
     y = f"tensor<{m}x{n}x{output}>"
-    if form in ("dot", "linear"):
-        dim = 0 if form == "dot" else 1
-        rhs, operand, body = "%w", weight, ""
-        if quantized:
-            operand = weight.replace("i8", "bf16")
-            rhs = "%scaled"
-            body = (f"%cast = stablehlo.convert %w : ({weight}) -> {operand}\n    "
-                    f"%scale = stablehlo.constant dense<{scale}> : {operand}\n    "
-                    f"%scaled = stablehlo.multiply %cast, %scale : {operand}\n    ")
-        body += (f"%y = stablehlo.dot_general %x, {rhs}, contracting_dims = [1] x [{dim}] "
-                 f": ({x}, {operand}) -> {y}")
-    else:
-        rhs = "%w"
-        body = ""
-        if form == "transpose":
-            body = (f'%t = "ftlpu.kernel.transpose"(%w) {{permutation = array<i64: 1, 0>}} '
-                    f': ({nk}) -> {kn}\n    ')
-            rhs = "%t"
-        body += (f'%y = "ftlpu.kernel.matmul"(%x, {rhs}) '
-                 f'{{m = {m} : i64, k = {k} : i64, n = {n} : i64, unit = "MXM", '
-                 f'rhs_scale = {scale} : f32}} : ({x}, {kn}) -> {y}')
+    rhs = "%w"
+    body = ""
+    if form in ("transpose", "linear"):
+        body = (f'%t = "ftlpu.kernel.transpose"(%w) {{permutation = array<i64: 1, 0>}} '
+                f': ({nk}) -> {kn}\n    ')
+        rhs = "%t"
+    body += (f'%y = "ftlpu.kernel.matmul"(%x, {rhs}) '
+             f'{{m = {m} : i64, k = {k} : i64, n = {n} : i64, unit = "MXM", '
+             f'rhs_scale = {scale} : f32}} : ({x}, {kn}) -> {y}')
     return f"""module {{
   func.func @main(%x: {x}, %w: {weight}) -> {y} {{
     {body}
@@ -56,8 +44,7 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
     source = work / "projection.mlir"
     source.write_text(module(m, k, n, form, output, scale, quantized), encoding="utf-8")
     binary = work / "projection.ftlpu"
-    stage = "stablehlo" if form in ("dot", "linear") else "kernel"
-    cmd = [args.compile, "--input", source, "--output", binary, "--input-stage", stage,
+    cmd = [args.compile, "--input", source, "--output", binary, "--input-stage", "kernel",
            "--weight-bank", str(bank), "--verify-icu-issues"]
     if form in ("linear", "transpose"):
         cmd += ["--target-config", args.target_config]
@@ -91,7 +78,7 @@ def compile_case(args, work, m, k, n, form, output, bank=0, scale=1.0, error=Non
         kernel = work / "linear.kernel.mlir"
         staged = work / "staged.ftlpu"
         subprocess.run([args.opt, "--input", source, "--output", kernel,
-                        "--pipeline", "ftlpu-stablehlo-to-kernel",
+                        "--pipeline", "ftlpu-verify-kernel",
                         "--target-config", args.target_config], check=True)
         subprocess.run([args.compile, "--input", kernel, "--input-stage", "kernel",
                         "--output", staged, "--weight-bank", str(bank)], check=True)

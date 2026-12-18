@@ -198,11 +198,11 @@ def check_trace(args, work, bank, activation, baseline):
     assert "ICU.RoutingWait" in resources and "ICU.PageReadyWait" not in resources
     assert any(name.startswith("VXM.C") and name[5:].isdigit() for name in resources)
     for side in ("E0", "W0"):
-        for queue in ("Compute", "Load", "Dequant", "Backend"):
-            assert f"MXM.{side}.{queue}" in resources
+        for queue in ("Compute", "Load", "Dequant"):
+            assert f"MXM.{side}.{queue}" in resources, (side, queue, sorted(resources))
     # The static router and RCU-owned expert share one post-edge sampler.
     launches = [r for r in events if r["resource"].startswith("MXM.") and
-                r["resource"].rsplit(".", 1)[-1] in ("Compute", "Load", "Dequant", "Backend")]
+                r["resource"].rsplit(".", 1)[-1] in ("Compute", "Load", "Dequant")]
     assert launches and all("stage=launch evidence=observed" in r["detail"] for r in launches)
     tasks = rows(out / "tasks.csv")
     assert [(r["start"], r["end"]) for r in events if r["resource"] == "MoE.Task"] == [
@@ -213,6 +213,11 @@ def check_trace(args, work, bank, activation, baseline):
     subprocess.run([*command[:3], detailed, *command[4:], "--trace-mode", "full",
                     "--trace-detail", "instructions"], check=True)
     detail_rows = rows(detailed / "pipeline.csv")
+    # CModel exposes four launch pulses. Backend timing comes from the
+    # decoded program and is available only with instruction detail.
+    backend = [row for row in detail_rows if row["resource"].endswith(".Backend")]
+    assert {row["resource"] for row in backend} >= {"MXM.E0.Backend", "MXM.W0.Backend"}
+    assert all("stage=scheduled evidence=program" in row["detail"] for row in backend)
     assert "issue_data" not in events[0] and "issue_data" in detail_rows[0]
     def decoded(row):
         if not row["issue_data"]:
@@ -275,7 +280,7 @@ def check_trace(args, work, bank, activation, baseline):
         lanes = {r["resource"] for r in runs}
         begin, end = int(task["begin"]), int(task["end"])
         actual = Counter()
-        for (cycle, lane, _), count in trace_coverage(events, begin, end).items():
+        for (cycle, lane, _), count in trace_coverage(detail_rows, begin, end).items():
             if lane in lanes:
                 actual[cycle - begin, lane] += count
         expected = Counter()
@@ -283,7 +288,7 @@ def check_trace(args, work, bank, activation, baseline):
             repeats = int(task["valid_rows"]) if r["per_token"] else 1
             for i in range(r["count"] * repeats):
                 expected[r["start"] + i * r["interval"], r["resource"]] += 1
-        assert actual == expected
+        assert actual == expected, ((actual - expected).most_common(5), (expected - actual).most_common(5))
     spans = [r for r in events if r["resource"] in ("MoE.Router", "MoE.Page")]
     invocation, = [r for r in events if r["resource"] == "Session.Invocation"]
     assert spans[0]["start"] == invocation["start"] and spans[-1]["end"] == invocation["end"]

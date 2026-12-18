@@ -24,7 +24,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for mode in ("none", "raw-macro"):
         binary = args.output_dir / f"seq128-{mode}.ftlpu"
-        run([args.compile, "--input", args.input, "--input-stage", "stablehlo",
+        run([args.compile, "--input", args.input, "--input-stage", "kernel",
              "--target-config", args.target_config, "--weight-bank", "1",
              "--kv-cache-capacity", "256", "--mxm-execution", "ws",
              "--projection-rope-overlap", "off", "--ffn-schedule", "tail",

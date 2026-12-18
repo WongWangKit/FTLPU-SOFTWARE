@@ -23,14 +23,14 @@ def main():
     parser.add_argument('--tool', type=Path, required=True)
     parser.add_argument('--target-config', type=Path, required=True)
     args = parser.parse_args()
-    template = ROOT / 'examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir'
+    template = ROOT / 'examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir'
     with tempfile.TemporaryDirectory(prefix='attention_ping_pong_') as temporary:
         directory = Path(temporary)
         for name, hidden, intermediate, heads, kv_heads, head_dim in (
             ('llama', 2048, 8192, 32, 8, 64),
             ('phi', 3072, 8192, 24, 8, 128),
         ):
-            source = directory / (name + '.stablehlo.mlir')
+            source = directory / (name + '.kernel.mlir')
             source.write_text(generate(template, name=name, hidden=hidden,
                 intermediate=intermediate, query_heads=heads, kv_heads=kv_heads,
                 head_dim=head_dim, rope_theta=10000, rms_norm_eps=1e-5), encoding='utf-8')
@@ -40,7 +40,7 @@ def main():
             stream, schedule, command = [directory / (name + '.' + stage + '.mlir')
                                          for stage in ('stream', 'schedule', 'command')]
             for before, after, pipeline in (
-                (source, stream, 'ftlpu-stablehlo-to-stream'),
+                (source, stream, 'ftlpu-kernel-to-stream'),
                 (stream, schedule, 'ftlpu-stream-to-schedule'),
                 (schedule, command, 'ftlpu-schedule-to-commands'),
             ):

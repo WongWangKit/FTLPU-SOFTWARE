@@ -18,7 +18,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     fixture = Path(__file__).parent / "Inputs/depthwise_conv1d_kernel4.kernel.mlir"
     probe_ir=args.output_dir / "target.schedule.mlir"
-    subprocess.run([str(args.opt.resolve()),"--input",str(fixture),"--pipeline","ftlpu-stablehlo-to-schedule","--output",str(probe_ir)],check=True)
+    subprocess.run([str(args.opt.resolve()),"--input",str(fixture),"--pipeline","ftlpu-kernel-to-schedule","--output",str(probe_ir)],check=True)
     header = probe_ir.read_text().splitlines()[0]
     target = parse_attr(header[header.index("ftlpu.target = ") + 15:-3])
     rng = np.random.default_rng(91)

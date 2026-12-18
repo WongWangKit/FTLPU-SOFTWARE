@@ -349,7 +349,7 @@ def commands(a, model, out, work):
         elif not a.no_pipeline: command += ['--pipeline-csv', str(trace)]
         phases.append(('resident', command))
     elif model.startswith('qwen'):
-        source = ROOT/'compiler/examples'/('qwen2_5_1_5b_decoder_layer' if model.startswith('qwen2') else 'qwen3_0_6b_decoder_layer')/'decoder_layer_seq32.stablehlo.mlir'
+        source = ROOT/'compiler/examples'/('qwen2_5_1_5b_decoder_layer' if model.startswith('qwen2') else 'qwen3_0_6b_decoder_layer')/'decoder_layer_seq32.kernel.mlir'
         if a.suite == 'decode':
             phases.append(('decode', python + [str(ROOT/'compiler/tests/qwen2_5_1_5b_decode_cmodel_test.py'),
                 '--opt',opt,'--compile',compiler,'--runtime-test',str(executable(a.build_dir,a.config,'decode')),

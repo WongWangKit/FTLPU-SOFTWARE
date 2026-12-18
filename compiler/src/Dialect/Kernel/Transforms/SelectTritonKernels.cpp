@@ -473,7 +473,7 @@ private:
             const auto lhs = op.getLhs().getType();
             const auto rhs = op.getRhs().getType();
             const auto result = op.getResult().getType();
-            // The StableHLO FFN matcher retains FP32 SSA types between its
+            // The FFN graph retains FP32 SSA types between its
             // projections. The closed W8A16 FFN lowers these edges to BF16.
             const bool ffn = role == "ffn_gate_up" || role == "ffn_down";
             const auto isActivation = [&](mlir::Type type) {

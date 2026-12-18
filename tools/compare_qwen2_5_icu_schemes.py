@@ -41,8 +41,8 @@ def execute(command, log, env=None):
 
 
 def compile_programs(a):
-    source = ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir'
-    common = a.results / 'common.stablehlo.mlir'
+    source = ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir'
+    common = a.results / 'common.kernel.mlir'
     text = source.read_text(encoding='utf-8')
     assert 'module {' in text
     common.write_text(text.replace('module {',
@@ -50,10 +50,10 @@ def compile_programs(a):
     for mode in LABELS:
         command = [a.build / 'compiler/ftlpu-compile.exe', '--input',
                    common if mode == 'native_common' else source,
-                   '--input-stage', 'stablehlo', '--target-config',
+                   '--input-stage', 'kernel', '--target-config',
                    ROOT.parent / 'FTLPU-CMODEL/config/ftlpu-lpu32.json',
                    '--weight-bank', '1', '--kv-cache-capacity', '256',
-                   '--mxm-execution', 'vector', '--projection-rope-overlap', 'off',
+                   '--mxm-execution', 'ws', '--projection-rope-overlap', 'off',
                    '--ffn-schedule', 'tail', '--icu-compression',
                    'raw-macro' if mode == 'raw' else 'none', '--output', a.results / f'{mode}.ftlpu']
         outcome = execute(command, a.results / f'{mode}.compile.log')

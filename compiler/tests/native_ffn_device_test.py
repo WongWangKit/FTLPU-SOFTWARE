@@ -107,34 +107,21 @@ def check_linear(args, work):
         np.fromfile(path, dtype=np.int8).reshape(shape).T.tofile(path)
     source = work / "linear.mlir"
     source.write_text("""module {
-  func.func @linear(%x: tensor<3x64xbf16>, %g: tensor<64x64xi8>, %u: tensor<64x64xi8>,
-                    %d: tensor<35x64xi8>) -> tensor<3x35xbf16> {
-    %xf = stablehlo.convert %x : (tensor<3x64xbf16>) -> tensor<3x64xf32>
-    %gf = stablehlo.convert %g : (tensor<64x64xi8>) -> tensor<64x64xf32>
-    %uf = stablehlo.convert %u : (tensor<64x64xi8>) -> tensor<64x64xf32>
-    %df = stablehlo.convert %d : (tensor<35x64xi8>) -> tensor<35x64xf32>
-    %gs = stablehlo.constant dense<0.03125> : tensor<64x64xf32>
-    %us = stablehlo.constant dense<0.0625> : tensor<64x64xf32>
-    %ds = stablehlo.constant dense<0.125> : tensor<35x64xf32>
-    %gw = stablehlo.multiply %gf, %gs : tensor<64x64xf32>
-    %uw = stablehlo.multiply %uf, %us : tensor<64x64xf32>
-    %dw = stablehlo.multiply %df, %ds : tensor<35x64xf32>
-    %gate = stablehlo.dot_general %xf, %gw, contracting_dims = [1] x [1]
-      : (tensor<3x64xf32>, tensor<64x64xf32>) -> tensor<3x64xf32>
-    %up = stablehlo.dot_general %xf, %uw, contracting_dims = [1] x [0]
-      : (tensor<3x64xf32>, tensor<64x64xf32>) -> tensor<3x64xf32>
-    %sigmoid = stablehlo.logistic %gate : tensor<3x64xf32>
-    %silu = stablehlo.multiply %sigmoid, %gate : tensor<3x64xf32>
-    %hidden = stablehlo.multiply %up, %silu : tensor<3x64xf32>
-    %down = stablehlo.dot_general %hidden, %dw, contracting_dims = [1] x [1]
-      : (tensor<3x64xf32>, tensor<35x64xf32>) -> tensor<3x35xf32>
-    %result = stablehlo.convert %down : (tensor<3x35xf32>) -> tensor<3x35xbf16>
-    return %result : tensor<3x35xbf16>
+  func.func @linear(%arg0: tensor<3x64xbf16>, %arg1: tensor<64x64xi8>, %arg2: tensor<64x64xi8>, %arg3: tensor<35x64xi8>) -> tensor<3x35xbf16> {
+    %0 = ftlpu.kernel.transpose %arg1 {permutation = array<i64: 1, 0>} : (tensor<64x64xi8>) -> tensor<64x64xi8>
+    %1 = ftlpu.kernel.transpose %arg3 {permutation = array<i64: 1, 0>} : (tensor<35x64xi8>) -> tensor<64x35xi8>
+    %2 = "ftlpu.kernel.matmul"(%arg0, %0) <{k = 64 : i64, m = 3 : i64, n = 64 : i64, rhs_scale = 3.125000e-02 : f32, unit = "MXM"}> : (tensor<3x64xbf16>, tensor<64x64xi8>) -> tensor<3x64xf32>
+    %3 = "ftlpu.kernel.matmul"(%arg0, %arg2) <{k = 64 : i64, m = 3 : i64, n = 64 : i64, rhs_scale = 6.250000e-02 : f32, unit = "MXM"}> : (tensor<3x64xbf16>, tensor<64x64xi8>) -> tensor<3x64xf32>
+    %4 = ftlpu.kernel.swish %2 : (tensor<3x64xf32>) -> tensor<3x64xf32>
+    %5 = ftlpu.kernel.elementwise %4, %3 {kind = "multiply"} : (tensor<3x64xf32>, tensor<3x64xf32>) -> tensor<3x64xf32>
+    %6 = "ftlpu.kernel.matmul"(%5, %1) <{k = 64 : i64, m = 3 : i64, n = 35 : i64, rhs_scale = 1.250000e-01 : f32, unit = "MXM"}> : (tensor<3x64xf32>, tensor<64x35xi8>) -> tensor<3x35xbf16>
+    return %6 : tensor<3x35xbf16>
   }
 }
+
 """, encoding="utf-8")
     binary = work / "linear.ftlpu"
-    subprocess.run([args.compile, "--input-stage", "stablehlo", "--input", source,
+    subprocess.run([args.compile, "--input-stage", "kernel", "--input", source,
                     "--output", binary, "--target-config", args.target_config,
                     "--verify-icu-issues"], check=True)
     assert b"NVX1" in binary.read_bytes()

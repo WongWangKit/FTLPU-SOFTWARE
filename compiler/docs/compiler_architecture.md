@@ -1,12 +1,13 @@
 # FTLPU Compiler Architecture
 
+Compilation starts with Kernel IR. Native projections and FFNs emit NMX2/NVX1 directly after Tensor allocation. See the [frontend guide](../../tools/README.frontend.md). Block8 measurements below are historical.
+
 [English](compiler_architecture.md) | [简体中文](compiler_architecture.zh-CN.md)
 
 This document fixes the compiler split for the first LPU backend work:
 
 ```text
-ONNX / PyTorch / TensorFlow
-  -> StableHLO
+Kernel generators / supported torch.export graphs
   -> FTLPU kernel IR
   -> FTLPU Plan IR
   -> FTLPU tensor IR
@@ -25,23 +26,21 @@ Nodes labeled “Pass” are the actual MLIR pass arguments returned by `getArgu
 
 | Requested stop point | `ftlpu-opt --pipeline` | Ordered pass expansion |
 | --- | --- | --- |
-| Kernel IR | `ftlpu-stablehlo-to-kernel` | P1 |
+| Kernel IR | `ftlpu-verify-kernel` | P1 |
 | Plan IR | `ftlpu-kernel-to-plan` | P2a |
-| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2a → P2b |
-| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2a → P2b → P3 |
-| Verified Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2a → P2b → P3 → P4 → P5 → P6 |
-| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2a → P2b → P3 → P4 → P5 → P6 → P7 |
+| Tensor IR | `ftlpu-kernel-to-tensor` | P2a → P2b |
+| Stream IR | `ftlpu-kernel-to-stream` | P2a → P2b → P3 |
+| Verified Schedule IR | `ftlpu-kernel-to-schedule` | P2a → P2b → P3 → P4 → P5 → P6 |
+| Command IR | `ftlpu-kernel-to-commands` | P2a → P2b → P3 → P4 → P5 → P6 → P7 |
 | Command IR from Schedule input | `ftlpu-schedule-to-commands` | P5 → P6 → P7 |
 
-StableHLO is the primary frontend/common model IR boundary. IREE is a reference compiler framework and a comparison tool, not the IR that the LPU backend must permanently depend on.
 
 The composite pipeline names in the table are driver selections rather than additional passes. The decoder-layer runtime flow can stop at any intermediate IR for testing; its complete path reaches Command IR through P7 and then invokes `ftlpu-translate` to write the binary.
 
-The repository does not currently contain a frontend-generated `forward.mlir`. The decoder test starts from `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir`; the Hugging Face importer supplies real weights and golden data, not automatic graph export.
 
 ## Kernel, Plan and physical Tensor
 
-Kernel and StableHLO compilation share the Kernel → Plan → Tensor stages. A native function Plan records fusion groups, operand ports, storage classes and last uses. A connected graph Plan also records tile order, readers of each result, public outputs and relative address views. Replay binds the saved choices to MEM. Resource conflicts identify the port or object that needs replanning.
+Compilation starts with the Kernel → Plan → Tensor stages. A native function Plan records fusion groups, operand ports, storage classes and last uses. A connected graph Plan also records tile order, readers of each result, public outputs and relative address views. Replay binds the saved choices to MEM. Resource conflicts identify the port or object that needs replanning.
 
 Run these stages in separate processes to inspect a connected graph. The second invocation emits placed tiles with input, output and scratch bindings. The third reads the physical Tensor and emits the schedule. Use the same target and execution policies across invocations.
 
@@ -78,22 +77,11 @@ Flash Q can read complete channel words from their producers. Each K/V port reco
 
 ## Responsibilities
 
-### StableHLO Boundary
-
-StableHLO should represent frontend model semantics after framework import:
-
-- matmul and batched matmul as `stablehlo.dot_general`;
-- convolution as `stablehlo.convolution`;
-- elementwise and activation ops as StableHLO arithmetic;
-- explicit tensor shapes, element types, and broadcast semantics.
-
-This boundary keeps the LPU compiler independent from ONNX, PyTorch, and TensorFlow graph quirks.
-
 ### FTLPU Kernel IR
 
 The kernel IR is the first FTLPU-owned compiler layer. It should:
 
-- normalize StableHLO ops into a small LPU-oriented kernel set;
+- represent model operations with a small LPU-oriented kernel set;
 - map each kernel to concrete LPU functional units such as MXM and VXM;
 - represent reusable computation primitives including `matmul`, `batch_matmul`, `rope`, `softmax`, `transpose`, `swish`, and elementwise operations;
 - validate static shapes and element types supported by the LPU;
@@ -146,7 +134,7 @@ The compiler therefore owns layout legality, slice selection, row span, signed a
 
 #### Current SmolLM2-135M decoder-layer profile
 
-The complete decoder-layer test uses a hand-authored Standard StableHLO function with sequence length 128, hidden size 576, 9 query heads, 3 KV heads, head dimension 64, and an FFN hidden size of 1536. Its current computation graph is:
+The complete decoder-layer test uses a hand-authored Kernel IR function with sequence length 128, hidden size 576, 9 query heads, 3 KV heads, head dimension 64, and an FFN hidden size of 1536. Its current computation graph is:
 
 ```mermaid
 flowchart TB
@@ -244,7 +232,7 @@ The implemented `ftlpu.stream.route` operation records a direction-local contigu
 
 SSA operation order is used internally by the stream allocator to permit safe stream-range reuse, but no logical lifetime stage is emitted in Stream IR. Exact issue and arrival cycles are assigned by Stream-to-Schedule.
 
-FFN is also primitive in public Stream IR. Gate and up are separate `ftlpu.stream.matmul_task` operations fed by one shared activation route and independent dequantized weight routes. `swish_task` and an `elementwise_task` with `kind = "multiply"` expose the VXM dataflow and the two west/east hidden allocations. Two hidden MEM-to-MXM routes then feed separate down matmul tasks. A final `elementwise_task` with `kind = "add_quant"` merges their partials and owns the result allocation. Each matmul task explicitly records its MXM unit, weight buffer, and result stream range. The current Stream-to-Schedule implementation composes this graph into its established scheduling descriptor internally; the compound operation is not emitted by the StableHLO-to-Stream pipeline.
+FFN is also primitive in public Stream IR. Gate and up are separate `ftlpu.stream.matmul_task` operations fed by one shared activation route and independent dequantized weight routes. `swish_task` and an `elementwise_task` with `kind = "multiply"` expose the VXM dataflow and the two west/east hidden allocations. Two hidden MEM-to-MXM routes then feed separate down matmul tasks. A final `elementwise_task` with `kind = "add_quant"` merges their partials and owns the result allocation. Each matmul task explicitly records its MXM unit, weight buffer, and result stream range. The current Stream-to-Schedule implementation composes this graph into its established scheduling descriptor internally; the compound operation is not emitted by the Kernel-to-Stream pipeline.
 
 Attention is likewise an SSA-connected primitive graph: query/key/value `projection_task` operations feed two `rope_task` operations, then a QK `batch_matmul_task`, `softmax_task`, probability/value `transpose_task` operations, a PV `batch_matmul_task`, and the output `projection_task`. Routes are partitioned onto the task that owns each transfer instead of being copied as one global array onto every projection. The output projection owns the shared physical memory plan, and the Schedule analysis collects and validates the complete graph before assigning exact cycles. The obsolete compound `ftlpu.stream.attention` operation is not part of public Stream IR.
 
@@ -276,7 +264,7 @@ The relevant target parameters are `mxm_int8_load_streams_per_cycle`, `mxm_block
 
 `mxm_block_compute_enabled` is a hardware capability bit. `--mxm-execution auto|legacy|block8` is only a compiler policy: `auto` may select Block8 when the target and operation are legal, `legacy` suppresses it, and `block8` requires it but cannot enable it on an unsupported target.
 
-The generic W8A16 linear-projection path, FFN, and Attention projections consume this strategy. Attention maps Q/K/V and O projection to local INT8 dequant plus Block8 compute, while activation-by-activation QK and PV remain on Vector compute. Two 32-column projection halves use separate weight buffers and alternate four-cycle Block8 issues. Wavefront IW replaces a weight column only after the preceding compute has consumed it, so dequant/load overlaps compute without corrupting an in-flight tile. The final partial uses the MXM accumulator's BF16 `stream + clear` path. Q/K write the 16 westbound MXM result streams to the MEM staging FIFO, from which RoPE drains at one token per cycle while the next MXM projection runs; its VXM results use east streams 20..23 to avoid the concurrent MXM producer streams. Query RoPE writes directly into the hemisphere of the shared KV head, eliminating the former post-projection VXM pass. Standard StableHLO Q/K projection bias adds are folded into the VXM RoPE product FMAs, after the MXM result has been rounded to BF16. A bias-free V projection can still write directly to distributed16 placement; when V bias is present, its BF16 MXM result instead flows through a VXM add/bypass chain and the VXM output is written to distributed16 MEM. PV context is converted once to a reusable distributed16 O-projection input, and the O result remains distributed16 for residual/RMSNorm consumers. O projection runs both hemispheres concurrently, ping-pongs the singleton output group across duplicated weight buffers, overlaps pair prefetch with result writeback, and writes each Block8 result directly to its source-local shard. On the SmolLM2-135M seq_len=128 Attention baseline, the complete schedule drops from 127,907 to 38,215 cycles (70.12%) while the CModel numerical baseline passes for Q/K/V+RoPE, causal softmax, PV, and O projection. A 32x64x64 projection completes with exact BF16 agreement in 136 scheduled cycles versus 195 for the legacy strategy. A real SmolLM2-135M 4096-column LM-head shard completes in 44,544 scheduled cycles versus 83,136, a 46.42% reduction, with exact CModel agreement.
+The generic W8A16 linear-projection path, FFN, and Attention projections consume this strategy. Attention maps Q/K/V and O projection to local INT8 dequant plus Block8 compute, while activation-by-activation QK and PV remain on Vector compute. Two 32-column projection halves use separate weight buffers and alternate four-cycle Block8 issues. Wavefront IW replaces a weight column only after the preceding compute has consumed it, so dequant/load overlaps compute without corrupting an in-flight tile. The final partial uses the MXM accumulator's BF16 `stream + clear` path. Q/K write the 16 westbound MXM result streams to the MEM staging FIFO, from which RoPE drains at one token per cycle while the next MXM projection runs; its VXM results use east streams 20..23 to avoid the concurrent MXM producer streams. Query RoPE writes directly into the hemisphere of the shared KV head, eliminating the former post-projection VXM pass. Kernel IR Q/K projection bias adds are folded into the VXM RoPE product FMAs, after the MXM result has been rounded to BF16. A bias-free V projection can still write directly to distributed16 placement; when V bias is present, its BF16 MXM result instead flows through a VXM add/bypass chain and the VXM output is written to distributed16 MEM. PV context is converted once to a reusable distributed16 O-projection input, and the O result remains distributed16 for residual/RMSNorm consumers. O projection runs both hemispheres concurrently, ping-pongs the singleton output group across duplicated weight buffers, overlaps pair prefetch with result writeback, and writes each Block8 result directly to its source-local shard. On the SmolLM2-135M seq_len=128 Attention baseline, the complete schedule drops from 127,907 to 38,215 cycles (70.12%) while the CModel numerical baseline passes for Q/K/V+RoPE, causal softmax, PV, and O projection. A 32x64x64 projection completes with exact BF16 agreement in 136 scheduled cycles versus 195 for the legacy strategy. A real SmolLM2-135M 4096-column LM-head shard completes in 44,544 scheduled cycles versus 83,136, a 46.42% reduction, with exact CModel agreement.
 
 RMSNorm always uses the VXM-feedback Tensor/Stream/Schedule lowering. Its Schedule emitter coordinates distributed MEM reads, SXM permutations, VXM reduction and feedback, the final FP32-to-FP16 cast, east/west writes, and the optional VXM-to-MXM layout restoration. The obsolete MXM-reduction lowering and command-line strategy option have been removed.
 
@@ -325,7 +313,7 @@ Compiler tests keep generated IR under a directory named after the test:
 build-ftlpu-vs2026/compiler/ftlpu_lower/<test-name>/
 ```
 
-The complete FFN lowering test preserves every visible boundary as `ffn.stablehlo.mlir`, `ffn.kernel.mlir`, `ffn.tensor.mlir`, `ffn.stream.mlir`, `ffn.schedule.mlir`, and `ffn.commands.mlir`. Runtime tests use a different directory and additionally produce `ffn.ftlpu`, so parallel or repeated tests cannot overwrite another test's artifacts.
+The complete FFN lowering test preserves every visible boundary as `ffn.kernel.mlir`, `ffn.tensor.mlir`, `ffn.stream.mlir`, `ffn.schedule.mlir`, and `ffn.commands.mlir`. Runtime tests use a different directory and additionally produce `ffn.ftlpu`, so parallel or repeated tests cannot overwrite another test's artifacts.
 
 ## Role Of IREE
 
@@ -346,15 +334,15 @@ ONNX -> IREE importer -> IREE Flow IR
 Those tests are comparison and sanity tests. The main backend path should be:
 
 ```text
-StableHLO -> FTLPU kernel IR -> FTLPU tensor IR -> FTLPU stream IR
+FTLPU kernel IR -> FTLPU tensor IR -> FTLPU stream IR
           -> FTLPU schedule IR -> FTLPU command IR
 ```
 
 ## Immediate Milestones
 
 1. Keep ONNX-to-IREE Flow tests as reference coverage.
-2. Add StableHLO fixture tests for matmul and elementwise ops.
+2. Add FTLPU Kernel IR fixture tests for matmul and elementwise ops.
 3. Define textual `ftlpu.kernel`, `ftlpu.tensor`, and `ftlpu.stream` examples.
-4. Lower StableHLO matmul to MXM kernel, MEM allocation, and explicit stream form.
-5. Lower StableHLO/FTLPU Kernel FFN SwiGLU to the CModel-aligned schedule shape.
+4. Lower FTLPU Kernel IR matmul to MXM kernel, MEM allocation, and explicit stream form.
+5. Lower FTLPU Kernel FFN SwiGLU to the CModel-aligned schedule shape.
 6. Lower FTLPU stream/schedule programs to `.ftlpu`.

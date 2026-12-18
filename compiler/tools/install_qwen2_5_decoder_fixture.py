@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installs a generated Qwen2.5 decoder StableHLO fixture into the source tree."""
+"""Installs a generated Qwen2.5 decoder Kernel fixture into the source tree."""
 
 from __future__ import annotations
 

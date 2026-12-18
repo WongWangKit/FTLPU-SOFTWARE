@@ -125,7 +125,7 @@ C2C receive 指令描述一段连续 SRAM row burst。runtime 按目标 slice �
 - `model_session_c2c_weight_pages_test`：连续执行三个完整 layer invocation，验证 `bank0 -> bank1 -> bank0` 覆盖，并要求两次稳态预取的层边界等待均为 0 cycle。
 - `weight_page_builder_test`：bank1 host upload 与离线 page image 逐字节一致，并确认 bank0 未被写入。
 - `qwen_weight_page_builder_test`：按 Qwen2.5-1.5B 的 Q/K/V/O、两组 norm、gate/up/down 真实 shape 生成一层 47.625 MiB page，共 176 个连续 C2C segment，且所有 row 均位于单个 32768-row bank 内。
-- `qwen2_5_1_5b_paged_weight_layout_test`：从标准 StableHLO lower 到 Tensor/Stream IR，检查 bank、slice、row 范围和 head-dim 128 的 attention weight row 公式。
+- `qwen2_5_1_5b_paged_weight_layout_test`：从标准 Kernel IR lower 到 Tensor/Stream IR，检查 bank、slice、row 范围和 head-dim 128 的 attention weight row 公式。
 - `build_hf_decoder_stack_paging_test`：检查通用 stack builder 是否经过 Stream IR
   与压缩 Schedule IR、编译交替 bank variant、将连续层绑定到对应 variant，并调用
   离线 C2C page packing。page 0 位于 bank0 时，variant 0 的 projection weight
@@ -137,7 +137,7 @@ C2C receive 指令描述一段连续 SRAM row burst。runtime 按目标 slice �
   `weight_page_runtime_wait_cycles=0`，runtime trace 中没有 `ICU.PageReadyWait`。
 - 真实 Qwen2.5-1.5B 第 0 层 seq_len=32 executable 的 49,152 个输出全部通过
   硬件数值语义 golden，最大绝对误差 0.015625、MAE=0.000332287。checkpoint
-  的 Q/K/V bias 均以标准 StableHLO broadcast-plus-add operand 表达：Q/K bias
+  的 Q/K/V bias 均以标准 Kernel IR broadcast-plus-add operand 表达：Q/K bias
   以独立 multiply 和 add 列融入 VXM RoPE product；V 采用
   `MXM BF16 stream -> VXM bias add -> distributed16 MEM`。
 
@@ -157,16 +157,16 @@ python compiler/tools/build_hf_decoder_stack.py `
   --model-dir .cache/hf/Qwen2.5-1.5B `
   --opt build-ftlpu-vs2026/compiler/ftlpu_opt.exe `
   --compile build-ftlpu-vs2026/compiler/ftlpu-compile.exe `
-  --stablehlo compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir `
+  --kernel compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir `
   --target-config ../FTLPU-CMODEL/config/ftlpu-lpu32.json `
   --pack-model-weights build-ftlpu-vs2026/runtime/ftlpu-pack-model-weights.exe `
   --c2c-weight-paging --layer-count 2 --seq-len 32 `
-  --mxm-execution vector --ffn-schedule fused `
+  --mxm-execution ws --ffn-schedule fused `
   --output-dir build-ftlpu-vs2026/qwen_two_layer `
   --output build-ftlpu-vs2026/qwen_two_layer/qwen_two_layer.paged.ftlpum
 ```
 
-该命令将同一套通用 decoder 从 StableHLO 依次 lower 到 Stream IR 和压缩
+该命令将同一套通用 decoder 从 Kernel IR 依次 lower 到 Stream IR 和压缩
 Schedule IR，再直接生成两个 bank 专用 binary；随后导入连续两层 HF 权重并打包为
 交替 C2C page。`hidden.1` 在两层之间保持 device-resident，不回传 host。数值验证
 使用 `hf_two_decoder_layers_model_session_test.exe`。

@@ -176,20 +176,15 @@ QueueCommand native_instruction(const SxmInstruction& instruction)
 
 QueueCommand canonical_queue_instruction(const QueueProgram& queue, const QueueCommand& command)
 {
-    // Native MEM/MXM physical words carry a two-bit ICU envelope; semantic
-    // native words and VXM/SXM compact instructions do not carry that envelope.
-    const auto physicalWidth = queue.kind == QueueKind::Mem ? 3u : 4u;
-    if ((queue.kind == QueueKind::Mem || queue.kind == QueueKind::MxmLoad
-            || queue.kind == QueueKind::MxmCompute || queue.kind == QueueKind::MxmDequant)
-        && command.word_count == physicalWidth && command.extension_words.empty()) {
+    // Physical MEM words carry a two-bit ICU envelope.
+    if (queue.kind == QueueKind::Mem && command.word_count == 3 &&
+        command.extension_words.empty()) {
         if (command.instruction_kind != instruction_kind_for(queue.kind)
             || command.command != command.words[0] || (command.words[2] >> 2) != 0
             || command.words[3] != 0)
             throw std::runtime_error("logical inspector found an invalid native FU envelope");
         const auto bits = (words64(command) >> 2)
             | (static_cast<std::uint64_t>(command.words[2] & 3u) << 62);
-        if (queue.kind == QueueKind::MxmDequant && (bits >> 16) != 0)
-            throw std::runtime_error("logical inspector found reserved native dequant bits");
         QueueCommand native{kInstructionCommand, command.instruction_kind, 2,
             {static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32), 0, 0}};
         return canonical_instruction(std::move(native));
@@ -411,15 +406,6 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
             mem.opcode == MemOpcode::Gather ? std::optional<std::size_t>(mem.map_stream) : std::nullopt, span.stride});
     }
     return runs;
-}
-
-std::optional<std::vector<MxmIssueRun>> inspect_mxm_macro_runs(
-    const BinaryProgram& program, const QueueProgram& queue, std::size_t& work_left)
-{
-    if (queue.kind == QueueKind::MxmLoad || queue.kind == QueueKind::MxmCompute ||
-        queue.kind == QueueKind::MxmDequant)
-        throw std::invalid_argument("expected NMX2 image instead of legacy MXM queue");
-    return std::nullopt;
 }
 
 LogicalIssueProgram inspect_logical_issues(const BinaryProgram& program, std::size_t max_issues)

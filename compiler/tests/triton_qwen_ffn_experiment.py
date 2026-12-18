@@ -102,7 +102,7 @@ def main():
         kernel = folder / "ffn.kernel.mlir"
         run([graph_compile, "--input", graph_path, "--output", kernel, "--emit-kernel"],
             folder / "graph.log")
-        options = ["--input", kernel, "--mxm-execution", "vector",
+        options = ["--input", kernel, "--mxm-execution", "ws",
                    "--ffn-schedule", args.ffn_schedule, "--target-config", target, *selection]
         levels = ("schedule",) if args.tune and bn is None else () if args.tune else (
             "stream", "schedule", "commands")

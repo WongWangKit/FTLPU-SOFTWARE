@@ -12,7 +12,7 @@ static int runPackage(const fs::path& executable,const fs::path& inputList,const
     auto package=read_model_package(executable);
     if (package.executables.empty()) throw std::invalid_argument("empty model package");
     auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
-        ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
+        ftlpu::SystemHardwareConfiguration{});
     const auto count=package.invocations.size();
     std::vector<std::string> paths;
     std::ifstream listing(inputList);
@@ -79,7 +79,7 @@ int main(int argc, char** argv) try {
         if (!cycles || cycles > program.max_cycle)
             throw std::invalid_argument("invalid launch probe interval");
         auto chip = std::make_unique<ftlpu::TspSliceSystem>(
-            ftlpu::SystemHardwareConfiguration{}, ftlpu::SxmTransposeArchitecture::Fifo);
+            ftlpu::SystemHardwareConfiguration{});
         CModelRuntime runtime(*chip);
         runtime.load(program);
         runtime.run_cycles(cycles);
@@ -109,7 +109,7 @@ int main(int argc, char** argv) try {
     fs::create_directories(dir);
     write_model_package(package,dir/"pair.ftlpum");
     auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
-        ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
+        ftlpu::SystemHardwareConfiguration{});
     ModelSession session(*chip);
     session.enable_execution_trace();
     session.load(read_model_package(dir/"pair.ftlpum"));

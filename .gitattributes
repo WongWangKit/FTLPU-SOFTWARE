@@ -1,4 +1,4 @@
-tools/setup_xla_linux.sh text eol=lf
+tools/setup_frontend_linux.sh text eol=lf
 # Preserve the exact bytes referenced by sealed numerical acceptance hashes.
 results/mem_parameterization/**/summary.json -text whitespace=cr-at-eol
 results/mem_parameterization/generated_config/*.json -text whitespace=cr-at-eol

@@ -24,9 +24,9 @@ def transform(line: str, length: int) -> str:
 def generate(length: int) -> str:
     if length < 32 or length > 128 or length % 32:
         raise ValueError("sequence length must be 32, 64, 96, or 128")
-    short = (EXAMPLES / "decoder_layer_seq32.stablehlo.mlir").read_text(
+    short = (EXAMPLES / "decoder_layer_seq32.kernel.mlir").read_text(
         encoding="utf-8").splitlines(keepends=True)
-    long = (EXAMPLES / "decoder_layer_seq128.stablehlo.mlir").read_text(
+    long = (EXAMPLES / "decoder_layer_seq128.kernel.mlir").read_text(
         encoding="utf-8").splitlines(keepends=True)
     if len(short) != len(long):
         raise ValueError("Qwen2.5 reference fixtures have different line counts")

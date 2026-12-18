@@ -3,18 +3,10 @@
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 
 // Included by routing_runtime_test after its existing SRAM/assertion helpers.
-template <class Instruction>
-static rt::QueueCommand task_macro(Instruction instruction,
+static rt::QueueCommand task_macro(MemInstruction instruction,
                                    IcuMacroSchedule schedule) {
-  std::uint64_t bits{};
-  rt::InstructionKind kind{};
-  if constexpr (std::is_same_v<Instruction, MemInstruction>) {
-    bits = isa::encode_mem_instruction(instruction);
-    kind = rt::InstructionKind::Mem;
-  } else {
-    bits = isa::encode_mxm_instruction(instruction);
-    kind = rt::InstructionKind::Mxm;
-  }
+    const auto bits = isa::encode_mem_instruction(instruction);
+    const auto kind = rt::InstructionKind::Mem;
   rt::QueueCommand c{
       static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
       kind,
@@ -40,9 +32,6 @@ static void macro_case(bool dynamic, bool top2 = false) {
                       rows = top2      ? 2
                              : dynamic ? 32
                                        : 1;
-#if !__has_include("ftlpu/sxm/native_packet.hpp")
-  const auto vxm_arrival = 120 + hw::kMxmBoundaryStreamRegisterColumn + 1;
-#endif
   rt::BinaryProgram p;
   rt::RoutingProgramBuilder b(p);
   RouteSelectDescriptor select;
@@ -61,154 +50,18 @@ static void macro_case(bool dynamic, bool top2 = false) {
   a.destination = view(RoutingElement::BF16, rows, 32, 50, 64);
   auto address = b.address_template(a);
   b.dispatch({1, address, rows}, 3);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   const auto segments = ftlpu::compiler::native::native_expert_segments(2, 32);
   constexpr unsigned count = rt::kMoeTileSegments;
   b.weight_table(1, {{0, count}, {0, count}, {0, count}, {count, count}}, segments);
-#else
-  std::vector<ExpertWeightSegment> segments;
-  for (unsigned expert = 0; expert < 2; ++expert) {
-    for (unsigned slice = 0; slice < 16; ++slice)
-      segments.push_back(
-          {0x200000 + segments.size() * 0x1000, 4, 0, slice, 1, 64, 30});
-    for (unsigned slice = 4; slice < 6; ++slice)
-      segments.push_back(
-          {0x200000 + segments.size() * 0x1000, 1, 1, slice, 1, 64, 30});
-  }
-  b.weight_table(1, {{0, 18}, {0, 18}, {0, 18}, {18, 18}}, segments);
-#endif
   ExpertMacroTemplateDescriptor t;
   t.output = view(RoutingElement::BF16, tokens * select.k, 32, 0, 0, 1);
   RouteCombineDescriptor combine;
   combine.source = t.output;
   combine.destination = view(RoutingElement::BF16, tokens, 32, 8, 0, 1);
-#if __has_include("ftlpu/sxm/native_packet.hpp")
   ftlpu::compiler::native::append_native_expert(p, t, 32, rows);
   check(t.mxm_programs.size() == 2 && t.vxm_program &&
         std::ranges::all_of(t.queues, [](const auto &q) { return q.kind == 0; }),
         "expert task requires native MXM/VXM programs and MEM-only macro queues");
-#else
-  const auto count_binding = [](unsigned record) {
-    return MacroTaskBinding{
-        record, MacroBindingTarget::OuterCount, MacroTaskParameter::Rows, 1, 0,
-        false};
-  };
-  const auto base_binding = [](MacroTaskParameter slot) {
-    return MacroTaskBinding{0, MacroBindingTarget::Operand, slot, 1, 0, true};
-  };
-  const auto add = [&](rt::QueueKind kind, std::uint32_t index,
-                       std::vector<rt::QueueCommand> commands,
-                       std::vector<MacroTaskBinding> bindings,
-                       std::uint32_t weight_base = 0) {
-    rt::QueueProgram q{kind, static_cast<std::uint16_t>(index),
-                       std::move(commands)};
-    q.requires_raw_macro = true;
-    p.queues.push_back(std::move(q));
-    t.queues.push_back({static_cast<std::uint32_t>(kind), index,
-                        std::move(bindings), weight_base});
-  };
-  for (unsigned slice = 0; slice < 16; ++slice) {
-    IcuMacroSchedule schedule;
-    schedule.start_cycle = 30 - (hw::kMxmBoundaryStreamRegisterColumn -
-                                 slice / hw::kMemSlicesPerGroup);
-    schedule.inner_count = 4;
-    schedule.inner_stride = 1;
-    schedule.induction_target = IcuInductionTarget::MemAddress;
-    add(rt::QueueKind::Mem,
-        static_cast<std::uint32_t>(
-            InstructionControlUnit::mem_queue(Hemisphere::East, slice, 1)),
-        {task_macro(
-            MemInstruction::Read(dynamic ? 0 : 64, StreamId::East(slice)),
-            schedule)},
-        dynamic ? std::vector{base_binding(MacroTaskParameter::WeightBase)}
-                : std::vector<MacroTaskBinding>{},
-        64);
-  }
-  for (unsigned plane = 0; plane < 2; ++plane) {
-    const auto slice = 50 + plane;
-    const auto start = 50 - (hw::kMxmBoundaryStreamRegisterColumn -
-                             slice / hw::kMemSlicesPerGroup);
-    std::vector<MacroTaskBinding> bindings;
-    if (dynamic)
-      bindings = {count_binding(0),
-                  base_binding(MacroTaskParameter::InputBase)};
-    add(rt::QueueKind::Mem,
-        static_cast<std::uint32_t>(
-            InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0)),
-        {task_macro(
-            MemInstruction::Read(dynamic ? 0 : 64, StreamId::East(plane)),
-            row_schedule(start, rows, 1, IcuInductionTarget::MemAddress))},
-        bindings);
-    bindings.clear();
-    if (dynamic)
-      bindings = {count_binding(0),
-                  base_binding(MacroTaskParameter::WeightBase)};
-    add(rt::QueueKind::Mem,
-        static_cast<std::uint32_t>(
-            InstructionControlUnit::mem_queue(Hemisphere::West, 4 + plane, 1)),
-        {task_macro(
-            MemInstruction::Read(dynamic ? 0 : 64, StreamId::West(16 + plane)),
-            row_schedule(vxm_arrival - 2, rows, 0,
-                         IcuInductionTarget::MemAddress))},
-        bindings, 64);
-  }
-  IcuMacroSchedule load;
-  load.start_cycle = 30;
-  load.inner_count = 4;
-  load.inner_stride = 1;
-  load.induction_target = IcuInductionTarget::MxmWeightColumn;
-  add(rt::QueueKind::MxmLoad, 0,
-      {task_macro(MxmControlInstruction::IWDirect16(0, 0), load)}, {});
-  auto compute = MxmControlInstruction::Compute(
-      0, 0, 0, 0, 1, MxmAccumulatorDestination::Sram, MxmDataFormat::BFloat16);
-  auto read = MxmControlInstruction::AccumulatorRead(
-      0, 0, true, MxmAccumulatorOutputFormat::BFloat16);
-  add(rt::QueueKind::MxmCompute, 0,
-      {task_macro(compute, row_schedule(50, rows, 0, IcuInductionTarget::None)),
-       task_macro(read,
-                  row_schedule(120, rows, 1,
-                               IcuInductionTarget::MxmAccumulatorAddress))},
-      dynamic ? std::vector{count_binding(0), count_binding(1)}
-              : std::vector<MacroTaskBinding>{});
-  rt::IcuProgram vxm;
-  VxmLaneAluInstruction head;
-  head.operation = VxmAluOpcode::Multiply;
-  head.lhs = VxmLaneOperand::StreamBFloat16();
-  head.rhs = VxmLaneOperand::Imm(0.5f);
-  head.precision = VxmAluPrecision::Float32;
-  head.output_type = VxmCastTarget::BFloat16;
-  head.repeat_count = rows;
-  auto tail = head;
-  tail.operation = VxmAluOpcode::Bypass;
-  tail.lhs = VxmLaneOperand::Previous();
-  tail.rhs = VxmLaneOperand::Imm(0.f);
-  tail.output_stream = 0;
-  vxm.emit_vxm(vxm_arrival - 1, 0, VxmChainDepth::Two, head);
-  vxm.emit_vxm(vxm_arrival - 1, 1, VxmChainDepth::Two, tail);
-  for (auto q : vxm.encode_queues()) {
-    if (q.kind != rt::QueueKind::Vxm || q.commands.empty())
-      continue;
-    std::vector<MacroTaskBinding> bindings;
-    if (dynamic)
-      bindings = {{1, MacroBindingTarget::NativeRepeatCount,
-                   MacroTaskParameter::Rows, 1, 0, false}};
-    t.queues.push_back({4, static_cast<std::uint32_t>(q.index), bindings, 0});
-    p.queues.push_back(std::move(q));
-  }
-  for (unsigned plane = 0; plane < 2; ++plane) {
-    std::vector<MacroTaskBinding> bindings;
-    if (dynamic)
-      bindings = {count_binding(0),
-                  base_binding(MacroTaskParameter::OutputBase)};
-    add(rt::QueueKind::Mem,
-        static_cast<std::uint32_t>(
-            InstructionControlUnit::mem_queue(Hemisphere::West, plane, 0)),
-        {task_macro(MemInstruction::Write(0, StreamId::East(plane)),
-                    row_schedule(vxm_arrival + 3, rows, 1,
-                                 IcuInductionTarget::MemAddress))},
-        bindings);
-  }
-#endif
   b.expert_template(t);
   b.combine(combine, 4);
   b.completion_event(77, {4});
@@ -233,17 +86,11 @@ static void macro_case(bool dynamic, bool top2 = false) {
       rt::write_binary_program(invalid, discarded);
     });
     invalid = p;
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     for (auto &d : invalid.routing_descriptors)
       if (d.opcode == RoutingOpcode::ExpertTemplate) {
         auto &runs = d.expert_template.mxm_programs.front().runs;
         runs.push_back(runs.front());
       }
-#else
-    for (auto &q : invalid.queues)
-      if (q.kind == rt::QueueKind::MxmCompute)
-        q.commands[1] = q.commands[0];
-#endif
     rejects([&] {
       std::ostringstream discarded;
       rt::write_binary_program(invalid, discarded);
@@ -281,7 +128,6 @@ static void macro_case(bool dynamic, bool top2 = false) {
   }
   for (std::size_t index = 0; index < segments.size(); ++index) {
     const auto &segment = segments[index];
-#if __has_include("ftlpu/sxm/native_packet.hpp")
     // Gate=16 from the constant last lane, Up=x. SwiGLU rounds to
     // 16*x at BF16 precision. Down applies the expert's exact scale.
     const float scale = index < count ? 1.f : 0.5f;
@@ -291,25 +137,6 @@ static void macro_case(bool dynamic, bool top2 = false) {
                               : k != n ? 0.f : projection == 1 ? 1.f : scale / 16;
           return Bf16::from_float(value).bits();
         });
-#else
-    const auto local = index % 18;
-    const auto scale = index < 18 ? 2.f : 1.f;
-    for (unsigned row = 0; row < segment.vector_count; ++row) {
-      C2cVector v{};
-      if (local < 16)
-        for (unsigned tile = 0; tile < hw::kTileRows; ++tile)
-          for (unsigned lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            const auto k = tile * hw::kLanesPerTile + lane;
-            const auto column = row * 8 + local / 2;
-            const auto bits =
-                Bf16::from_float(k == column ? scale : 0.f).bits();
-            v.payload[tile][lane] =
-                static_cast<std::uint8_t>(bits >> (8 * (local % 2)));
-          }
-      system->ddr4().initialize_vector(
-          segment.ddr_address + row * hw::kPhysicalVectorBytes, v);
-    }
-#endif
   }
   auto sentinel = t.output;
   sentinel.rows = t.output.rows + 1;

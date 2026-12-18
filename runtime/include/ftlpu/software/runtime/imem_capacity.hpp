@@ -58,7 +58,7 @@ struct PhysicalImemQueue : CmodelAbstractImemQueue {
     std::uint64_t physical_bits{0};
     std::size_t physical_slots{0};
     bool mem_delta_rle{false};
-    bool mxm_delta_rle{false};
+    bool sxm_delta_rle{false};
     MemMacroBitstreamStats macro_codec{};
     std::size_t peak_macro_contexts{0};
     std::size_t macro_context_capacity{0};
@@ -82,7 +82,7 @@ struct PhysicalImemReport {
     std::size_t overflow_queues{0};
     std::size_t macro_context_overflow_queues{0};
     std::size_t mem_delta_rle_queues{0};
-    std::size_t mxm_delta_rle_queues{0};
+    std::size_t sxm_delta_rle_queues{0};
     std::uint64_t peak_macro_context_bits{0};
     std::uint64_t provisioned_macro_context_bits{0};
 

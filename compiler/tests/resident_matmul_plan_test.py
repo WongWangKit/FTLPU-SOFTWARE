@@ -123,7 +123,7 @@ def run(args, root):
     test_case(args, root, "cross", module(1, 8193, 33, "transpose", "f32"))
     test_case(args, root, "w8", module(4, 96, 39, "matmul", "f32", 0.1, True))
     test_case(args, root, "paged", module(32, 1536, 256, "linear", "bf16", 0.125, True),
-              "stablehlo", ["--weight-bank", "1"])
+              "kernel", ["--weight-bank", "1"])
     scales = (0.25, 0.125, 0.5)
     test_case(args, root, "ffn", kernel(32, 576, 1536, 576, "i8", "f32", "bf16", scales),
               flags=["--ffn-schedule", "fused"])

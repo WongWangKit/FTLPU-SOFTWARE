@@ -29,9 +29,10 @@ try {
     bool found_sxm = false;
     for (const QueueCommand& command : queue.commands) {
         if (command.instruction_kind != InstructionKind::Sxm) continue;
-        require(command.word_count == 4, "SXM fixed header was not preserved");
-        require(command.extension_words.size() == 2 + 4 + 2 + ftlpu::SxmInstruction::kTotalLanes,
-            "SXM stream lists or lane map were not preserved");
+        require(command.word_count == 2, "SXM stream operand must be 64 bits");
+        const auto instruction = decode_sxm_command(command);
+        require(encode_sxm_command(instruction).words == command.words,
+                "SXM stream operand did not round trip");
         found_sxm = true;
     }
     require(found_sxm, "translated program has no SXM instruction");

@@ -1,5 +1,6 @@
 #include "ftlpu/compiler/Target/vector32_triangular_solve.hpp"
-#include "ftlpu/vxm/superlane.hpp"
+#include "ftlpu/vxm/native_tile.hpp"
+#include "ftlpu/core/bf16.hpp"
 
 #include <cmath>
 #include <array>
@@ -15,17 +16,15 @@ namespace {
 using namespace ftlpu;
 constexpr std::size_t rows = 32, width = 128;
 float bf16(float x) {
-    return VxmDataFormat::bf16_bits_to_float(VxmDataFormat::float_to_bf16_bits(x));
+    return Bf16::from_float(x).to_float();
 }
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
-void put(VxmSuperlane::StreamMatrix& streams, std::size_t lane,
-         std::size_t stage, bool rhs, float value) {
-    const auto address = VxmLane::fixed_input_group_for_stage(stage, rhs) * 2;
-    const auto bits = VxmDataFormat::float_to_bf16_bits(value);
-    streams[lane][address] = static_cast<std::uint8_t>(bits);
-    streams[lane][address+1] = static_cast<std::uint8_t>(bits >> 8);
+void put(rtl::VxmTile::Input& in, unsigned lane, unsigned stream, float value) {
+    const auto bits = Bf16::from_float(value).bits();
+    in.stream[stream][lane] = std::uint8_t(bits);
+    in.stream[stream+1][lane] = std::uint8_t(bits >> 8);
 }
 double error(const std::vector<float>& a, const std::vector<float>& b) {
     double diff=0, norm=0;
@@ -42,7 +41,7 @@ double error(const std::vector<float>& a, const std::vector<float>& b) {
 // to CModel. Trace timestamps exclude memory access and coefficient packing.
 int main(int argc, char** argv) try {
     using namespace ftlpu;
-    static_assert(hw::kTileRows * VxmSuperlane::kLaneCount == 32,
+    static_assert(hw::kTileRows * rtl::VxmTile::kLanes == 32,
         "this mapping uses 32 lanes across all tiles");
     const auto out = std::filesystem::path(argc > 1 ? argv[1] : "gdn_vector32_solve");
     std::filesystem::create_directories(out);
@@ -79,61 +78,65 @@ int main(int argc, char** argv) try {
                 for (std::size_t lane=0; lane<32; ++lane)
                     coefficients[(i*(i-1)/2+j)*32+lane] = -lower[i*rows+j];
         for (const auto& task : plan) {
-            std::array<VxmSuperlane,hw::kTileRows> units;
-            for (const auto& packet : task.packets()) {
-                for (auto& unit : units)
-                    unit.enqueue_compact_instruction(packet.queue, packet.instruction);
-                ++packets;
-            }
-            for (auto& unit : units) unit.tick();
-            ++cycle; // compact decode start
-            std::size_t outputs=0;
-            auto tick = [&] {
-                for (auto& unit : units) unit.tick();
-                for (auto stage : {0u,1u,8u,9u})
-                    if (units[0].lane(0).last_trace()[stage].state == VxmLaneAluTraceState::Executed)
-                        trace << cycle << ',' << cycle+1 << ",VXM.C" << stage
-                              << "," << (stage%8 == 0 ? "multiply" : "add_acc")
-                              << " case=" << test << " row=" << task.row
-                              << " block=" << task.block << '\n';
-                for (std::size_t tile=0; tile<units.size(); ++tile)
-                  for (const auto& value : units[tile].outputs()) {
-                    const auto half = value.stream == 0 ? 0u : 1u;
-                    require(value.stream == 0 || value.stream == 8, "unexpected VXM output group");
-                    require(value.byte_count == 2, "solve output must be BF16");
-                    for (std::size_t lane=0; lane<VxmSuperlane::kLaneCount; ++lane) {
-                        const auto bits = std::uint16_t(value.byte_values[lane][0]) |
-                            (std::uint16_t(value.byte_values[lane][1]) << 8);
-                        if (task.block+half < task.value_blocks)
-                        actual[(task.output_word()+half)*32+tile*VxmSuperlane::kLaneCount+lane] =
-                            VxmDataFormat::bf16_bits_to_float(bits);
+            using Tile = rtl::VxmTile;
+            std::array<Tile, hw::kTileRows> units;
+            Tile::Configuration config;
+            config.global.lhs = config.global.rhs = rtl::Format::Bf16;
+            config.global.compute = rtl::Format::Fp32;
+            config.active[0] = config.active[1] = true;
+            config.words[0] = unsigned(rtl::VxmOperation::Multiply);
+            config.words[1] = unsigned(rtl::VxmOperation::Add) | (3u << 3);
+            Tile::Input setup;
+            setup.configure = config;
+            for (auto& unit : units) unit.tick(setup);
+            ++cycle;
+            ++packets;
+            std::array<std::array<std::uint32_t,64>,hw::kTileRows> result{};
+            unsigned beats = 0;
+            for (unsigned j = 0; j <= task.row; ++j) {
+                bool done = false;
+                for (unsigned tick = 0; tick < 128; ++tick) {
+                    for (unsigned tile=0; tile<units.size(); ++tile) {
+                        Tile::Input in;
+                        in.execute = tick == 0;
+                        in.phase = {j == 0, j == task.row, true, true};
+                        if (tick == 1) for (unsigned half=0; half<2; ++half) {
+                            for (unsigned lane=0; lane<Tile::kLanes; ++lane) {
+                                const auto c = tile * Tile::kLanes + lane;
+                                put(in, lane, half*16, j < task.row
+                                    ? actual[(task.solved_word(j)+half)*32+c]
+                                    : rhs[(task.output_word()+half)*32+c]);
+                                put(in, lane, half*16+2, j < task.row
+                                    ? coefficients[task.coefficient_word(j)*32+c] : 1.f);
+                            }
+                        }
+                        const auto& o = units[tile].tick(in);
+                        require(!o.fault, "native tile fault");
+                        if (o.arithmetic_stages && !tile)
+                            trace << cycle << ',' << cycle+1 << ",VXM," << o.arithmetic_stages << '\n';
+                        if (o.valid[0]) {
+                            require(j == task.row && beats < 2 && o.valid[8], "unexpected solve output");
+                            for (unsigned half=0; half<2; ++half)
+                                for (unsigned lane=0; lane<Tile::kLanes; ++lane) {
+                                    const unsigned base = 8 * half;
+                                    const unsigned bits = o.bytes[base][lane] | (o.bytes[base+1][lane] << 8);
+                                    result[tile][half*32+lane] |= bits << (16*beats);
+                                }
+                            if (tile+1 == units.size()) ++beats;
+                        }
                     }
-                    ++outputs;
+                    ++cycle;
+                    if (units.front().idle()) { done = true; break; }
                 }
-                ++cycle;
-            };
-            for (std::size_t j=0; j<task.terms(); ++j) {
-              for (std::size_t tile=0; tile<units.size(); ++tile) {
-                VxmSuperlane::StreamMatrix streams{};
-                for (std::size_t half=0; half<2; ++half)
-                    for (std::size_t lane=0; lane<VxmSuperlane::kLaneCount; ++lane) {
-                        const auto c=tile*VxmSuperlane::kLaneCount+lane;
-                        const auto blockOffset=task.block+half<task.value_blocks ? half : 0;
-                        put(streams,lane,half*8,false, j<task.row
-                            ? actual[(task.solved_word(j)+blockOffset)*32+c]
-                            : rhs[(task.output_word()+blockOffset)*32+c]);
-                        put(streams,lane,half*8,true, j<task.row
-                            ? coefficients[task.coefficient_word(j)*32+c] : 1.0f);
-                    }
-                units[tile].set_stream_inputs(streams);
-              }
-                tick();
-                words_read += j<task.row ? 4 : 2;
+                require(done, "VXM solve did not drain");
+                words_read += j < task.row ? 4 : 2;
             }
-            std::size_t drain=0;
-            while (!units[0].idle() && drain++<128) tick();
-            for (auto& unit : units) require(unit.idle(), "VXM solve did not drain");
-            require(outputs == 2*units.size(), "partial accumulation leaked or final output missing");
+            require(beats == 2, "expected one mirrored FP32 result");
+            for (unsigned tile=0; tile<units.size(); ++tile)
+                for (unsigned half=0; half<2; ++half)
+                    for (unsigned lane=0; lane<Tile::kLanes; ++lane)
+                        actual[(task.output_word()+half)*32+tile*Tile::kLanes+lane] =
+                            bf16(std::bit_cast<float>(result[tile][half*32+lane]));
             words_written += 2;
         }
         require(actual == expected, "native VXM differs from BF16 storage / FP32 accumulate reference");
@@ -144,12 +147,12 @@ int main(int argc, char** argv) try {
     }
     std::ofstream summary(out / "summary.json");
     summary << "{\n  \"status\": \"passed\",\n"
-        << "  \"backend\": \"native VXM compact decode and FU; host-fed streams, no MEM/ICU\",\n"
+        << "  \"backend\": \"native VXM tile; host-fed streams, no MEM/ICU\",\n"
         << "  \"chunk_size\": 32, \"value_dim\": 128, \"cases\": 3,\n"
         << "  \"operand_storage\": \"BF16\", \"accumulator\": \"FP32\",\n"
         << "  \"coefficient_expansion_bytes_per_case\": 31744,\n"
         << "  \"fu_only_cycles_all_cases\": " << cycle << ",\n"
-        << "  \"compact_packets_all_cases\": " << packets << ",\n"
+        << "  \"tile_configurations_all_cases\": " << packets << ",\n"
         << "  \"modeled_word_reads_all_cases\": " << words_read << ",\n"
         << "  \"modeled_word_writes_all_cases\": " << words_written << ",\n"
         << "  \"worst_nrmse_vs_unrounded_solve\": " << worst << "\n}\n";

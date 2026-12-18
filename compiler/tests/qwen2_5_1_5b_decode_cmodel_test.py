@@ -101,7 +101,7 @@ def main() -> None:
         raise ValueError("decode token does not fit in the KV-cache capacity")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    stablehlo = args.output_dir / "decoder.stablehlo.mlir"
+    kernel_source = args.output_dir / "decoder.kernel.mlir"
     stream = args.output_dir / "decoder.stream.mlir"
     schedule = args.output_dir / "decoder.schedule.mlir"
     command = args.output_dir / "decoder.command.mlir"
@@ -121,7 +121,7 @@ def main() -> None:
     source = source.replace("x32x", "x1x")
     source = source.replace("tensor<12x1x32", "tensor<12x1x1")
     source = source.replace("array<i64: 32,", "array<i64: 1,")
-    stablehlo.write_text(source, encoding="utf-8")
+    kernel_source.write_text(source, encoding="utf-8")
 
     common = [
         "--sxm-architecture", args.sxm_architecture,
@@ -135,9 +135,9 @@ def main() -> None:
         "--decode-current-len", str(args.current_len),
     ]
     run([
-        str(args.opt), "--input", str(stablehlo), "--output", str(stream),
-        "--pipeline", "ftlpu-stablehlo-to-stream", *common,
-    ], "stablehlo-to-decode-stream")
+        str(args.opt), "--input", str(kernel_source), "--output", str(stream),
+        "--pipeline", "ftlpu-kernel-to-stream", *common,
+    ], "kernel-to-decode-stream")
     run([
         str(args.opt), "--input", str(stream), "--output", str(schedule),
         "--pipeline", "ftlpu-stream-to-schedule", *common,

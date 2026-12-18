@@ -2,6 +2,7 @@
 """Checks M-tile weight reuse for a 128-token W8A16 FFN."""
 
 import argparse
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,8 +12,8 @@ def lower(tool: Path, source: Path, output: Path,
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [str(tool), "--input", str(source), "--output", str(output),
-         "--pipeline", "ftlpu-stablehlo-to-schedule",
-         "--mxm-execution", "legacy",
+         "--pipeline", "ftlpu-kernel-to-schedule",
+         "--mxm-execution", "ws",
          "--target-config", str(target_config)],
         check=True,
     )
@@ -32,7 +33,6 @@ def main() -> None:
     if "tensor<128x64xbf16>" not in schedule:
         raise AssertionError("M=128 FFN did not reach Schedule IR")
 
-    aggregate_load_count = schedule.count("ftlpu.schedule.mxm_load")
     explicit_iw_pulses = sum(
         1 for line in schedule.splitlines()
         if "ftlpu.schedule.mxm_issue" in line and 'opcode = "iw"' in line
@@ -52,18 +52,16 @@ def main() -> None:
         raise AssertionError(
             "Every FFN weight tile must use a continuous four-cycle, "
             f"8-stream MXM-local-dequant load: {malformed_loads[:2]}")
-    load_count = aggregate_load_count
-    # Projection: 4 N-blocks * 2 K-tiles * 2 hemispheres *
-    # (gate + up) = 32. Down adds 2 units * 4 K-tiles = 8. The four M=32
-    # tiles reuse each loaded weight, so the total is 40 rather than 160.
-    if load_count != 40:
-        raise AssertionError(
-            f"Expected 40 MXM loads with four-way M-tile reuse, got {load_count}")
-
-    compute_count = schedule.count("ftlpu.schedule.mxm_compute")
-    if compute_count < 64:
-        raise AssertionError(
-            f"Expected four M=32 projection computes per loaded weight tile, got {compute_count}")
+    # Gate and Up use four N groups on each of two units. Down uses
+    # two groups on each of four load trains. One train covers all M rows.
+    loads = [line for line in schedule.splitlines() if "ftlpu.schedule.mxm_load " in line]
+    groups = sorted(int(re.search(r"group_count = (\d+)", line)[1]) for line in loads)
+    if groups != [2] * 4 + [4] * 4:
+        raise AssertionError(f"unexpected weight load groups for M=128: {groups}")
+    computes = [line for line in schedule.splitlines()
+                if "ftlpu.schedule.mxm_issue " in line and 'opcode = "compute"' in line]
+    if len(computes) != 40 or any("repeat_count = 32 : i64" not in line for line in computes):
+        raise AssertionError("expected 40 compute trains of 32 rows")
 
 
 if __name__ == "__main__":

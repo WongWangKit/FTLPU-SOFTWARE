@@ -20,7 +20,7 @@ def main():
     result=g.project('projection',norm,weight,scale)
     logical=g.write(out/'graph',[result]);kernel=out/'kernel.mlir';binary=out/'program.ftlpu'
     commands=([str(a.graph_compile.resolve()),'--input',str(logical),'--output',str(kernel),'--emit-kernel'],
-        [str(a.compile.resolve()),'--input',str(kernel),'--input-stage','kernel','--output',str(binary),'--mxm-execution','vector','--icu-compression','raw-macro'])
+        [str(a.compile.resolve()),'--input',str(kernel),'--input-stage','kernel','--output',str(binary),'--mxm-execution','ws','--icu-compression','raw-macro'])
     for i,cmd in enumerate(commands):
         with (out/f'compile{i}.log').open('w') as log:
             subprocess.run(cmd+['--target-config',str(a.target_config.resolve())],stdout=log,stderr=subprocess.STDOUT,check=True)

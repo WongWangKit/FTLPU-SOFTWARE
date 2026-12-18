@@ -26,25 +26,15 @@ SHARD = 4096
 VOCAB = 49152
 
 
-def stablehlo(scale: float) -> str:
+def kernel_source(scale: float) -> str:
     return f"""module {{
   func.func @smollm2_135m_lm_head_shard(
       %hidden: tensor<{ROWS}x{HIDDEN}xbf16>,
       %weight: tensor<{HIDDEN}x{SHARD}xi8>)
       -> tensor<{ROWS}x{SHARD}xbf16> {{
-    %weight_bf16 = stablehlo.convert %weight :
-        (tensor<{HIDDEN}x{SHARD}xi8>)
-        -> tensor<{HIDDEN}x{SHARD}xbf16>
-    %scale = stablehlo.constant dense<{scale:.9e}> : tensor<bf16>
-    %scale_matrix = stablehlo.broadcast_in_dim %scale, dims = [] :
-        (tensor<bf16>) -> tensor<{HIDDEN}x{SHARD}xbf16>
-    %scaled_weight = stablehlo.multiply %weight_bf16, %scale_matrix :
-        tensor<{HIDDEN}x{SHARD}xbf16>
-    %logits = stablehlo.dot_general %hidden, %scaled_weight,
-        contracting_dims = [1] x [0], precision = [] :
-        (tensor<{ROWS}x{HIDDEN}xbf16>,
-         tensor<{HIDDEN}x{SHARD}xbf16>)
-        -> tensor<{ROWS}x{SHARD}xbf16>
+    %logits = "ftlpu.kernel.matmul"(%hidden, %weight) {{m = {ROWS} : i64, k = {HIDDEN} : i64,
+        n = {SHARD} : i64, rhs_scale = {scale:.9e} : f32, unit = "MXM"}} :
+        (tensor<{ROWS}x{HIDDEN}xbf16>, tensor<{HIDDEN}x{SHARD}xi8>) -> tensor<{ROWS}x{SHARD}xbf16>
     return %logits : tensor<{ROWS}x{SHARD}xbf16>
   }}
 }}
@@ -75,7 +65,7 @@ def main() -> None:
     data_dir = args.output_dir / "data"
     ir_dir = args.output_dir / "ir"
     data_dir.mkdir(parents=True, exist_ok=True)
-    for layer in ("stablehlo", "kernel", "tensor", "stream", "schedule", "command"):
+    for layer in ("kernel", "kernel", "tensor", "stream", "schedule", "command"):
         (ir_dir / layer).mkdir(parents=True, exist_ok=True)
 
     store = SafeTensorStore(args.model_dir)
@@ -128,14 +118,14 @@ def main() -> None:
         json.dumps(metadata, indent=2), encoding="utf-8"
     )
 
-    stablehlo_path = ir_dir / "stablehlo" / "lm_head.stablehlo.mlir"
-    stablehlo_path.write_text(stablehlo(hardware_scale), encoding="utf-8")
+    kernel_source_path = ir_dir / "kernel" / "lm_head.kernel.mlir"
+    kernel_source_path.write_text(kernel_source(hardware_scale), encoding="utf-8")
     pipelines = {
-        "kernel": "ftlpu-stablehlo-to-kernel",
-        "tensor": "ftlpu-stablehlo-to-tensor",
-        "stream": "ftlpu-stablehlo-to-stream",
-        "schedule": "ftlpu-stablehlo-to-schedule",
-        "command": "ftlpu-stablehlo-to-commands",
+        "kernel": "ftlpu-verify-kernel",
+        "tensor": "ftlpu-kernel-to-tensor",
+        "stream": "ftlpu-kernel-to-stream",
+        "schedule": "ftlpu-kernel-to-schedule",
+        "command": "ftlpu-kernel-to-commands",
     }
     outputs: dict[str, Path] = {}
     for layer, pipeline in pipelines.items():
@@ -144,7 +134,7 @@ def main() -> None:
             [
                 str(args.opt),
                 "--input",
-                str(stablehlo_path),
+                str(kernel_source_path),
                 "--output",
                 str(output),
                 "--pipeline",

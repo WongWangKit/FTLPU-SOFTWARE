@@ -1,3 +1,4 @@
+#include "ftlpu/core/bf16.hpp"
 #include "direct_macro_fixture.hpp"
 #include "ftlpu/compiler/Target/gdn_native_schedule.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
@@ -9,7 +10,7 @@
 
 using namespace ftlpu;
 void store(TspSliceSystem& s,std::size_t pair,std::size_t index,float v){
-    const auto bits=VxmDataFormat::float_to_bf16_bits(v);
+    const auto bits=Bf16::from_float(v).bits();
     for(std::size_t h=0;h<2;++h)for(std::size_t b=0;b<2;++b)
         s.initialize_mem_sram_lane_byte(static_cast<Hemisphere>(h),pair+b,
             index%32/hw::kLanesPerTile,index/32,index%hw::kLanesPerTile,std::uint8_t(bits>>(8*b)));
@@ -25,7 +26,7 @@ void dump(TspSliceSystem& s,const std::filesystem::path& p,std::size_t pair,std:
         std::uint16_t bits=0;
         for(std::size_t b=0;b<2;++b)bits|=std::uint16_t(s.read_mem_sram_lane_byte(Hemisphere::East,pair+b,
             i%32/hw::kLanesPerTile,i/32,i%hw::kLanesPerTile))<<(8*b);
-        const auto v=VxmDataFormat::bf16_bits_to_float(bits);f.write(reinterpret_cast<const char*>(&v),4);
+        const auto v=Bf16::from_bits(bits).to_float();f.write(reinterpret_cast<const char*>(&v),4);
         std::uint16_t other=0;
         for(std::size_t b=0;b<2;++b)other|=std::uint16_t(s.read_mem_sram_lane_byte(Hemisphere::West,pair+b,
             i%32/hw::kLanesPerTile,i/32,i%hw::kLanesPerTile))<<(8*b);
@@ -77,15 +78,11 @@ int main(int argc,char** argv) try {
         if(!system->vxm_unit().idle())throw std::runtime_error("VXM not drained at epoch boundary");
         system->icu().reset();
         test::DirectMacroFixture fixture;
-        std::array<std::size_t,8> vc{};std::size_t sc[2][2]{};
         for(const auto& i:epoch.program.mem){
             const auto q=InstructionControlUnit::mem_queue(static_cast<Hemisphere>(i.side),i.slice);
             fixture.mem(q,i.cycle,i.instruction);
         }
-        for(const auto& i:epoch.program.vxm){
-            if(i.cycle>vc[i.queue])system->icu().enqueue_vxm_nop(i.queue,i.cycle-vc[i.queue]);
-            system->icu().enqueue_vxm(i.queue,i.instruction);vc[i.queue]=i.cycle+1;
-        }
+        fixture.vxm(epoch.program.vxm);
         for(const auto& i:epoch.program.sxm){
             fixture.sxm(i.side,i.cycle,i.count,i.interval,i.instruction);
         }
@@ -101,7 +98,7 @@ int main(int argc,char** argv) try {
                 trace<<global+cycle<<','<<global+cycle+1<<",MEM."<<(h?"W":"E")<<".S"<<tr.mem_slice<<".T0,"
                     <<(tr.kind==MemArrayModel::MemTransfer::Kind::StoreStreamToSram?"write":"read")<<" address="<<tr.address<<" epoch="<<number<<'\n';
             }
-            for(auto stage:{0u,1u,8u,9u})if(system->vxm_unit().superlane(0).lane(0).last_trace()[stage].state==VxmLaneAluTraceState::Executed)
+            for(auto stage:{0u,1u,8u,9u}) if(system->vxm_unit().arithmetic_stages(0) & (1u<<stage))
                 trace<<global+cycle<<','<<global+cycle+1<<",VXM.C"<<stage<<",execute epoch="<<number<<'\n';
             for(std::size_t h=0;h<2;++h)for(std::size_t p=0;p<2;++p){
                 const auto hemi=static_cast<Hemisphere>(h);

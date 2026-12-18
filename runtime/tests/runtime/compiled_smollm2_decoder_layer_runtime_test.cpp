@@ -7,7 +7,7 @@
 
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
-#include "ftlpu/vxm/special_alu.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -91,44 +91,24 @@ float bf16(float value)
     return ftlpu::Bf16::from_float(value).to_float();
 }
 
-template <typename Fn>
-std::vector<ftlpu::VxmLutEntry> makeVxmLut(
-    float inputMin, float segmentWidth, std::size_t count, Fn fn)
-{
-    std::vector<ftlpu::VxmLutEntry> entries;
-    entries.reserve(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        const float x0 = inputMin
-            + static_cast<float>(index) * segmentWidth;
-        const float y0 = fn(x0);
-        entries.push_back(ftlpu::VxmLutEntry::from_float(
-            (fn(x0 + segmentWidth) - y0) / segmentWidth, y0));
-    }
-    return entries;
-}
+enum class Special { Exp, Reciprocal, Rsqrt };
 
-ftlpu::VxmSpecialAlu makeReferenceVxmSpecialAlu()
-{
-    constexpr std::size_t entries = 256;
-    constexpr float ln2 = 0.6931471805599453f;
-    ftlpu::VxmSpecialAlu alu;
-    const float expWidth = ln2 / static_cast<float>(entries);
-    alu.configure_lut(ftlpu::VxmSpecialAluOpcode::Exp,
-        {-ln2 / 2.0f, expWidth},
-        makeVxmLut(-ln2 / 2.0f, expWidth, entries,
-            [](float x) { return std::exp(x); }));
-    const float reciprocalWidth = 1.0f / static_cast<float>(entries);
-    alu.configure_lut(ftlpu::VxmSpecialAluOpcode::Reciprocal,
-        {1.0f, reciprocalWidth},
-        makeVxmLut(1.0f, reciprocalWidth, entries,
-            [](float x) { return 1.0f / x; }));
-    const float rsqrtWidth = 3.0f / static_cast<float>(entries);
-    alu.configure_lut(ftlpu::VxmSpecialAluOpcode::Rsqrt,
-        {1.0f, rsqrtWidth},
-        makeVxmLut(1.0f, rsqrtWidth, entries,
-            [](float x) { return 1.0f / std::sqrt(x); }));
-    return alu;
-}
+struct ReferenceSpecial {
+    const ftlpu::rtl::LaneLuts& banks;
+
+    float execute(Special op, float value) const
+    {
+        using namespace ftlpu::rtl;
+        const auto raw = std::bit_cast<std::uint32_t>(value);
+        bool fault = false;
+        const auto result = op == Special::Exp
+            ? VxmArithmetic::exp(Format::Fp32, raw, banks[0], fault)
+            : VxmArithmetic::reciprocal_or_rsqrt(op == Special::Rsqrt, Format::Fp32, raw,
+                                                banks[op == Special::Rsqrt ? 2 : 1], fault);
+        if (fault) throw std::runtime_error("unconfigured native VXM reference LUT");
+        return std::bit_cast<float>(result);
+    }
+};
 
 std::size_t bf16UlpDistance(float lhs, float rhs)
 {
@@ -1234,7 +1214,7 @@ try {
                     : replicaFailure);
             }
         };
-        const auto specialReference = makeReferenceVxmSpecialAlu();
+        const auto specialReference = ReferenceSpecial{system->vxm_unit().native_tile(0).lane_luts(0)};
         const auto rmsNormSr = [&](const std::vector<float>& values, std::size_t stage) {
             std::vector<float> normalized(values.size());
             for (std::size_t row = 0; row < kSeqLen; ++row) {
@@ -1243,7 +1223,7 @@ try {
                     sum += values[row * kHidden + c] * values[row * kHidden + c];
                 // The SR reduction spills a BF16 sum; mean and Rsqrt stay
                 // FP32, as does x*gamma before multiplying the local factor.
-                const float factor = specialReference.execute(ftlpu::VxmSpecialAluOpcode::Rsqrt,
+                const float factor = specialReference.execute(Special::Rsqrt,
                     bf16(sum) * (1.0f / static_cast<float>(kHidden)) + kEpsilon);
                 for (std::size_t c = 0; c < kHidden; ++c)
                     normalized[row * kHidden + c] = bf16(
@@ -1284,10 +1264,10 @@ try {
         checkStage("attention.value_cache", valueCache, timeline(program, "qk").start_cycle);
         checkStage("attention.key_cache", keyCache, timeline(program, "qk").start_cycle);
         const auto referenceExp = [&](float value) {
-            return specialReference.execute(ftlpu::VxmSpecialAluOpcode::Exp, value);
+            return specialReference.execute(Special::Exp, value);
         };
         const auto referenceReciprocal = [&](float value) {
-            return specialReference.execute(ftlpu::VxmSpecialAluOpcode::Reciprocal, value);
+            return specialReference.execute(Special::Reciprocal, value);
         };
         // Model the declared BF16 SRAM boundaries and configured LUT math.
         // No observed intermediate result is fed into this reference.
@@ -2058,14 +2038,8 @@ try {
                 std::uint64_t {1} << (column % 64);
         }
     }
-    std::array<std::size_t, ftlpu::VxmSlice::kAluQueues> vxmRemaining {};
-    for (std::size_t column = 0; column < vxmRemaining.size(); ++column) {
-        for (std::size_t tile = 0; tile < ftlpu::VxmSlice::kTileCount;
-             ++tile) {
-            vxmRemaining[column] +=
-                system->vxm_unit().superlane(tile).config_entry_count(column);
-        }
-    }
+    const std::array<std::size_t, 1> vxmRemaining{
+        system->icu().native_vxm_iq().done() ? 0u : 1u};
     const auto copiedBlockSlices = valueBinding->slices.begin();
     const float copiedToken4 = physicalBf16(
         ftlpu::Hemisphere::East,
@@ -2913,16 +2887,16 @@ try {
             rms2Output[row * kHidden + upK(h)] * upSign(h);
         return bf16(gate * (1.0f / (1.0f + std::exp(-gate))) * up);
     };
-    const auto referenceSpecialAlu = makeReferenceVxmSpecialAlu();
+    const auto referenceSpecialAlu = ReferenceSpecial{system->vxm_unit().native_tile(0).lane_luts(0)};
     const auto hardwareHiddenValue = [&](std::size_t row, std::size_t h) {
         const float gate =
             rms2Output[row * kHidden + gateK(h)] * gateSign(h);
         const float up =
             rms2Output[row * kHidden + upK(h)] * upSign(h);
         const float exponential = referenceSpecialAlu.execute(
-            ftlpu::VxmSpecialAluOpcode::Exp, -gate);
+            Special::Exp, -gate);
         const float reciprocal = referenceSpecialAlu.execute(
-            ftlpu::VxmSpecialAluOpcode::Reciprocal,
+            Special::Reciprocal,
             exponential + 1.0f);
         return bf16(reciprocal * gate * up);
     };

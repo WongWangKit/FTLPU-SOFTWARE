@@ -1,4 +1,4 @@
-"""JSON CLI failures and a real offline checkpoint-to-StableHLO export."""
+"""JSON CLI failures and a real offline checkpoint-to-torch.export export."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-CLI = REPO / "tools" / "export_hf_stablehlo.py"
+CLI = REPO / "tools" / "export_hf_program.py"
 sys.path.insert(0, str(REPO / "compiler" / "tools"))
 from ftlpu_frontend.config import effective_config
 
@@ -39,14 +39,13 @@ def run_cli(*arguments):
                           cwd=REPO, capture_output=True, text=True, timeout=180)
 
 
-@pytest.mark.parametrize("script", ["export_hf_stablehlo.py", "export_smollm2_stablehlo.py"])
+@pytest.mark.parametrize("script", ["export_hf_program.py", "export_smollm2_program.py"])
 def test_help_does_not_import_optional_export_dependencies(script):
-    # Even on an XLA host, prove help does not import torch/Transformers.
+    # Even on an PyTorch host, prove help does not import torch/Transformers.
     code = """
 import runpy, sys
 sys.modules['torch'] = None
 sys.modules['transformers'] = None
-sys.modules['torch_xla'] = None
 sys.argv = [sys.argv[1], '--help']
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
@@ -78,10 +77,9 @@ def test_cli_accepts_utf8_bom_and_records_configuration_failure(tmp_path):
     assert not (bundle / "manifest.json").exists()
 
 
-def test_xla_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
+def test_archive_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    pytest.importorskip("torch_xla")
     checkpoint = tmp_path / "local checkpoint"
     torch.manual_seed(7)
     model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
@@ -96,13 +94,13 @@ def test_xla_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
             {"name": "attention_mask", "shape": [1, 4], "dtype": "int64", "fill": 1},
         ],
     }), encoding="utf-8-sig")
-    bundle = tmp_path / "stablehlo bundle"
-    # The caller supplies a CPU-capable XLA environment; remain offline.
+    bundle = tmp_path / "archive bundle"
+    # The caller supplies a CPU-capable PyTorch environment; remain offline.
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     result = run_cli("--config", config, "--output", bundle, "--verify-numerics")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "stablehlo." in (bundle / "functions" / "forward.mlir").read_text()
+    assert (bundle / "functions" / "forward.pt2").is_file()
     report = json.loads((bundle / "report.json").read_text())
     assert report["status"] == "passed" and report["numerical_verification"]["status"] == "passed"
     assert (bundle / "bundle_checksums.json").is_file()
@@ -110,3 +108,19 @@ def test_xla_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
 
     result = run_cli("--config", config, "--output", bundle)
     assert result.returncode != 0 and "overwrite non-empty" in result.stderr
+
+
+def test_linear_kernel_and_reference_round_trip(tmp_path):
+    torch = pytest.importorskip("torch")
+    from ftlpu_frontend.bundle import capture_signature, ir_signature
+    from ftlpu_frontend.torch_export import save_program, load_saved_program
+
+    model = torch.nn.Sequential(torch.nn.Linear(32, 64), torch.nn.SiLU()).eval()
+    x = torch.randn(2, 32)
+    exported = torch.export.export(model, (x,), strict=False)
+    save_program(exported, tmp_path, capture_signature(exported, model))
+    source = (tmp_path / "functions" / "forward.mlir").read_text(encoding="utf-8")
+    assert ir_signature(source)["name"] == "forward"
+    for op in ("transpose", "matmul", "bias_add", "swish"):
+        assert f"ftlpu.kernel.{op}" in source
+    torch.testing.assert_close(load_saved_program(tmp_path)(x), model(x))

@@ -321,8 +321,8 @@ void simulate_queue(const rt::QueueProgram& queue, Aggregate& aggregate)
         packed = rt::pack_mem_macro_imem(
             rt::encode_mem_macro_bitstream(queue));
     } else if (queue.kind == rt::QueueKind::SxmTranspose && ftlpu::hw::config::kSxmUseFifo) {
-        packed = rt::pack_mxm_macro_imem(
-            rt::encode_mxm_macro_bitstream(queue));
+        packed = rt::pack_sxm_macro_imem(
+            rt::encode_sxm_macro_bitstream(queue));
     } else {
         return;
     }

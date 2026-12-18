@@ -33,34 +33,6 @@ rt::QueueCommand macro(ftlpu::MemInstruction instruction,
     return rt::encode_macro_schedule_command(std::move(command), schedule);
 }
 
-rt::QueueCommand macro(ftlpu::MxmControlInstruction instruction,
-                       const ftlpu::IcuMacroSchedule& schedule)
-{
-    const auto encoded = ftlpu::isa::encode_mxm_instruction(instruction);
-    rt::QueueCommand command{
-        static_cast<ftlpu::isa::EncodedIcuCommand>(
-            ftlpu::isa::IcuCommandOpcode::Instruction),
-        rt::InstructionKind::Mxm,
-        static_cast<std::uint16_t>((encoded >> 32) == 0 ? 1 : 2),
-        {static_cast<std::uint32_t>(encoded),
-         static_cast<std::uint32_t>(encoded >> 32), 0, 0},
-    };
-    return rt::encode_macro_schedule_command(std::move(command), schedule);
-}
-
-rt::QueueCommand macro(ftlpu::MxmDequantInstruction instruction,
-                       const ftlpu::IcuMacroSchedule& schedule)
-{
-    rt::QueueCommand command{
-        static_cast<ftlpu::isa::EncodedIcuCommand>(
-            ftlpu::isa::IcuCommandOpcode::Instruction),
-        rt::InstructionKind::MxmDequant,
-        1,
-        {ftlpu::isa::encode_mxm_dequant_instruction(instruction), 0, 0, 0},
-    };
-    return rt::encode_macro_schedule_command(std::move(command), schedule);
-}
-
 void expect(bool value, const char* message)
 {
     if (!value)
@@ -146,19 +118,6 @@ void compare(const rt::QueueCommand& expected, const rt::QueueCommand& actual)
     expect(expectedInstruction.preserve_stream ==
                actualInstruction.preserve_stream,
            "MEM preserve-stream changed");
-}
-
-void compare_mxm(const rt::QueueCommand& expected,
-                  const rt::QueueCommand& actual)
-{
-    compare_schedule(expected, actual);
-    expect(expected.instruction_kind == actual.instruction_kind,
-           "MXM instruction kind changed");
-    expect(expected.word_count == actual.word_count,
-           "MXM instruction width changed");
-    expect(expected.words[0] == actual.words[0] &&
-               expected.words[1] == actual.words[1],
-           "MXM native instruction changed");
 }
 
 std::string serialize(const rt::BinaryProgram& program)
@@ -353,181 +312,12 @@ try {
         [&]() { (void)rt::decode_mem_macro_imem(invalidPackedMem, queue.index); },
         "invalid MEM physical queue was decoded");
 
-    std::vector<rt::QueueProgram> mxmQueues;
-    mxmQueues.push_back(
-        {rt::QueueKind::MxmLoad,
-         0,
-         {
-             macro(ftlpu::MxmControlInstruction::IW(0, 0),
-                   {10, 4, 2, 1, 2, 11, 0,
-                    ftlpu::IcuInductionTarget::MxmWeightColumn}),
-             macro(ftlpu::MxmControlInstruction::IW(0, 0),
-                   {42, 4, 2, 1, 2, 11, 0,
-                    ftlpu::IcuInductionTarget::MxmWeightColumn}),
-             macro(ftlpu::MxmControlInstruction::IWColumn(0, 0, 3,
-                       ftlpu::MxmWeightInputMode::Fp8DequantBf16, 4),
-                   {80, 1, 1, 0, 1, 1, 0,
-                    ftlpu::IcuInductionTarget::MxmWeightColumn}),
-         }});
-    mxmQueues.push_back(
-        {rt::QueueKind::MxmCompute,
-         0,
-         {
-             macro(ftlpu::MxmControlInstruction::Compute(0, 0, 0, 16),
-                   {20, 8, 3, 1, 4, 29, 16,
-                    ftlpu::IcuInductionTarget::MxmAccumulatorAddress}),
-             macro(ftlpu::MxmControlInstruction::Compute(0, 0, 0, 32),
-                   {200, 8, 3, 1, 4, 29, 16,
-                    ftlpu::IcuInductionTarget::MxmAccumulatorAddress}),
-             macro(ftlpu::MxmControlInstruction::AccumulatorRead(24, 4),
-                   {5000000, 4097, 3, 0, 1, 1, 0,
-                    ftlpu::IcuInductionTarget::MxmAccumulatorAddress}),
-         }});
-    mxmQueues.push_back(
-        {rt::QueueKind::MxmDequant,
-         0,
-         {
-             macro(ftlpu::MxmDequantInstruction::ScaleBits(0x3f80),
-                   {5, 16, 2, 0, 1, 1, 0, ftlpu::IcuInductionTarget::None}),
-              macro(ftlpu::MxmDequantInstruction::ScaleBits(0x3f80),
-                    {69, 16, 2, 0, 1, 1, 0, ftlpu::IcuInductionTarget::None}),
-          }});
-    mxmQueues.push_back(
-        {rt::QueueKind::MxmLoad,
-         1,
-         {
-             macro(ftlpu::MxmControlInstruction::IsLoadActivation(
-                       0, 0, ftlpu::MxmDataFormat::BFloat16,
-                       ftlpu::MxmIsMode::Block),
-                   {12, 3, 5, 0, 1, 1, 0,
-                    ftlpu::IcuInductionTarget::None}),
-             macro(ftlpu::MxmControlInstruction::IsLoadActivation(
-                       1, 8, ftlpu::MxmDataFormat::BFloat16,
-                       ftlpu::MxmIsMode::Vector),
-                   {64, 1, 1, 0, 1, 1, 0,
-                    ftlpu::IcuInductionTarget::None}),
-         }});
-    mxmQueues.push_back(
-        {rt::QueueKind::MxmCompute,
-         1,
-         {
-             macro(ftlpu::MxmControlInstruction::IsStreamCompute(
-                       0, 0, ftlpu::MxmDataFormat::BFloat16, 16, 0,
-                       ftlpu::MxmAccumulatorDestination::Sram, false,
-                       ftlpu::MxmIsMode::Block),
-                   {24, 4, 7, 1, 2, 31, 16,
-                    ftlpu::IcuInductionTarget::MxmAccumulatorAddress}),
-             macro(ftlpu::MxmControlInstruction::IsStreamCompute(
-                       1, 4, ftlpu::MxmDataFormat::BFloat16, 48, 1,
-                       ftlpu::MxmAccumulatorDestination::Sram, true,
-                       ftlpu::MxmIsMode::Vector),
-                   {96, 1, 1, 0, 1, 1, 0,
-                    ftlpu::IcuInductionTarget::None}),
-         }});
-    bool sawMxmCompact = false;
-    bool sawMxmExtended = false;
-    bool sawMxmWideDelta = false;
-    for (const auto& mxmQueue : mxmQueues) {
-        const auto encoded = rt::encode_mxm_macro_bitstream(mxmQueue);
-        sawMxmCompact |= encoded.stats.compact_template_runs != 0;
-        sawMxmExtended |= encoded.stats.extended_template_runs != 0;
-        sawMxmWideDelta |= encoded.stats.wide_escaped_transitions != 0;
-        const auto restored =
-            rt::decode_mxm_macro_bitstream(encoded, mxmQueue.index);
-        expect(restored.kind == mxmQueue.kind, "MXM queue kind changed");
-        expect(restored.commands.size() == mxmQueue.commands.size(),
-               "MXM command count changed");
-        for (std::size_t i = 0; i < mxmQueue.commands.size(); ++i)
-            compare_mxm(mxmQueue.commands[i], restored.commands[i]);
-
-        const auto packed = rt::pack_mxm_macro_imem(encoded);
-        const auto control =
-            rt::decode_icu_queue_control(low_u32(packed.bytes));
-        expect(control.valid && control.enable &&
-                   control.mode == rt::IcuQueueMode::Macro,
-               "MXM physical control word is invalid");
-        expect(control.command_count == mxmQueue.commands.size(),
-               "MXM physical control word has the wrong command count");
-        expect(packed.word_bits == rt::kMxmIcuImemWordBits,
-               "MXM physical image has the wrong word width");
-        expect(packed.software_valid_bit_length ==
-                   rt::kMxmIcuImemWordBits + encoded.stats.physical_bits(),
-               "MXM software valid bit length changed");
-        expect(packed_bits(packed.bytes, rt::kMxmIcuImemWordBits, 3) ==
-                   encoded.delta_count,
-               "MXM dictionary count is not the first payload field");
-        const auto restoredPacked =
-            rt::decode_mxm_macro_imem(packed, mxmQueue.kind, mxmQueue.index);
-        expect(restoredPacked.commands.size() == mxmQueue.commands.size(),
-               "MXM physical i-MEM command count changed");
-        for (std::size_t i = 0; i < mxmQueue.commands.size(); ++i)
-            compare_mxm(mxmQueue.commands[i], restoredPacked.commands[i]);
+    // NMX2 and NVX1 use native program storage. Only MEM and FIFO SXM
+    // use this packed decoder (see sxm_macro_bitstream_test).
+    for (auto kind : {rt::QueueKind::MxmLoad, rt::QueueKind::MxmCompute, rt::QueueKind::MxmDequant}) {
+        expect_throw([&] { (void)rt::encode_sxm_macro_bitstream({kind, 0, {}}); },
+                     "retired split MXM queue accepted by the macro encoder");
     }
-    expect(sawMxmCompact, "compact MXM template was not exercised");
-    expect(sawMxmExtended, "extended MXM template was not exercised");
-    expect(sawMxmWideDelta, "wide MXM delta escape was not exercised");
-
-    // Prove that all three MXM queue kinds use the packed container path, not
-    // only the in-memory reference codec or the legacy per-record envelope.
-    rt::BinaryProgram emptyProgram;
-    rt::BinaryProgram packedMxmProgram;
-    packedMxmProgram.queues = mxmQueues;
-    const auto emptyBinary = serialize(emptyProgram);
-    const auto packedMxmBinary = serialize(packedMxmProgram);
-    std::size_t expectedPackedQueueBytes = 0;
-    for (const auto& mxmQueue : mxmQueues) {
-        const auto encoded = rt::encode_mxm_macro_bitstream(mxmQueue);
-        expectedPackedQueueBytes += 9 + 10 + encoded.delta_count * 8 +
-                                    encoded.bytes.size();
-    }
-    expect(packedMxmBinary.size() - emptyBinary.size() ==
-               expectedPackedQueueBytes,
-           "MXM Macro queues were not serialized as packed images");
-    constexpr std::size_t kQueueModeOffset = 4;
-    expect(static_cast<std::uint8_t>(
-               packedMxmBinary[emptyBinary.size() + kQueueModeOffset]) == 3,
-           "MXM Macro queue did not select the packed container mode");
-
-    std::stringstream packedMxmStream(
-        packedMxmBinary, std::ios::in | std::ios::binary);
-    const auto restoredMxmStream = rt::read_binary_program(packedMxmStream);
-    const auto restoredMxmSpan = rt::read_binary_program(bytes(packedMxmBinary));
-    for (const auto* restored : {&restoredMxmStream, &restoredMxmSpan}) {
-        expect(restored->queues.size() == mxmQueues.size(),
-               "packed MXM binary queue count changed");
-        for (std::size_t queueIndex = 0; queueIndex < mxmQueues.size();
-             ++queueIndex) {
-            const auto& expectedQueue = mxmQueues[queueIndex];
-            const auto& actualQueue = restored->queues[queueIndex];
-            expect(actualQueue.kind == expectedQueue.kind,
-                   "packed MXM binary queue kind changed");
-            expect(actualQueue.commands.size() == expectedQueue.commands.size(),
-                   "packed MXM binary command count changed");
-            for (std::size_t commandIndex = 0;
-                 commandIndex < expectedQueue.commands.size(); ++commandIndex)
-                compare_mxm(expectedQueue.commands[commandIndex],
-                            actualQueue.commands[commandIndex]);
-        }
-    }
-    std::stringstream packedMxmMetadataStream(
-        packedMxmBinary, std::ios::in | std::ios::binary);
-    (void)rt::read_binary_program_metadata(packedMxmMetadataStream);
-    (void)rt::read_binary_program_metadata(bytes(packedMxmBinary));
-
-    auto unsupportedCodecBinary = packedMxmBinary;
-    constexpr std::size_t kPackedCodecVersionOffset = 9;
-    unsupportedCodecBinary[emptyBinary.size() + kPackedCodecVersionOffset] = 2;
-    expect_throw(
-        [&]() { (void)rt::read_binary_program(bytes(unsupportedCodecBinary)); },
-        "unsupported MXM Macro codec version was accepted");
-    auto truncatedMxmBinary = packedMxmBinary;
-    truncatedMxmBinary.pop_back();
-    expect_throw(
-        [&]() { (void)rt::read_binary_program(bytes(truncatedMxmBinary)); },
-        "truncated MXM Macro packed image was accepted");
-
-    // Exercise the complete binary -> runtime loader -> finite CModel Macro
-    // context path for both supported Macro v1 functional-unit families.
     rt::BinaryProgram executionProgram;
     executionProgram.max_cycle = 23;
     executionProgram.queues.push_back(rt::QueueProgram{
@@ -539,42 +329,6 @@ try {
             macro(ftlpu::MemInstruction::Read(200, 1),
                   {15, 3, 4, 1, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}),
         }});
-    executionProgram.queues.push_back(rt::QueueProgram{
-        rt::QueueKind::MxmLoad,
-        0,
-        {macro(ftlpu::MxmControlInstruction::IW(0, 1),
-               {4, 2, 3, 1, 1, 1, 0,
-                ftlpu::IcuInductionTarget::MxmWeightColumn})}});
-    executionProgram.queues.push_back(rt::QueueProgram{
-        rt::QueueKind::MxmCompute,
-        0,
-        {macro(ftlpu::MxmControlInstruction::Compute(0, 0, 0, 10),
-               {2, 2, 3, 1, 2, 8, 10,
-                ftlpu::IcuInductionTarget::MxmAccumulatorAddress})}});
-    executionProgram.queues.push_back(rt::QueueProgram{
-        rt::QueueKind::MxmDequant,
-        0,
-        {macro(ftlpu::MxmDequantInstruction::ScaleBits(0x3f80),
-               {1, 1, 1, 0, 1, 1, 0,
-                ftlpu::IcuInductionTarget::None})}});
-    executionProgram.queues.push_back(rt::QueueProgram{
-        rt::QueueKind::MxmLoad,
-        1,
-        {macro(ftlpu::MxmControlInstruction::IsLoadActivation(
-                   1, 4, ftlpu::MxmDataFormat::BFloat16,
-                   ftlpu::MxmIsMode::Block),
-               {3, 1, 1, 0, 1, 1, 0,
-                ftlpu::IcuInductionTarget::None})}});
-    executionProgram.queues.push_back(rt::QueueProgram{
-        rt::QueueKind::MxmCompute,
-        1,
-        {macro(ftlpu::MxmControlInstruction::IsStreamCompute(
-                   1, 2, ftlpu::MxmDataFormat::BFloat16, 40, 2,
-                   ftlpu::MxmAccumulatorDestination::Sram, false,
-                   ftlpu::MxmIsMode::Block),
-               {5, 2, 3, 4, 1, 1, 0,
-                ftlpu::IcuInductionTarget::MxmAccumulatorAddress})}});
-
     auto overlapping = executionProgram;
     overlapping.queues[0].commands[1] = macro(ftlpu::MemInstruction::Read(200,1),
         {3,3,4,1,1,1,0,ftlpu::IcuInductionTarget::MemAddress});
@@ -590,9 +344,7 @@ try {
         expect(restoredQueue.packed_macro_imem.has_value(),
                "binary reader did not retain the packed Macro i-MEM image");
         expect(restoredQueue.packed_macro_imem->word_bits ==
-                   (restoredQueue.kind == rt::QueueKind::Mem
-                        ? rt::kMemIcuImemWordBits
-                        : rt::kMxmIcuImemWordBits),
+               rt::kMemIcuImemWordBits,
                "retained Macro image has the wrong physical word width");
         for (const auto& command : restoredQueue.commands) {
             expect(rt::is_macro_schedule_command(command),
@@ -606,89 +358,23 @@ try {
         rt::load_queue_programs_into_icu(restoredProgram.queues, icu);
     expect(prefillCycles != 0,
            "runtime did not schedule the finite-bandwidth Macro decoder");
-    expect(icu.mem_iq(0).raw_macro_mode()
-               && icu.mxm_load_iq(0).raw_macro_mode()
-               && icu.mxm_compute_iq(0).raw_macro_mode()
-               && icu.mxm_dequant_iq(0).raw_macro_mode()
-               && icu.mxm_load_iq(1).raw_macro_mode()
-               && icu.mxm_compute_iq(1).raw_macro_mode(),
+    expect(icu.mem_iq(0).raw_macro_mode(),
            "runtime bypassed the CModel raw Macro frontend");
     std::vector<std::pair<std::size_t, std::size_t>> memIssues;
-    std::vector<std::pair<std::size_t, std::size_t>> mxmLoadIssues;
-    std::vector<std::pair<std::size_t, std::size_t>> mxmIssues;
-    std::vector<std::pair<std::size_t, std::uint16_t>> dequantIssues;
-    std::vector<std::pair<std::size_t, ftlpu::MxmControlInstruction>>
-        decodeLoadIssues;
-    std::vector<std::pair<std::size_t, ftlpu::MxmControlInstruction>>
-        decodeComputeIssues;
     for (std::size_t cycle = 0; cycle <= executionProgram.max_cycle; ++cycle) {
         if (const auto issued = icu.mem_iq(0).tick())
             memIssues.emplace_back(cycle, issued->address);
-        if (const auto issued = icu.mxm_load_iq(0).tick())
-            mxmLoadIssues.emplace_back(cycle, issued->weight_column);
-        if (const auto issued = icu.mxm_compute_iq(0).tick())
-            mxmIssues.emplace_back(cycle, issued->accumulator_address);
-        if (const auto issued = icu.mxm_dequant_iq(0).tick())
-            dequantIssues.emplace_back(cycle, issued->scale_bf16);
-        if (const auto issued = icu.mxm_load_iq(1).tick())
-            decodeLoadIssues.emplace_back(cycle, *issued);
-        if (const auto issued = icu.mxm_compute_iq(1).tick())
-            decodeComputeIssues.emplace_back(cycle, *issued);
     }
     expect(
         memIssues ==
             std::vector<std::pair<std::size_t, std::size_t>>{
                 {2, 100}, {6, 101}, {10, 102}, {15, 200}, {19, 201}, {23, 202}},
         "runtime/CModel MEM Macro emitted incorrect cycles or addresses");
-    expect(mxmLoadIssues ==
-               std::vector<std::pair<std::size_t, std::size_t>>{
-                   {4, 1}, {7, 2}},
-           "runtime/CModel MXM-load Macro emitted incorrect cycles or columns");
-    expect(mxmIssues ==
-               std::vector<std::pair<std::size_t, std::size_t>>{
-                   {2, 10}, {5, 11}, {10, 20}, {13, 21}},
-           "runtime/CModel MXM Macro emitted incorrect cycles or accumulators");
-    expect(dequantIssues ==
-               std::vector<std::pair<std::size_t, std::uint16_t>>{
-                   {1, 0x3f80}},
-           "runtime/CModel dequant Macro emitted an incorrect scale");
-    expect(decodeLoadIssues.size() == 1
-               && decodeLoadIssues[0].first == 3
-               && decodeLoadIssues[0].second.opcode
-                   == ftlpu::MxmControlOpcode::IS
-               && decodeLoadIssues[0].second.decode_operation
-                   == ftlpu::MxmIsOperation::LoadActivation
-               && decodeLoadIssues[0].second.weight_buffer == 1
-               && decodeLoadIssues[0].second.activation_stream_base == 4,
-           "runtime/CModel Decode.LoadActivation Macro was not preserved");
-    expect(decodeComputeIssues.size() == 2
-               && decodeComputeIssues[0].first == 5
-               && decodeComputeIssues[1].first == 8
-               && decodeComputeIssues[0].second.opcode
-                   == ftlpu::MxmControlOpcode::IS
-               && decodeComputeIssues[0].second.decode_operation
-                   == ftlpu::MxmIsOperation::StreamCompute
-               && decodeComputeIssues[0].second.accumulator_address == 40
-               && decodeComputeIssues[1].second.accumulator_address == 44,
-           "runtime/CModel Decode.StreamCompute Macro induction changed");
     expect(icu.mem_iq(0).peak_active_macros() <= ftlpu::hw::kIcuMemMacroContextDepth,
            "runtime/CModel exceeded its bounded prefetched Macro contexts");
-    expect(icu.mem_iq(0).macro_decoder_statistics().decoded_contexts == 2 &&
-               icu.mxm_load_iq(0)
-                       .macro_decoder_statistics()
-                       .decoded_contexts == 1 &&
-               icu.mxm_compute_iq(0)
-                       .macro_decoder_statistics()
-                       .decoded_contexts == 1 &&
-               icu.mxm_dequant_iq(0)
-                       .macro_decoder_statistics()
-                       .decoded_contexts == 1,
-           "CModel Macro decoder did not enqueue every physical context");
-    expect(icu.mem_iq(0).done() && icu.mxm_load_iq(0).done()
-               && icu.mxm_compute_iq(0).done()
-               && icu.mxm_dequant_iq(0).done()
-               && icu.mxm_load_iq(1).done()
-               && icu.mxm_compute_iq(1).done(),
+    expect(icu.mem_iq(0).macro_decoder_statistics().decoded_contexts == 2,
+           "MEM Macro decoder lost a context");
+    expect(icu.mem_iq(0).done(),
            "runtime/CModel Macro queues did not complete");
 
     // A 32-record physical run exercises decode-ahead, finite DDB pressure,
@@ -715,7 +401,7 @@ try {
         rt::pack_mem_macro_imem(rt::encode_mem_macro_bitstream(lazyRun));
     using LazyQueue = ftlpu::DistributedIcuQueue<
         ftlpu::MemInstruction, 96, 64, 4, 1,
-        1, ftlpu::IcuQueueRole::Legacy, 3, 32, 2, 8, 4>;
+        1, ftlpu::IcuQueueRole::Mem, 3, 32, 2, 8, 4>;
     LazyQueue lazyQueue;
     lazyQueue.load_raw_macro(
         ftlpu::IcuMacroQueueKind::Mem,
@@ -818,11 +504,7 @@ try {
         std::size_t memQueues = 0;
         std::size_t memCommands = 0;
         std::uint64_t memBits = 0;
-        std::size_t mxmQueues = 0;
-        std::size_t mxmCommands = 0;
-        std::uint64_t mxmBits = 0;
         std::size_t memWords = 0;
-        std::size_t mxmWords = 0;
         for (const auto& source : program.queues) {
             if (source.commands.empty())
                 continue;
@@ -848,30 +530,11 @@ try {
                 memWords += packed.word_count();
                 continue;
             }
-            if (source.kind == rt::QueueKind::MxmLoad ||
-                source.kind == rt::QueueKind::MxmCompute ||
-                source.kind == rt::QueueKind::MxmDequant) {
-                const auto encoded = rt::encode_mxm_macro_bitstream(source);
-                const auto packed = rt::pack_mxm_macro_imem(encoded);
-                const auto restored = rt::decode_mxm_macro_imem(
-                    packed, source.kind, source.index);
-                expect(restored.commands.size() == source.commands.size(),
-                       "Qwen MXM roundtrip command count changed");
-                for (std::size_t i = 0; i < source.commands.size(); ++i)
-                    compare_mxm(source.commands[i], restored.commands[i]);
-                ++mxmQueues;
-                mxmCommands += source.commands.size();
-                mxmBits += encoded.stats.physical_bits();
-                mxmWords += packed.word_count();
-            }
         }
         std::cout << "macro_bitstream_qwen_roundtrip passed: mem_queues="
                   << memQueues << " mem_commands=" << memCommands
                   << " mem_payload_bits=" << memBits
                   << " mem_physical_words=" << memWords
-                  << " mxm_queues=" << mxmQueues
-                  << " mxm_commands=" << mxmCommands << " mxm_bits=" << mxmBits
-                  << " mxm_physical_words=" << mxmWords
                   << '\n';
     }
     // Relocation may change semantic commands after the reader cached an

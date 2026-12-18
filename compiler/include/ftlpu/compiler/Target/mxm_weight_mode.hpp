@@ -1,13 +1,13 @@
 #pragma once
 
 
-#include "llvm/ADT/StringRef.h"
+#include <string_view>
 #include <stdexcept>
 
 namespace ftlpu::compiler {
 enum class MxmWeightInputMode { Direct16, Int8DequantBf16, Fp8DequantBf16 };
 
-inline MxmWeightInputMode mxm_weight_input_mode(llvm::StringRef value)
+inline MxmWeightInputMode mxm_weight_input_mode(std::string_view value)
 {
     if (value == "fp8_dequant_bf16") return MxmWeightInputMode::Fp8DequantBf16;
     if (value == "packed_fp4_ue8m0") {

@@ -22,7 +22,6 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/FileUtilities.h"
-#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/ToolOutputFile.h"
 
@@ -43,7 +42,7 @@ struct Args {
     std::filesystem::path logical_input_list;
     bool require_resolved_handoffs=false;
     std::string sxm_architecture;
-    std::string pipeline{"ftlpu-stablehlo-to-kernel"};
+    std::string pipeline{"ftlpu-verify-kernel"};
     bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
         ftlpu::compiler::FfnScheduleStrategy::Tail};
@@ -178,21 +177,18 @@ Args parse_args(int argc, char** argv)
     }
     if (args.require_resolved_handoffs && args.pipeline!="ftlpu-verify-plan" &&
         args.pipeline!="ftlpu-plan-to-tensor" &&
-        !args.pipeline.starts_with("ftlpu-kernel-to-") &&
-        args.pipeline!="ftlpu-stablehlo-to-tensor" && args.pipeline!="ftlpu-stablehlo-to-stream" &&
-        args.pipeline!="ftlpu-stablehlo-to-schedule" && args.pipeline!="ftlpu-stablehlo-to-commands")
+        !args.pipeline.starts_with("ftlpu-kernel-to-"))
         throw std::runtime_error("--require-resolved-handoffs requires a Kernel-to-Plan, verify-Plan or Plan-to-Tensor pipeline");
     if (!args.kernel_input.empty() && args.pipeline != "ftlpu-verify-plan" && args.pipeline != "ftlpu-plan-to-tensor")
         throw std::runtime_error("--kernel-input requires --pipeline ftlpu-verify-plan or ftlpu-plan-to-tensor");
     if (args.input.empty() || args.output.empty()) {
         throw std::runtime_error("usage: ftlpu-opt --input in.mlir --output out.mlir "
-                                 "[--pipeline ftlpu-stablehlo-to-kernel|ftlpu-stablehlo-to-tensor|"
-                                 "ftlpu-stablehlo-to-stream|ftlpu-stablehlo-to-schedule|"
+                                 "[--pipeline ftlpu-verify-kernel|ftlpu-kernel-to-tensor|"
                                  "ftlpu-kernel-to-stream|ftlpu-kernel-to-schedule|"
                                  "ftlpu-stream-to-uncompressed-schedule|"
                                  "ftlpu-stream-to-compressed-schedule|"
                                  "ftlpu-stream-to-schedule|"
-                                 "ftlpu-stablehlo-to-commands|ftlpu-schedule-to-commands|"
+                                 "ftlpu-kernel-to-commands|ftlpu-schedule-to-commands|"
                                  "ftlpu-verified-schedule-to-commands|"
                                  "ftlpu-compress-schedule|ftlpu-verify-schedule|ftlpu-verify-plan|ftlpu-kernel-to-plan|ftlpu-plan-to-tensor|ftlpu-tensor-to-schedule] "
                                  "[--kernel-input source.mlir] [--logical-input-list parameters.txt (Plan -> Tensor, one path per argument)] "
@@ -219,15 +215,12 @@ int main(int argc, char** argv)
 try {
     llvm::InitLLVM initLLVM(argc, argv);
     auto args = parse_args(argc, argv);
-    const bool kernelInput = args.pipeline.starts_with("ftlpu-kernel-to-");
-    if (kernelInput && args.pipeline!="ftlpu-kernel-to-plan")
-        args.pipeline.replace(6, 6, "stablehlo");
     if (args.triton.reuse_weights && args.triton.loop_order.empty())
         throw std::runtime_error("--triton-reuse-weights requires --triton-loop-order");
     if (((args.triton.block_n || !args.triton.loop_order.empty() || !args.triton.tuning_table.empty())
             && args.triton.manifest.empty())
-        || (!args.triton.manifest.empty() && !args.pipeline.starts_with("ftlpu-stablehlo-to-")))
-        throw std::runtime_error("Triton selection requires a manifest and a StableHLO or Kernel input");
+        || (!args.triton.manifest.empty() && !args.pipeline.starts_with("ftlpu-kernel-to-") && args.pipeline != "ftlpu-verify-kernel"))
+        throw std::runtime_error("Triton selection requires a manifest and a Kernel input");
     if (!args.triton.tuning_table.empty() && (args.triton.block_n || !args.triton.loop_order.empty()))
         throw std::runtime_error("--triton-tuning selects its own configuration; omit explicit tile and loop options");
     if (!args.triton.attention_projections.empty()
@@ -238,7 +231,7 @@ try {
     args.triton.attention_schedule =
         args.attention_schedule == ftlpu::compiler::AttentionScheduleStrategy::Fused ? "fused" : "tail";
     mlir::DialectRegistry registry;
-    registry.insert<mlir::func::FuncDialect, mlir::stablehlo::StablehloDialect,
+    registry.insert<mlir::func::FuncDialect,
         ftlpu::compiler::kernel::KernelDialect, ftlpu::compiler::plan::PlanDialect,
         ftlpu::compiler::tensor::TensorDialect>();
     registry.insert<ftlpu::compiler::stream::StreamDialect,
@@ -373,11 +366,11 @@ try {
     (*module)->setAttr("ftlpu.ffn_schedule", mlir::StringAttr::get(&context,
         args.ffn_schedule == ftlpu::compiler::FfnScheduleStrategy::Fused ? "fused" : "tail"));
     const bool producesCommands =
-        args.pipeline == "ftlpu-stablehlo-to-commands"
+        args.pipeline == "ftlpu-kernel-to-commands"
         || args.pipeline == "ftlpu-schedule-to-commands"
         || args.pipeline == "ftlpu-verified-schedule-to-commands";
     const bool producesDirectSchedule =
-        args.pipeline == "ftlpu-stablehlo-to-schedule"
+        args.pipeline == "ftlpu-kernel-to-schedule"
         || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
         || args.pipeline == "ftlpu-stream-to-schedule";
     auto requestedCompression = args.icu_compression;
@@ -406,7 +399,7 @@ try {
         planningOptions.io = PlanIo::Scheduled;
     else if (args.icu_compression_specified &&
              requestedCompression==ftlpu::compiler::target::IcuCompressionMode::RawMacro &&
-             (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-stablehlo-to-tensor" || replayTensor))
+             (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-kernel-to-tensor" || replayTensor))
         planningOptions.io = PlanIo::Resident;
     if (args.pipeline=="ftlpu-kernel-to-plan" || args.pipeline=="ftlpu-tensor-to-schedule" || replayTensor) {
         auto funcs=module->getOps<mlir::func::FuncOp>();
@@ -454,55 +447,46 @@ try {
     if (deferVerificationUntilCompressed)
         pass_manager.enableVerifier(false);
     if (args.pass_timing) pass_manager.enableTiming();
-    if (args.pipeline != "ftlpu-stablehlo-to-kernel"
-        && args.pipeline != "ftlpu-stablehlo-to-tensor"
-        && args.pipeline != "ftlpu-stablehlo-to-stream"
-        && args.pipeline != "ftlpu-stablehlo-to-schedule"
+    if (args.pipeline != "ftlpu-verify-kernel"
+        && args.pipeline != "ftlpu-kernel-to-tensor"
+        && args.pipeline != "ftlpu-kernel-to-stream"
+        && args.pipeline != "ftlpu-kernel-to-schedule"
         && args.pipeline != "ftlpu-stream-to-uncompressed-schedule"
         && args.pipeline != "ftlpu-stream-to-compressed-schedule"
         && args.pipeline != "ftlpu-stream-to-schedule"
-        && args.pipeline != "ftlpu-stablehlo-to-commands"
+        && args.pipeline != "ftlpu-kernel-to-commands"
         && args.pipeline != "ftlpu-schedule-to-commands"
         && args.pipeline != "ftlpu-verified-schedule-to-commands"
         && args.pipeline != "ftlpu-compress-schedule"
         && args.pipeline != "ftlpu-verify-schedule") {
         throw std::runtime_error("unknown MLIR pipeline: " + args.pipeline);
     }
-    if (!kernelInput && args.pipeline != "ftlpu-verify-schedule"
-        && args.pipeline != "ftlpu-stream-to-uncompressed-schedule"
-        && args.pipeline != "ftlpu-stream-to-compressed-schedule"
-        && args.pipeline != "ftlpu-stream-to-schedule"
-        && args.pipeline != "ftlpu-schedule-to-commands"
-        && args.pipeline != "ftlpu-verified-schedule-to-commands"
-        && args.pipeline != "ftlpu-compress-schedule")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_stablehlo_to_kernel_pass());
     if (!args.triton.manifest.empty())
         pass_manager.addPass(
             ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
-    if (args.pipeline == "ftlpu-stablehlo-to-tensor" || args.pipeline == "ftlpu-stablehlo-to-stream"
-        || args.pipeline == "ftlpu-stablehlo-to-schedule" || args.pipeline == "ftlpu-stablehlo-to-commands") {
+    if (args.pipeline == "ftlpu-kernel-to-tensor" || args.pipeline == "ftlpu-kernel-to-stream"
+        || args.pipeline == "ftlpu-kernel-to-schedule" || args.pipeline == "ftlpu-kernel-to-commands") {
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,planningOptions));
-        if (args.pipeline!="ftlpu-stablehlo-to-tensor")
+        if (args.pipeline!="ftlpu-kernel-to-tensor")
             pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
     }
-    if (args.pipeline == "ftlpu-stablehlo-to-stream" || args.pipeline == "ftlpu-stablehlo-to-schedule"
-        || args.pipeline == "ftlpu-stablehlo-to-commands")
+    if (args.pipeline == "ftlpu-kernel-to-stream" || args.pipeline == "ftlpu-kernel-to-schedule"
+        || args.pipeline == "ftlpu-kernel-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_tensor_to_stream_pass());
-    if (args.pipeline == "ftlpu-stablehlo-to-schedule"
+    if (args.pipeline == "ftlpu-kernel-to-schedule"
         || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
         || args.pipeline == "ftlpu-stream-to-compressed-schedule"
         || args.pipeline == "ftlpu-stream-to-schedule"
-        || args.pipeline == "ftlpu-stablehlo-to-commands")
+        || args.pipeline == "ftlpu-kernel-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_stream_to_schedule_pass(
                 args.ffn_schedule, args.attention_schedule,
                 args.pass_timing,
                 projectionRopeOverlapEnabled));
     if (args.weight_bank >= 0
-        && (args.pipeline == "ftlpu-stablehlo-to-schedule"
-            || args.pipeline == "ftlpu-stablehlo-to-commands"
+        && (args.pipeline == "ftlpu-kernel-to-schedule"
+            || args.pipeline == "ftlpu-kernel-to-commands"
             || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
             || args.pipeline == "ftlpu-stream-to-compressed-schedule"
             || args.pipeline == "ftlpu-stream-to-schedule"
@@ -516,15 +500,15 @@ try {
             || args.pipeline == "ftlpu-compress-schedule"))
         pass_manager.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_compress_schedule_pass());
-    if (args.pipeline == "ftlpu-stablehlo-to-schedule"
-        || args.pipeline == "ftlpu-stablehlo-to-commands"
+    if (args.pipeline == "ftlpu-kernel-to-schedule"
+        || args.pipeline == "ftlpu-kernel-to-commands"
         || args.pipeline == "ftlpu-schedule-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_verify_schedule_pass());
     if (args.pipeline == "ftlpu-verify-schedule")
         pass_manager.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_verify_schedule_pass());
-    if (args.pipeline == "ftlpu-stablehlo-to-commands")
+    if (args.pipeline == "ftlpu-kernel-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_schedule_to_command_pass());
     if (args.pipeline == "ftlpu-schedule-to-commands")
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_schedule_to_command_pass());

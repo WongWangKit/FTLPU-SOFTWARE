@@ -5,6 +5,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include <stdexcept>
+#include <iostream>
 
 void test_direction(bool scalarMultiply)
 {
@@ -54,10 +55,12 @@ void test_direction(bool scalarMultiply)
     target::LPUTargetModel target;
     if (mlir::failed(schedule::lowerElementwiseSchedules(rewriter, function, target)))
         throw std::logic_error("residual SR lowering failed");
-    int heads = 0;
+    int east = 0, west = 0;
     function.walk([&](schedule::VxmOp op) {
         if (op.getOpcode() != (scalarMultiply ? "multiply" : "add")) return;
-        ++heads;
+        if (op.getInputHemisphere() == "west") ++west;
+        else if (op.getInputHemisphere() == "east") ++east;
+        else throw std::logic_error("invalid residual input hemisphere");
         const int64_t expected = op.getInputHemisphere() == "west" ? 48 : 32;
         if (op->getAttrOfType<mlir::IntegerAttr>("lhs_index").getInt() != expected
             || (!scalarMultiply && op->getAttrOfType<mlir::IntegerAttr>("rhs_index").getInt() != expected + 2))
@@ -66,12 +69,19 @@ void test_direction(bool scalarMultiply)
                 || op->getAttrOfType<mlir::FloatAttr>("rhs_immediate").getValueAsDouble() != 0.25))
             throw std::logic_error("scalar residual must use an immediate operand");
     });
-    if (heads != 8)
-        throw std::logic_error("residual test did not cover all four layout residues");
+    // Distributed16 emits one head per 32-column block. Only planar
+    // outputs need a second pass. Verify all four residues and both sides.
+    if (east != 2 || west != 2)
+        throw std::logic_error("unexpected residual head counts east=" +
+            std::to_string(east) + " west=" + std::to_string(west));
 }
 
-int main()
+int main() try
 {
     test_direction(false);
     test_direction(true);
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

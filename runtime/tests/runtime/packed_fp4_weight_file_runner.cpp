@@ -89,7 +89,8 @@ static void compact_projection(const std::vector<std::uint8_t>& q,
     timing<<elapsed<<' '<<runtime.physical_cycles()-elapsed<<' '<<runtime.logical_cycles()<<' '<<payload<<'\n';
     std::ofstream dot(out/"accumulator.f32",std::ios::binary);
     for(std::size_t n=0;n<width;++n) {
-        const float value=system->chip().mxm_unit(0).accumulator().value(0,n);
+        const auto& row = system->chip().mxm_unit(0).core().accumulator(n / lanes).memory(0);
+        const float value = std::bit_cast<float>(row.at(n % lanes));
         dot.write(reinterpret_cast<const char*>(&value),sizeof value);
     }
     if(!dot || !timing) throw std::runtime_error("cannot save packed projection results");
@@ -149,16 +150,12 @@ int main(int argc,char** argv) try {
     std::ofstream timing(out/"cycles.txt");
     timing << runtime.physical_cycles() << ' ' << runtime.logical_cycles() << '\n';
     if (!timing) throw std::runtime_error("cannot save completion time");
-    std::ofstream dest(out/"weight_buffer.bf16",std::ios::binary);
-    for(std::size_t g=0;g<groups;++g)for(std::size_t n=0;n<width;++n)for(std::size_t i=0;i<width;++i) {
-        const auto& cell=chip.mxm_unit(0).array().cell(i/lanes,n/lanes);
-        const auto bit=cell.weight_buffer_bits(g)[i%lanes][n%lanes];
-        dest.write(reinterpret_cast<const char*>(&bit),sizeof(bit));
-    }
-    if(!dest) throw std::runtime_error("cannot save weight-buffer diagnostics");
+    // NMX2 has no readable weight cells. Compare the FP32 accumulator
+    // through the native bank interface after the issued computation.
     std::ofstream dot(out/"accumulator.f32",std::ios::binary);
     for(std::size_t col=0;col<width;++col) {
-        const float value=chip.mxm_unit(0).accumulator().value(0,col);
+        const auto& row = chip.mxm_unit(0).core().accumulator(col / lanes).memory(0);
+        const float value = std::bit_cast<float>(row.at(col % lanes));
         dot.write(reinterpret_cast<const char*>(&value),sizeof(value));
     }
     if(!dot) throw std::runtime_error("cannot save FP32 accumulator diagnostics");

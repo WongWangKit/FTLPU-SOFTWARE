@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute a verified saved XLA bundle; no HF loader or torch.export is needed."""
+"""Execute a verified saved PyTorch bundle; no HF loader or torch.export is needed."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def run_saved_bundle(root: Path) -> dict:
     import numpy as np
     import torch
     from torch.utils._pytree import tree_flatten
-    from ftlpu_frontend.xla_compat import load_saved_program
+    from ftlpu_frontend.torch_export import load_saved_program
     from ftlpu_frontend.tensor_io import torch_tensor
 
     start = time.perf_counter()
@@ -40,7 +40,7 @@ def run_saved_bundle(root: Path) -> dict:
     if len(values) != len(references):
         raise ValueError("saved output count differs from verified reference")
     errors = []
-    tolerance = verification["stablehlo"]
+    tolerance = verification["archive"]
     for value, reference in zip(values, references):
         expected = torch_tensor(np.load(root / reference["file"], allow_pickle=False), reference["dtype"])
         actual = torch_tensor(value).cpu()
@@ -52,8 +52,8 @@ def run_saved_bundle(root: Path) -> dict:
         errors.append(float((actual.to(torch.float64) - expected.to(torch.float64)).abs().max())
                       if actual.numel() else 0.0)
     return {"status": "passed", "bundle": str(root.resolve()),
-            "mode": "saved_xla_bundle", "hf_loading": False, "torch_capture": False,
-            "stablehlo_conversion": False, "artifact_checksums": "passed",
+            "mode": "saved_archive_bundle", "hf_loading": False, "torch_capture": False,
+            "kernel_conversion": False, "artifact_checksums": "passed",
             "max_absolute_errors": errors, "criterion": tolerance.get("criterion", "strict_torch_close"),
             "rtol": tolerance.get("rtol"), "atol": tolerance.get("atol"),
             "elapsed_seconds": round(time.perf_counter() - start, 6)}

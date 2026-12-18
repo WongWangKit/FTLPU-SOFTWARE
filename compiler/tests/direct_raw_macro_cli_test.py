@@ -290,23 +290,23 @@ def main() -> None:
 
     check_relocation_clones(args, default_command)
 
-    # A production StableHLO entry covers all compiler stages using the
+    # A production Kernel entry covers all compiler stages using the
     # existing small SwiGLU FFN and its real CModel arithmetic harness.
     ffn = (Path(__file__).resolve().parents[1] / "examples" / "w8a16_ffn" /
-           "ffn_32x64x128x64_bf16.stablehlo.mlir")
-    ffn_baseline = args.output_dir / "stablehlo-ffn-default.ftlpu"
-    ffn_macro = args.output_dir / "stablehlo-ffn-raw-macro.ftlpu"
+           "ffn_32x64x128x64_bf16.kernel.mlir")
+    ffn_baseline = args.output_dir / "kernel_source-ffn-default.ftlpu"
+    ffn_macro = args.output_dir / "kernel_source-ffn-raw-macro.ftlpu"
     for binary, mode in ((ffn_baseline, []),
                          (ffn_macro, ["--icu-compression", "raw-macro"])):
         require_verification(run([args.compile, "--input", ffn,
-                                  "--input-stage", "stablehlo", *target,
+                                  "--input-stage", "kernel", *target,
                                   "--mxm-execution", "ws", "--ffn-schedule", "tail",
                                   "--output", binary, *mode, "--verify-icu-issues"]))
         if args.numeric_test:
             execution = run([args.numeric_test, binary])
             binary.with_suffix(".numeric.txt").write_text(execution, encoding="utf-8")
     if ffn_baseline.read_bytes() != ffn_macro.read_bytes():
-        raise AssertionError("StableHLO default and raw-macro encodings differ")
+        raise AssertionError("Kernel default and raw-macro encodings differ")
     check_binary(args, ffn_baseline, ffn_baseline, macro=True,
                  require_all_resources=False)
     check_binary(args, ffn_macro, ffn_baseline, macro=True,
@@ -318,15 +318,15 @@ def main() -> None:
     # candidates. The runtime final link owns the concrete common barriers
     # and independently loaded MEM transport controls.
     decoder = (Path(__file__).resolve().parents[1] / "examples" /
-               "qwen2_5_1_5b_decoder_layer" / "decoder_layer_seq32.stablehlo.mlir")
+               "qwen2_5_1_5b_decoder_layer" / "decoder_layer_seq32.kernel.mlir")
     paged = args.output_dir / "paged-decoder-raw-macro.ftlpu"
-    run([args.compile, "--input", decoder, "--input-stage", "stablehlo",
+    run([args.compile, "--input", decoder, "--input-stage", "kernel",
          "--output", paged, *target, "--weight-bank", "1",
          "--kv-cache-capacity", "256", "--mxm-execution", "ws",
          "--projection-rope-overlap", "off", "--icu-compression", "raw-macro"])
     check_binary(args, paged, paged, macro=True, require_all_resources=False)
     print("direct raw Macro CLI entries, inherited mode/override, relocation clones, "
-          "StableHLO FFN, native queue preservation, issue equivalence and paged "
+          "Kernel FFN, native queue preservation, issue equivalence and paged "
           "decoder candidate emission passed")
 
 

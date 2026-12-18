@@ -1,11 +1,8 @@
 find_package(Python3 COMPONENTS Interpreter)
 
-# The compiler owns its LLVM/MLIR and StableHLO revisions directly. IREE is a
-# reference compiler and is deliberately not part of this dependency chain.
+# The compiler consumes FTLPU Kernel IR and depends only on LLVM/MLIR.
 set(FTLPU_LLVM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/llvm-project" CACHE PATH
     "Pinned LLVM project source directory")
-set(FTLPU_STABLEHLO_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/stablehlo" CACHE PATH
-    "Pinned StableHLO source directory")
 set(FTLPU_MLIR_DIR "${CMAKE_SOURCE_DIR}/build-mlir/lib/cmake/mlir" CACHE PATH
     "Directory containing MLIRConfig.cmake")
 
@@ -24,11 +21,6 @@ include(TableGen)
 include(HandleLLVMOptions)
 include_directories(${MLIR_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-set(STABLEHLO_BUILD_EMBEDDED ON CACHE BOOL "Build StableHLO in the FTLPU MLIR process" FORCE)
-add_subdirectory(
-    "${FTLPU_STABLEHLO_SOURCE_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/stablehlo"
-    EXCLUDE_FROM_ALL)
 
 set(LLVM_TARGET_DEFINITIONS include/ftlpu/compiler/Dialect/Kernel/IR/KernelOps.td)
 mlir_tablegen(ftlpu/compiler/Dialect/Kernel/IR/KernelOps.h.inc -gen-op-decls)
@@ -90,7 +82,6 @@ add_library(ftlpu_compiler
     src/Dialect/Kernel/Analysis/AttentionGraph.cpp
     src/Dialect/Kernel/Analysis/FfnGraph.cpp
     src/Dialect/Kernel/Analysis/DecoderGraph.cpp
-    src/Dialect/Kernel/Transforms/StableHloToKernel.cpp
     src/Dialect/Kernel/Transforms/ConnectedKernelGraphToSchedule.cpp
     src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     src/Dialect/Plan/IR/PlanDialect.cpp
@@ -353,7 +344,6 @@ target_link_libraries(ftlpu_compiler
         MLIRPass
         MLIRFuncDialect
         MLIRSupport
-        StablehloOps
         ftlpu_native_codegen)
 
 add_executable(ftlpu_opt tools/ftlpu_opt.cpp)
@@ -511,7 +501,7 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_seq128_compile_test.py
             --compile $<TARGET_FILE:ftlpu_compile>
             --inspect $<TARGET_FILE:ftlpu_binary_inspect>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/seq128_compile)
     add_test(NAME direct_raw_macro_cli_test
@@ -525,7 +515,7 @@ if(Python3_Interpreter_FOUND)
             --numeric-test $<TARGET_FILE:compiled_vxm_sr_ffn_runtime_test>
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/direct_raw_macro_cli)
-    # Keep the native compiler usable without the optional HF/XLA environment.
+    # Keep the native compiler usable without the optional PyTorch environment.
     execute_process(
         COMMAND ${Python3_EXECUTABLE} -c "import pytest, numpy"
         RESULT_VARIABLE FTLPU_FRONTEND_TEST_DEPS
@@ -566,8 +556,7 @@ if(Python3_Interpreter_FOUND)
                 --basetemp ${CMAKE_CURRENT_BINARY_DIR}/hf_frontend_protocol_tmp
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_bundle_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_entry_test.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_weights_test.py
-                -k "not xla")
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_weights_test.py)
     endif()
     add_test(NAME macro_domain_lowering_test
         COMMAND ${Python3_EXECUTABLE} -B
@@ -675,7 +664,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_1_5b_decoder_layer_ir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --weight-bank 0
             --mxm-execution ws
@@ -688,7 +677,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_1_5b_decoder_layer_ir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --weight-bank 1
             --mxm-execution ws
@@ -700,7 +689,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_projection_rope_overlap_test.py
             --opt $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/qwen2_5_projection_rope_overlap)
     add_test(
@@ -709,7 +698,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_o_projection_direct_3d_test.py
             --opt $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/qwen2_5_o_projection_direct_3d)
     add_custom_target(
@@ -719,7 +708,7 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_1_5b_decoder_layer_pipeline_test.py
             --opt $<TARGET_FILE:ftlpu_opt>
             --compile $<TARGET_FILE:ftlpu_compile>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --weight-bank 0
             --kv-cache-capacity 256
@@ -735,7 +724,7 @@ if(Python3_Interpreter_FOUND)
             --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:compiled_qwen_real_decoder_layer_runtime_test>
             --icu-export $<TARGET_FILE:ftlpu_icu_program_export>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --weight-bank 1
             --past-len 32
@@ -755,7 +744,7 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen3_0_6b_decoder_layer_pipeline_test.py
             --opt $<TARGET_FILE:ftlpu_opt>
             --compile $<TARGET_FILE:ftlpu_compile>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen3_0_6b_decoder_layer/decoder_layer_seq32.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen3_0_6b_decoder_layer/decoder_layer_seq32.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --weight-bank 1
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/qwen3_0_6b_decoder_layer_prefill
@@ -767,7 +756,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/lm_head_tensor_ir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/lm_head/lm_head_128x576x4096.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/lm_head/lm_head_128x576x4096.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/lm_head/lm_head.tensor.mlir)
     if(EXISTS "${CMAKE_SOURCE_DIR}/.cache/hf/SmolLM2-135M/model.safetensors")
@@ -811,20 +800,20 @@ if(Python3_Interpreter_FOUND)
             --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/schedule_resource_overlap.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/schedule_verifier/invalid.mlir)
     add_test(
-        NAME smollm2_135m_ffn_stablehlo_to_stream_ir_test
+        NAME smollm2_135m_ffn_kernel_to_stream_ir_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_ffn_ir_test.py
-            --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.stablehlo.mlir
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_ffn_ir_test.py
+            --tool $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile> --mode paged
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_ffn)
     add_test(
         NAME generic_w8a16_bf16_ffn_lowering_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/generic_w8a16_ffn_ir_test.py
-            --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_ffn_ir_test.py
+            --tool $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile> --mode resident
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/generic_w8a16_bf16_ffn_32x64x128x64)
     add_test(NAME lpu_target_bandwidth_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/target_bandwidth_test.py
@@ -835,7 +824,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/target_configuration_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir
             --hardware-config ${FTLPU_HARDWARE_CONFIG}
             --target-config ${CMAKE_CURRENT_SOURCE_DIR}/examples/targets/exploration_40_streams.json
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/lpu_target_configuration)
@@ -845,7 +834,7 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/mem_group_configuration_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir
             --hardware-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/mem_group_configuration)
     add_test(
@@ -854,16 +843,16 @@ if(Python3_Interpreter_FOUND)
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/w8a16_ffn_mtile_weight_reuse_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_128x64x128x64.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_128x64x128x64.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/w8a16_ffn_mtile_weight_reuse/ffn.schedule.mlir
-            --target-config ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/cmodel_legacy_mxm.json)
+            --target-config ${FTLPU_HARDWARE_CONFIG})
     add_test(
         NAME vxm_sr_ffn_binary_runtime_test
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/vxm_sr_ffn_binary_runtime_test.py
             --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:compiled_vxm_sr_ffn_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/vxm_sr_ffn
             --target-config ${FTLPU_HARDWARE_CONFIG})
     add_test(NAME logical_weight_paging_test
@@ -1070,66 +1059,60 @@ if(Python3_Interpreter_FOUND)
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_ffn_binary_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --translate $<TARGET_FILE:ftlpu_translate>
-            --runtime-test $<TARGET_FILE:compiled_smollm2_135m_ffn_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.stablehlo.mlir
+            --compile $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_ffn_binary_runtime
-            --target-config ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/cmodel_legacy_mxm.json)
+            --target-config ${FTLPU_HARDWARE_CONFIG})
     add_test(
         NAME qwen3_moe_expert_ffn_seq32_cmodel_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_ffn_binary_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --translate $<TARGET_FILE:ftlpu_translate>
-            --runtime-test $<TARGET_FILE:compiled_qwen3_moe_expert_ffn_seq32_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen3_moe_30b_a3b/expert_ffn_seq32.stablehlo.mlir
+            --compile $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen3_moe_30b_a3b/expert_ffn_seq32.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/qwen3_moe_expert_ffn_seq32
-            --target-config ${FTLPU_HARDWARE_CONFIG}
-            --mxm-execution ws)
+            --target-config ${FTLPU_HARDWARE_CONFIG})
     set_tests_properties(qwen3_moe_expert_ffn_seq32_cmodel_test
         PROPERTIES TIMEOUT 900)
     add_test(
-        NAME smollm2_135m_ffn_vector_macro_binary_cmodel_runtime_test
+        NAME smollm2_135m_ffn_native_raw_macro_binary_cmodel_runtime_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_ffn_binary_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --translate $<TARGET_FILE:ftlpu_translate>
-            --runtime-test $<TARGET_FILE:compiled_smollm2_135m_ffn_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.stablehlo.mlir
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_ffn_vector_macro_binary_runtime
-            --target-config ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/cmodel_legacy_mxm.json
-            --icu-macro-schedule)
+            --compile $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn.kernel.mlir
+            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_ffn_native_raw_macro_binary_runtime
+            --target-config ${FTLPU_HARDWARE_CONFIG}
+            --raw-macro)
     add_test(
         NAME smollm2_135m_ffn_seq128_binary_cmodel_runtime_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_ffn_binary_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --translate $<TARGET_FILE:ftlpu_translate>
-            --runtime-test $<TARGET_FILE:compiled_smollm2_135m_ffn_seq128_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn_seq128.stablehlo.mlir
+            --compile $<TARGET_FILE:ftlpu_compile>
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_ffn/ffn_seq128.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_ffn_seq128_binary_runtime
-            --target-config ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/cmodel_legacy_mxm.json)
+            --target-config ${FTLPU_HARDWARE_CONFIG})
     add_test(
-        NAME smollm2_135m_attention_stablehlo_to_kernel_ir_test
+        NAME smollm2_135m_attention_kernel_ir_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_attention_kernel_ir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_attention/kernel/attention.kernel.mlir)
     add_test(
-        NAME smollm2_135m_attention_stablehlo_to_tensor_ir_test
+        NAME smollm2_135m_attention_kernel_to_tensor_ir_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_attention_tensor_ir_test.py
-            --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.stablehlo.mlir
-            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_attention/tensor/attention.tensor.mlir
-            --legacy-target-config ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/cmodel_legacy_mxm.json)
+            --tool $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG}
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.kernel.mlir
+            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_attention/tensor/attention.tensor.mlir)
     add_test(
         NAME tensor_attention_graph_verifier_test
         COMMAND
@@ -1139,12 +1122,12 @@ if(Python3_Interpreter_FOUND)
             --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/tensor_attention_incomplete.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/tensor_attention_graph_verifier/invalid.mlir)
     add_test(
-        NAME smollm2_135m_attention_stablehlo_to_stream_ir_test
+        NAME smollm2_135m_attention_kernel_to_stream_ir_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smollm2_135m_attention_stream_ir_test.py
-            --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.stablehlo.mlir
+            --tool $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG}
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_135m_attention/stream/attention.stream.mlir)
     add_test(
         NAME smollm2_attention_binary_cmodel_runtime_test
@@ -1154,7 +1137,7 @@ if(Python3_Interpreter_FOUND)
             --opt $<TARGET_FILE:ftlpu_opt>
             --translate $<TARGET_FILE:ftlpu_translate>
             --runtime-test $<TARGET_FILE:compiled_smollm2_attention_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_attention/attention_seq128.kernel.mlir
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_attention_binary_runtime
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --attention-schedule fused)
@@ -1166,7 +1149,7 @@ if(Python3_Interpreter_FOUND)
             --opt $<TARGET_FILE:ftlpu_opt>
             --translate $<TARGET_FILE:ftlpu_translate>
             --runtime-test $<TARGET_FILE:compiled_smollm2_decoder_layer_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_decoder_layer_binary_runtime)
     add_custom_target(
@@ -1177,7 +1160,7 @@ if(Python3_Interpreter_FOUND)
             --opt $<TARGET_FILE:ftlpu_opt>
             --translate $<TARGET_FILE:ftlpu_translate>
             --runtime-test $<TARGET_FILE:compiled_smollm2_decoder_layer_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.kernel.mlir
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/smollm2_decoder_layer_pipeline
             --trace
@@ -1206,13 +1189,13 @@ if(Python3_Interpreter_FOUND)
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/mem_3d_blocked_outer)
     add_test(
-        NAME stablehlo_matmul_320_to_ftlpu_kernel_mlir_test
+        NAME kernel_matmul_320_to_ftlpu_kernel_mlir_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/stablehlo_matmul_mlir_test.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_matmul_mlir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_stablehlo.mlir
-            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/stablehlo_matmul_320_to_ftlpu_kernel/matmul_320.kernel.mlir)
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_kernel.mlir
+            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/kernel_matmul_320_to_ftlpu_kernel/matmul_320.kernel.mlir)
       add_test(
           NAME depthwise_conv1d_direct_lowering_test
         COMMAND
@@ -1500,13 +1483,13 @@ if(Python3_Interpreter_FOUND)
             --runner $<TARGET_FILE:compiled_stage_file_runner>
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/vector_alu_binary_runtime)
     add_test(
-        NAME stablehlo_matmul_320_to_ftlpu_tensor_mlir_test
+        NAME kernel_matmul_320_to_ftlpu_tensor_mlir_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/stablehlo_matmul_tensor_mlir_test.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_matmul_tensor_mlir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_stablehlo.mlir
-            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/stablehlo_matmul_320_to_ftlpu_tensor/matmul_320.tensor.mlir)
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_kernel.mlir
+            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/kernel_matmul_320_to_ftlpu_tensor/matmul_320.tensor.mlir)
     add_test(
         NAME ftlpu_tensor_lifetime_reuse_mlir_test
         COMMAND
@@ -1516,21 +1499,21 @@ if(Python3_Interpreter_FOUND)
             --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/kernel_matmul_lifetime.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_tensor_lifetime_reuse/matmul_lifetime.tensor.mlir)
     add_test(
-        NAME stablehlo_matmul_320_to_ftlpu_stream_mlir_test
+        NAME kernel_matmul_320_to_ftlpu_stream_mlir_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/stablehlo_matmul_stream_mlir_test.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_matmul_stream_mlir_test.py
             --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_stablehlo.mlir
-            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/stablehlo_matmul_320_to_ftlpu_stream/matmul_320.stream.mlir)
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_kernel.mlir
+            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/kernel_matmul_320_to_ftlpu_stream/matmul_320.stream.mlir)
     add_test(
-        NAME stablehlo_matmul_320_to_ftlpu_command_mlir_test
+        NAME kernel_matmul_320_to_native_binary_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/stablehlo_matmul_command_mlir_test.py
-            --tool $<TARGET_FILE:ftlpu_opt>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_stablehlo.mlir
-            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/stablehlo_matmul_320_to_ftlpu_command/matmul_320.command.mlir)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_matmul_binary_test.py
+            --tool $<TARGET_FILE:ftlpu_compile>
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/iree_frontend/simple_kernel.mlir
+            --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/kernel_matmul_320_to_native/matmul_320.ftlpu)
     add_test(
         NAME ftlpu_stream_allocator_reuse_mlir_test
         COMMAND
@@ -1552,35 +1535,35 @@ if(Python3_Interpreter_FOUND)
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_vxm_binary_runtime_test.py
-            --translate $<TARGET_FILE:ftlpu_translate>
+            --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:command_vxm_binary_runtime_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_vxm.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/w8a16_ffn/ffn_32x64x128x64_bf16.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_command_vxm_binary_runtime/command_vxm.ftlpu)
     add_test(
         NAME ftlpu_command_mxm_column_binary_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_vxm_binary_runtime_test.py
-            --translate $<TARGET_FILE:ftlpu_translate>
+            --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:command_mxm_column_binary_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_mxm_column.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_mxm_column_binary_test.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_command_mxm_column/command_mxm_column.ftlpu)
     add_test(
         NAME ftlpu_command_bf16_binary_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_vxm_binary_runtime_test.py
-            --translate $<TARGET_FILE:ftlpu_translate>
+            --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:command_bf16_binary_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_bf16.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_bf16_binary_test.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_command_bf16/command_bf16.ftlpu)
     add_test(
         NAME ftlpu_command_cmodel_compat_binary_test
         COMMAND
             ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_vxm_binary_runtime_test.py
-            --translate $<TARGET_FILE:ftlpu_translate>
+            --compile $<TARGET_FILE:ftlpu_compile>
             --runtime-test $<TARGET_FILE:command_cmodel_compat_binary_test>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_cmodel_compat.mlir
+            --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_cmodel_compat_binary_test.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_command_cmodel_compat/command_cmodel_compat.ftlpu)
 endif()

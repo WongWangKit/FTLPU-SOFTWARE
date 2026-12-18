@@ -1,4 +1,4 @@
-"""Logical mapping and native bundle corruption tests; no XLA runtime needed."""
+"""Logical mapping and native bundle corruption tests; no PyTorch runtime needed."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def native_bundle(tmp_path):
     with (tmp_path / "constants" / "0").open("wb") as stream:
         np.save(stream, np.asarray([2.0], dtype=np.float32))
     meta = {
-        "name": "forward", "stablehlo_version": "0.0.0",
+        "name": "forward", "format": "torch.export", "kernel": True,
         "input_signature": [{"shape": shape, "dtype": "float32", "dynamic_dims": []}
                             for shape in ([3], [1, 2], [2, 3], [1])],
         "output_signature": [{"shape": [1, 3], "dtype": "float32"}],
@@ -61,11 +61,11 @@ def native_bundle(tmp_path):
     (tmp_path / "functions" / "forward.mlir").write_text(
         "module { func.func public @main(%b: tensor<3xf32>, %x: tensor<1x2xf32>, "
         "%w: tensor<2x3xf32>, %c: tensor<1xf32>) -> tensor<1x3xf32> {\n"
-        "%0 = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0], "
-        "precision = [DEFAULT, DEFAULT] : (tensor<1x2xf32>, tensor<2x3xf32>) -> tensor<1x3xf32>\n"
+        '%0 = "ftlpu.kernel.matmul"(%x, %w) {k = 2 : i64, m = 1 : i64, n = 3 : i64, unit = "MXM"} '
+        " : (tensor<1x2xf32>, tensor<2x3xf32>) -> tensor<1x3xf32>\n"
         "return %0 : tensor<1x3xf32> } }", encoding="utf-8")
-    # An opaque presence fixture, not claimed to be executable bytecode.
-    (tmp_path / "functions" / "forward.bytecode").write_bytes(b"fixture")
+    # An opaque presence fixture, not claimed to be executable archive.
+    (tmp_path / "functions" / "forward.pt2").write_bytes(b"fixture")
     write_json(tmp_path / "capture_signature.json", capture)
     write_json(tmp_path / "configuration.json", config)
     (tmp_path / "capture_graph.txt").write_text("fixture", encoding="utf-8")
@@ -85,13 +85,13 @@ def test_mapping_uses_exporter_locations(native_bundle):
 
 
 @pytest.mark.parametrize("corruption", ["missing", "shape", "dtype", "ir_input", "ir_output",
-                                        "location", "unused", "manifest", "constant", "extra_state", "bytecode"])
+                                        "location", "unused", "manifest", "constant", "extra_state", "archive"])
 def test_corrupt_bundle_rejected(native_bundle, corruption):
     root = native_bundle
     if corruption == "missing":
-        (root / "functions" / "forward.bytecode").unlink()
-    elif corruption == "bytecode":
-        (root / "functions" / "forward.bytecode").write_bytes(b"different-bytecode")
+        (root / "functions" / "forward.pt2").unlink()
+    elif corruption == "archive":
+        (root / "functions" / "forward.pt2").write_bytes(b"different-archive")
     elif corruption in ("shape", "dtype"):
         with (root / "data" / "model.weight").open("wb") as stream:
             np.save(stream, np.zeros([3, 2] if corruption == "shape" else [2, 3],

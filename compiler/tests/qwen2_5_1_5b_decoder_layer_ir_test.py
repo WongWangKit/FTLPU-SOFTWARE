@@ -287,24 +287,21 @@ def main() -> None:
     parser.add_argument("--kv-cache-capacity", type=int, default=0)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(args.input, args.output_dir / "decoder_layer.stablehlo.mlir")
+    shutil.copyfile(args.input, args.output_dir / "decoder_layer.kernel.mlir")
 
-    stablehlo = args.input.read_text(encoding="utf-8")
-    require(stablehlo, (
+    kernel_source = args.input.read_text(encoding="utf-8")
+    require(kernel_source, (
         f"tensor<{args.seq_len}x1536xbf16>", "tensor<1536x8960xi8>",
         "tensor<8960x1536xi8>",
         f"tensor<{args.seq_len}x12x128xbf16>",
-        f"tensor<{args.seq_len}x2x128xbf16>", "dense<1.000000e+06>",
-        "dense<1.000000e-06>", "stablehlo.compare GE",
-        "%query_bias: tensor<1536xbf16>",
-        "stablehlo.add %attention_query_2d",
-        "stablehlo.add %attention_key_2d",
-        "stablehlo.add %attention_value_2d",
-    ), "StableHLO")
+        f"tensor<{args.seq_len}x2x128xbf16>", "theta =", "epsilon =", "causal = true",
+    ), "Kernel")
+    if kernel_source.count("ftlpu.kernel.bias_add") != 3:
+        raise AssertionError("expected all three QKV bias additions")
 
     kernel = lower(args.tool, args.target_config, args.input,
                    args.output_dir / "decoder_layer.kernel.mlir",
-                   "ftlpu-stablehlo-to-kernel", args.weight_bank,
+                   "ftlpu-verify-kernel", args.weight_bank,
                    args.mxm_execution, args.kv_cache_capacity)
     require(kernel, (
         "ftlpu.kernel.rms_norm", "ftlpu.kernel.rope",
@@ -317,7 +314,7 @@ def main() -> None:
 
     tensor = lower(args.tool, args.target_config, args.input,
                    args.output_dir / "decoder_layer.tensor.mlir",
-                   "ftlpu-stablehlo-to-tensor", args.weight_bank,
+                   "ftlpu-kernel-to-tensor", args.weight_bank,
                    args.mxm_execution, args.kv_cache_capacity)
     require(tensor, (
         "ftlpu.tensor.rms_norm_task", "ftlpu.tensor.projection_task",
@@ -357,7 +354,7 @@ def main() -> None:
 
     stream = lower(args.tool, args.target_config, args.input,
                    args.output_dir / "decoder_layer.stream.mlir",
-                   "ftlpu-stablehlo-to-stream", args.weight_bank,
+                   "ftlpu-kernel-to-stream", args.weight_bank,
                    args.mxm_execution, args.kv_cache_capacity)
     require(stream, (
         "ftlpu.stream.rms_norm_task", "ftlpu.stream.projection_task",

@@ -25,7 +25,7 @@ def effective_config(config: dict) -> dict:
         "inputs": DEFAULT_INPUTS,
         "entry": "causal_lm_logits",
         "entry_options": {},
-        "exporter": "torch_xla",
+        "exporter": "torch_export",
         "strict": False,
         "quantization": "none",
         "verification": "strict_torch_close",

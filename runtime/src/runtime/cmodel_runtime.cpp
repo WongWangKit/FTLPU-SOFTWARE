@@ -611,6 +611,13 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     for (std::size_t block = 0; block < hw::kVxmAluCount / 2; ++block)
         system_.configure_vxm_output_block_destination(block,
             block < hw::kVxmAluCount / 4 ? Hemisphere::West : Hemisphere::East);
+    // The resident expert's eight-stage activation spills FP32 to East
+    // streams 6/7. Its two-stage narrowing chain writes West on 0/1.
+    // Set this after the default mapping on both direct and timed loads.
+    if (std::ranges::any_of(program.routing_descriptors, [](const auto& d) {
+            return d.opcode == RoutingOpcode::ExpertTemplate && d.expert_template.vxm_program.has_value();
+        }))
+        system_.configure_vxm_output_block_destination(3, Hemisphere::East);
     instruction_prefill_cycles_=0;
     if(!timed) {
         load_queue_programs_into_icu(initialQueues,system_.icu(),program.hardware.mxms_per_hemisphere,nullptr,false);

@@ -1,7 +1,7 @@
-"""Versioned index over XLA's native save directory and logical ABI checks.
+"""Versioned index over the torch.export archive and logical ABI checks.
 
 The text reader only recognizes static ranked tensor function signatures. It
-does not verify the MLIR operation body; use stablehlo-opt for that check.
+does not verify the MLIR operation body; use ftlpu_opt for that check.
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ def tensor_spec(tensor) -> dict:
 
 def capture_signature(exported, model=None) -> dict:
     # Some torch versions retain mutable ATen operations until functionalizing
-    # the graph. Inspect that signature too: XLA performs functionalization and
-    # then discards mutation outputs. Do not mistake an in-place local tensor
+    # the graph. Check the functional signature for mutation outputs.
+    # Do not mistake an in-place local tensor
     # operation (e.g. mask construction) for a model-state mutation.
     if any(node.op == "call_function" and getattr(getattr(node.target, "_schema", None), "is_mutable", False)
            for node in exported.graph.nodes):
@@ -69,7 +69,7 @@ def capture_signature(exported, model=None) -> dict:
     nodes = {node.name: node for node in exported.graph.nodes}
     outputs = []
     for spec in exported.graph_signature.output_specs:
-        # XLA currently removes BUFFER_MUTATION outputs. Silently losing them
+        # Implicit BUFFER_MUTATION outputs are outside the bundle ABI and
         # would change state semantics. A wrapper can expose state as tensors.
         if spec.kind.name != "USER_OUTPUT":
             raise ValueError(f"exporter cannot preserve {spec.kind.name}; expose state as "
@@ -120,7 +120,7 @@ def ir_signature(text: str) -> dict:
     entries = list(re.finditer(r"func\.func\s+(?:(public|private)\s+)?@([\w.$-]+)\s*\(", text))
     public = [entry for entry in entries if entry[1] != "private"]
     if len(public) != 1:
-        raise ValueError("expected exactly one public StableHLO entry function")
+        raise ValueError("expected exactly one public Kernel entry function")
     entry = public[0]
     begin = entry.end() - 1
     end = _close(text, begin)
@@ -205,10 +205,17 @@ def native_index(root: Path, capture: dict, configured_inputs: list[dict]) -> di
         name = meta["name"]
         if path.name != name + ".meta":
             raise ValueError("metadata filename and function name disagree")
-        mlir = f"functions/{name}.mlir"
-        bytecode = f"functions/{name}.bytecode"
-        _file(root, bytecode)
-        abi = ir_signature(_file(root, mlir).read_text(encoding="utf-8"))
+        if meta.get("format") != "torch.export":
+            raise ValueError("expected a torch.export function archive")
+        archive = f"functions/{name}.pt2"
+        mlir = f"functions/{name}.mlir" if meta.get("kernel") else None
+        artifacts = [archive]
+        if mlir:
+            artifacts.append(mlir)
+            abi = ir_signature(_file(root, mlir).read_text(encoding="utf-8"))
+        else:
+            abi = {"name": name, "inputs": [_signature(item) for item in capture["inputs"]],
+                   "outputs": [_signature(item) for item in capture["outputs"]]}
         input_specs = [_signature(spec) for spec in meta["input_signature"]]
         output_specs = [_signature(spec) for spec in meta["output_signature"]]
         if abi["inputs"] != input_specs or abi["outputs"] != output_specs:
@@ -258,14 +265,13 @@ def native_index(root: Path, capture: dict, configured_inputs: list[dict]) -> di
         if used_users | unused != set(range(len(users))):
             raise ValueError("exporter metadata omits user input locations")
         functions.append({"name": name, "ir_entry": abi["name"], "mlir": mlir,
-                          "bytecode": bytecode, "metadata": path.relative_to(root).as_posix(),
+                          "archive": archive, "metadata": path.relative_to(root).as_posix(),
                           "arguments": arguments, "outputs": output_specs,
                           "unused_input_positions": sorted(unused),
                           "input_pytree": meta.get("input_pytree_spec"),
                           "output_pytree": meta.get("output_pytree_spec"),
                           "artifact_sha256": {relative: hashlib.sha256(_file(root, relative).read_bytes()).hexdigest()
-                                              for relative in (mlir, bytecode)},
-                          "exporter_stablehlo_version": meta.get("stablehlo_version")})
+                                              for relative in artifacts}})
     if len(functions) != 1:
         raise ValueError("bundle v1 expects one exported function")
     for tensor in tensors:
@@ -343,7 +349,7 @@ def _sealed_files(manifest: dict, verification: dict) -> set[str]:
     paths = {"manifest.json", "configuration.json", manifest["capture_signature"], manifest["capture_graph"]}
     paths.update(item["file"] for item in manifest["tensors"] + manifest["constants"])
     for function in manifest["functions"]:
-        paths.update(function[key] for key in ("mlir", "bytecode", "metadata"))
+        paths.update(function[key] for key in ("mlir", "archive", "metadata") if function.get(key))
     paths.update(item["file"] for item in verification["reference_outputs"])
     paths.update(item["file"] for item in verification.get("actual_outputs", []))
     if "backend_profile" in manifest:

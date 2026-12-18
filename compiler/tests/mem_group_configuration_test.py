@@ -21,7 +21,7 @@ def main():
     output = a.output_dir/'kernel.mlir'
     source.write_text(json.dumps(config),encoding='utf-8')
     command = [str(a.tool),'--input',str(a.input),'--output',str(output),
-        '--pipeline','ftlpu-stablehlo-to-kernel','--target-config',str(source)]
+        '--pipeline','ftlpu-verify-kernel','--target-config',str(source)]
     subprocess.run(command,check=True)
     lowered = output.read_text(encoding='utf-8')
     for field in ('tile_rows = 8 : i64','mem_slices_per_register_group = 4 : i64',

@@ -24,7 +24,7 @@ def run(
         pipeline,
     ]
     if target_config is not None:
-        command.extend(["--target-config", str(target_config)])
+        command.extend(["--target-config", str(target_config), "--weight-bank", "1"])
     subprocess.run(command, check=True)
 
 
@@ -33,11 +33,11 @@ def main() -> None:
     parser.add_argument("--tool", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--legacy-target-config", type=Path)
+    parser.add_argument("--target-config", type=Path, required=True)
     args = parser.parse_args()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    run(args.tool, args.input, args.output, "ftlpu-stablehlo-to-tensor")
+    run(args.tool, args.input, args.output, "ftlpu-kernel-to-tensor", args.target_config)
     text = args.output.read_text(encoding="utf-8")
 
     expected_counts = {
@@ -118,42 +118,31 @@ def main() -> None:
     if text.count("memory_plan =") != 11:
         raise AssertionError("every Tensor attention task must expose its local sub-plan")
 
-    required_layouts = (
-        'kind = "fp16_pair_planar"',
-        'kind = "fp16_value_x16"',
-        "base_row = 7800 : i64",
-        'kind = "fp16_probability_x16"',
-        "base_row = 6000 : i64",
-        'kind = "fp16_probability_diagonal"',
-        "base_row = 7000 : i64",
-        'kind = "fp16_rope_fifo_x16"',
-        'kind = "fp16_causal_mask_tile"',
-        "base_row = 8128 : i64",
-    )
-    missing = [item for item in required_layouts if item not in text]
-    if missing:
-        raise AssertionError(f"Tensor attention physical layout is missing: {missing}")
+    # Verify each allocation against its own layout. Tiled weights may
+    # change placement, so unrelated addresses cannot satisfy this check.
+    assert 'kind = "fp16_pair_planar"' in text
+    expected_layouts = {
+        "fp16_value_x16": 96,
+        "fp16_probability_x16": 576,
+        "fp16_probability_diagonal": 576,
+        "fp16_rope_fifo_x16": 2304,
+        "fp16_causal_mask_tile": 31,
+    }
+    for kind, rows in expected_layouts.items():
+        placements = re.findall(
+            rf'base_row = (\d+) : i64,[^{{}}]*?instruction_count = (\d+) : i64, kind = "{kind}"',
+            text,
+        )
+        if not placements or any(int(n) != rows or int(base) + rows > 8192 for base, n in placements):
+            raise AssertionError(f"invalid LPU32 {kind} placement {placements}")
+    assert "head_block_stride = 128 : i64" in text
 
     roundtrip = args.output.with_suffix(".roundtrip.mlir")
-    run(args.tool, args.output, roundtrip, "ftlpu-stablehlo-to-kernel")
+    run(args.tool, args.output, roundtrip, "ftlpu-verify-kernel")
     roundtrip_text = roundtrip.read_text(encoding="utf-8")
     for operation, expected in expected_counts.items():
         if roundtrip_text.count(operation) != expected:
             raise AssertionError(f"{operation} did not survive parse/print roundtrip")
-
-    if args.legacy_target_config is not None:
-        legacy_output = args.output.with_name("attention.legacy.tensor.mlir")
-        run(
-            args.tool,
-            args.input,
-            legacy_output,
-            "ftlpu-stablehlo-to-tensor",
-            args.legacy_target_config,
-        )
-        legacy_text = legacy_output.read_text(encoding="utf-8")
-        if 'kind = "fp16_pair_planar"' not in legacy_text:
-            raise AssertionError("legacy target did not select planar Vector attention")
-
 
 if __name__ == "__main__":
     main()

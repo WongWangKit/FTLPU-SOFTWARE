@@ -137,7 +137,7 @@ int main(int argc,char** argv) try {
         shared?root/"program.ftlpu":root/("core"+std::to_string(lengths[t]))/"program.ftlpu",false,t);
     if(tableNames.size()!=coreCalls)throw std::runtime_error("compiler must provide one complete key ingress per invocation");
     auto dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},ftlpu::hw::config::kDmaFifoDepthVectors,
-        ftlpu::SystemHardwareConfiguration{},ftlpu::SxmTransposeArchitecture::Fifo);
+        ftlpu::SystemHardwareConfiguration{});
     std::clog<<"initializing staged ModelSession"<<std::endl;
     ModelSession session(*dma);session.enable_execution_trace();session.load(std::move(package));
     for(const auto& [n,b]:inputs)session.set_input(n,b);

@@ -1,3 +1,4 @@
+#include "native_program_fixture.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/issue_inspector.hpp"
@@ -49,130 +50,31 @@ try {
             && physical.used_slots == 3,
         "physical iMEM accounting did not preserve the two-word MEM_WRITE_SYNC packet");
 
-    // A drain split must preserve absolute issue cycles and raw header bits.
-    BinaryProgram segmented;
-    segmented.max_cycle=25;
-    segmented.timelines.push_back({"node.imem.drain.test",0,20});
-    VxmLaneAluInstruction lane{};
-    lane.operation=VxmAluOpcode::Bypass;
-    lane.lhs=VxmLaneOperand::Imm(1.f);
-    lane.rhs=VxmLaneOperand::Imm(1.f);
-    const auto instruction=isa::encode_vxm_instruction(0,VxmChainDepth::Two,lane);
-    QueueProgram queue{QueueKind::Vxm,0,{}};
-    for(auto waitCycles:{3u,21u}) {
-        if(waitCycles)queue.commands.push_back({isa::encode_icu_nop(waitCycles)});
-        queue.commands.push_back(QueueCommand{0,InstructionKind::Vxm,3,{std::uint32_t(instruction.control),std::uint32_t(instruction.control>>32),instruction.immediate_bits,0}});
-    }
-    segmented.hardware.icu_vxm_imem_depth=queue.commands.size()/2;
-    segmented.queues.push_back(queue);
-    const auto parts=split_resident_program_at_drains(segmented);
-    require(parts.size()==2,"expected two resident segments");
-    std::vector<std::size_t> issued;
-    std::size_t offset=0;
-    for(const auto& part:parts) {
-        require(analyze_physical_imem(part).fits(),"segment exceeds iMEM");
-        // Legacy split packets are planner inputs, not executable NVX1 images.
-        const auto logical = inspect_logical_issues(part);
-        require(logical.queues.size() == 1 && logical.queues.front().issues.size() == 1,
-            "split lost or duplicated a launch");
-        const auto& issue = logical.queues.front().issues.front();
-        require(issue.instruction.words == queue.commands.back().words,
-            "split changed VXM instruction bits");
-        issued.push_back(offset + issue.cycle);
-        offset+=part.max_cycle;
-    }
-    require(issued==std::vector<std::size_t>{3,25},"drain changed issue timing");
-    segmented.weight_page_uses.emplace_back();
-    bool rejected=false;
-    try { static_cast<void>(split_resident_program_at_drains(segmented)); }
-    catch(const std::invalid_argument&) { rejected=true; }
-    require(rejected,"resident split must not bypass paged execution");
-
-    // Common-clock compute reload must leave an unsplit MEM queue running.
-    BinaryProgram common;
-    common.common_barrier_protocol=true;common.max_cycle=2200;
-    common.timelines={{"imem.drain.compute",0,1100}};
-    QueueProgram waits{QueueKind::Vxm,0,{}};
-    const auto appendRun=[](QueueProgram& q,std::size_t delay,bool tail) {
-        VxmLaneAluInstruction lane{};
-        lane.operation=VxmAluOpcode::Bypass;
-        lane.lhs=tail?VxmLaneOperand::Previous():VxmLaneOperand::Imm(1.f);
-        lane.rhs=VxmLaneOperand::Imm(1.f);
-        lane.output_type=VxmCastTarget::BFloat16;
-        if(tail)lane.output_stream=0;
-        const auto instruction=isa::encode_vxm_instruction(q.index,VxmChainDepth::Two,lane);
-        if(delay)q.commands.push_back({isa::encode_icu_nop(delay)});
-        q.commands.push_back(QueueCommand{0,InstructionKind::Vxm,3,{std::uint32_t(instruction.control),std::uint32_t(instruction.control>>32),instruction.immediate_bits,0}});
-    };
-    appendRun(waits,3,false);
-    for(std::size_t i=0;i<2100;++i)
-        waits.commands.push_back(encode_icu_control_raw_word(IcuControlInstruction::Nop(1)));
-    appendRun(waits,0,false);
-    common.queues.push_back(waits);
-    QueueProgram tail{QueueKind::Vxm,1,{}};
-    appendRun(tail,3,true);appendRun(tail,2100,true);
-    common.queues.push_back(tail);
+    // Both resident launches and the independent MEM queue use absolute time.
+    BinaryProgram executable;
+    executable.max_cycle = 2200;
+    executable.native_compute_images.push_back(test::vector_image({3, 2104}));
     QueueCommand read{};
     read.command=static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
     read.instruction_kind=InstructionKind::Mem;read.word_count=2;
     const auto bits=isa::encode_mem_instruction(MemInstruction::Read(0,StreamId::East(0)));
     read.words[0]=static_cast<std::uint32_t>(bits);read.words[1]=static_cast<std::uint32_t>(bits>>32);
-    common.queues.push_back({QueueKind::Mem,0,{
+    executable.queues.push_back({QueueKind::Mem,0,{
         encode_icu_control_raw_word(IcuControlInstruction::Nop(100)),read,
         encode_icu_control_raw_word(IcuControlInstruction::Nop(1999)),read}});
-    auto identified = common;
-    identified.target_name = "compute_reload_identity_fixture";
-    identified.target_abi ^= 1;
-    const auto planned = plan_compute_imem_segments(identified);
-    require(planned.size() == 1, "coalesced NOP waits should fit a single validated image");
-    for (const auto& part : planned) {
-        require(part.target_name == identified.target_name && part.target_abi == identified.target_abi,
-            "compute segment export must preserve target identity");
-        for (const auto& q : part.queues)
-            require(q.kind == QueueKind::Vxm, "compute reload must not select MEM");
-    }
-    auto missingDrain = common;
-    missingDrain.timelines.clear();
-    rejected = false;
-    try { static_cast<void>(plan_compute_imem_segments(missingDrain)); }
+    const auto report = analyze_physical_imem(executable);
+    require(report.fits(), "native program exceeds target capacity");
+    const auto images = prepare_program_images(executable, 0);
+    require(images.size() == 2 && images.back().descriptor.storage == ProgramStorage::NativeVxm,
+            "expected separate MEM and NVX1 storage");
+    auto bad = executable;
+    bad.hardware.icu_mem_imem_depth = 1;
+    bool rejected = false;
+    try { rejected = !analyze_physical_imem(bad).fits(); }
     catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "compute reload must reject overflow without a compiler drain");
-    auto badMem = common;
-    badMem.hardware.icu_mem_imem_depth = 1;
-    rejected = false;
-    try { static_cast<void>(plan_compute_imem_segments(badMem)); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "compute reload must not hide MEM iMEM overflow");
-    auto system=std::make_unique<TspSliceSystem>();
+    require(rejected, "native compute hid MEM overflow");
+    auto system = std::make_unique<TspSliceSystem>();
     CModelRuntime runtime(*system);
-    rejected = false;
-    try { runtime.load(common); }
-    catch (const std::invalid_argument& e) {
-        rejected = std::string(e.what()).find("requires lowering to NVX1") != std::string::npos;
-    }
-    require(rejected,"a legacy VXM program must not execute as an NVX1 image");
-
-    // Issue the same two-stage chain on the physical resident controller.
-    // Preserve both launch times from the planner and the independent MEM IQ.
-    const auto logical = inspect_logical_issues(planned.front());
-    require(logical.queues.size() == 1 && logical.queues.front().issues.size() == 2,
-            "coalescing changed the number of launches");
-    const auto& launches = logical.queues.front().issues;
-    require(launches[0].cycle == 3 && launches[1].cycle == 2104,
-            "coalescing changed the absolute VXM issue cycle");
-    VxmCommand command;
-    command.resident.config.active[0] = command.resident.config.active[1] = true;
-    command.resident.config.words[0] = (1u << 3) | (1u << 5);
-    command.resident.config.words[1] = 0;  // Forward the head through the tail.
-    command.immediate[0] = 0x3c00;
-    VxmProgram native;
-    for (const auto& issue : launches)
-        native.runs.push_back({static_cast<std::uint32_t>(issue.cycle),command,false});
-    BinaryProgram executable;
-    executable.max_cycle = common.max_cycle;
-    executable.queues.push_back(common.queues.back());
-    executable.native_compute_images.push_back({NativeComputeImage::Kind::Vxm,0,
-        encode_vxm_program_image(native)});
     runtime.load(executable);
     const auto run_window = [&] {
         std::array<unsigned,16> seen{};

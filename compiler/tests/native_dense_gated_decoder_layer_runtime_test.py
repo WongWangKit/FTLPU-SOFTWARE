@@ -38,7 +38,7 @@ def main():
         inputs.append(str(path)+(f'\t{scales[roles[i]]:.9e}' if dtype=='i8' else ''))
     (out/'inputs.txt').write_text('\n'.join(inputs)+'\n')
     common=['--target-config',str(a.target_config.resolve()),'--weight-bank','0',
-        '--mxm-execution','vector','--ffn-schedule','fused','--projection-rope-overlap','off']
+        '--mxm-execution','ws','--ffn-schedule','fused','--projection-rope-overlap','off']
     for src,dst,pipeline in [('layer.kernel.mlir','layer.stream.mlir','ftlpu-kernel-to-stream'),
                            ('layer.stream.mlir','layer.schedule.mlir','ftlpu-stream-to-schedule')]:
         subprocess.run([str(a.opt.resolve()),'--input',str(out/src),'--output',str(out/dst),

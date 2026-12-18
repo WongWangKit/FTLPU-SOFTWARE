@@ -622,7 +622,8 @@ mlir::LogicalResult lowerElementwise(mlir::IRRewriter& rewriter,
                     "invalid distributed elementwise address");
         }
         const auto primaryColumn = [](int64_t stage) { return stage; };
-        const int64_t primaryInputStream = 32;
+        // Match the SR group populated by emitOperand on this hemisphere.
+        const int64_t primaryInputStream = 32 + hemisphere * 16;
         auto sum = create_vxm(rewriter, op.getLoc(),
             op.getLhs(), op.getRhs(), type, vxmCycle - 1,
             primaryColumn(0), scalarMultiply ? "multiply" : "add",

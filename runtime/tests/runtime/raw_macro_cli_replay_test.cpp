@@ -16,17 +16,6 @@ static std::array<std::uint32_t, 4> bits(const MemInstruction& instruction)
     return {static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32), 0, 0};
 }
 
-static std::array<std::uint32_t, 4> bits(const MxmControlInstruction& instruction)
-{
-    const auto value = isa::encode_mxm_instruction(instruction);
-    return {static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32), 0, 0};
-}
-
-static std::array<std::uint32_t, 4> bits(const MxmDequantInstruction& instruction)
-{
-    return {static_cast<std::uint32_t>(isa::encode_mxm_dequant_instruction(instruction)), 0, 0, 0};
-}
-
 template <typename Queue>
 static void replay(Queue& queue, const rt::LogicalQueueTimeline& reference,
     std::size_t maxCycle)
@@ -86,8 +75,7 @@ try {
     std::size_t issues = 0;
     for (const auto& queue : macro.queues) {
         if (queue.commands.empty()) continue;
-        if (queue.kind != rt::QueueKind::Mem && queue.kind != rt::QueueKind::MxmLoad
-            && queue.kind != rt::QueueKind::MxmCompute && queue.kind != rt::QueueKind::MxmDequant
+        if (queue.kind != rt::QueueKind::Mem
             && queue.kind != rt::QueueKind::SxmTranspose && queue.kind != rt::QueueKind::SxmPermute)
             continue;
         if (!queue.requires_raw_macro)
@@ -96,13 +84,8 @@ try {
             return item.kind == queue.kind && item.index == queue.index;
         });
         if (reference == expected.queues.end()) throw std::runtime_error("reference queue is missing");
-        const auto local = macro.hardware.mxms_per_hemisphere;
-        const auto physical = queue.index / local * hw::kMxmsPerHemisphere + queue.index % local;
         switch (queue.kind) {
         case rt::QueueKind::Mem: replay(icu->mem_iq(queue.index), *reference, macro.max_cycle); break;
-        case rt::QueueKind::MxmLoad: replay(icu->mxm_load_iq(physical), *reference, macro.max_cycle); break;
-        case rt::QueueKind::MxmCompute: replay(icu->mxm_compute_iq(physical), *reference, macro.max_cycle); break;
-        case rt::QueueKind::MxmDequant: replay(icu->mxm_dequant_iq(physical), *reference, macro.max_cycle); break;
         case rt::QueueKind::SxmTranspose: replay(icu->sxm_transpose_iq(static_cast<Hemisphere>(queue.index)), *reference, macro.max_cycle); break;
         case rt::QueueKind::SxmPermute: replay(icu->sxm_permute_iq(static_cast<Hemisphere>(queue.index)), *reference, macro.max_cycle); break;
         default: break;

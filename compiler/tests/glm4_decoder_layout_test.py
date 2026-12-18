@@ -22,13 +22,13 @@ def main():
         ffn_hidden_size=13696, num_attention_heads=32, multi_query_group_num=2,
         kv_channels=128, num_layers=40, rmsnorm=True, multi_query_attention=True,
         add_qkv_bias=True, add_bias_linear=False, layernorm_epsilon=1.5625e-7))
-    source = a.output_dir/'decoder.stablehlo.mlir'
+    source = a.output_dir/'decoder.kernel.mlir'
     output = a.output_dir/'decoder.tensor.mlir'
     source.write_text(source_ir(config, 'glm4_9b_layout'), encoding='utf-8')
     subprocess.run([str(a.tool), '--input', str(source), '--output', str(output),
         '--target-config', str(a.target_config), '--weight-bank', '1',
         '--projection-rope-overlap', 'off', '--mxm-execution', 'ws',
-        '--pipeline', 'ftlpu-stablehlo-to-tensor'], check=True)
+        '--pipeline', 'ftlpu-kernel-to-tensor'], check=True)
     ir = output.read_text(encoding='utf-8')
     bank_rows = json.loads(a.target_config.read_text(encoding='utf-8-sig'))['mem']['rows_per_bank']
     for name in ('causal_mask', 'causal_mask_mxm1'):

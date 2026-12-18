@@ -1,12 +1,13 @@
 # FTLPU 编译器架构
 
+编译器以 Kernel IR 为输入。原生投影和 FFN 在 Tensor 分配后直接生成 NMX2/NVX1。详见[前端说明](../../tools/README.frontend.md)。下文中的 Block8 性能记录属于历史版本。
+
 [English](compiler_architecture.md) | [简体中文](compiler_architecture.zh-CN.md)
 
 本文确定第一阶段 LPU 后端的编译器分层：
 
 ```text
-ONNX / PyTorch / TensorFlow
-  -> StableHLO
+Kernel generators / supported torch.export graphs
   -> FTLPU kernel IR
   -> FTLPU Plan IR
   -> FTLPU tensor IR
@@ -25,19 +26,18 @@ ONNX / PyTorch / TensorFlow
 
 | 需要停留的产物 | `ftlpu-opt --pipeline` | 实际 pass 顺序 |
 | --- | --- | --- |
-| Kernel IR | `ftlpu-stablehlo-to-kernel` | P1 |
+| Kernel IR | `ftlpu-verify-kernel` | P1 |
 | Plan IR | `ftlpu-kernel-to-plan` | P2a |
-| Tensor IR | `ftlpu-stablehlo-to-tensor` | P1 → P2a → P2b |
-| Stream IR | `ftlpu-stablehlo-to-stream` | P1 → P2a → P2b → P3 |
-| 已验证的 Schedule IR | `ftlpu-stablehlo-to-schedule` | P1 → P2a → P2b → P3 → P4 → P5 → P6 |
-| Command IR | `ftlpu-stablehlo-to-commands` | P1 → P2a → P2b → P3 → P4 → P5 → P6 → P7 |
+| Tensor IR | `ftlpu-kernel-to-tensor` | P2a → P2b |
+| Stream IR | `ftlpu-kernel-to-stream` | P2a → P2b → P3 |
+| 已验证的 Schedule IR | `ftlpu-kernel-to-schedule` | P2a → P2b → P3 → P4 → P5 → P6 |
+| Command IR | `ftlpu-kernel-to-commands` | P2a → P2b → P3 → P4 → P5 → P6 → P7 |
 | 从 Schedule IR 生成 Command IR | `ftlpu-schedule-to-commands` | P5 → P6 → P7 |
 
-StableHLO 是主要的前端/共同模型 IR 边界。IREE 是参考编译器框架和对比工具，不是 LPU 后端必须永久依赖的 IR。
 
 ## Kernel、Plan 和物理 Tensor
 
-Kernel 和 StableHLO 编译入口共用 Kernel → Plan → Tensor。普通函数的 Plan 记录融合组、参数端口、存储类别和最后使用点。带逻辑输入的整图还记录 tile 顺序、每个结果的消费者、公开输出和相对寻址方式。使用保存的 Plan 时，物理分配必须满足相应的布局和端口约束。资源冲突会报告出错的端口或对象，供重新规划。
+编译从以下三个阶段开始。 Kernel → Plan → Tensor。普通函数的 Plan 记录融合组、参数端口、存储类别和最后使用点。带逻辑输入的整图还记录 tile 顺序、每个结果的消费者、公开输出和相对寻址方式。使用保存的 Plan 时，物理分配必须满足相应的布局和端口约束。资源冲突会报告出错的端口或对象，供重新规划。
 
 以下命令分别保存 Plan、物理 Tensor、排程和可执行程序。第二条命令写出已绑定的 tile、输入输出和临时缓冲。请在各次调用中使用相同的目标配置和策略。
 
@@ -90,24 +90,12 @@ Flash attention 的 Q 端口可直接读取生产者的完整通道字。K、V �
 
 表中的组合 pipeline 名称只是 driver 选择，不是额外 pass。decoder-layer runtime 流程可以停在任意中间 IR 做测试；完整路径通过 P7 到达 Command IR，再调用 `ftlpu-translate` 写出二进制。
 
-当前仓库中没有由前端自动导出的 `forward.mlir`。decoder 测试从 `compiler/examples/smollm2_135m_decoder_layer/decoder_layer_seq128.stablehlo.mlir` 开始；Hugging Face importer 提供真实权重和 golden 数据，但不负责自动导出计算图。
-
-### StableHLO 边界
-
-StableHLO 表达框架导入后的前端模型语义：
-
-- matmul 和 batched matmul 表达为 `stablehlo.dot_general`；
-- convolution 表达为 `stablehlo.convolution`；
-- elementwise 和 activation 使用 StableHLO 算术操作；
-- 显式记录 tensor shape、元素类型和 broadcast 语义。
-
-该边界让 LPU 编译器不受 ONNX、PyTorch 和 TensorFlow 图格式差异影响。
 
 ### FTLPU Kernel IR
 
 Kernel IR 是第一层由 FTLPU 自有的编译器 IR，负责：
 
-- 把 StableHLO op 规范化为小规模、面向 LPU 的 kernel 集合；
+- 把模型计算 规范化为小规模、面向 LPU 的 kernel 集合；
 - 将每个 kernel 映射到 MXM、VXM 等具体 LPU 功能单元；
 - 使用可复用的 `matmul`、`batch_matmul`、`rope`、`softmax`、`transpose`、`swish` 和 elementwise 等计算原语；
 - 验证 LPU 支持的静态 shape 和元素类型；
@@ -117,14 +105,14 @@ Kernel IR 是第一层由 FTLPU 自有的编译器 IR，负责：
 
 #### 选择 Triton W8A16 实现
 
-`ftlpu-compile --triton-kernels manifest.json` 为 StableHLO 或 Kernel 输入启用可选实现。`ftlpu-opt` 接受同一参数，可导出 Kernel、Stream、Schedule 和 Command IR。选择 pass 在 Kernel IR 上匹配独立 Linear、FFN 和 Attention 的 Q/K/V 投影，校验静态 `M/N/K`、BF16 激活、INT8 权重、逐张量 scale、分块和目标布局。TTIR 描述每个 kernel 的计算与逻辑分块，FTLPU lowering 决定 SRAM、流路由、权重缓冲和指令时序。
+`ftlpu-compile --triton-kernels manifest.json` 为 Kernel IR 输入启用可选实现。`ftlpu-opt` 接受同一参数，可导出 Kernel、Stream、Schedule 和 Command IR。选择 pass 在 Kernel IR 上匹配独立 Linear、FFN 和 Attention 的 Q/K/V 投影，校验静态 `M/N/K`、BF16 激活、INT8 权重、逐张量 scale、分块和目标布局。TTIR 描述每个 kernel 的计算与逻辑分块，FTLPU lowering 决定 SRAM、流路由、权重缓冲和指令时序。
 
 离线使用 Triton 3.8 生成 TTIR 和 JSON。示例中的 scale 应取自模型里对应投影。`--programs` 是 `N / BLOCK_N`，可重复使用 `--candidate TTIR PROGRAMS` 导入其他分块或投影。Gate/Up + SwiGLU 模板用 `--scale` 指定 Gate scale，再加 `--up-scale` 指定 Up scale。
 
 ```powershell
 python compiler/tools/triton_w8a16_kernel.py linear.ttir --m 32 --n 256 --k 128 --block-n 256 --scale 0.00087738037109375
 python compiler/tools/import_triton_w8a16.py linear.ttir manifest.json --programs 1
-ftlpu-compile --input projection.stablehlo.mlir --output projection.ftlpu --mxm-execution vector --triton-kernels manifest.json
+ftlpu-compile --input projection.kernel.mlir --output projection.ftlpu --mxm-execution vector --triton-kernels manifest.json
 ```
 
 选择层按目标 ABI 和形状使用实测候选，优先选周期更低的实现，周期相同时优先选指令体积更小的实现。缺少实测候选时回退到现有调度。`--triton-block-n 64|128|256` 用于强制验证候选，形状、scale、分块或布局不符时会报错。FFN Down 通过同一接口接收 Linear 配置。分页 Down 以硬件输出波为边界，首版实测 Down 保留现有执行时序。Gate/Up 两路主结果仍经 MEM，VXM 链保留 Gate 原值，可省去额外的 Gate 临时副本。
@@ -150,7 +138,7 @@ python compiler/tests/triton_qwen_projection_experiment.py --weights "$work/expe
 ```powershell
 python compiler/tools/triton_w8a16_kernel.py linear.ttir --m 64 --n 256 --k 256 --block-m 64 --block-n 128 --block-k 64 --scale 0.015625
 python compiler/tools/import_triton_w8a16.py linear.ttir manifest.json --programs 2 --row-programs 1
-ftlpu-compile --input projection.stablehlo.mlir --output projection.ftlpu --mxm-execution vector --target-config $target --triton-kernels manifest.json --triton-loop-order knm
+ftlpu-compile --input projection.kernel.mlir --output projection.ftlpu --mxm-execution vector --target-config $target --triton-kernels manifest.json --triton-loop-order knm
 python compiler/tests/triton_linear_tiling_experiment.py --build-dir $build --target-config $target --output-dir out/triton-linear-tiling/small --suite small
 ```
 
@@ -174,7 +162,7 @@ python compiler/tests/triton_linear_tiling_experiment.py --build-dir $build --ta
 python compiler/tests/triton_qwen_ffn_experiment.py --weights "$work/dense" --build-dir $build --target-config $target --output-dir "$tune/dense" --tune
 $sweeps = @("$tune/linear-64x256x256/tuning.json", "$tune/dense/tuning.json")
 python compiler/tools/make_triton_tuning_table.py --target-config $target --output "$tune/table.json" --manifest-output "$tune/manifest.json" @sweeps
-ftlpu-compile --input "$tune/linear-64x256x256/projection.stablehlo.mlir" --output "$tune/linear.ftlpu" --mxm-execution vector --target-config $target --triton-kernels "$tune/manifest.json" --triton-tuning "$tune/table.json"
+ftlpu-compile --input "$tune/linear-64x256x256/projection.kernel.mlir" --output "$tune/linear.ftlpu" --mxm-execution vector --target-config $target --triton-kernels "$tune/manifest.json" --triton-tuning "$tune/table.json"
 python compiler/tests/triton_tuning_selection_test.py --build-dir $build --target-config $target --table "$tune/table.json" --manifest "$tune/manifest.json" --output-dir "$tune/verify" @sweeps
 ```
 
@@ -225,7 +213,7 @@ Attention 在 Tensor 层同样表示为 primitive SSA 图。Query、key、value 
 
 #### 当前 SmolLM2-135M decoder-layer profile
 
-完整 decoder-layer 测试使用手写的 Standard StableHLO 函数：序列长度 128、hidden size 576、9 个 query head、3 个 KV head、head dimension 64，以及 1536 维 FFN hidden。当前计算图为：
+完整 decoder-layer 测试使用手写的 Kernel IR 函数：序列长度 128、hidden size 576、9 个 query head、3 个 KV head、head dimension 64，以及 1536 维 FFN hidden。当前计算图为：
 
 ```mermaid
 flowchart TB
@@ -325,7 +313,7 @@ Stream IR 将 MEM 中的 tensor tile 映射到 LPU stream：
 
 Stream allocator 内部使用 SSA op 顺序判断 stream range 能否安全复用，但不会在 Stream IR 中输出逻辑 lifetime stage。精确发射和到达 cycle 由 Stream-to-Schedule 分配。
 
-公开 Stream IR 中的 FFN 也已经拆成 primitive 图。Gate 和 up 分别表示为 `ftlpu.stream.matmul_task`，共享一条 activation route，并使用各自的反量化 weight route。`swish_task` 和 `kind = "multiply"` 的 `elementwise_task` 显式表达 VXM 数据流以及东西半球的两份 hidden allocation。随后，两条 hidden MEM-to-MXM route 分别送入两个 down matmul task；最后由 `kind = "add_quant"` 的 `elementwise_task` 合并 partial，并持有最终 result allocation。每个 matmul task 都显式记录 MXM unit、weight buffer 和 result stream range。当前 Stream-to-Schedule 会在内部把该图整理为已有 scheduler descriptor，但 StableHLO-to-Stream pipeline 不会输出 compound FFN op。
+公开 Stream IR 中的 FFN 也已经拆成 primitive 图。Gate 和 up 分别表示为 `ftlpu.stream.matmul_task`，共享一条 activation route，并使用各自的反量化 weight route。`swish_task` 和 `kind = "multiply"` 的 `elementwise_task` 显式表达 VXM 数据流以及东西半球的两份 hidden allocation。随后，两条 hidden MEM-to-MXM route 分别送入两个 down matmul task；最后由 `kind = "add_quant"` 的 `elementwise_task` 合并 partial，并持有最终 result allocation。每个 matmul task 都显式记录 MXM unit、weight buffer 和 result stream range。当前 Stream-to-Schedule 会在内部把该图整理为已有 scheduler descriptor，但 Kernel-to-Stream pipeline 不会输出 compound FFN op。
 
 Attention 同样表示为 SSA 连接的 primitive 图：query/key/value `projection_task` 连接两个 `rope_task`，随后依次连接 QK `batch_matmul_task`、`softmax_task`、probability/value `transpose_task`、PV `batch_matmul_task` 和 output `projection_task`。每条 route 只挂在实际拥有该传输的 task 上，不再把一份全局 route 数组复制到每个 projection。共享的物理 memory plan 由 output projection 唯一持有；Schedule analysis 会在分配精确 cycle 前收集并校验完整图。公开 Stream IR 不再包含过时的 compound `ftlpu.stream.attention`。
 
@@ -357,7 +345,7 @@ FFN 使用可复用的 WeightLoad、Projection、Swish 和 DownProjection schedu
 
 `mxm_block_compute_enabled` 是硬件能力位。`--mxm-execution auto|legacy|block8` 只表达编译策略：`auto` 仅在 target 和算子都合法时选择 Block8，`legacy` 禁用该优化，`block8` 要求目标支持该能力，但不能在不支持的硬件上凭空开启 Block8。
 
-通用 W8A16 linear projection、FFN 和 Attention projection 都已接入该策略。Attention 的 Q/K/V 与 O projection 使用 MXM 本地 INT8 反量化和 Block8 compute；激活乘激活的 QK、PV 仍使用 Vector compute。projection 的两个 32-column half 分别使用独立 weight buffer，并以 4-cycle Block8 issue 交错执行。wavefront IW 只在上一条 compute 已经消费某一 weight column 后才覆盖该列，因此 dequant/load 可以与 compute 重叠且不会破坏在途 tile。最后一个 partial 使用 MXM accumulator 内建的 BF16 `stream + clear` 路径。Q/K 将 MXM 的 16 条 westbound result stream 写入 MEM staging FIFO，RoPE 再以每 cycle 一个 token 的速度排水，同时下一段 MXM projection 继续运行；RoPE 的 VXM 结果使用 east streams 20..23，避开并行 MXM 的生产流。Query RoPE 直接写入共享 KV head 所在半球，删除原有的 projection 尾部 VXM pass。标准 StableHLO 中的 Q/K projection bias add 会在 MXM 结果舍入为 BF16 后，由两个独立 multiply 列产生乘积，再由 add/subtract 列完成 RoPE 组合；VXM ISA 不提供融合乘加或融合乘减。无 bias 的 V projection 仍可直接写入 distributed16 placement；存在 V bias 时，BF16 MXM 结果先经过 VXM add/bypass chain，再由 VXM 输出写入 distributed16 MEM。PV context 只重排一次成为可复用的 distributed16 O-projection input，O result 保持 distributed16，供后续 residual/RMSNorm 消费。O projection 让两个半球并发执行，singleton output group 在两个权重 buffer 间交替，下一 pair 的权重预取与上一 pair 的结果写回重叠，并把每个 Block8 结果直接写入源半球分片。SmolLM2-135M、seq_len=128 的完整 Attention schedule 从 127,907 cycle 降至 38,215 cycle，减少 70.12%；Q/K/V+RoPE、causal softmax、PV 和 O projection 均通过 CModel 数值基线。32x64x64 projection 在 CModel 上与 BF16 golden 完全一致，Schedule 从 legacy 的 195 cycle 降至 136 cycle。真实 SmolLM2-135M、4096 列 LM-head shard 从 83,136 cycle 降至 44,544 cycle，减少 46.42%，CModel 结果完全一致。
+通用 W8A16 linear projection、FFN 和 Attention projection 都已接入该策略。Attention 的 Q/K/V 与 O projection 使用 MXM 本地 INT8 反量化和 Block8 compute；激活乘激活的 QK、PV 仍使用 Vector compute。projection 的两个 32-column half 分别使用独立 weight buffer，并以 4-cycle Block8 issue 交错执行。wavefront IW 只在上一条 compute 已经消费某一 weight column 后才覆盖该列，因此 dequant/load 可以与 compute 重叠且不会破坏在途 tile。最后一个 partial 使用 MXM accumulator 内建的 BF16 `stream + clear` 路径。Q/K 将 MXM 的 16 条 westbound result stream 写入 MEM staging FIFO，RoPE 再以每 cycle 一个 token 的速度排水，同时下一段 MXM projection 继续运行；RoPE 的 VXM 结果使用 east streams 20..23，避开并行 MXM 的生产流。Query RoPE 直接写入共享 KV head 所在半球，删除原有的 projection 尾部 VXM pass。标准 FTLPU Kernel IR 中的 Q/K projection bias add 会在 MXM 结果舍入为 BF16 后，由两个独立 multiply 列产生乘积，再由 add/subtract 列完成 RoPE 组合；VXM ISA 不提供融合乘加或融合乘减。无 bias 的 V projection 仍可直接写入 distributed16 placement；存在 V bias 时，BF16 MXM 结果先经过 VXM add/bypass chain，再由 VXM 输出写入 distributed16 MEM。PV context 只重排一次成为可复用的 distributed16 O-projection input，O result 保持 distributed16，供后续 residual/RMSNorm 消费。O projection 让两个半球并发执行，singleton output group 在两个权重 buffer 间交替，下一 pair 的权重预取与上一 pair 的结果写回重叠，并把每个 Block8 结果直接写入源半球分片。SmolLM2-135M、seq_len=128 的完整 Attention schedule 从 127,907 cycle 降至 38,215 cycle，减少 70.12%；Q/K/V+RoPE、causal softmax、PV 和 O projection 均通过 CModel 数值基线。32x64x64 projection 在 CModel 上与 BF16 golden 完全一致，Schedule 从 legacy 的 195 cycle 降至 136 cycle。真实 SmolLM2-135M、4096 列 LM-head shard 从 83,136 cycle 降至 44,544 cycle，减少 46.42%，CModel 结果完全一致。
 
 RMSNorm 固定使用 VXM feedback Tensor/Stream/Schedule lowering。它的 Schedule emitter 统一协调 distributed MEM read、SXM permutation、VXM reduction 与 feedback、最终 FP32-to-FP16 cast、东西半球写入，以及可选的 VXM-to-MXM layout 恢复。旧的 MXM reduction lowering 及其命令行策略选项已删除。
 
@@ -408,7 +396,7 @@ Binary emission 按 queue 对扁平 command stream 分组，并根据绝对 cycl
 build-ftlpu-vs2026/compiler/ftlpu_lower/<测试名>/
 ```
 
-完整 FFN lowering 测试保留每个可见边界：`ffn.stablehlo.mlir`、`ffn.kernel.mlir`、`ffn.tensor.mlir`、`ffn.stream.mlir`、`ffn.schedule.mlir` 和 `ffn.commands.mlir`。Runtime 测试使用另一个目录并额外生成 `ffn.ftlpu`，因此并行或重复运行测试不会覆盖其他测试的产物。
+完整 FFN lowering 测试保留每个可见边界：`ffn.kernel.mlir`、`ffn.tensor.mlir`、`ffn.stream.mlir`、`ffn.schedule.mlir` 和 `ffn.commands.mlir`。Runtime 测试使用另一个目录并额外生成 `ffn.ftlpu`，因此并行或重复运行测试不会覆盖其他测试的产物。
 
 ## IREE 的作用
 
@@ -429,15 +417,15 @@ ONNX -> IREE importer -> IREE Flow IR
 这些测试用于对比和 sanity check。主后端路径应为：
 
 ```text
-StableHLO -> FTLPU kernel IR -> FTLPU tensor IR -> FTLPU stream IR
+FTLPU kernel IR -> FTLPU tensor IR -> FTLPU stream IR
           -> FTLPU schedule IR -> FTLPU command IR
 ```
 
 ## 近期里程碑
 
 1. 保留 ONNX 到 IREE Flow 测试作为参考覆盖。
-2. 增加 matmul 和 elementwise op 的 StableHLO fixture 测试。
+2. 增加 matmul 和 elementwise op 的 FTLPU Kernel IR fixture 测试。
 3. 定义文本形式的 `ftlpu.kernel`、`ftlpu.tensor` 和 `ftlpu.stream` 示例。
-4. 将 StableHLO matmul lower 到 MXM kernel、MEM allocation 和显式 stream。
-5. 将 StableHLO/FTLPU Kernel FFN SwiGLU lower 到 CModel 对齐的 schedule。
+4. 将 FTLPU Kernel IR matmul lower 到 MXM kernel、MEM allocation 和显式 stream。
+5. 将 FTLPU Kernel FFN SwiGLU lower 到 CModel 对齐的 schedule。
 6. 将 FTLPU stream/schedule program lower 到 `.ftlpu`。

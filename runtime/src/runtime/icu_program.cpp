@@ -157,18 +157,10 @@ std::size_t physical_queue_index(QueueKind kind, std::size_t logical_index,
 
 bool is_all_macro_queue(const QueueProgram& queue)
 {
-    if (queue.commands.empty()) return queue.requires_raw_macro || queue.packed_macro_imem.has_value();
     InstructionKind expected;
     switch (queue.kind) {
     case QueueKind::Mem:
         expected = InstructionKind::Mem;
-        break;
-    case QueueKind::MxmLoad:
-    case QueueKind::MxmCompute:
-        expected = InstructionKind::Mxm;
-        break;
-    case QueueKind::MxmDequant:
-        expected = InstructionKind::MxmDequant;
         break;
     case QueueKind::SxmTranspose:
     case QueueKind::SxmPermute:
@@ -178,6 +170,7 @@ bool is_all_macro_queue(const QueueProgram& queue)
     default:
         return false;
     }
+    if (queue.commands.empty()) return queue.requires_raw_macro || queue.packed_macro_imem.has_value();
     return std::all_of(queue.commands.begin(), queue.commands.end(),
         [&](const QueueCommand& command) {
             return is_macro_schedule_command(command)
@@ -223,9 +216,7 @@ bool load_raw_macro_queue(const QueueProgram& queue,
                 "a required Macro queue was modified by the native linker");
         return false;
     }
-    if ((queue.kind == QueueKind::Mem && hw::kIcuMemInstructionBits != kMemIcuImemWordBits)
-        || ((queue.kind == QueueKind::MxmLoad || queue.kind == QueueKind::MxmCompute || queue.kind == QueueKind::MxmDequant)
-            && hw::kIcuMxmInstructionBits != kMxmIcuImemWordBits))
+    if (queue.kind == QueueKind::Mem && hw::kIcuMemInstructionBits != kMemIcuImemWordBits)
     {
         if (queue.requires_raw_macro)
             throw std::logic_error("required raw-macro queue has an incompatible CModel i-MEM width");
@@ -243,7 +234,7 @@ bool load_raw_macro_queue(const QueueProgram& queue,
         if (queue.kind == QueueKind::Mem)
             (void)decode_mem_macro_imem(*queue.packed_macro_imem, queue.index);
         else
-            (void)decode_mxm_macro_imem(*queue.packed_macro_imem, queue.kind, queue.index);
+            (void)decode_sxm_macro_imem(*queue.packed_macro_imem, queue.kind, queue.index);
     }
     PackedMacroImemImage generatedImage;
     const PackedMacroImemImage* image = nullptr;
@@ -253,7 +244,7 @@ bool load_raw_macro_queue(const QueueProgram& queue,
         image = &generatedImage;
     } else {
         generatedImage =
-            pack_mxm_macro_imem(encode_mxm_macro_bitstream(queue));
+            pack_sxm_macro_imem(encode_sxm_macro_bitstream(queue));
         image = &generatedImage;
     }
 

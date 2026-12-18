@@ -273,8 +273,6 @@ int main(int argc, char **argv) try {
   const auto golden = reference(fixture, chip);
   chip.expert_tasks().set_input_weight_overlap(overlap);
   chip.expert_weights().set_double_buffered(double_buffered);
-  // The SwiGLU chain writes East. The final BF16 result goes West.
-  chip.configure_vxm_output_block_destination(3, Hemisphere::East);
   MoeCycleTrace instructions(out / "instructions.cycles.csv", program);
   instructions.enable(*system);
   struct ObservedRoute {

@@ -26,7 +26,7 @@ def main() -> None:
     pipeline = args.output_dir / "attention.pipeline.svg"
     subprocess.run([
         str(args.opt), "--input", str(args.input), "--output",
-        str(command_ir), "--pipeline", "ftlpu-stablehlo-to-commands",
+        str(command_ir), "--pipeline", "ftlpu-kernel-to-commands",
         "--attention-schedule", args.attention_schedule,
         "--target-config", str(args.target_config),
     ], check=True)

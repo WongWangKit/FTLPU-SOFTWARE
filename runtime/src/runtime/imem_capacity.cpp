@@ -97,18 +97,13 @@ bool is_all_macro_mem(const QueueProgram& queue)
                        });
 }
 
-bool is_all_macro_mxm(const QueueProgram& queue)
+bool is_all_macro_sxm(const QueueProgram& queue)
 {
-    const bool mxmKind = queue.kind == QueueKind::MxmLoad ||
-                         queue.kind == QueueKind::MxmCompute ||
-                         queue.kind == QueueKind::MxmDequant || queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute;
-    return mxmKind && !queue.commands.empty() &&
+    const bool sxmKind = queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute;
+    return sxmKind && !queue.commands.empty() &&
            std::all_of(queue.commands.begin(), queue.commands.end(),
                        [&](const QueueCommand& command) {
-                           const auto expected =
-                               queue.kind == QueueKind::MxmDequant ? InstructionKind::MxmDequant
-                                   : (queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute)
-                                       ? InstructionKind::Sxm : InstructionKind::Mxm;
+                           constexpr auto expected = InstructionKind::Sxm;
                            return is_macro_schedule_command(command) &&
                                   command.instruction_kind == expected;
                        });
@@ -215,8 +210,8 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
         const bool rawLayout = supports_raw_macro_layout(program.hardware.icu_macro_encoding_version);
         const bool rawMem = rawLayout && is_all_macro_mem(queue)
             && physical.slot_bits == kMemIcuImemWordBits;
-        const bool rawMxm = rawLayout && is_all_macro_mxm(queue)
-            && physical.slot_bits == ((queue.kind==QueueKind::SxmTranspose || queue.kind==QueueKind::SxmPermute)?96:kMxmIcuImemWordBits);
+        const bool rawSxm = rawLayout && is_all_macro_sxm(queue)
+            && physical.slot_bits == hw::kIcuSxmInstructionBits;
 
         physical.macro_context_capacity = macro_context_capacity_for(
             queue.kind, program.hardware);
@@ -232,14 +227,14 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
             physical.payload_bits = image.stats.physical_bits();
             physical.physical_slots = packed.word_count();
             ++report.mem_delta_rle_queues;
-        } else if (rawMxm) {
-            const auto image = encode_mxm_macro_bitstream(queue);
-            const auto packed = pack_mxm_macro_imem(image);
-            physical.mxm_delta_rle = true;
+        } else if (rawSxm) {
+            const auto image = encode_sxm_macro_bitstream(queue);
+            const auto packed = pack_sxm_macro_imem(image);
+            physical.sxm_delta_rle = true;
             physical.macro_codec = image.stats;
             physical.payload_bits = image.stats.physical_bits();
             physical.physical_slots = packed.word_count();
-            ++report.mxm_delta_rle_queues;
+            ++report.sxm_delta_rle_queues;
         } else {
             if (std::ranges::any_of(queue.commands,is_macro_schedule_command))
                 throw std::invalid_argument("Macro queue must use the packed physical encoding");
@@ -247,7 +242,7 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
             physical.physical_bits=std::uint64_t(physical.physical_slots)*physical.slot_bits;
 
         }
-        if (physical.mem_delta_rle || physical.mxm_delta_rle)
+        if (physical.mem_delta_rle || physical.sxm_delta_rle)
             physical.physical_bits = static_cast<std::uint64_t>(physical.physical_slots) * physical.slot_bits;
         checked_add(report.used_bits, physical.physical_bits);
         report.used_slots += physical.physical_slots;

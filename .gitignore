@@ -8,3 +8,6 @@ __pycache__/
 *.user
 *.suo
 *.vcxproj.user
+
+# Preserve local checkouts from before the frontend migration.
+/third_party/stablehlo/

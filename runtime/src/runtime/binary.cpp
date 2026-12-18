@@ -57,24 +57,23 @@ constexpr bool has_mem_macro_packed(std::uint32_t version)
     return version == 28 || version >= 29;
 }
 
-constexpr bool has_mxm_macro_packed(std::uint32_t version)
+constexpr bool has_sxm_macro_packed(std::uint32_t version)
 {
     // v33-v35 on main used semantic MXM descriptors. The experimental v33
     // format has conflicting binding layout IDs and is not this ABI.
     return version >= 36;
 }
 
-constexpr bool is_mxm_macro_queue(QueueKind kind)
+constexpr bool is_sxm_macro_queue(QueueKind kind)
 {
-    return kind == QueueKind::MxmLoad || kind == QueueKind::MxmCompute ||
-           kind == QueueKind::MxmDequant || kind == QueueKind::SxmTranspose || kind == QueueKind::SxmPermute;
+    return kind == QueueKind::SxmTranspose || kind == QueueKind::SxmPermute;
 }
 
 constexpr bool has_macro_packed(std::uint32_t version, QueueKind kind)
 {
     if (kind == QueueKind::Mem)
         return has_mem_macro_packed(version);
-    return is_mxm_macro_queue(kind) && has_mxm_macro_packed(version);
+    return is_sxm_macro_queue(kind) && has_sxm_macro_packed(version);
 }
 
 constexpr std::uint32_t kNativeWordCountShift = 2;
@@ -235,7 +234,7 @@ QueueEncodingMode queue_encoding_mode(const QueueProgram& queue, bool rawMacroSu
     if (queue.requires_raw_macro && !queue.commands.empty()
         && (macroCount != static_cast<std::ptrdiff_t>(queue.commands.size())
             || !rawMacroSupported
-            || (queue.kind != QueueKind::Mem && !is_mxm_macro_queue(queue.kind))))
+            || (queue.kind != QueueKind::Mem && !is_sxm_macro_queue(queue.kind))))
         throw std::runtime_error(
             "raw-macro queue cannot be serialized as native FU packets or mixed controls");
     if (macroCount == 0) {
@@ -251,7 +250,7 @@ QueueEncodingMode queue_encoding_mode(const QueueProgram& queue, bool rawMacroSu
             : QueueEncodingMode::Native;
     }
     if (macroCount == static_cast<std::ptrdiff_t>(queue.commands.size())) {
-        if (rawMacroSupported && (queue.kind == QueueKind::Mem || is_mxm_macro_queue(queue.kind)))
+        if (rawMacroSupported && (queue.kind == QueueKind::Mem || is_sxm_macro_queue(queue.kind)))
             return QueueEncodingMode::MacroPacked;
         return QueueEncodingMode::MacroSchedule;
     }
@@ -372,9 +371,9 @@ void write_mem_macro_bitstream(std::ostream& os, const QueueProgram& queue)
     if (!os) throw std::runtime_error("failed to write MEM Macro bitstream");
 }
 
-void write_mxm_macro_bitstream(std::ostream& os, const QueueProgram& queue)
+void write_sxm_macro_bitstream(std::ostream& os, const QueueProgram& queue)
 {
-    const auto image = encode_mxm_macro_bitstream(queue);
+    const auto image = encode_sxm_macro_bitstream(queue);
     write_scalar<std::uint8_t>(os, static_cast<std::uint8_t>(image.version));
     write_scalar<std::uint8_t>(os, image.delta_count);
     write_scalar<std::uint64_t>(os, image.bit_count);
@@ -384,7 +383,7 @@ void write_mxm_macro_bitstream(std::ostream& os, const QueueProgram& queue)
     }
     os.write(reinterpret_cast<const char*>(image.bytes.data()),
         static_cast<std::streamsize>(image.bytes.size()));
-    if (!os) throw std::runtime_error("failed to write MXM Macro bitstream");
+    if (!os) throw std::runtime_error("failed to write SXM Macro bitstream");
 }
 
 QueueCommand read_compact_queue_command(std::istream& is)
@@ -1093,36 +1092,36 @@ QueueProgram read_mem_macro_bitstream(Reader& reader,
 }
 
 template <typename Reader>
-QueueProgram read_mxm_macro_bitstream(Reader& reader,
+QueueProgram read_sxm_macro_bitstream(Reader& reader,
     std::uint32_t commandCount, std::size_t queueIndex, QueueKind queueKind)
 {
-    if (!is_mxm_macro_queue(queueKind))
-        throw std::runtime_error("invalid MXM Macro packed queue kind");
-    MxmMacroBitstream image;
+    if (!is_sxm_macro_queue(queueKind))
+        throw std::runtime_error("invalid SXM Macro packed queue kind");
+    SxmMacroBitstream image;
     image.kind = queueKind;
     image.version = read_value<std::uint8_t>(reader);
     image.command_count = commandCount;
     image.delta_count = read_value<std::uint8_t>(reader);
     image.bit_count = read_value<std::uint64_t>(reader);
     if (image.delta_count > image.deltas.size())
-        throw std::runtime_error("invalid MXM Macro delta dictionary size");
+        throw std::runtime_error("invalid SXM Macro delta dictionary size");
     for (std::size_t i = 0; i < image.delta_count; ++i) {
         image.deltas[i].start_cycle = read_value<std::uint32_t>(reader);
         image.deltas[i].operand = read_value<std::int32_t>(reader);
     }
     const auto byteCount = (image.bit_count + 7) / 8;
     if (byteCount > std::numeric_limits<std::size_t>::max())
-        throw std::runtime_error("MXM Macro bitstream is too large");
+        throw std::runtime_error("SXM Macro bitstream is too large");
     image.bytes.resize(static_cast<std::size_t>(byteCount));
     if constexpr (std::is_same_v<Reader, std::istream>) {
         reader.read(reinterpret_cast<char*>(image.bytes.data()),
             static_cast<std::streamsize>(image.bytes.size()));
-        if (!reader) throw std::runtime_error("truncated MXM Macro bitstream");
+        if (!reader) throw std::runtime_error("truncated SXM Macro bitstream");
     } else {
         reader.read_bytes(image.bytes.data(), image.bytes.size());
     }
-    auto queue = decode_mxm_macro_bitstream(image, queueIndex);
-    queue.packed_macro_imem = pack_mxm_macro_imem(image);
+    auto queue = decode_sxm_macro_bitstream(image, queueIndex);
+    queue.packed_macro_imem = pack_sxm_macro_imem(image);
     queue.requires_raw_macro = true;
     return queue;
 }
@@ -1134,7 +1133,7 @@ void skip_macro_bitstream(Reader& reader, QueueKind queueKind)
     const auto deltaCount = read_value<std::uint8_t>(reader);
     const auto dictionaryCapacity = queueKind == QueueKind::Mem
         ? kMemMacroDeltaDictionarySize
-        : kMxmMacroDeltaDictionarySize;
+        : kSxmMacroDeltaDictionarySize;
     if (deltaCount > dictionaryCapacity)
         throw std::runtime_error("invalid Macro delta dictionary size");
     const auto bitCount = read_value<std::uint64_t>(reader);
@@ -2286,9 +2285,9 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
         write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(queue.kind));
         write_scalar<std::uint16_t>(os, static_cast<std::uint16_t>(queue.index));
         const auto wordBits = queue.kind == QueueKind::Mem
-            ? program.hardware.icu_mem_instruction_bits : program.hardware.icu_mxm_instruction_bits;
+            ? program.hardware.icu_mem_instruction_bits : program.hardware.icu_sxm_instruction_bits;
         const bool rawSupported = supports_raw_macro_layout(program.hardware.icu_macro_encoding_version)
-            && wordBits == (queue.kind == QueueKind::Mem ? kMemIcuImemWordBits : kMxmIcuImemWordBits);
+            && wordBits == (queue.kind == QueueKind::Mem ? kMemIcuImemWordBits : hw::kIcuSxmInstructionBits);
         const auto mode = queue_encoding_mode(queue, rawSupported);
         write_scalar<std::uint8_t>(os, static_cast<std::uint8_t>(mode));
         write_scalar<std::uint32_t>(os, static_cast<std::uint32_t>(queue.commands.size()));
@@ -2296,7 +2295,7 @@ void write_binary_program(const BinaryProgram& program, std::ostream& os)
             if (queue.kind == QueueKind::Mem)
                 write_mem_macro_bitstream(os, queue);
             else
-                write_mxm_macro_bitstream(os, queue);
+                write_sxm_macro_bitstream(os, queue);
         } else if (mode == QueueEncodingMode::MacroSchedule) {
             write_macro_queue_commands(os, queue);
         } else if (mode == QueueEncodingMode::CompactTagged) {
@@ -2464,7 +2463,7 @@ BinaryProgram read_binary_program(std::istream& is)
                 program.queues.push_back(read_mem_macro_bitstream(
                     is, command_count, queue.index));
             else
-                program.queues.push_back(read_mxm_macro_bitstream(
+                program.queues.push_back(read_sxm_macro_bitstream(
                     is, command_count, queue.index, queue.kind));
             continue;
         }
@@ -2759,7 +2758,7 @@ BinaryProgram read_binary_program(std::span<const std::uint8_t> data)
                 program.queues.push_back(read_mem_macro_bitstream(
                     reader, command_count, queue.index));
             else
-                program.queues.push_back(read_mxm_macro_bitstream(
+                program.queues.push_back(read_sxm_macro_bitstream(
                     reader, command_count, queue.index, queue.kind));
             continue;
         }

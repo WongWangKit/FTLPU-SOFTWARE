@@ -1,3 +1,4 @@
+#include "native_program_fixture.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
@@ -591,83 +592,14 @@ void mem_macro_calendar_matches_pointwise()
     rejects([&] { CommonOverlapCalendar invalid(image); }, "MEM row beyond the horizon was accepted");
 }
 
-void mixed_macro_calendar_matches_pointwise()
+void reject_distributed_compute()
 {
-    BinaryProgram image; image.max_cycle=512;
-    const auto mxm=[](const MxmControlInstruction& op,const IcuMacroSchedule& schedule) {
-        const auto bits=isa::encode_mxm_instruction(op);
-        return encode_macro_schedule_command({0,InstructionKind::Mxm,2,
-            {static_cast<std::uint32_t>(bits),static_cast<std::uint32_t>(bits>>32),0,0}},schedule);
-    };
-    const auto dq=[](const IcuMacroSchedule& schedule) {
-        return encode_macro_schedule_command({0,InstructionKind::MxmDequant,1,
-            {isa::encode_mxm_dequant_instruction(MxmDequantInstruction::ScaleBits(0x3f80)),0,0,0}},schedule);
-    };
-    const auto mem=isa::encode_mem_instruction(MemInstruction::Read(64,StreamId::West(31)));
-    image.queues.push_back({QueueKind::Mem,macro_queue(),{encode_macro_schedule_command(
-        {0,InstructionKind::Mem,2,{static_cast<std::uint32_t>(mem),static_cast<std::uint32_t>(mem>>32),0,0}},
-        {4,3,12,8,4,1,1,IcuInductionTarget::MemAddress})}});
-    image.queues.push_back({QueueKind::MxmLoad,0,{mxm(MxmControlInstruction::IWColumn(0,1,0),
-        {8,4,1,1,3,64,0,IcuInductionTarget::MxmWeightColumn})}});
-    image.queues.push_back({QueueKind::MxmCompute,0,{
-        mxm(MxmControlInstruction::Compute(0,0,0,64),
-            {20,4,1,-1,3,64,8,IcuInductionTarget::MxmAccumulatorAddress}),
-        mxm(MxmControlInstruction::AccumulatorRead(24,4),
-            {232,3,3,1,1,1,0,IcuInductionTarget::MxmAccumulatorAddress}),
-        mxm(MxmControlInstruction::Compute(0,0,0,32,1,MxmAccumulatorDestination::Sram),
-            {200,8,1,1,1,1,0,IcuInductionTarget::MxmAccumulatorAddress})}});
-    image.queues.push_back({QueueKind::MxmDequant,0,{dq({2,3,16,0,4,1,0,IcuInductionTarget::None})}});
-    // A genuinely independent oracle: ordinary per-cycle Native instructions
-    // and NOPs, so neither MEM nor MXM can use the compact Macro analyzer.
-    auto native=image; native.queues.clear();
-    const auto expanded=inspect_logical_issues(image);
-    require(expanded.functional_issues==59,"unexpected mixed FU issue count");
-    for(const auto& q:expanded.queues) {
-        QueueProgram out{q.kind,q.index,{}};std::size_t next=0;
-        for(const auto& issue:q.issues) {
-            if(next<issue.cycle)out.commands.push_back(encode_icu_control_raw_word(IcuControlInstruction::Nop(issue.cycle-next)));
-            out.commands.push_back(issue.instruction);next=issue.cycle+1;
-        }
-        native.queues.push_back(std::move(out));
+    for (auto kind : {QueueKind::MxmLoad, QueueKind::MxmCompute, QueueKind::MxmDequant, QueueKind::Vxm}) {
+        BinaryProgram program;
+        program.queues.push_back({kind, 0, {{0, InstructionKind::Mxm, 1, {}}}});
+        rejects([&] { (void)prepare_program_images(program, 0); },
+                "distributed compute queue passed the loader");
     }
-    const CommonOverlapCalendar oracle(native),compact(image,16);
-    const std::array<std::size_t,1> mems{macro_queue()};
-    for(std::uint32_t stop=0;stop<=image.max_cycle;++stop) {
-        const auto select=[&](const CommonOverlapCalendar& calendar) -> std::optional<CommonOverlapCalendar::Selection> {
-            try{return calendar.select(stop,0,mems);}catch(const std::invalid_argument&){return {};}
-        };
-        const auto a=select(oracle),b=select(compact);
-        require(a.has_value()==b.has_value() && (!a || (a->launch==b->launch && a->streams==b->streams)),
-            "compact mixed Macro analysis changed launch or SR selection");
-        for(std::uint16_t stream=0;stream<image.hardware.streams_per_direction;++stream)
-            for(const auto launch:{0U,stop/2,stop}) {
-                const auto accepts=[&](const CommonOverlapCalendar& calendar) {
-                    try{calendar.validate(launch,stop,mems,{&stream,1});return true;}catch(const std::invalid_argument&){return false;}
-                };
-                require(accepts(oracle)==accepts(compact),"compact mixed Macro analysis changed port/SR/drain safety");
-            }
-    }
-    bool bounded=false;
-    try{CommonOverlapCalendar over_budget(image,15);}catch(const LogicalIssueAnalysisLimit&){bounded=true;}
-    require(bounded,"mixed Macro proof ignored its work budget");
-    auto bad=image;
-    bad.queues[2].commands.push_back(mxm(MxmControlInstruction::Compute(),{21,1,1,0,1,1,0,IcuInductionTarget::None}));
-    rejects([&]{CommonOverlapCalendar invalid(bad);},"overlapping MXM intervals were accepted");
-    bad=image;bad.queues[2].commands[0]=mxm(MxmControlInstruction::Compute(0,0,0,64),
-        {20,4,1,-32,3,64,0,IcuInductionTarget::MxmAccumulatorAddress});
-    rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM accumulator underflow was accepted");
-    bad=image;bad.queues[1].commands[0]=mxm(MxmControlInstruction::IWColumn(0,1,0),
-        {8,4,1,1,3,64,static_cast<std::int64_t>(hw::kMxmColumns),IcuInductionTarget::MxmWeightColumn});
-    rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM weight-column overflow was accepted");
-    bad=image;bad.max_cycle=220;
-    rejects([&]{CommonOverlapCalendar invalid(bad);},"MXM interval beyond horizon was accepted");
-    bad=image;bad.queues.push_back(image.queues[1]);
-    rejects([&]{CommonOverlapCalendar invalid(bad);},"duplicate compact MXM queue was accepted");
-    // The work bound applies to exact intervals, never to an unbounded FU
-    // expansion. This train contains more issues than the production budget.
-    BinaryProgram large;large.max_cycle=10'000'008;
-    large.queues.push_back({QueueKind::MxmDequant,0,{dq({8,10'000'000,1,0,1,1,0,IcuInductionTarget::None})}});
-    CommonOverlapCalendar large_compact(large,1);
 }
 }
 int main(int argc,char** argv)
@@ -675,82 +607,11 @@ try {
     const bool calendarsOnly=argc==2 && std::string_view(argv[1])=="--calendars-only";
     if(argc!=1 && !calendarsOnly)throw std::invalid_argument("expected [--calendars-only]");
     mem_macro_calendar_matches_pointwise();
-    mixed_macro_calendar_matches_pointwise();
+    reject_distributed_compute();
     if(calendarsOnly) {
-        std::cout<<"MEM and MXM overlap calendars passed against expanded instructions\n";
+        std::cout << "MEM overlap calendar and native image validation passed\n";
         return 0;
     }
-    BinaryProgram chainProgram;
-    VxmLaneAluInstruction chain;
-    chain.lhs = VxmLaneOperand::StreamBFloat16();
-    chain.repeat_count = 64;
-    const auto packet = VxmCompactInstructionCodec::encode(0, VxmChainDepth::Eight, chain);
-    chainProgram.queues.push_back({QueueKind::Vxm, 0, {{
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Vxm, 3, {static_cast<std::uint32_t>(packet.control),
-            static_cast<std::uint32_t>(packet.control >> 32), packet.immediate_bits, 0}}}});
-    CommonOverlapCalendar chainCalendar(chainProgram);
-    const std::vector<std::size_t> noMem;
-    const std::vector<std::uint16_t> captured{0}, freeRoute{31};
-    chainCalendar.validate(0,512,noMem,freeRoute);
-    rejects([&] { chainCalendar.validate(0,512,noMem,captured); },
-        "overlap proof leased a chain head's captured SR bundle");
-    rejects([&] { chainCalendar.validate(32,512,noMem,captured); },
-        "overlap proof ignored the VXM configuration vector train");
-    const std::vector<std::uint16_t> mirroredCaptured{17};
-    rejects([&] { chainCalendar.validate(32,512,noMem,mirroredCaptured); },
-        "overlap proof ignored the mirrored BF16 input vector train");
-    bool boundedAnalysis = false;
-    try {
-        inspect_logical_issues(chainProgram, 0);
-    } catch (const LogicalIssueAnalysisLimit&) {
-        boundedAnalysis = true;
-    }
-    require(boundedAnalysis,"finite issue budget did not report the typed analysis limit");
-    // FP32 consumes four ordinary byte streams, including bytes 2 and 3.
-    chain.lhs=VxmLaneOperand::StreamFloat32();
-    const auto fp32=VxmCompactInstructionCodec::encode(0,VxmChainDepth::Eight,chain);
-    chainProgram.queues.front().commands.front().words={
-        static_cast<std::uint32_t>(fp32.control),
-        static_cast<std::uint32_t>(fp32.control>>32),fp32.immediate_bits,0};
-    CommonOverlapCalendar fp32Calendar(chainProgram);
-    const std::vector<std::uint16_t> highByte{3};
-    rejects([&] { fp32Calendar.validate(0,512,noMem,highByte); },
-        "overlap proof ignored FP32 high byte streams");
-    const std::vector<std::uint16_t> mirroredHighByte{19};
-    rejects([&] { fp32Calendar.validate(0,512,noMem,mirroredHighByte); },
-        "overlap proof ignored the mirrored physical ALU's FP32 input");
-    rejects([&] { fp32Calendar.validate(32,512,noMem,mirroredHighByte); },
-        "overlap proof ignored the mirrored input's repeated vector train");
-    VxmLaneAluInstruction tail;
-    tail.output_stream=6; tail.output_type=VxmCastTarget::Float32;
-    tail.repeat_count=64;
-    const auto result=VxmCompactInstructionCodec::encode(7,VxmChainDepth::Eight,tail);
-    chainProgram.queues.push_back({QueueKind::Vxm,7,{{
-        static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction),
-        InstructionKind::Vxm,3,{static_cast<std::uint32_t>(result.control),
-            static_cast<std::uint32_t>(result.control>>32),result.immediate_bits,0}}}});
-    CommonOverlapCalendar resultCalendar(chainProgram);
-    const std::vector<std::uint16_t> outputHighByte{9};
-    rejects([&] { resultCalendar.validate(0,512,noMem,outputHighByte); },
-        "overlap proof ignored FP32 chain output streams");
-    // Isolate the output so an earlier FP32 input on streams 16..19 cannot
-    // accidentally satisfy this regression's rejection condition.
-    BinaryProgram outputOnlyProgram;
-    outputOnlyProgram.queues.push_back(chainProgram.queues.back());
-    CommonOverlapCalendar outputOnlyCalendar(outputOnlyProgram);
-    const std::vector<std::uint16_t> mirroredOutputHighByte{17};
-    rejects([&] { outputOnlyCalendar.validate(0,512,noMem,mirroredOutputHighByte); },
-        "overlap proof ignored the mirrored physical ALU's FP32 output");
-    outputOnlyCalendar.validate(256,512,noMem,mirroredOutputHighByte);
-    chain.repeat_count=1024;
-    const auto longTrain=VxmCompactInstructionCodec::encode(0,VxmChainDepth::Eight,chain);
-    chainProgram.queues.front().commands.front().words={
-        static_cast<std::uint32_t>(longTrain.control),
-        static_cast<std::uint32_t>(longTrain.control>>32),longTrain.immediate_bits,0};
-    CommonOverlapCalendar crossingCalendar(chainProgram);
-    rejects([&] { crossingCalendar.validate(0,512,noMem,freeRoute); },
-        "overlap proof accepted a consumer stop inside an active vector train");
     repeated_load_and_all_of();
     const auto overlapped = run(3,false,true);
     const auto overlappedLate = run(200,false,true);
