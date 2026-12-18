@@ -6,6 +6,7 @@
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 #include "ftlpu/compiler/Target/attention_program.hpp"
+#include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Builders.h"
@@ -119,6 +120,8 @@ std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::Operator
     };
     stamp(program);
     for (auto& block:program.native_blocks) stamp(block);
+    if (attention && module->hasAttr("ftlpu.kv_cache_capacity"))
+        emit_native_state_readback(program);
     return program;
 }
 } // namespace ftlpu::compiler::target

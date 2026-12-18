@@ -8,6 +8,7 @@
 #include <string>
 
 namespace ftlpu::compiler::target {
+void emit_native_state_readback(software::runtime::BinaryProgram &program);
 
 // A capacity failure is distinct from malformed commands or an unsafe
 // schedule. Only an eligible MXM instruction-depth overflow may ask the

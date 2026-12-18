@@ -13,6 +13,13 @@ unsigned dimension(DictionaryAttr dict, StringRef key) {
         throw std::invalid_argument("missing or invalid MoE Plan dimension " + key.str());
     return static_cast<unsigned>(value.getInt());
 }
+void applyExpertRows(kernel::MoeOp op, native::MoeTileConfig &config) {
+    if (auto rows=op->getAttrOfType<IntegerAttr>("ftlpu.triton_expert_rows")) {
+        if (rows.getInt() != 2 && rows.getInt() != 4)
+            throw std::invalid_argument("unsupported NMX2 expert reuse shape");
+        config.gate_weight_reuse = rows.getInt() == 4;
+    }
+}
 } // namespace
 
 DictionaryAttr planMoeMatmuls(func::FuncOp f) {
@@ -21,6 +28,7 @@ DictionaryAttr planMoeMatmuls(func::FuncOp f) {
     if (!llvm::hasSingleElement(ops))
         throw std::invalid_argument("expected one isolated MoE task");
     auto config = moeConfig(*ops.begin());
+    applyExpertRows(*ops.begin(),config);
     auto model = target::LPUTargetModel::from_operation(f);
     if (failed(model)) throw std::invalid_argument("invalid MoE target");
     config.router_buffer_limit = static_cast<unsigned>(model->throughput().mxm_weight_buffers);
@@ -54,6 +62,9 @@ native::MoeTilePlan readMoeMatmuls(DictionaryAttr attr, const native::MoeTileCon
 
 void checkMoeKernel(Operation *op, DictionaryAttr selected) {
     auto config = moeConfig(llvm::cast<kernel::MoeOp>(op));
+    applyExpertRows(llvm::cast<kernel::MoeOp>(op),config);
+    if (config.gate_weight_reuse != (dimension(selected, "task_rows") == 4))
+        throw std::invalid_argument("MoE Plan requires replanning for expert reuse");
     auto model = target::LPUTargetModel::from_operation(op);
     if (failed(model)) throw std::invalid_argument("invalid MoE target");
     config.router_buffer_limit = static_cast<unsigned>(model->throughput().mxm_weight_buffers);

@@ -1,0 +1,253 @@
+{
+  "format": "ftlpu.triton-kernels.v1",
+  "kernels": [
+    {
+      "m": 1,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 128,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 128,
+      "k": 256,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "up_scale": 1.0,
+      "block_n": 64,
+      "kind": "w8a16_gate_up_swiglu",
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 128,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 128,
+      "k": 256,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 1,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "up_scale": 1.0,
+      "block_n": 128,
+      "kind": "w8a16_gate_up_swiglu",
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 256,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 64,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "up_scale": 1.0,
+      "block_n": 64,
+      "kind": "w8a16_gate_up_swiglu",
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 128,
+      "k": 256,
+      "scale": 1.0,
+      "block_k": 32,
+      "block_n": 128,
+      "kind": "w8a16_linear",
+      "bindings": [
+        "activation",
+        "weight",
+        "output"
+      ]
+    },
+    {
+      "m": 32,
+      "n": 256,
+      "k": 128,
+      "scale": 1.0,
+      "block_k": 32,
+      "up_scale": 1.0,
+      "block_n": 128,
+      "kind": "w8a16_gate_up_swiglu",
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "output"
+      ]
+    },
+    {
+      "kind": "bf16_rope",
+      "tokens": 32,
+      "heads": 2,
+      "head_dim": 128,
+      "head_group": 2,
+      "position_offset": 0,
+      "pairing": "split_half",
+      "precision": "fp32_product",
+      "bindings": [
+        "input",
+        "cos",
+        "sin",
+        "output"
+      ]
+    }
+  ]
+}

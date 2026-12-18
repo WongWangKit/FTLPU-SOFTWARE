@@ -1,0 +1,65 @@
+{
+  "sheet": "Qwen Kernel IR",
+  "order": 10000,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-18",
+    "blocker": "",
+    "next_action": "连续多步、变长和跨页缓存、真实权重另验。",
+    "reviewer": "",
+    "software": "f35f848 + dirty (codex/cmodel-c5ba286-base)",
+    "cmodel": "c5ba286 clean snapshot / LPU32 FIFO",
+    "evidence": "results/qwen_kernel_nmx2/phase2/decode1-128/summary.json",
+    "icu": "results/qwen_kernel_nmx2/phase2/decode1-128/result.runtime.ftlpu",
+    "command": "python -B compiler/tests/triton_qwen_cache_device_test.py --compile out/c5fifo/compiler/ftlpu-compile.exe --runner out/c5fifo/runtime/compiled_stage_file_runner.exe --manifests compiler/tests/Inputs --target-config results/qwen_kernel_nmx2/phase2/target.json --output-dir tmp/qwen-cache/recheck-Q3-KVD1",
+    "mac": "0.13148% / 0.18520%"
+  },
+  "data": {
+    "id": "Q3-KVD1",
+    "model": "Qwen3-0.6B",
+    "scope": "单层 decoder Decode 读写 KV，合成缩小图",
+    "shape": "B1 past32 S1 H128 Q2 KV1 D128 I256 C64",
+    "target": "LPU32 FIFO c5ba286",
+    "precision": "W8A16 BF16 KV",
+    "result": "合成输入设备数值通过，待复核",
+    "error": 0.0,
+    "cosine": null,
+    "cycles": 79290,
+    "mxm": "0.45403% / 0.63955%",
+    "vxm": "0.29086% / 0.40971%",
+    "timing": "调用 56290 拍，扣除明确标记空闲等页 0 拍，调用外装载及交接 23000 拍，诊断回读另计 102 拍。",
+    "container_kib": 164.921875,
+    "host_ops": 0,
+    "progress": "TTIR QKVO 和 Gate/Up、SwiGLU、Down，NMX2 + NVX1。BN128，读入同档 Prefill 实际导出的 KV，追加第 33 行。",
+    "todo": "连续多步、变长和跨页缓存、真实权重另验。",
+    "review": "本轮未提交工作树实测，Plan 重放字节一致。",
+    "detail": "BF16 输入输出与 KV，INT8 权重，FP32 累加。NRMSE 0，最大绝对误差 0。有效 K/V 共 33 行逐位匹配，未来槽保持零。",
+    "pipeline": "runtime.pipeline.csv",
+    "segments": 18,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "从首个输入或状态装载至输出及状态就绪。含外存 / 净窗口，2 个 MXM Compute，16 个 VXM 槽。逻辑 MAC 包含投影、QK 和 PV。",
+    "idle": null,
+    "total_window": 79290,
+    "net_window": 56290
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/qwen_kernel_nmx2/phase2/decode1-128/pipeline.html"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "逐层舍入参考，NRMSE < 0.03，另对所有 KV 行逐位检查。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "执行镜像 SHA256 a25b500a6fbb03475ceaca4862f39b3c92eb4c042e5d0c2d281f15272df3893f。程序、流水和对照见 results/qwen_kernel_nmx2/phase2/README.md。",
+        "Codex"
+      ]
+    }
+  }
+}

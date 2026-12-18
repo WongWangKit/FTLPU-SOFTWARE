@@ -44,6 +44,7 @@ struct Rope {
     int64_t headGroup;
     bool pairPipeline;
     bool coefficientReuse;
+    bool normalized = false;
 };
 
 struct TuningCandidate {
@@ -51,6 +52,7 @@ struct TuningCandidate {
     std::string order;
     bool reuse;
     int64_t cycles, imageBytes, memReads, accumulatorRows;
+    int64_t downBlockN = 0;
 };
 
 struct TuningProfile {
@@ -86,6 +88,7 @@ struct AttentionProjectionSet {
 constexpr AttentionProjectionSet attentionProjectionSets[] = {
     {"q", "attention_q", 1}, {"k", "attention_k", 2},
     {"v", "attention_v", 4}, {"qkv", "attention_qkv", 7},
+    {"qkvo", "attention_qkvo", 15},
 };
 
 std::optional<TuningTable> parseTuningTable(const llvm::json::Object& root)
@@ -172,8 +175,12 @@ std::optional<TuningTable> parseTuningTable(const llvm::json::Object& root)
                         || (*bk != 32 && *bk != 64 && *bk != 128) || !order
                         || !is_triton_loop_order(*order) || !reuse || (*reuse && order->back() != 'm')))
                 || profile.shape[2] % *bk) return std::nullopt;
+            const auto down = candidate->getInteger("down_block_n");
+            if (candidate->get("down_block_n") && (!down || !fused || !profile.nmx2 ||
+                (*down!=64 && *down!=128 && *down!=256) || profile.outputN % *down))
+                return std::nullopt;
             profile.candidates.push_back({bm.value_or(0), *bn, *bk, order.value_or("").str(),
-                reuse.value_or(false), *cycles, *image, *reads, *rows});
+                reuse.value_or(false), *cycles, *image, *reads, *rows, down.value_or(0)});
         }
         if (llvm::any_of(table.profiles, [&](const TuningProfile& existing) {
             return existing.role == profile.role && existing.shape == profile.shape
@@ -279,13 +286,17 @@ public:
                 const auto pairPipeline = obj->getBoolean("pair_pipeline");
                 const auto coefficientReuse = obj->getBoolean("coefficient_reuse");
                 const auto* bindings = obj->getArray("bindings");
-                constexpr llvm::StringLiteral expected[] = {"input", "bias", "cos", "sin", "output"};
+                const bool normalized = obj->getString("precision") == "fp32_product";
+                const auto expected = normalized
+                    ? std::vector<llvm::StringRef>{"input", "cos", "sin", "output"}
+                    : std::vector<llvm::StringRef>{"input", "bias", "cos", "sin", "output"};
                 if (!heads || *heads <= 0 || *heads % 2 || obj->getInteger("head_group") != 2
                     || obj->getInteger("tokens") != 32 || obj->getInteger("head_dim") != 128
                     || obj->getInteger("position_offset") != 0
                     || (obj->get("pair_pipeline") && !pairPipeline)
                     || (obj->get("coefficient_reuse") && !coefficientReuse)
-                    || obj->getString("pairing") != "split_half" || obj->getString("precision") != "bf16_product"
+                    || obj->getString("pairing") != "split_half" || (!normalized && obj->getString("precision") != "bf16_product")
+                    || (normalized && (pairPipeline.value_or(false) || coefficientReuse.value_or(false)))
                     || !bindings || bindings->size() != std::size(expected))
                     return malformed(module);
                 for (std::size_t i = 0; i < std::size(expected); ++i)
@@ -293,7 +304,7 @@ public:
                 if (llvm::any_of(rotary, [&](const Rope& item) { return item.heads == *heads; }))
                     return malformed(module);
                 rotary.push_back({*heads, 2, pairPipeline.value_or(false),
-                                  coefficientReuse.value_or(false)});
+                                  coefficientReuse.value_or(false), normalized});
                 continue;
             }
             const bool fused = kind == "w8a16_gate_up_swiglu";
@@ -336,8 +347,8 @@ public:
             module.emitError("explicit Triton selection needs a matching shape, scale, target, placement and accumulator capacity");
             return signalPassFailure();
         }
-        if (!table && !rotary.empty() && !ropeSelected) {
-            module.emitError("Triton RoPE needs a matching full rotary BF16 Attention with bias and seq32 prefill");
+        if (!table && projections.empty() && !rotary.empty() && !ropeSelected) {
+            module.emitError("Triton RoPE needs a matching full rotary BF16 Attention with matching precision and seq32 prefill");
             return signalPassFailure();
         }
     }
@@ -393,7 +404,11 @@ private:
             op->removeAttr("ftlpu.triton_rope_pair_pipeline");
             op->removeAttr("ftlpu.triton_rope_coefficient_reuse");
         });
-        if (!rotary.empty() && !module->hasAttr("ftlpu.kv_cache_capacity")
+        bool residentAttention = false;
+#if FTLPU_HAS_NMX2_PROJECTION
+        residentAttention = !graph.attentions.empty() && target::has_resident_attention(function);
+#endif
+        if (!rotary.empty() && (residentAttention || !module->hasAttr("ftlpu.kv_cache_capacity"))
             && !module->hasAttr("ftlpu.decode_current_len") && !module->hasAttr("ftlpu.decode_past_len")
             && memory.hemispheres == 2 && throughput.mxms_per_hemisphere == 1
             && throughput.mxm_rows == 32 && throughput.mxm_columns == 32) {
@@ -405,7 +420,7 @@ private:
                     || (dim && dim.getInt() != 128))
                     return nullptr;
                 const auto descriptor = llvm::find_if(rotary, [&](const Rope& item) {
-                    return item.heads == op.getHeads();
+                    return item.heads == op.getHeads() && item.normalized == residentAttention;
                 });
                 return descriptor == rotary.end() ? nullptr : &*descriptor;
             };
@@ -424,9 +439,9 @@ private:
                 ropeSelected = true;
             };
             for (auto& attention : graph.attentions) {
-                const auto* query = attention.query_bias && !attention.query_norm
+                const auto* query = (residentAttention ? bool(attention.query_norm) : attention.query_bias && !attention.query_norm)
                     ? match(attention.query_rope) : nullptr;
-                const auto* key = attention.key_bias && !attention.key_norm
+                const auto* key = (residentAttention ? bool(attention.key_norm) : attention.key_bias && !attention.key_norm)
                     ? match(attention.key_rope) : nullptr;
                 if (!table) {
                     if (query) bind(attention.query_rope, "query", *query, query->pairPipeline,
@@ -477,8 +492,12 @@ private:
         const bool hasLinear = llvm::any_of(projections, [](const Projection &p) {
             return !p.upScale.has_value();
         });
+        const bool residentTiles = macroEncoding && throughput.mxm_rows == 32 &&
+            throughput.mxm_columns == 32 && memory.hemispheres == 2 &&
+            throughput.mxms_per_hemisphere == 1;
         const auto select = [&](kernel::MatmulOp op, kernel::MatmulOp up,
-                                llvm::StringRef role, int64_t outputN = 0) {
+                                llvm::StringRef role, kernel::MatmulOp down = {}) {
+            const auto outputN = down ? down.getNAttr().getInt() : 0;
             const auto lhs = op.getLhs().getType();
             const auto rhs = op.getRhs().getType();
             const auto result = op.getResult().getType();
@@ -527,11 +546,11 @@ private:
                             && triton_linear_accumulator_rows(order, *p.blockM, p.blockN)
                                 <= throughput.mxm_accumulator_blocks * 32)
                         : p.blockN / 64 <= throughput.mxm_accumulator_blocks * 32 / p.m)
-                    && (role != "ffn_down" ||
+                    && (role != "ffn_down" || residentTiles ||
                         p.blockN % (32 * memory.hemispheres
                             * std::max<int64_t>(2, throughput.mxms_per_hemisphere)) == 0)
                     && (role != "linear" || (linearLayout && isolated
-                        && (p.blockN == 64 || p.m >= 32 || overlap)));
+                        && (residentTiles || p.blockN == 64 || p.m >= 32 || overlap)));
             };
             const Projection *selected = nullptr;
             const TuningCandidate *measured = nullptr;
@@ -564,10 +583,19 @@ private:
                                 continue;
                             if (candidate.cycles >= profile.baseline
                                 || (measured && measurementScore(candidate) >= measurementScore(*measured))) continue;
+                            // A whole-FFN measurement can include Down. Require
+                            // its own verified TTIR and scale before accepting it.
+                            if (candidate.downBlockN && (!down || !residentTiles ||
+                                llvm::none_of(projections, [&](const Projection& p) {
+                                    return !p.blockM && !p.upScale && p.blockN==candidate.downBlockN &&
+                                        p.blockK==32 && p.m==down.getM() && p.n==down.getN() &&
+                                        p.k==down.getK() && p.scale==down.getRhsScale().convertToFloat() &&
+                                        p.blockN/64 <= throughput.mxm_accumulator_blocks*32/p.m;
+                                }))) continue;
                             const auto projection = llvm::find_if(projections, [&](const Projection& p) {
                                 return p.blockM.value_or(0) == candidate.blockM && p.blockN == candidate.blockN
                                     && p.blockK == candidate.blockK && suitable(p, candidate.order)
-                                    && (role != "linear" || candidate.blockM || candidate.blockN == 64 || overlap);
+                                    && (role != "linear" || residentTiles || candidate.blockM || candidate.blockN == 64 || overlap);
                             });
                             if (projection == projections.end()) continue;
                             selected = &*projection;
@@ -581,7 +609,8 @@ private:
                 for (const auto &p : projections) {
                     if (!suitable(p, options.loop_order)) continue;
                     compatible = true;
-                    const auto rank = (requested || tiled) ? 1 : measuredRank(p, role, targetModel->abi_fingerprint());
+                    const auto rank = (requested || tiled) ? 1 : residentTiles ? 0 :
+                        measuredRank(p, role, targetModel->abi_fingerprint());
                     if (!rank || (!requested && !tiled && role == "linear" && !overlap)) continue;
                     if (selected && std::tie(rank, p.blockM, p.blockN, p.blockK)
                             >= std::tie(selectedRank, selected->blockM, selected->blockN, selected->blockK)) continue;
@@ -631,28 +660,30 @@ private:
                 up->setAttr("ftlpu.triton_kernel", builder.getStringAttr(name));
                 up->setAttr("ftlpu.output_tile_n", builder.getI64IntegerAttr(selected->blockN));
             }
+            if (measured && measured->downBlockN) {
+                down->setAttr("ftlpu.triton_kernel", builder.getStringAttr("w8a16_linear"));
+                down->setAttr("ftlpu.output_tile_n", builder.getI64IntegerAttr(measured->downBlockN));
+                llvm::errs() << "Triton selected " << function.getSymName()
+                             << " ffn_down BLOCK_N=" << measured->downBlockN << " (joint FFN)\n";
+            }
             if (role == "linear" && selected->blockN > 64 && overlap)
                 op->setAttr("ftlpu.triton_overlap_weights", builder.getUnitAttr());
             llvm::errs() << "Triton selected " << function.getSymName() << " " << role
                 << " template=" << name << " BLOCK_N=" << selected->blockN << " BLOCK_K=32\n";
             anySelected = true;
         };
+        const bool cached=module->hasAttr("ftlpu.kv_cache_capacity") ||
+            module->hasAttr("ftlpu.decode_current_len") || module->hasAttr("ftlpu.decode_past_len");
+        const bool nativeCache=cached && !table && residentAttention;
         if (hasLinear && (table || options.block_n) && options.loop_order.empty()
-            && (!overlapRope || !overlapRope.getValue()) && !module->hasAttr("ftlpu.kv_cache_capacity")
-            && !module->hasAttr("ftlpu.decode_current_len")
-            && !module->hasAttr("ftlpu.decode_past_len")
+            && (!overlapRope || !overlapRope.getValue()) && (!cached || nativeCache)
             && memory.hemispheres == 2 && throughput.mxms_per_hemisphere == 1
             && throughput.mxm_weight_buffers == 2 && throughput.mxm_accumulator_blocks >= 2) {
             for (auto& attention : graph.attentions) {
-                kernel::MatmulOp qkv[] = {attention.query, attention.key, attention.value};
-                bool nativePrefix = false;
-#if FTLPU_HAS_NMX2_PROJECTION
-                // Explicit TTIR tiles on longer prefixes are striped by the
-                // resident solver. Never reuse a measured single-tile profile.
-                nativePrefix = !table && attention.query.getM()>32 &&
-                    target::has_resident_attention(function);
-#endif
+                kernel::MatmulOp qkv[] = {attention.query, attention.key, attention.value, attention.output};
+                const bool nativePrefix = !table && residentAttention;
                 const auto canUseTile = [&](unsigned mask, int64_t blockN) {
+                    if ((mask & 8) && !nativePrefix) return false;
                     for (auto [i, op] : llvm::enumerate(qkv)) {
                         if ((mask & (1u << i)) == 0) continue;
                         const auto policy = target::mxm_execution_policy_from_operation(op);
@@ -763,7 +794,7 @@ private:
                 anySelected = true;
             }
         }
-        if (!options.attention_projections.empty())
+        if (!options.attention_projections.empty() && options.attention_projections != "qkvo")
             return mlir::success();
         for (auto &ffn : graph.ffns) {
             consumed.insert(ffn.operations.begin(), ffn.operations.end());
@@ -785,8 +816,8 @@ private:
                 && llvm::isa<mlir::BlockArgument>(ffn.gate.getRhs())
                 && llvm::isa<mlir::BlockArgument>(ffn.up.getRhs())
                 && llvm::isa<mlir::BlockArgument>(ffn.output.getRhs());
-            if (hasFused) select(ffn.gate, ffn.up, "ffn_gate_up", standalone ? ffn.output.getN() : 0);
-            if (hasLinear) select(ffn.output, {}, "ffn_down");
+            if (hasFused) select(ffn.gate, ffn.up, "ffn_gate_up", standalone ? ffn.output : kernel::MatmulOp{});
+            if (hasLinear && !table) select(ffn.output, {}, "ffn_down");
         }
         function.walk([&](kernel::MatmulOp op) {
             if (!consumed.contains(op)) select(op, {}, "linear");

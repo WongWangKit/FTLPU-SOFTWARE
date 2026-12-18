@@ -106,6 +106,13 @@ def test(args, root):
 
     spec = (32, 64, 128, 128, "i8", "bf16", "bf16", (1/32, 1/16, 1/8))
     source = ffn.kernel(*spec)
+    joint = root / "joint.json"
+    table["target_config_sha256"] = json.loads(hit.read_text())["target_config_sha256"]
+    table["profiles"] = [dict(role="ffn_gate_up", backend="nmx2", shape_mnk=[32, 128, 64],
+                              output_n=128, ffn_schedule="tail", baseline_cycles=2,
+                              candidates=[dict(block_n=128, block_k=32, down_block_n=128, cycles=1,
+                                               image_bytes=1, mem_reads=1, accumulator_rows=128)])]
+    joint.write_text(json.dumps(table))
     outputs = []
     for name, flags, message, tiles in [
         ("ffn", [], "", 0),
@@ -121,6 +128,16 @@ def test(args, root):
         ffn.check(output, expected, "bf16")
         outputs.append(output.read_bytes())
     assert outputs[0] == outputs[1] == outputs[2]
+    picked = build(args, root, "joint", source, [*select, "--triton-tuning", joint], "joint FFN", 3)
+    assert picked.read_bytes() == (root / "ffn-hit/device.ftlpu").read_bytes()
+    # Missing Down TTIR invalidates the entire measured bundle.
+    partial = json.loads(args.manifest.read_text())
+    partial["kernels"] = [p for p in partial["kernels"] if p["k"] != 128]
+    missing = root / "no-down.json"
+    missing.write_text(json.dumps(partial))
+    skipped = build(args, root, "joint-miss", source, ["--triton-kernels", missing,
+                    "--triton-tuning", joint], "Triton fallback", 0)
+    assert skipped.read_bytes() == (root / "ffn/device.ftlpu").read_bytes()
     # The graph exporter can attach file names to the same closed group.
     # Input tensor order and the compiled bytes must remain identical.
     bound = build(args, root, "bound", source,

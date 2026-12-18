@@ -20,6 +20,7 @@
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/model_package.hpp"
 #if FTLPU_HAS_CSA2_RADIX
 #include "ftlpu/compiler/Native/csa2_program.hpp"
@@ -89,6 +90,7 @@ struct Args {
         ftlpu::compiler::target::MxmExecutionPolicy::Auto};
     std::int64_t weight_bank{-1};
     std::int64_t kv_cache_capacity{0};
+    std::int64_t decode_past_len{0}, decode_current_len{0};
     bool pass_timing{false};
     ftlpu::compiler::target::IcuCompressionMode icu_compression{
         ftlpu::compiler::target::IcuCompressionMode::RawMacro};
@@ -144,7 +146,7 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--triton-attention-projections") {
             args.triton.attention_projections = next();
             if (!ftlpu::compiler::is_triton_attention_projection_set(args.triton.attention_projections))
-                throw std::runtime_error("--triton-attention-projections expects q, k, v or qkv");
+                throw std::runtime_error("--triton-attention-projections expects q, k, v, qkv or qkvo");
         }
         else if (argument == "--triton-loop-order") {
             args.triton.loop_order = next();
@@ -162,6 +164,10 @@ Args parse_args(int argc, char** argv)
             args.weight_bank = std::stoll(next());
         else if (argument == "--kv-cache-capacity")
             args.kv_cache_capacity = std::stoll(next());
+        else if (argument == "--decode-past-len")
+            args.decode_past_len = std::stoll(next());
+        else if (argument == "--decode-current-len")
+            args.decode_current_len = std::stoll(next());
         else if (argument == "--pass-timing")
             args.pass_timing = true;
         else if (argument == "--common-barrier")
@@ -250,6 +256,7 @@ Args parse_args(int argc, char** argv)
             "[--emit-operator-map] [--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
+            "[--decode-past-len tokens --decode-current-len 1] "
             "[--mxm-execution auto|ws|is] "
             "[--icu-compression raw-macro] "
             "[--common-barrier (raw-macro synchronization)] "
@@ -260,7 +267,7 @@ Args parse_args(int argc, char** argv)
             "[--attention-schedule tail|fused] "
             "[--projection-rope-overlap on|off] [--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
             "[--triton-kernels manifest.json [--triton-block-n 64|128|256] "
-            "[--triton-attention-projections q|k|v|qkv] "
+            "[--triton-attention-projections q|k|v|qkv|qkvo] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
     const bool acceptsPlan=args.input_stage==InputStage::Kernel;
     if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan || args.direct_ffn_up_3d))
@@ -340,7 +347,7 @@ void select_moe_profile(
         const auto* profile = entry.getAsObject();
         if (!profile)
             throw std::runtime_error("invalid Triton MoE profile");
-        if (profile->getString("context") != "lpu32/macro/bf16/h32/f32/rows2/softmax/sigmoid")
+        if (profile->getString("context") != "lpu32/nmx2/bf16/h32/f32/rows4/softmax/sigmoid")
             continue;
         const auto* shape = profile->getArray("shape");
         const auto baseline = profile->getInteger("baseline_cycles");
@@ -441,6 +448,56 @@ void write_operator_map(const Args &args, const ftlpu::software::runtime::Operat
         llvm::errs() << "warning: no native operator mapping available for this lowering\n";
 }
 
+// Select before Kernel -> Plan so direct compilation and saved plans
+// use the same RCU dispatch width, MEM domains and NMX2 task repeats.
+void select_moe_template(ftlpu::compiler::kernel::MoeOp moe, const Args& args,
+                         std::uint64_t target_abi)
+{
+    auto config = ftlpu::compiler::plan::moeConfig(moe);
+    const auto h = config.hidden_width, intermediate = config.expert_width;
+    constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
+    if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
+        throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
+
+    if (!args.triton.manifest.empty()) {
+        const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
+        const auto* root = json.getAsObject();
+        const auto* kernels = root ? root->getArray("kernels") : nullptr;
+        const auto* expert = kernels && kernels->size() == 1 ? kernels->front().getAsObject() : nullptr;
+        const auto* rows = expert ? expert->getArray("valid_rows") : nullptr;
+        const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
+        if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
+            || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
+            || expert->getInteger("h") != width || expert->getInteger("f") != width
+            || !rows || (rows->size() != 2 && rows->size() != 4)
+            || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
+            || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
+            || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
+            || !expert->getBoolean("reuse_gate_weight") || args.triton.block_n || !args.triton.loop_order.empty())
+            throw std::runtime_error("expected one verified BF16 Gate/Up expert template with verified row masks");
+        for (auto [i,row] : llvm::enumerate(*rows))
+            if (row.getAsInteger() != static_cast<int64_t>(i+1))
+                throw std::runtime_error("Triton expert requires consecutive masks from one row");
+        if (const auto* flag = expert->get("retime_gate_reuse"); flag && !flag->getAsBoolean())
+            throw std::runtime_error("expected boolean retime_gate_reuse");
+        if (args.triton.tuning_table.empty()) {
+            config.gate_direct = *expert->getBoolean("gate_direct");
+            config.gate_weight_reuse = *expert->getBoolean("reuse_gate_weight");
+            config.retime_gate_reuse = expert->getBoolean("retime_gate_reuse").value_or(false);
+        } else {
+            select_moe_profile(args.triton.tuning_table, target_abi, config);
+        }
+        if (config.gate_direct || config.retime_gate_reuse)
+            throw std::runtime_error("NMX2 does not support legacy direct Gate or task retiming");
+        if (config.gate_weight_reuse && (rows->size()!=4 || !*expert->getBoolean("reuse_gate_weight")))
+            throw std::runtime_error("NMX2 expert reuse requires TTIR for Rows=1..4");
+        const auto taskRows = config.gate_weight_reuse ? 4u : 2u;
+        moe->setAttr("ftlpu.triton_expert_rows", mlir::Builder(moe.getContext()).getI64IntegerAttr(taskRows));
+        llvm::errs() << "Triton BF16 expert NMX2 task_rows=" << taskRows
+                     << " reuse_gate_weight=" << config.gate_weight_reuse << '\n';
+    }
+}
+
 bool lower_moe(mlir::ModuleOp module, const Args& args)
 {
     using MoeOp=ftlpu::compiler::tensor::MoeTileTaskOp;
@@ -473,42 +530,12 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
         throw std::runtime_error("MoE tile uses its own fixed packed-macro schedule and bank placement");
 
     auto config = ftlpu::compiler::plan::moeConfig(moe);
-    const auto h = config.hidden_width, intermediate = config.expert_width;
-    constexpr auto width = ftlpu::software::runtime::kMoeTileWidth;
-    if ((h != width || intermediate != width) && (!args.triton.manifest.empty() || !args.triton.tuning_table.empty()))
-        throw std::runtime_error("single-panel Triton schedules cannot target multi-panel experts");
-
     const ftlpu::compiler::native::MoeTilePlan *selected = nullptr;
 #if FTLPU_HAS_NMX2_PROJECTION
     const auto selection = ftlpu::compiler::plan::readMoeMatmuls(
         moe->getAttrOfType<mlir::DictionaryAttr>("ftlpu.moe_matmuls"), config);
     selected = &selection;
 #endif
-    if (!args.triton.manifest.empty()) {
-        const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
-        const auto* root = json.getAsObject();
-        const auto* kernels = root ? root->getArray("kernels") : nullptr;
-        const auto* expert = kernels && kernels->size() == 1 ? kernels->front().getAsObject() : nullptr;
-        const auto* rows = expert ? expert->getArray("valid_rows") : nullptr;
-        const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
-        if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
-            || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
-            || expert->getInteger("h") != width || expert->getInteger("f") != width
-            || !rows || rows->size() != 2 || (*rows)[0].getAsInteger() != 1 || (*rows)[1].getAsInteger() != 2
-            || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
-            || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
-            || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
-            || !expert->getBoolean("reuse_gate_weight") || args.triton.block_n || !args.triton.loop_order.empty())
-            throw std::runtime_error("expected one verified BF16 Gate/Up expert template with Rows=1/2");
-        if (args.triton.tuning_table.empty()) {
-            config.gate_direct = *expert->getBoolean("gate_direct");
-            config.gate_weight_reuse = *expert->getBoolean("reuse_gate_weight");
-            const auto retime = expert->getBoolean("retime_gate_reuse");
-            if (!retime && expert->get("retime_gate_reuse"))
-                throw std::runtime_error("expected boolean retime_gate_reuse");
-            config.retime_gate_reuse = retime.value_or(false);
-        }
-    }
 #if FTLPU_HAS_NMX2_PROJECTION
     auto profile = ftlpu::compiler::target::LPUTargetModel::from_operation(module.getOperation());
     if (mlir::failed(profile)) throw std::runtime_error("invalid MoE target");
@@ -522,18 +549,6 @@ bool lower_moe(mlir::ModuleOp module, const Args& args)
     ftlpu::software::runtime::OperatorMap runs;
     auto *map = args.emit_operator_map ? &runs : nullptr;
     auto tile = ftlpu::compiler::native::build_moe_tile_program(config, map, selected);
-    if (!args.triton.tuning_table.empty()) {
-        select_moe_profile(args.triton.tuning_table, tile.program.target_abi, config);
-        if (config.gate_direct || config.gate_weight_reuse)
-            tile = ftlpu::compiler::native::build_moe_tile_program(config, map, selected);
-    }
-    if (!args.triton.manifest.empty()) {
-        llvm::errs() << "Triton BF16 expert Rows=1/2 gate_direct=" << config.gate_direct
-                     << " reuse_gate_weight=" << config.gate_weight_reuse;
-        if (config.retime_gate_reuse)
-            llvm::errs() << " retime_gate_reuse=1";
-        llvm::errs() << '\n';
-    }
     if (args.output.has_parent_path())
         std::filesystem::create_directories(args.output.parent_path());
 #if FTLPU_HAS_NMX2_PROJECTION
@@ -741,6 +756,14 @@ try {
     if (args.kv_cache_capacity < 0)
         throw std::runtime_error(
             "KV cache capacity must be non-negative");
+    if (args.decode_past_len || args.decode_current_len) {
+        if (args.decode_past_len<=0 || args.decode_current_len!=1 ||
+            args.decode_past_len>=args.kv_cache_capacity)
+            throw std::runtime_error("one-token Decode requires a live prefix and space in KV cache");
+        mlir::Builder b(&context);
+        (*module)->setAttr("ftlpu.decode_past_len",b.getI64IntegerAttr(args.decode_past_len));
+        (*module)->setAttr("ftlpu.decode_current_len",b.getI64IntegerAttr(1));
+    }
     if (args.kv_cache_capacity > 0)
         (*module)->setAttr("ftlpu.kv_cache_capacity",
             mlir::IntegerAttr::get(
@@ -801,9 +824,16 @@ try {
     else
         planningOptions.io = PlanIo::Scheduled;
 #endif
+    bool expertManifest = false;
+    if (!args.triton.manifest.empty()) {
+        module->walk([&](ftlpu::compiler::kernel::MoeOp op) {
+            select_moe_template(op, args, target.abi_fingerprint());
+            expertManifest = true;
+        });
+    }
     if (args.emit_plan) {
         mlir::PassManager passes(&context);
-        if (!args.triton.manifest.empty())
+        if (!expertManifest && !args.triton.manifest.empty())
             passes.addPass(ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),planningOptions));
@@ -1015,36 +1045,64 @@ try {
         ftlpu::software::runtime::write_binary_program(program,encoded);
         encoded.seekg(0);
         const auto baseline = ftlpu::software::runtime::read_binary_program(encoded);
-        const auto verify = [](const auto& program, const auto& baseline) {
-            if (program.weight_page_uses.size() != baseline.weight_page_uses.size())
-                throw std::runtime_error("weight page count changed during binary round trip");
-            for (std::size_t i = 0; i < program.weight_page_uses.size(); ++i) {
-                const auto& a = program.weight_page_uses[i];
-                const auto& b = baseline.weight_page_uses[i];
-                if (a.binding_index != b.binding_index || a.page_index != b.page_index || a.bank != b.bank)
-                    throw std::runtime_error("weight page changed during binary round trip");
+        const auto verify = [](const auto& original, const auto& decoded) {
+            namespace rt = ftlpu::software::runtime;
+            // State page-out waits for runtime events. Check its complete raw
+            // image before inspecting the statically timed compute stream.
+            const bool state = !original.native_compute_images.empty()
+                            && !original.address_relocations.empty();
+            if (state) {
+                const auto sameQueue = [](const auto& a, const auto& b) {
+                    return a.kind == b.kind && a.index == b.index &&
+                        std::equal(a.commands.begin(), a.commands.end(), b.commands.begin(), b.commands.end(),
+                            [](const auto& x, const auto& y) { return x.words == y.words; });
+                };
+                const auto sameAddress = [](const auto& a, const auto& b) {
+                    return a.binding_index == b.binding_index && a.binding_access == b.binding_access &&
+                        a.queue_kind == b.queue_kind && a.queue_index == b.queue_index &&
+                        a.command_index == b.command_index && a.write_port == b.write_port &&
+                        a.transport_queue == b.transport_queue;
+                };
+                if (!std::equal(original.queues.begin(), original.queues.end(),
+                                decoded.queues.begin(), decoded.queues.end(), sameQueue) ||
+                    !std::equal(original.address_relocations.begin(), original.address_relocations.end(),
+                                decoded.address_relocations.begin(), decoded.address_relocations.end(), sameAddress))
+                    throw std::runtime_error("native state readback changed during binary round trip");
             }
-            if (!std::equal(program.native_compute_images.begin(), program.native_compute_images.end(),
-                            baseline.native_compute_images.begin(), baseline.native_compute_images.end(),
-                            [](const auto& a, const auto& b) {
-                                return a.kind == b.kind && a.unit == b.unit && a.words == b.words;
-                            }))
-                throw std::runtime_error("native compute image changed during binary round trip");
-            const auto comparison =
-                ftlpu::software::runtime::compare_logical_issues(
-                    program, baseline);
-            if (!comparison.equivalent) {
-                std::string detail = comparison.first_mismatch
-                    ? comparison.first_mismatch->reason : "unknown mismatch";
-                if (comparison.first_mismatch)
-                    detail += " at cycle="
-                        + std::to_string(
-                            comparison.first_mismatch->cycle);
-                throw std::runtime_error(
-                    "ICU compression changed the logical issue stream: "
-                    + detail);
-            }
-            return ftlpu::software::runtime::inspect_logical_issues(program).functional_issues;
+            const auto inspect = [](const auto& program, const auto& baseline) {
+                if (program.weight_page_uses.size() != baseline.weight_page_uses.size())
+                    throw std::runtime_error("weight page count changed during binary round trip");
+                for (std::size_t i = 0; i < program.weight_page_uses.size(); ++i) {
+                    const auto& a = program.weight_page_uses[i];
+                    const auto& b = baseline.weight_page_uses[i];
+                    if (a.binding_index != b.binding_index || a.page_index != b.page_index || a.bank != b.bank)
+                        throw std::runtime_error("weight page changed during binary round trip");
+                }
+                if (!std::equal(program.native_compute_images.begin(), program.native_compute_images.end(),
+                                baseline.native_compute_images.begin(), baseline.native_compute_images.end(),
+                                [](const auto& a, const auto& b) {
+                                    return a.kind == b.kind && a.unit == b.unit && a.words == b.words;
+                                }))
+                    throw std::runtime_error("native compute image changed during binary round trip");
+                const auto comparison =
+                    ftlpu::software::runtime::compare_logical_issues(
+                        program, baseline);
+                if (!comparison.equivalent) {
+                    std::string detail = comparison.first_mismatch
+                        ? comparison.first_mismatch->reason : "unknown mismatch";
+                    if (comparison.first_mismatch)
+                        detail += " at cycle="
+                            + std::to_string(
+                                comparison.first_mismatch->cycle);
+                    throw std::runtime_error(
+                        "ICU compression changed the logical issue stream: "
+                        + detail);
+                }
+                return ftlpu::software::runtime::inspect_logical_issues(program).functional_issues;
+            };
+            if (state) return inspect(rt::without_compiled_mem_read_sync(original),
+                                      rt::without_compiled_mem_read_sync(decoded));
+            return inspect(original, decoded);
         };
         if (program.native_blocks.size() != baseline.native_blocks.size())
             throw std::runtime_error("native block count changed during binary round trip");

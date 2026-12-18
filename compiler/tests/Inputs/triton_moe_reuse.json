@@ -1,0 +1,24 @@
+{
+  "format": "ftlpu.triton-kernels.v1",
+  "kernels": [
+    {
+      "kind": "bf16_moe_gate_up_swiglu",
+      "h": 32,
+      "f": 32,
+      "valid_rows": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "bindings": [
+        "activation",
+        "gate_weight",
+        "up_weight",
+        "swiglu"
+      ],
+      "gate_direct": false,
+      "reuse_gate_weight": true
+    }
+  ]
+}

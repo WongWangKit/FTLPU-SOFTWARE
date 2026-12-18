@@ -1182,6 +1182,15 @@ void lower_direct_raw_macro(software::runtime::BinaryProgram& program)
 
 } // namespace
 
+void emit_native_state_readback(software::runtime::BinaryProgram &program) {
+    // Only the final launch owns state egress. Use the same compiler-authored
+    // synchronized MEM reads as the ordinary command lowering.
+    auto &last=program.native_blocks.back();
+    last.bindings=program.bindings;
+    emit_compiled_mem_read_sync(last);
+    last.bindings.clear();
+}
+
 software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
 {
     const bool progress=module->hasAttr("ftlpu.report_encoding_progress");

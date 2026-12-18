@@ -1,6 +1,9 @@
-// Included inside target. Match a complete, single-result cold prefill, so
-// unrelated residuals, exported KV state and decode graphs retain their ABI.
+// Only closed, single-result graphs. Persistent KV is carried by ModelSession.
 namespace {
+int64_t cacheOption(ModuleOp module,StringRef name) {
+    auto a=module->getAttrOfType<IntegerAttr>(name);
+    return a?a.getInt():0;
+}
 struct AttentionGroup {
     kernel::AttentionGraph attention;
     kernel::RmsNormOp pre, post;
@@ -9,8 +12,7 @@ struct AttentionGroup {
 std::optional<AttentionGroup> attentionGroup(func::FuncOp f) {
     auto module=f->getParentOfType<ModuleOp>();
     if (mm::tile!=32 || !f.getBody().hasOneBlock() || f.getNumResults()!=1 ||
-        module->hasAttr("ftlpu.kv_cache_capacity") || module->hasAttr("ftlpu.decode_current_len") ||
-        module->hasAttr("ftlpu.decode_past_len") || module->hasAttr("ftlpu.linear_weight_bank_reservation") ||
+        module->hasAttr("ftlpu.linear_weight_bank_reservation") ||
         module->hasAttr("ftlpu.vector_bf16_spill") || f.getOps<kernel::BatchMatmulOp>().empty()) return {};
     auto graph=kernel::match_decoder_graph(f);
     if (graph.attentions.size()!=1 || graph.ffns.size()>1) return {};
@@ -18,7 +20,15 @@ std::optional<AttentionGroup> attentionGroup(func::FuncOp f) {
     auto norm=a.query.getLhs().getDefiningOp<kernel::RmsNormOp>();
     Value input=norm?norm.getInput():a.query.getLhs();
     const auto rows=a.query.getM();
-    if (!mlir::isa<BlockArgument>(input) || a.output_gate || !rows || rows%mm::tile ||
+    const auto capacity=cacheOption(module,"ftlpu.kv_cache_capacity");
+    const auto past=cacheOption(module,"ftlpu.decode_past_len");
+    const auto current=cacheOption(module,"ftlpu.decode_current_len");
+    const bool decode=current==1 && rows==1 && past>0;
+    if ((capacity || past || current) &&
+        (capacity<=0 || capacity%mm::tile || capacity>matmul::vector_repeat ||
+         ((past || current) && !decode) || past>=capacity || rows>capacity-past))
+        throw std::invalid_argument("NMX2 KV requires tile-aligned resident capacity and a valid token range");
+    if (!mlir::isa<BlockArgument>(input) || a.output_gate || !rows || (!decode && rows%mm::tile) ||
         rows>hw::kMxmAccumulatorRows ||
         a.key.getLhs()!=a.query.getLhs() || a.value.getLhs()!=a.query.getLhs() ||
         !a.softmax.getCausal() || a.softmax.getAxisAttr().getInt()!=-1 ||
@@ -26,7 +36,7 @@ std::optional<AttentionGroup> attentionGroup(func::FuncOp f) {
         a.query_rope.getHeads()%a.key_rope.getHeads() ||
         bool(a.query_norm)!=bool(a.key_norm)) return {};
     // Multi-tile prefix attention has no decoder residuals or normalization.
-    if (rows!=mm::tile && (norm || a.query_norm || a.query_bias || a.key_bias ||
+    if (!decode && rows!=mm::tile && (norm || a.query_norm || a.query_bias || a.key_bias ||
                           a.value_bias || !graph.ffns.empty())) return {};
     for (auto op:{a.query_transpose,a.key_transpose,a.value_transpose,a.context_transpose})
         if (op.getPermutation()!=ArrayRef<int64_t>({1,0,2})) return {};
@@ -111,6 +121,9 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
     if (!group) throw std::invalid_argument("attention graph changed after planning");
     auto &a=group->attention;
     native::AttentionProgram p{};
+    auto module=f->getParentOfType<ModuleOp>();
+    p.capacity=U(cacheOption(module,"ftlpu.kv_cache_capacity"));
+    p.past=U(cacheOption(module,"ftlpu.decode_past_len"));
     auto arg=[](Value v) {
         auto input=dyn_cast<BlockArgument>(v);
         if (!input) throw std::invalid_argument("native attention expects a public argument");
@@ -125,6 +138,15 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
     p.query=norm(a.query_norm); p.key=norm(a.key_norm);
     p.input=arg(group->pre?group->pre.getInput():a.query.getLhs());
     p.heads=U(a.query_rope.getHeads()); p.kv_heads=U(a.key_rope.getHeads());
+    auto headGroup=[](kernel::RopeOp op) {
+        auto group=op->getAttrOfType<IntegerAttr>("ftlpu.triton_rope_head_group");
+        if (!group) return 1u;
+        if (group.getInt()!=2 || op.getHeads()%2 || op.getHeadDim()!=128)
+            throw std::invalid_argument("invalid native RoPE head group");
+        return 2u;
+    };
+    p.query_group=headGroup(a.query_rope);
+    p.key_group=headGroup(a.key_rope);
     p.dim=U(a.query_rope.getHeadDim());
     p.theta=a.query_rope.getTheta().convertToFloat();
     auto factor=a.query_rope->getAttrOfType<FloatAttr>("attention_factor");
@@ -172,5 +194,20 @@ ArrayAttr plan_attention(func::FuncOp f,const PlanPassOptions &options) {
     for (auto op:{a.query,a.key,a.value,a.output})
         plans.push_back(projectionRegion(f,op,options));
     if (group->ffn) plans.push_back(projectionRegion(f,group->ffn->output,options,&*group->ffn));
+    auto module=f->getParentOfType<ModuleOp>();
+    for (auto [index,op]:llvm::enumerate(std::array{a.query_rope,a.key_rope})) {
+        if (auto group=op->getAttr("ftlpu.triton_rope_head_group")) {
+            NamedAttrList record(cast<DictionaryAttr>(plans[index]));
+            record.set("rope_head_group",group);
+            plans[index]=record.getDictionary(f.getContext());
+        }
+    }
+    if (module->hasAttr("ftlpu.kv_cache_capacity")) {
+        NamedAttrList record(cast<DictionaryAttr>(plans.front()));
+        Builder b(f.getContext());
+        for (auto name:{"ftlpu.kv_cache_capacity","ftlpu.decode_past_len","ftlpu.decode_current_len"})
+            record.set(name,b.getI64IntegerAttr(cacheOption(module,name)));
+        plans.front()=record.getDictionary(f.getContext());
+    }
     return ArrayAttr::get(f.getContext(),plans);
 }

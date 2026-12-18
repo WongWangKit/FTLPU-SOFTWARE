@@ -76,7 +76,7 @@ class ExpertTile:
         self.retime_gate_reuse = retime_gate_reuse
 
     def descriptor(self):
-        entry = dict(kind="bf16_moe_gate_up_swiglu", h=32, f=32, valid_rows=[1, 2],
+        entry = dict(kind="bf16_moe_gate_up_swiglu", h=32, f=32, valid_rows=list(range(1, 5)) if self.reuse_gate_weight else [1, 2],
                      bindings=["activation", "gate_weight", "up_weight", "swiglu"],
                      gate_direct=self.gate_direct, reuse_gate_weight=self.reuse_gate_weight)
         if self.retime_gate_reuse:
@@ -94,9 +94,10 @@ if __name__ == "__main__":
     if args.retime_gate_reuse and not (args.gate_direct and args.reuse_gate_weight):
         parser.error("--retime-gate-reuse requires --gate-direct and --reuse-gate-weight")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    for rows in (1, 2):
+    tile = ExpertTile(args.gate_direct, args.reuse_gate_weight, args.retime_gate_reuse)
+    for rows in tile.descriptor()["valid_rows"]:
         ttir = args.output_dir / f"expert-rows{rows}.ttir"
         export_ttir(ttir, rows)
         verify_ttir(ttir, rows)
     write_manifest(args.output_dir / "triton-kernels.json",
-                   [ExpertTile(args.gate_direct, args.reuse_gate_weight, args.retime_gate_reuse)])
+                   [tile])

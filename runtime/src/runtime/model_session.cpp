@@ -2653,7 +2653,12 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     ensure_weight_page(invocation.weight_page);
   report("model weight page ready");
   auto compiledInput=materialize_model_executable(executable);
-  const bool queueControlRequested=compiledInput.queue_control_protocol;
+  // A single resident RCU page already has its final routing queues.
+  // Only ordinary QCTL images have a boundary recipe for the pager.
+  const bool routedTile = moe_operands_.contains(index) &&
+      !compiledInput.routing_descriptors.empty() && !compiledInput.queue_link_source.required &&
+      compiledInput.queue_link_source.queues.empty();
+  const bool queueControlRequested=compiledInput.queue_control_protocol && !routedTile;
   if(queueControlRequested) compiledInput=macro_queue_link_input(compiledInput);
   BinaryProgram program =
       parameterize_program(package_, invocation, invocation_plan,std::move(compiledInput));

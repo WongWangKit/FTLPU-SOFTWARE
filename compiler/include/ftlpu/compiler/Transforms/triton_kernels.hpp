@@ -23,7 +23,7 @@ struct TritonKernelOptions {
 
 inline bool is_triton_attention_projection_set(llvm::StringRef projections)
 {
-    return projections == "q" || projections == "k" || projections == "v" || projections == "qkv";
+    return projections == "q" || projections == "k" || projections == "v" || projections == "qkv" || projections == "qkvo";
 }
 
 inline bool is_triton_loop_order(llvm::StringRef order)

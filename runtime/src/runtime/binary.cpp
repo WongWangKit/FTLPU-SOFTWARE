@@ -1,5 +1,6 @@
 // Keep serialization rebuilt when BinaryProgram or BinaryBinding ABI evolves.
 #include "ftlpu/software/runtime/binary.hpp"
+#include "synchronized_mem_opcode.hpp"
 #include "ftlpu/software/runtime/raw_macro_layout.hpp"
 #include "ftlpu/routing/control_unit.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
@@ -1835,10 +1836,29 @@ void validate_routing_program(const BinaryProgram& program, bool commands)
 void validate_native_blocks(const BinaryProgram& program)
 {
     if (program.native_blocks.empty()) return;
-    const auto incompatible = [](const BinaryProgram& p, bool routed = false) {
+    const auto incompatible = [&](const BinaryProgram& p, bool routed = false) {
+        // Native block addresses are fixed. The only relocation metadata
+        // permitted is the final compiler-issued state readback packet.
+        for (const auto& r : p.address_relocations) {
+            if (routed || &p!=&program.native_blocks.back() || r.transport_queue || r.write_port ||
+                r.queue_kind!=QueueKind::Mem || r.binding_access!=BindingAccess::Internal)
+                return true;
+            const auto state=std::ranges::find_if(program.bindings,[&](const auto& b) {
+                return b.access==r.binding_access && b.index==r.binding_index &&
+                    (b.role=="state.kv.key" || b.role=="state.kv.value");
+            });
+            const auto q=std::ranges::find_if(p.queues,[&](const auto& queue) {
+                return queue.kind==QueueKind::Mem && queue.index==r.queue_index;
+            });
+            if (state==program.bindings.end() || q==p.queues.end() ||
+                r.command_index>=q->commands.size() ||
+                !is_mem_synchronized_raw_packet_header(q->commands[r.command_index]) ||
+                synchronized_mem_opcode(decode_mem_synchronized_icu_packet(*q,r.command_index))!=MemOpcode::Read)
+                return true;
+        }
         return p.common_barrier_protocol || p.queue_control_protocol != routed || p.transport_overlap_protocol ||
                !p.transport_queues.empty() || (!p.routing_descriptors.empty()) != routed || p.queue_link_source.required ||
-               !p.address_relocations.empty() || !p.scale_relocations.empty();
+               !p.scale_relocations.empty();
     };
     if (program.native_blocks.size() > max_blocks || incompatible(program) ||
         !program.native_compute_images.empty() || !program.queues.empty() || !program.weight_page_uses.empty())

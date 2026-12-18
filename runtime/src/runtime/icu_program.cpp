@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/icu_program.hpp"
+#include "synchronized_mem_opcode.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
@@ -400,18 +401,6 @@ decode_mem_synchronized_icu_packet(
 }
 
 namespace {
-
-MemOpcode synchronized_mem_opcode(
-    const InstructionControlUnit::MemIcu::EncodedSynchronizedPacket& packet)
-{
-    const auto& native = packet[1].lanes;
-    const auto encoded =
-        ((static_cast<isa::EncodedMemInstruction>(native[0])
-          | (static_cast<isa::EncodedMemInstruction>(native[1]) << 32))
-            >> 2)
-        | (static_cast<isa::EncodedMemInstruction>(native[2]) << 62);
-    return isa::decode_mem_instruction(encoded).opcode;
-}
 
 BinaryProgram without_compiled_mem_sync(
     const BinaryProgram& compiled, MemOpcode removedOpcode)

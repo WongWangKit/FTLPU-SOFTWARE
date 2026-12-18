@@ -551,6 +551,16 @@ if(Python3_Interpreter_FOUND)
                     --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
                     --target-config ${FTLPU_HARDWARE_CONFIG})
             set_tests_properties(triton_attention_device_test PROPERTIES SKIP_RETURN_CODE 77)
+            add_test(NAME triton_qwen_cache_device_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/triton_qwen_cache_device_test.py
+                    --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>
+                    --manifests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs --target-config ${FTLPU_HARDWARE_CONFIG})
+            set_tests_properties(triton_qwen_cache_device_test PROPERTIES SKIP_RETURN_CODE 77)
+            add_test(NAME triton_moe_reuse_device_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/triton_moe_experiment.py
+                    --compiler $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:ftlpu_moe_run>
+                    --manifest ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/triton_moe_reuse.json
+                    --target-config ${FTLPU_HARDWARE_CONFIG})
             add_test(NAME native_moe_plan_test
                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_moe_plan_test.py
                     --opt $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:ftlpu_moe_run>

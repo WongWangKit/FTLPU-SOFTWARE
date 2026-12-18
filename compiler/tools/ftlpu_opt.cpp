@@ -88,7 +88,7 @@ Args parse_args(int argc, char** argv)
         else if (arg == "--triton-attention-projections") {
             args.triton.attention_projections = next();
             if (!ftlpu::compiler::is_triton_attention_projection_set(args.triton.attention_projections))
-                throw std::runtime_error("--triton-attention-projections expects q, k, v or qkv");
+                throw std::runtime_error("--triton-attention-projections expects q, k, v, qkv or qkvo");
         }
         else if (arg == "--triton-loop-order") {
             args.triton.loop_order = next();

@@ -96,8 +96,6 @@ struct TileEmitter {
 
   void build(const MoeTileConfig &config, bool carry, bool last) {
     const bool use_vxm_topk = config.vxm_topk;
-    if (config.gate_direct || config.gate_weight_reuse || config.retime_gate_reuse)
-      throw std::invalid_argument("legacy Gate reuse profiles cannot be issued on NMX2");
     build_router(config.normalize_selected_logits, config.router_buffer_limit);
     const auto router_ready = static_cast<unsigned>(program.max_cycle);
     rt::RoutingProgramBuilder builder(program);
@@ -520,6 +518,16 @@ static MoeTilePlan constrained_tile(const MoeTileConfig &request, const MoeTileP
                   !config.shared_sigmoid_gate || config.experts > RoutingConfig::max_experts ||
                   config.k >= RoutingConfig::max_k))
     throw std::invalid_argument("grouped MoE requires normalized Qwen routing within RCU capacity");
+  // One load feeds every valid row of the same expert. The NMX2 task
+  // has no conditional cross-task Load, so grow the dispatch domain.
+  if (config.gate_direct || config.retime_gate_reuse)
+    throw std::invalid_argument("NMX2 does not support legacy direct Gate or task retiming");
+  if (config.gate_weight_reuse || (selected && selected->task_rows == 4 && config.task_rows == kMoeTileRows)) {
+    if (grouped || config.hidden_width != kMoeTileWidth || config.expert_width != kMoeTileWidth ||
+        !config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate)
+      throw std::invalid_argument("NMX2 expert reuse requires single-panel normalized Qwen routing");
+    config.task_rows = 4;
+  }
   // Compact single-row stripes bound descriptor growth on large H.
   if (grouped || (config.task_rows == kMoeTileRows &&
                   (config.hidden_width / kMoeTileWidth > 16 || (selected && selected->task_rows == 1))))
@@ -587,11 +595,6 @@ MoeTileProgram build_moe_tile_program(const MoeTileConfig &request, OperatorMap 
   config.task_rows = selected->task_rows;
   config.router_buffer_limit = selected->router_weight_buffers;
   if (selected->grouped) return grouped_moe(config, map, *selected);
-  if ((config.gate_direct || config.gate_weight_reuse) &&
-      (!config.vxm_topk || !config.normalize_selected_logits || !config.shared_sigmoid_gate))
-    throw std::invalid_argument("Triton expert schedule requires normalized VXM TopK and a sigmoid shared expert");
-  if (config.retime_gate_reuse && !(config.gate_direct && config.gate_weight_reuse))
-    throw std::invalid_argument("Gate reuse retiming requires both Gate direct and weight reuse");
   const auto build_page = [](const MoeTileConfig &config, unsigned page, bool last, OperatorMap *out) {
     TileEmitter emitter(config, page, last, out);
     if (config.normalize_selected_logits) {

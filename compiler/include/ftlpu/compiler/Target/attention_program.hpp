@@ -6,6 +6,8 @@ namespace ftlpu::compiler::native {
 // including the scales and paged weights of the nested projection programs.
 struct AttentionProgram {
     unsigned input, heads, kv_heads, dim;
+    unsigned capacity=0, past=0;
+    unsigned query_group=1, key_group=1;
     float theta, factor, score_scale;
     struct Norm { int gamma = -1; float epsilon = 0; };
     Norm pre, query, key, post;

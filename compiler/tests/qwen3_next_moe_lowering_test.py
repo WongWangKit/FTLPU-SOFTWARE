@@ -46,7 +46,7 @@ def rows(path):
         return list(csv.DictReader(stream))
 
 
-def compare(reference, observed):
+def compare(reference, observed, *, task_rows=2):
     reference = np.load(reference)
     ids = reference["ids"]
     tokens, k = ids.shape
@@ -95,7 +95,7 @@ def compare(reference, observed):
     task_experts = []
     for task in rows(observed / "tasks.csv"):
         expert, begin, size = (int(task[key]) for key in ("expert", "assignment_base", "valid_rows"))
-        assert 0 < size <= 2 and offsets[expert] <= begin < begin + size <= offsets[expert + 1]
+        assert 0 < size <= task_rows and offsets[expert] <= begin < begin + size <= offsets[expert + 1]
         if not task_experts or task_experts[-1] != expert:
             task_experts.append(expert)
         covered.extend(range(begin, begin + size))

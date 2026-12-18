@@ -149,6 +149,19 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
             package.values.push_back({name, b.element_type, b.shape, false, true});
             invocation.outputs.push_back({b.index, name});
         }
+        // A native prefix and a one-token invocation share the same logical
+        // state. Only ModelSession packs, transfers and retrieves these bytes.
+        std::vector<std::string> cacheNames;
+        for (const auto& b : program.bindings) {
+            if (program.native_blocks.empty() || b.access!=BindingAccess::Internal ||
+                (b.role!="state.kv.key" && b.role!="state.kv.value")) continue;
+            const auto kind=b.role=="state.kv.key"?ModelStateKind::KvKey:ModelStateKind::KvValue;
+            const auto capacity=static_cast<std::uint32_t>(b.shape.at(0));
+            package.states.push_back({b.role,kind,b.element_type,b.shape,0,capacity,
+                                      program.hardware.mxm_rows,capacity});
+            invocation.states.push_back({b.index,b.role});
+            cacheNames.push_back(b.role);
+        }
         package.invocations.push_back(invocation);
         std::unique_ptr<ftlpu::C2cDmaSystem> localDma;
         auto& dma = handoff ? handoff->dma : localDma;
@@ -170,6 +183,19 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
                 session.bind_ddr_input(name,handoff->stored.at(ref.first),ref.second);
         }
         for (const auto& [name,bytes] : initialInputs) session.set_input(name,bytes);
+        const auto* prefix=std::getenv("FTLPU_FILE_RUNNER_KV_PREFIX");
+        if (!prefix && !cacheNames.empty() && std::ranges::any_of(program.bindings, [](const auto& b) {
+                return b.role=="activation" && b.access==BindingAccess::Input && b.shape.at(0)==1;
+            }))
+            throw std::runtime_error("cached Decode requires FTLPU_FILE_RUNNER_KV_PREFIX");
+        if (prefix) {
+            for (const auto& name:cacheNames) {
+                std::ifstream in(std::string(prefix)+"."+name+".bin",std::ios::binary);
+                if (!in) throw std::runtime_error("missing state input "+name);
+                std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),{});
+                session.set_state(name,data);
+            }
+        }
         for(const auto& [name,fixture]:tableInputs) {
             fixture.initialize(*dma);
             session.set_table_input(name,fixture.table);
@@ -233,6 +259,12 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff) {
             throw;
         }
         session.write_last_linked_program(std::string(argv[3]) + ".runtime.ftlpu");
+        for (const auto &name:cacheNames) {
+            const auto data=session.read_state(name);
+            std::ofstream out(std::string(argv[3])+"."+name+".bin",std::ios::binary);
+            out.write(reinterpret_cast<const char*>(data.data()),data.size());
+            if (!out) throw std::runtime_error("cannot write state "+name);
+        }
         session.write_pre_execution_icu_programs(std::string(argv[3]) + ".pre_execution");
         if (argc == 5) session.write_execution_trace_csv(argv[4]);
         dumpDiagnosticSram();

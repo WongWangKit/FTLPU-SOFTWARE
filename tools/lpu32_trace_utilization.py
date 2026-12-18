@@ -120,7 +120,7 @@ def aggregate(stages, trace_end, ready_interval=None):
 
 def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration=False,
                   trace_name="runtime.pipeline.csv"):
-    input_markers = {"C2C.HostInput", "C2C.TableLookup"}
+    input_markers = {"C2C.HostInput", "C2C.TableLookup", "C2C.StatePageIn"}
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
         # A pure DMA stage completes on its final ingress event instead.

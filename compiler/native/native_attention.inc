@@ -35,7 +35,7 @@ struct AttentionFrame {
 
     // The first pass transposes each K-lane square. The second transposes
     // the superlane grid. Physical row j*S+h represents logical row h*K+j.
-    void transpose(P src, P dst, bool broadcast=false) {
+    void transpose(P src, P dst, bool broadcast=false, U valid=tile) {
         const auto layout=make_configured_stream_layout();
         const auto east=StreamDirection::East, west=StreamDirection::West;
         const auto load=[&](P p) {
@@ -52,7 +52,12 @@ struct AttentionFrame {
             sx.emit_sxm_transpose(cursor+i*K,W,SxmInstruction::LocalTranspose(
                 {StreamId::East(0).packed()},{StreamId::West(2).packed()}));
         for (U b=0;b<2;++b,++src.slice,++dst.slice) {
-            mem(W,src,MemInstruction::Read(src.row,StreamId::East(b)),cursor-load(src),tile,1,!broadcast);
+            mem(W,src,MemInstruction::Read(src.row,StreamId::East(b)),cursor-load(src),valid,1,!broadcast);
+            // Future cache slots may contain NaNs. Fill the mandatory SXM
+            // tile with a live value whose probability is already zero.
+            if (valid<tile)
+                mem(W,src,MemInstruction::Read(src.row+valid-1,StreamId::East(b)),
+                    cursor-load(src)+valid,tile-valid,1,0);
             mem(W,dst,MemInstruction::Write(dst.row,StreamId::West(2+b)),
                 cursor+sxm_config::transpose_latency+store(dst),K,1,S,S,1);
         }
@@ -160,8 +165,10 @@ struct AttentionFrame {
     }
     // QK writes [key, query]. In PV both operands are transposed tiles.
     // Consume the physical SXM permutation directly in the two MEM sweeps.
-    void product(const ProjectionTask &task,P x,P w,P y,U panels,bool pv,U prefix) {
+    void product(const ProjectionTask &task,P x,P w,P y,U panels,bool pv,U prefix,U kvStride) {
         const U stride=U(task.spec.m);
+        const bool decode=stride==1;
+        const U rows=pv && decode?1:tile;
         const auto ports=task.spec.streams;
         mx.unit=task.unit;
         ports.bind(mx);
@@ -171,24 +178,24 @@ struct AttentionFrame {
         for (U col=0;col<(pv?panels:1u);++col)
         for (U k=0;k<terms;++k) {
             auto reduction=matmul::Reduction{true,true}.part(k,terms);
-            auto launch=timeline.next(tile,rtl::WeightFormat::Bf16Direct,reduction,true);
+            auto launch=timeline.next(rows,rtl::WeightFormat::Bf16Direct,reduction,true);
             const auto from=mx.runs.size();
             auto t=matmul::append(mx,launch);
             record_runs(context,pv?"PV":"QK",head,mx,from);
             for (U b=0;b<2;++b) {
-                P weight{w.slice+b,w.bank,w.row+(pv?col*prefix+k*tile:k*stride)+tile-1};
-                P activation{x.slice+b,x.bank,x.row+k*(pv?tile:stride)};
+                P weight{w.slice+b,w.bank,w.row+(pv?col*prefix+k*tile:k*stride)+(pv||!decode?tile-1:0)};
+                P activation{x.slice+b,x.bank,x.row+k*(pv?tile:kvStride)};
                 P output{y.slice+b,y.bank,y.row+col*stride};
                 const U id=b?rtl::Config::raw_weight_hi:rtl::Config::raw_weight_lo;
                 mem(W,weight,MemInstruction::Read(weight.row,StreamId::East(id)).with_delay3(),
                     t.load-matmul::distance+weight.slice/hw::kMemSlicesPerGroup,
-                    pv?K:tile,1,pv?-int(S):-1,pv?S:1,-1);
+                    pv?K:tile,1,pv?-int(S):decode?0:-1,pv?S:1,-1);
                 mem(W,activation,MemInstruction::Read(activation.row,StreamId::East(ports.activation+b)).with_delay3(),
                     t.compute-matmul::distance+activation.slice/hw::kMemSlicesPerGroup,
-                    pv?K:tile,1,pv?S:1,pv?S:1,1);
+                    pv&&!decode?K:rows,1,pv?S:1,pv&&!decode?S:1,1);
                 if (reduction.last)
                     mem(W,output,MemInstruction::Write(output.row,StreamId::West(ports.result+b)),
-                        t.backend+matmul::result_latency+matmul::distance-output.slice/hw::kMemSlicesPerGroup,tile);
+                        t.backend+matmul::result_latency+matmul::distance-output.slice/hw::kMemSlicesPerGroup,rows);
             }
             cursor=t.backend+tile+matmul::result_latency+matmul::distance+guard;
         }
@@ -205,12 +212,17 @@ constexpr P temp{0,1,0},aux{4,1,0},mask{8,1,0};
 constexpr P input{0,0,0},normalized{2,0,0},qkv[]={{4,0,0},{6,0,0},{8,0,0}};
 constexpr P query{10,0,0},key{12,0,0},context{4,0,0},output{6,0,0},residual{18,0,0};
 constexpr P table{10,1,0};
+// The seven projections reserve weight/scale slices 20..47. Cache
+// addresses must outlive all FFN scratch and every weight page.
+constexpr P cacheK{48,0,0},cacheV{50,0,0};
 
 struct AttentionEmitter {
     const AttentionProgram &p;
     OperatorMap *map;
     BinaryProgram program;
     const U sequence=U(p.projections.front().task.spec.m);
+    const U kvStride=p.capacity?p.capacity:sequence;
+    const U positions=p.past+sequence;
     U next_gamma=tile;
     U internal=0;
 
@@ -232,10 +244,24 @@ struct AttentionEmitter {
         return v;
     }
     void init() {
-        auto rope=matrix(table,sequence,p.dim,sequence/tile*(p.dim/2),4,"rope",BindingLayout::Fp16RopeTable);
-        rope.shape={sequence,p.dim/2,2};
+        if (p.capacity) {
+            const U width=p.kv_heads*p.dim;
+            for (U i=0;i<2;++i) {
+                const auto address=i?cacheV:cacheK;
+                check_placement(address,2,p.capacity*(width/tile));
+                auto state=matrix(address,p.capacity,width,p.capacity*(width/tile),2,
+                    i?"state.kv.value":"state.kv.key",BindingLayout::Fp16PairPlanar);
+                state.name=i?"attention.value_cache":"attention.key_cache";
+                state.access=BindingAccess::Internal;
+                state.index=65536+i;
+                program.bindings.push_back(std::move(state));
+            }
+        }
+        check_placement(table,4,positions*(p.dim/(2*tile)));
+        auto rope=matrix(table,positions,p.dim,positions*(p.dim/(2*tile)),4,"rope",BindingLayout::Fp16RopeTable);
+        rope.shape={positions,p.dim/2,2};
         rope.element_type=BindingElementType::BF16;
-        rope.byte_size=2*sequence*p.dim;
+        rope.byte_size=2*positions*p.dim;
         rope.rope_theta=p.theta;
         rope.rope_head_dim=p.dim;
         rope.rope_attention_factor=p.factor;
@@ -306,12 +332,13 @@ struct AttentionEmitter {
 
     void norm(P src,P dst,U width,U groups,AttentionProgram::Norm spec) {
         auto gamma=vector(spec.gamma,width,E);
+        const auto word=[&](U group,U column) { return ((group*width+column)/tile)*sequence; };
         for (U group=0;group<groups;++group) {
             AttentionFrame f(program,map,"RMSNorm",group);
             // Reduce over features with a lane per token. Expand the inverse
             // RMS back to one SRAM word per token, repeated across features.
             for (U i=0;i<width;i+=tile) {
-                f.transpose(offset(src,group*width+i),temp);
+                f.transpose(offset(src,word(group,i)),temp,sequence==1);
                 f.run(W,{temp},offset(e0,i/tile),tile,
                     {{Op::Bypass},{Op::Multiply,A::Original()},{Op::Bypass},{Op::Add,A::Acc()}},
                     {{},0},true);
@@ -323,10 +350,10 @@ struct AttentionEmitter {
             f.transpose(aux,temp,true);
             f.transpose({aux.slice+2,1,0},{temp.slice+2,1,0},true);
             for (U i=0;i<width;i+=tile) {
-                f.binary(W,Op::Multiply,{offset(src,group*width+i)},{temp,4,1,true},e0);
-                f.binary(E,Op::Multiply,{e0,4},{offset(gamma,i/tile),2,0},aux);
-                f.copy(W,{aux,4},e0,tile);
-                f.copy(E,{e0},offset(dst,group*width+i),tile);
+                f.binary(W,Op::Multiply,{offset(src,word(group,i))},{temp,4,1,sequence==tile},e0,sequence);
+                f.binary(E,Op::Multiply,{e0,4},{offset(gamma,i/tile),2,0},aux,sequence);
+                f.copy(W,{aux,4},e0,sequence);
+                f.copy(E,{e0},offset(dst,word(group,i)),sequence);
             }
             f.finish(program);
         }
@@ -336,23 +363,27 @@ struct AttentionEmitter {
         auto b=vector(p.bias[i],width,W);
         AttentionFrame f(program,map,"BiasAdd",i);
         for (U j=0;j<width;j+=tile) {
-            auto x=offset(qkv[i],j);
-            f.binary(W,Op::Add,{x},{offset(b,j/tile),2,0},e0);
-            f.copy(E,{e0,4},x,tile);
+            auto x=offset(qkv[i],j/tile*sequence);
+            f.binary(W,Op::Add,{x},{offset(b,j/tile),2,0},e0,sequence);
+            f.copy(E,{e0,4},x,sequence);
         }
         f.finish(program);
     }
-    void rope(P src,P dst,U heads) {
-        for (U h=0;h<heads;++h) {
-            AttentionFrame f(program,map,"RoPE",h);
+    void rope(P src,P dst,U heads,U group) {
+        for (U first=0;first<heads;first+=group) {
+            AttentionFrame f(program,map,"RoPE",first);
             const U span=sequence*(p.dim/tile);
-            for (U i=0;i<span;i+=sequence) {
-                U j=i%(span/2);
+            for (U stripe=0;stripe<group*span;stripe+=sequence) {
+                const U h=first+stripe/span, i=stripe%span;
+                f.head=h;
+                U j=(i%(span/2))/sequence*positions+p.past;
                 f.binary(W,Op::Multiply,{offset(src,h*span+i)},{offset(table,j)},e0,sequence);
                 f.binary(W,Op::Multiply,{offset(src,h*span+(i+span/2)%span)},{{12,1,j}},e1,sequence);
                 f.binary(E,i<span/2?Op::Subtract:Op::Add,{e0,4},{e1,4},temp,sequence);
                 f.copy(W,{temp,4},e0,sequence);
-                f.copy(E,{e0},offset(dst,h*span+i),sequence);
+                U row=h*span+i;
+                if (p.capacity && dst.slice==cacheK.slice) row=row/sequence*kvStride+p.past;
+                f.copy(E,{e0},offset(dst,row),sequence);
             }
             f.finish(program);
         }
@@ -361,32 +392,42 @@ struct AttentionEmitter {
         const U kv=h/(p.heads/p.kv_heads);
         AttentionFrame f(program,map,"Attention",h);
         const auto &task=p.projections.front().task;
-        const U prefix=first+tile, panels=p.dim/tile;
-        const U qBase=h*panels*sequence+first, kvBase=kv*panels*sequence;
+        const U live=p.past?positions:first+tile, panels=p.dim/tile;
+        const U prefix=(live+tile-1)/tile*tile;
+        const U qBase=h*panels*sequence+first, kvBase=kv*panels*kvStride;
         // Suppress future tiles by construction. Earlier keys are visible
         // to the entire query tile. Normalize across the whole live prefix.
         for (U j=0;j<prefix;j+=tile)
-            f.product(task,offset(key,kvBase+j),offset(query,qBase),offset(temp,j),panels,false,prefix);
-        f.run(W,{temp},e0,prefix,{{Op::Multiply,A::Imm(p.score_scale)},{Op::Bypass}});
-        if (first) f.copy(E,{e0,4},temp,first,false);
-        f.binary(E,Op::Add,{offset(e0,first),4},{mask,4},offset(temp,first));
-        f.run(W,{temp,4},e0,prefix,{{Op::Bypass},{Op::Max,A::Acc()}},{{},0},true);
+            f.product(task,offset(p.capacity?cacheK:key,kvBase+j),offset(query,qBase),offset(temp,j),
+                      panels,false,prefix,kvStride);
+        f.run(W,{temp},e0,live,{{Op::Multiply,A::Imm(p.score_scale)},{Op::Bypass}});
+        if (p.past) f.copy(E,{e0,4},temp,live,false);
+        else {
+            if (first) f.copy(E,{e0,4},temp,first,false);
+            f.binary(E,Op::Add,{offset(e0,first),4},{mask,4},offset(temp,first));
+        }
+        f.run(W,{temp,4},e0,live,{{Op::Bypass},{Op::Max,A::Acc()}},{{},0},true);
         f.copy(E,{e0,4},aux,1,false);
-        f.run(W,{temp,4},e0,prefix,{{Op::Subtract,A::StreamFloat32()},{Op::Special0}},{aux,4,0});
-        f.run(E,{e0,4},temp,prefix,{{Op::Bypass},{Op::Add,A::Acc()}},{{},0},true);
+        f.run(W,{temp,4},e0,live,{{Op::Subtract,A::StreamFloat32()},{Op::Special0}},{aux,4,0});
+        f.run(E,{e0,4},temp,live,{{Op::Bypass},{Op::Add,A::Acc()}},{{},0},true);
         f.run(W,{temp,4},e1,1,{{Op::Bypass},{Op::Bypass},{Op::Bypass},{Op::Special0}});
-        f.binary(E,Op::Multiply,{e0,4},{e1,4,0},temp,prefix);
-        f.copy(W,{temp,4},e0,prefix);
-        f.copy(E,{e0},temp,prefix);
+        f.binary(E,Op::Multiply,{e0,4},{e1,4,0},temp,live);
+        f.copy(W,{temp,4},e0,live);
+        f.copy(E,{e0},temp,live);
+        // Only valid keys participate in max and sum. Complete the SXM
+        // tile with zero probabilities without overwriting future KV rows.
+        if (live<prefix) f.copy(E,{mask,2,0},offset(temp,live),prefix-live);
         for (U j=0;j<prefix;j+=tile)
             f.transpose(offset(temp,j),offset(aux,j));
         for (U i=0;i<panels;++i)
             for (U j=0;j<prefix;j+=tile)
-                f.transpose(offset(qkv[2],kvBase+i*sequence+j),offset(temp,i*prefix+j));
-        f.product(task,aux,temp,offset(context,qBase),panels,true,prefix);
+                f.transpose(offset(p.capacity?cacheV:qkv[2],kvBase+i*kvStride+j),offset(temp,i*prefix+j),
+                            false,std::min<U>(tile,live-j));
+        f.product(task,aux,temp,offset(context,qBase),panels,true,prefix,kvStride);
         f.finish(program);
     }
     void add(P x,P y,P dst,U width) {
+        width=width/tile*sequence;
         AttentionFrame f(program,map,"Residual");
         for (U i=0;i<width;i+=matmul::vector_repeat) {
             U count=std::min(width-i,U(matmul::vector_repeat));
@@ -399,7 +440,7 @@ struct AttentionEmitter {
         const auto &first=p.projections.front().task.spec;
         const U width=U(first.k);
         if (tile!=32 || width>depth || p.heads*p.dim>depth || p.dim%tile ||
-            first.weight.bank>1 || hw::kMemSliceColumns<48 || hw::kMemBanksPerSlice<2)
+            first.weight.bank>1 || hw::kMemSliceColumns<(p.capacity?52:48) || hw::kMemBanksPerSlice<2)
             throw std::invalid_argument("unsupported resident attention geometry");
         auto x=first;
         x.activation=input;
@@ -415,8 +456,16 @@ struct AttentionEmitter {
             norm(qkv[0],qkv[0],p.dim,p.heads,p.query);
             norm(qkv[1],qkv[1],p.dim,p.kv_heads,p.key);
         }
-        rope(qkv[0],query,p.heads);
-        rope(qkv[1],key,p.kv_heads);
+        rope(qkv[0],query,p.heads,p.query_group);
+        rope(qkv[1],p.capacity?cacheK:key,p.kv_heads,p.key_group);
+        if (p.capacity) {
+            AttentionFrame f(program,map,"AppendV");
+            for (U i=0;i<p.kv_heads*p.dim/tile;++i) {
+                f.copy(W,{offset(qkv[2],i*sequence)},e0,sequence);
+                f.copy(E,{e0},offset(cacheV,i*kvStride+p.past),sequence);
+            }
+            f.finish(program);
+        }
         for (U h=0;h<p.heads;++h)
             for (U first=0;first<sequence;first+=tile) attention(h,first);
         linear(3,context,output);

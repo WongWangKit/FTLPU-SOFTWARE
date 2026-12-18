@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 
 def read_csv(path):
@@ -31,7 +32,7 @@ def trace_metrics(trace):
         amount = int(detail.rsplit(" issues=", 1)[1])
         if resource == "MXM.E0.Load":
             counts["mxm_weight_loads"] += amount
-        if resource in ("MEM.E.Read", "MEM.E.Write", "MEM.W.Read"):
+        if resource in ("MEM.E.Read", "MEM.E.Write", "MEM.W.Read", "MEM.W.Write"):
             match = re.search(r"slice=(\d+) bank=(\d+)", detail)
             if not match:
                 continue
@@ -44,7 +45,7 @@ def trace_metrics(trace):
                 counts["sram_weight_reads"] += amount
             if resource == "MEM.E.Read" and slice_id in (50, 51) and bank == 0 and "stream=E" in detail:
                 counts["activation_mem_reads"] += amount
-            if resource == "MEM.E.Write" and slice_id in (48, 49) and bank == 0 and "stream=E" in detail:
+            if resource == "MEM.W.Write" and slice_id in (48, 49) and bank == 0 and "stream=E" in detail:
                 counts["swiglu_mem_writes"] += amount
             if slice_id in (40, 41) and bank == 0 and "stream=W" in detail:
                 counts["gate_mem_reads" if resource.endswith(".Read") else "gate_mem_writes"] += amount
@@ -56,11 +57,6 @@ def measure(directory, baseline):
         if (directory / name).read_bytes() != (baseline / name).read_bytes():
             raise AssertionError(f"{directory}: changed {name}")
     tasks = read_csv(directory / "tasks.csv")
-    reference_tasks = read_csv(baseline / "tasks.csv")
-    task_keys = ("expert", "assignment_base", "valid_rows")
-    keys = lambda entries: [tuple(task[key] for key in task_keys) for task in entries]
-    if keys(tasks) != keys(reference_tasks):
-        raise AssertionError(f"{directory}: changed dynamic task dispatch")
     timing = json.loads((directory / "cycles.json").read_text())
     verification = json.loads((directory / "verification.json").read_text())
     swiglu_rows = sum(int(task["valid_rows"]) for task in tasks)
@@ -79,59 +75,86 @@ def measure(directory, baseline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("compiler", "runner", "fixtures", "output-dir"):
+    for name in ("compiler", "runner", "target-config"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--tuning-table", type=Path, help="check automatic selection against the fastest measured image")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--fixtures", type=Path, help="token32/top3, otherwise use small synthetic routes")
+    parser.add_argument("--manifest", type=Path, help="offline verified Rows=1..4 TTIR manifest")
+    parser.add_argument("--tuning-table", type=Path)
     opts = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        opts.output_dir = opts.output_dir or Path(tmp)
+        experiment(opts)
+
+
+def experiment(opts):
     tests = Path(__file__).resolve().parent
+    sys.path.insert(0, str(tests.parents[1] / "tools"))
+    from lpu32_trace_utilization import measure_trace
+    from native_moe_tile_test import fixture, kernel, compare
+
     out = opts.output_dir
     out.mkdir(exist_ok=True, parents=True)
-    modes = dict(baseline=[], gate=["--gate-direct"], reuse=["--reuse-gate-weight"],
-                 joint=["--gate-direct", "--reuse-gate-weight"])
-    manifests = {}
-    for case, flags in {**modes, "auto": []}.items():
-        if case == "baseline" or (case == "auto" and not opts.tuning_table):
-            continue
-        folder = out / "manifests" / case
-        run([sys.executable, tests.parent / "tools/triton_moe_expert.py",
-             "--output-dir", folder, *flags], out / f"{case}-ttir.log")
-        manifests[case] = folder / "triton-kernels.json"
+    if not opts.manifest:
+        run([sys.executable, tests.parent / "tools/triton_moe_expert.py", "--reuse-gate-weight",
+             "--output-dir", out / "reuse-ttir"], out / "ttir.log")
+        opts.manifest = out / "reuse-ttir/triton-kernels.json"
     summary = {}
-    for fixture in ("token32", "top3"):
-        data = opts.fixtures / fixture
-        for case in modes:
-            folder = out / fixture / case
+    for name in (("token32", "top3") if opts.fixtures else ("synthetic",)):
+        data = (opts.fixtures or out) / name
+        if not opts.fixtures:
+            data.mkdir(exist_ok=True)
+            fixture(data, 32)
+            (data / "moe.kernel.mlir").write_text(kernel(32))
+        command = [opts.compiler, "--input", data / "moe.kernel.mlir", "--input-stage", "kernel",
+                   "--target-config", opts.target_config]
+        for case, width in (("baseline", 2), ("reuse", 4)):
+            folder = out / name / case
             folder.mkdir(exist_ok=True, parents=True)
-            binary = folder / "moe.ftlpu"
-            flags = ["--triton-kernels", manifests[case]] if case in manifests else []
-            run([opts.compiler, "--input", data / "moe.kernel.mlir", "--input-stage", "kernel",
-                 "--icu-compression", "macro", "--output", binary, *flags], folder / "compile.log")
-            run([opts.runner, binary, data / "operands.bf16", folder], folder / "run.log")
-            run([sys.executable, tests / "qwen3_next_moe_lowering_test.py", "compare",
-                 data / "reference.npz", folder], folder / "compare.log")
-            baseline = out / fixture / "baseline"
-            row = measure(folder, baseline)
-            if case in ("gate", "joint"):
-                assert row["gate_mem_reads"] == row["gate_mem_writes"] == 0, row
-            if case in ("reuse", "joint"):
-                ref = summary[fixture]["baseline"]
-                hits = row["mxm_gate_weight_hits"]
-                assert hits and row["sram_weight_reads"] == ref["sram_weight_reads"] - 64 * hits, row
-                assert row["mxm_weight_loads"] == ref["mxm_weight_loads"] - 4 * hits, row
-                assert row["weight_c2c_bytes"] == ref["weight_c2c_bytes"], row
-            summary.setdefault(fixture, {})[case] = row
-            print(f"{fixture}/{case}: {json.dumps(row)}", flush=True)
-            (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            binary, plan = folder / "moe.ftlpu", folder / "plan.mlir"
+            cmd = command + (["--triton-kernels", opts.manifest] if width == 4 else [])
+            run([*cmd, "--emit-plan", "--output", plan], folder / "plan.log")
+            ir = plan.read_text()
+            assert f"task_rows = {width} " in ir
+            tokens = int(re.search(r"tokens = (\d+) ", ir)[1])
+            run([*cmd, "--output", binary], folder / "compile.log")
+            replay = folder / "replay.ftlpu"
+            run([*cmd, "--input-plan", plan, "--output", replay], folder / "replay.log")
+            assert replay.read_bytes() == binary.read_bytes() and binary.read_bytes().count(b"NMX2") == 3
+            operands = data / "operands.bf16"
+            activation = folder / "hidden.bf16"
+            activation.write_bytes(operands.read_bytes()[:tokens*32*2])
+            run([opts.runner, binary, operands, folder, "--session", activation, "--trace-mode", "full"],
+                folder / "run.log")
+            compare(data / "reference.npz", folder, task_rows=width)
+            row = measure(folder, out / name / "baseline")
+            assert row["mxm_weight_loads"] == 2 * row["tasks"]
+            if width == 4:
+                ref = summary[name]["baseline"]
+                assert row["weight_c2c_bytes"] == ref["weight_c2c_bytes"]
+                assert row["tasks"] <= ref["tasks"]
+                if not opts.fixtures:
+                    assert row["mxm_weight_loads"] < ref["mxm_weight_loads"]
+                    assert {int(t["valid_rows"]) for t in read_csv(folder / "tasks.csv")} == {1, 2, 3, 4}
+            u = measure_trace(folder, None, vxm_slots=16, trace_name="pipeline.csv")
+            # Router (including shared gate), then Gate, Up and Down per assignment.
+            experts = int(re.search(r"experts = (\d+) ", ir)[1])
+            macs = tokens*32*(experts+1) + row["swiglu_bit_exact_rows"]*3*32*32
+            for window in ("input_to_output_ready", "compute_window"):
+                u[window]["logical_mac"] = macs/(2*32*32*u[window]["cycles"])
+            readback = sum(int(r["end"])-int(r["start"]) for r in read_csv(folder / "pipeline.csv")
+                           if r["resource"] == "C2C.Output")
+            row.update(u, macs=macs, mxm_units=2, vxm_slots=16, readback=readback)
+            (folder / "summary.json").write_text(json.dumps(row, indent=2))
+            summary.setdefault(name, {})[case] = row
+            print(name, case, row["tasks"], row["mxm_weight_loads"], row["period_cycles"])
         if opts.tuning_table:
-            winner = min(modes, key=lambda case: summary[fixture][case]["invocation_cycles"])
-            auto = out / fixture / "auto"
-            auto.mkdir(exist_ok=True)
-            binary = auto / "moe.ftlpu"
-            run([opts.compiler, "--input", data / "moe.kernel.mlir", "--input-stage", "kernel",
-                 "--icu-compression", "macro", "--output", binary, "--triton-kernels",
-                 manifests["auto"], "--triton-tuning", opts.tuning_table], auto / "compile.log")
-            assert binary.read_bytes() == (out / fixture / winner / "moe.ftlpu").read_bytes(), winner
-            print(f"{fixture}/auto: selected {winner}", flush=True)
+            winner = min(summary[name], key=lambda key: summary[name][key]["period_cycles"])
+            binary = out / name / "auto.ftlpu"
+            run([*command, "--output", binary, "--triton-kernels", opts.manifest,
+                 "--triton-tuning", opts.tuning_table], out / name / "auto.log")
+            assert binary.read_bytes() == (out / name / winner / "moe.ftlpu").read_bytes(), winner
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 if __name__ == "__main__":
