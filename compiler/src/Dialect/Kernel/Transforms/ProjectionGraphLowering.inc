@@ -308,15 +308,30 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   limits.staged_input=singleTile && !fp8 && !(segmentedActivation && attributes.get("acc_reduction"));
   // Only substitute for a complete reduction. Existing spilled FP32
   // partial sums must retain their original rounding boundaries.
+  // A panel too large for a full slot has an existing FP32 sum
+  // boundary. Determine its outer groups before selecting sibling
+  // stripes. Lanes and row staging subdivide a group, never join two.
+  const bool groupedW8=limits.can_retain_acc && !fp8 && !quantizeActivation &&
+      limits.allow_bands && nativeW8SiblingPorts() && !attributes.get("acc_reduction") &&
+      m==tile && input.dtype=="bf16" && weight.external() && weight.dtype=="i8" &&
+      output.dtype=="f32" && !weights.panel_capacity(resources.slot_rows);
+  if(groupedW8)limits.parallel_columns=false;
   auto physical=mm::plan(weights,resources,limits);
   if (!physical.split_k && physical.columns_per_page && m==tile &&
-      throughput.mxm_prefill_weight_streams==1 && nativeW8SiblingPorts() &&
+      nativeW8SiblingPorts() &&
       paging.overlap && limits.can_retain_acc &&
       input.dtype=="bf16" && weight.dtype=="i8" && weight.external() &&
       !fp8 && !quantizeActivation && !attributes.get("acc_reduction") && limits.allow_bands) {
     auto candidate=limits;
     candidate.parallel_columns=true;
     candidate.weight_streams=throughput.mxms_per_hemisphere;
+    // Staging a whole K panel can force multiple M stripes even if
+    // both output pairs fit. Retain each *existing* FP32 reduction
+    // separately. Split only within it, never across a rounding boundary.
+    if (limits.staged_input && physical.row_tiles()>1 &&
+        n>=resources.sides*resources.units_per_side*tile &&
+        output.dtype=="f32" && !attributes.get("planned_page_widths"))
+      candidate.max_panels=1;
     auto paired=mm::plan(weights,resources,candidate);
     if(paired.paired && paired.keep_acc && paired.split_k && n>2*tile) physical=paired;
   }
@@ -410,6 +425,18 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               b.getNamedAttr("first_k",b.getI64IntegerAttr(first)),
               b.getNamedAttr("total_k",b.getI64IntegerAttr(k))}));
           if (narrowFinalPageSum && first+count==k) bandOutput.dtype="bf16";
+        } else if (groupedW8 && !paired && activationPages.empty() &&
+                   width==resources.sides*resources.units_per_side*tile &&
+                   count/tile>=2 && count/tile<=resources.bank_rows/m &&
+                   count/tile<=weights.slots(resources.slot_rows)/resources.units_per_side) {
+          // A complete group can use one first-and-last ACC page. This
+          // gives the same four sibling ports without carrying a partial
+          // across the FP32 boundary of the next group.
+          mlir::Builder b(&context);
+          pageAttrs.set("acc_reduction",b.getDictionaryAttr({
+              b.getNamedAttr("chain",b.getStringAttr(label)),
+              b.getNamedAttr("first_k",b.getI64IntegerAttr(0)),
+              b.getNamedAttr("total_k",b.getI64IntegerAttr(count))}));
         }
         if (bilateral && storedWidth-width>=tile) {
           pageAttrs.set("graph_band_live_columns",mlir::IntegerAttr::get(
@@ -467,11 +494,40 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           cols.push_back(rowBands.size()==1 ? std::move(rowBands.front()) : concat(rowBands));
           reversed=!reversed;
         }
-        for (I col=paired;col<width;col+=tile) {
-          const I live=std::min(tile,width-col);
-          cols.push_back(planarAlu(label+".sum"+std::to_string(col),sliceColumns(sum,col,live),
-                                sliceColumns(partial,col,live),"add",false,0.f,sumDtype));
-          nodes.back().projectionPageSum=true;
+        const auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
+        const bool nativePair=each && each.getValue() && sumDtype=="f32" && !paired &&
+            target.memory().hemispheres==2 && tile==target.memory().bytes_per_word &&
+            m==tile && 2*m<=target.memory().words_per_bank && blockScales;
+        for (I col=paired;col<width;) {
+          const bool two=nativePair && width-col>=pair;
+          const I live=two ? pair:std::min(tile,width-col);
+          const I addIndex=nodes.size();
+          cols.push_back(planarBinaryResult(label+".sum"+std::to_string(col),sliceColumns(sum,col,live),
+                                sliceColumns(partial,col,live),"add",sumDtype));
+          if(two) {
+            // Each FP32 sum is private to the next add in this K chain.
+            // Only elide its peer copy if the left input names both columns
+            // of a single preceding sum with no other use or reordering.
+            auto &add=nodes.back();
+            I reader=0;
+            if(page>1) {
+              const auto &lhs=add.inputs.front();
+              const auto r=lhs.refs.front();
+              auto &previous=nodes.at(r.node);
+              if(previous.pairedColumnReader>=0 && r.output==0 && r.index==0 &&
+                 previous.outputs.size()==1 && previous.outputs.front().shape==lhs.shape &&
+                 previous.outputs.front().dtype=="f32" && lhs.refs.isWholeProducer(r,lhs.size())) {
+                reader=previous.pairedColumnReader^1;
+                previous.replicateColumns=false;
+              }
+            }
+            add.pairedColumnReader=reader;
+            add.replicateColumns=true;
+            add.function->setAttr("ftlpu.paired_column_reader",
+                mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),reader));
+          }
+          nodes.at(addIndex).projectionPageSum=true;
+          col+=live;
         }
         sum=cols.size()==1?std::move(cols.front()):concat(cols,1);
       }

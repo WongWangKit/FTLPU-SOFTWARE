@@ -28,9 +28,31 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     if (binary && ((!coefficient && y.getDimSize(1)!=x.getDimSize(1)) ||
         (y.getDimSize(0)!=rows && y.getDimSize(0)!=1)))
         return op.emitError("unsupported resident VXM broadcast");
-    if (chain.size()>2 || (chain.size()==2 && !squareSum &&
+    // Only the previous stage, the unchanged head LHS and a stage-local
+    // immediate are used. In particular, never read Original across frames.
+    const bool inlineOriginal=[&] {
+        if(chain.size()<2 || chain.size()>4 || reduce || narrow || square ||
+           (!op.getUseImmediate() && op.getLhs()==op.getRhs()) ||
+           op->getParentOfType<mlir::func::FuncOp>()->hasAttr("window_reads"))
+            return false;
+        bool usesOriginal=false;
+        mlir::Value previous=op.getLhs();
+        for(auto stage:chain) {
+            const auto k=stage.getKind();
+            if ((k!="multiply" && k!="add" && k!="max" && k!="negate") ||
+                stage.getLhs()!=previous || !stage.getResult().getType().getElementType().isF32() ||
+                stage.getReduce()) return false;
+            if(stage!=op && !stage.getUseImmediate()) {
+                if(stage.getRhs()!=op.getLhs())return false;
+                usesOriginal=true;
+            }
+            previous=stage.getResult();
+        }
+        return usesOriginal;
+    }();
+    if (!inlineOriginal && (chain.size()>2 || (chain.size()==2 && !squareSum &&
         (tail.getLhs()!=op.getResult() || (tail.getKind()!="exp" && tail.getKind()!="reciprocal") ||
-         !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32())))
+         !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32()))))
         return op.emitError("unsupported resident VXM chain");
     VxmCommand command;
     auto &resident=command.resident;
@@ -48,7 +70,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const bool rsqrt=tail.getKind()=="rsqrt";
     const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt;
     const bool exponential=tail.getKind()=="exp";
-    cfg.global.chain=(reciprocal || squareSum)?1:0;
+    cfg.global.chain=(reciprocal || squareSum || (inlineOriginal && chain.size()>2))?1:0;
     const unsigned length=2u<<cfg.global.chain;
     std::fill_n(cfg.active.begin(),length,true);
     unsigned head=0;
@@ -78,6 +100,21 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         if (exponential) cfg.words[1]=6;
         if (reciprocal) cfg.words[3]=rsqrt?7:6;
     }
+    int64_t extraMultiplies=0;
+    if(inlineOriginal) {
+        for(unsigned q=1;q<chain.size();++q) {
+            auto step=chain[q];
+            auto kind=step.getKind();
+            unsigned opcode=kind=="multiply"?3:kind=="max"?5:kind=="add"?1:
+                static_cast<unsigned>(rtl::VxmOperation::Negate);
+            extraMultiplies+=kind=="multiply";
+            cfg.words[q]=opcode;
+            if(step.getUseImmediate()) {
+                cfg.words[q]|=q%2?16:64;
+                command.immediate[q]=std::bit_cast<uint32_t>(step.getImmediate().convertToFloat());
+            }
+        }
+    }
     if(convert) head=0;
     cfg.words[0]=head|(binary?0:32);
     if (!binary) command.immediate[0]=head?std::bit_cast<uint32_t>(op.getImmediate().convertToFloat()):0u;
@@ -88,13 +125,120 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     resident.count=rows;
     resident.interval=1; // execute_ready is asserted after the last pending stage accepts
     const bool sharedLut=reciprocal || exponential;
-    const auto [input,latency,ii,frame]=residentVectorTiming(
-        target,rows,length,fullL||fullR,head==3 || squareSum,sharedLut);
+    const auto [input,latency,ii,frame]=native::resident_vector_timing(
+        target.streams().system_register_columns+target.throughput().tile_rows+2,
+        target.throughput().tile_rows,rows,length,fullL||fullR,
+        int64_t(head==3 || squareSum)+extraMultiplies,sharedLut,sharedLut);
     auto owner=op->getParentOfType<mlir::func::FuncOp>()->getAttrOfType<mlir::IntegerAttr>("ftlpu.paired_column_reader");
     if(owner && (columns!=2 || coefficient || !out.both || owner.getInt()<0 || owner.getInt()>1))
         return op.emitError("paired VXM columns require two independent planar words");
     const int64_t frames=owner?1:columns;
     auto function=op->getParentOfType<mlir::func::FuncOp>();
+    if(auto aux=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch")) {
+        if(!owner || reduce || rows%2 || coefficient || !out.both ||
+           aux.size()%(binary?3:2) || (binary && y.getDimSize(0)!=rows) ||
+           function->hasAttr("native_scale_taps") || function->hasAttr("window_reads"))
+            return op.emitError("invalid paired row chain ports");
+        const int width=binary?3:2, heads=1+aux.size()/width;
+        if((heads!=2 && heads!=4) || rows%heads ||
+           (heads==4 && (sharedLut || length!=2)))
+            return op.emitError("illegal resident head partition");
+        auto scratch=[&](int h,int port) {
+            return storageOf(llvm::cast<mlir::DictionaryAttr>(aux[(h-1)*width+port]));
+        };
+        const int qstride=8/heads;
+        const int64_t count=rows/heads, perSide=target.memory().slices_per_hemisphere;
+        const auto group=target.streams().mem_slices_per_register_group;
+        const int64_t reverse=target.streams().streams_per_direction;
+        const int64_t skew=sharedLut?2:0, period=ii+skew;
+        for(int h=1;h<heads;++h)for(unsigned q=0;q<length;++q) {
+            cfg.active[q+h*qstride]=cfg.active[q];
+            cfg.words[q+h*qstride]=cfg.words[q];
+            command.immediate[q+h*qstride]=command.immediate[q];
+        }
+        // Split only whole contiguous columns. The second half needs its
+        // own queues for both operands as well as the retiring result.
+        auto mem=[&](Storage h,int b,int side,bool read,int64_t at,
+                     int port,int64_t offset,int64_t stride) {
+            direct_domain_detail::emitMemDomain(r,loc,target,at,side*perSide+h.slice+b,
+                read?"read":"write",h.base+offset,port,count,stride,1,
+                1,1,0,1,1,0,-1,h.bank);
+        };
+        auto copy=[&](Storage src,Storage dst,int planes,int side,int64_t at,
+                      int64_t from,int64_t to,int port) {
+            auto end=at;
+            for(int b=0;b<planes;++b) {
+                const int64_t hop=(dst.slice+b)/group-(src.slice+b)/group;
+                if(!hop)return int64_t(-1);
+                const int id=port+b+(hop<0?reverse:0);
+                mem(src,b,side,true,at,id,from,1);
+                mem(dst,b,side,false,at+std::abs(hop),id,to,1);
+                end=std::max(end,at+std::abs(hop)+count);
+            }
+            return end;
+        };
+        int64_t start=0;
+        const auto previousInput=function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
+        const bool keepOutput=function->hasAttr("ftlpu.keep_row_chain_output");
+        int64_t offset[2][2]{};
+        Storage home[2][2]{{lhs,rhs},{lhs,rhs}};
+        for(int side=0;side<2;++side)for(int i=0;i<(binary?2:1);++i) {
+            auto &h=home[side][i];
+            auto p=op->getAttrOfType<mlir::DictionaryAttr>(
+                i?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+            if(p)if(auto saved=p.getAs<mlir::DictionaryAttr>("native_read_home")) {
+                auto binding=storageOf(saved);
+                if(int64_t(binding.west)==side)h=binding;
+            }
+            const int64_t col=side^owner.getInt();
+            if(h.access && (h.access->rowStride!=1 || h.access->rowChunk<rows))
+                return op.emitError("paired row chain expects contiguous rows");
+            offset[side][i]=h.access?h.access->offset+col*h.access->columnStride:col*rows;
+
+            if(previousInput && i==previousInput.getInt())continue;
+            for(int k=1;k<heads;++k) {
+                auto end=copy(h,scratch(k,i),(i?fullR:fullL)?4:2,side,(k-1)*count,
+                              offset[side][i]+k*count,0,16+4*i);
+                if(end<0)return op.emitError("paired row input shares an SR group");
+                start=std::max(start,end);
+            }
+        }
+        resident.count=count;
+        const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
+        emitResidentDomain(r,loc,command,1,duration,start);
+        auto drain=start+duration;
+        auto issue=[&](Storage h,int side,bool read,int64_t edge,int port,int planes,int64_t off) {
+            using E=target::StreamEndpoint;
+            using D=target::StreamDirection;
+            for(int b=0;b<planes;++b) {
+                const auto delay=target.transport_latency(read?E::Mem:E::VxmResult,
+                    read?E::VxmInput:E::Mem,read?D::West:D::East,h.slice+b).value();
+                const auto at=edge+(read?-delay:delay)+b/2;
+                mem(h,b,read?side:1-side,read,at,port+b%2,off,period);
+                if(!read)drain=std::max<int64_t>(drain,at+(count-1)*period+1);
+            }
+        };
+        for(int side=0;side<2;++side)for(int h=0;h<heads;++h) {
+            const auto edge=start+input+(sharedLut?2*h+side:0);
+            const auto port=32+side*16+2*qstride*h;
+            issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,h?0:offset[side][0]);
+            if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
+                            h?0:offset[side][1]);
+            issue(h?scratch(h,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+qstride*h+length-2,narrow?2:4,
+                  h?0:(side^owner.getInt())*rows);
+        }
+        if(!keepOutput)for(int h=1;h<heads;++h) {
+            auto next=drain;
+            for(int side=0;side<2;++side) {
+                auto end=copy(scratch(h,width-1),out,narrow?2:4,1-side,drain,
+                              0,(side^owner.getInt())*rows+h*count,20);
+                if(end<0)return op.emitError("paired row output shares an SR group");
+                next=std::max(next,end);
+            }
+            drain=next;
+        }
+        return mlir::success();
+    }
     if(auto inputs=function->getAttrOfType<mlir::ArrayAttr>("window_reads")) {
         auto outputs=function->getAttrOfType<mlir::ArrayAttr>("window_writes");
         auto secondPeak=function->getAttrOfType<mlir::DictionaryAttr>("window_peak_copy");

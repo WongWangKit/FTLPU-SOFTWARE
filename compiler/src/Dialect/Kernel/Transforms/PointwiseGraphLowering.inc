@@ -7,6 +7,59 @@ struct PointwiseStep {
 Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::string &kind,
                       bool immediate,float value,const std::string &dtype,bool reduce,
                       const std::vector<PointwiseStep> &tail) {
+  const bool resident=policies.get("ftlpu.vxm_output_each") &&
+      policies.get("ftlpu.vxm_rne_boundaries");
+  // NVX1 holds the head LHS in Original for the full lifetime of this
+  // frame. Keep only non-reducing FP32 ALUs with a real Original operand.
+  // Preserve the serial fallback if the head would swap or alias operands.
+  const auto basic=[](llvm::StringRef op) {
+    return op=="add" || op=="multiply" || op=="max" || op=="negate";
+  };
+  const bool originalFrame=!reduce && dtype=="f32" && resident &&
+      basic(kind) && (immediate || (a.dtype==b.dtype && a.refs.producers()!=b.refs.producers()) ||
+          (a.dtype=="bf16" && b.dtype=="f32")) &&
+      llvm::any_of(tail,[](const PointwiseStep &s){return s.rhs==ChainRhs::Original;});
+  if(originalFrame && tail.size()==4 && tail.back().kind=="exp" &&
+      tail.back().rhs==ChainRhs::Immediate && tail[2].kind=="multiply" &&
+      tail[2].rhs==ChainRhs::Immediate && basic(tail[0].kind) && basic(tail[1].kind) &&
+      tail[0].rhs==ChainRhs::Original) {
+    // Exp must reach a LUT in Q1. Split before its input scale to keep
+    // both outputs in FP32 and keep the expensive LUT at a frame tail.
+    // Fold the sign flip into the immediately following FP32 scale.
+    // NVX1 negation is a sign-bit toggle and multiplication uses sign XOR.
+    // Keep the multiply (including its rounding) and LUT in the same order.
+    if(tail[1].kind=="negate" && tail[1].rhs==ChainRhs::Immediate) {
+      auto prefix=pointwiseChain(name+".prefix",a,b,kind,immediate,value,dtype,false,{tail[0]});
+      return pointwiseChain(name,prefix,prefix,"multiply",true,-tail[2].value,
+                            dtype,false,{tail[3]});
+    }
+    auto value0=pointwiseChain(name+".prefix",a,b,kind,immediate,value,dtype,false,
+                               {tail[0],tail[1]});
+    return pointwiseChain(name,value0,value0,tail[2].kind,true,tail[2].value,
+                          dtype,false,{tail[3]});
+  }
+  const bool inlineOriginal=originalFrame && tail.size()<=3 &&
+      llvm::all_of(tail,[&](const PointwiseStep &s){return basic(s.kind);});
+  // Original is the logical LHS, even if a subsequent frame commutes its
+  // inputs to fit the SR ports. NVX1 cannot select that LHS in a later
+  // frame. Keep it live as an ordinary SSA operand across the split.
+  if (!inlineOriginal && !reduce && dtype=="f32" && resident &&
+      llvm::any_of(tail,[](const PointwiseStep &s){return s.rhs==ChainRhs::Original;})) {
+    auto current=pointwiseChain(name+".head",a,b,kind,immediate,value,dtype,false,{});
+    for (size_t i=0;i<tail.size();++i) {
+      const auto &step=tail[i];
+      const bool imm=step.rhs==ChainRhs::Immediate;
+      // A terminal LUT may share the frame with its input arithmetic.
+      const bool lut=i+2==tail.size() && tail.back().rhs==ChainRhs::Immediate &&
+          (tail.back().kind=="exp" || tail.back().kind=="reciprocal") &&
+          (step.kind=="multiply" || step.kind=="add" || (step.kind=="negate" && imm));
+      std::vector<PointwiseStep> suffix;
+      if(lut) suffix.push_back(tail[++i]);
+      current=pointwiseChain(i+1==tail.size()?name:name+".op"+std::to_string(i),
+          current,imm?current:a,step.kind,imm,step.value,dtype,false,suffix);
+    }
+    return current;
+  }
   // Keep a coefficient row compact: the native READ3D repeats its address.
   // Expanding [1,T32] here would materialize an entire hidden-width table.
   const bool rowBroadcast=b.shape==V{1,a.shape[1]};
@@ -204,4 +257,13 @@ Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor 
       " %s = ftlpu.kernel.vector_alu %p, %p {kind=\"multiply\", use_immediate=true, immediate=1.0:f32, reduce=true, reduction_axis=0:i64, reduction_kind=\"add\", ftlpu.vector_require_fp32} : ("+pt+", "+pt+") -> "+st+
       " return %s : "+st+" } }";
   return add(name,source,square?std::vector<Tensor>{a}:std::vector<Tensor>{a,b},{sum})[0];
+}
+
+// The resident store only selects bytes. Perform the declared BF16
+// conversion on the FP32 result, never on the inputs to the arithmetic.
+Tensor planarBinaryResult(const std::string &name,const Tensor &a,const Tensor &b,
+                          const std::string &kind,const std::string &dtype) {
+  if(dtype=="bf16" && policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries"))
+    return planarImmediate(name,planarAlu(name+".fp32",a,b,kind),"multiply",1.f,dtype);
+  return planarAlu(name,a,b,kind,false,0.f,dtype);
 }

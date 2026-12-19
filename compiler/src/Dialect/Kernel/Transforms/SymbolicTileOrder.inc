@@ -605,6 +605,79 @@ static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
       fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap;
 }
 
+// Stripe both columns at the same row boundary. Plan reserves separate
+// symmetric input and result queues for the second pair of VXM chains.
+// Every lane still sees the same operands and stage order.
+static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
+  const I word=p.target.memory().bytes_per_word;
+  if(!n.function || n.pairedColumnReader<0 || n.outputs.size()!=1 ||
+     n.inputs.empty() || n.inputs.size()>2 || n.activationWindow>=0 ||
+     !n.function->hasAttr("ftlpu.vector_independent_ports") ||
+     n.function->hasAttr("window_reads") || n.function->hasAttr("native_scale_taps") ||
+     p.target.memory().hemispheres!=2 || p.target.memory().slices_per_hemisphere<40 ||
+     p.target.streams().streams_per_direction!=32)return {};
+  if(!n.projectionPageSum && (!p.policies.get("ftlpu.native_output_pieces") ||
+     !p.policies.get("ftlpu.vxm_rne_boundaries") || !p.policies.get("ftlpu.vxm_output_each")))return {};
+  const auto &out=n.outputs.front();
+  if(out.shape.size()!=2 || out.shape[0]%2 || out.shape[0]<word/2 ||
+     out.shape[0]>1023 || out.shape[1]!=2*word || (out.dtype!="f32" && out.dtype!="bf16"))return {};
+  V planes;
+  for (const auto &t:n.inputs) {
+    if(t.shape!=out.shape || (t.dtype!="f32" && t.dtype!="bf16"))return {};
+    planes.push_back(t.dtype=="f32"?4:2);
+  }
+  planes.push_back(out.dtype=="f32"?4:2);
+  // A two-stage chain fits in a single Q pair. Exponent, reciprocal,
+  // and four-stage operations can only use two independent chains.
+  bool simple=allowFour && out.shape[0]%4==0 && !n.projectionPageSum;
+  unsigned stages=0;
+  n.function.walk([&](fc::kernel::VectorAluOp op) {
+    auto k=op.getKind();
+    simple &= k!="exp" && k!="rsqrt" && k!="reciprocal" && !op.getReduce();
+    ++stages;
+  });
+  if(simple && stages && stages<=2 &&
+     (planes.size()==2 || (planes[0]==2 && planes[1]==2))) {
+    const auto extra=planes;
+    for (I h=2;h<4;++h)planes.insert(planes.end(),extra.begin(),extra.end());
+  }
+  return planes;
+}
+
+// Plan private split-row handoffs before choosing MEM addresses. The
+// first head stays in its usual home. The other heads can keep their
+// individual homes when a sole adjacent reader consumes the whole result.
+static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results) {
+  std::map<I,I> readers;
+  V uses(p.nodes.size());
+  for(auto &n:p.nodes)for(auto &x:n.inputs)for(auto k:x.refs.producers())
+    if(k.first>=0)++uses.at(k.first);
+  for(auto &x:results)for(auto k:x.refs.producers())
+    if(k.first>=0)++uses.at(k.first);
+  for(I i=1;i<I(p.nodes.size());++i) {
+    auto &src=p.nodes[i-1];
+    auto &dst=p.nodes[i];
+    // A second independent operand can already occupy the retained
+    // scratch port. Keep its regular materialized handoff until both
+    // reader reservations can be proved together before allocation.
+    if(dst.inputs.size()!=1 || uses[i-1]!=1 || src.pairedColumnReader<0 || src.replicateColumns ||
+       src.projectionPageSum || dst.projectionPageSum ||
+       dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
+       src.parallel>=0 || dst.parallel>=0 || src.deviceTaskDrain ||
+       src.outputs.size()!=1 || src.outputs[0].dtype!="f32") continue;
+    const auto a=residentRowChainPlanes(p,src),b=residentRowChainPlanes(p,dst);
+    if(a.empty() || b.empty() || a.size()/(1+src.inputs.size())!=b.size()/(1+dst.inputs.size()))continue;
+    for(I j=0;j<I(dst.inputs.size());++j) {
+      const auto &x=dst.inputs[j];
+      if(x.external() || x.dtype!="f32" || x.shape!=src.outputs[0].shape || x.refs.empty())continue;
+      auto r=x.refs.front();
+      if(r.node==i-1 && !r.output && !r.index && x.refs.isWholeProducer(r,x.size()))
+        readers[i]=j;
+    }
+  }
+  return readers;
+}
+
 static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
   verifyAccReductions(p);
   mlir::Builder b(&p.context);
@@ -714,9 +787,14 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
   bool reserveSibling=false;
   if(privatePorts)for(auto &node:p.nodes)if(node.function)
     node.function.walk([&](fc::tensor::ProjectionTaskOp t){reserveSibling|=supportsPairedSweep(p,t.getConfig());});
+  const auto rowInputs=rowChainReaders(p,results);
   llvm::SmallVector<mlir::Attribute> ordered;
   for (auto &n:p.nodes) {
     mlir::NamedAttrList info;
+    if(auto it=rowInputs.find(ordered.size());it!=rowInputs.end())
+      info.set("previous_row_chain_input",b.getI64IntegerAttr(it->second));
+    if(auto planes=residentRowChainPlanes(p,n);!planes.empty())
+      info.set("row_chain_planes",b.getDenseI64ArrayAttr(planes));
     info.set("tile",b.getStringAttr(n.name));
     if (auto half=residentHalfRows(p,n))
       info.set("resident_rows_per_head",b.getI64IntegerAttr(half));
@@ -819,6 +897,7 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     permutation.push_back(id);
   }
   applyGraphOrder(p,outputs,permutation);
+  const auto rowInputs=rowChainReaders(p,outputs);
   mlir::Builder b(&p.context);
   bool hasPaired=false, hasReservation=false, missingReservation=false;
   const bool privatePorts=p.nativeW8SiblingPorts();
@@ -840,7 +919,23 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     for (const auto &input:n.inputs) for (auto key:input.refs.producers())
       if (key.first>=I(i)) fail();
     if (!n.module) continue;
+    if(cfg.contains("row_chain_planes")) {
+      auto attr=cfg.getAs<mlir::DenseI64ArrayAttr>("row_chain_planes");
+      const auto expected=residentRowChainPlanes(p,n,attr && attr.size()>3);
+      if(!attr || expected.empty() || attr.asArrayRef()!=llvm::ArrayRef<I>(expected))fail();
+      n.function->setAttr("ftlpu.row_chain_planes",attr);
+    }
     n.deviceTaskDrain=cfg.contains("device_task_drain");
+    if(cfg.contains("previous_row_chain_input")) {
+      auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
+      if(!prev || !rowInputs.count(i) || rowInputs.at(i)!=prev.getInt() || !i)fail();
+      auto &src=p.nodes[i-1];
+      auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!a || !z || src.deviceTaskDrain || a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1))fail();
+      n.function->setAttr("ftlpu.previous_row_chain_input",prev);
+      src.function->setAttr("ftlpu.keep_row_chain_output",b.getUnitAttr());
+    }
     if (cfg.contains("resident_rows_per_head")) {
       auto half=cfg.getAs<mlir::IntegerAttr>("resident_rows_per_head");
       if (!half || half.getInt()<=0 || half.getInt()!=residentHalfRows(p,n)) fail();

@@ -35,7 +35,8 @@ def reference(gate, up):
     return expected
 
 
-def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, paired_product=True):
+def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, paired_product=True,
+                      check_row_chains=False):
     """Inspect the instructions actually accepted by the device session."""
     with (directory / 'vxm_program.csv').open(newline='') as stream:
         commands = list(csv.DictReader(stream))
@@ -58,13 +59,29 @@ def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, pair
         # Each side must process a different half of the rows. Numerical
         # verification below catches a reader that replays one side twice.
         assert paired_rows >= 4 and paired_rows % 2 == 0
-        # Short tiles keep the last FP32 product and BF16 store mirrored
-        # to avoid an extra peer copy. The test case selects its contract.
+        # Each active chain handles one disjoint row interval on both
+        # sides. Short products can still use one mirrored interval.
         assert len(repeats) >= 3
-        assert all(2 * n == paired_rows for n in repeats[:-2]), (
-            'expected independent row ranges for the SiLU chain', repeats)
-        assert repeats[-2:] == [paired_rows // 2 if paired_product else paired_rows] * 2, (
-            'incorrect row ranges for product or BF16 store', repeats)
+        splits = []
+        for pc, row in enumerate(commands):
+            length = 2 << ((int(row['global']) >> 12) & 3)
+            mask = int(row['active_mask'])
+            heads = [q for q in range(0, 8, length) if mask & (1 << q)]
+            assert heads and mask == sum(((1 << length) - 1) << q for q in heads), (pc, mask)
+            assert heads == list(range(0, 8, 8 // len(heads))), (pc, heads)
+            for head in heads[1:]:
+                for stage in range(length):
+                    for field in ('Q', 'immediate'):
+                        assert row[f'{field}{head + stage}'] == row[f'{field}{stage}'], (
+                            pc, field, head, stage)
+            halves = 1 if not paired_product and pc >= len(commands) - 2 else 2
+            splits.append(halves * len(heads))
+            assert repeats[pc] * splits[-1] == paired_rows, (pc, repeats, splits)
+        report['native_gate']['row_partitions'] = splits
+        if check_row_chains:
+            # Exponential, reciprocal, Newton and mixed precision use two
+            # chains per side. Only independent short stages can use four.
+            assert splits == [8, 4, 8, 8, 4, 4, 4, 4, 8, 8, 8], splits
     if check_chains:
         # One complete word of BF16 inputs, no repeat-limit split. The
         # stable sigmoid and Newton correction must retain the head LHS.
@@ -92,7 +109,7 @@ def check(args, out, report):
     lanes = top['tiles_per_slice'] * top['lanes_per_tile']
     assert lanes > 32 and meta['sxm']['transpose_architecture'] == 'fifo'
     width = args.columns or lanes
-    paired = args.check_paired_rows or args.check_paired_activation
+    paired = args.check_paired_rows or args.check_paired_activation or args.check_row_chains
     if (args.check_native_chains or paired) and (width != lanes or args.rows > lanes):
         raise ValueError('Chain audit requires one full word and at most one tile of rows')
     if paired and (args.rows < 4 or args.rows % 2):
@@ -119,7 +136,8 @@ def check(args, out, report):
     assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX1'}) > 0
     audit_gate_frames(out / 'runtime_icu_programs', report,
                       check_chains=args.check_native_chains or paired,
-                      paired_rows=args.rows if paired else None, paired_product=args.check_paired_rows)
+                      paired_rows=args.rows if paired else None,
+                      paired_product=not args.check_paired_activation, check_row_chains=args.check_row_chains)
     usage = report['utilization'] = measure_model_compute(
         out, timing['output_ready_cycle'], meta['throughput']['mxms_per_hemisphere'],
         lanes * lanes, {'gate_product': 0}, vxm_slots=meta['vxm']['alus'])
@@ -143,6 +161,8 @@ if __name__ == '__main__':
                        help='Check disjoint row ranges on every NVX1 frame')
     split.add_argument('--check-paired-activation', action='store_true',
                        help='Check disjoint SiLU rows and a mirrored product on short tiles')
+    split.add_argument('--check-row-chains', action='store_true',
+                       help='Require four independent row chains per side for eligible full-tile gate stages')
     args = parser.parse_args()
     if not __debug__ or args.rows < 1 or (args.columns is not None and args.columns < 1):
         parser.error('Positive dimensions and Python assertions are required')
