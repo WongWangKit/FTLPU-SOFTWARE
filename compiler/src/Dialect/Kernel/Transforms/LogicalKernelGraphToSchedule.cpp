@@ -2001,6 +2001,38 @@ void pairResidentColumns(Node &node,I reader,bool mirror) {
       mlir::IntegerType::get(&context,64),reader));
 }
 
+// Recover complete internal words only when the two logical inputs are
+// exact column prefixes. The unused product lanes never enter a reduction:
+// crop before exposing the result so the normal K-tail FIFO still fills it.
+bool pairedProductTail(Tensor &a,Tensor &b,I word) {
+  if(a.external() || b.external() || a.shape!=b.shape ||
+     a.shape.size()!=2 || a.shape[0]!=word || a.shape[1]<=0 || a.shape[1]>=word ||
+     a.refs.empty() || b.refs.empty() || word%2)return false;
+  const auto l=a.refs.front(),r=b.refs.front();
+  if(l.node<0 || r.node<0 || l.index || r.index<0 || r.index%word)return false;
+  auto &gate=nodes.at(l.node),&up=nodes.at(r.node);
+  const auto &x=gate.outputs.at(l.output),&y=up.outputs.at(r.output);
+  if(!gate.replicateColumns || gate.pairedColumnReader<0 ||
+     x.shape!=V{word/2,2*word} || x.dtype!="bf16" ||
+     !up.function || !llvm::hasSingleElement(up.function.getOps<fc::tensor::ProjectionTaskOp>()) ||
+     y.shape.size()!=2 || y.shape[0]!=word || y.dtype!="bf16" ||
+     r.index+word>y.shape[1] || y.shape[1]%word)return false;
+  const auto prefix=[&](const Tensor &part,const Tensor &whole) {
+    for(I row=0;row<word;++row)for(I col=0;col<part.shape[1];++col) {
+      const auto u=part.refs.at(row*part.shape[1]+col);
+      const auto v=whole.refs.at(row*word+col);
+      if(u.node!=v.node || u.output!=v.output || u.index!=v.index)return false;
+    }
+    return true;
+  };
+  auto gateRows=concat({sliceColumns(x,0,word),sliceColumns(x,word,word)});
+  auto upRows=sliceColumns(y,r.index,word);
+  if(!prefix(a,gateRows) || !prefix(b,upRows))return false;
+  a=std::move(gateRows);
+  b=std::move(upRows);
+  return true;
+}
+
 Tensor pairedRowView(const Tensor &value) {
   const I n=value.shape[0]/2;
   return concat({sliceRows(value,0,n),sliceRows(value,n,n)},1);
@@ -2323,9 +2355,10 @@ Tensor pairedRowView(const Tensor &value) {
             // this fast path for at least a half tile of independent rows.
             if(policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries") &&
                target.memory().hemispheres==2 && target.streams().streams_per_direction>=32 && word>32 && count*2>=word && a.dtype=="bf16" && b.dtype=="bf16" &&
-               a.shape==b.shape && outputs[0].dtype=="bf16" && n==word && count>=4 &&
+               a.shape==b.shape && outputs[0].dtype=="bf16" && count>=4 &&
                count%2==0 && !a.external() && !a.refs.empty() && a.refs.front().node>=0 &&
-               nodes.at(a.refs.front().node).replicateColumns) {
+               nodes.at(a.refs.front().node).replicateColumns &&
+               (n==word || (op.getKind()=="multiply" && pairedProductTail(a,b,word)))) {
               auto lhs=pairedRowView(a);
               auto ref=lhs.refs.front();
               auto &producer=nodes.at(ref.node);
@@ -2337,9 +2370,16 @@ Tensor pairedRowView(const Tensor &value) {
                 pairResidentColumns(nodes.back(),reader,false);
                 auto result=planarImmediate(tile,product,"multiply",1.f,"bf16");
                 pairResidentColumns(nodes.back(),reader^1,true);
-                cols.push_back(concat({sliceColumns(result,0,word),sliceColumns(result,word,word)}));
+                auto logical=concat({sliceColumns(result,0,word),sliceColumns(result,word,word)});
+                cols.push_back(n==word?std::move(logical):sliceColumns(logical,0,n));
                 continue;
               }
+            }
+            // The ordinary path consumes only the requested prefix even
+            // if the optional paired view could not be bound.
+            if(a.shape[1]!=n) {
+              a=sliceColumns(a,0,n);
+              b=sliceColumns(b,0,n);
             }
             cols.push_back(planarBinaryResult(tile,a,b,op.getKind().str(),outputs[0].dtype));
           }
@@ -4559,6 +4599,38 @@ public:
   std::set<Key> directPeerPorts;
   std::map<Key, I> last;
   std::map<Key,V> consumersByValue;
+  std::set<I> pairedSumRounds;
+  // A peer drain owns two disjoint directions in sequence. An unrelated
+  // full-word input may use another bridge pair over their combined span.
+  struct PeerDrain {
+    I owner,begin,end;
+    mlir::DictionaryAttr home;
+    size_t transfers;
+    mlir::Operation *last;
+  };
+  std::optional<PeerDrain> adjacentPeer;
+  bool maySharePeer = false;
+  I sharedStart = -1;
+  bool independentPeerTap(mlir::DictionaryAttr from,mlir::DictionaryAttr far,I rows) {
+    if(!maySharePeer || !adjacentPeer || !graphRegion ||
+       graphRegion->barrier!="dynamic_prefetch" ||
+       transportNode!=adjacentPeer->owner+1 || s.cursor!=adjacentPeer->end ||
+       s.transferRegions.size()!=adjacentPeer->transfers ||
+       s.target.streams().streams_per_direction!=32 ||
+       rows!=s.target.memory().bytes_per_word ||
+       s.independentTapStreams || s.deferTransportDrains || s.pendingTransportDrain ||
+       !s.concurrentTransportStreams.empty()) return false;
+    const auto peer=slices(adjacentPeer->home), src=slices(from), dst=slices(far);
+    if(src.size()!=2 || dst.size()!=2 || peer.size()!=2) return false;
+    for(I id:peer)
+      if(llvm::is_contained(src,id) || llvm::is_contained(dst,id))return false;
+    for(I id:src)if(llvm::is_contained(dst,id))return false;
+    // No intervening issue, rendezvous or reload. Bindings alone have no
+    // execution time. Both operations belong to the same compute epoch.
+    for(auto *op=adjacentPeer->last->getNextNode();op;op=op->getNextNode())
+      if(op->hasAttr("cycle") || llvm::isa<fc::schedule::TimelineOp>(op))return false;
+    return true;
+  }
   struct ExclusiveReadQueue { Key owner; I begin, end; mlir::DictionaryAttr p; };
   std::vector<ExclusiveReadQueue> exclusiveReadQueues;
   std::map<std::pair<std::string, I>, std::vector<Key>> native;
@@ -4913,6 +4985,12 @@ public:
     if (!planOnly.empty())
       throw std::runtime_error("cannot export a new Plan while binding a supplied Plan");
     restoreTileOrder(p,finals,suppliedPlan);
+    // Check the private conversion while it still contains the Kernel
+    // operation. The scheduled function no longer owns that operation.
+    for (I i=1;i<I(p.nodes.size());++i)
+      if (p.nodes[i].replicateColumns &&
+          convertsPairedPageSum(p.nodes[i-1],p.nodes[i],i-1))
+        pairedSumRounds.insert(i);
     indexTileReaders();
     consumingSavedPlan=true;
     bindSymbolicHandoffs(suppliedPlan);
@@ -6708,7 +6786,18 @@ public:
             // source. Every disjoint MEM read run admits the same local tap.
             if (inward) {
               auto far=s.change(dst,J{{"hemisphere",llvm::StringRef(h)=="west"?"east":"west"}});
-              s.copy(from,far,words,offsets,true);
+              if(independentPeerTap(from,far,I(words.size()))) {
+                llvm::SaveAndRestore<std::set<I>> lease(s.concurrentTransportStreams);
+                const I streams=s.target.streams().streams_per_direction;
+                for(I lane:{20,21}) {
+                  s.concurrentTransportStreams.insert(lane);
+                  s.concurrentTransportStreams.insert(lane+streams);
+                }
+                sharedStart=s.cursor=adjacentPeer->begin;
+                s.copy(from,far,words,offsets,true);
+                s.cursor=std::max(s.cursor,adjacentPeer->end);
+                adjacentPeer.reset();
+              } else s.copy(from,far,words,offsets,true);
               continue;
             }
           }
@@ -6800,7 +6889,7 @@ public:
       p.second.push_back(i);
     }
     for (auto &kv : segments) {
-      const I begin=s.cursor;
+      I begin=s.cursor;
       auto source=cache.at(kv.first);
       const auto &producer=planner.nodes[kv.first.first].outputs[kv.first.second];
       // A paired projection stripes successive N groups by bank, retaining
@@ -6904,8 +6993,21 @@ public:
             !dest.get("storage_shape") && !s.deferTransportDrains && !s.pendingTransportDrain &&
             s.concurrentTransportStreams.empty() && !s.pairedBroadcast)
           s.consumerMulticast=true;
+        llvm::SaveAndRestore<bool> permit(maySharePeer);
+        llvm::SaveAndRestore<I> restoreStart(sharedStart,I(-1));
+        maySharePeer=s.consumerMulticast && consumer && port.first==transportNode &&
+            port.second==1 && consumer->pairedColumnReader>=0 &&
+            consumer->inputs.size()==2 && consumer->parallel<0 &&
+            consumer->function && consumer->function->hasAttr("ftlpu.row_chain_planes") &&
+            !consumer->projectionConvReady && !consumer->projectionVectorMember &&
+            !consumer->deviceTaskDrain && !consumer->residentAttention &&
+            value.dtype=="bf16" && value.shape==V{word/2,word*2} &&
+            segments.size()==1 && kv.first.first<transportNode-1 &&
+            text(source,"kind")=="fp16_hemisphere_pair_planar" &&
+            text(dest,"kind")=="fp16_pair_planar" && text(dest,"hemisphere")=="both";
         move(source, dest, producer.shape,
              value.shape, kv.second.first, kv.second.second);
+        if(sharedStart>=0)begin=sharedStart;
       }
       if(s.cursor>begin) s.emit("timeline",J{{"name", "mem_materialize."+planner.nodes[kv.first.first].name},
           {"start",begin},{"end",s.cursor}});
@@ -9722,7 +9824,10 @@ public:
         if(!width || planes.size()%width)throw GraphSramAllocationFailure(
             "incomplete paired row port binding at "+node.name);
         llvm::SmallVector<mlir::Attribute> scratch;
-        const bool keep=node.function->hasAttr("ftlpu.keep_row_chain_output");
+        // A shared scratch has the same lifetime and queue exclusions
+        // as a private one. Its writer still assembles all logical rows.
+        const bool keep=node.function->hasAttr("ftlpu.keep_row_chain_output") ||
+            node.function->hasAttr("ftlpu.share_row_chain_output");
         const bool subdivide=node.function->hasAttr("ftlpu.subdivide_row_chains");
         const bool streamPairs=node.function->hasAttr("ftlpu.stream_quarter_pairs");
         const auto prev=node.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
@@ -12247,7 +12352,7 @@ public:
           const Key key{ni,0};
           const bool finalSum=node.projectionPageSum && node.outputs.size()==1 &&
               node.outputs.front().dtype=="f32";
-          const bool finalRound=ni>0 && convertsPairedPageSum(planner.nodes[ni-1],node,ni-1);
+          const bool finalRound=pairedSumRounds.count(ni);
           if((!finalSum && !finalRound) || consumersByValue.count(key) ||
              retainedOutputHomes.count(key) || externalOutputs.size()!=finals.size())
             return -1;
@@ -12273,6 +12378,7 @@ public:
           return side;
         };
         const I exportSide=terminalExportSide();
+        const auto transfers=s.transferRegions.size();
         const auto begin=s.cursor;
         for(I col=0;col<2;++col) {
           const bool west=(col==node.pairedColumnReader);
@@ -12282,6 +12388,17 @@ public:
                  s.change(output,J{{"hemisphere",west?"east":"west"}}),words,words);
         }
         s.emit("timeline",J{{"name",node.name+".peer_columns"},{"start",begin},{"end",s.cursor}});
+        if(graphRegion && graphRegion->barrier=="dynamic_prefetch" && exportSide<0 &&
+           node.parallel<0 && !node.residentAttention && !node.projectionConvReady &&
+           !node.projectionVectorMember && !node.deviceTaskDrain &&
+           !node.function->hasAttr("ftlpu.reduction_tile_drain") &&
+           !node.function->hasAttr("ftlpu.imem_drain_after") &&
+           !s.deferTransportDrains && !s.pendingTransportDrain && !s.independentTapStreams &&
+           s.concurrentTransportStreams.empty() && s.transferRegions.size()==transfers+2 &&
+           node.outputs.size()==1 && node.outputs[0].dtype=="bf16" &&
+           text(output,"kind")=="fp16_pair_planar" && slices(output).size()==2 &&
+           2*rows==s.target.memory().bytes_per_word && !retainedOutputHomes.count({ni,0}))
+          adjacentPeer=PeerDrain{ni,begin,s.cursor,output,transfers+2,&s.function.front().back()};
       }
       for (I oi=0; oi<I(node.outputs.size()); ++oi)
         if (auto home = retainedOutputHomes.find({ni,oi}); home != retainedOutputHomes.end()) {

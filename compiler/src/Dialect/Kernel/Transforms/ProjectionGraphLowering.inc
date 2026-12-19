@@ -172,7 +172,23 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         // producer of the partial K word changes its bank or row sequence.
         const auto start=input.refs[t*k+first];
         const auto &source=nodes.at(start.node).outputs.at(start.output);
-        if(source.shape.size()==2) {
+        // A mirrored pair stores each column in a consecutive bank span.
+        // Its logical index wraps at half height, but the FIFO still sees
+        // one contiguous word per token. Require the complete capture map
+        // before keeping the band intact. Only the live K lanes are read.
+        const auto &writer=nodes.at(start.node);
+        bool paired=live==tile && tile%2==0 && writer.replicateColumns &&
+            writer.pairedColumnReader>=0 && source.dtype=="bf16" &&
+            source.shape==V{tile/2,2*tile};
+        for(I r=0;r<live && paired;++r) {
+          const I at=(t+r)*k+first;
+          const auto ref=input.refs[at];
+          const auto capture=fc::plan::fifoWordView(input.refs,at,tail,
+              source.shape[0],source.shape[1],tile,false,-1);
+          paired=ref.node==start.node && ref.output==start.output &&
+              capture && capture->offset==r;
+        }
+        if(!paired && source.shape.size()==2) {
           for(I r=1;r<live;++r) {
             const auto next=input.refs[(t+r)*k+first];
             if(next.node!=start.node || next.output!=start.output ||

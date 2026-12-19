@@ -76,25 +76,39 @@ def check(args, root):
     if not compute.intersection(vector):
         raise AssertionError('no MXM compute overlaps a resident VXM frame')
 
-    # A saved handoff must still be valid after restoring every group.
-    # A consumer that joins a parallel group cannot retain this input.
-    tile = re.search(r'\{[^{}]*previous_row_chain_input = 0 : i64,[^{}]*'
-                     r'tile = "ffn\.silu\.r0\.c0\.result\.fp32"[^{}]*\}', plan)
-    if tile is None or 'groups = array<i64: -1,' not in tile[0]:
-        raise AssertionError('missing split-row binary consumer')
-    parallel = tile[0].replace('groups = array<i64: -1,', 'groups = array<i64: 0,')
-    (root / 'parallel.mlir').write_text(plan.replace(tile[0], parallel), encoding='utf8')
-    invalid = subprocess.run([*replay, 'parallel.mlir', '--output', 'parallel.json'],
-                             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             encoding='utf8', errors='replace')
-    expected = 'invalid saved overlap constraints at ffn.silu.r0.c0.result.fp32'
-    if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'parallel.json').exists():
-        raise AssertionError(invalid.stdout[-800:])
+    # The tail has two readers. Denom may borrow its scratch, but the
+    # numerator still needs the assembled value on the same side later.
+    retained = 'previous_row_chain_input = 0 : i64, '
+    ungrouped = 'groups = array<i64: -1,'
+    parallel = 'groups = array<i64: 0,'
 
-    # Either optional optimization can be omitted on replay.
+    def change_tile(name, old, new):
+        pattern = r'\{[^{}]*tile = "ffn\.silu\.r0\.c0\.' + re.escape(name) + r'"[^{}]*\}'
+        matches = re.findall(pattern, plan)
+        if len(matches) != 1 or matches[0].count(old) != 1:
+            raise AssertionError((name, old))
+        return plan.replace(matches[0], matches[0].replace(old, new))
+
+    # Restore all groups before checking either reader. A parallel
+    # second reader also invalidates the first reader's saved handoff.
+    for name, old, new, rejected in [
+            ('result.fp32', ungrouped, parallel, 'result.fp32'),
+            ('denom', retained, 'previous_row_chain_input = 1 : i64, ', 'denom'),
+            ('denom', ungrouped, parallel, 'denom'),
+            ('numerator', ungrouped, parallel, 'denom')]:
+        variant = change_tile(name, old, new)
+        (root / 'invalid.mlir').write_text(variant, encoding='utf8')
+        invalid = subprocess.run([*replay, 'invalid.mlir', '--output', 'invalid.json'],
+                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 encoding='utf8', errors='replace')
+        expected = 'invalid saved overlap constraints at ffn.silu.r0.c0.' + rejected
+        if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'invalid.json').exists():
+            raise AssertionError((name, old, invalid.stdout[-800:]))
+
+    # Replay must still accept the assembled form of each operand.
     no_exchange = re.sub(r'prefer_split_peer_rhs = \d+ : i64, ', '', plan, count=1)
-    assembled = tile[0].replace('previous_row_chain_input = 0 : i64, ', '')
-    for variant in (no_exchange, plan.replace(tile[0], assembled)):
+    for variant in (no_exchange, change_tile('result.fp32', retained, ''),
+                    change_tile('denom', retained, '')):
         if variant == plan:
             raise AssertionError('expected an optional row-chain transfer')
         (root / 'compatible.mlir').write_text(variant, encoding='utf8')

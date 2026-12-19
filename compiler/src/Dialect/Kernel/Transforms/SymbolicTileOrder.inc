@@ -906,16 +906,22 @@ static bool convertsPairedPageSum(Node &src, Node &dst, I producer) {
 // Plan private split-row handoffs before choosing MEM addresses. The
 // first head stays in its usual home. The other heads can keep their
 // individual homes when a sole adjacent reader consumes the whole result.
-static V rowChainUseCounts(Planner &p,const std::vector<Tensor> &results) {
+static V rowChainUseCounts(Planner &p,const std::vector<Tensor> &results,
+                            V *lastReader=nullptr) {
   V uses(p.nodes.size());
-  auto count=[&](const Tensor &x) {
-    for(auto k:x.refs.producers())if(k.first>=0)++uses.at(k.first);
+  if(lastReader)lastReader->assign(p.nodes.size(),-1);
+  auto count=[&](const Tensor &x,I reader) {
+    for(auto k:x.refs.producers())if(k.first>=0) {
+      ++uses.at(k.first);
+      if(lastReader)lastReader->at(k.first)=reader;
+    }
   };
-  for(auto &n:p.nodes) {
-    for(auto &x:n.inputs)count(x);
-    if(n.materializedView)count(*n.materializedView);
+  for(I i=0;i<I(p.nodes.size());++i) {
+    auto &n=p.nodes[i];
+    for(auto &x:n.inputs)count(x,i);
+    if(n.materializedView)count(*n.materializedView,-1);
   }
-  for(auto &x:results)count(x);
+  for(auto &x:results)count(x,-1);
   return uses;
 }
 
@@ -943,9 +949,34 @@ static bool streamQuarterPairs(const Node &src,const Node &dst,
          producer[1]==4 && producer[3]==4 && producer[5]==4 &&
          consumer[0]==4 && consumer[1]==4;
 }
-static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results) {
+// Preserve the adjacent reader's scratch even if a later whole operand
+// needs the assembled tensor. No peer copy is removed on this path. The
+// second consumer reads the ordinary output after its local assembly.
+static bool sharedRowChainReader(Planner &p,I next,I last) {
+  const auto &src=p.nodes[next-1], &first=p.nodes[next];
+  if(src.inputs.size()!=1 || first.inputs.size()!=1 || src.projectionPageSum ||
+     src.activationWindow>=0 || first.activationWindow>=0 ||
+     src.outputs.size()!=1 || first.outputs.size()!=1 ||
+     first.outputs[0].dtype!="f32" || first.outputs[0].shape!=src.outputs[0].shape)
+    return false;
+  if(last<=next)return false;
+  const auto &later=p.nodes[last];
+  if(later.inputs.size()!=2 || later.parallel>=0 || later.activationWindow>=0 ||
+     later.pairedColumnReader!=first.pairedColumnReader ||
+     later.projectionPageSum || later.materializedView)return false;
+  const auto &rhs=later.inputs[1];
+  if(rhs.external() || rhs.dtype!="f32" || rhs.shape!=src.outputs[0].shape ||
+     rhs.refs.empty())return false;
+  const auto ref=rhs.refs.front();
+  return ref.node==next-1 && !ref.output && !ref.index &&
+         rhs.refs.isWholeProducer(ref,rhs.size());
+}
+
+static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results,
+                                      std::set<I> *shared=nullptr) {
   std::map<I,I> readers;
-  const auto uses=rowChainUseCounts(p,results);
+  V last;
+  const auto uses=rowChainUseCounts(p,results,&last);
   for(I i=1;i<I(p.nodes.size());++i) {
     auto &src=p.nodes[i-1];
     auto &dst=p.nodes[i];
@@ -967,21 +998,28 @@ static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &resul
          other.pairedColumnReader<0 || other.materializedView ||
          (!other.replicateColumns && other.pairedColumnReader!=src.pairedColumnReader)) continue;
     }
-    if(dst.inputs.empty() || dst.inputs.size()>2 || uses[i-1]!=1 || src.pairedColumnReader<0 || src.replicateColumns ||
+    if(dst.inputs.empty() || dst.inputs.size()>2 || src.pairedColumnReader<0 || src.replicateColumns ||
        (src.projectionPageSum && !convertsPairedPageSum(src,dst,i-1)) ||
        dst.projectionPageSum ||
        dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
        src.parallel>=0 || dst.parallel>=0 || src.deviceTaskDrain ||
        src.outputs.size()!=1 || src.outputs[0].dtype!="f32") continue;
+    const bool reuse=uses[i-1]==2 && sharedRowChainReader(p,i,last[i-1]);
+    if(uses[i-1]!=1 && !reuse)continue;
     const auto a=residentRowChainPlanes(p,src),b=residentRowChainPlanes(p,dst);
+    if(reuse && (a.size()!=6 || b.size()!=6 ||
+       !llvm::all_of(a,[](I v){return v==4;}) ||
+       !llvm::all_of(b,[](I v){return v==4;})))continue;
     if(a.empty() || b.empty() || (a.size()/(1+src.inputs.size())!=b.size()/(1+dst.inputs.size()) &&
        !subdivideRowChains(src,dst,a,b) && !streamQuarterPairs(src,dst,a,b)))continue;
     for(I j=0;j<I(dst.inputs.size());++j) {
       const auto &x=dst.inputs[j];
       if(x.external() || x.dtype!="f32" || x.shape!=src.outputs[0].shape || x.refs.empty())continue;
       auto r=x.refs.front();
-      if(r.node==i-1 && !r.output && !r.index && x.refs.isWholeProducer(r,x.size()))
+      if(r.node==i-1 && !r.output && !r.index && x.refs.isWholeProducer(r,x.size())) {
         readers[i]=j;
+        if(shared && reuse)shared->insert(i);
+      }
     }
   }
   return readers;
@@ -1369,7 +1407,8 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
   verifyAccReductions(p);
   // Only check requested handoffs, after restoring all parallel groups,
   // activation windows and drains. Older Plans can omit this optimization.
-  const auto rowInputs=rowChainReaders(p,outputs);
+  std::set<I> shared;
+  const auto rowInputs=rowChainReaders(p,outputs,&shared);
   // Absent on older Plans. Recompute after restoring all task boundaries.
   const auto exchanges=splitPeerCandidates(p,outputs,rowInputs);
   for(I i=0;i<count;++i) {
@@ -1392,7 +1431,8 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
         else throw std::runtime_error("invalid saved overlap constraints at "+n.name);
       }
       n.function->setAttr("ftlpu.previous_row_chain_input",prev);
-      src.function->setAttr("ftlpu.keep_row_chain_output",b.getUnitAttr());
+      src.function->setAttr(shared.count(i) ? "ftlpu.share_row_chain_output" :
+                            "ftlpu.keep_row_chain_output",b.getUnitAttr());
     }
     n.preferSplitPeerRhs=false;
     if(!cfg.contains("prefer_split_peer_rhs"))continue;
