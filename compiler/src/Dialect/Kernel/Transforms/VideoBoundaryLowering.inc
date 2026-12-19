@@ -104,6 +104,78 @@ std::optional<Tensor> batchedChannelFirstUnpack(const std::string &name,const Te
   return result;
 }
 
+// Token rows can span multiple FIFO captures. A single word contains
+// all K channels. Each immutable W8 projection must have
+// one FP32 bias add and an explicit BF16 result. Check the entire image:
+// VXM arithmetic policy cannot be inferred from a single video operation.
+bool shortVideoIngress=false;
+bool canPackShortVideo(mlir::func::FuncOp fn) const {
+  const I word=target.memory().bytes_per_word;
+  const bool moments=fn.getNumArguments()==3 && fn.front().getOperations().size()==5;
+  const bool sequence=fn.getNumArguments()==6 && fn.front().getOperations().size()==7;
+  if (word<=32 || word%64 || word!=target.throughput().mxm_rows ||
+      target.streams().streams_per_direction<18 || target.memory().hemispheres!=2 ||
+      (!moments && !sequence)) return false;
+  auto it=fn.front().begin();
+  auto pack=llvm::dyn_cast<fc::kernel::VideoPatchesOp>(*it++);
+  auto a=llvm::dyn_cast<fc::kernel::MatmulOp>(*it++);
+  auto b=llvm::dyn_cast<fc::kernel::BiasAddOp>(*it++);
+  if (!pack || !a || !b || pack.getUnpack() || pack->hasAttr("ftlpu.channel_first_patch") ||
+      pack.getPatch().size()!=3 || llvm::any_of(pack.getPatch(),[](I p){return p!=1;}) ||
+      pack.getGrid().size()!=3 || pack.getInput().getType().getRank()!=4 ||
+      !pack.getInput().getType().getElementType().isBF16() ||
+      pack.getInput().getType().getShape().drop_front()!=pack.getGrid()) return false;
+  for (auto arg:fn.getArguments()) if (!arg.hasOneUse()) return false;
+  const auto packed=pack.getResult().getType();
+  if (packed.getRank()!=2 || !packed.getElementType().isBF16() ||
+      !pack.getInput().getType().hasStaticShape()) return false;
+  const I m=packed.getDimSize(0),k=packed.getDimSize(1);
+  // The bias drain retains a full token column in one bank. A one-row
+  // remainder cannot use the existing short-M activation gather contract.
+  if (m<=1 || m>target.memory().words_per_bank || m%word==1 ||
+      k<1 || k>=word || pack.getInput().getType().getDimSize(0)!=k ||
+      llvm::any_of(pack.getGrid(),[](I p){return p<=0;}) ||
+      pack.getInput().getType().getNumElements()!=m*k) return false;
+  const auto linear=[&](fc::kernel::MatmulOp mm,fc::kernel::BiasAddOp bias,mlir::Value x,I n) {
+    auto scales=mm->getAttrOfType<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+    auto w=mm.getRhs().getType(), acc=mm.getResult().getType(), y=bias.getResult().getType();
+    auto v=bias.getBias().getType();
+    return mm.getLhs()==x && bias.getInput()==mm.getResult() &&
+        llvm::isa<mlir::BlockArgument>(mm.getRhs()) && llvm::isa<mlir::BlockArgument>(bias.getBias()) &&
+        mm.getUnit()=="MXM" && mm.getRhsScale().convertToDouble()==1.0 &&
+        !mm->hasAttr("linear_tiling") && !mm->hasAttr("mxm_precision") &&
+        mm.getM()==m && mm.getK()==k && mm.getN()==n && scales && I(scales.size())==1+(n-1)/word &&
+        llvm::all_of(scales.asArrayRef(),[](float s){return std::isfinite(s) && s>0;}) &&
+        w.getShape()==llvm::ArrayRef<I>({k,n}) && w.getElementType().isInteger(8) &&
+        acc.getShape()==llvm::ArrayRef<I>({m,n}) && acc.getElementType().isF32() &&
+        v.getShape()==llvm::ArrayRef<I>({n}) && v.getElementType().isBF16() &&
+        y.getShape()==acc.getShape() && y.getElementType().isBF16();
+  };
+  if (moments) {
+    auto unpack=llvm::dyn_cast<fc::kernel::VideoPatchesOp>(*it++);
+    auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(*it);
+    return unpack && ret && ret->getNumOperands()==1 && ret->getOperand(0)==unpack.getResult() &&
+        unpack.getUnpack() && !unpack->hasAttr("ftlpu.channel_first_patch") &&
+        unpack.getGrid()==pack.getGrid() && unpack.getPatch()==pack.getPatch() &&
+        unpack.getInput()==b.getResult() && unpack.getResult().getType()==pack.getInput().getType() &&
+        llvm::isa<mlir::BlockArgument>(pack.getInput()) && linear(a,b,pack.getResult(),k);
+  }
+  auto c=llvm::dyn_cast<fc::kernel::MatmulOp>(*it++);
+  auto e=llvm::dyn_cast<fc::kernel::BiasAddOp>(*it++);
+  auto write=llvm::dyn_cast<fc::kernel::UpdateRowsOp>(*it++);
+  auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(*it);
+  if (!c || !e || !write || !ret || ret->getNumOperands()!=1 ||
+      ret->getOperand(0)!=write.getResult() || write.getUpdate()!=e.getResult() ||
+      write.getOffset()!=0) return false;
+  const auto prior=write.getInput().getType();
+  if (!llvm::isa<mlir::BlockArgument>(pack.getInput()) || !llvm::isa<mlir::BlockArgument>(write.getInput()) ||
+      prior.getRank()!=2 || prior!=write.getResult().getType() || !prior.getElementType().isBF16())
+    return false;
+  const I n=prior.getDimSize(1),suffix=prior.getDimSize(0)-m;
+  return n>word && suffix>0 && suffix<=target.memory().words_per_bank/(1+(n-1)/word) &&
+      linear(a,b,pack.getResult(),k) && linear(c,e,b.getResult(),n);
+}
+
 Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
                     llvm::ArrayRef<int64_t> grid,llvm::ArrayRef<int64_t> patch,bool unpack,
                     bool channelFirstPatch=false) {
@@ -128,6 +200,25 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
   };
   if (!unpack) {
     x.shape={channels,pixels};
+    if (shortVideoIngress) {
+      const I word=target.memory().bytes_per_word;
+      if (!x.external() || x.dtype!="bf16" || volume!=1 || channels>=word ||
+          pixels<=1 || pixels>target.memory().words_per_bank || pixels%word==1)
+        throw std::runtime_error("short video capture differs from the selected ingress");
+      // Slice the external [channel,pixel] matrix before ingress: each
+      // capture reads one word per channel, including a short last stripe.
+      std::vector<Tensor> stripes;
+      for (I first=0;first<pixels;first+=word) {
+        const I live=std::min(word,pixels-first);
+        const std::string tag=pixels<=word?"":".t"+std::to_string(first);
+        auto input=join(pixels<=word?x:sliceColumns(x,first,live),name+".latent"+tag,true);
+        // The FIFO repeats the last channel. Keep the full physical word
+        // for the zero-padded W8 K tile, exposing only real channels in SSA.
+        auto full=planarGatherTranspose(name+".pixels"+tag,input,word,true);
+        stripes.push_back(sliceColumns(full,0,channels));
+      }
+      return stripes.size()==1?std::move(stripes.front()):concat(stripes);
+    }
     auto input=join(x,name+".latent",true);
     auto byPixel=videoTranspose(name+".pixels",input);
     if (volume==1) return byPixel;
@@ -141,6 +232,33 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
     std::vector<Tensor> features;
     for(I c=0;c<channels;++c)for(auto &plane:planes)features.push_back(sliceRows(plane,c,1));
     return videoTranspose(name+".tokens",join(concat(features),name+".kernel_order",true));
+  }
+  if (shortVideoIngress) {
+    // Unit patches preserve t,h,w order. Read only the live channels from
+    // each bias word and concatenate the transposed stripes along T*H*W.
+    const I word=target.memory().bytes_per_word;
+    if (channelFirstPatch || volume!=1 || x.external() || x.dtype!="bf16" ||
+        channels<=0 || channels>=word || tokens<=1 || I(x.refs.size())!=x.size())
+      throw std::runtime_error("invalid pointwise video unpack");
+    const auto source=x.refs.front();
+    if (source.node<0 || source.node>=I(nodes.size()) || source.output!=0 ||
+        !nodes[source.node].projectionBias || nodes[source.node].outputs.size()!=1 ||
+        nodes[source.node].outputs[0].dtype!="bf16" || nodes[source.node].outputs[0].shape!=V{tokens,word})
+      throw std::runtime_error("pointwise video unpack requires one BF16 bias word per token");
+    for (I t=0;t<tokens;++t) for (I c=0;c<channels;++c) {
+      const auto ref=x.refs[t*channels+c];
+      if (ref.node!=source.node || ref.output!=0 || ref.index!=t*word+c)
+        throw std::runtime_error("pointwise video unpack lost its channel prefix");
+    }
+    std::vector<Tensor> stripes;
+    for (I first=0;first<tokens;first+=word) {
+      const I live=std::min(word,tokens-first);
+      stripes.push_back(planarGatherTranspose(name+".channels.t"+std::to_string(first),
+                                             sliceRows(x,first,live),live,false));
+    }
+    auto result=concat(stripes,1);
+    result.shape=out.shape;
+    return result;
   }
   if (channelFirstPatch) {
     // [token,channel,dt,dy,dx] to densely packed CTHW. Reuse opened source

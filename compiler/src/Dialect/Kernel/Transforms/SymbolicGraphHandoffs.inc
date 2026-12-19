@@ -1766,8 +1766,28 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true) con
   if (usesStripedProjectionWords(node,i)) return "gather_projection_peer_words";
   if (allowProjectionDirect && readsProjectionWords(n,i)) return "read_projection_words";
   if (canRepeatPackedProjectionRow(node,i)) return "read_repeated_projection_row";
+  // Short M is not a square direct-read tile. Keep the activation gather
+  // contract and its replay checks, including the ordinary same-layout alias.
+  const auto shortCapture=[&]() {
+    const I word=s.target.memory().bytes_per_word;
+    if (!planner.shortVideoIngress || keys.size()!=1 || v.dtype!="bf16" || v.shape.size()!=2 ||
+        node.projectionPageFamily<0 ||
+        node.parallel>=0 || node.projectionSolvePeer>=0 || node.projectionConvGroup>=0 ||
+        i>=I(node.in.size()) || !node.in[i] || text(node.in[i],"kind")!="fp16_pair_planar" ||
+        wordPlaneCount(node.in[i])!=2 ||
+        v.shape[0]<=1 || v.shape[0]>=word || v.shape[1]!=word || I(v.refs.size())!=v.size())
+      return false;
+    const auto first=v.refs.front();
+    if (first.node<0 || first.node>=n || first.output!=0 || first.index!=0) return false;
+    const auto &src=planner.nodes[first.node];
+    return src.gatheredFifo && src.mirroredJoin && src.outputs.size()==1 &&
+        src.outputs.front().dtype=="bf16" && src.outputs.front().shape==v.shape &&
+        v.refs.isWholeProducer(first,v.size());
+  };
   if (auto projection=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(reader);
-      projection && i==0 && projection.getKind()=="linear" && keys.size()>1 &&
+      projection && i==0 && projection.getKind()=="linear" &&
+      (keys.size()>1 || (projection.getWeight().getType().getElementType().isInteger(8) &&
+        !projection.getConfig().get("linear_tiling") && shortCapture())) &&
       v.dtype=="bf16" && v.shape.size()==2 && node.inputSlots[i].size()==1 &&
       (projection.getWeight().getType().getElementType().isInteger(8) ||
        llvm::isa<mlir::Float8E4M3FNType>(projection.getWeight().getType().getElementType())) &&

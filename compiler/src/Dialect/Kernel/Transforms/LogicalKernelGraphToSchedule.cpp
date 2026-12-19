@@ -2459,6 +2459,17 @@ Tensor pairedRowView(const Tensor &value) {
         const auto argument=[&](mlir::Value v) {return input.at(llvm::cast<mlir::BlockArgument>(v).getArgNumber());};
         auto original=argument(op.getInput()),update=argument(op.getUpdate());
         const I first=op.getOffset(),count=update.shape[0],rows=original.shape[0];
+        if(shortVideoIngress) {
+          if(!original.external() || update.external() || first || count<=0 || count>=rows)
+            throw std::runtime_error("short video update lost its external suffix");
+          // Bind only the unchanged rows. C2C needs whole words per row;
+          // the public result must retain exactly the logical feature count.
+          const I width=original.shape[1],word=target.memory().bytes_per_word;
+          const I stride=(1+(width-1)/word)*word;
+          auto suffix=sliceRows(original,count,rows-count);
+          auto home=join(sliceColumns(suffix,0,stride,true),name+".prior");
+          return {concat({update,sliceColumns(home,0,width)})};
+        }
         if(first==0 && count==rows)
           return {update.external()?join(update,name+".new"):update};
         if(original.external() && original.shape.size()==2) {
@@ -12763,9 +12774,12 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
        boundaryRne && boundaryRne.getValue()));
   planner.residentHeadRotary=allowNativeVxm && planner.canUseResidentHeadRotary(function);
   const bool gatedProjection=allowNativeVxm && gated();
-  if (planner.residentHeadRotary || gatedProjection) {
+  planner.shortVideoIngress=allowNativeVxm && planner.canPackShortVideo(function) &&
+      !module->hasAttr("ftlpu.norm_distributed16") && !module->hasAttr("ftlpu.vector_bf16_spill") &&
+      !function->hasAttr("ftlpu.vector_bf16_spill");
+  if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress) {
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
-    if(gatedProjection) policies.set("ftlpu.native_output_pieces",streamVxm);
+    if(gatedProjection || planner.shortVideoIngress) policies.set("ftlpu.native_output_pieces",streamVxm);
     policies.set("ftlpu.sxm_wide",streamVxm);
     policies.set("ftlpu.vector_fp32_ingress",streamVxm);
     policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
