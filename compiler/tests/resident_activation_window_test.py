@@ -42,6 +42,45 @@ def make_case(root):
         .replace('@UP@', up).replace('@DOWN@', down), encoding='utf8')
 
 
+def check_delayed_inputs(graph, *, assembled_tail=False):
+    """Check both consumers of each FP32 tail and the later BF16 product."""
+    nodes = {n['name']: n['node'] for n in graph['nodes']}
+    homes = {a['name']: a for a in graph['memory_resource_allocations']}
+    local_bank = False
+    for column in range(0, 1536, 320):
+        name = f'ffn.silu.r0.c{column}.'
+        tail = nodes[name + 'tail']
+        denom = nodes[name + 'denom']
+        numerator = nodes[name + 'numerator']
+        result = nodes[name + 'result']
+        product = nodes[f'ffn.product.r0.c{column}.fp32']
+        for writer, readers, planes, port in (
+                (tail, [denom, numerator], 4, 1),
+                (result, [product], 2, 0)):
+            fallback = assembled_tail and column == 0 and writer == tail
+            stages = [writer] if fallback else [writer, *readers]
+            for slot in (-501, -503, -505):
+                home = homes[f'graph.{writer}:{slot}']
+                if (home['side'] != 'both' or home['rows'] != 40 or
+                        len(home['slices']) != planes or home['live_start'] != writer or
+                        home['live_end_exclusive'] != stages[-1] + 1):
+                    raise AssertionError((name, stages, home))
+                accesses = {i for r in home['queue_accesses']
+                            for i in range(r['begin'], r['end_exclusive'])}
+                if accesses != set(stages):
+                    raise AssertionError((name, stages, accesses))
+                if writer == result and home['banks'] == [0]:
+                    local_bank = True
+            # Each secondary head of the binary reader has three ports.
+            # A retained input replaces just the corresponding staging slot.
+            for head in range(3):
+                key = f'graph.{readers[-1]}:{-500 - 3 * head - port}'
+                if (key in homes) != fallback:
+                    raise AssertionError((name, key, fallback))
+    if not local_bank:
+        raise AssertionError('no delayed BF16 column on the alternate bank')
+
+
 def check(args, root):
     make_case(root)
     base = [args.compile.resolve(), '--input-stage', 'kernel', '--input', 'kernel.mlir',
@@ -53,6 +92,7 @@ def check(args, root):
               '--verify-icu-issues', '--input-plan']
     subprocess.run([*replay, 'plan.mlir', '--output', 'tasks.json'], cwd=root, check=True)
     graph = json.loads((root / 'graph_plan.json').read_bytes())
+    check_delayed_inputs(graph)
     regions = graph['physical_schedule']['regions']
     anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
     budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
@@ -111,13 +151,16 @@ def check(args, root):
     peer = f'prefer_split_peer_rhs = {seed[1]} : i64, '
     no_seed = change_tile('inverse', seed[0], '')
     no_exchange = change_tile('inverse', peer + seed[0], '')
-    for variant in (no_seed, no_exchange, change_tile('result.fp32', retained, ''),
-                    change_tile('denom', retained, '')):
+    assembled = change_tile('denom', retained, '')
+    for variant in (no_seed, no_exchange, change_tile('result.fp32', retained, ''), assembled):
         if variant == plan:
             raise AssertionError('expected an optional row-chain transfer')
         (root / 'compatible.mlir').write_text(variant, encoding='utf8')
         subprocess.run([*replay, 'compatible.mlir', '--output', 'compatible.json'],
                        cwd=root, check=True)
+        if variant == assembled:
+            fallback = json.loads((root / 'graph_plan.json').read_bytes())
+            check_delayed_inputs(fallback, assembled_tail=True)
 
     # The quarter assembly reuses the denominator selected by the peer exchange.
     for variant in (change_tile('inverse', peer, ''),

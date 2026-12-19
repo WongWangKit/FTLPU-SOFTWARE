@@ -321,6 +321,9 @@ class GraphSramAllocationFailure : public std::runtime_error {
 public:
   using std::runtime_error::runtime_error;
 };
+class DelayedRowPlacementRetry : public GraphSramAllocationFailure {
+  using GraphSramAllocationFailure::GraphSramAllocationFailure;
+};
 class GraphOutputPlacementRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
@@ -4650,6 +4653,8 @@ public:
   #include "GraphRegionPlacement.inc"
   #include "GraphPrivateStreamAllocation.inc"
   bool tryIndependentOutputRows=false;
+  bool tryDelayedRowReads=false;
+  bool reservedDelayedRows=false;
   bool placedIndependentOutputRows=false;
   #include "GraphOverlapOutputPlacement.inc"
   llvm::json::Array projectionSolveReport;
@@ -5627,6 +5632,29 @@ public:
       std::stable_sort(homes.begin(),homes.end(),[&](auto a,auto b) {
         return cost(a.second)<cost(b.second);
       });
+    }
+    // Keep long-lived local BF16 fragments out of the primary bank used
+    // for short vector temporaries and active projection windows. Only
+    // reorder legal candidates for a single proven local reader.
+    if(bankFallback && planes==2 && packed && !prototype && !txExport &&
+       hemisphere=="both" && key.first>=0 &&
+       (key.second==-501 || key.second==-503 || key.second==-505) &&
+       users!=consumersByValue.end() && users->second.size()==1) {
+      const I user=users->second.front();
+      auto local=localColumnInputs.find({user,0});
+      if(user>key.first+1 && local!=localColumnInputs.end() &&
+         local->second==Key{key.first,0}) {
+        const auto &dst=planner.nodes.at(user);
+        const auto rhs=dst.in.size()==2?dst.in[1]:mlir::DictionaryAttr{};
+        std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+          if(h.first!=0 || weightSlotSlices.count(h.second) ||
+             weightSlotSlices.count(h.second+1))return false;
+          if(rhs && field(rhs,"bank")==h.first)
+            for(I sl:slices(rhs))
+              if(sl==h.second || sl==h.second+1)return false;
+          return true;
+        });
+      }
     }
     // Prefer the queue already holding the high half. This only permutes
     // existing choices. All simultaneous ports and lifetimes still apply,
@@ -7866,6 +7894,75 @@ public:
   }
 
   void planMemory() {
+    // A shared unary result may feed a second, later whole RHS.
+    // Tentatively hold its three extra queues, but retain the usual
+    // assembly unless both readers can use the exact original homes.
+    // Input 0 is a single, complete local BF16 column pair. Input 1 can
+    // be an FP32 value also read by the preceding unary operation.
+    std::map<I,Key> delayedRows;
+    auto localPairReader=[&](I writer) -> I {
+      const Key key{writer,0};
+      auto &src=planner.nodes.at(writer);
+      if(!src.function || src.outputs.size()!=1 || src.inputs.size()!=1 ||
+         src.outputs[0].dtype!="bf16" || src.replicateColumns ||
+         src.outputs[0].shape.size()!=2 || src.outputs[0].shape[0]%4 ||
+         src.parallel>=0 || src.activationWindow>=0 ||
+         retainedOutputHomes.count(key) || !last.count(key))return -1;
+      auto written=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!written || written.size()!=6 || !consumersByValue.count(key))return -1;
+      for(I k:{1,3,5})if(written.asArrayRef()[k]!=2)return -1;
+      const I user=last.at(key);
+      const Key port{user,0};
+      auto it=localColumnInputs.find(port);
+      if(user<=writer || user>=I(planner.nodes.size()) || it==localColumnInputs.end() ||
+         it->second!=key || !directPeerPorts.count(port) ||
+         consumersByValue.at(key)!=V{user})return -1;
+      auto &dst=planner.nodes.at(user);
+      if(!dst.function || dst.inputs.size()!=2 || dst.outputs.size()!=1 ||
+         dst.outputs[0].dtype!="f32" || dst.outputs[0].shape!=src.outputs[0].shape ||
+         dst.inputs[1].dtype!="bf16" || dst.inputs[1].shape!=src.outputs[0].shape ||
+         dst.parallel>=0 || dst.activationWindow>=0 ||
+         dst.function->hasAttr("ftlpu.previous_row_chain_input"))return -1;
+      auto vec=dst.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!vec || vec.size()!=9)return -1;
+      for(I h:{0,3,6})
+        if(vec.asArrayRef()[h]!=2 || vec.asArrayRef()[h+1]!=2 ||
+           vec.asArrayRef()[h+2]!=4)return -1;
+      for(I i=writer;i<user;++i) {
+        auto &n=planner.nodes[i];
+        if(n.deviceTaskDrain || (n.function && n.function->hasAttr("ftlpu.imem_drain_after")))return -1;
+      }
+      return user;
+    };
+    auto secondRowReader=[&](I writer) -> I {
+      auto &src=planner.nodes.at(writer);
+      const Key key{writer,0};
+      if(!src.function || !src.function->hasAttr("ftlpu.share_row_chain_output") ||
+         src.outputs.size()!=1 || src.replicateColumns || src.inputs.size()!=1 ||
+         src.pairedColumnReader<0 || src.outputs[0].dtype!="f32" ||
+         src.outputs[0].shape.size()!=2 || src.outputs[0].shape[0]%4 ||
+         publicTileSources.count(key) || retainedOutputHomes.count(key) ||
+         !last.count(key) || !consumersByValue.count(key))return -1;
+      const I end=last.at(key);
+      if(end<=writer+1 || end>=I(planner.nodes.size()) ||
+         consumersByValue.at(key)!=V{writer+1,end} ||
+         !directPeerPorts.count({writer+1,0}) || !directPeerPorts.count({end,1}))return -1;
+      auto &dst=planner.nodes.at(end);
+      if(!dst.function || dst.inputs.size()!=2 || dst.outputs.size()!=1 ||
+         dst.outputs[0].dtype!="f32" || dst.outputs[0].shape!=src.outputs[0].shape ||
+         dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
+         dst.function->hasAttr("ftlpu.previous_row_chain_input") ||
+         dst.function->hasAttr("ftlpu.subdivide_row_chains") ||
+         dst.function->hasAttr("ftlpu.stream_quarter_pairs"))return -1;
+      auto planes=dst.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!planes || planes.size()!=9)return -1;
+      for(I i:{1,4,7})if(planes.asArrayRef()[i]!=4)return -1;
+      for(I i=writer;i<end;++i)
+        if(planner.nodes[i].deviceTaskDrain || planner.nodes[i].parallel>=0 ||
+           planner.nodes[i].activationWindow>=0 || !planner.nodes[i].function ||
+           planner.nodes[i].function->hasAttr("ftlpu.imem_drain_after"))return -1;
+      return end;
+    };
     indexIndependentPorts();
     reserveAttentionInitializers();
     std::set<I> residentFamilies;
@@ -9714,6 +9811,9 @@ public:
           for (I port=stride-1;port<I(homes.size());port+=stride)
             busy.push_back(llvm::cast<mlir::DictionaryAttr>(homes[port]));
         }
+        if(auto it=delayedRows.find(ni);it!=delayedRows.end()) {
+          for(I port:{-501,-503,-505})busy.push_back(cache.at({it->second.first,port}));
+        }
         // A direct FP32 word view keeps the producer's queues. Reserve the
         // consumer's simultaneous ports (including already bound C2C inputs)
         // before choosing the result home, just as for a joined tensor.
@@ -9868,6 +9968,48 @@ public:
         const bool streamPairs=node.function->hasAttr("ftlpu.stream_quarter_pairs");
         const auto prev=node.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
         std::map<I,mlir::DictionaryAttr> retained;
+        const I later=tryDelayedRowReads && width==2 && planes.size()==6 ?
+            (keep ? secondRowReader(ni) : localPairReader(ni)) : -1;
+        if(later>=0) {
+          reservedDelayedRows=true;
+          delayedRows.emplace(later,Key{ni,keep?1:0});
+        }
+        if(auto it=delayedRows.find(ni);it!=delayedRows.end()) {
+          const auto [from,arg]=it->second;
+          auto &src=planner.nodes.at(from);
+          const auto main=src.out.at(0);
+          const auto inputHome=node.in.at(arg);
+          const I rows=node.inputs.at(arg).shape.at(0);
+          auto exact=[&](Node &reader,I port) {
+            auto in=reader.in.at(port);
+            auto &slots=reader.inputSlots.at(port);
+            return !slots.empty() && (in==main ||
+                in==withPlanarRead(main,ReadPlan{rows,2,0,rows,1,0,rows})) &&
+                llvm::all_of(slots,[&](const auto &slot){return slot.op && slot.get()==in;});
+          };
+          bool direct=cache.at({from,0})==main && width==3 && !prev &&
+              text(main,"hemisphere")=="both" && text(main,"kind")==(arg?"fp32_quad_planar":"fp16_pair_planar") &&
+              !retainedOutputHomes.count({from,0}) &&
+              !main.get("storage_shape") && !main.get("storage_offset") &&
+              !main.get("native_read_home") && !main.get("planar_read") &&
+              !field(main,"bank_tile_rows") && field(main,"instruction_count")==rows*2 &&
+              (!arg || exact(planner.nodes.at(from+1),0)) && exact(node,arg) &&
+              !overlap(inputHome,node.in.at(1-arg)) && !overlap(inputHome,node.out.at(0));
+          for(I h=0;h<3;++h) {
+            const auto entry=cache.at({from,-501-2*h});
+            if(field(entry,"instruction_count")!=rows/4 ||
+               llvm::any_of(ports,[&](auto other){return overlap(entry,other);}))direct=false;
+          }
+          if(direct) {
+            for(I h=0;h<3;++h) {
+              auto entry=cache.at({from,-501-2*h});
+              ports.push_back(entry);
+              retained[3*h+arg]=entry;
+            }
+            src.function->setAttr("ftlpu.keep_row_chain_output",s.b.getUnitAttr());
+            node.function->setAttr(arg?"ftlpu.retained_row_rhs":"ftlpu.retained_row_lhs",s.b.getUnitAttr());
+          }
+        }
         if(prev) {
           auto &src=planner.nodes.at(ni-1);
           const I sourceWidth=src.inputs.size()+1;
@@ -9917,11 +10059,15 @@ public:
             continue;
           }
           const Key key{ni,-500-i};
-          const bool carried=keep && (i+1)%width==0;
+          const bool carried=(keep || later>=0) && (i+1)%width==0;
           last[key]=ni+carried;
           // This auxiliary output bypasses the normal operand reference
           // table. Its next frame reads the same queue as well as the rows.
-          if(carried)consumersByValue[key]={ni+1};
+          if(carried && keep)consumersByValue[key]={ni+1};
+          if(carried && later>=0) {
+            last[key]=later;
+            consumersByValue[key].push_back(later);
+          }
           Tensor tile;
           tile.shape={node.outputs[0].shape[0]/(1+I(planes.size()/width)),node.outputs[0].shape[1]/2};
           tile.dtype=planes[i]==4?"f32":"bf16";
@@ -11533,6 +11679,12 @@ public:
       }
       first=end;
     }
+    // The later input binding is a physical decision, reconstructed on
+    // every Plan replay before comparing any supplied Tensor program.
+    for(auto &n:planner.nodes)if(n.function) {
+      n.function->removeAttr("ftlpu.retained_row_rhs");
+      n.function->removeAttr("ftlpu.retained_row_lhs");
+    }
     planMemory();
     for(auto &n:planner.nodes)if(n.function) {
       n.function->removeAttr("ftlpu.split_seed_write");
@@ -12835,7 +12987,7 @@ static void scheduleAttentionConsumers(Planner &planner,std::vector<Tensor> &fin
 
 static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     mlir::ModuleOp module, const fs::path &directory, bool retainNativeRhs,
-    bool useIndependentOutputRows, bool allowConvOverlap, bool allowVectorOverlap,
+    bool useIndependentOutputRows, bool tryDelayedRowReads, bool allowConvOverlap, bool allowVectorOverlap,
     I &nativeRhsReuses, bool &plannedConvOverlap, bool &plannedVectorOverlap,
     const std::string &vectorFallbackReason, const std::string &normFallbackReason, I scaledMatvecHeadLimit,
     I &maxScaledMatvecHeadsUsed, bool tightFitMemory,
@@ -13507,11 +13659,13 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   });
   plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember || splitPrefixSlot(node);});
   linker.tryIndependentOutputRows=useIndependentOutputRows;
+  linker.tryDelayedRowReads=tryDelayedRowReads;
   try {
     mlir::OwningOpRef<mlir::ModuleOp> tensor;
     linker.build(tensorOnly ? &tensor : nullptr,boundTensor);
     if (tensorOnly) return tensor;
   } catch(const GraphSramAllocationFailure &error) {
+    if(linker.reservedDelayedRows)throw DelayedRowPlacementRetry(error.what());
     if(!normHandoffs.empty())throw NormalizationHandoffRetry(error.what());
     if(llvm::any_of(planner.nodes,[](const Node &n){return n.pairedPageSum;}))
       throw GraphPairedSumRetry(error.what());
@@ -13631,12 +13785,21 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
     bool usedPageFirst=false;
     try {
       auto runStage=[&](const fs::path &outputPlan,mlir::ModuleOp selected) {
-        return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
-                                        useIndependentOutputRows,
+        // This optional physical placement never changes a symbolic Plan.
+        // Retry that same Plan once before the general allocation feedback path.
+        auto place=[&](bool tryDelayedRowReads) {
+          return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
+                                        useIndependentOutputRows,tryDelayedRowReads,
                                         allowConvOverlap,allowVectorOverlap,nativeRhsReuses,
                                         plannedConvOverlap,plannedVectorOverlap,vectorFallbackReason,normFallbackReason,
                                         scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed,tightFitMemory,
                                         weightPageRowLimit,effectiveWeightPageRows,allowPageFirst,usedPageFirst,pageSumPlacement,outputPlan,selected,tensorOnly,boundTensor);
+        };
+        try {
+          return place(true);
+        } catch(const DelayedRowPlacementRetry &) {
+          return place(false);
+        }
       };
       if (planRequested) return runStage(planOnlyOutput,{});
       // Placement may return to planning after a resource conflict. Freeze and

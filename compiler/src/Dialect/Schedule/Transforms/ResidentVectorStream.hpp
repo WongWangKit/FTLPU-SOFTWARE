@@ -251,6 +251,18 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             return op.emitError("invalid split peer RHS ports");
         const auto seedWrite=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_seed_write");
         const auto seedRead=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_seed_read");
+        const bool heldRhs=function->hasAttr("ftlpu.retained_row_rhs");
+        const bool heldLhs=function->hasAttr("ftlpu.retained_row_lhs");
+        if(heldLhs && (!binary || fullL || fullR || narrow || heads!=4 || seedWrite ||
+           seedRead || peer || previousInput || continuations || subdivide || heldRhs ||
+           (lhs.access && (lhs.access->offset || lhs.access->rowStride!=1 ||
+             lhs.access->rowChunk!=rows || lhs.access->columnStride!=rows))))
+            return op.emitError("invalid retained row LHS");
+        if(heldRhs && (!binary || !fullR || narrow || heads!=4 || seedWrite ||
+           seedRead || peer || previousInput || continuations || subdivide ||
+           (rhs.access && (rhs.access->offset || rhs.access->rowStride!=1 ||
+             rhs.access->rowChunk!=rows || rhs.access->columnStride!=rows))))
+            return op.emitError("invalid retained row RHS");
         if(seedWrite || seedRead) {
             auto home=seedWrite?seedWrite:seedRead;
             auto size=home.getAs<mlir::IntegerAttr>("instruction_count");
@@ -290,7 +302,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             }
             if(seedRead)continue; // the high half is already present in scratch(1,0)
             if(previousInput && i==previousInput.getInt())continue;
-            if(peer && i==1)continue;
+            if(((peer || heldRhs) && i==1) || (heldLhs && !i))continue;
             for(int k=1;k<heads;++k) {
                 auto end=copy(h,scratch(k,i),(i?fullR:fullL)?4:2,side,(k-1)*count,
                               offset[side][i]+k*count,0,16+4*i);
