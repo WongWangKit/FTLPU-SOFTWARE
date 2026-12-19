@@ -919,6 +919,30 @@ static V rowChainUseCounts(Planner &p,const std::vector<Tensor> &results) {
   return uses;
 }
 
+// When the consumer doubles the unary FP32 chain count, each old
+// half already supplies the first quarter of one pair. The other
+// quarter can be read locally without joining the old halves.
+static bool subdivideRowChains(const Node &src,const Node &dst,
+                               llvm::ArrayRef<I> producer,llvm::ArrayRef<I> consumer) {
+  return src.inputs.size()==1 && dst.inputs.size()==1 &&
+         src.outputs.size()==1 && dst.outputs.size()==1 &&
+         src.outputs[0].shape==dst.outputs[0].shape &&
+         producer.size()==2 && consumer.size()==6 &&
+         llvm::all_of(producer,[](I v){return v==4;}) &&
+         llvm::all_of(consumer,[](I v){return v==4;});
+}
+// A unary reader can stream two consecutive quarters per head. Each
+// half uses the actual two producer queues, in order, on the same SR.
+static bool streamQuarterPairs(const Node &src,const Node &dst,
+                               llvm::ArrayRef<I> producer,llvm::ArrayRef<I> consumer) {
+  return src.inputs.size()==1 && dst.inputs.size()==1 &&
+         src.outputs.size()==1 && dst.outputs.size()==1 &&
+         src.outputs[0].dtype=="f32" && dst.inputs[0].dtype=="f32" &&
+         src.outputs[0].shape==dst.outputs[0].shape &&
+         producer.size()==6 && consumer.size()==2 &&
+         producer[1]==4 && producer[3]==4 && producer[5]==4 &&
+         consumer[0]==4 && consumer[1]==4;
+}
 static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results) {
   std::map<I,I> readers;
   const auto uses=rowChainUseCounts(p,results);
@@ -950,7 +974,8 @@ static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &resul
        src.parallel>=0 || dst.parallel>=0 || src.deviceTaskDrain ||
        src.outputs.size()!=1 || src.outputs[0].dtype!="f32") continue;
     const auto a=residentRowChainPlanes(p,src),b=residentRowChainPlanes(p,dst);
-    if(a.empty() || b.empty() || a.size()/(1+src.inputs.size())!=b.size()/(1+dst.inputs.size()))continue;
+    if(a.empty() || b.empty() || (a.size()/(1+src.inputs.size())!=b.size()/(1+dst.inputs.size()) &&
+       !subdivideRowChains(src,dst,a,b) && !streamQuarterPairs(src,dst,a,b)))continue;
     for(I j=0;j<I(dst.inputs.size());++j) {
       const auto &x=dst.inputs[j];
       if(x.external() || x.dtype!="f32" || x.shape!=src.outputs[0].shape || x.refs.empty())continue;
@@ -1358,8 +1383,14 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       auto &src=p.nodes[i-1];
       auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
       auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
-      if(!a || !z || src.deviceTaskDrain || a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1))
-        throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      if(!a || !z || src.deviceTaskDrain)throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      if(a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1)) {
+        if(subdivideRowChains(src,n,a.asArrayRef(),z.asArrayRef()))
+          n.function->setAttr("ftlpu.subdivide_row_chains",b.getUnitAttr());
+        else if(streamQuarterPairs(src,n,a.asArrayRef(),z.asArrayRef()))
+          n.function->setAttr("ftlpu.stream_quarter_pairs",b.getUnitAttr());
+        else throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      }
       n.function->setAttr("ftlpu.previous_row_chain_input",prev);
       src.function->setAttr("ftlpu.keep_row_chain_output",b.getUnitAttr());
     }

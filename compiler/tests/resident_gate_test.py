@@ -68,11 +68,18 @@ def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, pair
             mask = int(row['active_mask'])
             heads = [q for q in range(0, 8, length) if mask & (1 << q)]
             assert heads and mask == sum(((1 << length) - 1) << q for q in heads), (pc, mask)
-            assert heads == list(range(0, 8, 8 // len(heads))), (pc, heads)
+            # The short reciprocal starts at Q2 and Q6 so that each
+            # two-stage chain ends on a reciprocal LUT (Q3 and Q7).
+            if heads == [2, 6]:
+                assert pc == 4 and length == 2 and int(row['global']) == 609, row
+                assert int(row['immediate_mask']) == ((1 << 2) | (1 << 6)), row
+                assert (int(row['Q2']), int(row['Q3'])) == (32, 6), row
+            else:
+                assert heads == list(range(0, 8, 8 // len(heads))), (pc, heads)
             for head in heads[1:]:
                 for stage in range(length):
                     for field in ('Q', 'immediate'):
-                        assert row[f'{field}{head + stage}'] == row[f'{field}{stage}'], (
+                        assert row[f'{field}{head + stage}'] == row[f'{field}{heads[0] + stage}'], (
                             pc, field, head, stage)
             halves = 1 if not paired_product and pc >= len(commands) - 2 else 2
             splits.append(halves * len(heads))

@@ -74,7 +74,14 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const bool rsqrt=tail.getKind()=="rsqrt";
     const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt;
     const bool exponential=tail.getKind()=="exp";
-    cfg.global.chain=(reciprocal || squareSum || (inlineBasic && chain.size()>2))?1:0;
+    // Q3 and Q7 each have a direct two-stage path through the preceding
+    // even head. Keep the LUT and the output port, move the input to
+    // that head, and avoid two pass-through stages on every repeat.
+    const bool shortReciprocal=reciprocal && !rsqrt && chain.size()==1 &&
+        fullL && !binary && !narrow && !reduce &&
+        op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.row_chain_scratch");
+    cfg.global.chain=((reciprocal && !shortReciprocal) || squareSum ||
+                      (inlineBasic && chain.size()>2))?1:0;
     const unsigned length=2u<<cfg.global.chain;
     std::fill_n(cfg.active.begin(),length,true);
     unsigned head=0;
@@ -150,12 +157,43 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         auto scratch=[&](int h,int port) {
             return storageOf(llvm::cast<mlir::DictionaryAttr>(aux[(h-1)*width+port]));
         };
+        const int firstQ=shortReciprocal?2:0;
         const int qstride=8/heads;
+        if(shortReciprocal) {
+            cfg.active[0]=cfg.active[1]=false;
+            cfg.active[2]=cfg.active[3]=true;
+            cfg.words[2]=cfg.words[0];
+            cfg.words[0]=0;
+            command.immediate[2]=command.immediate[0];
+            command.immediate[0].reset();
+        }
         const int64_t count=rows/heads, perSide=target.memory().slices_per_hemisphere;
         const auto group=target.streams().mem_slices_per_register_group;
         const int64_t reverse=target.streams().streams_per_direction;
-        const int64_t skew=sharedLut?2:0, period=ii+skew;
-        for(int h=1;h<heads;++h)for(unsigned q=0;q<length;++q) {
+        // The resident controller releases its last pending stage on
+        // acceptance. For full-width products at the tail only, the
+        // extra multiplier latency affects result arrival, not admission
+        // of the next input. Keep the full latency for the last drain.
+        const bool tailProduct=fullL && !narrow && !sharedLut &&
+            (square || (inlineBasic && chain.size()==length &&
+                        tail.getKind()=="multiply"));
+        constexpr int64_t productDelay=hw::config::kVxmMultiplyCycles;
+        constexpr int64_t basicDelay=hw::config::kVxmBasicCycles;
+        const int64_t overlap=tailProduct?std::max<int64_t>(0,productDelay-basicDelay):0;
+        const int64_t skew=sharedLut?2:0;
+        int64_t period=ii+skew-overlap;
+        // Four unary streams arrive one edge apart at a common LUT.
+        // The next execute waits for the last pending request, not for
+        // that request's result. Reserve the non-pipelined LUT between
+        // consecutive requests on each stage, including its release edge.
+        if(heads==2 && fullL && !binary && !narrow && length==2 &&
+           ((exponential && head==3 && cfg.words[1]==6) || shortReciprocal)) {
+            constexpr int64_t lut=hw::config::kVxmSpecialCycles;
+            const int64_t lastInput=2*heads-1;
+            const int64_t nextExecute=latency-(lut-basicDelay)+lastInput+1;
+            period=std::max(lut+1,nextExecute);
+        }
+        for(int h=1;h<heads;++h)for(unsigned q=firstQ;q<firstQ+length;++q) {
             cfg.active[q+h*qstride]=cfg.active[q];
             cfg.words[q+h*qstride]=cfg.words[q];
             command.immediate[q+h*qstride]=command.immediate[q];
@@ -163,9 +201,9 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         // Split only whole contiguous columns. The second half needs its
         // own queues for both operands as well as the retiring result.
         auto mem=[&](Storage h,int b,int side,bool read,int64_t at,
-                     int port,int64_t offset,int64_t stride) {
+                     int port,int64_t offset,int64_t stride,bool half=false) {
             direct_domain_detail::emitMemDomain(r,loc,target,at,side*perSide+h.slice+b,
-                read?"read":"write",h.base+offset,port,count,stride,1,
+                read?"read":"write",h.base+offset,port,half?count/2:count,stride,1,
                 1,1,0,1,1,0,-1,h.bank);
         };
         auto copy=[&](Storage src,Storage dst,int planes,int side,int64_t at,
@@ -191,6 +229,19 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         int64_t start=0;
         const auto previousInput=function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
         const bool keepOutput=function->hasAttr("ftlpu.keep_row_chain_output");
+        const bool subdivide=function->hasAttr("ftlpu.subdivide_row_chains");
+        const auto continuations=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_continuations");
+        if(bool(continuations)!=function->hasAttr("ftlpu.stream_quarter_pairs") ||
+           (continuations && (continuations.size()!=2 || heads!=2 || binary || !fullL ||
+             narrow || !previousInput || previousInput.getInt()!=0 || count%2 || subdivide ||
+             (lhs.access && (lhs.access->rowStride!=1 || lhs.access->offset ||
+                 lhs.access->rowChunk!=rows || lhs.access->columnStride!=rows)))))
+            return op.emitError("invalid paired quarter reader");
+        if(subdivide && (binary || heads!=4 || !fullL || narrow || !previousInput ||
+                         previousInput.getInt()!=0 || (lhs.access &&
+                         (lhs.access->rowStride!=1 || lhs.access->offset || lhs.access->rowChunk!=rows ||
+                          lhs.access->columnStride!=rows))))
+            return op.emitError("invalid subdivided resident row chains");
         // A proven continuation of the unary input scratch, not a
         // generic second RHS view. Both reads stay within this frame.
         auto peer=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_peer_rhs");
@@ -213,6 +264,18 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 return op.emitError("paired row chain expects contiguous rows");
             offset[side][i]=h.access?h.access->offset+col*h.access->columnStride:col*rows;
 
+            if(subdivide) {
+                // Main and retained inputs hold two quarters each.
+                // Move each upper quarter to its own queue. Use disjoint SR
+                // ranges and wait for the longer of the two hops.
+                for(int k : {1,3}) {
+                    const auto end=copy(k==1?h:scratch(2,0),scratch(k,0),4,side,
+                        0,(k==1?offset[side][0]:0)+count,0,k==1?16:20);
+                    if(end<0)return op.emitError("subdivided input shares an SR group");
+                    start=std::max(start,end);
+                }
+                continue;
+            }
             if(previousInput && i==previousInput.getInt())continue;
             if(peer && i==1)continue;
             for(int k=1;k<heads;++k) {
@@ -249,25 +312,30 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
         emitResidentDomain(r,loc,command,1,duration,start);
         auto drain=start+duration;
-        auto issue=[&](Storage h,int side,bool read,int64_t edge,int port,int planes,int64_t off) {
+        auto issue=[&](Storage h,int side,bool read,int64_t edge,int port,int planes,int64_t off,bool half=false) {
             using E=target::StreamEndpoint;
             using D=target::StreamDirection;
             for(int b=0;b<planes;++b) {
                 const auto delay=target.transport_latency(read?E::Mem:E::VxmResult,
                     read?E::VxmInput:E::Mem,read?D::West:D::East,h.slice+b).value();
                 const auto at=edge+(read?-delay:delay)+b/2;
-                mem(h,b,read?side:1-side,read,at,port+b%2,off,period);
+                mem(h,b,read?side:1-side,read,at,port+b%2,off,period,half);
                 if(!read)drain=std::max<int64_t>(drain,at+(count-1)*period+1);
             }
         };
         for(int side=0;side<2;++side)for(int h=0;h<heads;++h) {
             const auto edge=start+input+(sharedLut?2*h+side:0);
-            const auto port=32+side*16+2*qstride*h;
-            issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,h?0:offset[side][0]);
+            const auto port=32+side*16+2*(firstQ+qstride*h);
+            issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,
+                  h?0:offset[side][0],bool(continuations));
+            if(continuations) {
+                auto next=storageOf(llvm::cast<mlir::DictionaryAttr>(continuations[h]));
+                issue(next,side,true,edge+period*(count/2),port,4,0,true);
+            }
             if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
             else if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
                             h?0:offset[side][1]);
-            issue(h?scratch(h,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+qstride*h+length-2,narrow?2:4,
+            issue(h?scratch(h,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+firstQ+qstride*h+length-2,narrow?2:4,
                   h?0:(side^owner.getInt())*rows);
         }
         if(!keepOutput)for(int h=1;h<heads;++h) {

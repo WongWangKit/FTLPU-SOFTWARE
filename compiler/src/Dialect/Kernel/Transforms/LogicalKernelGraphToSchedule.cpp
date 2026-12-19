@@ -9723,6 +9723,8 @@ public:
             "incomplete paired row port binding at "+node.name);
         llvm::SmallVector<mlir::Attribute> scratch;
         const bool keep=node.function->hasAttr("ftlpu.keep_row_chain_output");
+        const bool subdivide=node.function->hasAttr("ftlpu.subdivide_row_chains");
+        const bool streamPairs=node.function->hasAttr("ftlpu.stream_quarter_pairs");
         const auto prev=node.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
         std::map<I,mlir::DictionaryAttr> retained;
         if(prev) {
@@ -9741,17 +9743,31 @@ public:
                node.in.at(1).get("planar_read") || overlap(port,node.in.at(1)))
               throw GraphSramAllocationFailure("return to planning: binary split-row operands need distinct direct ports at "+node.name);
           }
-          if(!old || old.size()/sourceWidth!=planes.size()/width ||
+          const I inputRows=node.inputs.at(prev.getInt()).shape.at(0);
+          if(!old || (!subdivide && !streamPairs && old.size()/sourceWidth!=planes.size()/width) ||
+             ((subdivide || streamPairs) && (sourceWidth!=2 || width!=2 || prev.getInt()!=0 ||
+               (subdivide && (old.size()!=2 || planes.size()!=6)) ||
+               (streamPairs && (old.size()!=6 || planes.size()!=2 || inputRows%4 || subdivide)) ||
+               first.get("planar_read") ||
+               (port!=first && port!=withPlanarRead(first,ReadPlan{inputRows,2,0,inputRows,1,0,inputRows})) ||
+               text(port,"kind")!="fp32_quad_planar" || text(port,"hemisphere")!="both")) ||
              field(port,"base_row")!=field(first,"base_row") || field(port,"bank")!=field(first,"bank") ||
              slices(port)!=slices(first) || port.get("native_read_home"))
             throw GraphSramAllocationFailure("return to planning: split-row input is not a direct read at "+node.name);
-          for(I h=0;h<I(planes.size()/width);++h) {
+          for(I h=0;h<I(old.size()/sourceWidth);++h) {
             auto home=llvm::cast<mlir::DictionaryAttr>(old[(h+1)*sourceWidth-1]);
             if(llvm::any_of(ports,[&](auto other){return overlap(home,other);}))
               throw GraphSramAllocationFailure("return to planning: retained row ports conflict at "+node.name);
-            retained[h*width+prev.getInt()]=home;
+            // Head 2 owns the producer's second half. The other
+            // two auxiliary inputs are allocated below.
+            if(streamPairs) {
+              if(h==1)retained[0]=home;
+              else node.workspaces.push_back(home);
+            } else retained[(subdivide ? 1 : h)*width+prev.getInt()]=home;
             ports.push_back(home);
           }
+          if(streamPairs)
+            node.function->setAttr("ftlpu.row_chain_continuations",s.b.getArrayAttr({old[1],old[5]}));
         }
         for (I i=0;i<planes.size();++i) {
           if(auto it=retained.find(i);it!=retained.end()) {
@@ -9769,6 +9785,7 @@ public:
           tile.shape={node.outputs[0].shape[0]/(1+I(planes.size()/width)),node.outputs[0].shape[1]/2};
           tile.dtype=planes[i]==4?"f32":"bf16";
           std::vector<mlir::DictionaryAttr> peer{ports.at(i%width)};
+          if(subdivide && i==2*width)peer[0]=retained.at(width);
           auto excluded=ports;
           if(carried && planner.nodes.at(ni+1).inputs.size()==2) {
             const auto rhs=planner.nodes.at(ni+1).inputs[1].refs.front();
