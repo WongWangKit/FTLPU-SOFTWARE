@@ -62,6 +62,36 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
     projected=matrix[1];
     covered.insert({rows.getOperation(),cast.getOperation(),mm.getOperation()});
   }
+  // Also admit one complete query/key word, with two independent
+  // external head norms and an external V. The rotations may be public.
+  bool joint=false;
+  for(auto flash:fn.getOps<fc::kernel::FlashAttentionOp>()) {
+    auto precision=flash->getAttrOfType<mlir::StringAttr>("operand_precision");
+    const auto type=flash.getQuery().getType();
+    if(joint || projected || !precision || precision.getValue()!="bf16_qkp" ||
+       flash.getCausal() || flash.getQueryPosition()!=0 ||
+       !llvm::isa<mlir::BlockArgument>(flash.getValue()) ||
+       !type.getElementType().isBF16() || type.getRank()!=4 ||
+       type.getDimSize(0)!=1 || type.getDimSize(1)!=word ||
+       type.getDimSize(2)!=1 || type.getDimSize(3)<=0 || type.getDimSize(3)>=word ||
+       flash.getKey().getType()!=type || flash.getValue().getType()!=type ||
+       flash->getResult(0).getType()!=type)return false;
+    auto rotaryView=[&](mlir::Value input) -> mlir::Operation* {
+      auto batch=input.getDefiningOp<fc::kernel::ReshapeOp>();
+      if(!batch || !input.hasOneUse())return nullptr;
+      auto rope=batch->getOperand(0).getDefiningOp<fc::kernel::MultiAxisRopeOp>();
+      if(!rope || !covered.count(rope.getOperation()) ||
+         rope->getResult(0).getType()!=mlir::RankedTensorType::get(
+             type.getShape().drop_front(),type.getElementType()))return nullptr;
+      covered.insert(batch.getOperation());
+      return rope.getOperation();
+    };
+    auto *q=rotaryView(flash.getQuery());
+    auto *k=rotaryView(flash.getKey());
+    if(!q || !k || q==k)return false;
+    joint=true;
+    covered.insert(flash.getOperation());
+  }
   for(auto &op:fn.front())
     if(!llvm::isa<mlir::func::ReturnOp>(op) && !covered.count(&op))return false;
   residentProjectionWidth=projected;

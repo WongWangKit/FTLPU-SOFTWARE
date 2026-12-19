@@ -93,6 +93,12 @@ Tensor softmaxInverse(const std::string &tile,const Tensor &total,I keys) {
 // in FP32 to retain probabilities that would flush to zero at the LUT.
 Tensor softmaxExponential(const std::string &halfName,const std::string &expName,
                           const Tensor &scores,const Tensor &maximum) {
+  if(residentHeadRotary) {
+    // NVX1 Exp occupies Q1. Finish the FP32 subtraction before Q0 scales.
+    auto shifted=planarAlu(halfName+".shift",scores,maximum,"subtract");
+    auto half=planarAlu(halfName,shifted,shifted,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
+    return planarAlu(expName,half,half,"multiply");
+  }
   auto half=planarAlu(halfName,scores,maximum,"subtract",false,0.f,"f32",false,
                       {{"multiply",.5f},{"exp",0.f}});
   return planarAlu(expName,half,half,"multiply");
@@ -153,7 +159,10 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
 // PV operand. Score residency only changes how the exponential is supplied.
 Tensor finishSoftmaxPage(const std::string &name,const Tensor &exponential,const Tensor &inverse,
                          I live,std::vector<Tensor> *probabilityWords) {
-  auto p=planarAlu(name,exponential,inverse,"multiply",false,0.f,probabilityWords?"bf16":"f32");
+  // PV consumes BF16 probabilities rounded once after the FP32 product.
+  auto p=residentHeadRotary && probabilityWords
+      ? planarBinaryResult(name,exponential,inverse,"multiply","bf16")
+      : planarAlu(name,exponential,inverse,"multiply",false,0.f,probabilityWords?"bf16":"f32");
   if (!probabilityWords) return transposeRectangle(name+".token_major",p,0,p.shape[0],0,live);
   auto packed=paddedWordTranspose(name+".token_major",p,true);
   probabilityWords->push_back(packed);
