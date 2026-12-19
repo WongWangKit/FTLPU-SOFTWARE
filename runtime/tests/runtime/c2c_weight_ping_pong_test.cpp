@@ -317,6 +317,61 @@ void test_native_overlap_prefix()
         "NVX1 admission coincident with the final rendezvous was accepted");
     require(rejects([&]{ (void)CommonOverlapCalendar(at_stop).select(1536, 1024, queues); }),
         "mixed calendar ignored the first NVX1 command");
+    // Same-C uses on both hemispheres. The first interval contains an
+    // untimed vector epoch. The second may borrow only non-MXM ports.
+    auto alternating = suffix;
+    alternating.native_compute_images.back().words =
+        encode_vxm_program_image(VxmProgram{{{320, command, true}}}, 3);
+    const auto cuts = mixed_page_floors(alternating);
+    require(native_page_overlap_supported(alternating) && cuts.size() == 2 &&
+            cuts.at(512) == 512 && cuts.at(1536) == 513,
+            "mixed page floors lost the serial epoch or the actual restart");
+    const std::array<std::size_t, 2> both{
+        InstructionControlUnit::mem_queue(Hemisphere::East, 0, 0),
+        InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
+    const CommonOverlapCalendar alternatingCalendar(alternating);
+    const auto serial = alternatingCalendar.select(512, 0, both);
+    require(serial.launch == 512, "untimed NVX1 borrowed a stream before C");
+    alternatingCalendar.validate(512, 512, both, serial.streams);
+    require(rejects([&]{ alternatingCalendar.validate(511, 512, both, serial.streams); }),
+        "loader admitted a forged early launch across NVX1");
+    const auto resumed = alternatingCalendar.select(1536, 0, both);
+    require(resumed.launch > 512 && resumed.launch < 1536, "did not resume after the serial stop");
+    alternatingCalendar.validate(resumed.launch, 1536, both, resumed.streams);
+    require(rejects([&]{ alternatingCalendar.validate(512, 1536, both, resumed.streams); }),
+        "transport launched before the preceding stop retired");
+    require(rejects([&]{ alternatingCalendar.validate(resumed.launch, 1536, both, result); }),
+        "resumed transport reused a reserved NMX2 result");
+    require(rejects([&]{ alternatingCalendar.validate(1535, 1535, both, serial.streams); }),
+        "serial fallback used an undeclared stop");
+    // Retain the real macro read at tick 1024 on each physical side.
+    // An otherwise valid resumed lease must still wait for the last tile.
+    auto bilateral = alternating;
+    auto eastRead = bilateral.queues.front();
+    eastRead.index = static_cast<decltype(eastRead.index)>(
+        InstructionControlUnit::mem_queue(Hemisphere::East, kTimingSlice, kTimingBank));
+    bilateral.queues.push_back(eastRead);
+    const CommonOverlapCalendar sides(bilateral);
+    for (const auto side : {Hemisphere::East, Hemisphere::West}) {
+        const std::array<std::size_t,1> port{
+            InstructionControlUnit::mem_queue(side, kTimingSlice, kTimingBank)};
+        const auto afterRead = sides.select(1536, 0, port);
+        require(afterRead.launch > 1024 && afterRead.launch < 1536,
+                "resumed mixed launch missed a physical MEM queue");
+        require(rejects([&]{ sides.validate(1024, 1536, port, afterRead.streams); }),
+                "mixed launch overwrote an east or west computation read");
+    }
+    auto gap = alternating;
+    gap.timelines.back().end_cycle = 800;
+    gap.timelines.back().start_cycle = 520;
+    require(!native_page_overlap_supported(gap), "mixed lease split a repeated MXM descriptor");
+    auto vxgap = alternating;
+    vxgap.native_compute_images.back().words =
+        encode_vxm_program_image(VxmProgram{{{500, command, true}}}, 3);
+    require(!native_page_overlap_supported(vxgap), "serial stop split a repeated NVX1 descriptor");
+    auto preload = alternating;
+    preload.weight_page_uses[0].runtime_prefetch = false;
+    require(!native_page_overlap_supported(preload), "startup load was mistaken for an executed barrier");
     auto late_use = suffix;
     late_use.weight_page_uses.back().ready_cycle = 1730;
     require(!native_page_overlap_supported(late_use),
@@ -434,6 +489,45 @@ void test_common_paging_linker()
     require(paired.barriers.size() == 2 && paired.barriers[0].stop_cycle == 512
             && paired.barriers[1].stop_cycle == 1536 && launch >= 1100 && launch < 1536,
         "mixed page link lost the release boundary or serialized the second lease");
+
+    auto alternated = common_paging_program();
+    alternated.native_compute_images.push_back(paired.native_compute_images.front());
+    alternated.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+        encode_vxm_program_image(VxmProgram{{{320, tail, true}}}, 3)});
+    alternated.transport_overlap_protocol = native_page_overlap_supported(alternated);
+    C2cWeightPager alternating_linker(*system);
+    alternating_linker.begin_schedule(alternated);
+    static_cast<void>(alternating_linker.schedule(alternated, timing_page(), 100, 200, 512,
+        0x11000, 0x31000, 100, first));
+    static_cast<void>(alternating_linker.schedule(alternated, otherPage, 100, 200, 512,
+        0x11001, 0x31001, 100, second));
+    static_cast<void>(alternating_linker.schedule(alternated, timing_page(), 1100, 1200, 1536,
+        0x11002, 0x31002, 1100, repeat));
+    static_cast<void>(alternating_linker.coalesce_page_ready_events());
+    alternating_linker.finalize_schedule(alternated);
+    require(alternated.transport_overlap_protocol && alternated.barriers.size() == 2 &&
+            alternated.weight_page_uses[0].transport_launch_cycle == 512 &&
+            alternated.weight_page_uses[1].transport_launch_cycle == 512 &&
+            alternated.weight_page_uses[2].transport_launch_cycle >= 1100 &&
+            alternated.weight_page_uses[2].transport_launch_cycle < 1536,
+            "mixed real linker failed to restart after same-C completion");
+    const CommonOverlapCalendar linkedCalendar(alternated);
+    auto rejectBinding = [&](BinaryProgram bad) {
+        try { linkedCalendar.validate_mixed_bindings(bad); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto badCut = alternated;
+    badCut.barriers.front().stop_cycle--;
+    require(rejectBinding(badCut), "shifted mixed ingress accepted");
+    auto missingCut = alternated;
+    missingCut.barriers.erase(missingCut.barriers.begin());
+    missingCut.barrier_events.erase(missingCut.barrier_events.begin());
+    require(rejectBinding(missingCut), "uncertified restart without the previous barrier");
+    auto badUse = alternated;
+    std::swap(badUse.barrier_events.front().page_use_indices.front(),
+              badUse.barrier_events.back().page_use_indices.front());
+    require(rejectBinding(badUse), "swapped repeated page instances accepted");
 
     auto missing = common_paging_program();
     missing.timelines.clear();

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -100,7 +101,7 @@ inline const BinaryTimeline* common_page_window(const BinaryProgram& program,
 // A stop inside a multi-page task must be a declared page rendezvous. Each
 // NMX2 descriptor owns its entire admission-to-last-issue span, including
 // repeat gaps. NVX1 backpressure has no such fixed end. A mixed task
-// qualifies for interior stops only when every use precedes the first NVX1
+// qualifies for this legacy proof only when every use precedes the first NVX1
 // command. The MEM/SR calendar and actual drain checks still apply.
 inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const BinaryProgram& program)
 {
@@ -132,9 +133,63 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
     return stops;
 }
 
+// The value is the earliest possible launch, before the MEM/SR lease.
+// C -> C means a serial transfer. Only an actual, checked barrier may
+// separate an untimed NVX1 domain from a later overlap interval.
+using MixedPageFloors = std::map<std::uint64_t, std::uint64_t>;
+
+inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
+{
+    if (!program.common_barrier_protocol || program.weight_page_uses.empty() ||
+        program.max_cycle > std::numeric_limits<std::uint32_t>::max()) return {};
+    const auto guard = common_compute_drain_guard(program.hardware);
+    if (!guard) return {};
+    MixedPageFloors floors;
+    for (const auto& use : program.weight_page_uses) {
+        // A startup load is not an executed barrier. Do not infer a cut
+        // for a use which the linker may move outside the compute image.
+        if (!use.runtime_prefetch || use.ready_cycle >= program.max_cycle) return {};
+        const auto* window = common_page_window(program, use);
+        if (!window || window->start_cycle >= window->end_cycle ||
+            window->end_cycle - window->start_cycle < guard) return {};
+        auto& ready = floors[window->end_cycle];
+        ready = std::max(ready, use.ready_cycle);
+    }
+    if (floors.size() < 2) return {};
+    bool valid = true, mxm = false;
+    std::set<std::uint64_t> vectors;
+    visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
+        if (std::string_view(kind) == "NVX1") vectors.insert(begin);
+        else mxm = true;
+        // Includes all repeats, even an apparently idle gap inside a run.
+        const auto next = floors.upper_bound(begin);
+        if (next != floors.end() && last >= next->first - guard) valid = false;
+    });
+    if (!valid || !mxm || vectors.empty()) return {};
+    std::uint64_t previous = 0;
+    bool serial = false, early = false;
+    for (auto& [stop, ready] : floors) {
+        // An interior admission exactly at C, or between C and the final
+        // same-C consumer, is not the legacy prefix equality case.
+        const auto next = vectors.lower_bound(stop);
+        if (next != vectors.end() && *next <= ready) return {};
+        const auto first = vectors.lower_bound(previous);
+        if (first != vectors.end() && *first < stop) {
+            ready = stop;
+            serial = true;
+        } else {
+            ready = previous ? previous + 1 : 0;
+            early = true;
+        }
+        previous = stop;
+    }
+    return serial && early ? floors : MixedPageFloors{};
+}
+
 inline bool native_page_overlap_supported(const BinaryProgram& program)
 {
-    return native_prefix_covers_pages(program) || drained_mxm_page_stops(program).has_value();
+    return native_prefix_covers_pages(program) || drained_mxm_page_stops(program).has_value()
+        || !mixed_page_floors(program).empty();
 }
 
 } // namespace ftlpu::software::runtime

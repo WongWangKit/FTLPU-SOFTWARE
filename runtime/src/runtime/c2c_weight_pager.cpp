@@ -605,6 +605,16 @@ void C2cWeightPager::begin_schedule(BinaryProgram& program,
     common_drain_validator_ = {};
     common_page_ranges_.clear();
     overlap_calendar_.reset();
+    // The model loader may have moved indexed pages to startup DMA
+    // after compilation. Never reuse a mixed certificate across that cut.
+    if (program.transport_overlap_protocol && program.common_barrier_protocol &&
+        std::ranges::any_of(program.weight_page_uses, [](const auto& use) { return !use.runtime_prefetch; }) &&
+        std::ranges::any_of(program.native_compute_images, [](const auto& image) {
+            return image.kind == NativeComputeImage::Kind::Vxm;
+        }) && !native_page_overlap_supported(program)) {
+        program.transport_overlap_protocol = false;
+        program.timelines.push_back({"c2c.serial_fallback.startup_page", 0, 0});
+    }
     if (program.transport_overlap_protocol) {
         try {
             overlap_calendar_ = std::make_shared<CommonOverlapCalendar>(program, overlap_analysis_budget);
@@ -955,6 +965,7 @@ void C2cWeightPager::finalize_schedule(BinaryProgram& program)
         linked_page_barriers_.end());
     if (common_barrier_protocol_) {
         inject_page_ready_barriers(program);
+        if (overlap_calendar_) overlap_calendar_->validate_mixed_bindings(program);
         CommonPageStorageValidator storageProof(program);
         for (const auto& load : common_page_ranges_) {
             const std::array<std::uint32_t, 1> ownerBinding {load.binding_index};

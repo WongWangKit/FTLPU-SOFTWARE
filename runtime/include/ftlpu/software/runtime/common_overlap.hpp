@@ -52,15 +52,21 @@ public:
             if (mxm_only && program.max_cycle - 1 > last + guard_)
                 terminal_stop_ = program.max_cycle - 1;
             if (auto stops = drained_mxm_page_stops(program)) mxm_stops_ = std::move(*stops);
-            if (terminal_stop_ || !mxm_stops_.empty()) {
+            else if (!native_prefix_covers_pages(program)) {
+                mixed_floors_ = mixed_page_floors(program);
+                if (!program.barriers.empty()) validate_mixed_bindings(program);
+            }
+            if (terminal_stop_ || !mxm_stops_.empty() || !mixed_floors_.empty()) {
                 // Reserve each port for the entire native phase, including
                 // repeat gaps. Transport uses westbound byte streams. Weight
                 // port IDs are local, so reserve them in either orientation.
                 const auto reserve = [&](std::size_t base, std::size_t width) {
                     if (base >= streams_ || width > streams_ - base)
                         throw std::invalid_argument("invalid native MXM stream range");
-                    for (std::size_t i = 0; i < width; ++i)
-                        stream_issues_[base+i].add(native_begin_, last);
+                    for (std::size_t i = 0; i < width; ++i) {
+                        if (mixed_floors_.empty()) stream_issues_[base+i].add(native_begin_, last);
+                        else mixed_mxm_streams_.insert(base+i);
+                    }
                 };
                 for (const auto& image : program.native_compute_images) {
                     if (image.kind != NativeComputeImage::Kind::Mxm) continue;
@@ -160,6 +166,36 @@ public:
         for (auto& [q,v]:mem_issues_) v.normalize();
     }
 
+    // The linker and loader must see the same actual cuts, including
+    // repeated bindings and all coalesced consumers at a shared stop.
+    void validate_mixed_bindings(const BinaryProgram& program) const
+    {
+        if (mixed_floors_.empty()) return;
+        const auto invalid = [] {
+            throw std::invalid_argument("mixed page lease requires exact barrier and use association");
+        };
+        if (program.barriers.size() != mixed_floors_.size() ||
+            program.barrier_events.size() != program.barriers.size()) invalid();
+        std::set<std::uint32_t> covered;
+        auto expected = mixed_floors_.begin();
+        for (const auto& barrier : program.barriers) {
+            if (expected->first != barrier.stop_cycle) invalid();
+            const auto event = std::ranges::find_if(program.barrier_events,
+                [&](const auto& e) { return e.event_id == barrier.event_id; });
+            if (event == program.barrier_events.end() || event->page_use_indices.empty()) invalid();
+            for (const auto index : event->page_use_indices) {
+                if (index >= program.weight_page_uses.size() || !covered.insert(index).second) invalid();
+                const auto& use = program.weight_page_uses[index];
+                const auto* window = common_page_window(program, use);
+                if (!window || window->end_cycle != barrier.stop_cycle ||
+                    use.transport_launch_cycle < expected->second ||
+                    use.transport_launch_cycle > barrier.stop_cycle) invalid();
+            }
+            ++expected;
+        }
+        if (covered.size() != program.weight_page_uses.size()) invalid();
+    }
+
     static std::uint64_t drain_guard(const ExecutableHardwareConfig& h) {
         return common_compute_drain_guard(h);
     }
@@ -168,12 +204,17 @@ public:
                      std::span<const std::size_t> queues) const
     {
         check_native_stop(stop);
+        if (!mixed_floors_.empty()) earliest = std::max(earliest, mixed_floors_.at(stop));
         for (const auto q:queues) if (const auto it=mem_issues_.find(q);it!=mem_issues_.end())
             earliest=std::max(earliest,release(it->second,stop,tile_rows_));
         std::vector<std::uint64_t> available(streams_);
         for (std::size_t s=0;s<streams_;++s)
             available[s]=std::max({earliest,release(stream_issues_[s],stop,guard_),
                 crossing_release(stream_spans_[s],stop,guard_)});
+        // All decoded MXM ports stay reserved up to the checked stop.
+        // Never erase real stream or MEM reservations for a serial lease.
+        for (const auto s : mixed_mxm_streams_)
+            available[s] = std::max<std::uint64_t>(available[s], stop);
         const auto e=*std::min_element(available.begin(),available.end());
         if (e>stop) throw std::invalid_argument("no proved MEM/SR overlap lease before safe stop");
         Selection selected{static_cast<std::uint32_t>(e),{}};
@@ -189,20 +230,30 @@ public:
         check_native_stop(stop);
         if (std::max(release(all_issues_,stop,guard_),crossing_release(all_spans_,stop,guard_))>stop)
             throw std::invalid_argument("unsafe overlap stop: computation has no full drain window");
+        if (!mixed_floors_.empty() && launch < mixed_floors_.at(stop))
+            throw std::invalid_argument("transport crossed an uncertified mixed interval");
         if (launch>stop || streams.empty() || streams.size()>lanes_)
             throw std::invalid_argument("invalid overlap lease domain");
         for (const auto q:queues) if (const auto it=mem_issues_.find(q);it!=mem_issues_.end())
             if (release(it->second,stop,tile_rows_)>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation MEM port");
         for (const auto s:streams)
-            if (s>=streams_ || std::max(release(stream_issues_[s],stop,guard_),
+            if (s>=streams_ || (launch < stop && mixed_mxm_streams_.contains(s)) ||
+                    std::max(release(stream_issues_[s],stop,guard_),
                     crossing_release(stream_spans_[s],stop,guard_))>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
     }
 private:
+    MixedPageFloors mixed_floors_;
+    std::set<std::size_t> mixed_mxm_streams_;
     std::set<std::uint64_t> mxm_stops_;
     std::uint64_t native_begin_{}, terminal_stop_{};
     void check_native_stop(std::uint32_t stop) const {
+        if (!mixed_floors_.empty()) {
+            if (!mixed_floors_.contains(stop))
+                throw std::invalid_argument("undeclared mixed page rendezvous");
+            return;
+        }
         if (stop > native_begin_ && stop != terminal_stop_ && !mxm_stops_.contains(stop))
             throw std::invalid_argument("overlap stop crosses native compute admission");
     }
