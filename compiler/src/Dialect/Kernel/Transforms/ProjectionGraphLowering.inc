@@ -495,7 +495,12 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           reversed=!reversed;
         }
         const auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
-        const bool nativePair=each && each.getValue() && sumDtype=="f32" && !paired &&
+        // A final BF16 sum still adds its operands in FP32. Keep the
+        // two columns independent through the separate RNE frame.
+        const auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
+        const bool roundPair=sumDtype=="bf16" && rne && rne.getValue() &&
+            target.streams().streams_per_direction==32 && target.memory().slices_per_hemisphere>=40;
+        const bool nativePair=each && each.getValue() && (sumDtype=="f32" || roundPair) && !paired &&
             target.memory().hemispheres==2 && tile==target.memory().bytes_per_word &&
             m==tile && 2*m<=target.memory().words_per_bank && blockScales;
         for (I col=paired;col<width;) {
@@ -508,7 +513,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
             // Each FP32 sum is private to the next add in this K chain.
             // Only elide its peer copy if the left input names both columns
             // of a single preceding sum with no other use or reordering.
-            auto &add=nodes.back();
+            auto &add=nodes.at(addIndex);
             I reader=0;
             if(page>1) {
               const auto &lhs=add.inputs.front();
@@ -521,10 +526,13 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
                 previous.replicateColumns=false;
               }
             }
-            add.pairedColumnReader=reader;
-            add.replicateColumns=true;
-            add.function->setAttr("ftlpu.paired_column_reader",
-                mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),reader));
+            pairResidentColumns(add,reader,!roundPair);
+            if(roundPair) {
+              if(nodes.size()!=size_t(addIndex+2) || add.outputs.front().dtype!="f32" ||
+                 nodes.back().outputs.front().dtype!="bf16")
+                throw std::runtime_error("paired page sum requires an explicit BF16 conversion");
+              pairResidentColumns(nodes.back(),reader^1,true);
+            }
           }
           nodes.at(addIndex).projectionPageSum=true;
           col+=live;

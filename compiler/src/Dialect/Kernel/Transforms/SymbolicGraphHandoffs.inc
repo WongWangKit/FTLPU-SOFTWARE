@@ -56,6 +56,28 @@ bool mirroredActivationWord(Key key) const {
       node.outputs[0].dtype=="bf16" && fixedNativeDrain(key) &&
       fixedDrainLayout(key)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"));
 }
+// A paired planar writer materializes columns in consecutive row
+// ranges on both sides. Prove the complete logical view, including the
+// row-to-column permutation, before permitting the MXM to read it.
+bool splitRowProjectionSource(Key key) const {
+  const auto &src=planner.nodes.at(key.first);
+  const I word=s.target.memory().bytes_per_word;
+  return !key.second && src.outputs.size()==1 && src.pairedColumnReader>=0 &&
+      src.replicateColumns && word>0 && word%2==0 &&
+      src.outputs[0].dtype=="bf16" && src.outputs[0].shape==V{word/2,2*word} &&
+      fixedNativeDrain(key) &&
+      fixedDrainLayout(key)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"));
+}
+bool matchesProjectionWord(const Tensor &value,I col,bool split) const {
+  const I word=s.target.memory().bytes_per_word;
+  const auto first=value.refs[col];
+  for(I row=0;row<word;++row) for(I lane=0;lane<word;++lane) {
+    const auto r=value.refs[row*value.shape[1]+col+lane];
+    const I index=split?(row%(word/2))*(2*word)+(row/(word/2))*word+lane:row*word+lane;
+    if(r.node!=first.node || r.output!=first.output || r.index!=index)return false;
+  }
+  return true;
+}
 bool readsProjectionWords(I n, I i) const {
   const auto &node=planner.nodes[n];
   const I word=s.target.memory().bytes_per_word;
@@ -83,12 +105,11 @@ bool readsProjectionWords(I n, I i) const {
     // same two-sided BF16 word ABI, including an explicitly padded tail.
     const bool mirroredFifo=producer.gatheredFifo && producer.mirroredJoin &&
         producer.outputs.at(ref.output).dtype=="bf16";
-    if((!tokenWordWriter(producer) && !mirroredFifo && !mirroredActivationWord({ref.node,ref.output})) ||
-       producer.outputs.at(ref.output).shape!=V{word,word}) return false;
-    for(I row=0;row<word;++row) for(I lane=0;lane<word;++lane) {
-      const auto r=x.refs[row*x.shape[1]+col+lane];
-      if(r.node!=ref.node || r.output!=ref.output || r.index!=row*word+lane) return false;
-    }
+    const Key key{ref.node,ref.output};
+    const bool split=splitRowProjectionSource(key);
+    if(!split && ((!tokenWordWriter(producer) && !mirroredFifo && !mirroredActivationWord(key)) ||
+       producer.outputs.at(ref.output).shape!=V{word,word})) return false;
+    if(!matchesProjectionWord(x,col,split))return false;
   }
   return true;
 }
@@ -1305,6 +1326,22 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
       fixedDrainLayout({r.node,r.output})==std::make_pair(wanted,std::string("both")) :
       wanted=="fp16_pair_planar" && !serialMatrixJoin(source).empty();
   const I lanes=scalar?1:s.target.memory().bytes_per_word;
+  // A full mirrored FIFO drain holds each token exactly once at
+  // base + token on both sides. A two-column reader can take the two
+  // halves in place when its affine word view preserves every lane.
+  // An explicitly staged saved Plan still uses the serial gather.
+  if (allowFifoIdentity && node.pairedColumnReader>=0 &&
+      source.gatheredFifo && source.mirroredJoin && !r.output &&
+      wanted=="fp16_pair_planar" && text(node.in[i],"hemisphere")=="both" &&
+      value.dtype=="bf16" && lanes>0 && lanes%2==0 &&
+      shape==V{lanes,lanes} && value.shape==V{lanes/2,2*lanes} &&
+      acceptsPlanarRead(node,i)) {
+    const auto view=serialWordView(value,lanes);
+    if (view && !view->offset && view->columns==2 && view->rows==lanes/2 &&
+        view->rowStride==1 && view->columnStride==lanes/2 &&
+        view->rowChunk==lanes/2 && !view->groupStride)
+      return "read_serial_vector_words";
+  }
   if (compatible && acceptsPlanarRead(node,i) && serialWordView(value,lanes))
     return "read_serial_vector_words";
   if (compatible && shape==value.shape && r.index==0 && value.refs.isWholeProducer(r,value.size()))

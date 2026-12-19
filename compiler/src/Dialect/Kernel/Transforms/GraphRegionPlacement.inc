@@ -130,11 +130,16 @@ bool finishGraphRegion() {
         && whole.usesVxmState) {
       // CommonOverlapCalendar proves actual reverse SR leases from the
       // linked image. Require enough free full routes in this window too.
+      V earlier,member;
       I free=0;
       for(I id=streams;id<2*streams;++id) {
         const auto key="sr."+std::to_string(id);
+        if(physicalCalendar.count(key))earlier.push_back(id);
+        if(whole.windows.count(key))member.push_back(id);
         if(!physicalCalendar.count(key) && !whole.windows.count(key))++free;
       }
+      physicalPlacements.push_back(J{{"node",mark.node},{"role","reverse_sr_budget"},
+          {"earlier",s.array(earlier)},{"member",s.array(member)},{"free",free},{"required",lanes}});
       if(free<lanes)mark.barrier="dynamic_weight_stream";
     } else {
       for(I id=streams-lanes;id<streams;++id)

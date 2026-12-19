@@ -1,0 +1,102 @@
+"""Check MAX FIFO W8 activation-window scheduling and strict saved Plan replay."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+def make_case(root):
+    # Three full/partial column bands. The gate starts 256 lanes into
+    # a physical word. This exercises a short final band and two K pages.
+    tokens, width, hidden = 320, 3520, 1536
+    files = [root / f for f in ('x.bf16', 'up_gate.i8', 'down.i8')]
+    files[0].write_bytes(b'\x80\x3f' * (tokens * width))
+    files[1].write_bytes(b'\x01' * (width * 2 * hidden))
+    files[2].write_bytes(b'\x02' * (hidden * width))
+    paths = json.dumps([p.as_posix() for p in files])
+    up = ', '.join(['0.125'] * (11 * 10))
+    down = ', '.join(['0.0625'] * (5 * 11))
+    text = """module attributes {ftlpu.projection_consumer_overlap = true} {
+  func.func @decoder_layer(%arg0: tensor<320x3520xbf16>, %arg1: tensor<3520x3072xi8>, %arg2: tensor<1536x3520xi8>) -> tensor<320x3520xbf16> attributes {ftlpu.artifact_directory = "@ROOT@", ftlpu.logical_inputs = @FILES@} {
+    %0 = "ftlpu.kernel.matmul"(%arg0, %arg1) <{k = 3520 : i64, m = 320 : i64, n = 3072 : i64, rhs_scale = 1.000000e+00 : f32, unit = "MXM"}> {ftlpu.logical_name = "ffn.w1", ftlpu.logical_region = 0 : i64, rhs_block_scales = array<f32: @UP@>} : (tensor<320x3520xbf16>, tensor<3520x3072xi8>) -> tensor<320x3072xf32>
+    %1 = ftlpu.kernel.vector_alu %0, %0 {ftlpu.logical_name = "ffn.w1.bf16", ftlpu.logical_region = 1 : i64, immediate = 0.000000e+00 : f32, kind = "cast", reduce = false, use_immediate = true} : (tensor<320x3072xf32>, tensor<320x3072xf32>) -> tensor<320x3072xbf16>
+    %2 = ftlpu.kernel.reshape %1 {ftlpu.logical_name = "ffn.split_channels", ftlpu.logical_region = 2 : i64} : (tensor<320x3072xbf16>) -> tensor<320x2x1536xbf16>
+    %3 = ftlpu.kernel.transpose %2 {ftlpu.logical_name = "ffn.split_order", ftlpu.logical_region = 3 : i64, permutation = array<i64: 1, 0, 2>} : (tensor<320x2x1536xbf16>) -> tensor<2x320x1536xbf16>
+    %4 = ftlpu.kernel.reshape %3 {ftlpu.logical_name = "ffn.two_inputs", ftlpu.logical_region = 4 : i64} : (tensor<2x320x1536xbf16>) -> tensor<2x491520xbf16>
+    %5 = "ftlpu.kernel.slice_rows"(%4) <{offset = 0 : i64}> {ftlpu.logical_name = "ffn.up.slice", ftlpu.logical_region = 5 : i64} : (tensor<2x491520xbf16>) -> tensor<1x491520xbf16>
+    %6 = ftlpu.kernel.reshape %5 {ftlpu.logical_name = "ffn.up", ftlpu.logical_region = 6 : i64} : (tensor<1x491520xbf16>) -> tensor<320x1536xbf16>
+    %7 = "ftlpu.kernel.slice_rows"(%4) <{offset = 1 : i64}> {ftlpu.logical_name = "ffn.gate.slice", ftlpu.logical_region = 7 : i64} : (tensor<2x491520xbf16>) -> tensor<1x491520xbf16>
+    %8 = ftlpu.kernel.reshape %7 {ftlpu.logical_name = "ffn.gate", ftlpu.logical_region = 8 : i64} : (tensor<1x491520xbf16>) -> tensor<320x1536xbf16>
+    %9 = ftlpu.kernel.vector_alu %8, %8 {ftlpu.logical_name = "ffn.silu", ftlpu.logical_region = 9 : i64, immediate = 0.000000e+00 : f32, kind = "silu", reduce = false, use_immediate = true} : (tensor<320x1536xbf16>, tensor<320x1536xbf16>) -> tensor<320x1536xbf16>
+    %10 = ftlpu.kernel.vector_alu %9, %6 {ftlpu.logical_name = "ffn.product", ftlpu.logical_region = 10 : i64, ftlpu.vector_require_fp32, immediate = 0.000000e+00 : f32, kind = "multiply", reduce = false, use_immediate = false} : (tensor<320x1536xbf16>, tensor<320x1536xbf16>) -> tensor<320x1536xbf16>
+    %11 = "ftlpu.kernel.matmul"(%10, %arg2) <{k = 1536 : i64, m = 320 : i64, n = 3520 : i64, rhs_scale = 1.000000e+00 : f32, unit = "MXM"}> {ftlpu.logical_name = "ffn.w2", ftlpu.logical_region = 11 : i64, rhs_block_scales = array<f32: @DOWN@>} : (tensor<320x1536xbf16>, tensor<1536x3520xi8>) -> tensor<320x3520xf32>
+    %12 = ftlpu.kernel.vector_alu %11, %11 {ftlpu.logical_name = "ffn.w2.bf16", ftlpu.logical_region = 12 : i64, immediate = 0.000000e+00 : f32, kind = "cast", reduce = false, use_immediate = true} : (tensor<320x3520xf32>, tensor<320x3520xf32>) -> tensor<320x3520xbf16>
+    return %12 : tensor<320x3520xbf16>
+  }
+}
+"""
+    (root / 'kernel.mlir').write_text(
+        text.replace('@ROOT@', root.as_posix()).replace('@FILES@', paths)
+        .replace('@UP@', up).replace('@DOWN@', down), encoding='utf8')
+
+
+def check(args, root):
+    make_case(root)
+    base = [args.compile.resolve(), '--input-stage', 'kernel', '--input', 'kernel.mlir',
+            '--target-config', args.target_config.resolve(), '--sxm-architecture', 'fifo',
+            '--mxm-execution', 'ws', '--icu-compression', 'raw-macro', '--require-resolved-handoffs']
+    subprocess.run([*base, '--emit-plan', '--output', 'plan.mlir'], cwd=root, check=True)
+    plan = (root / 'plan.mlir').read_text(encoding='utf8')
+    replay = [*base, '--emit-device-tasks', '--device-task-inputs', 'inputs.txt',
+              '--verify-icu-issues', '--input-plan']
+    subprocess.run([*replay, 'plan.mlir', '--output', 'tasks.json'], cwd=root, check=True)
+    graph = json.loads((root / 'graph_plan.json').read_bytes())
+    regions = graph['physical_schedule']['regions']
+    anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
+    budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
+    if len(anchors) != 1 or len(budgets) != 2:
+        raise AssertionError((anchors, budgets))
+    if any(r['free'] < r['required'] for r in budgets):
+        raise AssertionError(budgets)
+    # Check the compiled frame interval only. Actual arithmetic overlap
+    # must be measured from the runtime trace separately.
+    schedule = (root / 'decoder_layer.schedule.mlir').read_text(encoding='utf8')
+    compute, vector = set(), set()
+    for line in schedule.splitlines():
+        if 'ftlpu.schedule.native_w8_tile ' in line:
+            fields = dict(re.findall(r'(\w+) = (\d+) :', line))
+            first = int(fields['cycle']) + int(fields['compute_offset'])
+            compute.update(range(first, first + int(fields['tokens'])))
+        elif 'ftlpu.schedule.native_vxm_frames ' in line:
+            fields = dict(re.findall(r'(\w+) = (\d+) :', line))
+            first = int(fields['cycle'])
+            vector.update(range(first, first + int(fields['frame_interval'])))
+    if not compute.intersection(vector):
+        raise AssertionError('no MXM compute overlaps a resident VXM frame')
+
+    # Corrupt one part of the window contract at a time.
+    start = plan.index('opens_window = true')
+    ports = re.search(r'row_chain_planes = array<i64: [^>]+>, ', plan[start:])[0]
+    for old, new in [('opens_window = true', 'opens_window = false'),
+                     ('resident_activation_overlap = true', 'resident_activation_overlap = false'),
+                     (ports, '')]:
+        changed = plan.replace(old, new, 1)
+        if changed == plan:
+            raise AssertionError(old)
+        (root / 'bad.mlir').write_text(changed, encoding='utf8')
+        bad = subprocess.run([*replay, 'bad.mlir', '--output', 'rejected.json'], cwd=root,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf8',
+                             errors='replace')
+        if bad.returncode != 1 or not any(d in bad.stdout for d in (
+                'invalid saved overlap constraints', 'inconsistent split-row projection window')):
+            raise AssertionError((old, bad.stdout[-800:]))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--compile', required=True, type=Path)
+    parser.add_argument('--target-config', required=True, type=Path)
+    with tempfile.TemporaryDirectory() as tmp:
+        check(parser.parse_args(), Path(tmp).resolve())

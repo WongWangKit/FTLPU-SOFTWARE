@@ -1266,7 +1266,7 @@ public:
   // FIFO, select whole feature rows, then pack them into destination lanes.
   using OpenActivationWords=std::map<V,Tensor>;
   Tensor alignActivationColumns(const Tensor &value,const std::string &name,
-                                OpenActivationWords &previous) {
+                                OpenActivationWords &previous,bool completeFifoWord=false) {
     const I word=target.memory().bytes_per_word, rows=value.shape[0], cols=value.shape[1];
     if (value.external() || value.dtype!="bf16" || rows<1 || cols<1 || cols>word ||
         word<=32 || target.streams().streams_per_direction<18)
@@ -1341,7 +1341,11 @@ public:
           current.emplace(std::move(key),opened);
         features.push_back(sliceRows(opened,span.prefix,span.length));
       }
-      bands.push_back(planarGatherTranspose(band+".aligned",concat(features),cols,true));
+      // The FIFO captures a full word, repeating the last live feature
+      // for padding. A lane-wise consumer may use both row halves, then
+      // discard those extra lanes before exposing the result.
+      bands.push_back(planarGatherTranspose(band+".aligned",concat(features),
+                                           completeFifoWord?word:cols,true));
     }
     previous=std::move(current);
     return bands.size()==1?bands.front():join(concat(bands),name,true);
@@ -2119,7 +2123,14 @@ Tensor pairedRowView(const Tensor &value) {
             auto part=sliceColumns(band,c,std::min(word,source.shape[1]-c));
             const I firstNode=nodes.size();
             const I producer=part.external()?-1:part.refs.front().node;
-            auto x=alignActivationColumns(part,tile+".x",previous);
+            const bool pairedSiLU=policies.get("ftlpu.vxm_output_each") &&
+                policies.get("ftlpu.vxm_rne_boundaries") && target.memory().hemispheres==2 &&
+                target.streams().streams_per_direction>=32 && word>32 && op.getKind()=="silu" &&
+                outputs[0].dtype=="bf16" && part.dtype=="bf16" &&
+                part.shape[0]>=4 && part.shape[0]%2==0;
+            const bool completeWord=pairedSiLU && part.shape[0]==word && part.shape[1]<word &&
+                !target.throughput().native_vxm_activations;
+            auto x=alignActivationColumns(part,tile+".x",previous,completeWord);
             // x*sigmoid(2*u), u=sqrt(2/pi)*(x+0.044715*x^3).
             // Use exp(-abs(u)) squared to keep the LUT argument nonpositive.
             if (target.throughput().native_vxm_activations && op.getKind()=="silu" && x.dtype=="bf16" &&
@@ -2131,10 +2142,7 @@ Tensor pairedRowView(const Tensor &value) {
             }
             // A unary elementwise tile owns the same two row ranges throughout.
             // Let the two readers consume independent halves of the input.
-            const bool dual=policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries") &&
-                target.memory().hemispheres==2 && target.streams().streams_per_direction>=32 && word>32 && op.getKind()=="silu" &&
-                outputs[0].dtype=="bf16" && x.dtype=="bf16" && x.shape.size()==2 &&
-                x.shape[1]==word && x.shape[0]>=4 && x.shape[0]%2==0;
+            const bool dual=pairedSiLU && x.shape.size()==2 && x.shape[1]==word;
             const I dualStart=nodes.size();
             if(dual)x=pairedRowView(x);
             Tensor half;
@@ -2157,9 +2165,23 @@ Tensor pairedRowView(const Tensor &value) {
                 {{"negate"},{"add",2.f},{"multiply",0.f,ChainRhs::Original}});
             // For 0 <= t <= 1 this selects x on the positive branch and
             // x*t on the negative branch, with the same product rounding.
-            auto numerator=pointwiseChain(tile+".numerator",x,t,"multiply",false,0.f,"f32",false,
-                {{"max",0.f,ChainRhs::Original},{"add",0.f}});
-            auto result=planarBinaryResult(tile+".result",numerator,inverse,"multiply",outputs[0].dtype);
+            // For a BF16 gate, multiplying by the positive inverse
+            // preserves the sign of zero and cannot turn a nonzero
+            // numerator into negative zero. A single +0 after the FP32
+            // multiply thus canonicalizes zero exactly as before. Do
+            // not drop it: a negative saturated input can yield -0.
+            Tensor result;
+            if(dual && target.streams().streams_per_direction==32) {
+              auto numerator=pointwiseChain(tile+".numerator",x,t,"multiply",false,0.f,"f32",false,
+                  {{"max",0.f,ChainRhs::Original}});
+              auto product=pointwiseChain(tile+".result.fp32",numerator,inverse,"multiply",
+                  false,0.f,"f32",false,{{"add",0.f}});
+              result=planarImmediate(tile+".result",product,"multiply",1.f,"bf16");
+            } else {
+              auto numerator=pointwiseChain(tile+".numerator",x,t,"multiply",false,0.f,"f32",false,
+                  {{"max",0.f,ChainRhs::Original},{"add",0.f}});
+              result=planarBinaryResult(tile+".result",numerator,inverse,"multiply",outputs[0].dtype);
+            }
             if(dual) {
               // A VXM output is resident opposite its reader. Only a join
               // with conflicting input parities needs a peer copy.
@@ -2179,6 +2201,7 @@ Tensor pairedRowView(const Tensor &value) {
               }
               nodes.back().replicateColumns=true;
               result=concat({sliceColumns(result,0,word),sliceColumns(result,word,word)});
+              if(completeWord)result=sliceColumns(result,0,part.shape[1]);
             }
             cols.push_back(result);
             // A resident activation may advance around independent FIFO/VXM
@@ -4842,6 +4865,7 @@ public:
       planProjectionConvOverlap(p,finals);
       planProjectionVectorOverlap(p,finals);
       orderResidentProducts(p,finals);
+      orderSplitRowPrefix(p,finals);
       if (p.kernelHandoffPlan) saveTileOrder(p,*p.kernelHandoffPlan,finals);
       indexTileReaders();
       planPlanarHandoffs();
@@ -9622,7 +9646,11 @@ public:
             continue;
           }
           const Key key{ni,-500-i};
-          last[key]=ni+(keep && (i+1)%width==0);
+          const bool carried=keep && (i+1)%width==0;
+          last[key]=ni+carried;
+          // This auxiliary output bypasses the normal operand reference
+          // table. Its next frame reads the same queue as well as the rows.
+          if(carried)consumersByValue[key]={ni+1};
           Tensor tile;
           tile.shape={node.outputs[0].shape[0]/(1+I(planes.size()/width)),node.outputs[0].shape[1]/2};
           tile.dtype=planes[i]==4?"f32":"bf16";
@@ -9633,6 +9661,10 @@ public:
           node.workspaces.push_back(home);
         }
         node.function->setAttr("ftlpu.row_chain_scratch",s.b.getArrayAttr(scratch));
+        // Only the unary prefix has the verified two-byte input pairs
+        // available on both hemispheres. This is a private Tensor binding.
+        if(splitPrefixSlot(node) && node.inputs.size()==1)
+          node.function->setAttr("ftlpu.reuse_row_chain_ports",s.b.getUnitAttr());
       }
       if (node.function && (node.function->hasAttr("ftlpu.sigmoid_heads") ||
                             node.function->hasAttr("ftlpu.product_heads"))) {
@@ -13054,7 +13086,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   plannedConvOverlap=llvm::any_of(planner.nodes,[](const Node& node){
     return node.projectionConvGroup>=0 && !node.projectionVectorMember;
   });
-  plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember;});
+  plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember || splitPrefixSlot(node);});
   linker.tryIndependentOutputRows=useIndependentOutputRows;
   try {
     mlir::OwningOpRef<mlir::ModuleOp> tensor;

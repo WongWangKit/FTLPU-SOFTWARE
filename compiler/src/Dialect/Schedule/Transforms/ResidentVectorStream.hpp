@@ -30,7 +30,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         return op.emitError("unsupported resident VXM broadcast");
     // Only the previous stage, the unchanged head LHS and a stage-local
     // immediate are used. In particular, never read Original across frames.
-    const bool inlineOriginal=[&] {
+    const bool inlineBasic=[&] {
         if(chain.size()<2 || chain.size()>4 || reduce || narrow || square ||
            (!op.getUseImmediate() && op.getLhs()==op.getRhs()) ||
            op->getParentOfType<mlir::func::FuncOp>()->hasAttr("window_reads"))
@@ -48,9 +48,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             }
             previous=stage.getResult();
         }
-        return usesOriginal;
+        // The second slot of a binary FP32 product can also
+        // canonicalize a signed zero using its own immediate.
+        return usesOriginal || (chain.size()==2 && binary && fullL && fullR &&
+            kind=="multiply" && tail.getKind()=="add" && tail.getUseImmediate() &&
+            tail.getImmediate().isPosZero());
     }();
-    if (!inlineOriginal && (chain.size()>2 || (chain.size()==2 && !squareSum &&
+    if (!inlineBasic && (chain.size()>2 || (chain.size()==2 && !squareSum &&
         (tail.getLhs()!=op.getResult() || (tail.getKind()!="exp" && tail.getKind()!="reciprocal") ||
          !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32()))))
         return op.emitError("unsupported resident VXM chain");
@@ -70,7 +74,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const bool rsqrt=tail.getKind()=="rsqrt";
     const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt;
     const bool exponential=tail.getKind()=="exp";
-    cfg.global.chain=(reciprocal || squareSum || (inlineOriginal && chain.size()>2))?1:0;
+    cfg.global.chain=(reciprocal || squareSum || (inlineBasic && chain.size()>2))?1:0;
     const unsigned length=2u<<cfg.global.chain;
     std::fill_n(cfg.active.begin(),length,true);
     unsigned head=0;
@@ -101,7 +105,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         if (reciprocal) cfg.words[3]=rsqrt?7:6;
     }
     int64_t extraMultiplies=0;
-    if(inlineOriginal) {
+    if(inlineBasic) {
         for(unsigned q=1;q<chain.size();++q) {
             auto step=chain[q];
             auto kind=step.getKind();
@@ -170,7 +174,14 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             for(int b=0;b<planes;++b) {
                 const int64_t hop=(dst.slice+b)/group-(src.slice+b)/group;
                 if(!hop)return int64_t(-1);
-                const int id=port+b+(hop<0?reverse:0);
+                // Unary staging finishes before its arithmetic input is
+                // consumed, and output assembly starts after the drain.
+                // A reverse four-byte copy can reuse two input SR pairs,
+                // leaving the intervening pair free for asynchronous RX.
+                const bool paired=hop<0 && !binary && reverse==32 && planes==4 &&
+                    function->hasAttr("ftlpu.reuse_row_chain_ports");
+                const int bytePort=paired ? (b/2)*4+b%2 : b;
+                const int id=port+bytePort+(hop<0?reverse:0);
                 mem(src,b,side,true,at,id,from,1);
                 mem(dst,b,side,false,at+std::abs(hop),id,to,1);
                 end=std::max(end,at+std::abs(hop)+count);

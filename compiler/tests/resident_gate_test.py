@@ -79,9 +79,9 @@ def audit_gate_frames(directory, report, *, check_chains, paired_rows=None, pair
             assert repeats[pc] * splits[-1] == paired_rows, (pc, repeats, splits)
         report['native_gate']['row_partitions'] = splits
         if check_row_chains:
-            # Exponential, reciprocal, Newton and mixed precision use two
-            # chains per side. Only independent short stages can use four.
-            assert splits == [8, 4, 8, 8, 4, 4, 4, 4, 8, 8, 8], splits
+            # Exp, reciprocal and Newton use two chains per side.
+            # The short binary stages split each side into four.
+            assert splits == [8, 4, 8, 8, 4, 4, 8, 8, 8, 8, 8], splits
     if check_chains:
         # One complete word of BF16 inputs, no repeat-limit split. The
         # stable sigmoid and Newton correction must retain the head LHS.

@@ -605,13 +605,45 @@ static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
       fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap;
 }
 
+// Split-row VXM tiles may share the closing page of a reduction, never
+// an intermediate ACC value. Check the saved order as well as new plans.
+static bool rowWindowMember(Planner &p,Node &n) {
+  const I anchor=n.activationWindow;
+  if(anchor<0)return true;
+  auto enabled=p.policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
+  auto schedule=p.policies.getAs<mlir::BoolAttr>("ftlpu.graph_schedule_overlap");
+  const I index=&n-p.nodes.data();
+  if(!enabled || !enabled.getValue() || (schedule && !schedule.getValue()) ||
+     anchor>=index || !p.mxmBufferOverlap || !n.function || n.parallel>=0 ||
+     n.projectionPageSum || n.recurrent || n.nativeChunkwiseState ||
+     n.deviceTaskDrain || n.function->hasAttr("ftlpu.imem_drain_after"))return false;
+  auto &page=p.nodes[anchor];
+  if(!page.opensActivationWindow || !residentPageRoute(page))return false;
+  auto tasks=page.function.getOps<fc::tensor::ProjectionTaskOp>();
+  if(!llvm::hasSingleElement(tasks))return false;
+  auto cfg=(*tasks.begin()).getConfig();
+  auto acc=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+  if(!acc || !cfg.contains("resident_product_overlap") ||
+     acc.getAs<mlir::IntegerAttr>("first_k").getInt()+
+     cfg.getAs<mlir::IntegerAttr>("k").getInt()!=acc.getAs<mlir::IntegerAttr>("total_k").getInt())
+    return false;
+  for(I j=anchor+1;j<index;++j)
+    if(p.nodes[j].activationWindow!=anchor)return false;
+  auto ready=[&](const Tensor &t) {
+    for(auto key:t.refs.producers())
+      if(key.first==anchor || key.first>=index)return false;
+    return true;
+  };
+  return llvm::all_of(n.inputs,ready) && (!n.materializedView || ready(*n.materializedView));
+}
+
 // Stripe both columns at the same row boundary. Plan reserves separate
 // symmetric input and result queues for the second pair of VXM chains.
 // Every lane still sees the same operands and stage order.
 static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
   const I word=p.target.memory().bytes_per_word;
   if(!n.function || n.pairedColumnReader<0 || n.outputs.size()!=1 ||
-     n.inputs.empty() || n.inputs.size()>2 || n.activationWindow>=0 ||
+     n.inputs.empty() || n.inputs.size()>2 || !rowWindowMember(p,n) ||
      !n.function->hasAttr("ftlpu.vector_independent_ports") ||
      n.function->hasAttr("window_reads") || n.function->hasAttr("native_scale_taps") ||
      p.target.memory().hemispheres!=2 || p.target.memory().slices_per_hemisphere<40 ||
@@ -629,7 +661,16 @@ static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
   planes.push_back(out.dtype=="f32"?4:2);
   // A two-stage chain fits in a single Q pair. Exponent, reciprocal,
   // and four-stage operations can only use two independent chains.
-  bool simple=allowFour && out.shape[0]%4==0 && !n.projectionPageSum;
+  // Each bank owns a distinct ICU queue. A binary FP32 pair needs
+  // twelve byte planes per head, including its full precision result.
+  // Count the available queues here. The allocator must still prove
+  // distinct queues, live rows, SR groups and both read homes.
+  const bool wideBinary=planes.size()==3 && planes[0]==4 && planes[1]==4 &&
+      planes[2]==4 && out.shape[0]==word/2 && n.activationWindow<0 &&
+      p.target.memory().banks_per_slice>=2 &&
+      4*(planes[0]+planes[1]+planes[2])<=p.target.memory().slices_per_hemisphere*
+          p.target.memory().banks_per_slice;
+  bool simple=allowFour && out.shape[0]%4==0 && (wideBinary || !n.projectionPageSum);
   unsigned stages=0;
   n.function.walk([&](fc::kernel::VectorAluOp op) {
     auto k=op.getKind();
@@ -637,11 +678,175 @@ static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
     ++stages;
   });
   if(simple && stages && stages<=2 &&
-     (planes.size()==2 || (planes[0]==2 && planes[1]==2))) {
+     (planes.size()==2 || wideBinary || (planes[0]==2 && 4*(planes[0]+planes[1]+planes[2])
+                            <=p.target.memory().slices_per_hemisphere))) {
+    // The narrow left stream and the two-beat right stream use
+    // disjoint ports. Count all planes, including the FP32 result.
+    // The allocator still independently proves each bank and SR route.
     const auto extra=planes;
     for (I h=2;h<4;++h)planes.insert(planes.end(),extra.begin(),extra.end());
   }
   return planes;
+}
+
+// Prepare a completed band while the following independent weight
+// pages are still outstanding. Only move its FIFO prefix. The entire
+// final ACC chain and all VXM launches keep their original order.
+// Physical region placement still owns SR leases, refill and SRAM hazards.
+static void orderSplitRowPrefix(Planner &p,std::vector<Tensor> &outputs) {
+  auto enabled=p.policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
+  auto schedule=p.policies.getAs<mlir::BoolAttr>("ftlpu.graph_schedule_overlap");
+  const auto &hw=p.target.throughput();
+  if(!enabled || !enabled.getValue() || (schedule && !schedule.getValue()) ||
+     !p.mxmBufferOverlap || hw.native_vxm_activations || hw.vxm_alus!=16 ||
+     hw.mxms_per_hemisphere!=2 || !p.nativeW8SiblingPorts() ||
+     !p.target.supports_mxm_weight_activation_overlap() ||
+     !fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap)return;
+  auto &nodes=p.nodes;
+  for(const auto &n:nodes)
+    if(n.parallel>=0 || n.projectionSolvePeer>=0 || n.projectionConvGroup>=0 ||
+       n.activationWindow>=0 || n.opensActivationWindow || n.activationBias>=0 ||
+       n.recurrent || n.nativeChunkwiseState || n.deviceTaskDrain || n.projectionVectorMember)return;
+  const I count=nodes.size();
+  I end=0;
+  V starts;
+  for(;end<count;++end) {
+    auto &n=nodes[end];
+    if(!n.function)break;
+    auto tasks=n.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if(!llvm::hasSingleElement(tasks) || n.inputs.size()!=2 ||
+       !n.inputs[0].external() || !n.inputs[1].external() || n.inputs[1].dtype!="i8" ||
+       n.function->hasAttr("ftlpu.imem_drain_after"))return;
+    auto cfg=(*tasks.begin()).getConfig();
+    auto acc=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+    if(!acc || cfg.getAs<mlir::IntegerAttr>("m").getInt()!=hw.mxm_rows)return;
+    if(!acc.getAs<mlir::IntegerAttr>("first_k").getInt())starts.push_back(end);
+  }
+  if(starts.size()<2 || starts.front()!=0)return;
+  starts.push_back(end);
+  // Keep both queues in order. For each complete band, select the oldest
+  // ready activation group. Its FIFO inputs must already be durable and
+  // its entire local chain through BF16 writeback must be independent.
+  auto closed=[&](I begin,I first,I &next,I &stop) {
+    auto ready=[&](I i) {
+      auto &n=nodes[i];
+      auto valid=[&](const Tensor &t) {
+        for(auto key:t.refs.producers())
+          if(key.first>=i || (key.first>=first && key.first<end))return false;
+        return true;
+      };
+      return !n.drainedFifoTile && llvm::all_of(n.inputs,valid) &&
+          (!n.materializedView || valid(*n.materializedView));
+    };
+    next=begin;
+    while(next<count && nodes[next].gatheredFifo && !nodes[next].function) {
+      if(!ready(next))return false;
+      ++next;
+    }
+    if(next==begin || next+1>=count)return false;
+    for(I i=next;i<count;++i) {
+      auto &n=nodes[i];
+      if(!n.function || !n.residentComputeRegion || n.projectionPageSum ||
+         n.function->hasAttr("ftlpu.imem_drain_after") || n.inputs.empty() ||
+         n.materializedView || n.pairedColumnReader<0 || n.outputs.size()!=1 ||
+         !ready(i))return false;
+      if(i-next<2) {
+        if(n.inputs.size()!=1 || residentRowChainPlanes(p,n).empty())return false;
+        const auto refs=n.inputs.front().refs.producers();
+        if(refs.size()!=1 || refs.begin()->first!=i-1)return false;
+      }
+      if(n.outputs.front().dtype=="bf16") {
+        stop=i+1;
+        return i>next+1 && n.replicateColumns;
+      }
+    }
+    return false;
+  };
+  V order,anchors;
+  I cursor=end;
+  auto append=[&](I a,I b) {for(I i=a;i<b;++i)order.push_back(i);};
+  for(I b=0;b+1<I(starts.size());++b) {
+    I first=starts[b],limit=starts[b+1],next=-1,stop=-1;
+    if(first && first+1<limit && closed(cursor,first,next,stop)) {
+      append(cursor,next);
+      append(first,limit);
+      anchors.push_back(I(order.size())-1);
+      append(next,stop);
+      cursor=stop;
+    } else append(first,limit);
+  }
+  if(anchors.empty())return;
+  append(cursor,count);
+  applyGraphOrder(p,outputs,order);
+  for(auto &n:nodes)if(n.function)
+    for(auto op:n.function.getOps<fc::tensor::ProjectionTaskOp>()) {
+      mlir::NamedAttrList cfg(op.getConfig());
+      cfg.set("resident_product_overlap",mlir::BoolAttr::get(&p.context,true));
+      cfg.set("resident_activation_overlap",mlir::BoolAttr::get(&p.context,true));
+      op->setAttr("config",cfg.getDictionary(&p.context));
+    }
+  for(I a:anchors) {
+    nodes[a].opensActivationWindow=true;
+    for(I i=a+1;i<=a+2;++i)nodes[i].activationWindow=a;
+  }
+}
+
+// Replay must be able to reconstruct both independent launches and the
+// common MXM port assignment without rerunning the ordering heuristic.
+static bool splitPrefixSlot(const Node &n) {
+  return n.activationWindow>=0 && n.pairedColumnReader>=0 &&
+      !n.projectionPageSum && !n.pairedPageSum && n.activationBias<0;
+}
+
+static void verifySplitRowWindows(Planner &p,bool replay) {
+  if(!llvm::any_of(p.nodes,splitPrefixSlot))return;
+  auto fail=[](const Node &n) {
+    throw std::runtime_error("inconsistent split-row projection window at "+n.name+
+                             "; return to planning");
+  };
+  const I count=p.nodes.size();
+  for(I i=0;i<count;++i) {
+    auto &n=p.nodes[i];
+    if(n.function)for(auto op:n.function.getOps<fc::tensor::ProjectionTaskOp>()) {
+      for(auto flag:{"resident_product_overlap","resident_activation_overlap"}) {
+        auto value=op.getConfig().getAs<mlir::BoolAttr>(flag);
+        if(!value || !value.getValue())fail(n);
+      }
+    }
+    if(!splitPrefixSlot(n))continue;
+    const I a=n.activationWindow;
+    if(a<1 || a>=count-2 || (i!=a+1 && i!=a+2) || !rowWindowMember(p,n) ||
+       !splitPrefixSlot(p.nodes[a+1]) || !splitPrefixSlot(p.nodes[a+2]) ||
+       p.nodes[a+1].activationWindow!=a || p.nodes[a+2].activationWindow!=a ||
+       (a+3<count && p.nodes[a+3].activationWindow==a) ||
+       n.materializedView || n.inputs.empty() || p.nodes[a].deviceTaskDrain ||
+       (replay && !n.function->hasAttr("ftlpu.row_chain_planes")) ||
+       residentRowChainPlanes(p,n).empty())fail(n);
+    I producer=i-1;
+    if(i==a+1) {
+      auto &anchor=p.nodes[a];
+      auto cfg=(*anchor.function.getOps<fc::tensor::ProjectionTaskOp>().begin()).getConfig();
+      auto reduction=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+      auto chain=reduction.get("chain");
+      if(!chain || reduction.getAs<mlir::IntegerAttr>("first_k").getInt()==0)fail(n);
+      while(producer>=0) {
+        auto &page=p.nodes[producer];
+        if(!page.function)break;
+        auto ops=page.function.getOps<fc::tensor::ProjectionTaskOp>();
+        if(!llvm::hasSingleElement(ops))break;
+        auto acc=(*ops.begin()).getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
+        if(!acc || acc.get("chain")!=chain)break;
+        if(page.deviceTaskDrain || page.function->hasAttr("ftlpu.imem_drain_after"))fail(page);
+        --producer;
+      }
+      if(producer<0 || !p.nodes[producer].gatheredFifo ||
+         p.nodes[producer].drainedFifoTile || p.nodes[producer].deviceTaskDrain)fail(n);
+    }
+    for(const auto &x:n.inputs) {
+      auto refs=x.refs.producers();
+      if(refs.size()!=1 || refs.begin()->first!=producer)fail(n);
+    }
+  }
 }
 
 // Plan private split-row handoffs before choosing MEM addresses. The
@@ -680,6 +885,7 @@ static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &resul
 
 static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
   verifyAccReductions(p);
+  verifySplitRowWindows(p,false);
   mlir::Builder b(&p.context);
   constexpr I nativeImageCapacity=ftlpu::kVxmProgramMaxRuns;
   I commandCount=0;
@@ -1027,4 +1233,5 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     }
   }
   verifyAccReductions(p);
+  verifySplitRowWindows(p,true);
 }

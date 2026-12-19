@@ -37,7 +37,7 @@ void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy
   if (users==tileReaders.end()) return;
   for (Key port:users->second)
     if (stripedProjectionPorts.count(port) ||
-        (planner.nodes[source.first].residentActivationTileCommands &&
+        ((planner.nodes[source.first].residentActivationTileCommands || splitRowProjectionSource(source)) &&
          projectionWordReaders.count(source) && projectionWordReaders.at(source).count(port.first)))
       excludeProjectionReadQueues(planner.nodes[port.first],busy);
 }
@@ -83,7 +83,8 @@ void planNativePageSumReads(Node &node) {
 
 // One captured K word per pixel is already exactly the input consumed by
 // the native MXM schedule. The blocks need not share a bank or base row.
-bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,const Tensor &value) {
+bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tensor &value) {
+  auto &node=planner.nodes.at(ni);
   const I tile=s.target.throughput().mxm_rows, m=value.shape[0], k=value.shape[1];
   if (m!=tile || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
       value.refs.size()!=size_t(m*k) || node.inputs[1].dtype!="i8" ||
@@ -98,10 +99,11 @@ bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,cons
     const auto first=value.refs[col];
     const auto &src=planner.nodes[first.node];
     const Key key{first.node,first.output};
-    const bool mirrored=src.residentActivationTileCommands && projectionWordReaders.count(key) &&
+    const bool split=splitRowProjectionSource(key);
+    const bool mirrored=(src.residentActivationTileCommands || split) && projectionWordReaders.count(key) &&
         llvm::any_of(projectionWordReaders.at(key),[&](I i){return &planner.nodes[i]==&node;});
     if ((!(src.gatheredFifo && src.mirroredJoin) && !sharedPlanarResults.count(key) && !mirrored) ||
-        first.index!=0 || src.outputs[first.output].shape!=V{m,tile})
+        first.index!=0 || (split ? !mirrored : src.outputs[first.output].shape!=V{m,tile}))
       return false;
     auto home=cache.at({first.node,first.output});
     if(text(home,"kind")!="fp16_pair_planar" || text(home,"hemisphere")!="both" ||
@@ -117,14 +119,16 @@ bool planCapturedProjectionWords(Node &node,fc::tensor::ProjectionTaskOp op,cons
         if (llvm::is_contained(slices(scale),slice) ||
             llvm::is_contained(slices(node.in[1]),slice)) return false;
     }
-    if (overlap(home,node.in[1]) || llvm::any_of(node.workspaces,[&](auto p){return overlap(p,home);}) ||
-        llvm::any_of(node.out,[&](auto p){return overlap(p,home);})) return false;
+    if (overlap(home,node.in[1]) || llvm::any_of(node.workspaces,[&](auto p){return overlap(p,home);}))
+      return false;
+    // A non-final reduction page keeps its partial in the MXM. Its
+    // provisional output layout has no physical MEM write. Use the same
+    // test as output allocation, retaining every real drain constraint.
+    for (I oi=0;oi<I(node.out.size());++oi)
+      if (!retainsMxmAccumulator({ni,oi}) && overlap(node.out[oi],home)) return false;
     for (I slice:slices(home)) if (!s.target.transport_latency(fc::target::StreamEndpoint::Mem,
         fc::target::StreamEndpoint::MxmActivation,fc::target::StreamDirection::East,slice)) return false;
-    for (I row=0;row<m;++row) for (I lane=0;lane<tile;++lane) {
-      const auto r=value.refs[row*k+col+lane];
-      if (r.node!=first.node || r.output!=first.output || r.index!=row*tile+lane) return false;
-    }
+    if(!matchesProjectionWord(value,col,split))return false;
     for (I side=0;side<2;++side) words.push_back(s.change(home,J{{"hemisphere",side?"west":"east"},
         {"logical_side",side},{"logical_block",col/tile},{"logical_row_stride",1}}));
   }
@@ -144,7 +148,7 @@ bool planProjectionNativeAddresses(I ni,I operand) {
   const auto &value=node.inputs[operand];
   if (op && (node.causalWindowProjection || op.getConfig().get("rhs_block_scales")) &&
       op.getKind()=="linear" && value.shape.size()==2 &&
-      value.dtype=="bf16" && planCapturedProjectionWords(node,op,value)) return true;
+      value.dtype=="bf16" && planCapturedProjectionWords(ni,op,value)) return true;
   if(!op || op.getKind()!="linear" || value.dtype!="bf16" || value.shape.size()!=2 ||
       value.shape[0]!=32 || value.shape[1]<=0 || value.shape[1]%64 || I(value.refs.size())!=value.size())return false;
   // A concatenation of planar producer outputs is already addressable block
