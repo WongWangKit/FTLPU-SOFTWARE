@@ -207,7 +207,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 1,1,0,1,1,0,-1,h.bank);
         };
         auto copy=[&](Storage src,Storage dst,int planes,int side,int64_t at,
-                      int64_t from,int64_t to,int port) {
+                      int64_t from,int64_t to,int port,bool secondQuarter=false) {
             auto end=at;
             for(int b=0;b<planes;++b) {
                 const int64_t hop=(dst.slice+b)/group-(src.slice+b)/group;
@@ -218,7 +218,9 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 // leaving the intervening pair free for asynchronous RX.
                 const bool paired=hop<0 && !binary && reverse==32 && planes==4 &&
                     function->hasAttr("ftlpu.reuse_row_chain_ports");
-                const int bytePort=paired ? (b/2)*4+b%2 : b;
+                // Simultaneous split reads use separate input pairs even
+                // when both transfers travel toward the VXM.
+                const int bytePort=paired ? (b/2)*4+b%2+(secondQuarter?4:0) : b;
                 const int id=port+bytePort+(hop<0?reverse:0);
                 mem(src,b,side,true,at,id,from,1);
                 mem(dst,b,side,false,at+std::abs(hop),id,to,1);
@@ -294,7 +296,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 // ranges and wait for the longer of the two hops.
                 for(int k : {1,3}) {
                     const auto end=copy(k==1?h:scratch(2,0),scratch(k,0),4,side,
-                        0,(k==1?offset[side][0]:0)+count,0,k==1?16:20);
+                        0,(k==1?offset[side][0]:0)+count,0,k==1?16:20,k==3);
                     if(end<0)return op.emitError("subdivided input shares an SR group");
                     start=std::max(start,end);
                 }

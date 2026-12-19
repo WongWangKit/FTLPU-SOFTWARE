@@ -96,14 +96,15 @@ def check(args, root):
     regions = graph['physical_schedule']['regions']
     anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
     budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
-    if len(anchors) != 2 or len(budgets) != 4:
+    if len(anchors) != 2 or len(budgets) != 6:
         raise AssertionError((anchors, budgets))
-    if any(r['free'] < r['required'] for r in budgets):
+    if any(r['free'] < r['required'] or
+           len(set(r['earlier']) | set(r['member'])) != r['required'] for r in budgets):
         raise AssertionError(budgets)
     # Check the compiled frame interval only. Actual arithmetic overlap
     # must be measured from the runtime trace separately.
     schedule = (root / 'decoder_layer.schedule.mlir').read_text(encoding='utf8')
-    compute, vector = set(), set()
+    compute, frames = set(), []
     for line in schedule.splitlines():
         if 'ftlpu.schedule.native_w8_tile ' in line:
             fields = dict(re.findall(r'(\w+) = (\d+) :', line))
@@ -112,21 +113,31 @@ def check(args, root):
         elif 'ftlpu.schedule.native_vxm_frames ' in line:
             fields = dict(re.findall(r'(\w+) = (\d+) :', line))
             first = int(fields['cycle'])
-            vector.update(range(first, first + int(fields['frame_interval'])))
-    if not compute.intersection(vector):
-        raise AssertionError('no MXM compute overlaps a resident VXM frame')
+            frames.append(range(first, first + int(fields['frame_interval'])))
+    for anchor in anchors:
+        index = anchor['node']
+        members = [b['node'] for b in budgets if index < b['node'] <= index + 3]
+        if sorted(members) != list(range(index + 1, index + 4)):
+            raise AssertionError((anchor, members))
+        tail = graph['nodes'][index + 3]
+        if not tail['name'].endswith('.tail'):
+            raise AssertionError(tail['name'])
+        matches = [f for f in frames if tail['nominal_start'] <= f.start < tail['nominal_end']]
+        page = range(anchor['start'], anchor['end'])
+        if len(matches) != 1 or not compute.intersection(page, matches[0]):
+            raise AssertionError(('tail frame outside MXM computation', anchor))
 
     # The tail has two readers. Both must agree on which side holds each column.
     retained = 'previous_row_chain_input = 0 : i64, '
     ungrouped = 'groups = array<i64: -1,'
     parallel = 'groups = array<i64: 0,'
 
-    def change_tile(name, old, new):
+    def change_tile(name, old, new, text=plan):
         pattern = r'\{[^{}]*tile = "ffn\.silu\.r0\.c0\.' + re.escape(name) + r'"[^{}]*\}'
-        matches = re.findall(pattern, plan)
+        matches = re.findall(pattern, text)
         if len(matches) != 1 or matches[0].count(old) != 1:
             raise AssertionError((name, old))
-        return plan.replace(matches[0], matches[0].replace(old, new))
+        return text.replace(matches[0], matches[0].replace(old, new))
 
     # Restore all groups before checking either reader. A parallel
     # second reader also invalidates the first reader's saved handoff.
@@ -173,13 +184,56 @@ def check(args, root):
         if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'invalid.json').exists():
             raise AssertionError(invalid.stdout[-800:])
 
+    # The third frame is optional. Replay a two-member window, but
+    # reject a drain within the window and a fourth claimed member.
+    tail_group = re.search(
+        r'groups = array<i64: -1, -1, -1, -1, -1, -1, (\d+)>[^{}]*'
+        r'tile = "ffn\.silu\.r0\.c0\.tail"', plan)
+    if not tail_group:
+        raise AssertionError('missing third window member')
+    slot = f', {tail_group[1]}>'
+    outside = ', -1>, opens_window'
+    inside = slot + ', opens_window'
+    short = change_tile('tail', inside, outside)
+    (root / 'short.mlir').write_text(short, encoding='utf8')
+    subprocess.run([*replay, 'short.mlir', '--output', 'short.json'], cwd=root, check=True)
+    restored = json.loads((root / 'graph_plan.json').read_bytes())
+    counts = restored['physical_schedule']['regions']
+    if sum(r.get('role') == 'reverse_sr_budget' for r in counts) != 5:
+        raise AssertionError('two-member window was not restored')
+
+    # A narrower workspace is legal outside the window. It cannot
+    # stand in for four independent chains within the third member.
+    quarters = 'row_chain_planes = array<i64: 4, 4, 4, 4, 4, 4>'
+    halves = 'row_chain_planes = array<i64: 4, 4>'
+    wrong_tail = change_tile('tail', quarters, halves)
+    no_tail = change_tile('tail', retained, '', wrong_tail)
+    no_denom = change_tile('denom', retained, '', wrong_tail)
+    plain = change_tile('denom', retained, '', no_tail)
+    for variant in (wrong_tail, no_tail, no_denom, plain):
+        (root / 'narrow.mlir').write_text(variant, encoding='utf8')
+        rejected = subprocess.run([*replay, 'narrow.mlir', '--output', 'narrow.json'],
+                                  cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  encoding='utf8', errors='replace')
+        if (rejected.returncode != 1 or (root / 'narrow.json').exists() or
+                not any(d in rejected.stdout for d in ('invalid saved overlap constraints',
+                                                       'inconsistent split-row projection window'))):
+            raise AssertionError(rejected.stdout[-800:])
+
     # Corrupt one part of the window contract at a time.
     start = plan.index('opens_window = true')
     ports = re.search(r'row_chain_planes = array<i64: [^>]+>, ', plan[start:])[0]
     for old, new in [('opens_window = true', 'opens_window = false'),
                      ('resident_activation_overlap = true', 'resident_activation_overlap = false'),
-                     (ports, '')]:
-        changed = plan.replace(old, new, 1)
+                     (ports, ''),
+                     ('drain = false', 'drain = true'),
+                     (outside, inside)]:
+        if old == outside:
+            changed = change_tile('denom', old, new)
+        elif old == 'drain = false':
+            changed = change_tile('tail', old, new)
+        else:
+            changed = plan.replace(old, new, 1)
         if changed == plan:
             raise AssertionError(old)
         (root / 'bad.mlir').write_text(changed, encoding='utf8')

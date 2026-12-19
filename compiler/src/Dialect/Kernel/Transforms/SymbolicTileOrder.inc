@@ -689,6 +689,32 @@ static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
   return planes;
 }
 
+// A third unary frame may use the two previous halves in four
+// independent row chains. Its only source must be the preceding frame,
+// never the projection whose weight and result routes are reserved.
+static bool splitUnaryTail(Planner &p,I anchor) {
+  if(anchor<1 || anchor+3>=I(p.nodes.size()))return false;
+  auto &source=p.nodes[anchor+2], &tail=p.nodes[anchor+3];
+  if(source.inputs.size()!=1 || source.outputs.size()!=1 ||
+     source.activationWindow!=anchor || source.replicateColumns ||
+     tail.inputs.size()!=1 || tail.outputs.size()!=1 || !tail.function ||
+     tail.materializedView || !tail.residentComputeRegion || tail.projectionPageSum ||
+     tail.pairedPageSum || tail.activationBias>=0 || tail.projectionVectorMember ||
+     tail.opensActivationWindow || tail.parallel>=0 || tail.deviceTaskDrain ||
+     tail.function->hasAttr("ftlpu.imem_drain_after") ||
+     source.pairedColumnReader<0 || tail.pairedColumnReader!=(source.pairedColumnReader^1))
+    return false;
+  const auto &x=tail.inputs.front();
+  if(x.external() || x.refs.empty() || x.dtype!="f32" ||
+     x.shape!=source.outputs.front().shape || x.shape!=tail.outputs.front().shape)
+    return false;
+  const auto ref=x.refs.front();
+  return ref.node==anchor+2 && !ref.output && !ref.index &&
+         x.refs.isWholeProducer(ref,x.size()) &&
+         residentRowChainPlanes(p,source)==V{4,4} &&
+         residentRowChainPlanes(p,tail)==V(6,4);
+}
+
 // Prepare a completed band while the following independent weight
 // pages are still outstanding. Only move its FIFO prefix. The entire
 // final ACC chain and all VXM launches keep their original order.
@@ -818,6 +844,7 @@ static void orderSplitRowPrefix(Planner &p,std::vector<Tensor> &outputs) {
   for(I a:anchors) {
     nodes[a].opensActivationWindow=true;
     for(I i=a+1;i<=a+2;++i)nodes[i].activationWindow=a;
+    if(splitUnaryTail(p,a))nodes[a+3].activationWindow=a;
   }
 }
 
@@ -845,13 +872,23 @@ static void verifySplitRowWindows(Planner &p,bool replay) {
     }
     if(!splitPrefixSlot(n))continue;
     const I a=n.activationWindow;
-    if(a<1 || a>=count-2 || (i!=a+1 && i!=a+2) || !rowWindowMember(p,n) ||
+    if(a<1 || a>=count-2 || i<=a || i>a+3 || !rowWindowMember(p,n) ||
        !splitPrefixSlot(p.nodes[a+1]) || !splitPrefixSlot(p.nodes[a+2]) ||
        p.nodes[a+1].activationWindow!=a || p.nodes[a+2].activationWindow!=a ||
-       (a+3<count && p.nodes[a+3].activationWindow==a) ||
-       n.materializedView || n.inputs.empty() || p.nodes[a].deviceTaskDrain ||
+       (a+3<count && p.nodes[a+3].activationWindow==a &&
+        (!splitPrefixSlot(p.nodes[a+3]) || !splitUnaryTail(p,a))) ||
+       (a+4<count && p.nodes[a+4].activationWindow==a) ||
+       n.materializedView || n.inputs.size()!=1 || p.nodes[a].deviceTaskDrain ||
        (replay && !n.function->hasAttr("ftlpu.row_chain_planes")) ||
        residentRowChainPlanes(p,n).empty())fail(n);
+    // A two-head tail may be legal on its own. The optional third
+    // window member needs the four-head layout proved by splitUnaryTail.
+    // The saved Plan must describe that layout, not just admit it.
+    if(replay && i==a+3) {
+      auto saved=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      const auto expected=residentRowChainPlanes(p,n);
+      if(!saved || saved.asArrayRef()!=llvm::ArrayRef<I>(expected))fail(n);
+    }
     I producer=i-1;
     if(i==a+1) {
       auto &anchor=p.nodes[a];
@@ -949,13 +986,22 @@ static bool streamQuarterPairs(const Node &src,const Node &dst,
          producer[1]==4 && producer[3]==4 && producer[5]==4 &&
          consumer[0]==4 && consumer[1]==4;
 }
+// The following reader is outside the window. The physical calendar
+// still closes the page and publishes the full producer before that read.
+static bool closesSplitWindow(Planner &p,I index) {
+  if(index<0 || index+1>=I(p.nodes.size()))return false;
+  auto &n=p.nodes[index];
+  return splitPrefixSlot(n) && n.activationWindow==index-3 &&
+         p.nodes[index+1].activationWindow<0 && splitUnaryTail(p,index-3);
+}
 // Preserve the adjacent reader's scratch even if a later whole operand
 // needs the assembled tensor. No peer copy is removed on this path. The
 // second consumer reads the ordinary output after its local assembly.
 static bool sharedRowChainReader(Planner &p,I next,I last) {
   const auto &src=p.nodes[next-1], &first=p.nodes[next];
   if(src.inputs.size()!=1 || first.inputs.size()!=1 || src.projectionPageSum ||
-     src.activationWindow>=0 || first.activationWindow>=0 ||
+     (src.activationWindow>=0 && !closesSplitWindow(p,next-1)) ||
+     first.activationWindow>=0 ||
      src.outputs.size()!=1 || first.outputs.size()!=1 ||
      first.outputs[0].dtype!="f32" || first.outputs[0].shape!=src.outputs[0].shape)
     return false;
@@ -1437,6 +1483,10 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
       auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
       if(!a || !z || src.deviceTaskDrain)throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      // Sharing a result with a later reader requires all four
+      // row chains on both ends, including on replay of an older Plan.
+      if(shared.count(i) && (a.size()!=6 || z.size()!=6))
+        throw std::runtime_error("invalid saved overlap constraints at "+n.name);
       if(a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1)) {
         if(subdivideRowChains(src,n,a.asArrayRef(),z.asArrayRef()))
           n.function->setAttr("ftlpu.subdivide_row_chains",b.getUnitAttr());

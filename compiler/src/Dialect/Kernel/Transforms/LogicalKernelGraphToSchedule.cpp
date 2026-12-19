@@ -5577,6 +5577,40 @@ public:
         return true;
       });
     }
+    // An adjacent inward tap and the preceding peer drain can share
+    // an epoch only on disjoint slices. Prefer such a result placement
+    // while keeping all original candidates for allocation and replay.
+    if(!suppliedOutputBindings && weightPingPong && key.first>=0 && key.second==0 &&
+       key.first+1<I(planner.nodes.size()) && t.dtype=="bf16" && planes==2 &&
+       hemisphere=="both" && t.shape.size()==2 && 2*t.shape[0]==s.target.memory().bytes_per_word &&
+       t.shape[1]==2*s.target.memory().bytes_per_word) {
+      const auto &writer=planner.nodes[key.first];
+      const auto &next=planner.nodes[key.first+1];
+      auto enabled=planner.policies.getAs<mlir::BoolAttr>("ftlpu.passive_sr_multicast");
+      if((!enabled || enabled.getValue()) && writer.replicateColumns &&
+         writer.pairedColumnReader>=0 && writer.parallel<0 && !writer.deviceTaskDrain &&
+         writer.outputs.size()==1 && !writer.projectionPageSum &&
+         next.pairedColumnReader>=0 && next.inputs.size()==2 && next.in.size()==2 &&
+         next.function && next.function->hasAttr("ftlpu.row_chain_planes") &&
+         next.inputs[1].dtype=="bf16" && next.inputs[1].shape==t.shape &&
+         !next.inputs[1].external() && next.in[1] &&
+         text(next.in[1],"kind")=="fp16_pair_planar" && text(next.in[1],"hemisphere")=="both") {
+        const auto sources=next.inputs[1].refs.producers();
+        if(sources.size()==1) {
+          const auto h=cache.find(*sources.begin());
+          if(h!=cache.end() && text(h->second,"kind")=="fp16_hemisphere_pair_planar") {
+            const auto from=slices(h->second), to=slices(next.in[1]);
+            if(from.size()==2 && to.size()==2 && from[0]/s.group>to[0]/s.group &&
+               from[1]/s.group>to[1]/s.group)
+              std::stable_partition(homes.begin(),homes.end(),[&](Key slot) {
+                for(I id:{slot.second,slot.second+1})
+                  if(llvm::is_contained(from,id) || llvm::is_contained(to,id))return false;
+                return true;
+              });
+          }
+        }
+      }
+    }
     // A paired row-chain RHS can tap both sides from one inward read.
     // Try both banks before settling for a relay. Keep the original order
     // within each class and leave all queue and lifetime checks in place.
@@ -7959,7 +7993,8 @@ public:
       for(I i:{1,4,7})if(planes.asArrayRef()[i]!=4)return -1;
       for(I i=writer;i<end;++i)
         if(planner.nodes[i].deviceTaskDrain || planner.nodes[i].parallel>=0 ||
-           planner.nodes[i].activationWindow>=0 || !planner.nodes[i].function ||
+           (planner.nodes[i].activationWindow>=0 &&
+            (i!=writer || !closesSplitWindow(planner,i))) || !planner.nodes[i].function ||
            planner.nodes[i].function->hasAttr("ftlpu.imem_drain_after"))return -1;
       return end;
     };
@@ -11802,6 +11837,7 @@ public:
           pagedSlices.insert(llvm::cast<mlir::IntegerAttr>(slice).getInt());
     }
     I normSafeStart=-1, normNextCursor=-1;
+    I serialFrameNode=-1, serialFrameReady=-1, serialFrameCursor=-1;
     dynamicPageSlices=pagedSlices;
     I parallelStart = 0, parallelEnd = 0, residentStripeStart=0;
     std::pair<I,I> residentWeightStop{-1,-1};
@@ -11845,7 +11881,10 @@ public:
         return slices(a)==slices(b) && field(a,"bank")==field(b,"bank");
       }();
       if(!continueFifo) {
-        if(finishGraphRegion())normSafeStart=normNextCursor=-1;
+        if(finishGraphRegion()) {
+          normSafeStart=normNextCursor=-1;
+          serialFrameNode=-1;
+        }
         // In a mixed graph the resident raw-BF16 contraction uses native
         // frames. Segregate its image from compact projection and norm
         // commands. No dynamic FP8 weight queue may cross these drains.
@@ -11855,6 +11894,7 @@ public:
           graphScheduleFloor=s.cursor;
           fencePhysicalRegions(s.cursor);
           normSafeStart=normNextCursor=-1;
+          serialFrameNode=-1;
           s.emit("timeline",J{{"name","device_task.drain."+planner.nodes[ni-1].name},
                                {"start",s.cursor-1},{"end",s.cursor}});
         }
@@ -12229,8 +12269,56 @@ public:
         if(op.hasAttr("start") && op.hasAttr("end"))nativeOrigin=std::min(nativeOrigin,integer(&op,"start"));
       }
       if(nativeOrigin==std::numeric_limits<I>::max())nativeOrigin=0;
+      // A standalone command may enter the VXM controller during the
+      // preceding write guard. Keep every MEM event beyond the old
+      // boundary, and retain the complete frame and ICU refill interval.
+      const auto frames=node.function.getOps<fc::schedule::NativeVxmFramesOp>();
+      const bool serialFrame=tightSerial && !tightNorm && weightPingPong &&
+          relocated.empty() && !residentAttention &&
+          node.pairedColumnReader>=0 && graphRegion && graphRegion->node==ni &&
+          node.activationWindow<0 && activeActivationPage<0 &&
+          !node.projectionConvReady && !node.projectionVectorMember &&
+          !node.deviceTaskDrain && !node.opensActivationWindow &&
+          !node.function->hasAttr("ftlpu.imem_drain_after") &&
+          !node.function->hasAttr("ftlpu.reduction_tile_drain") &&
+          llvm::hasSingleElement(frames) &&
+          llvm::all_of(node.function.front(),[](mlir::Operation &op) {
+            if(llvm::isa<fc::schedule::BindingOp,mlir::func::ReturnOp>(op))
+              return !op.hasAttr("cycle") && !op.hasAttr("start");
+            return llvm::isa<fc::schedule::NativeVxmFramesOp,fc::schedule::MemTransferOp>(op) &&
+                op.hasAttr("cycle") && !op.hasAttr("delay3") &&
+                !op.hasAttr("runtime_prefetch") && !op.hasAttr("start");
+          });
+      auto onlyBindings=[](mlir::Operation *last) {
+        if(!last)return false;
+        for(auto *op=last->getNextNode();op;op=op->getNextNode())
+          if(!llvm::isa<fc::schedule::BindingOp>(op) ||
+             op->hasAttr("cycle") || op->hasAttr("start"))return false;
+        return true;
+      };
+      I commandLead=0, localFrameEnd=-1;
+      if(serialFrame) {
+        auto *frame=(*frames.begin()).getOperation();
+        const I launch=integer(frame,"cycle"), period=integer(frame,"frame_interval");
+        if(integer(frame,"frames")==1 && period>0) {
+          localFrameEnd=launch+period;
+          if(ni>0 && serialFrameNode==ni-1 && serialFrameCursor==s.cursor &&
+             serialFrameReady<s.cursor && launch==nativeOrigin &&
+             onlyBindings(graphRegion->before)) {
+            I firstMem=localFrameEnd;
+            for(auto op:node.function.getOps<fc::schedule::MemTransferOp>())
+              firstMem=std::min(firstMem,integer(op,"cycle"));
+            const auto &topology=s.target.streams();
+            const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
+            const I extra=std::max<I>(0,flight+1-fc::target::NativeProjectionTiming::graphIssueGuard);
+            if(firstMem>launch+extra && firstMem<localFrameEnd)
+              commandLead=std::min(firstMem-launch-extra,s.cursor-serialFrameReady);
+          }
+        }
+      }
+      serialFrameNode=-1;
       I start = node.parallel >= 0 ? parallelStart : tightNorm?normSafeStart:
-          tightSerial?s.cursor-nativeOrigin:s.cursor+fc::target::GraphWeightPaging::graph_launch_cycles, end = start;
+          tightSerial?s.cursor-nativeOrigin-commandLead:s.cursor+fc::target::GraphWeightPaging::graph_launch_cycles, end = start;
       if(continueK) {
         if(!pageRows || residentKStart<0 || !weightIngressWindows.count(node.residentWaveHead))
           throw std::runtime_error("resident K reduction has no common ingress or WS edge");
@@ -12662,6 +12750,14 @@ public:
       }
       normSafeStart=nativeRmsNorm && s.cursor==end+96?end:-1;
       normNextCursor=s.cursor;
+      if(localFrameEnd>=0 && s.cursor==end &&
+         s.cursor==nativeLast-1+fc::target::NativeProjectionTiming::graphIssueGuard &&
+         onlyBindings(graphRegion->nativeEnd)) {
+        serialFrameNode=ni;
+        serialFrameCursor=s.cursor;
+        serialFrameReady=std::max<I>(start+localFrameEnd+physicalIcuRefill(),
+                                      nativeLast-1+s.target.throughput().tile_rows);
+      }
       for (auto it = live.begin(); it != live.end();)
         if (last[it->first] == ni)
           it = live.erase(it);

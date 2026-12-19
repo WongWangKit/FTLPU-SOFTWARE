@@ -6,6 +6,64 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
                         Key key, mlir::DictionaryAttr prototype) {
   const I index=key.first,output=key.second;
+  // During the last projection page, the unary chain reads the same
+  // ports as its auxiliary tiles. Keep both main intermediates and those
+  // tiles off the actual input, parameter and weight routes if possible.
+  if(index>=0 && index<I(planner.nodes.size())) {
+    auto &n=planner.nodes[index];
+    const I a=n.activationWindow;
+    if(a>=0 && a+3<I(planner.nodes.size()) && index>=a+2 && index<=a+3 &&
+       planner.nodes[a+3].activationWindow==a && splitPrefixSlot(n) &&
+       n.function && n.inputs.size()==1) {
+      const auto planes=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      const bool scratch=planes && output<=-500 && output>-500-I(planes.size());
+      if(scratch || output==0) {
+        const auto &page=planner.nodes[a];
+        std::set<I> reads(weightSlotSlices.begin(),weightSlotSlices.end()),drain;
+        std::vector<mlir::DictionaryAttr> inputs;
+        excludeProjectionReadQueues(page,inputs);
+        if(!page.in.empty() && page.in.front()) {
+          auto x=page.in.front();
+          if(auto parts=x.getAs<mlir::ArrayAttr>("projection_source_segments")) {
+            for(auto part:parts)inputs.push_back(llvm::cast<mlir::DictionaryAttr>(part));
+          } else inputs.push_back(x);
+        }
+        for(auto home:inputs)if(home)for(I id:slices(home))reads.insert(id);
+        for(auto home:page.out)if(home)for(I id:slices(home))drain.insert(id);
+
+        // A shared auxiliary output can feed a second reader after
+        // intervening frames. Prefer queues distinct from its bound LHS.
+        mlir::DictionaryAttr lhs;
+        if(scratch && n.function->hasAttr("ftlpu.share_row_chain_output")) {
+          const auto it=consumersByValue.find(key);
+          if(it!=consumersByValue.end() && it->second.size()==2) {
+            const auto &user=planner.nodes.at(it->second.back());
+            if(user.inputs.size()==2 && !user.inputs[0].external() && !user.inputs[0].refs.empty()) {
+              auto r=user.inputs[0].refs.front();
+              if(auto h=cache.find({r.node,r.output});h!=cache.end())lhs=h->second;
+            }
+          }
+        }
+        // Temporaries may retire before the first drain. The physical
+        // calendar still checks intervals and serializes any collision.
+        for(bool skipDrain:{true,false}) {
+          auto trial=request;
+          std::erase_if(trial.candidates,[&](const auto &candidate) {
+            return llvm::any_of(candidate.slices,[&](I id){
+              return reads.count(id) || (skipDrain && drain.count(id));
+            });
+          });
+          if(lhs)std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
+              [&](const auto &candidate) {
+                if(!llvm::is_contained(candidate.banks,field(lhs,"bank")))return true;
+                return llvm::none_of(candidate.slices,[&](I id){return llvm::is_contained(slices(lhs),id);});
+              });
+          if(!trial.candidates.empty())
+            if(auto chosen=resources.allocate(trial))return chosen;
+        }
+      }
+    }
+  }
   if(index>=0 && index<I(planner.nodes.size()) &&
      (output>=0 || (output<=-100 && output>=-103 &&
                     planner.nodes[index].activationWindow>=0))) {

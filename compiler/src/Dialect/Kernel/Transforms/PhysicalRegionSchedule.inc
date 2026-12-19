@@ -57,6 +57,12 @@ struct PhysicalRegion {
   }
 };
 
+static constexpr I physicalIcuRefill() {
+  return ftlpu::hw::kIcuFetchLatencyCycles+
+      ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles+
+      ftlpu::hw::kIcuMacroAdmissionLookahead;
+}
+
 std::map<std::string,I> physicalRelease;
 // Coalesced reservations allow a later independent, closed kernel to fit
 // entirely in a previously unused interval without interleaving its macros.
@@ -127,9 +133,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
   // Give a reused ICU time to refill its bounded instruction reservoir.
   // The normal raw encoder and frontend remain responsible for validating
   // admission and the internal fetch cadence of every region.
-  const I refill=ftlpu::hw::kIcuFetchLatencyCycles+
-      ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles+
-      ftlpu::hw::kIcuMacroAdmissionLookahead;
+  const I refill=physicalIcuRefill();
   // A K-tiled raw BF16 domain has independent load/compute queues.
   // The encoder and the ICU still check admission at every boundary.
   // A whole tile is long enough to fetch the successor while issuing.
@@ -396,7 +400,20 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
           if(offset>=0 && offset<width)
             release=std::max<I>(release,integer(other,"cycle")+m.getRepeatCount());
         }
-        streamRange(integer(op,"result_stream"),width,compute,release,Direction::Reverse);
+        // On the native W8 path the accumulator cannot drive the
+        // return fabric until the first backend result. Reserve from
+        // that edge through the entire train and the existing drain.
+        // The corresponding MEM writes carry their own reservations.
+        using Timing=fc::target::NativeProjectionTiming;
+        I first=compute;
+        if(anchoredWeightPage && !fmt && width==2 && backend &&
+           backend.getValue()=="acc_out" && Timing::fits(s.target) &&
+           integer(op,"load_offset")==Timing::loadOffset &&
+           tokens==units.mxm_rows) {
+          first+=Timing::resultOffset();
+          release=std::max<I>(release,first+tokens);
+        }
+        streamRange(integer(op,"result_stream"),width,first,release,Direction::Reverse);
       }
     } else if(auto vxm=llvm::dyn_cast<fc::schedule::VxmOp>(op)) {
       // Configuration time precedes lane execution. Hold both chains and
