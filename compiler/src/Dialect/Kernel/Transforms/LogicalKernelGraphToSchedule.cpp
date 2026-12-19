@@ -634,6 +634,7 @@ struct Node {
   I pairedColumnReader = -1;
   bool replicateColumns = false;
   bool preferSplitPeerRhs = false;
+  bool preferSplitSeedAssembly = false;
   bool streamedTransposeJoin = false;
 };
 class Planner {
@@ -5627,6 +5628,28 @@ public:
         return cost(a.second)<cost(b.second);
       });
     }
+    // Prefer the queue already holding the high half. This only permutes
+    // existing choices. All simultaneous ports and lifetimes still apply,
+    // and bindSplitPeerRhs checks the final row address before forwarding.
+    if(planes==4 && packed && !prototype && !txExport && hemisphere=="both" &&
+       rows>0 && rows*4==s.target.memory().bytes_per_word && key.first>=1 &&
+       (key.second==-500 || key.second==-501)) {
+      const I inverse=key.first+(key.second==-500);
+      if(inverse>=2 && inverse<I(planner.nodes.size()) &&
+         planner.nodes[inverse].preferSplitSeedAssembly) {
+        auto prev=cache.find(Key{inverse-2,-501});
+        auto staged=cache.find(Key{inverse-1,-500});
+        if(prev!=cache.end() && field(prev->second,"instruction_count")==rows &&
+           (inverse!=key.first || (staged!=cache.end() && staged->second==prev->second))) {
+          auto ids=slices(prev->second);
+          if(ids.size()==4 && ids==range(4,ids.front())) {
+            const Key wanted{field(prev->second,"bank"),ids.front()};
+            std::stable_partition(homes.begin(),homes.end(),
+                [&](const Key &choice){return choice==wanted;});
+          }
+        }
+      }
+    }
     // Operator adapters declare residency, concurrent accesses and admissible
     // routes. The same planner used by Tensor lowering chooses every home.
     fc::analysis::MemoryResourcePlanner resources(fc::analysis::memoryResourceLimits(s.target));
@@ -5743,7 +5766,20 @@ public:
           fc::analysis::memoryHemisphereMask(hemisphere),lower});
     }
     fc::analysis::MemoryResourceSearchStats stats;
+    // Keep the ordinary scratch address. Probe the *same* bank, side, queues
+    // and lifetime before extending it. Failure leaves the original allocation.
+    std::optional<fc::analysis::MemoryResourcePlanner> seedProbe;
+    if(key.second==-501 && key.first>=0 && key.first+2<I(planner.nodes.size()) &&
+       planner.nodes[key.first+2].preferSplitSeedAssembly && packed && !prototype &&
+       hemisphere=="both" && planes==4 && born==key.first && dead==born &&
+       rows>0 && rows*8==s.target.memory().bytes_per_word)
+      seedProbe.emplace(resources);
     auto result=selectOutputBinding(resources,request,key,prototype,stats);
+    if(result && seedProbe && result->banks.size()==1 && result->slices.size()==4) {
+      auto extended=*result;
+      extended.rows=2*rows;
+      if(seedProbe->reserve(extended))rows=extended.rows;
+    }
     // PV issues each value byte stream on its bound MEM slice. Only the two
     // bytes of a BF16 lane must remain paired; all streams use one bank/row.
     if (!result && !valueSliceMap.empty() && planes%2==0)
@@ -10971,6 +11007,43 @@ public:
     }
     // Keep the logical Plan and both allocator entries intact. Capture
     // the proven continuation in the independently checked Tensor body.
+    // The two high quarters may survive in the same 1/2-word queue.
+    // Retain the normal seed staging unless all three reservations meet.
+    auto useSeedAssembly=[&]() {
+      if(!n.preferSplitSeedAssembly || rows%4 || d.inputs.size()!=1 ||
+         d.function->hasAttr("ftlpu.keep_row_chain_output") ||
+         d.function->hasAttr("ftlpu.share_row_chain_output") ||
+         d.function->hasAttr("ftlpu.subdivide_row_chains") ||
+         d.function->hasAttr("ftlpu.stream_quarter_pairs") ||
+         d.in.size()!=1 || !slots(d,0) || d.in[0].get("native_read_home"))return false;
+      auto q=d.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+      if(!q || q.size()!=6 || q[1]!=a[0])return false;
+      const auto staged=llvm::cast<mlir::DictionaryAttr>(q[1]);
+      for(Key key:{Key{i-2,-501},Key{i-1,-500},Key{i,-501}}) {
+        auto it=cache.find(key);
+        if(it==cache.end() || it->second!=staged || !last.count(key) || last.at(key)!=key.first)
+          return false;
+      }
+      std::vector<mlir::DictionaryAttr> queues{rhs,d.in[0]};
+      for(unsigned j=0;j<q.size();++j) {
+        auto entry=llvm::cast<mlir::DictionaryAttr>(q[j]);
+        if(!full(entry,j==1?rows/2:rows/4))return false;
+        queues.push_back(entry);
+      }
+      for(unsigned j=0;j<queues.size();++j)
+        for(unsigned k=0;k<j;++k)if(overlap(queues[j],queues[k]))return false;
+      const I group=s.target.streams().mem_slices_per_register_group;
+      if(group<=0)return false;
+      for(I b=0;b<4;++b) {
+        if(slices(queues[5])[b]/group==slices(rhs)[b]/group ||
+           slices(queues[7])[b]/group==slices(staged)[b]/group)return false;
+      }
+      return true;
+    };
+    if(useSeedAssembly()) {
+      d.function->setAttr("ftlpu.split_seed_write",a[0]);
+      seed.function->setAttr("ftlpu.split_seed_read",a[0]);
+    }
     n.function->setAttr("ftlpu.split_peer_rhs",a[0]);
     return true;
   }
@@ -11461,6 +11534,10 @@ public:
       first=end;
     }
     planMemory();
+    for(auto &n:planner.nodes)if(n.function) {
+      n.function->removeAttr("ftlpu.split_seed_write");
+      n.function->removeAttr("ftlpu.split_seed_read");
+    }
     std::set<I> deferredPeerColumns;
     for(I i=0;i<I(planner.nodes.size());++i) {
       auto &n=planner.nodes[i];

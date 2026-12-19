@@ -249,6 +249,18 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                     !previousInput || previousInput.getInt()!=0 || reverse!=32 ||
                     rhs.access || lhs.access || peer!=aux[1] || group<=0))
             return op.emitError("invalid split peer RHS ports");
+        const auto seedWrite=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_seed_write");
+        const auto seedRead=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_seed_read");
+        if(seedWrite || seedRead) {
+            auto home=seedWrite?seedWrite:seedRead;
+            auto size=home.getAs<mlir::IntegerAttr>("instruction_count");
+            if(!size || size.getInt()!=rows/2 || !fullL || binary || narrow || peer ||
+               length!=2 || reverse!=32 || rows%4 || subdivide || continuations ||
+               (seedWrite && (heads!=4 || head!=1 || keepOutput || seedWrite!=aux[1])) ||
+               (seedRead && (heads!=2 || !shortReciprocal || previousInput ||
+                             !keepOutput || seedRead!=aux[0])))
+                return op.emitError("invalid split seed reservation");
+        }
         int64_t offset[2][2]{};
         Storage home[2][2]{{lhs,rhs},{lhs,rhs}};
         for(int side=0;side<2;++side)for(int i=0;i<(binary?2:1);++i) {
@@ -276,6 +288,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 }
                 continue;
             }
+            if(seedRead)continue; // the high half is already present in scratch(1,0)
             if(previousInput && i==previousInput.getInt())continue;
             if(peer && i==1)continue;
             for(int k=1;k<heads;++k) {
@@ -308,6 +321,25 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             start=exchange(staged,rhs,true,0);
             start=exchange(rhs,staged,false,start);
         }
+        // A local staging transfer ends at its destination MEM. Let the
+        // controller accept the command while staging drains, but keep
+        // every input read after all writes and the ICU refill interval.
+        // Leave inter-hemisphere exchanges and LUT skew on the old path.
+        if(start && heads==4 && !narrow && !sharedLut && !peer &&
+           reverse==32 && !function->hasAttr("ftlpu.reuse_row_chain_ports")) {
+            constexpr int64_t refill=hw::kIcuFetchLatencyCycles+
+                hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
+                hw::kIcuMacroAdmissionLookahead;
+            int64_t longest=0;
+            for(int64_t slice=0;slice<perSide;++slice) {
+                auto delay=target.transport_latency(target::StreamEndpoint::Mem,
+                    target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
+                if(!delay) { longest=input; break; }
+                longest=std::max<int64_t>(longest,*delay);
+            }
+            const auto lead=std::max<int64_t>(0,input-longest-refill);
+            start-=std::min(start,lead);
+        }
         resident.count=count;
         const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
         emitResidentDomain(r,loc,command,1,duration,start);
@@ -335,10 +367,27 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
             else if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
                             h?0:offset[side][1]);
-            issue(h?scratch(h,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+firstQ+qstride*h+length-2,narrow?2:4,
+            // Only swap the two physical destinations. Arithmetic, ALU ports,
+            // input order and the half-word row on each side are unchanged.
+            const int writeHead=seedWrite && (h==1 || h==2)?3-h:h;
+            issue(h?scratch(writeHead,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+firstQ+qstride*h+length-2,narrow?2:4,
                   h?0:(side^owner.getInt())*rows);
         }
-        if(!keepOutput)for(int h=1;h<heads;++h) {
+        if(seedWrite) {
+            // The split seed binding proves that both source queues and
+            // both destination queues are independent. Reuse the two
+            // disjoint SR groups of the subdivided reader after the drain.
+            // Keep h0 and h2 in place and join the two transfer tails.
+            const int64_t begin=drain;
+            for(int side=0;side<2;++side) {
+                const int64_t low=(side^owner.getInt())*rows+count;
+                const auto lo=copy(scratch(2,1),out,4,1-side,begin,0,low,20);
+                const auto hi=copy(scratch(3,1),scratch(1,1),4,1-side,begin,0,count,16);
+                if(lo<0 || hi<0)
+                    return op.emitError("split seed reads its destination SR group");
+                drain=std::max({drain,lo,hi});
+            }
+        } else if(!keepOutput)for(int h=1;h<heads;++h) {
             auto next=drain;
             for(int side=0;side<2;++side) {
                 auto end=copy(scratch(h,width-1),out,narrow?2:4,1-side,drain,

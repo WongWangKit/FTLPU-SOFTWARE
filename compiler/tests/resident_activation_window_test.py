@@ -76,8 +76,7 @@ def check(args, root):
     if not compute.intersection(vector):
         raise AssertionError('no MXM compute overlaps a resident VXM frame')
 
-    # The tail has two readers. Denom may borrow its scratch, but the
-    # numerator still needs the assembled value on the same side later.
+    # The tail has two readers. Both must agree on which side holds each column.
     retained = 'previous_row_chain_input = 0 : i64, '
     ungrouped = 'groups = array<i64: -1,'
     parallel = 'groups = array<i64: 0,'
@@ -106,14 +105,30 @@ def check(args, root):
             raise AssertionError((name, old, invalid.stdout[-800:]))
 
     # Replay must still accept the assembled form of each operand.
-    no_exchange = re.sub(r'prefer_split_peer_rhs = \d+ : i64, ', '', plan, count=1)
-    for variant in (no_exchange, change_tile('result.fp32', retained, ''),
+    seed = re.search(r'prefer_split_seed_assembly = (\d+) : i64, ', plan)
+    if not seed:
+        raise AssertionError('missing seed preference')
+    peer = f'prefer_split_peer_rhs = {seed[1]} : i64, '
+    no_seed = change_tile('inverse', seed[0], '')
+    no_exchange = change_tile('inverse', peer + seed[0], '')
+    for variant in (no_seed, no_exchange, change_tile('result.fp32', retained, ''),
                     change_tile('denom', retained, '')):
         if variant == plan:
             raise AssertionError('expected an optional row-chain transfer')
         (root / 'compatible.mlir').write_text(variant, encoding='utf8')
         subprocess.run([*replay, 'compatible.mlir', '--output', 'compatible.json'],
                        cwd=root, check=True)
+
+    # The quarter assembly reuses the denominator selected by the peer exchange.
+    for variant in (change_tile('inverse', peer, ''),
+                    change_tile('inverse', seed[0], seed[0].replace(seed[1], str(int(seed[1]) + 1), 1))):
+        (root / 'invalid.mlir').write_text(variant, encoding='utf8')
+        invalid = subprocess.run([*replay, 'invalid.mlir', '--output', 'invalid.json'],
+                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 encoding='utf8', errors='replace')
+        expected = 'invalid saved split seed assembly at ffn.silu.r0.c0.inverse'
+        if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'invalid.json').exists():
+            raise AssertionError(invalid.stdout[-800:])
 
     # Corrupt one part of the window contract at a time.
     start = plan.index('opens_window = true')

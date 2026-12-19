@@ -1063,6 +1063,18 @@ static std::set<I> splitPeerCandidates(Planner &p,const std::vector<Tensor> &out
   return result;
 }
 
+// Only a preference: there is no address authorization until Tensor binding.
+// Called only for a verified pair of direct readers from splitPeerCandidates.
+static bool splitSeedAssemblyCandidate(Planner &p,I i) {
+  auto &d=p.nodes[i-2];
+  const I word=p.target.memory().bytes_per_word;
+  if(word<=0 || word%8 || d.inputs.size()!=1 || d.inputs[0].dtype!="f32" ||
+     d.outputs[0].shape!=V{word/2,2*word} || d.inputs[0].shape!=d.outputs[0].shape ||
+     residentRowChainPlanes(p,d)!=V{4,4,4,4,4,4})return false;
+  auto ops=d.function.getOps<fc::kernel::VectorAluOp>();
+  return llvm::hasSingleElement(ops) && (*ops.begin()).getKind()=="add";
+}
+
 static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
   verifyAccReductions(p);
   verifySplitRowWindows(p,false);
@@ -1180,6 +1192,8 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
     mlir::NamedAttrList info;
     if(exchanges.count(ordered.size()))
       info.set("prefer_split_peer_rhs",b.getI64IntegerAttr(I(ordered.size())-2));
+    if(exchanges.count(ordered.size()) && splitSeedAssemblyCandidate(p,I(ordered.size())))
+      info.set("prefer_split_seed_assembly",b.getI64IntegerAttr(I(ordered.size())-2));
     if(auto it=rowInputs.find(ordered.size());it!=rowInputs.end())
       info.set("previous_row_chain_input",b.getI64IntegerAttr(it->second));
     if(auto planes=residentRowChainPlanes(p,n);!planes.empty())
@@ -1435,6 +1449,17 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
                             "ftlpu.keep_row_chain_output",b.getUnitAttr());
     }
     n.preferSplitPeerRhs=false;
+    n.preferSplitSeedAssembly=false;
+    if(cfg.contains("prefer_split_seed_assembly")) {
+      auto source=cfg.getAs<mlir::IntegerAttr>("prefer_split_seed_assembly");
+      if(!source || source.getInt()!=i-2 || !cfg.contains("prefer_split_peer_rhs") ||
+         !exchanges.count(i) || !splitSeedAssemblyCandidate(p,i))
+        throw std::runtime_error("invalid saved split seed assembly at "+n.name);
+      auto shapes=p.nodes[i-2].function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!shapes || shapes.size()!=6 || !llvm::all_of(shapes.asArrayRef(),[](I x){return x==4;}))
+        throw std::runtime_error("invalid saved split seed quarters at "+n.name);
+      n.preferSplitSeedAssembly=true;
+    }
     if(!cfg.contains("prefer_split_peer_rhs"))continue;
     auto from=cfg.getAs<mlir::IntegerAttr>("prefer_split_peer_rhs");
     auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
