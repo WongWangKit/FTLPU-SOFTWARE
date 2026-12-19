@@ -35,7 +35,7 @@ void reservePairedSumPeers(Key producer,llvm::ArrayRef<I> consumers,
   const I pair=2*s.target.memory().bytes_per_word;
   for (I user:consumers) {
     const auto &consumer=planner.nodes[user];
-    if (!consumer.pairedPageSum) continue;
+    if (!consumer.pairedPageSum && !pageSumReads.count({user,0,0})) continue;
     for (I col=0;col<consumer.inputs[0].shape[1];col+=pair) {
       for (I arg=0;arg<2;++arg) {
         if (pageSumReads.at({user,arg,col/pair}).source!=producer) continue;
@@ -65,6 +65,66 @@ mlir::DictionaryAttr pairedSumView(const PageSumRegion &region) {
   // Resolve its bank once; downstream reads and port checks use just that bank.
   return s.change(p,J{{"base_row",field(p,"base_row")+offset},{"instruction_count",region.rows},
                       {"bank",field(p,"bank")^(stripe?(offset/stripe)%2:0)},{"bank_tile_rows",0}});
+}
+
+// A resident binary row chain can consume a whole pair without staging:
+// E already owns the low word and W owns the high word. Later sums can
+// invert their reader, so prove both region maps and the local parity.
+bool localRowSum(I ni) {
+  auto &node=planner.nodes.at(ni);
+  const I word=s.target.memory().bytes_per_word;
+  if (planner.pageSumPlacement==PageSumPlacement::Independent ||
+      !node.projectionPageSum || node.pairedPageSum || node.pairedColumnReader!=0 ||
+      node.inputs.size()!=2 || node.outputs.size()!=1 || node.outputs[0].dtype!="f32" ||
+      node.outputs[0].shape!=V{word,2*word} || node.inactiveSumSide>=0 ||
+      residentRowChainPlanes(planner,node).empty()) return false;
+  std::set<Key> owners;
+  for (const auto &operand:node.inputs) {
+    if (operand.external() || operand.dtype!="f32" || operand.shape!=node.outputs[0].shape ||
+        operand.refs.empty()) return false;
+    const auto r=operand.refs.front();
+    const Key key{r.node,r.output};
+    if (key.first<0 || key.first>=ni || !owners.insert(key).second ||
+        retainsMxmAccumulator(key) || !fixedNativeDrain(key)) return false;
+    const auto &writer=planner.nodes.at(key.first);
+    if (writer.projectionPageFamily<0 || writer.outputs.at(key.second).dtype!="f32" ||
+        text(writer.out.at(key.second),"kind")!="fp32_hemisphere_pair_planar" ||
+        text(writer.out.at(key.second),"hemisphere")!="both" ||
+        !llvm::isa<fc::tensor::ProjectionTaskOp>(writer.outputSlots.at(key.second).op)) return false;
+    try { (void)pageSumRegion(operand,0); }
+    catch (const GraphPairedSumRetry &) { return false; }
+  }
+  return true;
+}
+
+mlir::DictionaryAttr localRowSumView(I ni,I arg) {
+  const auto &region=pageSumReads.at({ni,arg,0});
+  auto home=pairedSumView(region);
+  const auto ids=slices(home);
+  if (home.get("planar_read") || home.get("native_read_home") ||
+      std::adjacent_find(ids.begin(),ids.end(),[](I a,I b){return b!=a+1;})!=ids.end())
+    throw GraphSramAllocationFailure("return to planning: local sum needs four consecutive FP32 planes");
+  // Both local words begin at the same physical row on opposite sides.
+  // A resolved local view addresses one bank. Even an explicit zero
+  // stripe attribute denotes a striped ABI binding to CommandBinary.
+  mlir::NamedAttrList unstriped(home);
+  unstriped.erase("bank_tile_rows");
+  return withPlanarRead(unstriped.getDictionary(&s.context),ReadPlan{region.rows,2,0,region.rows,1,0,0});
+}
+
+void bindLocalRowSum(I ni) {
+  auto &node=planner.nodes.at(ni);
+  if (node.pairedPageSum || !pageSumReads.count({ni,0,0})) return;
+  if (!node.function->hasAttr("ftlpu.row_chain_planes") || node.in.size()!=2)
+    throw GraphSramAllocationFailure("return to planning: missing split row chain at "+node.name);
+  PairedSumInputs homes{localRowSumView(ni,0),localRowSumView(ni,1)};
+  if (overlap(homes[0],homes[1]))
+    throw GraphSramAllocationFailure("return to planning: local sum operands share a MEM ICU at "+node.name);
+  for (I i=0;i<2;++i) {
+    node.in[i]=homes[i];
+    for (auto &slot:node.inputSlots.at(i)) slot.set(homes[i]);
+    node.stagedInputs[i]=true;
+  }
 }
 
 void planPairedProjectionSum(I ni) {

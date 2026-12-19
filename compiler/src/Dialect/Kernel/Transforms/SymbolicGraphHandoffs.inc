@@ -854,6 +854,8 @@ bool rotaryResult(Key key) const {
 // These graph-native units read mapped producer words themselves. Their port
 // roles determine the addressing rule independently of any concrete MEM home.
 std::map<Key,std::vector<Key>> tileReaders;
+// A one-sided pair of columns must never be restaged from a missing peer.
+std::map<Key,Key> localColumnInputs;
 std::set<Key> publicTileSources;
 // A public row scale can partition the channel tiles among independent
 // depth-two chains. The second pass rotates the partition onto row stripes.
@@ -982,6 +984,46 @@ void indexTileReaders() {
     for (auto src:finals[i].refs.producers()) publicTileSources.insert(src);
   for(auto &[n,sides]:packedResultSides)indexPackedChains(n);
   indexPairedWindows();
+
+  // The two independent columns leave the vector unit on opposite
+  // sides. Keep them there when one full paired operand consumes the
+  // same two row ranges locally. A public value, a slice or another
+  // reader still requires both copies. Recheck this on Plan replay.
+  std::set<Key> materializedSources;
+  for (const auto &value : finals)
+    for (auto source : value.refs.producers()) materializedSources.insert(source);
+  for (const auto &n : planner.nodes)
+    if (n.materializedView)
+      for (auto source : n.materializedView->refs.producers())
+        materializedSources.insert(source);
+  for (const auto &[key,uses] : tileReaders) {
+    if (uses.size()!=1 || key.second || publicTileSources.count(key) || materializedSources.count(key)) continue;
+    auto &writer=planner.nodes.at(key.first);
+    if (!writer.replicateColumns || writer.pairedColumnReader<0 ||
+        writer.outputs.size()!=1 || writer.outputs.front().dtype!="bf16" ||
+        writer.projectionPageSum || writer.deviceTaskDrain || !writer.function) continue;
+    const auto [ni,port]=uses.front();
+    const auto &consumer=planner.nodes.at(ni);
+    if (ni<=key.first || port!=0 || consumer.inputs.size()!=2 ||
+        consumer.pairedColumnReader!=(writer.pairedColumnReader^1) ||
+        consumer.projectionPageSum || consumer.materializedView || !consumer.function ||
+        !consumer.function->hasAttr("ftlpu.vector_independent_ports")) continue;
+    const auto &operand=consumer.inputs.front();
+    const auto &shape=writer.outputs.front().shape;
+    if (operand.shape!=shape || shape.size()!=2 ||
+        shape[1]!=2*s.target.memory().bytes_per_word || operand.refs.empty()) continue;
+    const auto ref=operand.refs.front();
+    if (ref.node!=key.first || ref.output || ref.index ||
+        !operand.refs.isWholeProducer(ref,operand.size()) ||
+        tilePortContract(ni,port)!="read_whole_bf16_operand") continue;
+    bool drained=false;
+    for (I i=key.first;i<ni;++i)
+      if (planner.nodes[i].deviceTaskDrain) {drained=true;break;}
+    if (!drained) {
+      localColumnInputs.emplace(Key{ni,port},key);
+      writer.replicateColumns=false;
+    }
+  }
 }
 
 llvm::StringRef mirroredIdentityContract(const Node &node) const {
@@ -2063,9 +2105,19 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
       affineSources.insert(edge.source);
   const I pairWidth=2*s.target.memory().bytes_per_word;
   std::set<Key> pairedSources;
-  for (const auto &node:planner.nodes) if (node.pairedPageSum)
+  std::set<I> localRowSums;
+  std::set<Key> localRowSources;
+  for (I i=0;i<I(planner.nodes.size());++i) {
+    const auto &node=planner.nodes[i];
+    const bool local=localRowSum(i);
+    if (!node.pairedPageSum && !local) continue;
+    if (local) localRowSums.insert(i);
     for (const auto &operand:node.inputs)
-      for (Key key:operand.refs.producers()) pairedSources.insert(key);
+      for (Key key:operand.refs.producers()) {
+        pairedSources.insert(key);
+        if (local) localRowSources.insert(key);
+      }
+  }
   const auto empty=b.getDictionaryAttr({});
   for (I n=0;n<I(planner.nodes.size());++n) {
     const auto &node=planner.nodes[n];
@@ -2094,7 +2146,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
         auto ports=ingressPorts.getDictionary(&s.context);
         use(value,node.name,port,"external_load",prefetch ?
             "keep activation reads independent of the next block scale load" : "external input region",empty,ports);
-      } else if (node.pairedPageSum) {
+      } else if (node.pairedPageSum || localRowSums.count(n)) {
         for (I group=0;group<v.shape[1]/pairWidth;++group) {
           auto region=pageSumRegion(v,group);
           auto view=b.getDictionaryAttr({
@@ -2216,7 +2268,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
   // Choose replication after every reader, including caller-visible outputs,
   // is present. Writers advertise the ability to fill the peer on drain.
   for (const auto &[key,value]:buffers) {
-    if (allReadPageSumPairs(value) && canWriteStripedProjection(planner.nodes[key.first],key.second))
+    if (!localRowSources.count(key) && allReadPageSumPairs(value) && canWriteStripedProjection(planner.nodes[key.first],key.second))
       value.getDefiningOp()->setAttr("mxm_write_ports",b.getStringAttr("alternate_column_pair_banks"));
     const auto &writer=planner.nodes[key.first];
     if(auto port=windowPort(key.first))value.getDefiningOp()->setAttr("paired_window",port);
@@ -2468,6 +2520,7 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
       throw std::runtime_error("Plan layout or hemisphere disagrees with the ports of "+buffer.getProducer().str());
   }
   if (!produced.empty()) throw std::runtime_error("Plan is missing a Kernel tile result");
+  std::map<Key,bool> pairedOperand;
   for (auto edge:module.getOps<plan::PlanHandoffOp>()) {
     if (edge.getPorts().getAs<mlir::StringAttr>("scope")) continue;
     auto owner=edge.getBuffer().getDefiningOp<plan::PlanBufferOp>();
@@ -2580,6 +2633,11 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
       }
     }
     const bool group=variant && variant.getValue()=="fp32_page_sum_pair";
+    // Several pair views can serve one input, but a second handoff
+    // protocol on that same port could overwrite the saved mapping.
+    const auto [pairIt,freshPort]=pairedOperand.emplace(port,group);
+    if (!freshPort && pairIt->second!=group)
+      throw std::runtime_error("mixed native-pair and ordinary reads at "+edge.getConsumer().str());
     // A page-sum operand can read several word pairs from the same result.
     if (!internal[port].count(source) && !group)
       throw std::runtime_error("wrong or duplicate symbolic producer for "+edge.getConsumer().str());
@@ -2792,7 +2850,7 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
       };
       const auto inactive=edge.getPorts().getAs<mlir::StringAttr>("inactive_head");
       const I head=inactive ? (inactive.getValue()=="west" ? 1 : 0) : -1;
-      if (!node.pairedPageSum || edge.getConsumer()!=node.name || owner.getProducer()!=producer.name ||
+      if ((!node.pairedPageSum && !localRowSum(consumer)) || edge.getConsumer()!=node.name || owner.getProducer()!=producer.name ||
           coord("pair_count")!=operand.shape.at(1)/pairWidth ||
           head!=(group+1==coord("pair_count") ? node.inactiveSumSide : -1) ||
           !fc::plan::matchesPageSumRegion(operand.shape,producer.outputs.at(source.second).shape,pairWidth/2,
@@ -2833,7 +2891,14 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
   }
   for (I n=0;n<I(planner.nodes.size());++n) {
     const auto &consumer=planner.nodes[n];
-    if (!consumer.pairedPageSum) continue;
+    if (!consumer.pairedPageSum) {
+      if (!pageSumReads.count({n,0,0}) && !pageSumReads.count({n,1,0})) continue;
+      for (I arg=0;arg<2;++arg) {
+        auto it=pageSumReads.find({n,arg,0});
+        if (it==pageSumReads.end() || stripedPageSumSources.count(it->second.source))
+          throw std::runtime_error("split row sum needs two native unstriped operands at "+consumer.name);
+      }
+    }
     for (I arg=0;arg<2;++arg)
       for (I group=0;group<consumer.inputs[arg].shape.at(1)/pairWidth;++group)
         if (!pageSumReads.count({n,arg,group}))

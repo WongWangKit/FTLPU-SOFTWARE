@@ -324,6 +324,9 @@ public:
 class GraphOutputPlacementRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
+class GraphLocalRowSumRetry : public GraphSramAllocationFailure {
+  using GraphSramAllocationFailure::GraphSramAllocationFailure;
+};
 class GraphPairedSumRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
@@ -630,6 +633,7 @@ struct Node {
   // First column's reader. Each chain drains to its opposite side.
   I pairedColumnReader = -1;
   bool replicateColumns = false;
+  bool preferSplitPeerRhs = false;
   bool streamedTransposeJoin = false;
 };
 class Planner {
@@ -1266,7 +1270,7 @@ public:
   // FIFO, select whole feature rows, then pack them into destination lanes.
   using OpenActivationWords=std::map<V,Tensor>;
   Tensor alignActivationColumns(const Tensor &value,const std::string &name,
-                                OpenActivationWords &previous,bool completeFifoWord=false) {
+                                OpenActivationWords &previous,bool completeFifoWord=false,bool completeTokenWord=false) {
     const I word=target.memory().bytes_per_word, rows=value.shape[0], cols=value.shape[1];
     if (value.external() || value.dtype!="bf16" || rows<1 || cols<1 || cols>word ||
         word<=32 || target.streams().streams_per_direction<18)
@@ -1333,7 +1337,7 @@ public:
             aligned.refs.append(src.refs,key[3*i+2],valid);
           }
           opened=planarGatherTranspose(band+".open"+std::to_string(span.column),
-                                       std::move(aligned),live,false);
+                                       std::move(aligned),completeTokenWord?word:live,false);
         }
         // Adjacent channel tiles can share the trailing source word. Limit
         // its lifetime to one neighbor and key it by every contributing row.
@@ -2114,23 +2118,34 @@ Tensor pairedRowView(const Tensor &value) {
         const auto &source=input.at(llvm::cast<mlir::BlockArgument>(op.getLhs()).getArgNumber());
         const I word=target.memory().bytes_per_word, depth=target.memory().sram_depth_rows/2;
         std::vector<Tensor> rows;
-        for (I r=0;r<source.shape[0];r+=depth) {
+        // An unaligned feature slice is captured by FIFO a word of rows
+        // at a time. Consume each such band where it is produced. Assembling
+        // independent FIFO results into a wider mirrored source loses both
+        // their physical layout and the native row split on the full band.
+        const bool nativeGate=policies.get("ftlpu.vxm_output_each") &&
+            policies.get("ftlpu.vxm_rne_boundaries") && target.memory().hemispheres==2 &&
+            target.streams().streams_per_direction>=32 && word>32 && op.getKind()=="silu" &&
+            outputs[0].dtype=="bf16" && source.dtype=="bf16";
+        const I bandRows=nativeGate && !source.external() ? std::min(depth,word) : depth;
+        for (I r=0;r<source.shape[0];r+=bandRows) {
           std::vector<Tensor> cols;
-          auto band=sliceRows(source,r,std::min(depth,source.shape[0]-r));
+          auto band=sliceRows(source,r,std::min(bandRows,source.shape[0]-r));
           OpenActivationWords previous;
           for (I c=0;c<source.shape[1];c+=word) {
             const auto tile=name+".r"+std::to_string(r)+".c"+std::to_string(c);
             auto part=sliceColumns(band,c,std::min(word,source.shape[1]-c));
             const I firstNode=nodes.size();
             const I producer=part.external()?-1:part.refs.front().node;
-            const bool pairedSiLU=policies.get("ftlpu.vxm_output_each") &&
-                policies.get("ftlpu.vxm_rne_boundaries") && target.memory().hemispheres==2 &&
-                target.streams().streams_per_direction>=32 && word>32 && op.getKind()=="silu" &&
-                outputs[0].dtype=="bf16" && part.dtype=="bf16" &&
-                part.shape[0]>=4 && part.shape[0]%2==0;
-            const bool completeWord=pairedSiLU && part.shape[0]==word && part.shape[1]<word &&
-                !target.throughput().native_vxm_activations;
-            auto x=alignActivationColumns(part,tile+".x",previous,completeWord);
+            // A FIFO capture repeats its last valid row until the word is
+            // full. For a single missing row, exposing that last lane lets
+            // both resident readers take equal halves, without reading an
+            // extra input token. A non-FIFO join keeps its logical size.
+            const bool extendRows=nativeGate && !part.external() && part.shape[0]+1==word &&
+                word%2==0 && !target.throughput().native_vxm_activations;
+            const bool completeWord=nativeGate && (part.shape[0]==word || extendRows) &&
+                word%2==0 && part.shape[1]<word && !target.throughput().native_vxm_activations;
+            auto x=alignActivationColumns(part,tile+".x",previous,completeWord,extendRows);
+            const bool pairedSiLU=nativeGate && x.shape[0]>=4 && x.shape[0]%2==0;
             // x*sigmoid(2*u), u=sqrt(2/pi)*(x+0.044715*x^3).
             // Use exp(-abs(u)) squared to keep the LUT argument nonpositive.
             if (target.throughput().native_vxm_activations && op.getKind()=="silu" && x.dtype=="bf16" &&
@@ -2201,6 +2216,7 @@ Tensor pairedRowView(const Tensor &value) {
               }
               nodes.back().replicateColumns=true;
               result=concat({sliceColumns(result,0,word),sliceColumns(result,word,word)});
+              if(extendRows)result=sliceRows(result,0,part.shape[0]);
               if(completeWord)result=sliceColumns(result,0,part.shape[1]);
             }
             cols.push_back(result);
@@ -2287,8 +2303,15 @@ Tensor pairedRowView(const Tensor &value) {
           sum.shape=left.shape;
           return {sum};
         }
-        for (I r=0; r<left.shape[0]; r+=depth) {
-          const I count=std::min(depth,left.shape[0]-r);
+        // Keep a paired producer's token bands intact through the product.
+        // A short final band follows the ordinary single-column lowering.
+        const bool pairedBands=word>32 && left.shape[0]>word && op.getKind()=="multiply" &&
+            left.dtype=="bf16" && right.dtype=="bf16" && outputs[0].dtype=="bf16" &&
+            !left.external() && !left.refs.empty() && left.refs.front().node>=0 &&
+            nodes.at(left.refs.front().node).pairedColumnReader>=0;
+        const I bandRows=pairedBands ? std::min(depth,word) : depth;
+        for (I r=0; r<left.shape[0]; r+=bandRows) {
+          const I count=std::min(bandRows,left.shape[0]-r);
           std::vector<Tensor> cols;
           for (I c=0; c<left.shape[1]; c+=word) {
             const I n=std::min(word,left.shape[1]-c);
@@ -4522,6 +4545,7 @@ public:
   std::set<I> externalOutputs;
   fs::path directory;
   std::map<Key, mlir::DictionaryAttr> cache, live;
+  std::set<Key> directPeerPorts;
   std::map<Key, I> last;
   std::map<Key,V> consumersByValue;
   struct ExclusiveReadQueue { Key owner; I begin, end; mlir::DictionaryAttr p; };
@@ -4881,6 +4905,11 @@ public:
     indexTileReaders();
     consumingSavedPlan=true;
     bindSymbolicHandoffs(suppliedPlan);
+    for(auto edge:suppliedPlan.getOps<fc::plan::PlanHandoffOp>()) {
+      auto index=edge->getAttrOfType<mlir::IntegerAttr>("consumer_index");
+      if(index && edge.getKind()=="direct_read")
+        directPeerPorts.emplace(index.getInt(),edge.getInputAttr().getInt());
+    }
     weightPolicy=fc::target::GraphWeightPaging::resolve(p.target,p.policies);
     weightPingPong=weightPolicy.overlap;
     for(auto attr:p.policies) (*s.module)->setAttr(attr.getName(),attr.getValue());
@@ -5452,6 +5481,39 @@ public:
         for(I i=0;i<planes;++i)if(ports.count(h.second+i))return false;
         return true;
       });
+    }
+    // A paired row-chain RHS can tap both sides from one inward read.
+    // Try both banks before settling for a relay. Keep the original order
+    // within each class and leave all queue and lifetime checks in place.
+    if (!suppliedOutputBindings && key.first>=0 && key.second>=0 && prototype &&
+        t.dtype=="bf16" && planes==2 && hemisphere=="both" &&
+        text(prototype,"kind")=="fp16_hemisphere_pair_planar") {
+      const auto policy=planner.policies.getAs<mlir::BoolAttr>("ftlpu.passive_sr_multicast");
+      const auto users=tileReaders.find(key);
+      if ((!policy || policy.getValue()) && users!=tileReaders.end()) {
+        I groups[2]={-1,-1};
+        for (Key port:users->second) {
+          const auto &reader=planner.nodes[port.first];
+          if (port.second!=1 || reader.pairedColumnReader<0 || !reader.function ||
+              !reader.function->hasAttr("ftlpu.row_chain_planes") ||
+              reader.inputs.size()!=2 || reader.in.size()!=2) continue;
+          const auto &rhs=reader.inputs[1];
+          const auto dst=reader.in[1];
+          if (rhs.dtype!="bf16" || rhs.shape.size()!=2 ||
+              rhs.shape[1]!=2*s.target.memory().bytes_per_word || !dst ||
+              text(dst,"kind")!="fp16_pair_planar" || text(dst,"hemisphere")!="both" ||
+              dst.get("native_read_home") || dst.get("planar_read") ||
+              dst.get("storage_offset") || dst.get("storage_shape")) continue;
+          const auto ids=slices(dst);
+          if (ids.size()==2)
+            for (I p=0;p<2;++p) groups[p]=std::max(groups[p],ids[p]/s.group);
+        }
+        if (groups[0]>=0 && groups[1]>=0)
+          std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+            return h.second/s.group>groups[0] && (h.second+1)/s.group>groups[1] &&
+                   !weightSlotSlices.count(h.second) && !weightSlotSlices.count(h.second+1);
+          });
+      }
     }
     if (!concurrentReadSlices.empty())
       std::stable_partition(homes.begin(),homes.end(),[&](const Key &candidate) {
@@ -6813,6 +6875,24 @@ public:
         }
         s.cursor=complete;
       } else {
+        // A striped projection has just one owner per word. Its mirrored
+        // row-chain staging can tap the inward SR on the way to the peer.
+        // The packed copy still checks each byte plane's direction,
+        // complete words, matched formats and disjoint queues.
+        llvm::SaveAndRestore<bool> restoreTap(s.consumerMulticast);
+        const auto policy=planner.policies.getAs<mlir::BoolAttr>("ftlpu.passive_sr_multicast");
+        if ((!policy || policy.getValue()) && consumer && consumer->function &&
+            consumer->function->hasAttr("ftlpu.row_chain_planes") &&
+            consumer->pairedColumnReader>=0 && consumer->inputs.size()==2 &&
+            port.second>=0 && port.second<2 && &value==&consumer->inputs[port.second] &&
+            value.dtype=="bf16" && value.shape.size()==2 && value.shape[1]==2*word &&
+            text(source,"kind")=="fp16_hemisphere_pair_planar" &&
+            text(source,"hemisphere")=="both" && text(dest,"kind")=="fp16_pair_planar" &&
+            text(dest,"hemisphere")=="both" && !dest.get("native_read_home") &&
+            !dest.get("planar_read") && !dest.get("storage_offset") &&
+            !dest.get("storage_shape") && !s.deferTransportDrains && !s.pendingTransportDrain &&
+            s.concurrentTransportStreams.empty() && !s.pairedBroadcast)
+          s.consumerMulticast=true;
         move(source, dest, producer.shape,
              value.shape, kv.second.first, kv.second.second);
       }
@@ -7831,6 +7911,7 @@ public:
           node.function->setAttr("window_pair_max",s.b.getUnitAttr());
         if(ni==window.shifted)node.function->setAttr("window_peak_copy",windowHomes.at(window.peak).at(1));
       }
+      bindLocalRowSum(ni);
       // Exact compatible edges are true aliases. Layout changes and tensor
       // views remain explicit transports at the consumer, never an archive.
       for (I idx = 0; idx < I(node.inputs.size()); ++idx) {
@@ -8870,7 +8951,7 @@ public:
           reserveProjectionConvQueues(ni,concurrentQueues);
           for(auto queue:concurrentQueues)if(overlap(p,queue))tightFitConflict=true;
         }
-        if (tightFitConflict && (stripedProjectionPorts.count({ni,idx}) || stateFeedbackReads.count({ni,idx}) || repeatedProjectionRows.count({ni,idx}) ||
+        if (tightFitConflict && (pageSumReads.count({ni,idx,0}) || stripedProjectionPorts.count({ni,idx}) || stateFeedbackReads.count({ni,idx}) || repeatedProjectionRows.count({ni,idx}) ||
                                  convWindowReads.count({ni,idx}) || pairedProjectionReads.count({ni,idx})))
           throw GraphSramAllocationFailure("saved State read overlaps a simultaneous contraction port at "+node.name+" operand "+std::to_string(idx));
         if ((node.stagedInputs[idx] && !tightFitConflict) || (node.recurrent && idx == 5)) continue;
@@ -8958,6 +9039,18 @@ public:
         // materialization; keep its immutable/source binding unchanged.
         if(tightFitConflict)node.stagedInputs[idx]=false;
         for (auto &slot : node.inputSlots[idx]) slot.set(p);
+      }
+      // Identity aliases do not necessarily set stagedInputs in the
+      // first pass. Recheck after all competing operands were allocated.
+      if (auto it=localColumnInputs.find({ni,0});it!=localColumnInputs.end()) {
+        const auto home=cache.at(it->second);
+        const auto &writer=planner.nodes.at(it->second.first);
+        if (!home || retainedOutputHomes.count(it->second) || writer.out.at(it->second.second)!=home ||
+            node.in.front()!=home || text(home,"hemisphere")!="both" ||
+            text(home,"kind")!="fp16_pair_planar" || home.get("planar_read") ||
+            home.get("storage_shape") || home.get("storage_offset") || overlap(home,node.in.at(1)))
+          throw GraphSramAllocationFailure("paired column operand lost its local producer at "+node.name+
+                                           "; replan with both peer columns");
       }
       for (I oi = 0; oi < I(node.outputs.size()); ++oi) {
         Key key{ni, oi};
@@ -9627,6 +9720,16 @@ public:
           auto old=src.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
           auto port=node.in.at(prev.getInt());
           const auto first=src.out.at(0);
+          if(node.inputs.size()==2) {
+            const auto rhs=node.inputs[1].refs.front();
+            if(prev.getInt()!=0 || port!=first || text(port,"hemisphere")!="both" ||
+               text(node.in.at(1),"hemisphere")!="both" ||
+               text(port,"kind")!="fp32_quad_planar" || text(node.in.at(1),"kind")!="fp32_quad_planar" ||
+               node.in.at(1)!=planner.nodes.at(rhs.node).out.at(rhs.output) ||
+               node.in.at(1).get("native_read_home") || port.get("planar_read") ||
+               node.in.at(1).get("planar_read") || overlap(port,node.in.at(1)))
+              throw GraphSramAllocationFailure("return to planning: binary split-row operands need distinct direct ports at "+node.name);
+          }
           if(!old || old.size()/sourceWidth!=planes.size()/width ||
              field(port,"base_row")!=field(first,"base_row") || field(port,"bank")!=field(first,"bank") ||
              slices(port)!=slices(first) || port.get("native_read_home"))
@@ -9655,7 +9758,17 @@ public:
           tile.shape={node.outputs[0].shape[0]/(1+I(planes.size()/width)),node.outputs[0].shape[1]/2};
           tile.dtype=planes[i]==4?"f32":"bf16";
           std::vector<mlir::DictionaryAttr> peer{ports.at(i%width)};
-          auto home=allocate(key,tile,"both",1,{},ports,peer);
+          auto excluded=ports;
+          if(carried && planner.nodes.at(ni+1).inputs.size()==2) {
+            const auto rhs=planner.nodes.at(ni+1).inputs[1].refs.front();
+            const Key srcKey{rhs.node,rhs.output};
+            auto entry=cache.find(srcKey);
+            if(entry==cache.end() || !entry->second ||
+               entry->second!=planner.nodes.at(rhs.node).out.at(rhs.output))
+              throw GraphSramAllocationFailure("return to planning: split-row right input lacks a stable home at "+node.name);
+            excluded.push_back(entry->second);
+          }
+          auto home=allocate(key,tile,"both",1,{},excluded,peer);
           ports.push_back(home);
           scratch.push_back(home);
           node.workspaces.push_back(home);
@@ -10668,6 +10781,67 @@ public:
     live=std::move(tileLive);
   }
 
+  // Decide only after allocation, before publishing or verifying a Tensor.
+  // The two adjacent scratch reservations must already abut at the same
+  // physical rows. Never extend a lease through an unallocated interval.
+  bool bindSplitPeerRhs(I i) {
+    auto &n=planner.nodes[i], &seed=planner.nodes[i-1], &d=planner.nodes[i-2];
+    const Key source{i-2,0}, left{i-1,0};
+    if(!d.replicateColumns || retainedOutputHomes.count(source) ||
+       publicTileSources.count(source) || last.at(source)!=i ||
+       tileReaders.at(source).size()!=2 || !directPeerPorts.count({i-1,0}) ||
+       !directPeerPorts.count({i,0}) || !directPeerPorts.count({i,1}) ||
+       !seed.stagedInputs.at(0) || !seed.function->hasAttr("ftlpu.keep_row_chain_output") ||
+       seed.function->hasAttr("ftlpu.previous_row_chain_input"))return false;
+    auto a=seed.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+    auto z=n.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+    if(!a || a.size()!=2 || !z || z.size()!=3 || a[0]!=z[1] || a[1]!=z[0])return false;
+    auto rhs=cache.at(source), lhs=cache.at(left);
+    const I rows=n.outputs.front().shape[0];
+    auto full=[&](mlir::DictionaryAttr p,I size) {
+      if(!p || text(p,"kind")!="fp32_quad_planar" || text(p,"hemisphere")!="both" ||
+         field(p,"instruction_count")!=size || field(p,"bank_tile_rows") ||
+         field(p,"address_stride",1)!=1 ||
+         p.get("storage_shape") || p.get("storage_offset") || p.get("planar_read") ||
+         p.get("native_read_home") || field(p,"base_row")<0 ||
+         field(p,"base_row")>s.target.memory().sram_depth_rows-size ||
+         field(p,"bank")<0 || field(p,"bank")>=s.target.memory().banks_per_slice)return false;
+      auto ids=slices(p);
+      return ids.size()==4 && ids.front()>=0 &&
+             ids.back()<s.target.memory().slices_per_hemisphere && ids==range(4,ids.front());
+    };
+    auto slots=[](Node &reader,I port) {
+      auto &bindings=reader.inputSlots.at(port);
+      return !bindings.empty() && llvm::all_of(bindings,[&](const auto &slot) {
+        return slot.op && slot.get()==reader.in.at(port);
+      });
+    };
+    if(rhs!=d.out.at(0) || lhs!=seed.out.at(0) || n.in.at(1)!=rhs || n.in.at(0)!=lhs ||
+       !slots(seed,0) || !slots(n,0) || !slots(n,1))return false;
+    auto input=seed.in.at(0);
+    if(input!=rhs) {
+      auto view=fc::analysis::decodePlanarRead(input);
+      if(!view || view->offset || view->columns!=2 || view->rows!=rows ||
+         view->rowChunk!=rows || view->columnStride!=rows || view->groupStride ||
+         view->rowStride!=1)return false;
+      mlir::NamedAttrList base(input);
+      base.erase("planar_read");
+      if(base.getDictionary(&s.context)!=rhs)return false;
+    }
+    // Three full homes and their three half-row queues are simultaneous
+    // inverse ports. Different row numbers do not make a queue independent.
+    std::vector<mlir::DictionaryAttr> ports{lhs,rhs,n.out.at(0)};
+    for(auto home:z)ports.push_back(llvm::cast<mlir::DictionaryAttr>(home));
+    for(unsigned j=0;j<ports.size();++j) {
+      if(!full(ports[j],j<3?2*rows:rows/2))return false;
+      for(unsigned k=0;k<j;++k)if(overlap(ports[j],ports[k]))return false;
+    }
+    // Keep the logical Plan and both allocator entries intact. Capture
+    // the proven continuation in the independently checked Tensor body.
+    n.function->setAttr("ftlpu.split_peer_rhs",a[0]);
+    return true;
+  }
+
   void build(mlir::OwningOpRef<mlir::ModuleOp> *tensorOutput=nullptr,mlir::func::FuncOp suppliedTensor={}) {
     recordingOutputBindings=tensorOutput!=nullptr;
     if (suppliedTensor) {
@@ -11154,6 +11328,24 @@ public:
       first=end;
     }
     planMemory();
+    std::set<I> deferredPeerColumns;
+    for(I i=0;i<I(planner.nodes.size());++i) {
+      auto &n=planner.nodes[i];
+      if(n.function)n.function->removeAttr("ftlpu.split_peer_rhs");
+      if(i>=2 && n.preferSplitPeerRhs && bindSplitPeerRhs(i))
+        deferredPeerColumns.insert(i-2);
+    }
+    for (const auto &[port,region]:pageSumReads) {
+      const auto [ni,arg,group]=port;
+      const auto &n=planner.nodes.at(ni);
+      if (n.pairedPageSum) continue;
+      if (group!=0 || !n.stagedInputs.at(arg) || n.in.at(arg)!=localRowSumView(ni,arg) ||
+          n.inputSlots.at(arg).empty() || llvm::any_of(n.inputSlots.at(arg),[&](const auto &slot){
+            return !slot.op || slot.get()!=n.in.at(arg);
+          }) ||
+          overlap(n.in.at(0),n.in.at(1)) || overlap(n.in.at(arg),n.out.at(0)))
+        throw GraphSramAllocationFailure("return to planning: lost local sum read at "+n.name);
+    }
     for (const auto &[port,read]:serialMatrixReads) {
       const auto &node=planner.nodes[port.first];
       if (!node.stagedInputs[port.second])
@@ -12013,7 +12205,7 @@ public:
             s.emit("timeline",J{{"name","imem.drain.after."+node.name},{"start",s.cursor-1},{"end",s.cursor}});
         }
       }
-      if(node.pairedColumnReader>=0 && node.replicateColumns) {
+      if(node.pairedColumnReader>=0 && node.replicateColumns && !deferredPeerColumns.count(ni)) {
         const auto output=node.out.at(0);
         const I rows=node.outputs.at(0).shape[0];
         if(text(output,"hemisphere")!="both" || field(output,"instruction_count")!=2*rows ||
@@ -12025,8 +12217,10 @@ public:
         // still require the complete mirrored representation.
         auto terminalExportSide = [&]() -> I {
           const Key key{ni,0};
-          if(!node.projectionPageSum || node.outputs.size()!=1 ||
-             node.outputs.front().dtype!="f32" || consumersByValue.count(key) ||
+          const bool finalSum=node.projectionPageSum && node.outputs.size()==1 &&
+              node.outputs.front().dtype=="f32";
+          const bool finalRound=ni>0 && convertsPairedPageSum(planner.nodes[ni-1],node,ni-1);
+          if((!finalSum && !finalRound) || consumersByValue.count(key) ||
              retainedOutputHomes.count(key) || externalOutputs.size()!=finals.size())
             return -1;
           I side=-1;
@@ -13096,6 +13290,11 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     if(!normHandoffs.empty())throw NormalizationHandoffRetry(error.what());
     if(llvm::any_of(planner.nodes,[](const Node &n){return n.pairedPageSum;}))
       throw GraphPairedSumRetry(error.what());
+    // A paired native read can require two producer ICUs and all the
+    // scratch queues at once. Retry from SSA with ordinary gathers;
+    // a strict Plan replay instead reports the unsatisfied constraint.
+    if (pageSumPlacement!=PageSumPlacement::Independent && !linker.pageSumReads.empty())
+      throw GraphLocalRowSumRetry(error.what());
     if(linker.placedIndependentOutputRows)throw GraphOutputPlacementRetry(error.what());
     throw;
   }
@@ -13232,6 +13431,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
       if(!normFallbackReason.empty())throw;
       normFallbackReason=error.what();
       llvm::errs()<<"graph: retrying native channel order: "<<normFallbackReason<<"\n";
+    } catch(const GraphLocalRowSumRetry &error) {
+      returnToPlanning(error);
+      pageSumPlacement=PageSumPlacement::Independent;
+      llvm::errs()<<"graph: retrying resident sums with staged inputs: "<<error.what()<<"\n";
     } catch(const GraphPairedSumRetry &error) {
       returnToPlanning(error);
       pageSumPlacement=retryPageSums(pageSumPlacement,error);

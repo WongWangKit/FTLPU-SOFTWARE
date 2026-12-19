@@ -56,7 +56,7 @@ def check(args, root):
     regions = graph['physical_schedule']['regions']
     anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
     budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
-    if len(anchors) != 1 or len(budgets) != 2:
+    if len(anchors) != 2 or len(budgets) != 4:
         raise AssertionError((anchors, budgets))
     if any(r['free'] < r['required'] for r in budgets):
         raise AssertionError(budgets)
@@ -75,6 +75,31 @@ def check(args, root):
             vector.update(range(first, first + int(fields['frame_interval'])))
     if not compute.intersection(vector):
         raise AssertionError('no MXM compute overlaps a resident VXM frame')
+
+    # A saved handoff must still be valid after restoring every group.
+    # A consumer that joins a parallel group cannot retain this input.
+    tile = re.search(r'\{[^{}]*previous_row_chain_input = 0 : i64,[^{}]*'
+                     r'tile = "ffn\.silu\.r0\.c0\.result\.fp32"[^{}]*\}', plan)
+    if tile is None or 'groups = array<i64: -1,' not in tile[0]:
+        raise AssertionError('missing split-row binary consumer')
+    parallel = tile[0].replace('groups = array<i64: -1,', 'groups = array<i64: 0,')
+    (root / 'parallel.mlir').write_text(plan.replace(tile[0], parallel), encoding='utf8')
+    invalid = subprocess.run([*replay, 'parallel.mlir', '--output', 'parallel.json'],
+                             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             encoding='utf8', errors='replace')
+    expected = 'invalid saved overlap constraints at ffn.silu.r0.c0.result.fp32'
+    if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'parallel.json').exists():
+        raise AssertionError(invalid.stdout[-800:])
+
+    # Either optional optimization can be omitted on replay.
+    no_exchange = re.sub(r'prefer_split_peer_rhs = \d+ : i64, ', '', plan, count=1)
+    assembled = tile[0].replace('previous_row_chain_input = 0 : i64, ', '')
+    for variant in (no_exchange, plan.replace(tile[0], assembled)):
+        if variant == plan:
+            raise AssertionError('expected an optional row-chain transfer')
+        (root / 'compatible.mlir').write_text(variant, encoding='utf8')
+        subprocess.run([*replay, 'compatible.mlir', '--output', 'compatible.json'],
+                       cwd=root, check=True)
 
     # Corrupt one part of the window contract at a time.
     start = plan.index('opens_window = true')

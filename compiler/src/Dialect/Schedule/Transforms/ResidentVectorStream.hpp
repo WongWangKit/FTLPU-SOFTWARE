@@ -191,6 +191,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         int64_t start=0;
         const auto previousInput=function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
         const bool keepOutput=function->hasAttr("ftlpu.keep_row_chain_output");
+        // A proven continuation of the unary input scratch, not a
+        // generic second RHS view. Both reads stay within this frame.
+        auto peer=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_peer_rhs");
+        if(peer && (!binary || !fullL || !fullR || narrow || heads!=2 ||
+                    !previousInput || previousInput.getInt()!=0 || reverse!=32 ||
+                    rhs.access || lhs.access || peer!=aux[1] || group<=0))
+            return op.emitError("invalid split peer RHS ports");
         int64_t offset[2][2]{};
         Storage home[2][2]{{lhs,rhs},{lhs,rhs}};
         for(int side=0;side<2;++side)for(int i=0;i<(binary?2:1);++i) {
@@ -207,12 +214,36 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             offset[side][i]=h.access?h.access->offset+col*h.access->columnStride:col*rows;
 
             if(previousInput && i==previousInput.getInt())continue;
+            if(peer && i==1)continue;
             for(int k=1;k<heads;++k) {
                 auto end=copy(h,scratch(k,i),(i?fullR:fullL)?4:2,side,(k-1)*count,
                               offset[side][i]+k*count,0,16+4*i);
                 if(end<0)return op.emitError("paired row input shares an SR group");
                 start=std::max(start,end);
             }
+        }
+        if(peer) {
+            const Storage staged=scratch(1,1);
+            // Match the passive bridge of Scheduler::scalarDomain. The
+            // opposite fabrics have independent reverse -> forward routes.
+            // Complete each round on every superlane before reversing the
+            // MEM queue roles. No VXM command consumes these streams here.
+            auto exchange=[&](Storage from,Storage to,bool high,int64_t at) {
+                int64_t last=at;
+                for(int side=0;side<2;++side)for(int b=0;b<4;++b) {
+                    const int64_t hop=(from.slice+b)/group+(to.slice+b)/group+2;
+                    // The unary reader owns the opposite column. Its high
+                    // rows are already in staged. D+count on either side
+                    // is disjoint from the two live low bases 0 and rows.
+                    const int64_t low=(side^owner.getInt()^1)*rows;
+                    mem(from,b,side,true,at,reverse+20+b,high?0:low,1);
+                    mem(to,b,1-side,false,at+hop,20+b,high?count:0,1);
+                    last=std::max(last,at+hop+count-1+int64_t(target.throughput().tile_rows));
+                }
+                return last;
+            };
+            start=exchange(staged,rhs,true,0);
+            start=exchange(rhs,staged,false,start);
         }
         resident.count=count;
         const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
@@ -233,7 +264,8 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             const auto edge=start+input+(sharedLut?2*h+side:0);
             const auto port=32+side*16+2*qstride*h;
             issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,h?0:offset[side][0]);
-            if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
+            if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
+            else if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
                             h?0:offset[side][1]);
             issue(h?scratch(h,width-1):out,side,false,edge+latency+(narrow && !convert),8*side+qstride*h+length-2,narrow?2:4,
                   h?0:(side^owner.getInt())*rows);

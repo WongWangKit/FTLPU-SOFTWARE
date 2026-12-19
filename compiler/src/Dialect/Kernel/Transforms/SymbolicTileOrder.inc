@@ -666,7 +666,7 @@ static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
   // Count the available queues here. The allocator must still prove
   // distinct queues, live rows, SR groups and both read homes.
   const bool wideBinary=planes.size()==3 && planes[0]==4 && planes[1]==4 &&
-      planes[2]==4 && out.shape[0]==word/2 && n.activationWindow<0 &&
+      planes[2]==4 && out.shape[0]<=word && n.activationWindow<0 &&
       p.target.memory().banks_per_slice>=2 &&
       4*(planes[0]+planes[1]+planes[2])<=p.target.memory().slices_per_hemisphere*
           p.target.memory().banks_per_slice;
@@ -724,15 +724,31 @@ static void orderSplitRowPrefix(Planner &p,std::vector<Tensor> &outputs) {
   }
   if(starts.size()<2 || starts.front()!=0)return;
   starts.push_back(end);
-  // Keep both queues in order. For each complete band, select the oldest
+  // Preserve K order and all the users of the shared ACC. A prefix
+  // whose inputs are all external can still have a late first use:
+  // e.g. the first FIFO reads a band from the second half of N.
+  // Try rotating complete bands, never individual K pages. A rotation
+  // is only profitable if it exposes more independent closed windows.
+  I firstUse=end;
+  for(I i=end;i<count && nodes[i].gatheredFifo && !nodes[i].function;++i) {
+    auto countSource=[&](const Tensor &x) {
+      for(auto k:x.refs.producers())
+        if(k.first>=0 && k.first<end)firstUse=std::min(firstUse,k.first);
+    };
+    for(const auto &x:nodes[i].inputs)countSource(x);
+    if(nodes[i].materializedView)countSource(*nodes[i].materializedView);
+  }
+  const I rotation=firstUse<end ? I(std::upper_bound(starts.begin(),starts.end(),firstUse)-starts.begin())-1 : 0;
+  V issued(end,0);
+  // Keep activation order. For each complete band, select the oldest
   // ready activation group. Its FIFO inputs must already be durable and
   // its entire local chain through BF16 writeback must be independent.
-  auto closed=[&](I begin,I first,I &next,I &stop) {
+  auto closed=[&](I begin,I &next,I &stop) {
     auto ready=[&](I i) {
       auto &n=nodes[i];
       auto valid=[&](const Tensor &t) {
         for(auto key:t.refs.producers())
-          if(key.first>=i || (key.first>=first && key.first<end))return false;
+          if(key.first>=i || (key.first>=0 && key.first<end && !issued[key.first]))return false;
         return true;
       };
       return !n.drainedFifoTile && llvm::all_of(n.inputs,valid) &&
@@ -763,20 +779,34 @@ static void orderSplitRowPrefix(Planner &p,std::vector<Tensor> &outputs) {
     return false;
   };
   V order,anchors;
-  I cursor=end;
-  auto append=[&](I a,I b) {for(I i=a;i<b;++i)order.push_back(i);};
-  for(I b=0;b+1<I(starts.size());++b) {
-    I first=starts[b],limit=starts[b+1],next=-1,stop=-1;
-    if(first && first+1<limit && closed(cursor,first,next,stop)) {
-      append(cursor,next);
-      append(first,limit);
-      anchors.push_back(I(order.size())-1);
-      append(next,stop);
-      cursor=stop;
-    } else append(first,limit);
-  }
+  auto candidate=[&](I start) {
+    std::fill(issued.begin(),issued.end(),0);
+    V trial,windows;
+    I cursor=end;
+    auto append=[&](I a,I b) {for(I i=a;i<b;++i)trial.push_back(i);};
+    const I bands=I(starts.size())-1;
+    for(I step=0;step<bands;++step) {
+      const I band=(start+step)%bands;
+      const I first=starts[band],limit=starts[band+1];
+      I next=-1,stop=-1;
+      if(step && first+1<limit && closed(cursor,next,stop)) {
+        append(cursor,next);
+        append(first,limit);
+        windows.push_back(I(trial.size())-1);
+        append(next,stop);
+        cursor=stop;
+      } else append(first,limit);
+      for(I i=first;i<limit;++i)issued[i]=1;
+    }
+    if(windows.size()>anchors.size()) {
+      append(cursor,count);
+      order=std::move(trial);
+      anchors=std::move(windows);
+    }
+  };
+  candidate(0);
+  if(rotation)candidate(rotation);
   if(anchors.empty())return;
-  append(cursor,count);
   applyGraphOrder(p,outputs,order);
   for(auto &n:nodes)if(n.function)
     for(auto op:n.function.getOps<fc::tensor::ProjectionTaskOp>()) {
@@ -849,24 +879,73 @@ static void verifySplitRowWindows(Planner &p,bool replay) {
   }
 }
 
+// A final page sum has a dedicated FP32 to BF16 conversion. Preserve
+// every independent row head through this private, same-shape read. The
+// reduction itself, all intermediate groups and the RNE remain separate.
+static bool convertsPairedPageSum(Node &src, Node &dst, I producer) {
+  if (!src.projectionPageSum || src.pairedPageSum || src.replicateColumns ||
+      src.outputs.size()!=1 || src.outputs.front().dtype!="f32" ||
+      src.pairedColumnReader<0 || dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
+      !dst.function || dst.projectionPageSum || dst.pairedPageSum ||
+      dst.inputs.size()!=1 || dst.outputs.size()!=1 ||
+      dst.outputs.front().dtype!="bf16" || dst.outputs.front().shape!=src.outputs.front().shape)
+    return false;
+  const auto &x=dst.inputs.front();
+  if (x.external() || x.refs.empty() || x.dtype!="f32" || x.shape!=src.outputs.front().shape)
+    return false;
+  const auto ref=x.refs.front();
+  if (ref.node!=producer || ref.index || ref.output || !x.refs.isWholeProducer(ref,x.size()))
+    return false;
+  auto ops=dst.function.getOps<fc::kernel::VectorAluOp>();
+  if (!llvm::hasSingleElement(ops))return false;
+  auto op=*ops.begin();
+  return op.getKind()=="multiply" && op.getUseImmediate() && !op.getReduce() &&
+      op.getImmediate().convertToFloat()==1.f;
+}
+
 // Plan private split-row handoffs before choosing MEM addresses. The
 // first head stays in its usual home. The other heads can keep their
 // individual homes when a sole adjacent reader consumes the whole result.
+static V rowChainUseCounts(Planner &p,const std::vector<Tensor> &results) {
+  V uses(p.nodes.size());
+  auto count=[&](const Tensor &x) {
+    for(auto k:x.refs.producers())if(k.first>=0)++uses.at(k.first);
+  };
+  for(auto &n:p.nodes) {
+    for(auto &x:n.inputs)count(x);
+    if(n.materializedView)count(*n.materializedView);
+  }
+  for(auto &x:results)count(x);
+  return uses;
+}
+
 static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results) {
   std::map<I,I> readers;
-  V uses(p.nodes.size());
-  for(auto &n:p.nodes)for(auto &x:n.inputs)for(auto k:x.refs.producers())
-    if(k.first>=0)++uses.at(k.first);
-  for(auto &x:results)for(auto k:x.refs.producers())
-    if(k.first>=0)++uses.at(k.first);
+  const auto uses=rowChainUseCounts(p,results);
   for(I i=1;i<I(p.nodes.size());++i) {
     auto &src=p.nodes[i-1];
     auto &dst=p.nodes[i];
-    // A second independent operand can already occupy the retained
-    // scratch port. Keep its regular materialized handoff until both
-    // reader reservations can be proved together before allocation.
-    if(dst.inputs.size()!=1 || uses[i-1]!=1 || src.pairedColumnReader<0 || src.replicateColumns ||
-       src.projectionPageSum || dst.projectionPageSum ||
+    // Only retain a binary left input if the full right operand
+    // already has a producer. Its queues can then be reserved before
+    // allocating the left producer's additional output slices.
+    if(dst.inputs.size()==2) {
+      const auto &rhs=dst.inputs[1];
+      if(rhs.external() || rhs.dtype!="f32" || rhs.refs.empty() ||
+         dst.activationWindow>=0 || src.activationWindow>=0 ||
+         dst.inputs[0].dtype!="f32" || rhs.shape!=dst.inputs[0].shape ||
+         dst.outputs.size()!=1 || dst.outputs[0].dtype!="f32") continue;
+      auto r=rhs.refs.front();
+      if(r.node<0 || r.node>=i-1 || r.output || r.index ||
+         !rhs.refs.isWholeProducer(r,rhs.size())) continue;
+      const auto &other=p.nodes.at(r.node);
+      if(other.outputs.size()!=1 || other.outputs.front().shape!=rhs.shape ||
+         other.outputs.front().dtype!="f32" || other.projectionPageSum ||
+         other.pairedColumnReader<0 || other.materializedView ||
+         (!other.replicateColumns && other.pairedColumnReader!=src.pairedColumnReader)) continue;
+    }
+    if(dst.inputs.empty() || dst.inputs.size()>2 || uses[i-1]!=1 || src.pairedColumnReader<0 || src.replicateColumns ||
+       (src.projectionPageSum && !convertsPairedPageSum(src,dst,i-1)) ||
+       dst.projectionPageSum ||
        dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
        src.parallel>=0 || dst.parallel>=0 || src.deviceTaskDrain ||
        src.outputs.size()!=1 || src.outputs[0].dtype!="f32") continue;
@@ -881,6 +960,44 @@ static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &resul
     }
   }
   return readers;
+}
+
+// D -> unary seed -> binary(seed,D). The seed reads D locally and
+// stages its second half. Only its adjacent opposite-side consumer may
+// reuse that staging area. No public or independent reader may need D.
+static std::set<I> splitPeerCandidates(Planner &p,const std::vector<Tensor> &outputs,
+                                      const std::map<I,I> &previous) {
+  if(p.target.streams().streams_per_direction!=32 || p.target.memory().hemispheres!=2)return {};
+  const auto uses=rowChainUseCounts(p,outputs);
+  std::set<I> result;
+  for(auto [i,port]:previous) {
+    if(i<2 || port || uses[i-2]!=2 || uses[i-1]!=1 || previous.count(i-1))continue;
+    auto &d=p.nodes[i-2], &seed=p.nodes[i-1], &consumer=p.nodes[i];
+    auto isolated=[](Node &n) {
+      return n.function && !n.materializedView && !n.projectionPageSum &&
+          !n.deviceTaskDrain && !n.function->hasAttr("ftlpu.imem_drain_after") &&
+          n.activationWindow<0 && n.parallel<0 && !n.projectionVectorMember &&
+          !n.recurrent && !n.nativeChunkwiseState && n.outputs.size()==1 &&
+          n.outputs.front().dtype=="f32";
+    };
+    if(!isolated(d) || !isolated(seed) || !isolated(consumer) ||
+       !d.replicateColumns || seed.replicateColumns || d.pairedColumnReader<0 ||
+       seed.pairedColumnReader!=(d.pairedColumnReader^1) ||
+       consumer.pairedColumnReader!=d.pairedColumnReader ||
+       seed.inputs.size()!=1 || consumer.inputs.size()!=2 ||
+       residentRowChainPlanes(p,seed)!=V{4,4} ||
+       residentRowChainPlanes(p,consumer)!=V{4,4,4})continue;
+    auto direct=[&](const Tensor &x,I from) {
+      if(x.external() || x.refs.empty() || x.shape!=p.nodes[from].outputs[0].shape)return false;
+      auto r=x.refs.front();
+      return r.node==from && !r.index && !r.output && x.refs.isWholeProducer(r,x.size());
+    };
+    auto ops=seed.function.getOps<fc::kernel::VectorAluOp>();
+    if(llvm::hasSingleElement(ops) && (*ops.begin()).getKind()=="reciprocal" &&
+       direct(seed.inputs[0],i-2) && direct(consumer.inputs[0],i-1) &&
+       direct(consumer.inputs[1],i-2))result.insert(i);
+  }
+  return result;
 }
 
 static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tensor> &results) {
@@ -994,9 +1111,12 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
   if(privatePorts)for(auto &node:p.nodes)if(node.function)
     node.function.walk([&](fc::tensor::ProjectionTaskOp t){reserveSibling|=supportsPairedSweep(p,t.getConfig());});
   const auto rowInputs=rowChainReaders(p,results);
+  const auto exchanges=splitPeerCandidates(p,results,rowInputs);
   llvm::SmallVector<mlir::Attribute> ordered;
   for (auto &n:p.nodes) {
     mlir::NamedAttrList info;
+    if(exchanges.count(ordered.size()))
+      info.set("prefer_split_peer_rhs",b.getI64IntegerAttr(I(ordered.size())-2));
     if(auto it=rowInputs.find(ordered.size());it!=rowInputs.end())
       info.set("previous_row_chain_input",b.getI64IntegerAttr(it->second));
     if(auto planes=residentRowChainPlanes(p,n);!planes.empty())
@@ -1103,7 +1223,6 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     permutation.push_back(id);
   }
   applyGraphOrder(p,outputs,permutation);
-  const auto rowInputs=rowChainReaders(p,outputs);
   mlir::Builder b(&p.context);
   bool hasPaired=false, hasReservation=false, missingReservation=false;
   const bool privatePorts=p.nativeW8SiblingPorts();
@@ -1132,16 +1251,6 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       n.function->setAttr("ftlpu.row_chain_planes",attr);
     }
     n.deviceTaskDrain=cfg.contains("device_task_drain");
-    if(cfg.contains("previous_row_chain_input")) {
-      auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
-      if(!prev || !rowInputs.count(i) || rowInputs.at(i)!=prev.getInt() || !i)fail();
-      auto &src=p.nodes[i-1];
-      auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
-      auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
-      if(!a || !z || src.deviceTaskDrain || a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1))fail();
-      n.function->setAttr("ftlpu.previous_row_chain_input",prev);
-      src.function->setAttr("ftlpu.keep_row_chain_output",b.getUnitAttr());
-    }
     if (cfg.contains("resident_rows_per_head")) {
       auto half=cfg.getAs<mlir::IntegerAttr>("resident_rows_per_head");
       if (!half || half.getInt()<=0 || half.getInt()!=residentHalfRows(p,n)) fail();
@@ -1233,5 +1342,40 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     }
   }
   verifyAccReductions(p);
+  // Only check requested handoffs, after restoring all parallel groups,
+  // activation windows and drains. Older Plans can omit this optimization.
+  const auto rowInputs=rowChainReaders(p,outputs);
+  // Absent on older Plans. Recompute after restoring all task boundaries.
+  const auto exchanges=splitPeerCandidates(p,outputs,rowInputs);
+  for(I i=0;i<count;++i) {
+    auto cfg=llvm::cast<mlir::DictionaryAttr>(order[i]);
+    auto &n=p.nodes[i];
+    if(cfg.contains("previous_row_chain_input")) {
+      auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
+      auto it=rowInputs.find(i);
+      if(!n.module || !prev || it==rowInputs.end() || it->second!=prev.getInt() || !i)
+        throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      auto &src=p.nodes[i-1];
+      auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+      if(!a || !z || src.deviceTaskDrain || a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1))
+        throw std::runtime_error("invalid saved overlap constraints at "+n.name);
+      n.function->setAttr("ftlpu.previous_row_chain_input",prev);
+      src.function->setAttr("ftlpu.keep_row_chain_output",b.getUnitAttr());
+    }
+    n.preferSplitPeerRhs=false;
+    if(!cfg.contains("prefer_split_peer_rhs"))continue;
+    auto from=cfg.getAs<mlir::IntegerAttr>("prefer_split_peer_rhs");
+    auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
+    if(!from || from.getInt()!=i-2 || !prev || prev.getInt()!=0 || !exchanges.count(i))
+      throw std::runtime_error("invalid saved split peer RHS at "+n.name);
+    auto &seed=p.nodes[i-1];
+    auto planes=seed.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+    auto inputs=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+    if(!planes || planes.size()!=2 || !inputs || inputs.size()!=3 ||
+       !seed.function->hasAttr("ftlpu.keep_row_chain_output"))
+      throw std::runtime_error("invalid saved split peer heads at "+n.name);
+    n.preferSplitPeerRhs=true;
+  }
   verifySplitRowWindows(p,true);
 }
