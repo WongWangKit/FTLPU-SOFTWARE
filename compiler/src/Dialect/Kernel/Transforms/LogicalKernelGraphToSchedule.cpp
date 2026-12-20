@@ -667,6 +667,9 @@ public:
   bool symbolicTilesOnly=false;
   bool useFifoPanels=false;
   bool allowIndependentTails=false;
+  bool pairRemainderRows=false;
+  bool usedRemainderRows=false;
+  bool alternateSumPages=false,usedAlternateSumPages=false;
   bool quarterFifoPanels=false;
   bool replayNativeRegions=false;
   std::vector<mlir::ModuleOp> savedNativeRegions;
@@ -2028,6 +2031,19 @@ void pairResidentColumns(Node &node,I reader,bool mirror) {
       mlir::IntegerType::get(&context,64),reader));
 }
 
+bool matchesWordPrefix(const Tensor &part,const Tensor &whole,I word) const {
+  if(part.external() || whole.external() || part.shape.size()!=2 ||
+     part.shape[0]!=word || part.shape[1]<=0 || part.shape[1]>word ||
+     whole.shape!=V{word,word} || I(part.refs.size())!=part.size() ||
+     I(whole.refs.size())!=whole.size())return false;
+  for(I row=0;row<word;++row)for(I col=0;col<part.shape[1];++col) {
+    const auto u=part.refs.at(row*part.shape[1]+col);
+    const auto v=whole.refs.at(row*word+col);
+    if(u.node!=v.node || u.output!=v.output || u.index!=v.index)return false;
+  }
+  return true;
+}
+
 // Recover complete internal words only when the two logical inputs are
 // exact column prefixes. The unused product lanes never enter a reduction:
 // crop before exposing the result so the normal K-tail FIFO still fills it.
@@ -2044,20 +2060,35 @@ bool pairedProductTail(Tensor &a,Tensor &b,I word) {
      !up.function || !llvm::hasSingleElement(up.function.getOps<fc::tensor::ProjectionTaskOp>()) ||
      y.shape.size()!=2 || y.shape[0]!=word || y.dtype!="bf16" ||
      r.index+word>y.shape[1] || y.shape[1]%word)return false;
-  const auto prefix=[&](const Tensor &part,const Tensor &whole) {
-    for(I row=0;row<word;++row)for(I col=0;col<part.shape[1];++col) {
-      const auto u=part.refs.at(row*part.shape[1]+col);
-      const auto v=whole.refs.at(row*word+col);
-      if(u.node!=v.node || u.output!=v.output || u.index!=v.index)return false;
-    }
-    return true;
-  };
   auto gateRows=concat({sliceColumns(x,0,word),sliceColumns(x,word,word)});
   auto upRows=sliceColumns(y,r.index,word);
-  if(!prefix(a,gateRows) || !prefix(b,upRows))return false;
+  if(!matchesWordPrefix(a,gateRows,word) || !matchesWordPrefix(b,upRows,word))return false;
   a=std::move(gateRows);
   b=std::move(upRows);
   return true;
+}
+
+// Keep the last partial N word private to pointwise page sums. A pair
+// represents the first and second halves of M, not two different K groups.
+// All live elements must still name their original row, column and writer.
+std::optional<Tensor> pageSumRows(const Tensor &value,I word) {
+  if(value.external() || value.dtype!="f32" || value.refs.empty())return std::nullopt;
+  const auto ref=value.refs.front();
+  if(ref.node<0 || ref.output || ref.index<0 || ref.index%word)return std::nullopt;
+  auto &writer=nodes.at(ref.node);
+  if(writer.outputs.size()!=1)return std::nullopt;
+  const auto &y=writer.outputs.front();
+  if(y.dtype!="f32")return std::nullopt;
+  if(writer.projectionPageSum && writer.pairedColumnReader>=0 &&
+      writer.replicateColumns && !ref.index && y.shape==V{word/2,2*word}) {
+    auto rows=concat({sliceColumns(y,0,word),sliceColumns(y,word,word)});
+    if(matchesWordPrefix(value,rows,word))return y;
+  } else if(writer.function && y.shape==V{word,2*word} && ref.index<=word &&
+            llvm::hasSingleElement(writer.function.getOps<fc::tensor::ProjectionTaskOp>())) {
+    auto rows=sliceColumns(y,ref.index,word);
+    if(matchesWordPrefix(value,rows,word))return pairedRowView(rows);
+  }
+  return std::nullopt;
 }
 
 Tensor pairedRowView(const Tensor &value) {
@@ -5042,6 +5073,10 @@ public:
     }
     if (!planOnly.empty())
       throw std::runtime_error("cannot export a new Plan while binding a supplied Plan");
+    if(p.alternateSumPages!=p.usedAlternateSumPages)
+      throw std::runtime_error("saved alternate sum pages do not match the graph");
+    if(p.pairRemainderRows!=p.usedRemainderRows)
+      throw std::runtime_error("saved remainder rows do not match the graph");
     if(p.allowIndependentTails!=llvm::any_of(p.nodes,[](const auto &n){return n.independentActivationSides;}))
       throw std::runtime_error("saved independent activation selection does not match the graph");
     if(p.quarterFifoPanels!=llvm::any_of(p.nodes,[](const auto &n){
@@ -12807,6 +12842,16 @@ public:
           s.set(copy, "ready_cycle", integer(copy, "ready_cycle") + start);
       }
       if(graphRegion)graphRegion->nativeEnd=&s.function.front().back();
+      if(pageRows && !continueK && nativeFirst>=start && !overlapConv)
+        if(const I shift=placePanelsInReduction(ni,ingressBegin,start,end)) {
+          ingressBegin-=shift;
+          start-=shift;
+          end-=shift;
+          nativeFirst-=shift;
+          nativeLast-=shift;
+          s.cursor-=shift;
+          weightIngressWindows[ni]={ingressBegin,start};
+        }
       llvm::json::Array layouts;
       for (auto p : node.out)
         layouts.push_back(J{{"kind", text(p, "kind")},{"bank_tile_rows",field(p,"bank_tile_rows")},
@@ -13697,6 +13742,20 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     if(!suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.independent_activation_sides"))
       throw std::runtime_error("invalid split activation selection");
     planner.allowIndependentTails=true;
+  }
+  planner.pairRemainderRows=!suppliedPlan && planner.allowIndependentTails;
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.paired_remainder_rows")) {
+    if(!planner.allowIndependentTails ||
+       !suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.paired_remainder_rows"))
+      throw std::runtime_error("invalid paired row selection");
+    planner.pairRemainderRows=true;
+  }
+  planner.alternateSumPages=!suppliedPlan && planner.pairRemainderRows;
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.alternate_sum_pages")) {
+    if(!planner.pairRemainderRows ||
+       !suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.alternate_sum_pages"))
+      throw std::runtime_error("invalid alternate sum page selection");
+    planner.alternateSumPages=true;
   }
   planner.quarterFifoPanels=!suppliedPlan;
   if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.fifo_quarters")) {

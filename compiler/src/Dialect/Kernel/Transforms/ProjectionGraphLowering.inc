@@ -452,6 +452,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // Only the first two equal groups are candidates. The page-local
       // reduction order, all later groups and the logical sum stay intact.
       std::optional<IndependentTail> next;
+      bool pairedTailOnFirstSum=false;
       if(!tailPair && allowIndependentTails && !keepAcc && !paired &&
          blockScales && activationPages.empty() && m==tile && tile%64==0 &&
          tile==target.memory().bytes_per_word && resources.sides==2 &&
@@ -520,10 +521,18 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               mlir::IntegerType::get(&context,64),width));
           pageAttrs.set("graph_pair_order_reversed",mlir::BoolAttr::get(&context,reversed));
         }
+        // The previous binary sum drains each word to the opposite side.
+        // When the next source covers full sibling pairs, exchange the two
+        // physical N words (including scales), then undo it in the SSA view.
+        const I reversePrefix=alternateSumPages && pairRemainderRows && pairedTailOnFirstSum &&
+            next && page==2 && first+count<k && k-first-count<=groupK &&
+            narrowFinalPageSum && groupedW8 && !paired && blockScales &&
+            count==groupK && kernelHandoffPlan ? width/(4*tile)*(4*tile) : 0;
+        const I reversedColumns=reversePrefix ? reversePrefix : (reversed ? paired : 0);
         if(blockScales) {
           llvm::SmallVector<float> page;
           for(I col=0;col<storedWidth;col+=tile) {
-            const I original=column+(reversed && col<paired ? ((col/tile)^1)*tile : col);
+            const I original=column+(col<reversedColumns ? ((col/tile)^1)*tile : col);
             if(jointTail && col==tile) {
               const auto start=tailPair->scales.begin()+first/tile;
               page.append(start,start+count/tile);
@@ -536,7 +545,26 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           pageAttrs.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,page));
         }
         auto pageWeight=sliceRows(jointTail?tailPair->weights:bandWeight,first,count);
-        if (paired && reversed) {
+        if (reversePrefix) {
+          // A rectangular word permutation repeats on every row. Encode
+          // the exact source mapping once rather than expanding it into
+          // an index per byte and a source-view run for every word.
+          if(!pageWeight.external() || pageWeight.dtype!="i8" ||
+             pageWeight.shape!=V{count,storedWidth} || reversePrefix>storedWidth ||
+             reversePrefix%pair || (!pageWeight.hasUnboundPayload() &&
+             I(pageWeight.data.size())!=pageWeight.size()))
+            throw IndependentTailRetry("invalid W8 word permutation");
+          pageWeight.sourceView+="/swap_pairs@"+std::to_string(pageWeight.sourceOffset)+":"+
+              std::to_string(count)+","+std::to_string(storedWidth)+","+
+              std::to_string(reversePrefix)+","+std::to_string(tile);
+          pageWeight.sourceContiguous=false;
+          pageWeight.sourceOffset+=tile;
+          if(!pageWeight.hasUnboundPayload())
+            for(I row=0;row<count;++row)for(I col=0;col<reversePrefix;col+=pair) {
+              auto low=pageWeight.data.begin()+row*storedWidth+col;
+              std::swap_ranges(low,low+tile,low+tile);
+            }
+        } else if (paired && reversed) {
           V order; order.reserve(pageWeight.size());
           for (I row=0;row<count;++row) for (I col=0;col<storedWidth;++col)
             order.push_back(row*storedWidth+((col/tile)^1)*tile+col%tile);
@@ -546,6 +574,18 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         auto partial=lowerProjection(label,sliceColumns(input,first,count),
                                      pageWeight,bandOutput,pageAttrs.getDictionary(&context),
                                      false,false,next && page<2?&*next:nullptr);
+        if(reversePrefix) {
+          if(partial.shape!=V{m,width} || partial.dtype!="f32")
+            throw IndependentTailRetry("alternate word order requires an FP32 partial sum");
+          std::vector<Tensor> words;
+          for(I c=0;c<reversePrefix;c+=tile)
+            words.push_back(sliceColumns(partial,((c/tile)^1)*tile,tile));
+          if(reversePrefix<width)
+            words.push_back(sliceColumns(partial,reversePrefix,width-reversePrefix));
+          partial=concat(words,1);
+          usedAlternateSumPages=true;
+          (*kernelHandoffPlan)->setAttr("ftlpu.plan.alternate_sum_pages",mlir::UnitAttr::get(&context));
+        }
         if(jointTail) {
           if(nodes.size()!=beforePage+1 || partial.shape!=V{m,pair} ||
              nodes.back().inputs.size()!=2 || nodes.back().inputs[0].shape!=V{m,count} ||
@@ -604,10 +644,27 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I col=paired;col<width;) {
           const bool two=nativePair && width-col>=pair;
           const I live=two ? pair:std::min(tile,width-col);
+          auto left=sliceColumns(sum,col,live),right=sliceColumns(partial,col,live);
+          bool halfRows=false;
+          if(pairRemainderRows && next && nativePair && !two && live>0 && live<tile &&
+             col+live==width && narrowFinalPageSum && kernelHandoffPlan) {
+            auto a=pageSumRows(left,tile),b=pageSumRows(right,tile);
+            if(a && b) {
+              left=std::move(*a);
+              right=std::move(*b);
+              halfRows=usedRemainderRows=true;
+              if(page==1)pairedTailOnFirstSum=true;
+              (*kernelHandoffPlan)->setAttr("ftlpu.plan.paired_remainder_rows",mlir::UnitAttr::get(&context));
+            }
+          }
           const I addIndex=nodes.size();
-          cols.push_back(planarBinaryResult(label+".sum"+std::to_string(col),sliceColumns(sum,col,live),
-                                sliceColumns(partial,col,live),"add",sumDtype));
-          if(two) {
+          auto combined=planarBinaryResult(label+".sum"+std::to_string(col),left,right,"add",sumDtype);
+          if(halfRows) {
+            auto rows=concat({sliceColumns(combined,0,tile),sliceColumns(combined,tile,tile)});
+            combined=sliceColumns(rows,0,live);
+          }
+          cols.push_back(std::move(combined));
+          if(two || halfRows) {
             // Each FP32 sum is private to the next add in this K chain.
             // Only elide its peer copy if the left input names both columns
             // of a single preceding sum with no other use or reordering.
@@ -624,6 +681,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
                 previous.replicateColumns=false;
               }
             }
+            if(col<reversePrefix && (reader!=1 || !two))
+              throw IndependentTailRetry("alternate sum requires the opposite local accumulator");
             pairResidentColumns(add,reader,!roundPair);
             if(roundPair) {
               if(nodes.size()!=size_t(addIndex+2) || add.outputs.front().dtype!="f32" ||

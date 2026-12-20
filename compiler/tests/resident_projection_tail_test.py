@@ -4,19 +4,23 @@ Use the full Kernel with absolute logical inputs. Pass a pre-pairing compiler
 to check compatibility of the original two independent K reductions as well.
 """
 import argparse
+from collections import Counter
+import json
 from pathlib import Path
 import re
 import subprocess
 
 
 MARKER = "ftlpu.plan.independent_activation_sides"
+PAIRED = "ftlpu.plan.paired_remainder_rows"
+ALTERNATE = "ftlpu.plan.alternate_sum_pages"
 
 
-def runs(line, elements):
+def runs(line, elements, count=320):
     assert f'elements = {elements} : i64, kind = "element_runs"' in line
     values = re.search(r"runs = array<i64: ([\d, ]+)>", line)
     numbers = list(map(int, values[1].split(",")))
-    assert len(numbers) == 320 * 4
+    assert len(numbers) == count * 4
     return [tuple(numbers[i:i + 4]) for i in range(0, len(numbers), 4)]
 
 
@@ -48,9 +52,59 @@ def check(plan):
     for i in range(2):
         line, = [x for x in sums if f"input = {i} :" in x]
         assert "tensor<320x640xf32>" in line
-        for r, record in enumerate(runs(line, 320 * 256)):
-            assert record == (r * 256, r * 640 + i * 320, 256, 1)
-    return west
+        for r, record in enumerate(runs(line, 320 * 320)):
+            source_row = r // 2 + (r % 2) * 160
+            assert record == (r * 320, source_row * 640 + i * 320, 320, 1)
+    assert plan.count(PAIRED) == plan.count(ALTERNATE) == 1
+    view, = set(re.findall(r"/swap_pairs@\d+:3840,5376,5120,320", plan))
+    assert plan.count(view) == 10
+    for col in range(0, 5120, 640):
+        name = f"ffn.w2.kpage7680.sum{col}"
+        rhs, = [line for line in lines if f'consumer = "{name}", input = 1' in line]
+        assert 'contract = "read_local_sum_rhs"' in rhs
+        assert "tensor<320x1280xf32>" in rhs
+        for i, record in enumerate(runs(rhs, 320 * 640, 640)):
+            row, word = divmod(i, 2)
+            src = row * 1280 + col % 1280 + (1 - word) * 320
+            assert record == (i * 320, src, 320, 1)
+        if not col:
+            first = rhs
+    return west, first, view
+
+
+def check_captures(root):
+    graph = json.loads((root / "graph_plan.json").read_bytes())
+    regions = [r for r in graph["physical_schedule"]["regions"]
+               if r.get("role", "").endswith("_inside_accumulation")]
+    counts = {"opening_inside_accumulation": 3, "panels_inside_accumulation": 2,
+              "padding_inside_accumulation": 1}
+    assert Counter(r["role"] for r in regions) == {
+        "opening_inside_accumulation": 1,
+        "panels_inside_accumulation": 21,
+        "padding_inside_accumulation": 1,
+    }
+    stops, captures, compute = [], [], []
+    with (root / "decoder_layer.schedule.mlir").open(encoding="utf-8") as f:
+        for line in f:
+            if "c2c.window.binding:" in line:
+                stops.append(int(re.search(r"end = (\d+)", line)[1]))
+            elif "ftlpu.schedule.sxm " in line:
+                streams = re.search(r"source_streams = \[(\d+), (\d+)\]", line)
+                if int(streams[1]) in (8, 10):
+                    assert int(streams[2]) == int(streams[1]) + 1
+                    assert "destination_streams = [36, 37]" in line
+                    captures.append(int(re.search(r"cycle = (\d+)", line)[1]))
+            elif "ftlpu.schedule.native_w8_tile " in line:
+                fields = dict(re.findall(r"(\w+) = (\d+) :", line))
+                start = int(fields["cycle"]) + int(fields["compute_offset"])
+                compute.append((start, start + int(fields["tokens"])))
+    assert len(stops) == 107 and len(captures) == 46
+    for r in regions:
+        begin, end = r["start"], r["end"]
+        assert r["advanced_by"] > 0 and begin < end
+        assert not any(begin <= s < end for s in stops)
+        assert sum(begin <= t < end for t in captures) == counts[r["role"]]
+        assert any(lo < end and begin < hi for lo, hi in compute)
 
 
 def main():
@@ -92,13 +146,21 @@ def main():
                            "--output", "tasks.json"], label + "-replay", diagnostic)
 
     plan = generate(args.compile, "current")
-    west = check(plan)
+    west, first, view = check(plan)
+    reversed_words = first.replace("0, 320, 320, 1, 320, 0, 320, 1,",
+                                   "0, 0, 320, 1, 320, 320, 320, 1,", 1)
     staged = west.replace('kind = "direct_read"', 'kind = "copy"').replace(
         "read_projection_words", "gather_projection_activation_words")
     shifted = west.replace("1920, 0, 320, 1,", "1920, 1, 320, 1,", 1)
     for label, bad, diagnostic in (
         ("mistyped", plan.replace(MARKER, MARKER + " = true"), "invalid split activation selection"),
         ("staged", plan.replace(west, staged), "split activation requires a direct projection word per source"),
+        ("bad-rows", plan.replace(PAIRED, PAIRED + " = true"), "invalid paired row selection"),
+        ("bad-alternate", plan.replace(ALTERNATE, ALTERNATE + " = true"),
+         "invalid alternate sum page selection"),
+        ("stale-weights", plan.replace(view, view.replace("5120", "4480"), 1),
+         "Plan external region disagrees with its input tensor"),
+        ("bad-order", plan.replace(first, reversed_words), "Plan changes relative elements"),
         ("wrong-west", plan.replace(west, shifted), "Plan changes relative elements"),
     ):
         assert bad != plan
@@ -110,6 +172,7 @@ def main():
         replay("legacy")
     else:
         replay("current")
+        check_captures(out)
 
 
 if __name__ == "__main__":

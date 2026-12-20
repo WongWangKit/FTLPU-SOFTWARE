@@ -17,9 +17,13 @@ std::map<I,PageSumRegion> localSumRhs;
 std::set<Key> stripedPageSumSources;
 std::set<I> independentProjectionScales;
 
-PageSumRegion pageSumRegion(const Tensor &operand,I pairIndex) const {
+PageSumRegion pageSumRegion(const Tensor &operand,I pairIndex,bool opposite=false) const {
   const I word=s.target.memory().bytes_per_word;
+  if(opposite && (pairIndex || operand.shape!=V{word,2*word}))
+    throw GraphPairedSumRetry("opposite local sum requires exactly one word pair");
   const auto element=[&](I index) {
+    // Prove physical E/W order by visiting the logical high word first.
+    if(opposite)index=((index/word)^1)*word+index%word;
     const auto r=operand.refs[index];
     return fc::plan::PageSumElement{{r.node,r.output},r.index};
   };
@@ -76,8 +80,9 @@ mlir::DictionaryAttr pairedSumView(const PageSumRegion &region) {
 bool localRowSum(I ni,bool rhsOnly=false) const {
   auto &node=planner.nodes.at(ni);
   const I word=s.target.memory().bytes_per_word;
+  const bool opposite=rhsOnly && planner.alternateSumPages && node.pairedColumnReader==1;
   if (planner.pageSumPlacement==PageSumPlacement::Independent ||
-      !node.projectionPageSum || node.pairedPageSum || node.pairedColumnReader!=0 ||
+      !node.projectionPageSum || node.pairedPageSum || node.pairedColumnReader!=(opposite?1:0) ||
       node.inputs.size()!=2 || node.outputs.size()!=1 || node.outputs[0].dtype!="f32" ||
       node.outputs[0].shape!=V{word,2*word} || node.inactiveSumSide>=0 ||
       residentRowChainPlanes(planner,node).empty()) return false;
@@ -92,7 +97,8 @@ bool localRowSum(I ni,bool rhsOnly=false) const {
         retainsMxmAccumulator(key) || !fixedNativeDrain(key)) return false;
     const auto &writer=planner.nodes.at(key.first);
     if (rhsOnly && arg==0) {
-      if (!writer.projectionPageSum || writer.pairedPageSum || writer.pairedColumnReader!=1 ||
+      if (!writer.projectionPageSum || writer.pairedPageSum ||
+          writer.pairedColumnReader!=(opposite?0:1) || (opposite && writer.replicateColumns) ||
           r.index || !operand.refs.isWholeProducer(r,operand.size()) ||
           writer.outputs.at(key.second).shape!=operand.shape ||
           text(writer.out.at(key.second),"kind")!="fp32_quad_planar" ||
@@ -103,7 +109,7 @@ bool localRowSum(I ni,bool rhsOnly=false) const {
         text(writer.out.at(key.second),"kind")!="fp32_hemisphere_pair_planar" ||
         text(writer.out.at(key.second),"hemisphere")!="both" ||
         !llvm::isa<fc::tensor::ProjectionTaskOp>(writer.outputSlots.at(key.second).op)) return false;
-    try { (void)pageSumRegion(operand,0); }
+    try { (void)pageSumRegion(operand,0,opposite); }
     catch (const GraphPairedSumRetry &) { return false; }
   }
   return true;

@@ -2889,7 +2889,9 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
         explicitGathers.insert(port);
       } else if (contract && contract.getValue()=="read_local_sum_rhs") {
         const auto &node=planner.nodes.at(port.first);
-        auto region=pageSumRegion(node.inputs.at(1),0);
+        if(!localRowSum(port.first,true))
+          throw std::runtime_error("unproved local sum RHS at "+node.name);
+        auto region=pageSumRegion(node.inputs.at(1),0,node.pairedColumnReader==1);
         if (port.second!=1 || source!=region.source ||
             !localSumRhs.emplace(port.first,region).second)
           throw std::runtime_error("invalid native sum RHS at "+node.name);

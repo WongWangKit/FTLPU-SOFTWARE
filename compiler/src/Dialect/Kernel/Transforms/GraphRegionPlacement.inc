@@ -54,14 +54,242 @@ void beginGraphRegion(I index) {
     graphRegion->barrier="preplanned_parallel_group";
 }
 
+// A closed transpose region may occupy the read-only prefix of a WS
+// reduction. Preserve the ingress guard and move the whole region past
+// the stop. No frame, individual MEM train or ACC edge crosses a stop.
+std::optional<GraphRegionMark> previousPanels;
+std::optional<GraphRegionMark> openingCaptures;
+I placePanelsInReduction(I ni,I ingress,I start,I end) {
+  if(!previousPanels || !graphRegion || !weightPingPong ||
+     graphRegion->node!=ni || graphRegion->originalCursor!=ingress ||
+     graphRegion->barrier!="dynamic_prefetch" || inResidentAttention ||
+     ni<3 || (previousPanels->panelConsumer<0 ? previousPanels->node!=ni-1 :
+       (previousPanels->panelConsumer!=ni-1 ||
+        (previousPanels->node!=ni-2 && previousPanels->node!=ni-3))) ||
+     previousPanels->node<=0 || activeActivationPage>=0 ||
+     ni>=lastPrefetchConsumer || start-ingress!=fc::target::GraphWeightPaging::pageIngress(s.target) ||
+     previousPanels->firstTransfer!=s.transportDomains.size() ||
+     previousPanels->firstTransferRegion!=s.transferRegions.size())return 0;
+  const bool single=previousPanels->panelConsumer<0;
+  const auto &page=planner.nodes[ni];
+  const bool opening=previousPanels->node==ni-3;
+  const auto &previous=planner.nodes[ni-(opening?4:3)];
+  const auto &ports=s.target.streams();
+  const I streams=ports.streams_per_direction;
+  const I flight=2*ports.system_register_columns+ports.mem_boundary_register_columns;
+  const I sl=s.target.throughput().tile_rows;
+  const I guard=std::max<I>(flight,sl+physicalIcuRefill());
+  if(streams!=32 || ports.c2c_streams_per_direction>16 ||
+     page.parallel>=0 || page.projectionSolvePeer>=0 || page.projectionConvReady ||
+     page.residentStripeFirst>=0 || page.deviceTaskDrain || page.opensActivationWindow ||
+     page.takesResidentWeightHandoff || page.inputs.size()!=2 ||
+     page.inputs[1].dtype!="i8" || page.inputs[0].dtype!="bf16" ||
+     previous.deviceTaskDrain || page.recurrent || page.residentAttention ||
+     s.pendingTransportDrain || s.deferTransportDrains)return 0;
+  for(const auto &input:page.inputs)if(!input.external())
+    for(auto source:input.refs.producers())if(source.first>=ni-(opening?3:2))return 0;
+
+  auto &pair=*previousPanels;
+  I drained=pair.originalCursor;
+  // A single capture restores a short final K word. Keep the producing
+  // transpose and its complete drain before the ingress window.
+  if(opening) {
+    // Two full native words from a completed projection, followed by a
+    // mirrored word assembled from a suffix and prefix of their transposes.
+    // Only relocate the entire serial sequence, with all MEM timings intact.
+    const I width=s.target.memory().bytes_per_word;
+    if(previous.outputs.size()!=1 || previous.outputs[0].dtype!="bf16" ||
+       previous.outputs[0].shape.size()!=2 || previous.outputs[0].shape[0]!=width ||
+       previous.outputs[0].shape[1]<2*width || previous.opensActivationWindow ||
+       previous.residentAttention || previous.parallel>=0)return 0;
+    for(I i=0;i<3;++i) {
+      const auto &capture=planner.nodes[ni-3+i];
+      if(capture.fifoCaptureSide!=(i==1?1:0) || capture.mirroredJoin!=(i==2) ||
+         capture.inputs.front().external() || capture.inputs.front().shape!=V{width,width} ||
+         capture.outputs.front().shape!=V{width,width})return 0;
+      const auto &refs=capture.inputs.front().refs;
+      if(refs.size()!=size_t(width*width))return 0;
+      const I offset=i==2?refs[0].index/width:0;
+      if(i==2 && (offset<=0 || offset>=width))return 0;
+      for(I row=0;row<width;++row) {
+        const auto r=refs[row*width];
+        if(i<2) {
+          if(r.node!=ni-4 || r.output || r.index!=row*previous.outputs[0].shape[1]+i*width)return 0;
+        } else if(r.node!=ni-3+(row+offset)/width || r.output ||
+                  r.index!=(row+offset)%width*width)return 0;
+      }
+    }
+  } else if(single) {
+    const auto &open=planner.nodes[ni-2], &pad=planner.nodes[ni-1];
+    for(const auto *n:{&open,&pad})
+      if(!n->gatheredFifo || n->fifoPanelRows || n->deviceTaskDrain ||
+         n->drainedFifoTile || n->parallel>=0 || n->activationWindow>=0 ||
+         n->residentAttention || n->inputs.size()!=1 || !n->in.empty() ||
+         n->outputs.size()!=1 || n->outputs[0].dtype!="bf16" ||
+         n->fifoCaptureSide!=0)return 0;
+    const I width=s.target.memory().bytes_per_word;
+    const auto &source=pad.inputs[0];
+    if(open.mirroredJoin || !pad.mirroredJoin || source.shape.size()!=2 ||
+       source.external() || source.shape!=open.outputs[0].shape ||
+       source.shape[0]<=0 || source.shape[0]>=width || source.shape[1]!=width ||
+       pad.outputs[0].shape!=V{width,width})return 0;
+    for(I row=0;row<source.shape[0];++row) {
+      const auto ref=source.refs[row*width];
+      if(ref.node!=ni-2 || ref.output!=0 || ref.index!=row*width)return 0;
+    }
+    auto closed=llvm::dyn_cast<fc::schedule::TimelineOp>(pair.before);
+    if(!closed || closed.getName()!=open.name ||
+       integer(pair.before,"end")!=drained)return 0;
+  } else {
+    if(previous.pairedColumnReader<0 || previous.outputs.size()!=1 ||
+       previous.outputs.front().dtype!="bf16" || !previous.residentComputeRegion)return 0;
+    // A panel capture may have started during the preceding conversion.
+    // Recover the full frame tail before admitting the next page.
+    bool conversion=false;
+    for(auto *op=pair.before;op;op=op->getPrevNode()) {
+      if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(integer(op,"frames")!=1 || integer(op,"frame_interval")<=0)return 0;
+        drained=std::max<I>(drained,integer(op,"cycle")+integer(op,"frame_interval"));
+        conversion=true;
+        break;
+      }
+      if(llvm::isa<fc::schedule::BindingOp>(op))continue;
+      if(!llvm::isa<fc::schedule::MemTransferOp>(op) || op->hasAttr("delay3") ||
+         op->hasAttr("runtime_prefetch"))return 0;
+    }
+    if(!conversion)return 0;
+  }
+  if(ingress<=drained+guard)return 0;
+  const I advance=ingress-(drained+guard);
+
+  llvm::SmallVector<mlir::Operation*> fifo,projection;
+  std::set<I> used;
+  const I count=opening?3:single?1:2;
+  I first=ingress,captures=0,markers=0,input=-1;
+  // Leave forward 6/7 to the direct path and 16..31 to the page.
+  // The two capture inputs are separate from the passive return on 4/5.
+  constexpr I low=8;
+  for(auto *op=pair.before->getNextNode();op;op=op->getNextNode()) {
+    fifo.push_back(op);
+    if(auto mem=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+      const I sr=mem.getPackedStream(),slice=mem.getSlice();
+      if(dynamicPageSlices.count(slice) || weightSlotSlices.count(slice) ||
+         op->hasAttr("address_binding") || op->hasAttr("runtime_prefetch") ||
+         op->hasAttr("delay3") || integer(op,"group_count",1)!=1 ||
+         integer(op,"wave_count",1)!=1 || integer(op,"repeat_interval",1)!=1 ||
+         integer(op,"cycle")+mem.getRepeatCount()>ingress)return 0;
+      if(mem.getOpcode()=="read") {
+        if(input<0 || (sr!=input && sr!=input+1))return 0;
+      } else if((mem.getOpcode()!="write" && mem.getOpcode()!="write_tap") ||
+                (sr%streams!=4 && sr%streams!=5))return 0;
+      used.insert(slice);
+      first=std::min<I>(first,integer(op,"cycle"));
+    } else if(auto sxm=llvm::dyn_cast<fc::schedule::SxmOp>(op)) {
+      if(sxm.getOpcode()!="transpose" || ++captures>count)return 0;
+      auto src=op->getAttrOfType<mlir::ArrayAttr>("source_streams");
+      auto dst=op->getAttrOfType<mlir::ArrayAttr>("destination_streams");
+      if(!src || src.size()!=2 || !dst || dst.size()!=2)return 0;
+      auto inputBase=llvm::dyn_cast<mlir::IntegerAttr>(src[0]);
+      if(!inputBase || (inputBase.getInt()!=16 && inputBase.getInt()!=18))return 0;
+      input=inputBase.getInt();
+      for(I b=0;b<2;++b) {
+        auto in=llvm::dyn_cast<mlir::IntegerAttr>(src[b]);
+        auto out=llvm::dyn_cast<mlir::IntegerAttr>(dst[b]);
+        if(!in || !out || in.getInt()!=input+b || out.getInt()!=streams+4+b)return 0;
+      }
+      first=std::min<I>(first,integer(op,"cycle"));
+    } else if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
+      input=-1;
+      if(++markers>count || line.getName()!=planner.nodes[pair.node+markers-1].name ||
+         integer(op,"end")>ingress)return 0;
+      first=std::min<I>(first,integer(op,"start"));
+    } else return 0;
+    if(op==graphRegion->before)break;
+  }
+  if(captures!=count || markers!=captures || fifo.back()!=graphRegion->before ||
+     first>=ingress || ingress-first+2*guard>end-start)return 0;
+
+  I windows=0,tiles=0,reductions=0;
+  const auto reserved=[](I sr){return sr>=16 && sr<32;};
+  for(auto *op=graphRegion->before->getNextNode();op;op=op->getNextNode()) {
+    if(llvm::isa<fc::schedule::BindingOp>(op)) {
+      if(op->hasAttr("cycle") || op->hasAttr("start"))return 0;
+      continue;
+    }
+    if(op->hasAttr("weight_ready_cycle"))return 0;
+    if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+      if(m.getOpcode()!="read" || !reserved(m.getPackedStream()) ||
+         integer(op,"cycle")<start)return 0;
+      // The mirrored final word can share a slice with a later read.
+      // Cover both banks, the complete transfer and both guard intervals.
+      if(used.count(m.getSlice()) &&
+         (!single || op->hasAttr("address_binding") ||
+          integer(op,"cycle")-start<ingress-first+2*guard+
+              (op->hasAttr("delay3")?3*(sl-1):0)))return 0;
+    } else if(llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+      auto backend=op->getAttrOfType<mlir::StringAttr>("backend");
+      auto params=op->getAttrOfType<mlir::DenseI32ArrayAttr>("parameter_streams");
+      // Reserve every byte of the result route even for a store
+      // that leaves the partial sum inside the accumulator.
+      const I result=integer(op,"result_stream",-1);
+      if(result<streams+low+4 || result+4>2*streams-ports.c2c_streams_per_direction ||
+         !backend || !params || !llvm::all_of(params.asArrayRef(),reserved) ||
+         !reserved(integer(op,"weight_stream")) || !reserved(integer(op,"weight_stream")+1) ||
+         !reserved(integer(op,"activation_stream")) || !reserved(integer(op,"activation_stream")+1) ||
+         integer(op,"cycle")<start)return 0;
+      if(backend.getValue()=="acc_store")++reductions;
+      else if(backend.getValue()!="store")return 0;
+      ++tiles;
+    } else if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
+      if(line.getName().starts_with("c2c.window.binding:")) {
+        if(integer(op,"start")!=ingress || integer(op,"end")!=start)return 0;
+        ++windows;
+      } else if(!line.getName().ends_with(".linear_projection") ||
+                integer(op,"start")<start || integer(op,"end")>end)return 0;
+    } else return 0;
+    projection.push_back(op);
+  }
+  if(windows!=1 || !reductions || tiles==reductions)return 0;
+
+  const auto shift=[&](mlir::Operation *op,I delta) {
+    for(auto key:{"cycle","start","end","ready_cycle","result_cycle"})
+      if(op->hasAttr(key))s.set(op,key,integer(op,key)+delta);
+  };
+  const I delay=start-advance+guard-first;
+  for(auto *op:fifo) {
+    shift(op,delay);
+    if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+      if(m.getOpcode()=="read")s.set(op,"packed_stream",low+m.getPackedStream()-16);
+    } else if(llvm::isa<fc::schedule::SxmOp>(op)) {
+      const I id=low+llvm::cast<mlir::IntegerAttr>(op->getAttrOfType<mlir::ArrayAttr>("source_streams")[0]).getInt()-16;
+      op->setAttr("source_streams",s.b.getI64ArrayAttr({id,id+1}));
+    }
+  }
+  for(auto *op:projection)shift(op,-advance);
+  for(I i=0;i<count;++i)publishGraphReady(pair.node+i,ingress+delay+guard);
+  const auto role=opening?"opening_inside_accumulation":
+      single?"padding_inside_accumulation":"panels_inside_accumulation";
+  physicalPlacements.push_back(J{{"node",ni},{"role",role},
+      {"first_node",pair.node},{"start",first+delay},{"end",ingress+delay},
+      {"advanced_by",advance}});
+  return advance;
+}
+
 bool finishGraphRegion() {
   if(!graphRegion)return false;
   auto mark=std::move(*graphRegion);
   graphRegion.reset();
+  previousPanels.reset();
+  if(mark.panelConsumer==mark.node+1 && mark.barrier=="fifo_panel_capture")
+    previousPanels=mark;
   llvm::SmallVector<mlir::Operation*> ops;
   for(auto *op=mark.before->getNextNode();op;op=op->getNextNode())ops.push_back(op);
   const auto all=llvm::ArrayRef<mlir::Operation*>(ops);
   const auto &stripe=planner.nodes[mark.node];
+  if(mark.panelConsumer<0 && stripe.gatheredFifo && stripe.mirroredJoin &&
+     mark.barrier=="dynamic_prefetch" && stripe.inputs.size()==1 &&
+     !stripe.fifoPanelRows && stripe.in.empty())
+    previousPanels=mark;
   auto whole=describePhysicalRegion(all,false,stripe.pairedPageSum,stripe.fifoTileTrain);
   if(stripe.residentStripeFirst>=0 &&
      planner.nodes[stripe.residentStripeFirst+stripe.residentStripeCount-1].opensActivationWindow) {
@@ -147,6 +375,30 @@ bool finishGraphRegion() {
       for(I id=streams-lanes;id<streams;++id)
         if(whole.windows.count("sr."+std::to_string(id)) || whole.windows.count("sr."+std::to_string(id+streams)))
           mark.barrier="dynamic_weight_stream";
+    }
+  }
+  // Track only consecutive, fully allocated FIFO captures in one epoch.
+  // An extra operation or a dynamic handoff blocks the move below.
+  auto prefix=std::move(openingCaptures);
+  openingCaptures.reset();
+  if(mark.panelConsumer<0 && mark.barrier=="dynamic_weight_stream" &&
+     stripe.residentComputeRegion && activeActivationPage<0 &&
+     stripe.gatheredFifo && !stripe.fifoPanelRows && !stripe.deviceTaskDrain &&
+     !stripe.drainedFifoTile && !stripe.residentAttention && stripe.parallel<0 &&
+     stripe.activationWindow<0 && stripe.in.empty() && stripe.inputs.size()==1 &&
+     stripe.outputs.size()==1 && stripe.outputs.front().dtype=="bf16" &&
+     stripe.inputs.front().dtype=="bf16" && !stripe.inputs.front().external()) {
+    if(!stripe.mirroredJoin && stripe.fifoCaptureSide==0)openingCaptures=mark;
+    else if(prefix && prefix->firstTransfer==mark.firstTransfer &&
+            prefix->firstTransferRegion==mark.firstTransferRegion) {
+      if(!stripe.mirroredJoin && stripe.fifoCaptureSide==1 && prefix->node==mark.node-1) {
+        prefix->panelConsumer=mark.node;
+        openingCaptures=std::move(prefix);
+      } else if(stripe.mirroredJoin && stripe.fifoCaptureSide==0 &&
+                prefix->node==mark.node-2 && prefix->panelConsumer==mark.node-1) {
+        prefix->panelConsumer=mark.node;
+        previousPanels=std::move(prefix);
+      }
     }
   }
   const std::string barrier=mark.barrier.empty()?whole.fenceReason:mark.barrier;
