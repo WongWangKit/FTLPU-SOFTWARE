@@ -68,6 +68,69 @@ std::optional<Tensor> batchedChannelFirstUnpack(const std::string &name,const Te
   for (I width=word-span;2*width>word;width-=span)
     if (patchRow%width==0) { consider(width); break; }
   if (bestSources.empty()) return std::nullopt;
+  // A FIFO capture can change its source word on each beat, but not
+  // hemisphere. Keep the selected raster width and the original output
+  // indices. Only regroup rows that use one bias word across all stripes.
+  auto groupByDrain=[&]() {
+    auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
+    if(!rne || !rne.getValue() || target.memory().hemispheres!=2 ||
+       x.refs.empty() || I(x.refs.size())!=x.size())return;
+    const auto first=x.refs.front();
+    if(first.node<0 || first.node>=I(nodes.size()))return;
+    const auto &bias=nodes[first.node];
+    if(!bias.projectionBias || bias.inputs.empty() || bias.inputs[0].shape!=x.shape ||
+       bias.inputs[0].dtype!="f32" || I(bias.outputs.size())!=(cols+word-1)/word)return;
+    const auto &acc=bias.inputs[0];
+    if(I(acc.refs.size())!=acc.size())return;
+    V side;
+    for(I b=0;b<I(bias.outputs.size());++b) {
+      const auto &y=bias.outputs[b];
+      if(y.dtype!="bf16" || y.shape!=V{x.shape[0],word})return;
+      const I col=b*word, live=std::min(word,cols-col);
+      // Match projectionBiasDrain using the actual page-local accumulator
+      // column. A different page can start a new physical stripe.
+      for(I t=0;t<x.shape[0];++t) {
+        const I at=t*cols+col;
+        const auto ref=x.refs[at], src=acc.refs[at];
+        if(ref.node!=first.node || ref.output!=b || ref.index!=t*word ||
+           !fc::plan::fifoWordView(x.refs,at,live,x.shape[0],word,word,false,-1) ||
+           src.node<0 || src.node>=first.node || src.output<0 ||
+           src.output>=I(nodes[src.node].outputs.size()))return;
+        const auto &page=nodes[src.node].outputs[src.output];
+        if(page.dtype!="f32" || page.shape.size()!=2 || page.shape[1]<=0 ||
+           page.shape[1]%(2*word) || src.index<0 || src.index%word ||
+           src.index+live>page.size())return;
+        const I owner=(src.index%page.shape[1])/word%2;
+        if(!t)side.push_back(owner);
+        else if(owner!=side.back())return;
+      }
+    }
+    for(auto &[lanes,indices]:bestPatterns) {
+      if(I(indices.size())<=word || lanes.empty())continue;
+      std::map<std::pair<I,I>,V> buckets;
+      I east=0;
+      for(I index:indices) {
+        const auto &row=bestSources[index];
+        if(row.size()!=lanes.size())break;
+        const auto [token,col]=row.front();
+        if(col<0 || col>=cols || col%word || lanes.front()+span>cols-col)break;
+        I k=0;
+        for(;k<I(lanes.size());++k)
+          if(lanes[k]!=lanes.front() || row[k]!=Source{token+k,col})break;
+        if(k!=I(lanes.size()))break;
+        const I owner=side[col/word];
+        buckets[{owner,col}].push_back(index);
+        if(!owner)++east;
+      }
+      // Only a complete east prefix leaves all old batch boundaries intact.
+      if(!east || east%word || east==I(indices.size()))continue;
+      V order;
+      for(const auto &entry:buckets)
+        order.insert(order.end(),entry.second.begin(),entry.second.end());
+      if(order.size()==indices.size())indices.swap(order);
+    }
+  };
+  groupByDrain();
   const auto &patterns=bestPatterns;
   const auto &sources=bestSources;
   std::vector<Tensor> words(sources.size());

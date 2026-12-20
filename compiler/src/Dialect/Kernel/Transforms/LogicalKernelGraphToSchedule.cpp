@@ -13353,12 +13353,13 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
        boundaryRne && boundaryRne.getValue()));
   planner.residentHeadRotary=allowNativeVxm && planner.canUseResidentHeadRotary(function);
   const bool gatedProjection=allowNativeVxm && gated();
-  planner.shortVideoIngress=allowNativeVxm && planner.canPackShortVideo(function) &&
-      !module->hasAttr("ftlpu.norm_distributed16") && !module->hasAttr("ftlpu.vector_bf16_spill") &&
-      !function->hasAttr("ftlpu.vector_bf16_spill");
-  if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress) {
+  const bool allowNativeVideo=allowNativeVxm && !module->hasAttr("ftlpu.norm_distributed16") &&
+      !module->hasAttr("ftlpu.vector_bf16_spill") && !function->hasAttr("ftlpu.vector_bf16_spill");
+  planner.shortVideoIngress=allowNativeVideo && planner.canPackShortVideo(function);
+  planner.videoEgress=allowNativeVideo && planner.canUnpackNormalizedVideo(function);
+  if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress || planner.videoEgress) {
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
-    if(gatedProjection || planner.shortVideoIngress) policies.set("ftlpu.native_output_pieces",streamVxm);
+    if(gatedProjection || planner.shortVideoIngress || planner.videoEgress) policies.set("ftlpu.native_output_pieces",streamVxm);
     policies.set("ftlpu.sxm_wide",streamVxm);
     policies.set("ftlpu.vector_fp32_ingress",streamVxm);
     policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
