@@ -6,6 +6,35 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
                         Key key, mlir::DictionaryAttr prototype) {
   const I index=key.first,output=key.second;
+  // A partial sum can outlive several later reductions. Sharing a
+  // slice and bank with the next weight page blocks its receive queue
+  // even when the rows are disjoint. Prefer a non-weight slice, and
+  // keep every legal candidate for the ordinary allocation fallback.
+  if (weightPingPong && planner.usedAlternateSumPages && output==0 &&
+      index>=0 && index+1<I(planner.nodes.size()) && prototype &&
+      text(prototype,"kind")=="fp32_hemisphere_pair_planar") {
+    auto &current=planner.nodes[index];
+    const auto &next=planner.nodes[index+1];
+    if (current.function && current.outputs.size()==1 &&
+        current.outputs[0].dtype=="f32" && next.in.size()==2 && next.in[1] &&
+        field(next.in[1],"page_consumer_node",-1)==index+1 &&
+        text(next.in[1],"kind")=="w8a16_mxm_weight_striped") {
+      auto tasks=current.function.getOps<fc::tensor::ProjectionTaskOp>();
+      if (llvm::hasSingleElement(tasks)) {
+        auto cfg=(*tasks.begin()).getConfig();
+        auto reduction=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+        if (reduction && field(reduction,"first_k")+field(cfg,"k")==field(reduction,"total_k")) {
+          const auto ids=slices(next.in[1]);
+          auto trial=request;
+          std::erase_if(trial.candidates,[&](const auto &candidate) {
+            return llvm::any_of(candidate.slices,[&](I id){return weightSlotSlices.count(id) || llvm::is_contained(ids,id);});
+          });
+          if (!trial.candidates.empty() && trial.candidates.size()!=request.candidates.size())
+            if (auto home=resources.allocate(trial))return home;
+        }
+      }
+    }
+  }
   // A captured input word can start while the preceding conversion is
   // still active. Keep its read slices available at both ends of the
   // conversion when the normal planner can do so without spilling.

@@ -19,20 +19,7 @@ std::set<I> independentProjectionScales;
 
 PageSumRegion pageSumRegion(const Tensor &operand,I pairIndex,bool opposite=false) const {
   const I word=s.target.memory().bytes_per_word;
-  if(opposite && (pairIndex || operand.shape!=V{word,2*word}))
-    throw GraphPairedSumRetry("opposite local sum requires exactly one word pair");
-  const auto element=[&](I index) {
-    // Prove physical E/W order by visiting the logical high word first.
-    if(opposite)index=((index/word)^1)*word+index%word;
-    const auto r=operand.refs[index];
-    return fc::plan::PageSumElement{{r.node,r.output},r.index};
-  };
-  const auto first=element(pairIndex*2*word);
-  const auto &source=planner.nodes.at(first.source.first).outputs.at(first.source.second);
-  if (source.dtype=="f32")
-    if (auto region=fc::plan::planPageSumRegion(operand.shape,source.shape,word,pairIndex,first,element))
-      return *region;
-  throw GraphPairedSumRetry("partial sum crosses a producer or changes native FP32 word order");
+  return checkedPageSumRegion(planner,operand,word,pairIndex,opposite);
 }
 
 // Place the later page's writeback on queues that its binary VXM reader

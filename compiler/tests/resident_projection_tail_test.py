@@ -69,11 +69,99 @@ def check(plan):
             assert record == (i * 320, src, 320, 1)
         if not col:
             first = rhs
+    for col in range(0, 5120, 640):
+        for name in (f"ffn.w2.kpage7680.sum{col}", f"ffn.w2.kpage11520.sum{col}.fp32"):
+            record = tile_record(plan, name)
+            assert "previous_row_chain_input = 0 : i64" in record
     return west, first, view
+
+
+def tile_record(plan, name):
+    header = plan.split("\n", 1)[0]
+    marker = f'tile = "{name}"'
+    assert header.count(marker) == 1
+    offset = header.index(marker)
+    return header[header.rindex("{drain =", 0, offset):header.index("}", offset) + 1]
+
+
+def check_sums(root, graph):
+    # W2 has four independent FP32 reductions. Finish the weight pages
+    # first, then sum each column band in K order and round exactly once.
+    nodes = graph["nodes"]
+    names = []
+    for col in range(0, 5376, 640):
+        names.extend([f"ffn.w2.kpage3840.sum{col}", f"ffn.w2.kpage7680.sum{col}",
+                      f"ffn.w2.kpage11520.sum{col}.fp32", f"ffn.w2.kpage11520.sum{col}"])
+    tail = nodes[-len(names):]
+    assert [node["name"] for node in tail] == names
+    assert max(w["consumer_node"] for w in graph["weight_page_placements"]) < tail[0]["node"]
+    assert graph["native_output_archive_copies"] == 0
+    ops = []
+    results = []
+    with (root / "decoder_layer.schedule.mlir").open(encoding="utf-8") as f:
+        for line in f:
+            if "ftlpu.schedule.mem_transfer " in line:
+                cycle = int(re.search(r"cycle = (\d+)", line)[1])
+                if cycle >= tail[0]["nominal_start"]:
+                    op = {k: int(v) for k, v in re.findall(r"(\w+) = (-?\d+) : i64", line)}
+                    assert op["wave_count"] == op["group_count"] == 1
+                    ops.append((cycle, 'opcode = "read"' in line, op))
+            elif 'role = "result"' in line and "output_pieces = [" in line:
+                results.append(line)
+    ops.sort(key=lambda item: item[0])
+    writes = {}
+    reads = set()
+    for cycle, read, op in ops:
+        queue = op["hemisphere"], op["slice"], op["bank"]
+        owner = next((i for i, n in enumerate(tail)
+                      if n["nominal_start"] <= cycle < n["nominal_end"]), None)
+        # The 256-column remainder has its own gather. For the full
+        # bands each retained left plane must come from the prior sum.
+        direct = (owner is not None and owner < len(tail) - 4 and owner % 4 in (1, 2)
+                  and op["repeat_interval"] == 6 and op["packed_stream"] % 4 < 2)
+        for j in range(op["repeat_count"]):
+            key = (*queue, op["address"] + j * op["address_stride"])
+            issue = cycle + j * op["repeat_interval"]
+            if not read:
+                writes[key] = owner, issue, op["repeat_interval"]
+            elif direct:
+                previous, ready, interval = writes[key]
+                assert previous == owner - 1 and interval == 6 and ready < issue
+                assert (owner, key) not in reads
+                reads.add((owner, key))
+    assert Counter(i for i, _ in reads) == Counter({i: 320 * 2 * 4 for i in range(32) if i % 4 in (1, 2)})
+
+    # The last band folds logical rows 160..319 onto the west word.
+    result, = results
+    text = result.split("output_pieces = [", 1)[1].split("}], slices =", 1)[0] + "}"
+    pieces = re.findall(r"\{[^{}]*\}", text)
+    assert ", ".join(pieces) == text and len(pieces) == 320 * 17
+    seen = set()
+    for i, piece in enumerate(pieces):
+        row, word = divmod(i, 17)
+        band, side = divmod(word, 2)
+        if word == 16:
+            side = row // 160
+        producer = 4 * band + 3
+        home, = tail[producer]["direct_output_layouts"]
+        address = home["base_row"] + row + (320 if word < 16 and side else 0)
+        fields = dict(re.findall(r"(\w+) = (\d+) : i64", piece))
+        assert fields["instruction_count"] == fields["address_stride"] == "1"
+        assert int(fields["base_row"]) == address and int(fields["bank"]) == home["bank"]
+        assert f'slices = {home["slices"]}' in piece and 'kind = "fp16_pair_planar"' in piece
+        fabric = "west" if side else "east"
+        assert f'hemisphere = "{fabric}"' in piece
+        assert f'storage_shape = [1, {256 if word == 16 else 320}]' in piece
+        for plane in home["slices"]:
+            key = side, plane, home["bank"], address
+            assert key not in seen and writes[key][0] == producer
+            seen.add(key)
+    assert len(seen) == 10880
 
 
 def check_captures(root):
     graph = json.loads((root / "graph_plan.json").read_bytes())
+    check_sums(root, graph)
     regions = [r for r in graph["physical_schedule"]["regions"]
                if r.get("role", "").endswith("_inside_accumulation")]
     counts = {"opening_inside_accumulation": 3, "panels_inside_accumulation": 2,
@@ -152,7 +240,20 @@ def main():
     staged = west.replace('kind = "direct_read"', 'kind = "copy"').replace(
         "read_projection_words", "gather_projection_activation_words")
     shifted = west.replace("1920, 0, 320, 1,", "1920, 1, 320, 1,", 1)
+    name = "ffn.w2.kpage7680.sum0"
+    record = tile_record(plan, name)
+    key = "previous_row_chain_input = "
+    wrong_port = record.replace(key + "0 : i64", key + "1 : i64")
+    signed = record.replace(key + "0 : i64", key + "0 : si64")
+    wide = record.replace(key + "0 : i64", key + "18446744073709551616 : i128")
+    tail = "ffn.w2.kpage11520.sum5120.fp32"
+    narrow = tile_record(plan, tail)
+    forced = narrow.replace("projections =", key + "0 : i64, projections =")
     for label, bad, diagnostic in (
+        ("wrong-port", plan.replace(record, wrong_port), "invalid saved overlap constraints at " + name),
+        ("signed-port", plan.replace(record, signed), "invalid saved page sum operand at " + name),
+        ("wide-port", plan.replace(record, wide), "invalid saved page sum operand at " + name),
+        ("narrow-band", plan.replace(narrow, forced), "invalid saved overlap constraints at " + tail),
         ("mistyped", plan.replace(MARKER, MARKER + " = true"), "invalid split activation selection"),
         ("staged", plan.replace(west, staged), "split activation requires a direct projection word per source"),
         ("bad-rows", plan.replace(PAIRED, PAIRED + " = true"), "invalid paired row selection"),

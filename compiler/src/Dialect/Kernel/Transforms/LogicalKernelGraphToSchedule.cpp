@@ -5059,6 +5059,7 @@ public:
       planProjectionVectorOverlap(p,finals);
       orderResidentProducts(p,finals);
       orderSplitRowPrefix(p,finals);
+      orderTerminalPageSums(p,finals);
       if (p.kernelHandoffPlan) saveTileOrder(p,*p.kernelHandoffPlan,finals);
       indexTileReaders();
       planPlanarHandoffs();
@@ -10332,12 +10333,16 @@ public:
           const auto first=src.out.at(0);
           if(node.inputs.size()==2) {
             const auto rhs=node.inputs[1].refs.front();
+            const bool local=node.projectionPageSum && localSumRhs.count(ni);
+            if(node.projectionPageSum && (!local || localSumRhs.at(ni).source!=Key{rhs.node,rhs.output}))
+              throw GraphSramAllocationFailure("return to planning: missing native page sum pair at "+node.name);
             if(prev.getInt()!=0 || port!=first || text(port,"hemisphere")!="both" ||
                text(node.in.at(1),"hemisphere")!="both" ||
-               text(port,"kind")!="fp32_quad_planar" || text(node.in.at(1),"kind")!="fp32_quad_planar" ||
-               node.in.at(1)!=planner.nodes.at(rhs.node).out.at(rhs.output) ||
+               text(port,"kind")!="fp32_quad_planar" ||
+               text(node.in.at(1),"kind")!=(local?"fp32_hemisphere_pair_planar":"fp32_quad_planar") ||
+               node.in.at(1)!=(local?localRowSumView(ni,1):planner.nodes.at(rhs.node).out.at(rhs.output)) ||
                node.in.at(1).get("native_read_home") || port.get("planar_read") ||
-               node.in.at(1).get("planar_read") || overlap(port,node.in.at(1)))
+               (!local && node.in.at(1).get("planar_read")) || overlap(port,node.in.at(1)))
               throw GraphSramAllocationFailure("return to planning: binary split-row operands need distinct direct ports at "+node.name);
           }
           const I inputRows=node.inputs.at(prev.getInt()).shape.at(0);
@@ -10982,7 +10987,12 @@ public:
   };
   std::vector<OutputHome> outputHomes;
 
-  void bindPublicOutputs(const std::map<I,Static> &returnedInputs) {
+  // A single terminal view can use the two physical owners directly. Mark
+  // only producers covered by a complete, validated output-piece walk.
+  std::set<I> localPageExports;
+
+  void bindPublicOutputs(const std::map<I,Static> &returnedInputs,
+                         mlir::func::FuncOp suppliedTensor) {
     // Public gathers start after the final tile drains. Reconstruct its live
     // set before assigning any egress rows, then restore the tile live set.
     auto tileLive=live;
@@ -11146,6 +11156,56 @@ public:
       // construct an on-chip archive just for host validation. This is only
       // an output binding, never a replacement for a consumer layout.
       if (!persistentKeyPrefix && !identity && (value.dtype=="bf16" || value.dtype=="f32")) {
+        // A saved single-side Tensor keeps its old peer copies. The final
+        // physical result check below still verifies every bound address.
+        const auto useOwners = [&]() {
+          if(value.dtype!="bf16" || value.shape.size()!=2 || finals.size()!=1 ||
+             externalOutputs.size()!=1 || value.refs.empty() || pairedSumRounds.empty())
+            return false;
+          if(suppliedTensor) {
+            bool east=false,west=false;
+            for(auto result:suppliedTensor.getOps<fc::tensor::BoundResultViewOp>()) {
+              auto home=result->getAttrOfType<mlir::DictionaryAttr>("export_placement");
+              if(!home)return false;
+              auto list=home.getAs<mlir::ArrayAttr>("output_pieces");
+              if(!list)return false;
+              for(auto attr:list) {
+                auto piece=llvm::dyn_cast<mlir::DictionaryAttr>(attr);
+                if(!piece)return false;
+                auto side=piece.getAs<mlir::StringAttr>("hemisphere");
+                if(!side)return false;
+                east|=side.getValue()=="east";
+                west|=side.getValue()=="west";
+              }
+            }
+            if(!east || !west)return false;
+          }
+          for(Key key:value.refs.producers()) {
+            if(key.second!=0 || !pairedSumRounds.count(key.first) ||
+               consumersByValue.count(key) || retainedOutputHomes.count(key) ||
+               !last.count(key) || last.at(key)<I(planner.nodes.size()) ||
+               !cache.count(key))return false;
+            const auto &node=planner.nodes.at(key.first);
+            if(!node.function || !node.replicateColumns || node.outputs.size()!=1 ||
+               node.pairedColumnReader<0 || node.pairedColumnReader>1 ||
+               node.materializedView || node.deviceTaskDrain || node.parallel>=0 ||
+               node.activationWindow>=0 || node.function->hasAttr("ftlpu.imem_drain_after"))
+              return false;
+            const auto &part=node.outputs.front();
+            auto home=cache.at(key);
+            const I word=s.target.memory().bytes_per_word;
+            if(part.dtype!="bf16" || part.shape.size()!=2 || part.shape[1]!=2*word ||
+               part.shape[0]<=0 || node.out.at(0)!=home ||
+               text(home,"hemisphere")!="both" || text(home,"kind")!="fp16_pair_planar" ||
+               slices(home).size()!=2 || home.get("partition_row_sides") ||
+               field(home,"instruction_count")!=2*part.shape[0] ||
+               field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
+               home.get("storage_shape") || home.get("storage_offset") ||
+               home.get("planar_read") || home.get("native_read_home"))return false;
+          }
+          return true;
+        }();
+        bool haveEast=false,haveWest=false;
         llvm::SmallVector<mlir::Attribute> pieces;
         mlir::DictionaryAttr firstPlacement;
         std::set<std::tuple<I,I,I,I>> physicalRows;
@@ -11229,6 +11289,15 @@ public:
             group=lanes;
             paired=false;
           } else if(paired)count=count/nativeGroup*nativeGroup;
+          if(useOwners) {
+            // The two columns are stored at distinct row offsets even
+            // though only one hemisphere has computed each column.
+            count=std::min(count,lanes);
+            const bool west=column/lanes==planner.nodes[ref.node].pairedColumnReader;
+            haveEast|=!west;
+            haveWest|=west;
+            p=s.change(p,J{{"hemisphere",west?"west":"east"}});
+          }
           const I wordsInRun=(count+group-1)/group;
           const I base=field(p,"base_row")+column/nativeGroup*rows+row;
           if(base+(wordsInRun-1)*rows>=s.target.memory().words_per_bank) {direct=false;break;}
@@ -11239,13 +11308,14 @@ public:
               direct &= physicalRows.emplace(h,slice,field(p,"bank"),base+word*rows).second;
           if(!direct)break;
           p=s.change(p,J{{"base_row",base},{"instruction_count",wordsInRun},
-              {"address_stride",rows},{"storage_shape",s.array({1,count})}});
+              {"address_stride",useOwners?I(1):rows},{"storage_shape",s.array({1,count})}});
           if(!paired && text(p,"hemisphere")=="both")p=s.change(p,J{{"hemisphere","west"}});
           if(!firstPlacement)firstPlacement=p;
           // Adjacent logical words from one producer form one strided C2C
           // piece. Do not emit a separate diagnostic binding for every row.
           bool merged=false;
-          if(!pieces.empty()) {
+          // Each owner-specific piece names one word on its actual side.
+          if(!useOwners && !pieces.empty()) {
             auto prior=llvm::cast<mlir::DictionaryAttr>(pieces.back());
             const I words=field(prior,"instruction_count"),more=count/group;
             const I stride=words==1?base-field(prior,"base_row"):field(prior,"address_stride");
@@ -11263,7 +11333,10 @@ public:
           if(!merged)pieces.push_back(p);
           at+=count;
         }
-        if(direct && at==value.size() && !pieces.empty() && pieces.size()<=1048576) {
+        if(direct && at==value.size() && !pieces.empty() && pieces.size()<=1048576 &&
+           (!useOwners || (haveEast && haveWest))) {
+          if(useOwners)
+            for(Key key:value.refs.producers())localPageExports.insert(key.first);
           auto attrs=mlir::NamedAttrList(firstPlacement.getValue());
           attrs.erase("storage_shape");
           attrs.set("output_pieces",s.b.getArrayAttr(pieces));
@@ -12175,7 +12248,7 @@ public:
     }
     // Check read-port conflicts before publishing a physical Tensor.
     auto handoffReport=reportPlanarHandoffs();
-    bindPublicOutputs(returnedInputs);
+    bindPublicOutputs(returnedInputs,suppliedTensor);
     if (suppliedTensor) {
       peerRelayBindings=suppliedTensor->getAttrOfType<mlir::ArrayAttr>("ftlpu.bound_peer_relays");
       if (!peerRelayBindings || peerRelayBindings.size()!=planner.nodes.size()+1)
@@ -13068,7 +13141,8 @@ public:
             s.emit("timeline",J{{"name","imem.drain.after."+node.name},{"start",s.cursor-1},{"end",s.cursor}});
         }
       }
-      if(node.pairedColumnReader>=0 && node.replicateColumns && !deferredPeerColumns.count(ni)) {
+      if(node.pairedColumnReader>=0 && node.replicateColumns &&
+         !deferredPeerColumns.count(ni) && !localPageExports.count(ni)) {
         const auto output=node.out.at(0);
         const I rows=node.outputs.at(0).shape[0];
         if(text(output,"hemisphere")!="both" || field(output,"instruction_count")!=2*rows ||

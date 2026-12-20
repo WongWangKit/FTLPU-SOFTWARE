@@ -1018,6 +1018,63 @@ static bool sharedRowChainReader(Planner &p,I next,I last) {
          rhs.refs.isWholeProducer(ref,rhs.size());
 }
 
+// Use the same logical word proof when selecting a chain and when
+// resolving the paired projection's physical input.
+static fc::plan::PageSumRegion checkedPageSumRegion(Planner &planner,const Tensor &operand,
+                                                 I word,I pairIndex,bool opposite) {
+  if(opposite && (pairIndex || operand.shape!=V{word,2*word}))
+    throw GraphPairedSumRetry("opposite local sum requires exactly one word pair");
+  const auto element=[&](I index) {
+    // Prove physical E/W order by visiting the logical high word first.
+    if(opposite)index=((index/word)^1)*word+index%word;
+    const auto r=operand.refs[index];
+    return fc::plan::PageSumElement{{r.node,r.output},r.index};
+  };
+  const auto first=element(pairIndex*2*word);
+  const auto &source=planner.nodes.at(first.source.first).outputs.at(first.source.second);
+  if (source.dtype=="f32")
+    if (auto region=fc::plan::planPageSumRegion(operand.shape,source.shape,word,pairIndex,first,element))
+      return *region;
+  throw GraphPairedSumRetry("partial sum crosses a producer or changes native FP32 word order");
+}
+
+// The second operand may be a subrange of an earlier projection. It
+// must name exactly one native pair, in the reader's hemisphere order.
+// Only the complete single-use accumulator on the left is carried.
+static bool chainsLocalPageSum(Planner &p,I i) {
+  const I word=p.target.memory().bytes_per_word;
+  auto &src=p.nodes[i-1];
+  auto &dst=p.nodes[i];
+  if(!p.usedAlternateSumPages || p.pageSumPlacement==PageSumPlacement::Independent ||
+     !src.projectionPageSum || !dst.projectionPageSum ||
+     src.pairedPageSum || dst.pairedPageSum || src.replicateColumns ||
+     src.inputs.size()!=2 || dst.inputs.size()!=2 ||
+     src.outputs.size()!=1 || dst.outputs.size()!=1 ||
+     dst.inactiveSumSide>=0 || src.inactiveSumSide>=0 ||
+     src.activationWindow>=0 || dst.activationWindow>=0 ||
+     src.parallel>=0 || dst.parallel>=0 || src.deviceTaskDrain || dst.deviceTaskDrain ||
+     src.pairedColumnReader<0 || dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
+     src.materializedView || dst.materializedView)return false;
+  const auto &lhs=dst.inputs[0], &rhs=dst.inputs[1];
+  if(lhs.external() || rhs.external() || lhs.refs.empty() || rhs.refs.empty() ||
+     lhs.shape!=V{word,2*word} || rhs.shape!=lhs.shape ||
+     src.outputs[0].shape!=lhs.shape || dst.outputs[0].shape!=lhs.shape ||
+     lhs.dtype!="f32" || rhs.dtype!="f32" || src.outputs[0].dtype!="f32" ||
+     dst.outputs[0].dtype!="f32")return false;
+  auto l=lhs.refs.front(),r=rhs.refs.front();
+  if(l.node!=i-1 || l.output || l.index || !lhs.refs.isWholeProducer(l,lhs.size()) ||
+     r.node<0 || r.node>=i-1 || r.output || r.index<0 || I(rhs.refs.size())!=rhs.size())
+    return false;
+  auto &owner=p.nodes.at(r.node);
+  if(owner.projectionPageFamily<0 || owner.outputs.size()!=1 || !owner.function ||
+     !llvm::hasSingleElement(owner.function.getOps<fc::tensor::ProjectionTaskOp>()))return false;
+  try {
+    const auto view=checkedPageSumRegion(p,rhs,word,0,dst.pairedColumnReader==1);
+    return view.source==Key{r.node,r.output} && view.rows==word &&
+        residentRowChainPlanes(p,src)==V(9,4) && residentRowChainPlanes(p,dst)==V(9,4);
+  } catch(const GraphPairedSumRetry &) {return false;}
+}
+
 static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &results,
                                       std::set<I> *shared=nullptr) {
   std::map<I,I> readers;
@@ -1026,6 +1083,10 @@ static std::map<I,I> rowChainReaders(Planner &p,const std::vector<Tensor> &resul
   for(I i=1;i<I(p.nodes.size());++i) {
     auto &src=p.nodes[i-1];
     auto &dst=p.nodes[i];
+    if(uses[i-1]==1 && chainsLocalPageSum(p,i)) {
+      readers[i]=0;
+      continue;
+    }
     // Only retain a binary left input if the full right operand
     // already has a producer. Its queues can then be reserved before
     // allocating the left producer's additional output slices.
@@ -1482,14 +1543,19 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     if(cfg.contains("previous_row_chain_input")) {
       auto prev=cfg.getAs<mlir::IntegerAttr>("previous_row_chain_input");
       auto it=rowInputs.find(i);
+      // Validate the type before extracting a signed 64-bit index.
+      if(n.projectionPageSum && (!prev || !prev.getType().isSignlessInteger(64)))
+        throw std::runtime_error("invalid saved page sum operand at "+n.name);
       if(!n.module || !prev || it==rowInputs.end() || it->second!=prev.getInt() || !i)
         throw std::runtime_error("invalid saved overlap constraints at "+n.name);
       auto &src=p.nodes[i-1];
       auto a=src.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
       auto z=n.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
       if(!a || !z || src.deviceTaskDrain)throw std::runtime_error("invalid saved overlap constraints at "+n.name);
-      // Sharing a result with a later reader requires all four
-      // row chains on both ends, including on replay of an older Plan.
+      // Paired sums retain all three auxiliary FP32 quarters. A shared
+      // unary seed likewise needs four heads on both ends of the edge.
+      if(n.projectionPageSum && (a.size()!=9 || z.size()!=9))
+        throw std::runtime_error("invalid saved page sum row chains at "+n.name);
       if(shared.count(i) && (a.size()!=6 || z.size()!=6))
         throw std::runtime_error("invalid saved overlap constraints at "+n.name);
       if(a.size()/(src.inputs.size()+1)!=z.size()/(n.inputs.size()+1)) {
@@ -1539,4 +1605,82 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
     n.preferSplitPeerRhs=true;
   }
   verifySplitRowWindows(p,true);
+}
+
+// Keep independent accumulator waves together before reducing their outputs.
+// The order within each wave and within each FP32 sum must stay unchanged.
+static void orderTerminalPageSums(Planner &p,std::vector<Tensor> &results) {
+  if(!p.usedAlternateSumPages || !p.usedRemainderRows || results.size()!=1 ||
+     results[0].external() || results[0].dtype!="bf16")return;
+  const I count=p.nodes.size();
+  const auto uses=rowChainUseCounts(p,results);
+  std::vector<V> groups;
+  V assigned(count);
+  I first=count;
+  for(I i=1;i<count;++i) {
+    auto &cast=p.nodes[i];
+    if(!convertsPairedPageSum(p.nodes[i-1],cast,i-1))continue;
+    V chain{i};
+    assigned[i]=1;
+    for(I j=i-1;j>=0;) {
+      auto &sum=p.nodes[j];
+      if(!sum.projectionPageSum)break;
+      if(assigned[j] || uses[j]!=1 || !sum.function || sum.pairedPageSum ||
+         sum.replicateColumns || sum.pairedColumnReader<0 || sum.inputs.size()!=2 ||
+         sum.outputs.size()!=1 || sum.outputs.front().dtype!="f32" ||
+         sum.outputs.front().shape!=cast.outputs.front().shape)return;
+      auto &x=sum.inputs.front();
+      if(x.external() || x.refs.empty() || x.dtype!="f32" ||
+         x.shape!=sum.outputs.front().shape)return;
+      assigned[j]=1;
+      first=std::min(first,j);
+      chain.push_back(j);
+      const auto ref=x.refs.front();
+      if(ref.node<0 || ref.node>=j)return;
+      if(!p.nodes[ref.node].projectionPageSum)break;
+      if(ref.output || ref.index || !x.refs.isWholeProducer(ref,x.size()))return;
+      j=ref.node;
+    }
+    if(chain.size()<3)return;
+    std::reverse(chain.begin(),chain.end());
+    groups.push_back(std::move(chain));
+  }
+  if(groups.size()<2)return;
+  V order;
+  for(I i=0;i<first;++i)order.push_back(i);
+  I waves=0;
+  for(I i=first;i<count;++i) {
+    auto &n=p.nodes[i];
+    if(!n.function || n.recurrent || n.deviceTaskDrain || n.drainedFifoTile ||
+       n.parallel>=0 || n.activationWindow>=0 || n.opensActivationWindow ||
+       n.projectionVectorMember || n.projectionConvGroup>=0 || n.projectionSolvePeer>=0 ||
+       n.function->hasAttr("ftlpu.imem_drain_after"))return;
+    if(assigned[i])continue;
+    auto tasks=n.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if(!llvm::hasSingleElement(tasks) || n.inputs.size()!=2 ||
+       n.inputs[0].external() || !n.inputs[1].external() || n.inputs[1].dtype!="i8")return;
+    auto reduction=(*tasks.begin()).getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
+    if(!reduction)return;
+    ++waves;
+    order.push_back(i);
+  }
+  if(!waves)return;
+  for(const auto &group:groups)order.insert(order.end(),group.begin(),group.end());
+  if(I(order.size())!=count)return;
+  V position(count,-1);
+  for(I i=0;i<count;++i) {
+    if(position[order[i]]>=0)return;
+    position[order[i]]=i;
+  }
+  for(I i=first;i<count;++i) {
+    const auto available=[&](const Tensor &x) {
+      for(auto k:x.refs.producers())
+        if(k.first>=0 && position.at(k.first)>=position[i])return false;
+      return true;
+    };
+    auto &n=p.nodes[i];
+    if(!llvm::all_of(n.inputs,available) ||
+       (n.materializedView && !available(*n.materializedView)))return;
+  }
+  applyGraphOrder(p,results,order);
 }
