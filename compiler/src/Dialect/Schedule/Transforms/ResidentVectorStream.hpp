@@ -262,9 +262,15 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
            heldLhs || heldRhs || lhs.access || rhs.access || length!=2 ||
            function->hasAttr("ftlpu.reuse_row_chain_ports")))
             return op.emitError("invalid split half RHS");
+        const bool projectedLhs=function->hasAttr("ftlpu.projected_row_lhs");
         const bool projectedRhs=function->hasAttr("ftlpu.projected_row_rhs");
+        if(projectedLhs && (!projectedRhs || previousInput || !lhs.access ||
+           lhs.access->offset || lhs.access->rowStride!=1 || lhs.access->rowChunk!=rows ||
+           lhs.access->columnStride))
+            return op.emitError("invalid projected row LHS");
         if(projectedRhs && (!binary || !fullL || !fullR || narrow || kind!="add" ||
-           reduce || heads!=4 || chain.size()!=1 || !previousInput || previousInput.getInt()!=0 ||
+           reduce || heads!=4 || chain.size()!=1 ||
+           (!projectedLhs && (!previousInput || previousInput.getInt()!=0)) ||
            continuations || subdivide || heldLhs || heldRhs || peer || seedRead || seedWrite ||
            !rhs.access || rhs.access->offset || rhs.access->rowStride!=1 ||
            rhs.access->rowChunk!=rows || rhs.access->columnStride))
@@ -318,7 +324,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             }
             if(seedRead)continue; // the high half is already present in scratch(1,0)
             if(previousInput && i==previousInput.getInt())continue;
-            if(projectedRhs && i==1)continue;
+            if((projectedRhs && i==1) || (projectedLhs && i==0))continue;
             if(((peer || heldRhs) && i==1) || (heldLhs && !i))continue;
             for(int k=1;k<heads;++k) {
                 auto end=copy(h,scratch(k,i),(i?fullR:fullL)?4:2,side,(k-1)*count,

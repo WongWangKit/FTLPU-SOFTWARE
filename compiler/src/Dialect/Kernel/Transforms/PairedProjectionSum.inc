@@ -30,6 +30,8 @@ void reservePairedSumPeers(Key producer,llvm::ArrayRef<I> consumers,
   for (I user:consumers) {
     const auto &consumer=planner.nodes[user];
     if (!consumer.pairedPageSum && !pageSumReads.count({user,0,0})) continue;
+    // The peer's auxiliary queues are read by the very same add.
+    excludeProjectionBands(user,busy);
     for (I col=0;col<consumer.inputs[0].shape[1];col+=pair) {
       for (I arg=0;arg<2;++arg) {
         if (pageSumReads.at({user,arg,col/pair}).source!=producer) continue;
@@ -241,9 +243,12 @@ void emitPairedProjectionSum(I ni) {
 
 // Keep the first quarter in the native result. Each additional home holds
 // the same quarter of both consecutive column pairs, at offsets 0 and M/4.
-// Only two private complete local RHS views can consume this split result.
+// Only two complete private views of the same input port can consume
+// this split result. The first add may take two such projections. Later
+// adds have an already resident left operand and take one projection.
 bool tryProjectionBands=false, usedProjectionBands=false;
-std::map<I,std::vector<mlir::DictionaryAttr>> projectedRight;
+bool tryFirstAddBands=false, usedFirstAddBands=false;
+std::map<I,std::vector<mlir::DictionaryAttr>> projectedLeft, projectedRight;
 void planProjectionBands(Key key,llvm::ArrayRef<I> users,
                          std::vector<mlir::DictionaryAttr> busy,mlir::DictionaryAttr &dest) {
   const I word=s.target.memory().bytes_per_word;
@@ -271,15 +276,33 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
      config.contains("yield_before_final_compute") || (stripes && stripes.getInt()!=1) ||
      !fc::target::NativeProjectionTiming::fits(s.target) ||
      n.in.size()<2 || text(n.in[1],"kind")!="w8a16_mxm_weight_striped")return;
+  const bool firstAdd=!localSumRhs.count(users.front());
+  if(firstAdd && !tryFirstAddBands)return;
+  I operand=1;
   for(I j=0;j<2;++j) {
-    auto it=localSumRhs.find(users[j]);
-    if(it==localSumRhs.end() || it->second.source!=key || it->second.row ||
-       it->second.rows!=word || it->second.column!=2*word*j)return;
-    auto &u=planner.nodes.at(users[j]);
+    const I user=users[j];
+    auto &u=planner.nodes.at(user);
     if(!u.function || u.deviceTaskDrain || !u.projectionPageSum || u.parallel>=0 ||
-       !u.function->hasAttr("ftlpu.previous_row_chain_input") ||
        u.function->hasAttr("ftlpu.imem_drain_after") || u.inputs.size()!=2 ||
-       u.inputs.front().refs.empty() || u.inputs.front().refs.front().node!=users[j]-1)return;
+       u.inputs.front().refs.empty() || u.outputs.size()!=1 ||
+       u.outputs[0].shape!=V{word,2*word} || u.outputs[0].dtype!="f32")return;
+    auto prev=u.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
+    const PageSumRegion *view=nullptr;
+    if(firstAdd) {
+      if(prev || localSumRhs.count(user) || u.pairedPageSum ||
+         !u.function->hasAttr("ftlpu.row_chain_planes"))return;
+      auto left=pageSumReads.find({user,0,0}), right=pageSumReads.find({user,1,0});
+      if(left==pageSumReads.end() || right==pageSumReads.end() ||
+         left->second.source==right->second.source)return;
+      if(!j)operand=left->second.source==key?0:1;
+      view=operand?&right->second:&left->second;
+    } else {
+      auto it=localSumRhs.find(user);
+      if(it==localSumRhs.end() || !prev || prev.getInt()!=0 ||
+         u.inputs.front().refs.front().node!=user-1)return;
+      view=&it->second;
+    }
+    if(view->source!=key || view->row || view->rows!=word || view->column!=2*word*j)return;
   }
   for(I k=key.first+1;k<users.back();++k)
     if(planner.nodes[k].deviceTaskDrain)return;
@@ -289,6 +312,8 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
     if(!next || next.get("name")!=s.b.getStringAttr("graph."+std::to_string(key.first)+":-760"))return;
   }
   usedProjectionBands=true;
+  if(firstAdd)usedFirstAddBands=true;
+  auto &readers=operand?projectedRight:projectedLeft;
   busy.push_back(dest);
   Tensor tile;
   tile.dtype="f32";
@@ -302,7 +327,7 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
     bands.push_back(p);
     busy.push_back(p);
     for(I j=0;j<2;++j)
-      projectedRight[users[j]].push_back(s.change(p,J{{"base_row",field(p,"base_row")+j*(word/4)},
+      readers[users[j]].push_back(s.change(p,J{{"base_row",field(p,"base_row")+j*(word/4)},
                                                     {"instruction_count",word/4}}));
   }
   mlir::NamedAttrList result(dest);
@@ -312,6 +337,8 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
 }
 
 void excludeProjectionBands(I user,std::vector<mlir::DictionaryAttr> &busy) const {
+  if(auto it=projectedLeft.find(user);it!=projectedLeft.end())
+    busy.insert(busy.end(),it->second.begin(),it->second.end());
   if(auto it=projectedRight.find(user);it!=projectedRight.end())
     busy.insert(busy.end(),it->second.begin(),it->second.end());
 }

@@ -343,15 +343,20 @@ def check_retained_captures(graph, ops, frames, timelines, launches, stops):
 
 
 def check_projection_bands(graph, ops, frames, compute):
-    """Follow the last two K groups through the FP32 drain into each add."""
+    """Follow both operands of the first page sum and each later projection."""
     nodes = graph["nodes"]
     homes = {a["name"]: a for a in graph["memory_resource_allocations"]}
     split = [a for a in homes if a.endswith(":-760")]
-    assert len(split) == 8
+    assert len(split) == 16
     consumers = set()
     for name in split:
         tile = int(name.split(".")[1].split(":")[0])
         node = nodes[tile]
+        match = re.fullmatch(r"ffn\.w2\.kpage(\d+)\.columns(\d+)\.kpage1920\.page0", node["name"])
+        assert match
+        k, column = map(int, match.groups())
+        assert k in (0, 3840, 7680, 11520) and column in range(0, 5120, 1280)
+        port = int(k != 0)
         lo, hi = node["nominal_start"], node["nominal_end"]
         bands = [homes[f"graph.{tile}:{slot}"] for slot in (0, -760, -761, -762)]
         assert all(h["rows"] == 160 and h["live_start"] == tile for h in bands[1:])
@@ -365,12 +370,14 @@ def check_projection_bands(graph, ops, frames, compute):
         for pair, start in enumerate(starts[-2:]):
             # Two consecutive column bands each have four final arithmetic nodes.
             user = nodes[end - 1 - (1 - pair) * 4]
-            consumers.add(user["name"])
+            suffix = ".fp32" if k == 11520 else ""
+            assert user["name"] == f"ffn.w2.kpage{max(k, 3840)}.sum{column + pair * 640}{suffix}"
+            consumers.add((user["name"], port))
             first, last = user["nominal_start"], user["nominal_end"]
             assert first in frames
             transfer = [o for o in ops if first <= o["cycle"] < last]
             assert all(o["repeat_interval"] == 6 for o in transfer)
-            reads = [o for o in transfer if o["read"] and o["packed_stream"] % 4 >= 2]
+            reads = [o for o in transfer if o["read"] and o["packed_stream"] % 4 // 2 == port]
             assert len(reads) == 32
             for h, home in enumerate(bands):
                 base = home["base_row"] + pair * (80 if h else 320)
@@ -383,16 +390,15 @@ def check_projection_bands(graph, ops, frames, compute):
                         write, = filter(matches, writes)
                         read, = filter(matches, reads)
                         assert write["packed_stream"] == 44 + byte and write["repeat_interval"] == 1
-                        assert read["packed_stream"] == 34 + side * 16 + h * 4 + byte % 2
+                        assert read["packed_stream"] == 32 + 2 * port + side * 16 + h * 4 + byte % 2
                         assert write["repeat_count"] == read["repeat_count"] == 80
                         assert write["address_stride"] == read["address_stride"] == 1
                         # MAX FIFO route delays depend on the physical four-slice group.
                         assert write["cycle"] + plane // 4 == start + 106 + h * 80
                         assert read["cycle"] + plane // 4 == first + 35 + byte // 2
                         assert write["cycle"] + 80 + 19 + 12 <= read["cycle"]
-    assert consumers == {f"ffn.w2.kpage{k}.sum{c}{suffix}"
-                         for k, suffix in ((7680, ""), (11520, ".fp32"))
-                         for c in range(0, 5120, 640)}
+    assert len(consumers) == 32
+    assert len({name for name, _ in consumers}) == 24
 
 
 def check_captures(root):
