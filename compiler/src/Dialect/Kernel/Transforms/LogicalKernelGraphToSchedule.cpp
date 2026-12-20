@@ -5895,6 +5895,33 @@ public:
         throw GraphSramAllocationFailure("invalid resource constraint: "+name.str());
       }
     };
+    // Three upper quarters of a mirrored BF16 input may sample an
+    // existing transfer before its final write. Leave the normal set of
+    // candidates intact when these inward queues are unavailable.
+    if(!suppliedOutputBindings && weightPingPong && key.first>0 &&
+       key.first<I(planner.nodes.size()) && !prototype && packed && planes==2 &&
+       hemisphere=="both" && (key.second==-501 || key.second==-504 || key.second==-507) &&
+       rows*8==s.target.memory().bytes_per_word && s.group>0 &&
+       s.target.streams().streams_per_direction==32) {
+      auto &n=planner.nodes[key.first];
+      if(n.function && n.function->hasAttr("ftlpu.retained_row_lhs") &&
+         n.inputs.size()==2 && n.in.size()==2 && n.in[1] &&
+         n.inputs[1].dtype=="bf16" && n.inputs[0].dtype=="bf16" &&
+         n.pairedColumnReader>=0 && n.parallel<0 && n.activationWindow<0 &&
+         planner.nodes[key.first-1].replicateColumns &&
+         text(n.in[1],"kind")=="fp16_pair_planar" && slices(n.in[1]).size()==2) {
+        const auto ids=slices(n.in[1]);
+        std::set<I> avoid=weightSlotSlices;
+        for(auto q:forbiddenQueues)if(q)for(I id:slices(q))avoid.insert(id);
+        for(auto q:planner.nodes[key.first-1].out)if(q)for(I id:slices(q))avoid.insert(id);
+        const auto rank=[&](Key h) {
+          for(I b=0;b<2;++b)
+            if((h.second+b)/s.group>=ids[b]/s.group || avoid.count(h.second+b))return 2;
+          return h.first==0?0:1;
+        };
+        std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){return rank(a)<rank(b);});
+      }
+    }
     if(captureStorage) {
       for(auto [until,home]:retiredCaptureHomes)
         if(until>=born)protect(home,"capture.overlap",born,until+1);
@@ -12864,6 +12891,7 @@ public:
              op->hasAttr("cycle") || op->hasAttr("start"))return false;
         return true;
       };
+      std::set<mlir::Operation *> tappedQuarters;
       std::set<mlir::Operation *> stagedCopies;
       I commandLead=0, localFrameEnd=-1;
       if(serialFrame) {
@@ -12871,8 +12899,12 @@ public:
         const I launch=integer(frame,"cycle"), period=integer(frame,"frame_interval");
         if(integer(frame,"frames")==1 && period>0) {
           localFrameEnd=launch+period;
-          if(launch>nativeOrigin && graphRegion->tapEnd>=0)
-            commandLead=stageAfterTap(ni,nativeOrigin,launch,stagedCopies);
+          if(launch>nativeOrigin && graphRegion->tapEnd>=0) {
+            if(tapRowQuarters(ni,nativeOrigin,launch,tappedQuarters))
+              commandLead=launch-nativeOrigin;
+            else
+              commandLead=stageAfterTap(ni,nativeOrigin,launch,stagedCopies);
+          }
           if(ni>0 && serialFrameNode==ni-1 && serialFrameCursor==s.cursor &&
              serialFrameReady<s.cursor && launch==nativeOrigin &&
              onlyBindings(graphRegion->before)) {
@@ -12967,6 +12999,7 @@ public:
       for (auto &op : node.function.front()) {
         if (llvm::isa<mlir::func::ReturnOp>(op))
           continue;
+        if(tappedQuarters.count(&op))continue;
         if(overlapConv && llvm::isa<fc::schedule::TimelineOp>(op) &&
             op.getAttrOfType<mlir::StringAttr>("name").getValue().contains("imem.drain."))
           continue;

@@ -57,6 +57,141 @@ void beginGraphRegion(I index) {
     graphRegion->barrier="preplanned_parallel_group";
 }
 
+// A two-column BF16 right operand travels in alternating column order.
+// Both original writes stay in place. Intermediate MEM groups can observe
+// the bytes for their own row quarters before the far endpoint consumes
+// the stream. Match the complete transfer and the local copies first.
+bool tapRowQuarters(I ni,I origin,I launch,std::set<mlir::Operation *> &omit) {
+  const auto &mark=*graphRegion;
+  const auto &top=s.target.streams();
+  auto &n=planner.nodes[ni];
+  const I word=s.target.memory().bytes_per_word;
+  if(mark.tapEnd<0 || mark.originalCursor!=s.cursor || mark.peerSlices.size()!=2 ||
+     mark.barrier!="dynamic_prefetch" || !weightPingPong || !omit.empty() ||
+     top.streams_per_direction!=32 || top.c2c_streams_per_direction>16 ||
+     s.group<=0 || word<8 || word%8 || n.in.size()!=2 || n.inputs.size()!=2 ||
+     n.pairedColumnReader<0 || n.pairedColumnReader>1 || n.outputs.size()!=1 ||
+     n.inputs[0].dtype!="bf16" || n.inputs[1].dtype!="bf16" ||
+     n.inputs[1].shape!=V{word/2,2*word} || n.inputs[0].shape!=n.inputs[1].shape ||
+     n.outputs[0].dtype!="f32" || n.outputs[0].shape!=n.inputs[1].shape ||
+     !n.function->hasAttr("ftlpu.retained_row_lhs") ||
+     n.function->hasAttr("ftlpu.previous_row_chain_input") ||
+     s.transferRegions.size()!=mark.firstTransferRegion+1 ||
+     s.pendingTransportDrain || s.deferTransportDrains ||
+     !s.concurrentTransportStreams.empty() || producerReady.at(ni)>s.cursor)return false;
+  const I rows=word/2, chunk=rows/4;
+  const I flight=2*top.system_register_columns+top.mem_boundary_register_columns;
+  const I sl=s.target.throughput().tile_rows;
+  if(s.cursor-mark.tapEnd<std::max<I>(physicalIcuRefill(),flight-(sl-1)))return false;
+  const auto &transfer=s.transferRegions.back();
+  for(auto *op=transfer.last->getNextNode();op;op=op->getNextNode())
+    if(op->hasAttr("cycle") || (op->hasAttr("start") &&
+       (!llvm::isa<fc::schedule::TimelineOp>(op) || integer(op,"end")!=s.cursor)))return false;
+  auto main=n.in[1];
+  const auto ds=slices(main);
+  if(ds.size()!=2 || text(main,"hemisphere")!="both" ||
+     text(main,"kind")!="fp16_pair_planar" || field(main,"instruction_count")!=word ||
+     field(main,"address_stride",1)!=1 || main.get("planar_read") ||
+     main.get("native_read_home") || field(main,"bank_tile_rows"))return false;
+  const auto aux=n.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+  if(!aux || aux.size()!=9)return false;
+  std::array<mlir::DictionaryAttr,3> quarter;
+  std::set<I> seen;
+  for(I j=0;j<3;++j) {
+    auto q=llvm::dyn_cast<mlir::DictionaryAttr>(aux[j*3+1]);
+    if(!q || text(q,"hemisphere")!="both" || text(q,"kind")!="fp16_pair_planar" ||
+       field(q,"instruction_count")!=chunk || field(q,"address_stride",1)!=1 ||
+       q.get("planar_read") || q.get("native_read_home") || field(q,"bank_tile_rows") ||
+       slices(q).size()!=2)return false;
+    quarter[j]=q;
+    for(I b=0;b<2;++b) {
+      const I id=slices(q)[b];
+      if(id/s.group>=ds[b]/s.group || !seen.insert(id).second ||
+         llvm::is_contained(mark.peerSlices,id) ||
+         weightSlotSlices.count(id) || dynamicPageSlices.count(id))return false;
+    }
+  }
+  for(auto m:n.function.getOps<fc::schedule::MemTransferOp>())
+    if(integer(m.getOperation(),"cycle")>=launch && seen.count(m.getSlice())) {
+      // Do not create a second access to this slice on the other bank.
+      bool privateRead=false;
+      for(auto q:quarter)
+        if(llvm::is_contained(slices(q),I(m.getSlice())) &&
+           integer(m.getOperation(),"bank")==field(q,"bank") &&
+           m.getOpcode()=="read" && I(m.getAddress())==field(q,"base_row") &&
+           m.getRepeatCount()==chunk)privateRead=true;
+      if(!privateRead)return false;
+    }
+  // The original domain is a single inward transfer per byte. Reconstruct
+  // its alternating destination walk including group stride and interval.
+  using Event=std::tuple<I,I,I,I,I,I,std::string>;
+  std::set<Event> actual,expected;
+  I side=-1,beat=-1,readPort=-1;
+  V src(2,-1);
+  for(auto *op=transfer.first;op;op=op->getNextNode()) {
+    auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op);
+    if(!m || m->hasAttr("delay3") || m->hasAttr("address_binding") ||
+       m->hasAttr("runtime_prefetch") || m->hasAttr("weight_page") ||
+       m.getRepeatCount()!=2 || integer(op,"repeat_interval")!=1 ||
+       integer(op,"address_stride")!=rows || integer(op,"group_count")!=rows ||
+       integer(op,"group_interval")!=2 || integer(op,"group_address_stride")!=1 ||
+       integer(op,"wave_count",1)!=1 || dynamicPageSlices.count(m.getSlice()))return false;
+    const I t=integer(op,"cycle"),sr=m.getPackedStream(),h=m.getHemisphere();
+    const I id=m.getSlice(), bank=integer(op,"bank"),addr=m.getAddress();
+    if(m.getOpcode()=="read") {
+      if(readPort<0)readPort=sr;
+      if(readPort!=top.streams_per_direction+22 || sr<readPort || sr>readPort+1 ||
+         src[sr-readPort]>=0 || (side>=0 && (beat!=t || h!=side)))return false;
+      side=h;beat=t;src[sr-readPort]=id;
+    } else if(!actual.emplace(t,h,id,bank,addr,sr,m.getOpcode().str()).second)return false;
+    if(op==transfer.last)break;
+  }
+  if(side<0 || side>1 || beat<0 || src[0]<0 || src[1]<0)return false;
+  const I writePort=readPort-top.streams_per_direction;
+  I end=0;
+  for(I b=0;b<2;++b) {
+    const I a=src[b]/s.group,d=ds[b]/s.group;
+    if(a<=d)return false;
+    expected.emplace(beat+a-d,side,ds[b],field(main,"bank"),field(main,"base_row"),readPort+b,"write_tap");
+    expected.emplace(beat+a+d+2,1-side,ds[b],field(main,"bank"),field(main,"base_row"),writePort+b,"write");
+    end=std::max(end,beat+a+d+2+word+sl-1);
+  }
+  if(actual!=expected || end!=mark.tapEnd)return false;
+  // Require all twelve same-side copies from this exact destination and
+  // no other preparation. Preserve the controller command and every VXM
+  // arithmetic delay; a new placement already has its own input timing.
+  expected.clear();actual.clear();
+  for(I h=0;h<2;++h)for(I j=0;j<3;++j)for(I b=0;b<2;++b) {
+    auto q=quarter[j];
+    const I col=h^n.pairedColumnReader,id=slices(q)[b];
+    const I t=origin+j*chunk, hop=ds[b]/s.group-id/s.group;
+    expected.emplace(t,h,ds[b],field(main,"bank"),field(main,"base_row")+col*rows+(j+1)*chunk,52+b,"read");
+    expected.emplace(t+hop,h,id,field(q,"bank"),field(q,"base_row"),52+b,"write");
+  }
+  std::set<mlir::Operation *> matched;
+  for(auto m:n.function.getOps<fc::schedule::MemTransferOp>()) {
+    auto *op=m.getOperation();
+    const I t=integer(op,"cycle");
+    if(t>=launch)continue;
+    if(m.getRepeatCount()!=chunk || integer(op,"repeat_interval")!=1 ||
+       integer(op,"address_stride")!=1 || integer(op,"group_count",1)!=1 ||
+       integer(op,"wave_count",1)!=1 || op->hasAttr("address_binding") ||
+       !actual.emplace(t,m.getHemisphere(),m.getSlice(),integer(op,"bank"),
+                       m.getAddress(),m.getPackedStream(),m.getOpcode().str()).second)return false;
+    matched.insert(op);
+  }
+  if(actual!=expected || matched.size()!=24)return false;
+  for(I h=0;h<2;++h)for(I j=0;j<3;++j)for(I b=0;b<2;++b) {
+    auto q=s.change(quarter[j],J{{"hemisphere",h?"west":"east"}});
+    const I a=src[b]/s.group,d=slices(q)[b]/s.group;
+    const I at=beat+2*(j+1)*chunk+(h^n.pairedColumnReader)+(h==side?a-d:a+d+2);
+    s.mem(at,q,b,"write_tap",field(q,"base_row"),(h==side?readPort:writePort)+b,
+          {chunk,1,1},{1,0,0},{2,1,1});
+  }
+  omit.swap(matched);
+  return true;
+}
+
 // The peer transfer uses 20/21 and its concurrent tap uses 22/23.
 // Allow only the first local row copy to borrow the tail of the peer
 // drain. Route both bytes outwards on an unused pair. Keep the rest of

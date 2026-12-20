@@ -190,48 +190,88 @@ def check_sums(root, graph):
 
 
 def check_staged_products(graph, frames, ops):
-    """Check early row copies against their actual source, ports and drain."""
+    """Trace each product quarter from an alternating BF16 pair into the multiplier."""
     nodes = graph["nodes"]
     transfers = graph["linker_mem_transports"]
-    leads = []
+    homes = {a["name"]: a for a in graph["memory_resource_allocations"]}
+    directions = Counter()
+    staged = 0
     for i, node in enumerate(nodes):
         if not node["name"].startswith("ffn.product.") or not node["name"].endswith(".fp32"):
             continue
-        taps = [t for t in transfers if t["phase"] == node["name"] and t["local_tap"]]
-        if not taps or not i:
-            continue
+        tap, = [t for t in transfers if t["phase"] == node["name"] and t["local_tap"]]
         peer = [t for t in transfers if t["phase"] == nodes[i - 1]["name"]]
+        begin, end = node["nominal_start"], node["nominal_end"]
+        launch, = [t for t in frames if begin <= t < end]
+        region = [m for m in ops if tap["start"] <= m["cycle"] < end]
+        # The first product has no concurrent copy of the preceding result.
+        # Its three local copies must still supply both byte planes.
         if not peer:
+            staged += 1
+            copies = [m for m in region if begin <= m["cycle"] < launch]
+            assert len(copies) == 24 and not any(m["tap"] for m in copies)
+            assert all(m["repeat_count"] == 40 and m["repeat_interval"] == 1 for m in copies)
             continue
-        tap, = taps
         assert len(peer) == 2 and peer[0]["start"] == tap["start"]
         assert peer[0]["end"] == peer[1]["start"] and tap["vectors"] == 320
-        begin = node["nominal_start"]
-        # The reported end includes the other 19 superlanes. Require the
-        # full 40-cycle flight before using either source or stream again.
-        assert begin >= tap["end"] - 19 + 40
-        assert begin + 40 >= peer[1]["end"] - 19 + 40
-        launch, = [t for t in frames if begin <= t < node["nominal_end"]]
-        first = [m for m in ops if begin <= m["cycle"] < begin + 40]
-        assert len(first) == 8
-        assert all(m["repeat_count"] == 40 and m["repeat_interval"] == m["address_stride"] == 1
-                   and m["wave_count"] == m["group_count"] == 1 for m in first)
-        for side in range(2):
-            for plane in range(2):
-                pair = [m for m in first if m["hemisphere"] == side and m["packed_stream"] == 16 + plane]
-                rd, = [m for m in pair if m["read"]]
-                wr, = [m for m in pair if not m["read"]]
-                assert rd["cycle"] == begin
-                assert rd["slice"] == tap["destination_slice"] + plane
-                assert rd["bank"] == tap["destination_bank"]
-                assert rd["address"] - tap["destination_row"] == 40 + 160 * side
-                hop = wr["slice"] // 4 - rd["slice"] // 4
-                assert hop > 0 and wr["cycle"] == begin + hop
-                assert wr["cycle"] + 40 + 40 <= launch
-                if wr["slice"] in (peer[1]["source_slice"], peer[1]["source_slice"] + 1):
-                    assert wr["cycle"] >= peer[1]["end"]
-        leads.append(peer[1]["end"] - begin)
-    assert len(leads) == 44 and min(leads) > 0
+        assert launch == begin == peer[1]["end"] and launch >= tap["end"] - 19 + 40
+        assert len([m for m in region if m["cycle"] < launch]) == 8 + 6 + 12
+        main = [m for m in region if m["group_count"] == 160]
+        samples = [m for m in region if m["tap"] and m["repeat_count"] == 40]
+        assert len(main) == 6 and len(samples) == 12
+        assert all((m["repeat_count"], m["repeat_interval"], m["address_stride"],
+                    m["group_interval"], m["group_address_stride"], m["wave_count"])
+                   == (2, 1, 160, 2, 1, 1) for m in main)
+        source = int(tap["source_side"] == "west")
+        directions[source] += 1
+        for plane in range(2):
+            read, = [m for m in main if m["read"] and m["packed_stream"] == 54 + plane]
+            assert read["hemisphere"] == source and read["cycle"] == tap["start"]
+            assert read["bank"] == tap["source_bank"] and read["address"] == tap["source_row"]
+            assert read["slice"] == tap["source_slice"] + plane
+            group = read["slice"] // 4
+            for side in range(2):
+                local = side == source
+                stream = (54 if local else 22) + plane
+                home, = [m for m in main if not m["read"] and m["packed_stream"] == stream]
+                assert home["hemisphere"] == side and home["tap"] == local
+                assert home["slice"] == tap["destination_slice"] + plane
+                assert home["bank"] == tap["destination_bank"]
+                assert home["address"] == tap["destination_row"]
+
+                def arrival(op):
+                    dest = op["slice"] // 4
+                    return read["cycle"] + (group - dest if local else group + dest + 2)
+
+                assert group > home["slice"] // 4 and home["cycle"] == arrival(home)
+                for head in range(4):
+                    port = 34 + 16 * side + 4 * head + plane
+                    operand, = [m for m in region if m["read"] and m["packed_stream"] == port
+                                and m["cycle"] >= launch]
+                    assert operand["cycle"] + 1 + operand["slice"] // 4 == launch + 36
+                    assert operand["repeat_interval"] == 6 and operand["repeat_count"] == 40
+                    assert operand["address_stride"] == 1
+                    if not head:
+                        assert operand["slice"] == home["slice"] and operand["bank"] == home["bank"]
+                        assert operand["address"] == home["address"] + 160 * side
+                        continue
+                    aux = homes[f"graph.{i}:{-501 - 3 * (head - 1)}"]
+                    assert aux["side"] == "both" and aux["rows"] == 40
+                    assert aux["slices"][plane] == operand["slice"] and aux["banks"] == [operand["bank"]]
+                    assert aux["base_row"] == operand["address"]
+                    same = [m for m in region if m["hemisphere"] == side and
+                            m["slice"] == operand["slice"]]
+                    sample, consumer = sorted(same, key=lambda m: m["cycle"])
+                    assert sample in samples and consumer == operand
+                    assert sample["packed_stream"] == stream and sample["slice"] // 4 < home["slice"] // 4
+                    assert sample["bank"] == operand["bank"] and sample["address"] == operand["address"]
+                    assert sample["wave_count"] == sample["group_count"] == sample["address_stride"] == 1
+                    assert sample["repeat_interval"] == 2
+                    # Even beats carry the first column, odd beats the second.
+                    assert sample["cycle"] == arrival(sample) + 2 * head * 40 + side
+                    ready = sample["cycle"] + 39 * 2 + 1 + 19
+                    assert ready <= tap["end"] and ready + 12 <= operand["cycle"]
+    assert staged == 1 and directions == {0: 22, 1: 22}
 
 
 def check_retained_captures(graph, ops, frames, timelines, launches, stops):
@@ -328,6 +368,7 @@ def check_captures(root):
             elif "ftlpu.schedule.mem_transfer " in line:
                 op = {k: int(v) for k, v in re.findall(r"(\w+) = (-?\d+) : i64", line)}
                 op["read"] = 'opcode = "read"' in line
+                op["tap"] = 'opcode = "write_tap"' in line
                 ops.append(op)
             elif "ftlpu.schedule.native_vxm_frames " in line:
                 fields = dict(re.findall(r"(\w+) = (\d+) :", line))
