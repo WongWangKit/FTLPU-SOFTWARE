@@ -334,6 +334,9 @@ class GraphOutputPlacementRetry : public GraphSramAllocationFailure {
 class GraphLocalRowSumRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
+class IndependentTailRetry : public GraphSramAllocationFailure {
+  using GraphSramAllocationFailure::GraphSramAllocationFailure;
+};
 class GraphPairedSumRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
@@ -565,6 +568,7 @@ struct CausalGatherView {
 };
 struct Node {
   I kernelTileIndex=-1;
+  bool independentActivationSides=false;
   std::optional<CausalGatherView> videoGather;
   llvm::json::Array accessPlans;
   std::optional<Tensor> materializedView;
@@ -662,6 +666,7 @@ public:
   mlir::OwningOpRef<mlir::ModuleOp> kernelHandoffPlan;
   bool symbolicTilesOnly=false;
   bool useFifoPanels=false;
+  bool allowIndependentTails=false;
   bool quarterFifoPanels=false;
   bool replayNativeRegions=false;
   std::vector<mlir::ModuleOp> savedNativeRegions;
@@ -5022,6 +5027,8 @@ public:
     }
     if (!planOnly.empty())
       throw std::runtime_error("cannot export a new Plan while binding a supplied Plan");
+    if(p.allowIndependentTails!=llvm::any_of(p.nodes,[](const auto &n){return n.independentActivationSides;}))
+      throw std::runtime_error("saved independent activation selection does not match the graph");
     if(p.quarterFifoPanels!=llvm::any_of(p.nodes,[](const auto &n){
         return n.fifoPanelRows>0 && n.outputs.size()==5;}))
       throw std::runtime_error("saved FIFO panel partition does not match the graph");
@@ -8462,6 +8469,11 @@ public:
           node.in[idx]=home;
           for(auto &slot:node.inputSlots[idx]) slot.set(home);
           node.stagedInputs[idx]=true;
+          continue;
+        }
+        if (!idx && node.independentActivationSides) {
+          if(!planProjectionNativeAddresses(ni,idx))
+            throw GraphSramAllocationFailure("independent MXM side input cannot be staged at "+node.name);
           continue;
         }
         if (stripedProjectionPorts.count({ni,idx})) {
@@ -12946,7 +12958,43 @@ public:
           }
           return side;
         };
+        // A sole FIFO reader may consume the complete pair from a
+        // single side. Derive ownership from its bound word walk, never
+        // from a preferred placement or a logical column number.
+        auto fifoSide = [&]() -> I {
+          const Key key{ni,0};
+          const I word=s.target.memory().bytes_per_word;
+          if(ni+1>=I(planner.nodes.size()) || node.outputs.size()!=1 ||
+             node.outputs[0].dtype!="bf16" || node.outputs[0].shape!=V{rows,2*word} ||
+             2*rows!=word || node.parallel>=0 || node.materializedView ||
+             node.deviceTaskDrain || node.activationWindow>=0 ||
+             publicTileSources.count(key) || retainedOutputHomes.count(key) ||
+             !last.count(key) || last.at(key)!=ni+1 ||
+             !consumersByValue.count(key) || consumersByValue.at(key)!=V{ni+1} ||
+             !tileReaders.count(key) || tileReaders.at(key).size()!=1 ||
+             tileReaders.at(key).front()!=Key{ni+1,0} ||
+             text(output,"kind")!="fp16_pair_planar" || cache.at(key)!=output ||
+             field(output,"bank_tile_rows") || field(output,"address_stride",1)!=1 ||
+             output.get("storage_shape") || output.get("native_read_home"))return -1;
+          const auto &next=planner.nodes[ni+1];
+          if(!next.gatheredFifo || !next.in.empty() || next.inputs.size()!=1 ||
+             next.materializedView || next.deviceTaskDrain || next.parallel>=0 ||
+             next.activationWindow>=0 || next.drainedFifoTile ||
+             !savedFifoReadSides.count(ni+1) || savedFifoReadSides.at(ni+1)!=next.fifoCaptureSide ||
+             (next.fifoCaptureSide!=0 && next.fifoCaptureSide!=1))return -1;
+          const auto &value=next.inputs.front();
+          if(value.dtype!="bf16" || value.shape.size()!=2 || value.shape[0]!=word ||
+             value.shape[1]<=0 || value.shape[1]>word ||
+             value.refs.size()!=size_t(value.size()))return -1;
+          for(I r=0;r<word;++r) {
+            auto read=fifoCaptureWord(value,r);
+            if(!read || read->home!=output || read->offset!=r ||
+               (read->side>=0 && read->side!=next.fifoCaptureSide))return -1;
+          }
+          return next.fifoCaptureSide;
+        };
         const I exportSide=terminalExportSide();
+        const I readerSide=exportSide<0?fifoSide():exportSide;
         const auto transfers=s.transferRegions.size();
         const auto begin=s.cursor;
         // Both peer copies and a disjoint adjacent tap follow the same
@@ -12970,14 +13018,14 @@ public:
         }
         for(I col=0;col<2;++col) {
           const bool west=(col==node.pairedColumnReader);
-          if(exportSide==I(west))continue;
+          if(readerSide==I(west))continue;
           const auto words=range(rows,col*rows);
           s.copy(s.change(output,J{{"hemisphere",west?"west":"east"}}),
                  s.change(output,J{{"hemisphere",west?"east":"west"}}),words,words,false,
-                 col==0 ? passiveReady : -1);
+                 (col==0 || readerSide>=0) ? passiveReady : -1);
         }
         s.emit("timeline",J{{"name",node.name+".peer_columns"},{"start",begin},{"end",s.cursor}});
-        if(graphRegion && graphRegion->barrier=="dynamic_prefetch" && exportSide<0 &&
+        if(graphRegion && graphRegion->barrier=="dynamic_prefetch" && readerSide<0 &&
            node.parallel<0 && !node.residentAttention && !node.projectionConvReady &&
            !node.projectionVectorMember && !node.deviceTaskDrain &&
            !node.function->hasAttr("ftlpu.reduction_tile_drain") &&
@@ -13364,7 +13412,8 @@ static void scheduleAttentionConsumers(Planner &planner,std::vector<Tensor> &fin
 
 static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     mlir::ModuleOp module, const fs::path &directory, bool retainNativeRhs,
-    bool useIndependentOutputRows, DelayedRowMode rowMode, bool allowConvOverlap, bool allowVectorOverlap,
+    bool useIndependentOutputRows, DelayedRowMode rowMode, bool tryIndependentTails,
+    bool allowConvOverlap, bool allowVectorOverlap,
     I &nativeRhsReuses, bool &plannedConvOverlap, bool &plannedVectorOverlap,
     const std::string &vectorFallbackReason, const std::string &normFallbackReason, I scaledMatvecHeadLimit,
     I &maxScaledMatvecHeadsUsed, bool tightFitMemory,
@@ -13620,6 +13669,12 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
   planner.symbolicTilesOnly=!suppliedPlan;
   planner.useFifoPanels=!suppliedPlan;
+  planner.allowIndependentTails=tryIndependentTails && !suppliedPlan;
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.independent_activation_sides")) {
+    if(!suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.independent_activation_sides"))
+      throw std::runtime_error("invalid split activation selection");
+    planner.allowIndependentTails=true;
+  }
   planner.quarterFifoPanels=!suppliedPlan;
   if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.fifo_quarters")) {
     if(!suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.fifo_quarters") ||
@@ -14056,6 +14111,9 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     linker.build(tensorOnly ? &tensor : nullptr,boundTensor);
     if (tensorOnly) return tensor;
   } catch(const GraphSramAllocationFailure &error) {
+    if(!boundTensor && planner.allowIndependentTails &&
+       llvm::any_of(planner.nodes,[](const Node &n){return n.independentActivationSides;}))
+      throw IndependentTailRetry(error.what());
     if(linker.reservedDelayedRows) {
       // Retry only reservations this attempt actually made. A physical
       // Tensor which records halves must never be rebound without them.
@@ -14171,6 +14229,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
     if (auto reason=suppliedPlan->getAttrOfType<mlir::StringAttr>("ftlpu.plan.normalization_fallback"))
       normFallbackReason=reason.getValue().str();
   }
+  bool tryIndependentTails=!suppliedPlan ||
+      suppliedPlan->hasAttr("ftlpu.plan.independent_activation_sides");
   const auto returnToPlanning=[&](const std::exception &error) {
     if (suppliedPlan && !allowReplanning)
       throw std::runtime_error(std::string("Plan -> Tensor requires replanning: ")+error.what());
@@ -14191,7 +14251,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
         for(;;) {
           try {
             return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
-                                        useIndependentOutputRows,mode,
+                                        useIndependentOutputRows,mode,tryIndependentTails,
                                         allowConvOverlap,allowVectorOverlap,nativeRhsReuses,
                                         plannedConvOverlap,plannedVectorOverlap,vectorFallbackReason,normFallbackReason,
                                         scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed,tightFitMemory,
@@ -14215,6 +14275,13 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
       auto result=runStage({},accepted);
       if (tensorOnly) result->push_back(accepted.clone());
       return result;
+    } catch(const IndependentTailRetry &error) {
+      // A pinned Tensor or a strict external Plan cannot change its K
+      // groups. Otherwise rebuild once with independent tail pages.
+      if(boundTensor || !tryIndependentTails)throw;
+      returnToPlanning(error);
+      tryIndependentTails=false;
+      llvm::errs()<<"graph: retrying separate N tails: "<<error.what()<<"\n";
     } catch(const NormalizationHandoffRetry &error) {
       returnToPlanning(error);
       if(!normFallbackReason.empty())throw;

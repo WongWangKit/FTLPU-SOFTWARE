@@ -152,6 +152,141 @@ def check_concurrent_capture(graph, schedule):
         raise AssertionError(('unverified concurrent FIFO capture', found, len(captures)))
 
 
+def check_fifo_product(graph, plan, schedule):
+    """The four full products feed both MXM sides. Only the tail feeds one FIFO."""
+    for column in range(0, 1536, 320):
+        name = f'ffn.product.r0.c{column}'
+        copies = [t for t in graph['linker_mem_transports']
+                  if t['phase'] == name and t['route'] == 'passive_sr']
+        directions = sorted((t['source_side'], t['destination_side']) for t in copies)
+        expected = [('west', 'east')]
+        if column < 1280:
+            expected.insert(0, ('east', 'west'))
+        if directions != expected or any(t['vectors'] != 160 or t['byte_planes'] != 2
+                                         or t['local_tap'] for t in copies):
+            raise AssertionError((name, copies))
+    edge, = [line for line in plan.splitlines() if 'ftlpu.plan.handoff' in line
+             and 'consumer = "ffn.w2.pad_k0.features"' in line]
+    if 'kind = "direct_read"' not in edge or 'contract = "read_fifo_east_words"' not in edge:
+        raise AssertionError(edge[:240])
+    tail, = copies
+    if tail['destination_row'] < 160:
+        raise AssertionError(tail)
+    # Derive the planar source from the delivered upper half. The first
+    # transpose must see both halves on East before it can pad K.
+    page = next(n for n in graph['nodes'] if n['name'] == 'ffn.w2.page0')
+    reads = []
+    for line in schedule.splitlines():
+        if 'ftlpu.schedule.mem_transfer ' not in line or 'opcode = "read"' not in line:
+            continue
+        fields = {k: int(n) for k, n in re.findall(r'(\w+) = (\d+) :', line)}
+        if (tail['end'] <= fields['cycle'] < page['nominal_start'] and
+                fields['bank'] == tail['destination_bank'] and
+                fields['address'] == tail['destination_row'] - 160 and
+                fields['slice'] in (tail['destination_slice'], tail['destination_slice'] + 1)):
+            reads.append((fields['hemisphere'], fields['slice'], fields['repeat_count'],
+                          fields['address_stride'], fields['group_count'], fields['wave_count']))
+    if sorted(reads) != [(0, tail['destination_slice'] + p, 320, 1, 1, 1) for p in (0, 1)]:
+        raise AssertionError((tail, reads))
+
+
+def check_retained_unary(graph, schedule):
+    """Verify MAX split-row input arrivals and the preceding frame/stream drain."""
+    frames, events = {}, []
+    for line in schedule.splitlines():
+        is_mem = 'ftlpu.schedule.mem_transfer ' in line
+        if not is_mem and 'ftlpu.schedule.native_vxm_frames ' not in line:
+            continue
+        f = {k: int(n) for k, n in re.findall(r'(\w+) = (\d+) :', line)}
+        first = f['cycle']
+        if is_mem:
+            last = first + sum((f[k+'_count'] - 1) * f[k+'_interval']
+                               for k in ('repeat', 'group', 'wave'))
+            events.append((first, last + 1, 'opcode = "read"' in line, f))
+        else:
+            frames[first] = first + f['frame_interval']
+    checked = 0
+    for node in graph['nodes']:
+        name = node['name']
+        if not (name.endswith(('.denom', '.result')) or
+                re.fullmatch(r'ffn\.product\.r0\.c[0-9]+', name)):
+            continue
+        cmd = node['nominal_start']
+        end = frames[cmd]
+        reads = [m for t, _, read, m in events
+                 if cmd <= t < end and read and m['packed_stream'] >= 32]
+        # MAX routes each four-byte operand as a pair of two-byte samples.
+        arrivals = sorted(m['cycle'] - cmd + m['slice'] // 4 + 1 for m in reads)
+        if arrivals != [23] * 16 + [24] * 16:
+            raise AssertionError((name, arrivals))
+        first = min(m['cycle'] for m in reads)
+        prev = max(e for t, e, _, _ in events if t < cmd)
+        gap = cmd - max(e for t, e in frames.items() if t < cmd)
+        if first - cmd < 12 or first - prev < 40 or gap < 12:
+            raise AssertionError((name, first, prev, cmd, gap))
+        checked += 1
+    if checked != 15:
+        raise AssertionError(('retained unary', checked))
+
+
+def check_retained_special(graph, schedule):
+    """Check split FP32 inputs on MAX, including each 40-row transition."""
+    windows = {r['node'] + 2 for r in graph['physical_schedule']['regions']
+               if r.get('role') == 'anchored_weight_page'}
+    frames, events = {}, []
+    for line in schedule.splitlines():
+        is_mem = 'ftlpu.schedule.mem_transfer ' in line
+        if not is_mem and 'ftlpu.schedule.native_vxm_frames ' not in line:
+            continue
+        f = {k: int(n) for k, n in re.findall(r'(\w+) = (\d+) :', line)}
+        first = f['cycle']
+        if is_mem:
+            last = first + sum((f[k+'_count'] - 1) * f[k+'_interval']
+                               for k in ('repeat', 'group', 'wave'))
+            events.append((first, last + 1, 'opcode = "read"' in line, f))
+        else:
+            frames[first] = first + f['frame_interval']
+    counts = [0, 0]
+    for node in graph['nodes']:
+        name = node['name']
+        if not name.endswith(('.exp', '.reciprocal')):
+            continue
+        cmd = node['nominal_start']
+        if cmd not in frames:
+            # The staged seed still has a transfer train before the frame.
+            continue
+        exp = name.endswith('.exp')
+        reserved = node['node'] in windows
+        lead = 36 if reserved else 23
+        observed = {}
+        for t, _, read, m in events:
+            if not (cmd <= t < frames[cmd] and read and m['packed_stream'] >= 32):
+                continue
+            if (m['repeat_count'], m['repeat_interval']) != ((40, 10) if exp else (80, 9)):
+                raise AssertionError((name, m))
+            key = (m['hemisphere'], m['packed_stream'])
+            observed.setdefault(key, []).append(t - cmd + m['slice'] // 4 + 1)
+        if len(observed) != 8:
+            raise AssertionError((name, observed))
+        for (side, port), arrivals in observed.items():
+            low = lead + 2 * ((port % 16) // 8) + side
+            expected = [low, low + 1]
+            if exp:
+                expected.extend((low + 400, low + 401))
+            if sorted(arrivals) != expected:
+                raise AssertionError((name, port, arrivals, expected))
+        if not reserved:
+            counts[int(exp)] += 1
+            first = min(t for t, _, read, m in events
+                        if cmd <= t < frames[cmd] and read and m['packed_stream'] >= 32)
+            prev = max(e for t, e, _, _ in events if t < cmd)
+            gap = cmd - max(e for t, e in frames.items() if t < cmd)
+            if first - cmd < 12 or first - prev < 40 or gap < 12:
+                raise AssertionError((name, first, prev, cmd, gap))
+    if counts != [3, 3]:
+        raise AssertionError(('split special', counts))
+
+
 def check(args, root):
     make_case(root)
     base = [args.compile.resolve(), '--input-stage', 'kernel', '--input', 'kernel.mlir',
@@ -177,6 +312,9 @@ def check(args, root):
     # must be measured from the runtime trace separately.
     schedule = (root / 'decoder_layer.schedule.mlir').read_text(encoding='utf8')
     check_concurrent_capture(graph, schedule)
+    check_fifo_product(graph, plan, schedule)
+    check_retained_unary(graph, schedule)
+    check_retained_special(graph, schedule)
     compute, frames = set(), []
     for line in schedule.splitlines():
         if 'ftlpu.schedule.native_w8_tile ' in line:

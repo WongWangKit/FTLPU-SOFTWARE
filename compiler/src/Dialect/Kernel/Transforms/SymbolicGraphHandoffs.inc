@@ -95,7 +95,11 @@ bool readsProjectionWords(I n, I i) const {
   auto policy=fc::target::mxm_execution_policy_from_operation(node.inputSlots[0][0].op);
   if (mlir::failed(policy)) return false;
   auto strategy=fc::target::plan_mxm_execution_strategy(
-      {word,node.inputs[1].shape[1],x.shape[1],true,true,true,true},s.target,*policy);
+      {word,node.inputs[1].shape[1],node.independentActivationSides ? x.shape[1]/2 : x.shape[1],
+       true,true,true,true},s.target,*policy);
+  if(node.independentActivationSides &&
+     (x.shape[1]%(2*word) || node.inputs[1].shape!=V{x.shape[1]/2,2*word} ||
+      !op->getAttrOfType<mlir::DictionaryAttr>("config").get("acc_reduction"))) return false;
   if (mlir::failed(strategy) || !strategy->uses_local_dequant()) return false;
   for(I col=0; col<x.shape[1]; col+=word) {
     const auto ref=x.refs[col];
@@ -1766,6 +1770,8 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true) con
   }
   if (usesStripedProjectionWords(node,i)) return "gather_projection_peer_words";
   if (allowProjectionDirect && readsProjectionWords(n,i)) return "read_projection_words";
+  if(!i && node.independentActivationSides)
+    throw IndependentTailRetry("independent activation operands require direct projection words");
   if (canRepeatPackedProjectionRow(node,i)) return "read_repeated_projection_row";
   // Short M is not a square direct-read tile. Keep the activation gather
   // contract and its replay checks, including the ordinary same-layout alias.
@@ -2580,6 +2586,12 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
     }
     auto variant=edge.getView().getAs<mlir::StringAttr>("kind");
     const bool elementView=variant && variant.getValue()=="element_runs";
+    if(!out && !port.second && planner.nodes[port.first].independentActivationSides) {
+      const auto saved=edge.getPorts().getAs<mlir::StringAttr>("contract");
+      if(!elementView || edge.getKind()!="direct_read" || !saved ||
+          saved.getValue()!="read_projection_words")
+        throw std::runtime_error("split activation requires a direct projection word per source");
+    }
     if (elementView || out || edge.getKind()=="existing_lowering") {
       if (!relativeViews.count(port)) relativeViews.emplace(port,elementRuns(t));
       const auto &views=relativeViews.at(port);

@@ -95,8 +95,12 @@ bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tens
       op.getConfig().get("linear_tiling")) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());
   if (mlir::failed(policy)) return false;
+  const I sideK=node.independentActivationSides?k/2:k;
+  if(node.independentActivationSides &&
+     (k%(2*tile) || node.inputs[1].shape!=V{sideK,2*tile} ||
+      !op.getConfig().get("acc_reduction")))return false;
   auto strategy=fc::target::plan_mxm_execution_strategy(
-      {m,node.inputs[1].shape[1],k,true,true,true,true},s.target,*policy);
+      {m,node.inputs[1].shape[1],sideK,true,true,true,true},s.target,*policy);
   if (mlir::failed(strategy) || !strategy->uses_local_dequant()) return false;
   llvm::SmallVector<mlir::Attribute> words;
   for (I col=0;col<k;col+=tile) {
@@ -133,8 +137,11 @@ bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tens
     for (I slice:slices(home)) if (!s.target.transport_latency(fc::target::StreamEndpoint::Mem,
         fc::target::StreamEndpoint::MxmActivation,fc::target::StreamDirection::East,slice)) return false;
     if(!matchesProjectionWord(value,col,split))return false;
-    for (I side=0;side<2;++side) words.push_back(s.change(home,J{{"hemisphere",side?"west":"east"},
-        {"logical_side",side},{"logical_block",col/tile},{"logical_row_stride",1}}));
+    for(I side=0;side<2;++side) {
+      if(node.independentActivationSides && col/sideK!=side) continue;
+      words.push_back(s.change(home,J{{"hemisphere",side?"west":"east"},
+          {"logical_side",side},{"logical_block",(col%sideK)/tile},{"logical_row_stride",1}}));
+    }
   }
   mlir::NamedAttrList placement(node.in[0]);
   placement.set("projection_source_segments",s.b.getArrayAttr(words));

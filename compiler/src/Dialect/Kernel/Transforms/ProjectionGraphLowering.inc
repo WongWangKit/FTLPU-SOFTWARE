@@ -140,10 +140,18 @@ Tensor projectionColumns(Tensor x, const ftlpu::compiler::matmul::ColumnOrder &o
   return view(x,indices,x.shape);
 }
 
+// Pair the last N word of two independent FP32 K groups. Their
+// reduction axes have the same length but distinct captured operands.
+struct IndependentTail {
+  Tensor activation, weights;
+  std::vector<float> scales;
+  std::optional<Tensor> result;
+};
 Tensor lowerProjection(const std::string &name, const Tensor &input,
                        const Tensor &weight, const Tensor &output,
                        mlir::DictionaryAttr attributes,
-                       bool quantizeActivation = false, bool narrowFinalPageSum = false) {
+                       bool quantizeActivation = false, bool narrowFinalPageSum = false,
+                       IndependentTail *tailPair = nullptr) {
   const I tile = target.throughput().mxm_rows;
   const I m = input.shape[0], k = input.shape[1], n = weight.shape[1];
   if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
@@ -407,18 +415,28 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
       recordPaging(source.str());
     const I band=physical.band_columns;
+    const bool independent=tailPair && keepAcc && band==4*tile &&
+        n>band && n%band>0 && n%band<=tile && k%groupK==0 &&
+        k==2*groupK && m==tile && activationPages.empty() &&
+        blockScales && !narrowFinalPageSum && tailPair->activation.shape==input.shape &&
+        tailPair->weights.shape==V{k,2*tile} && I(tailPair->scales.size())==k/tile;
     // Keep full-precision page partials. Narrow only after all K groups
     // have been reduced and the caller has applied its bias.
     std::vector<Tensor> bands;
     for (I column=0;column<n;column+=band) {
       const I width=std::min(band,n-column);
       const auto bandName=band<n ? name+".columns"+std::to_string(column) : name;
+      const bool jointTail=independent && width<=tile;
+      if(jointTail && tailPair->result) {
+        bands.push_back(*tailPair->result);
+        continue;
+      }
       const I pair=2*tile;
       // The second mirrored FP32 head reads byte streams 16..23.
       const bool bilateral=pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
           target.memory().hemispheres==2 && target.streams().streams_per_direction>=24 && width>=pair;
       const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
-      const I storedWidth=bilateral ? paired : width;
+      const I storedWidth=jointTail ? pair : bilateral ? paired : width;
       std::optional<Tensor> slicedWeight;
       if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
       const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
@@ -429,6 +447,47 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // Select the first order so the final sum has the ordinary output ABI.
       bool reversed=!keepAcc && ((k+groupK-1)/groupK-1)%2!=0;
       Tensor sum;
+      // Only the first two equal groups are candidates. The page-local
+      // reduction order, all later groups and the logical sum stay intact.
+      std::optional<IndependentTail> next;
+      if(!tailPair && allowIndependentTails && !keepAcc && !paired &&
+         blockScales && activationPages.empty() && m==tile && tile%64==0 &&
+         tile==target.memory().bytes_per_word && resources.sides==2 &&
+         resources.units_per_side==2 && nativeW8SiblingPorts() &&
+         k>=2*groupK && groupK>tile && column==0 && width==n &&
+         n>4*tile && n%(4*tile)>0 && n%(4*tile)<=tile &&
+         !input.external() && input.refs.size()==size_t(m*k) &&
+         !attributes.get("acc_reduction") && !attributes.get("planned_page_widths")) {
+        bool matched=true;
+        for(I col=0;matched && col<2*groupK;col+=tile) {
+          const auto ref=input.refs[col];
+          if(ref.node<0 || ref.output || ref.index) {matched=false;break;}
+          const auto &source=nodes.at(ref.node);
+          matched=source.pairedColumnReader>=0 && source.outputs.size()==1 &&
+              source.outputs.front().shape==V{tile/2,2*tile} &&
+              source.outputs.front().dtype=="bf16" && source.replicateColumns;
+          for(I row=0;matched && row<tile;++row)for(I lane=0;lane<tile;++lane) {
+            const auto r=input.refs[row*k+col+lane];
+            if(r.node!=ref.node || r.output ||
+                r.index!=(row%(tile/2))*2*tile+(row/(tile/2))*tile+lane) {
+              matched=false;break;
+            }
+          }
+        }
+        if(matched) {
+          next.emplace();
+          next->activation=sliceColumns(input,groupK,groupK);
+          const I c=n-n%(4*tile);
+          auto compact=sliceColumns(weight,c,tile,true);
+          V rows;rows.reserve(2*groupK*tile);
+          for(I r=0;r<groupK;++r)for(I side=0;side<2;++side)
+            for(I lane=0;lane<tile;++lane)
+              rows.push_back((r+side*groupK)*tile+lane);
+          next->weights=view(compact,rows,{groupK,2*tile});
+          auto scales=blockScales.asArrayRef().slice((c/tile)*(k/tile)+groupK/tile,groupK/tile);
+          next->scales.assign(scales.begin(),scales.end());
+        }
+      }
       I count=0;
       for (I first=0,page=0;first<k;first+=count,++page) {
         count=activationPages.empty()?std::min(groupK,k-first):activationPages.at(page);
@@ -463,21 +522,42 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           llvm::SmallVector<float> page;
           for(I col=0;col<storedWidth;col+=tile) {
             const I original=column+(reversed && col<paired ? ((col/tile)^1)*tile : col);
+            if(jointTail && col==tile) {
+              const auto start=tailPair->scales.begin()+first/tile;
+              page.append(start,start+count/tile);
+              continue;
+            }
             if (original>=column+width) {page.append(count/tile,1.f);continue;}
             const auto part=blockScales.asArrayRef().slice((original/tile)*(k/tile)+first/tile,count/tile);
             page.append(part.begin(),part.end());
           }
           pageAttrs.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,page));
         }
-        auto pageWeight=sliceRows(bandWeight,first,count);
+        auto pageWeight=sliceRows(jointTail?tailPair->weights:bandWeight,first,count);
         if (paired && reversed) {
           V order; order.reserve(pageWeight.size());
           for (I row=0;row<count;++row) for (I col=0;col<storedWidth;++col)
             order.push_back(row*storedWidth+((col/tile)^1)*tile+col%tile);
           pageWeight=view(pageWeight,order,pageWeight.shape);
         }
+        const auto beforePage=nodes.size();
         auto partial=lowerProjection(label,sliceColumns(input,first,count),
-                                     pageWeight,bandOutput,pageAttrs.getDictionary(&context));
+                                     pageWeight,bandOutput,pageAttrs.getDictionary(&context),
+                                     false,false,next && page<2?&*next:nullptr);
+        if(jointTail) {
+          if(nodes.size()!=beforePage+1 || partial.shape!=V{m,pair} ||
+             nodes.back().inputs.size()!=2 || nodes.back().inputs[0].shape!=V{m,count} ||
+             nodes.back().inputs[1].shape!=V{count,pair})
+            throw IndependentTailRetry("independent tail requires a single physical page");
+          auto &node=nodes.back();
+          // The logical Plan carries both operand views. Each native side
+          // consumes exactly count columns from its own half of this port.
+          node.inputs[0]=concat({node.inputs[0],sliceColumns(tailPair->activation,first,count)},1);
+          node.independentActivationSides=true;
+          if(kernelHandoffPlan)(*kernelHandoffPlan)->setAttr(
+              "ftlpu.plan.independent_activation_sides",mlir::UnitAttr::get(&context));
+          if(first+count==k)tailPair->result=sliceColumns(partial,tile,width);
+        }
         if (keepAcc || !first) {sum=std::move(partial); continue;}
         const std::string sumDtype=narrowFinalPageSum && first+count==k ? "bf16" : "f32";
         std::vector<Tensor> cols;

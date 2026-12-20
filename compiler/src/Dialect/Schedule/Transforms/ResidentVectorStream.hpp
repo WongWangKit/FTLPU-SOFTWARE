@@ -364,8 +364,19 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         // arithmetic read still follows the entire train and ICU refill.
         const bool stagedPeer=peer && !received && heads==2 && binary && fullL && fullR &&
             length==4 && firstQ==0 && !continuations && !subdivide;
-        if(start && ((heads==4 && !peer) || stagedPeer) && !narrow && !sharedLut &&
-           reverse==32 && !function->hasAttr("ftlpu.reuse_row_chain_ports")) {
+        // A retained unary input has no local staging train. Its first
+        // sample only needs the longest inbound route plus the full ICU
+        // refill interval. The command and MEM wave share the same SL skew.
+        // A split seed uses two retained halves. A quarter-pair reader
+        // switches input homes at mid-count, keeping the same arrival
+        // on both sides of the switch. Never borrow a shared port window.
+        const bool directUnary=!start && (previousInput || seedRead) &&
+            !binary && !peer && !received && !subdivide && fullL && length==2;
+        const bool stagedInput=start && ((heads==4 && !peer) || stagedPeer) &&
+            !narrow && !sharedLut;
+        int64_t arrival=input;
+        if((stagedInput || directUnary) && reverse==32 &&
+           !function->hasAttr("ftlpu.reuse_row_chain_ports")) {
             constexpr int64_t refill=hw::kIcuFetchLatencyCycles+
                 hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
                 hw::kIcuMacroAdmissionLookahead;
@@ -379,10 +390,11 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             const auto lead=std::max<int64_t>(0,input-longest-refill);
             const int64_t skewBudget=stagedPeer?
                 std::max<int64_t>(0,int64_t(target.throughput().tile_rows)-1):start;
-            start-=std::min({start,lead,skewBudget});
+            if(directUnary) arrival-=lead;
+            else start-=std::min({start,lead,skewBudget});
         }
         resident.count=count;
-        const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
+        const auto duration=arrival+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
         emitResidentDomain(r,loc,command,1,duration,start);
         auto drain=start+duration;
         auto issue=[&](Storage h,int side,bool read,int64_t edge,int port,int planes,int64_t off,bool half=false) {
@@ -397,7 +409,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             }
         };
         for(int side=0;side<2;++side)for(int h=0;h<heads;++h) {
-            const auto edge=start+input+(sharedLut?2*h+side:0);
+            const auto edge=start+arrival+(sharedLut?2*h+side:0);
             const auto port=32+side*16+2*(firstQ+qstride*h);
             issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,
                   h?0:offset[side][0],bool(continuations));
