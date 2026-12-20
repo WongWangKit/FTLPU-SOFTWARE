@@ -36,7 +36,7 @@ def measure(folder):
         previous = summary["compute_utilization"]
         return measure_model_compute(folder, summary["runtime"]["output_ready_cycle"],
                                      previous["mxms_per_hemisphere"], previous["macs_per_mxm_cycle"],
-                                     previous["logical_macs_by_op"])
+                                     previous["logical_macs_by_op"], vxm_slots=previous.get("vxm_control_slots", 8))
     if "hash_columns" in summary and "steps" in summary:
         stages = []
         for stage in summary["steps"]:
@@ -103,8 +103,13 @@ def measure(folder):
 
 def aggregate(stages, trace_end, ready_interval=None):
     total = sum(item["period_cycles"] for item in stages.values())
-    active = {unit: sum(item["active"][unit] for item in stages.values())
-              for unit in next(iter(stages.values()))["active"]}
+    if not stages:
+        raise ValueError("No stages to aggregate")
+    units = next(iter(stages.values()))["active"].keys()
+    if any(item["active"].keys() != units for item in stages.values()):
+        raise ValueError("Compute topology differs between stages")
+    active = {unit: sum(item["active"][unit] for item in stages.values()) for unit in units}
+    periods = occupancy_window(active, 0, total)
     no_wait_cycles=sum(v["compute_window"]["cycles"] for v in stages.values())
     windows = [v["compute_window"] for v in stages.values() if v["compute_window"]["cycles"]]
     no_wait={u:sum(w[u]*w["cycles"] for w in windows)/no_wait_cycles if no_wait_cycles else None for u in ("mxm","vxm")}
@@ -113,8 +118,7 @@ def aggregate(stages, trace_end, ready_interval=None):
     wall = occupancy_window(active,*ready_interval) if ready_interval is not None else None
     return dict(period_cycles=total, active=active, compute_window=dict(cycles=no_wait_cycles,**no_wait),
                 input_to_output_ready=wall,
-                mxm=sum(count for key,count in active.items() if key.startswith("MXM"))/(2*total),
-                vxm=sum(count for key,count in active.items() if key.startswith("VXM"))/(8*total),
+                mxm=periods["mxm"], vxm=periods["vxm"],
                 timeline_with_all_readbacks=trace_end, stages=stages)
 
 
