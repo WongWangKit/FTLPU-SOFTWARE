@@ -137,6 +137,10 @@ def check_sums(root, graph):
     pieces = re.findall(r"\{[^{}]*\}", text)
     assert ", ".join(pieces) == text and len(pieces) == 320 * 17
     seen = set()
+    allocations = {a["name"]: a for a in graph["memory_resource_allocations"]}
+    retained = set()
+    segments = graph["final_output_sources"][0]["segments"]
+    assert len(segments) == 320 * 9
     for i, piece in enumerate(pieces):
         row, word = divmod(i, 17)
         band, side = divmod(word, 2)
@@ -144,7 +148,31 @@ def check_sums(root, graph):
             side = row // 160
         producer = 4 * band + 3
         home, = tail[producer]["direct_output_layouts"]
-        address = home["base_row"] + row + (320 if word < 16 and side else 0)
+        node = tail[producer]["node"]
+        segment = segments[row * 9 + band]
+        assert segment["logical_offset"] == row * 5376 + band * 640
+        assert segment["producer_node"] == node and segment["source_stride"] == 1
+        if word < 16:
+            head, offset = divmod(row, 80)
+            assert segment["physical_row_offset"] == offset and segment["west_column"] == 1
+            assert segment["physical_column_stride"] == (0 if head else 320)
+            assert segment["elements"] == 640 and segment["source_offset"] == 640 * row
+            if head:
+                name = f"graph.{node}:{-500 - (2 * head - 1)}"
+                alloc = allocations[name]
+                assert alloc["live_start"] == node and alloc["live_end_exclusive"] == len(nodes) + 1
+                assert alloc["side"] == "both" and alloc["rows"] == 80 and alloc["banks"] == [home["bank"]]
+                assert [(a["begin"], a["end_exclusive"]) for a in alloc["queue_accesses"]] == [
+                    (node, node + 1), (len(nodes), len(nodes) + 1)]
+                home = segment["layout"]
+                assert home["slices"] == alloc["slices"] and home["base_row"] == alloc["base_row"]
+                assert home["bank"] == alloc["banks"][0]
+                retained.add(name)
+            address = home["base_row"] + offset + (0 if head else 320 * side)
+        else:
+            assert "physical_column_stride" not in segment and segment["elements"] == 256
+            assert segment["source_offset"] == row % 160 * 640 + side * 320
+            address = home["base_row"] + row
         fields = dict(re.findall(r"(\w+) = (\d+) : i64", piece))
         assert fields["instruction_count"] == fields["address_stride"] == "1"
         assert int(fields["base_row"]) == address and int(fields["bank"]) == home["bank"]
@@ -155,8 +183,10 @@ def check_sums(root, graph):
         for plane in home["slices"]:
             key = side, plane, home["bank"], address
             assert key not in seen and writes[key][0] == producer
+            if word < 16:
+                assert writes[key][2] == 6
             seen.add(key)
-    assert len(seen) == 10880
+    assert len(seen) == 10880 and len(retained) == 24
 
 
 def check_staged_products(root, graph):

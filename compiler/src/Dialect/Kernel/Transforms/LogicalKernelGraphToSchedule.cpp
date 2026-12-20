@@ -328,6 +328,9 @@ public:
       : GraphSramAllocationFailure(reason), next(mode) {}
   DelayedRowMode next;
 };
+class TerminalBandRetry : public GraphSramAllocationFailure {
+  using GraphSramAllocationFailure::GraphSramAllocationFailure;
+};
 class GraphOutputPlacementRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
@@ -4679,6 +4682,10 @@ public:
   std::map<Key, I> last;
   std::map<Key,V> consumersByValue;
   std::set<I> pairedSumRounds;
+  // Only terminal unary converters may retain their separate output bands.
+  // A supplied physical Tensor selects this via the producer body itself.
+  bool tryTerminalBands=false;
+  std::set<I> savedTerminalBands,terminalBands;
   // A peer drain owns two disjoint directions in sequence. An unrelated
   // full-word input may use another bridge pair over their combined span.
   struct PeerDrain {
@@ -10286,6 +10293,19 @@ public:
             (!suppliedOutputBindings || suppliedHalfReaders) &&
             !keep && width==3 && planes.size()==3 ?
             halfReader(ni) : -1;
+        const I word=s.target.memory().bytes_per_word;
+        const bool terminal=tryTerminalBands && (!suppliedOutputBindings || savedTerminalBands.count(ni)) &&
+            !keep && later<0 && width==2 && planes.size()==6 && pairedSumRounds.count(ni) &&
+            word>0 && word%4==0 && node.outputs.front().shape==V{word,2*word} &&
+            !node.deviceTaskDrain && !node.materializedView && node.parallel<0 &&
+            node.activationWindow<0 && !node.function->hasAttr("ftlpu.imem_drain_after") &&
+            node.pairedColumnReader>=0 && node.pairedColumnReader<=1 &&
+            finals.size()==1 && externalOutputs.count(0) && !planner.persistentAttentionOutputs.count(0) &&
+            !consumersByValue.count({ni,0}) && !retainedOutputHomes.count({ni,0}) &&
+            last.count({ni,0}) && last.at({ni,0})==I(planner.nodes.size()) &&
+            planes[0]==4 && planes[1]==2 && planes[2]==4 && planes[3]==2 &&
+            planes[4]==4 && planes[5]==2;
+        if(terminal)terminalBands.insert(ni);
         if(nextHalf>=0) {
           reservedDelayedRows=true;
           delayedHalves.emplace(nextHalf,ni);
@@ -10413,7 +10433,9 @@ public:
           }
           const Key key{ni,-500-i};
           const bool carried=(keep || later>=0) && (i+1)%width==0;
-          last[key]=ni+carried;
+          // Egress reads each auxiliary output only after the final drain.
+          // Do not manufacture an adjacent consumer or reserve its queues.
+          last[key]=terminal && (i+1)%width==0 ? last.at({ni,0}) : ni+carried;
           // This auxiliary output bypasses the normal operand reference
           // table. Its next frame reads the same queue as well as the rows.
           if(carried && keep)consumersByValue[key]={ni+1};
@@ -10998,6 +11020,25 @@ public:
   // only producers covered by a complete, validated output-piece walk.
   std::set<I> localPageExports;
 
+  // Return the actual planar home and relative row of a retained output.
+  // Each auxiliary band holds one word per side at the same row address.
+  std::pair<mlir::DictionaryAttr,I> terminalBand(I ni,I row) {
+    const I height=planner.nodes.at(ni).outputs.front().shape[0]/4;
+    const I head=row/height;
+    const Key key{ni,head ? -500-(2*head-1) : 0};
+    auto main=cache.at({ni,0});
+    auto home=cache.at(key);
+    if(head<0 || head>=4 || last.at(key)!=I(planner.nodes.size()) ||
+       text(home,"hemisphere")!="both" || text(home,"kind")!="fp16_pair_planar" ||
+       field(home,"bank")!=field(main,"bank") || slices(home).size()!=2 ||
+       field(home,"address_stride")!=1 || field(home,"bank_tile_rows") ||
+       field(home,"instruction_count")!=(head?height:8*height) ||
+       home.get("partition_row_sides") || home.get("storage_shape") || home.get("storage_offset") ||
+       home.get("planar_read") || home.get("native_read_home"))
+      throw GraphSramAllocationFailure("incompatible terminal row band");
+    return {home,row%height};
+  }
+
   void bindPublicOutputs(const std::map<I,Static> &returnedInputs,
                          mlir::func::FuncOp suppliedTensor) {
     // Public gathers start after the final tile drains. Reconstruct its live
@@ -11296,7 +11337,13 @@ public:
             group=lanes;
             paired=false;
           } else if(paired)count=count/nativeGroup*nativeGroup;
+          I offset=column/nativeGroup*rows+row;
           if(useOwners) {
+            if(terminalBands.count(ref.node) && row>=rows/4) {
+              auto band=terminalBand(ref.node,row);
+              p=band.first;
+              offset=band.second;
+            }
             // The two columns are stored at distinct row offsets even
             // though only one hemisphere has computed each column.
             count=std::min(count,lanes);
@@ -11306,7 +11353,7 @@ public:
             p=s.change(p,J{{"hemisphere",west?"west":"east"}});
           }
           const I wordsInRun=(count+group-1)/group;
-          const I base=field(p,"base_row")+column/nativeGroup*rows+row;
+          const I base=field(p,"base_row")+offset;
           if(base+(wordsInRun-1)*rows>=s.target.memory().words_per_bank) {direct=false;break;}
           // Output pieces must not alias within one logical result. A
           // broadcast/repeated view still needs its normal materialization.
@@ -11681,6 +11728,17 @@ public:
 
   void build(mlir::OwningOpRef<mlir::ModuleOp> *tensorOutput=nullptr,mlir::func::FuncOp suppliedTensor={}) {
     recordingOutputBindings=tensorOutput!=nullptr;
+    if (suppliedTensor && !pairedSumRounds.empty()) {
+      I i=0;
+      for (auto tile:suppliedTensor.getOps<fc::tensor::BoundTileOp>()) {
+        if(pairedSumRounds.count(i) && !tile.getBody().empty())
+          for(auto mod:tile.getBody().front().getOps<mlir::ModuleOp>())
+            for(auto fn:mod.getOps<mlir::func::FuncOp>())
+              if(!fn.isDeclaration() && fn->hasAttr("ftlpu.keep_row_chain_output"))
+                savedTerminalBands.insert(i);
+        ++i;
+      }
+    }
     if (suppliedTensor) {
       if(suppliedTensor->hasAttr("ftlpu.bound_half_readers")) {
         suppliedHalfReaders=suppliedTensor->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.bound_half_readers");
@@ -12256,6 +12314,11 @@ public:
     // Check read-port conflicts before publishing a physical Tensor.
     auto handoffReport=reportPlanarHandoffs();
     bindPublicOutputs(returnedInputs,suppliedTensor);
+    for(I index:terminalBands) {
+      if(!localPageExports.count(index))
+        throw GraphSramAllocationFailure("separate output bands need complete owner-specific reads");
+      planner.nodes[index].function->setAttr("ftlpu.keep_row_chain_output",s.b.getUnitAttr());
+    }
     if (suppliedTensor) {
       peerRelayBindings=suppliedTensor->getAttrOfType<mlir::ArrayAttr>("ftlpu.bound_peer_relays");
       if (!peerRelayBindings || peerRelayBindings.size()!=planner.nodes.size()+1)
@@ -13360,6 +13423,10 @@ public:
           stride=value.refs[at+1].index-ref.index;
         while(at+count<I(value.refs.size()) && value.refs[at+count].node==ref.node &&
               value.refs[at+count].output==ref.output && value.refs[at+count].index==ref.index+count*stride)++count;
+        if(terminalBands.count(ref.node)) {
+          const I columns=planner.nodes.at(ref.node).outputs[0].shape[1];
+          count=std::min(count,1+(columns-1-ref.index%columns)/stride);
+        }
         J segment{{"logical_offset",at},{"elements",count},{"producer_node",ref.node},
             {"producer_output",ref.output},{"source_offset",ref.index},{"source_stride",stride},
             {"live_until","graph_output"}};
@@ -13371,6 +13438,15 @@ public:
         }
         if(auto found=cache.find({ref.node,ref.output});found!=cache.end()) {
           auto p=found->second;
+          if(terminalBands.count(ref.node)) {
+            const I rows=planner.nodes[ref.node].outputs[0].shape[0];
+            const I row=ref.index/(rows*2);
+            auto band=terminalBand(ref.node,row);
+            p=band.first;
+            segment["physical_row_offset"]=band.second;
+            segment["physical_column_stride"]=row<rows/4?rows:I(0);
+            segment["west_column"]=planner.nodes[ref.node].pairedColumnReader;
+          }
           segment["layout"]=J{{"kind",text(p,"kind")},{"hemisphere",text(p,"hemisphere")},
               {"bank",field(p,"bank")},{"slices",s.array(slices(p))},
               {"base_row",field(p,"base_row")},{"rows",field(p,"instruction_count")},
@@ -13647,7 +13723,7 @@ static void scheduleAttentionConsumers(Planner &planner,std::vector<Tensor> &fin
 
 static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     mlir::ModuleOp module, const fs::path &directory, bool retainNativeRhs,
-    bool useIndependentOutputRows, DelayedRowMode rowMode, bool tryIndependentTails,
+    bool useIndependentOutputRows, DelayedRowMode rowMode, bool tryTerminalBands, bool tryIndependentTails,
     bool allowConvOverlap, bool allowVectorOverlap,
     I &nativeRhsReuses, bool &plannedConvOverlap, bool &plannedVectorOverlap,
     const std::string &vectorFallbackReason, const std::string &normFallbackReason, I scaledMatvecHeadLimit,
@@ -14363,11 +14439,16 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember || splitPrefixSlot(node);});
   linker.tryIndependentOutputRows=useIndependentOutputRows;
   linker.rowMode=rowMode;
+  linker.tryTerminalBands=tryTerminalBands;
   try {
     mlir::OwningOpRef<mlir::ModuleOp> tensor;
     linker.build(tensorOnly ? &tensor : nullptr,boundTensor);
     if (tensorOnly) return tensor;
   } catch(const GraphSramAllocationFailure &error) {
+    if(!linker.terminalBands.empty()) {
+      if(boundTensor)throw;
+      throw TerminalBandRetry(error.what());
+    }
     if(!boundTensor && planner.allowIndependentTails &&
        llvm::any_of(planner.nodes,[](const Node &n){return n.independentActivationSides;}))
       throw IndependentTailRetry(error.what());
@@ -14392,7 +14473,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     if(linker.placedIndependentOutputRows)throw GraphOutputPlacementRetry(error.what());
     throw;
   }
-  if(tightFitMemory || linker.placedIndependentOutputRows || !normHandoffs.empty()) {
+  if(!linker.terminalBands.empty() || tightFitMemory || linker.placedIndependentOutputRows || !normHandoffs.empty()) {
     // A capacity fit is only a candidate: native emitters may impose further
     // exact-cycle queue constraints. Validate before accepting the restart;
     // failure resumes the bounded shape/overlap fallbacks from the original
@@ -14401,6 +14482,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     verifier.enableVerifier(false);
     verifier.addNestedPass<mlir::func::FuncOp>(fc::create_verify_schedule_pass());
     if(mlir::failed(verifier.run(*linker.s.module))) {
+      if(!linker.terminalBands.empty() && !boundTensor)
+        throw TerminalBandRetry("terminal output bands failed schedule verification");
       if(!normHandoffs.empty())throw NormalizationHandoffRetry("partitioned normalization failed exact-cycle schedule verification");
       if(linker.placedIndependentOutputRows)
         throw GraphOutputPlacementRetry("independent output placement failed exact-cycle schedule verification");
@@ -14504,15 +14587,19 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
       auto runStage=[&](const fs::path &outputPlan,mlir::ModuleOp selected) {
         // Rebuild from the same Plan on each attempt so a split-half
         // capacity miss does not discard independent whole-row reuse.
+        bool bands=true;
         auto mode=DelayedRowMode::WholeAndSplit;
         for(;;) {
           try {
             return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
-                                        useIndependentOutputRows,mode,tryIndependentTails,
+                                        useIndependentOutputRows,mode,bands,tryIndependentTails,
                                         allowConvOverlap,allowVectorOverlap,nativeRhsReuses,
                                         plannedConvOverlap,plannedVectorOverlap,vectorFallbackReason,normFallbackReason,
                                         scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed,tightFitMemory,
                                         weightPageRowLimit,effectiveWeightPageRows,allowPageFirst,usedPageFirst,pageSumPlacement,outputPlan,selected,tensorOnly,boundTensor);
+          } catch(const TerminalBandRetry &) {
+            if(!bands || boundTensor)throw;
+            bands=false;
           } catch(const DelayedRowPlacementRetry &retry) {
             if(retry.next>=mode)throw;
             mode=retry.next;
