@@ -45,6 +45,97 @@ std::optional<FifoCaptureWord> fifoCaptureWord(const Tensor &value,I row) {
   return FifoCaptureWord{readHome,capture->offset,capture->side};
 }
 
+// Retain a complete word when a preceding stretch of independent native
+// frames can hide its capture. Logical panels keep their individual SSA uses.
+bool reserveCaptureWord(I ni) {
+  const auto &a=planner.nodes[ni];
+  const I word=s.target.memory().bytes_per_word;
+  if(!weightPingPong || s.target.streams().streams_per_direction!=32 ||
+     ni<2 || ni+1>=I(planner.nodes.size()) || !a.residentComputeRegion ||
+     a.deviceTaskDrain || a.drainedFifoTile || a.activationWindow>=0 || a.parallel>=0 ||
+     !a.gatheredFifo || a.mirroredJoin || a.outputs.size()!=5 ||
+     a.fifoPanelRows*5!=word || a.inputs.size()!=1 || !a.in.empty())return false;
+  auto &b=planner.nodes[ni+1];
+  if(!b.gatheredFifo || !b.mirroredJoin || b.inputs.size()!=1 ||
+     b.deviceTaskDrain || b.drainedFifoTile || b.parallel>=0 || b.activationWindow>=0 ||
+     b.inputs[0].refs.empty())return false;
+  const auto &source=a.inputs.front();
+  if(source.external() || source.dtype!="bf16" || source.shape!=V{word,word} ||
+     source.refs.empty() || source.refs.producers().size()!=1)return false;
+  I first=ni;
+  while(first>0) {
+    const auto &v=planner.nodes[first-1];
+    if(!v.module || !v.residentComputeRegion || v.deviceTaskDrain || v.parallel>=0 ||
+       v.activationWindow>=0 || v.residentAttention || v.projectionConvGroup>=0)break;
+    --first;
+  }
+  if(ni-first<3 || source.refs.front().node<0 || source.refs.front().node>=first ||
+     first<1 || !planner.nodes[first-1].gatheredFifo)return false;
+  I end=ni+1;
+  for(I i=0;i<5;++i) {
+    const Key k{ni,i};
+    if(!last.count(k) || last.at(k)>=I(planner.nodes.size()) ||
+       a.outputs[i].shape!=V{a.fifoPanelRows,word} ||
+       a.outputs[i].dtype!="bf16" || consumersByValue[k].size()!=1 ||
+       (i<4 && last.at(k)!=ni+1))return false;
+    end=std::max(end,last.at(k));
+  }
+  // Filter out long captures whose source is already in use by every
+  // independent two-head unary frame. The final test uses actual timed MEM.
+  const auto original=source.refs.front();
+  auto it=cache.find({original.node,original.output});
+  if(it==cache.end())return false;
+  const V inputIds=slices(it->second);
+  const auto occupied=[&](mlir::DictionaryAttr port) {
+    if(!port)return true;
+    for(I id:slices(port))
+      if(weightSlotSlices.count(id) || llvm::is_contained(inputIds,id))return true;
+    return false;
+  };
+  bool possible=false;
+  for(I j=first;j<ni-1 && !possible;++j) {
+    auto &v=planner.nodes[j];
+    if(v.inputs.size()!=1 || v.outputs.size()!=1 || v.in.size()!=1 || v.out.size()!=1 ||
+       v.inputs.front().dtype!="f32" || v.outputs.front().dtype!="f32" ||
+       occupied(v.in.front()) || occupied(v.out.front()))continue;
+    auto q=v.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+    if(q && q.size()==2 && !occupied(llvm::cast<mlir::DictionaryAttr>(q[0])) &&
+        !occupied(llvm::cast<mlir::DictionaryAttr>(q[1])))possible=true;
+  }
+  if(!possible)return false;
+  // Older bound Tensors list separate panel allocations.
+  const Key key{ni,-630};
+  if(suppliedOutputBindings) {
+    if(nextOutputBinding>=suppliedOutputBindings.size())return false;
+    auto record=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
+    if(!record || record.get("name")!=s.b.getStringAttr("graph."+std::to_string(ni)+":-630"))return false;
+  }
+  const auto prefix=b.inputs[0].refs.front();
+  if(prefix.node<0 || prefix.node>=first || !cache.count({prefix.node,prefix.output}))return false;
+  V avoid=slices(cache.at({prefix.node,prefix.output}));
+  for(auto [k,home]:cache)
+    if(k.first==ni-1 && home)
+      for(I id:slices(home))avoid.push_back(id);
+  for(I id:slices(cache.at({source.refs.front().node,source.refs.front().output})))avoid.push_back(id);
+  for(I id:weightSlotSlices)avoid.push_back(id);
+  last[key]=end;
+  captureBirth[ni]=first;
+  auto home=allocate(key,source,"east",1,{}, {}, {},avoid,false,false,true);
+  if(!home) {
+    captureBirth.erase(ni);
+    last.erase(key);
+    return false;
+  }
+  auto &out=planner.nodes[ni].out;
+  for(I i=0;i<5;++i) {
+    auto piece=s.change(home,J{{"base_row",field(home,"base_row")+i*a.fifoPanelRows},
+                                 {"instruction_count",a.fifoPanelRows}});
+    cache[{ni,i}]=piece;
+    out.push_back(piece);
+  }
+  return true;
+}
+
 void planGatheredFifo(I ni) {
   auto &node=planner.nodes[ni];
   const auto &value=node.inputs.front();
@@ -69,6 +160,7 @@ void planGatheredFifo(I ni) {
     const Key scratch{ni,-1};last[scratch]=ni;
     node.in.push_back(allocate(scratch,value,"both",1));
   }
+  if(direct && reserveCaptureWord(ni))return;
   std::vector<mlir::DictionaryAttr> concurrent;
   if (node.mirroredJoin) {
     if (auto found=consumersByValue.find({ni,0});found!=consumersByValue.end()) {
@@ -111,6 +203,8 @@ void planGatheredFifo(I ni) {
 // walks remain ordinary, complete ICU commands.
 struct PanelCapture {
   I node=-1, launch=0, end=0;
+  bool early=false;
+  I alignedFloor=-1;
   std::map<I,I> lastWrite;
   mlir::Operation *last=nullptr;
 } panels;
@@ -183,6 +277,18 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
       home=capture.home;
       offset=capture.offset;
     }
+    if(node.in.empty() && i<rows) {
+      const auto r=value.refs[row*cols];
+      if(captureBirth.count(r.node)) {
+        const auto &owner=planner.nodes[r.node];
+        if(r.output<0 || r.output>=I(owner.out.size()) || home!=owner.out[r.output])
+          throw std::runtime_error("invalid retained FIFO panel view");
+        home=cache.at({r.node,-630});
+        offset+=r.output*owner.fifoPanelRows;
+        if(offset<0 || offset>=field(home,"instruction_count"))
+          throw std::runtime_error("retained FIFO panel row outside backing word");
+      }
+    }
     const I addr=field(home,"base_row")+offset;
     if (!runs.empty() && runs.back().home==home) {
       auto &last=runs.back(); const I delta=addr-last.addr;
@@ -199,6 +305,8 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
   // outward lanes must be unused even on the opposite direction of
   // the VXM boundary. Reserve the entire source slice across banks.
   // No SXM result is released until after the original serial cut.
+  I alignedFloor=-1;
+  bool longFrame=false;
   bool concurrentInput=false;
   constexpr I capturePort=18;
   const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
@@ -240,11 +348,32 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
         capture=earliest;
         begin=capture-lead;
         concurrentInput=true;
+        if(captureBirth.count(ni) && ni+1<I(planner.nodes.size()) &&
+           planner.nodes[ni+1].inputs.size()==1 && !planner.nodes[ni+1].inputs[0].refs.empty()) {
+          const auto prefix=planner.nodes[ni+1].inputs[0].refs.front();
+          auto prior=cache.at({prefix.node,prefix.output});
+          auto here=cache.at({ni,-630});
+          bool clear=true;
+          for(auto *op=conversionBegin->getNextNode();op;op=op->getNextNode()) {
+            if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op))
+              if(!m.getHemisphere() && (llvm::is_contained(slices(prior),I(m.getSlice())) ||
+                 llvm::is_contained(slices(here),I(m.getSlice()))))clear=false;
+            if(op==conversionEnd)break;
+          }
+          if(auto previous=captureInFrame(ni,lead,sourceSide,runs.front().home)) {
+            // Reuse the serial conversion's unused input pair for the join.
+            // All its results must still wait for the old launch frontier.
+            if(clear)alignedFloor=std::max<I>(launch+flight,s.cursor+flight-latency);
+            capture=*previous;
+            begin=capture-lead;
+            longFrame=true;
+          }
+        }
       }
     }
   }
   if(graphRegion && graphRegion->panelConsumer==ni && panels.end==s.cursor &&
-      panels.last==&s.function.front().back() && streams==32) {
+      !panels.early && panels.last==&s.function.front().back() && streams==32) {
     // The previous capture streams are retired before reusing them.
     // The SXM output and the second input use disjoint directional SRs.
     // On every touched slice wait for the entire previous store (all
@@ -262,6 +391,31 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
       begin=capture-lead;
     }
   }
+  if(graphRegion && graphRegion->panelConsumer==ni && panels.alignedFloor>=0 &&
+     panels.end==s.cursor && panels.last==&s.function.front().back() &&
+     runs.size()==2 && runs[0].stride==1 && runs[1].stride==1 &&
+     runs[0].count==planner.nodes[ni-1].fifoPanelRows &&
+     runs[0].home==cache.at(captureBirth.count(value.refs.front().node)?
+        Key{value.refs.front().node,-630}:Key{value.refs.front().node,value.refs.front().output}) &&
+     runs[1].home==cache.at({ni-1,-630})) {
+    I lead=1;
+    for(const auto &run:runs)for(I id:slices(run.home))
+      lead=std::max<I>(lead,1+s.target.transport_latency(E::Mem,E::SxmInput,D::East,id).value()-run.beat);
+    I earliest=std::max<I>(panels.alignedFloor,producerReady.at(ni))+lead;
+    earliest=std::max(earliest,panels.launch+word+2*sl+physicalIcuRefill()+lead);
+    for(const auto &run:runs)for(I id:slices(run.home)) {
+      auto store=panels.lastWrite.find(id);
+      if(store!=panels.lastWrite.end()) {
+        const I travel=s.target.transport_latency(E::Mem,E::SxmInput,D::East,id).value();
+        earliest=std::max<I>(earliest,store->second+sl+physicalIcuRefill()+travel-run.beat);
+      }
+    }
+    if(earliest<capture) {
+      capture=earliest;
+      begin=capture-lead;
+      concurrentInput=true;
+    }
+  }
   panels=PanelCapture{};
   // In a multi-engine window, leave the two product heads on SR
   // 0..3 and 16..19, passive transfers on 20..21 and MXM on 24..31.
@@ -269,7 +423,7 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
       residentPageRoute(planner.nodes[node.activationWindow]);
   const bool duringGate=activation &&
       !planner.nodes[node.activationWindow+1].residentActivationTileCommands;
-  const I port=activation?(duringGate?20:6):node.activationWindow>=0?2:4;
+  const I port=longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
   const I inputPort=activation?22:concurrentInput?capturePort:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
@@ -286,10 +440,11 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
   // at both physical memories only when the two MXMs require a copy.
   for (I side=0;side<(node.mirroredJoin?2:1);++side) {
     I first=0;
-    for (I i=0;i<I(node.out.size());++i) {
-      auto to=s.change(node.out[i],J{{"hemisphere",side?"west":"east"}});
+    const bool joined=captureBirth.count(ni);
+    for (I i=0;i<(joined?1:I(node.out.size()));++i) {
+      auto to=s.change(joined?cache.at({ni,-630}):node.out[i],J{{"hemisphere",side?"west":"east"}});
       const auto ids=slices(to);
-      const I count=node.outputs[i].shape[0];
+      const I count=joined?word:node.outputs[i].shape[0];
       for (I b=0;b<2;++b) {
         const bool cross=side!=sourceSide;
         const I travel=cross?s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0).value()+1+ids[b]/s.group:
@@ -306,9 +461,15 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
   }
   nodeRanges.push_back(J{{"node",ni},{"name",node.name},{"direct_fifo_capture",node.in.empty()},
                          {"fifo_zero_rows",node.inputs.size()==2?word-rows:0},{"source_runs",I(runs.size())},{"capture_hemisphere",sourceSide?"west":"east"}});
-  s.emit("timeline",J{{"start",begin},{"end",s.cursor},{"name",node.name}});
+  I lastWrite=0;
+  if(longFrame)for(auto [id,t]:panels.lastWrite)lastWrite=std::max(lastWrite,t);
+  const I timelineEnd=longFrame?lastWrite+sl-1+
+     2*s.target.streams().system_register_columns+s.target.streams().mem_boundary_register_columns:s.cursor;
+  s.emit("timeline",J{{"start",begin},{"end",timelineEnd},{"name",node.name}});
   if(node.fifoPanelRows && !activation && node.in.empty()) {
     panels.node=ni;
+    panels.early=longFrame;
+    panels.alignedFloor=alignedFloor;
     panels.launch=capture;
     panels.end=s.cursor;
     panels.last=&s.function.front().back();

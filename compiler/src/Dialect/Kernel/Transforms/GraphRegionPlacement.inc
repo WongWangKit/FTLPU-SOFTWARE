@@ -327,6 +327,82 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
   return advance;
 }
 
+// Only use a recorded, completely fenced vector region. No synthetic
+// page boundaries and no joins across a materialization or task switch.
+std::map<I,GraphRegionMark> closedVectorFrames;
+std::optional<I> captureInFrame(I ni,I lead,I sourceSide,mlir::DictionaryAttr source) {
+  const I first=captureBirth.at(ni);
+  const auto &top=s.target.streams();
+  const I flight=2*top.system_register_columns+top.mem_boundary_register_columns;
+  const I sl=s.target.throughput().tile_rows, width=s.target.memory().bytes_per_word;
+  const I latency=ftlpu::sxm_fifo::first_output_cycle(width,sl);
+  auto src=slices(source), dst=slices(cache.at({ni,-630}));
+  if(src.size()!=2 || dst.size()!=2 || first>=ni-1 ||
+     !closedVectorFrames.count(ni-1) || !graphRegion ||
+     s.transferRegions.size()!=graphRegion->firstTransferRegion)return {};
+  for(I j=first;j<ni;++j) {
+    if(!closedVectorFrames.count(j))return {};
+    auto &mark=closedVectorFrames.at(j);
+    if(mark.firstTransfer!=s.transportDomains.size() ||
+       mark.firstTransferRegion!=s.transferRegions.size())return {};
+    // A dynamic stream fence can mask another reason for synchronization.
+    // Examine all operations, including the gap before the next native launch.
+    if(j+1<ni && !closedVectorFrames.count(j+1))return {};
+    auto *stop=(j+1<ni ? closedVectorFrames.at(j+1).before : graphRegion->before);
+    I frames=0;
+    bool reached=false;
+    for(auto *op=mark.before->getNextNode();op;op=op->getNextNode()) {
+      if(op->hasAttr("weight_page") || op->hasAttr("runtime_prefetch") ||
+         op->hasAttr("weight_ready_cycle"))return {};
+      if(auto timeline=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
+        auto name=timeline.getName();
+        if(name.starts_with("imem.drain.") || name.contains(".imem.drain.") ||
+           name.starts_with("c2c.window.binding:") || name=="common_barrier.drain_cost" ||
+           op->hasAttr("cycle"))return {};
+      } else if(auto bind=llvm::dyn_cast<fc::schedule::BindingOp>(op)) {
+        if(integer(op,"ready_cycle") || field(bind.getPlacement(),"page_rows") ||
+           op->hasAttr("cycle") || op->hasAttr("start"))return {};
+      } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(++frames>1 || integer(op,"frames")!=1 || !op->hasAttr("output_each"))return {};
+      } else if(!llvm::isa<fc::schedule::MemTransferOp>(op))return {};
+      if(op==stop){reached=true;break;}
+    }
+    if(!reached || frames!=1)return {};
+  }
+  I travel=0;
+  using E=fc::target::StreamEndpoint;using D=fc::target::StreamDirection;
+  for(I id:dst) {
+    if(dynamicPageSlices.count(id))return {};
+    travel=std::max<I>(travel,sourceSide?
+      s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0).value()+1+id/s.group:
+      s.target.transport_latency(E::SxmResult,E::Mem,D::West,id).value());
+  }
+  for(I j=first;j<ni-1;++j) {
+    auto &mark=closedVectorFrames.at(j);
+    auto &next=closedVectorFrames.at(j+1);
+    I at=-1,span=0;
+    bool clear=true;
+    for(auto *op=mark.before->getNextNode();op;op=op->getNextNode()) {
+      if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+        I sr=m.getPackedStream()%top.streams_per_direction;
+        if(sr/2==9 || sr/2==11 || m->hasAttr("delay3") ||
+           dynamicPageSlices.count(m.getSlice()) ||
+           (I(m.getHemisphere())==sourceSide && llvm::is_contained(src,I(m.getSlice()))) ||
+           (I(m.getHemisphere())==0 && llvm::is_contained(dst,I(m.getSlice()))))clear=false;
+      } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(at>=0 || integer(op,"frames")!=1 || !op->hasAttr("output_each"))clear=false;
+        at=integer(op,"cycle");
+        span=integer(op,"frame_interval");
+      } else if(!llvm::isa<fc::schedule::BindingOp,fc::schedule::TimelineOp>(op))clear=false;
+      if(op==next.before)break;
+    }
+    if(!clear || at<0)continue;
+    const I c=std::max({at,mark.originalCursor,producerReady.at(ni)})+flight+lead;
+    const I drain=c+latency+width+travel+sl-1+flight;
+    if(drain<=std::min(at+span,next.originalCursor))return c;
+  }
+  return {};
+}
 bool finishGraphRegion() {
   if(!graphRegion)return false;
   auto mark=std::move(*graphRegion);
@@ -455,6 +531,10 @@ bool finishGraphRegion() {
   }
   const std::string barrier=mark.barrier.empty()?whole.fenceReason:mark.barrier;
   if(!barrier.empty()) {
+    if(barrier=="dynamic_weight_stream" && stripe.module && stripe.residentComputeRegion &&
+       stripe.activationWindow<0 && !stripe.deviceTaskDrain && !stripe.residentAttention &&
+       mark.panelConsumer<0 && activeActivationPage<0 && mark.nativeEnd && mark.preparationEnd)
+      closedVectorFrames.emplace(mark.node,mark);
     if(barrier=="dynamic_weight_stream")lastStreamFence=mark.node;
     graphScheduleFloor=std::max({graphScheduleFloor,s.cursor,whole.end});
     fencePhysicalRegions(graphScheduleFloor);

@@ -4677,6 +4677,8 @@ public:
   // returned roots remain live in native SRAM without a validation gather.
   std::set<I> externalOutputs;
   fs::path directory;
+  std::map<I,I> captureBirth;
+  std::vector<std::pair<I,mlir::DictionaryAttr>> retiredCaptureHomes;
   std::map<Key, mlir::DictionaryAttr> cache, live;
   std::set<Key> directPeerPorts;
   std::map<Key, I> last;
@@ -5381,6 +5383,8 @@ public:
     I born = key.first >= 0 ? key.first
                    : key.first == -4 ? (initialState ? 0 : key.second)
                    : key.first == -3 ? I(planner.nodes.size()) : 0;
+    const bool captureStorage=key.second==-630 && captureBirth.count(key.first);
+    if(captureStorage)born=captureBirth.at(key.first);
     I dead = last.count(key) ? last.at(key) : planner.nodes.size();
     // A directly consumed producer is read concurrently with that consumer's
     // weight domain. Disjoint SRAM rows do not permit two MEM reads on one ICU.
@@ -5891,6 +5895,21 @@ public:
         throw GraphSramAllocationFailure("invalid resource constraint: "+name.str());
       }
     };
+    if(captureStorage) {
+      for(auto [until,home]:retiredCaptureHomes)
+        if(until>=born)protect(home,"capture.overlap",born,until+1);
+      // Rank the less congested bank first, with a preference for
+      // inward queues that are not in use by this chain's row ports.
+      std::map<I,I> pressure;
+      for(const auto &[k,p]:cache)
+        if(p && k.first>=born && k.first<key.first)
+          for(I id:slices(p))++pressure[id];
+      for(auto [bank,id]:homes)pressure.try_emplace(id,0);
+      std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){
+        return std::make_tuple(a.first,pressure.at(a.second),a.second)<
+               std::make_tuple(b.first,pressure.at(b.second),b.second);
+      });
+    }
     for(const auto& entry:live)protect(entry.second,"graph.live",born,dead+1);
     // Operator-private queues are concurrent at production, not for the
     // entire residency of the retained result. Unknown/external requests
@@ -8295,8 +8314,11 @@ public:
         while (first > 0 && planner.nodes[first - 1].parallel == node.parallel)
           --first;
       for (auto it = live.begin(); it != live.end();)
-        if (last.count(it->first) && last.at(it->first) < first)
+        if (last.count(it->first) && last.at(it->first) < first) {
+          if(weightPingPong && planner.quarterFifoPanels)
+            retiredCaptureHomes.emplace_back(last.at(it->first),it->second);
           it = live.erase(it);
+        }
         else
           ++it;
       if (!node.module) {

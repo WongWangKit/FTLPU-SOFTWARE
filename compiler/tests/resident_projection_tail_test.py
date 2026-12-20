@@ -189,19 +189,10 @@ def check_sums(root, graph):
     assert len(seen) == 10880 and len(retained) == 24
 
 
-def check_staged_products(root, graph):
+def check_staged_products(graph, frames, ops):
     """Check early row copies against their actual source, ports and drain."""
     nodes = graph["nodes"]
     transfers = graph["linker_mem_transports"]
-    frames, ops = [], []
-    with (root / "decoder_layer.schedule.mlir").open(encoding="utf-8") as f:
-        for line in f:
-            if "schedule.native_vxm_frames " in line:
-                frames.append(int(re.search(r"\bcycle = (\d+)", line)[1]))
-            if "schedule.mem_transfer " in line:
-                op = {k: int(v) for k, v in re.findall(r"(\w+) = (-?\d+) : i64", line)}
-                op["read"] = 'opcode = "read"' in line
-                ops.append(op)
     leads = []
     for i, node in enumerate(nodes):
         if not node["name"].startswith("ffn.product.") or not node["name"].endswith(".fp32"):
@@ -243,10 +234,78 @@ def check_staged_products(root, graph):
     assert len(leads) == 44 and min(leads) > 0
 
 
+def check_retained_captures(graph, ops, frames, timelines, launches, stops):
+    """Follow a captured word into the current and next aligned projections."""
+    nodes = graph["nodes"]
+    queues = {}
+    for op in ops:
+        queues.setdefault((op["hemisphere"], op["slice"], op["bank"]), []).append(op)
+    for queue in queues.values():
+        queue.sort(key=lambda m: m["cycle"])
+
+    early, aligned, words = Counter(), 0, 0
+    for home in graph["memory_resource_allocations"]:
+        if not home["name"].endswith(":-630"):
+            continue
+        i = int(home["name"].split(".")[1].split(":")[0])
+        assert home["side"] == "east" and home["rows"] == 320
+        assert len(home["slices"]) == 2 and len(home["banks"]) == 1
+        assert home["live_start"] < i and home["live_end_exclusive"] > i + 2
+        assert nodes[i]["direct_fifo_capture"] and nodes[i]["source_runs"] == 1
+        begin, end = timelines[nodes[i]["name"]]
+        words += 1
+        # Adjacent captures can overlap. Resolve the launch from its input flight.
+        reads = sorted((op for op in ops if op["cycle"] == begin + 1 and op["read"]
+                        and op["repeat_count"] == 320), key=lambda op: op["packed_stream"])
+        assert len(reads) == 2
+        sample = reads[0]["cycle"] + 12 - reads[0]["slice"] // 4
+        move, = [s for s in launches if s[0] == sample]
+        cycle, side, src, dst = move
+        assert side == int(nodes[i]["capture_hemisphere"] == "west")
+        for plane, op in enumerate(reads):
+            assert op["cycle"] + 12 - op["slice"] // 4 == cycle
+            assert op["hemisphere"] == side and op["packed_stream"] == src + plane
+        hidden = begin < nodes[i - 1]["nominal_start"]
+        if hidden:
+            early[side] += 1
+            assert (src, dst) == (18, 54)
+            donor, = [t for t, span in frames.items() if t <= begin < t + span]
+            assert donor + 40 <= begin and end <= donor + frames[donor]
+            assert not any(donor <= stop < nodes[i - 1]["nominal_end"] for stop in stops)
+        following = timelines[nodes[i + 1]["name"]]
+        if following[0] < nodes[i - 1]["nominal_end"]:
+            assert following[0] >= nodes[i - 1]["nominal_start"] + 40
+            aligned += 1
+        carry = timelines[nodes[home["live_end_exclusive"] - 1]["name"]]
+        for plane, sl in enumerate(home["slices"]):
+            # FIFO latency is 321. A West result also crosses the passive bridge.
+            travel = 14 + sl // 4 if side else 12 - sl // 4
+            start = cycle + 321 + travel
+            queue = queues[0, sl, home["banks"][0]]
+            j, = [k for k, op in enumerate(queue) if op["cycle"] == start]
+            store, low, high = queue[j:j + 3]
+            assert not store["read"] and low["read"] and high["read"]
+            assert store["packed_stream"] == (dst % 32 if side else dst) + plane
+            if hidden:
+                assert start + 320 + 19 + 40 == end
+            assert low["cycle"] >= start + 320 + 19 + 12
+            for op, offset, count in ((store, 0, 320), (low, 0, 256), (high, 256, 64)):
+                assert op["address"] == home["base_row"] + offset
+                assert op["repeat_count"] == count
+                assert op["address_stride"] == op["repeat_interval"] == 1
+                assert op["group_count"] == op["wave_count"] == 1
+            for op, interval, beat in ((low, following, 64), (high, carry, 0)):
+                assert interval[0] <= op["cycle"] < interval[1]
+                sample = op["cycle"] + 12 - sl // 4
+                assert any(t + beat == sample and h == 0 and port + plane == op["packed_stream"]
+                           for t, h, port, _ in launches)
+    assert words == 17 and early == {0: 8, 1: 8} and aligned == 14
+
+
 def check_captures(root):
     graph = json.loads((root / "graph_plan.json").read_bytes())
     check_sums(root, graph)
-    check_staged_products(root, graph)
+    ops, frames, timelines, launches = [], {}, {}, []
     regions = [r for r in graph["physical_schedule"]["regions"]
                if r.get("role", "").endswith("_inside_accumulation")]
     counts = {"opening_inside_accumulation": 3, "panels_inside_accumulation": 2,
@@ -261,8 +320,25 @@ def check_captures(root):
         for line in f:
             if "c2c.window.binding:" in line:
                 stops.append(int(re.search(r"end = (\d+)", line)[1]))
+            elif "ftlpu.schedule.timeline " in line:
+                name = re.search(r'name = "([^"]+)"', line)
+                if name:
+                    fields = dict(re.findall(r"(\w+) = (\d+) :", line))
+                    timelines[name[1]] = int(fields["start"]), int(fields["end"])
+            elif "ftlpu.schedule.mem_transfer " in line:
+                op = {k: int(v) for k, v in re.findall(r"(\w+) = (-?\d+) : i64", line)}
+                op["read"] = 'opcode = "read"' in line
+                ops.append(op)
+            elif "ftlpu.schedule.native_vxm_frames " in line:
+                fields = dict(re.findall(r"(\w+) = (\d+) :", line))
+                frames[int(fields["cycle"])] = int(fields["frame_interval"])
             elif "ftlpu.schedule.sxm " in line:
                 streams = re.search(r"source_streams = \[(\d+), (\d+)\]", line)
+                fields = dict(re.findall(r"(\w+) = (\d+) :", line))
+                dest = re.search(r"destination_streams = \[(\d+), (\d+)\]", line)
+                assert int(streams[2]) == int(streams[1]) + 1 and int(dest[2]) == int(dest[1]) + 1
+                launches.append((int(fields["cycle"]), int(fields["hemisphere"]),
+                                 int(streams[1]), int(dest[1])))
                 if int(streams[1]) in (8, 10):
                     assert int(streams[2]) == int(streams[1]) + 1
                     assert "destination_streams = [36, 37]" in line
@@ -271,6 +347,9 @@ def check_captures(root):
                 fields = dict(re.findall(r"(\w+) = (\d+) :", line))
                 start = int(fields["cycle"]) + int(fields["compute_offset"])
                 compute.append((start, start + int(fields["tokens"])))
+    assert len(launches) == 93 and len(frames) == 531
+    check_staged_products(graph, frames, ops)
+    check_retained_captures(graph, ops, frames, timelines, launches, stops)
     assert len(stops) == 107 and len(captures) == 46
     for r in regions:
         begin, end = r["start"], r["end"]
