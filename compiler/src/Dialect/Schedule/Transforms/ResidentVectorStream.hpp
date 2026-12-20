@@ -255,6 +255,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         const auto seedRead=function->getAttrOfType<mlir::DictionaryAttr>("ftlpu.split_seed_read");
         const bool heldRhs=function->hasAttr("ftlpu.retained_row_rhs");
         const bool heldLhs=function->hasAttr("ftlpu.retained_row_lhs");
+        const bool splitRhs=function->hasAttr("ftlpu.split_half_rhs");
+        if(splitRhs && (!binary || !fullL || !fullR || narrow || heads!=4 ||
+           !previousInput || previousInput.getInt()!=0 || reverse!=32 ||
+           seedWrite || seedRead || peer || continuations || subdivide ||
+           heldLhs || heldRhs || lhs.access || rhs.access || length!=2 ||
+           function->hasAttr("ftlpu.reuse_row_chain_ports")))
+            return op.emitError("invalid split half RHS");
         if(heldLhs && (!binary || fullL || fullR || narrow || heads!=4 || seedWrite ||
            seedRead || peer || previousInput || continuations || subdivide || heldRhs ||
            (lhs.access && (lhs.access->offset || lhs.access->rowStride!=1 ||
@@ -290,13 +297,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 return op.emitError("paired row chain expects contiguous rows");
             offset[side][i]=h.access?h.access->offset+col*h.access->columnStride:col*rows;
 
-            if(subdivide) {
+            if(subdivide || (splitRhs && i==1)) {
                 // Main and retained inputs hold two quarters each.
                 // Move each upper quarter to its own queue. Use disjoint SR
                 // ranges and wait for the longer of the two hops.
                 for(int k : {1,3}) {
-                    const auto end=copy(k==1?h:scratch(2,0),scratch(k,0),4,side,
-                        0,(k==1?offset[side][0]:0)+count,0,k==1?16:20,k==3);
+                    const auto end=copy(k==1?h:scratch(2,i),scratch(k,i),4,side,
+                        0,(k==1?offset[side][i]:0)+count,0,k==1?16:20,k==3);
                     if(end<0)return op.emitError("subdivided input shares an SR group");
                     start=std::max(start,end);
                 }

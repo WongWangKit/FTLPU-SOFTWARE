@@ -81,6 +81,32 @@ def check_delayed_inputs(graph, *, assembled_tail=False):
         raise AssertionError('no delayed BF16 column on the alternate bank')
 
 
+def check_inverse_halves(graph, *, first_assembled=False):
+    """The upper half survives the numerator but never occupies its read ports."""
+    nodes = {n['name']: n['node'] for n in graph['nodes']}
+    homes = {a['name']: a for a in graph['memory_resource_allocations']}
+    for column in range(0, 1536, 320):
+        prefix = f'ffn.silu.r0.c{column}.'
+        writer = nodes[prefix + 'inverse']
+        reader = nodes[prefix + 'result.fp32']
+        high = homes[f'graph.{writer}:-502']
+        assembled = first_assembled and column == 0
+        access = {n for span in high['queue_accesses']
+                  for n in range(span['begin'], span['end_exclusive'])}
+        if (reader != writer + 2 or nodes[prefix + 'numerator'] != writer + 1 or
+                high['rows'] != 80 or high['side'] != 'both' or len(high['slices']) != 4 or
+                high['live_start'] != writer or
+                high['live_end_exclusive'] != (writer if assembled else reader) + 1 or
+                access != ({writer} if assembled else {writer, reader})):
+            raise AssertionError((prefix, high, access))
+        # Heads 1 and 3 each need a 40-row copy. Head 2 reads the saved
+        # upper half directly only when the numerator is also retained.
+        for slot in (-501, -504, -507):
+            key = f'graph.{reader}:{slot}'
+            if (key in homes) != (assembled or slot != -504):
+                raise AssertionError((prefix, key, assembled))
+
+
 def check_concurrent_capture(graph, schedule):
     """Verify that an early FIFO input has a separate read path from the cast."""
     timeline, transfers, captures = {}, [], []
@@ -138,6 +164,7 @@ def check(args, root):
     subprocess.run([*replay, 'plan.mlir', '--output', 'tasks.json'], cwd=root, check=True)
     graph = json.loads((root / 'graph_plan.json').read_bytes())
     check_delayed_inputs(graph)
+    check_inverse_halves(graph)
     regions = graph['physical_schedule']['regions']
     anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
     budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
@@ -240,12 +267,15 @@ def check(args, root):
     no_seed = change_tile('inverse', seed[0], '')
     no_exchange = change_tile('inverse', peer + seed[0], '')
     assembled = change_tile('denom', retained, '')
-    for variant in (no_seed, no_exchange, change_tile('result.fp32', retained, ''), assembled):
+    full_rhs = change_tile('result.fp32', retained, '')
+    for variant in (no_seed, no_exchange, full_rhs, assembled):
         if variant == plan:
             raise AssertionError('expected an optional row-chain transfer')
         (root / 'compatible.mlir').write_text(variant, encoding='utf8')
         subprocess.run([*replay, 'compatible.mlir', '--output', 'compatible.json'],
                        cwd=root, check=True)
+        if variant == full_rhs:
+            check_inverse_halves(json.loads((root / 'graph_plan.json').read_bytes()), first_assembled=True)
         if variant == assembled:
             fallback = json.loads((root / 'graph_plan.json').read_bytes())
             check_delayed_inputs(fallback, assembled_tail=True)

@@ -288,6 +288,10 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             f->removeAttr("ftlpu.logical_inputs");
             f->setAttr("ftlpu.bound_peer_relays",generated->getAttr("ftlpu.bound_peer_relays"));
             f->setAttr("ftlpu.bound_output_allocations",generated->getAttr("ftlpu.bound_output_allocations"));
+            if(auto readers=generated->getAttr("ftlpu.bound_half_readers"))
+                f->setAttr("ftlpu.bound_half_readers",readers);
+            else
+                f->removeAttr("ftlpu.bound_half_readers");
             f->setAttr("ftlpu.bound_tensor_graph",mlir::UnitAttr::get(ctx));
             auto *end=f.front().getTerminator();
             for (auto [kind,m]:{std::pair<llvm::StringRef,mlir::ModuleOp>{"kernel",source.release()},
@@ -330,6 +334,7 @@ struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSche
             f.setType(generated.getFunctionType());
             f->removeAttr("ftlpu.bound_tensor_graph");
             f->removeAttr("ftlpu.bound_output_allocations");
+            f->removeAttr("ftlpu.bound_half_readers");
             f->removeAttr("ftlpu.bound_peer_relays");
             f->setAttr("ftlpu.connected_graph_schedule",mlir::UnitAttr::get(ctx));
             for (auto a:(*physical)->getAttrs()) parent->setAttr(a.getName(),a.getValue());
