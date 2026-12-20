@@ -334,12 +334,13 @@ Tensor videoPatches(const std::string &name,Tensor x,const Tensor &out,
 std::map<V,Tensor> causalTapTransposes;
 std::map<I,Tensor> causalSpatialPadding;
 Tensor planarGatherTranspose(const std::string &name,Tensor rows,I width,bool mirrored,
-                            I localSpan=0,I featureOffset=0,bool separateRows=false) {
+                            I localSpan=0,I featureOffset=0,bool separateRows=false,I panelRows=0) {
   Node n; n.name=name; n.gatheredFifo=true; n.mirroredJoin=mirrored;
   const I channels=rows.shape[1];
   n.inputs.push_back(std::move(rows));
   for (I first=0;first<channels;) {
     I live=separateRows?1:channels-first;
+    if (panelRows) live=std::min(live,panelRows);
     if (localSpan) {
       const I feature=first+featureOffset;
       live=std::min(live,localSpan-feature%localSpan);

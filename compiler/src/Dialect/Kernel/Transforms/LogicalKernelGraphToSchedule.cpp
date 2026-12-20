@@ -584,6 +584,7 @@ struct Node {
   bool deviceTaskDrain = false;
   bool gatheredFifo = false;
   I fifoCaptureSide = -1;
+  I fifoPanelRows = 0;
   bool drainedFifoTile = false;
   V fifoOutputLocalMxm;
   bool causalWindowProjection = false;
@@ -656,6 +657,8 @@ public:
   llvm::json::Array strategySelections;
   mlir::OwningOpRef<mlir::ModuleOp> kernelHandoffPlan;
   bool symbolicTilesOnly=false;
+  bool useFifoPanels=false;
+  bool quarterFifoPanels=false;
   bool replayNativeRegions=false;
   std::vector<mlir::ModuleOp> savedNativeRegions;
   size_t nextNativeRegion=0;
@@ -1274,7 +1277,7 @@ public:
   // FIFO, select whole feature rows, then pack them into destination lanes.
   using OpenActivationWords=std::map<V,Tensor>;
   Tensor alignActivationColumns(const Tensor &value,const std::string &name,
-                                OpenActivationWords &previous,bool completeFifoWord=false,bool completeTokenWord=false) {
+                                OpenActivationWords &previous,bool completeFifoWord=false,bool completeTokenWord=false,bool panels=false) {
     const I word=target.memory().bytes_per_word, rows=value.shape[0], cols=value.shape[1];
     if (value.external() || value.dtype!="bf16" || rows<1 || cols<1 || cols>word ||
         word<=32 || target.streams().streams_per_direction<18)
@@ -1340,8 +1343,19 @@ public:
             const auto &src=nodes.at(key[3*i]).outputs.at(key[3*i+1]);
             aligned.refs.append(src.refs,key[3*i+2],valid);
           }
+          // Independently readable panels and a trailing part for
+          // the next word. Keep incomplete rectangles on the serial path.
+          I panel=panels && !previous.empty() && live==word && valid==word && cols==word &&
+              spans.size()==2 && span.column>0 && span.prefix==0 &&
+              span.length%2==0 && span.column<span.length/2 ? span.length/2 : 0;
+          // One slice pair per part allows each complete store to retire
+          // before that part is read, while later parts are in flight.
+          if(quarterFifoPanels && panel && panel%2==0 && span.column<=panel/2)
+            panel/=2;
           opened=planarGatherTranspose(band+".open"+std::to_string(span.column),
-                                       std::move(aligned),completeTokenWord?word:live,false);
+                                       std::move(aligned),completeTokenWord?word:live,false,
+                                       0,0,false,panel);
+          nodes.back().fifoPanelRows=panel;
         }
         // Adjacent channel tiles can share the trailing source word. Limit
         // its lifetime to one neighbor and key it by every contributing row.
@@ -2180,7 +2194,7 @@ Tensor pairedRowView(const Tensor &value) {
                 word%2==0 && !target.throughput().native_vxm_activations;
             const bool completeWord=nativeGate && (part.shape[0]==word || extendRows) &&
                 word%2==0 && part.shape[1]<word && !target.throughput().native_vxm_activations;
-            auto x=alignActivationColumns(part,tile+".x",previous,completeWord,extendRows);
+            auto x=alignActivationColumns(part,tile+".x",previous,completeWord,extendRows,nativeGate && useFifoPanels);
             const bool pairedSiLU=nativeGate && x.shape[0]>=4 && x.shape[0]%2==0;
             // x*sigmoid(2*u), u=sqrt(2/pi)*(x+0.044715*x^3).
             // Use exp(-abs(u)) squared to keep the LUT argument nonpositive.
@@ -4983,6 +4997,10 @@ public:
       indexTileReaders();
       planPlanarHandoffs();
       exportedPlan=makeSymbolicHandoffs();
+      if (llvm::any_of(p.nodes,[](const auto &n){return n.fifoPanelRows>0 && n.outputs.size()==5;}))
+        (*exportedPlan)->setAttr("ftlpu.plan.fifo_quarters",mlir::UnitAttr::get((*exportedPlan).getContext()));
+      if (llvm::any_of(p.nodes,[](const auto &n){return n.fifoPanelRows>0;}))
+        (*exportedPlan)->setAttr("ftlpu.plan.fifo_panels",mlir::UnitAttr::get((*exportedPlan).getContext()));
       if (mlir::failed(fc::plan::verifyResolvedHandoffs(*exportedPlan)))
         throw std::runtime_error("Kernel -> Plan requires resolved symbolic handoffs");
       if (!planOnly.empty()) writeSymbolicHandoffs(*exportedPlan,planOnly);
@@ -4990,6 +5008,14 @@ public:
     }
     if (!planOnly.empty())
       throw std::runtime_error("cannot export a new Plan while binding a supplied Plan");
+    if(p.quarterFifoPanels!=llvm::any_of(p.nodes,[](const auto &n){
+        return n.fifoPanelRows>0 && n.outputs.size()==5;}))
+      throw std::runtime_error("saved FIFO panel partition does not match the graph");
+    if(p.useFifoPanels!=llvm::any_of(p.nodes,[](const auto &n){return n.fifoPanelRows>0;}))
+      throw std::runtime_error("saved FIFO panel selection does not match the graph");
+    for (const auto &n:p.nodes) if(n.fifoPanelRows>0)
+      for (const auto &out:n.outputs)
+        physicalRowQuantum=std::gcd(physicalRowQuantum,I(out.shape[0]));
     restoreTileOrder(p,finals,suppliedPlan);
     // Check the private conversion while it still contains the Kernel
     // operation. The scheduled function no longer owns that operation.
@@ -5235,7 +5261,8 @@ public:
            const std::vector<mlir::DictionaryAttr> &forbiddenQueues = {},
            const std::vector<mlir::DictionaryAttr> &exportSources = {},
            llvm::ArrayRef<I> concurrentReadSlices = {},
-           bool sharePrePvQueues = false, bool preferInwardTap = false) {
+           bool sharePrePvQueues = false, bool preferInwardTap = false,
+           bool tryPeerReceive = false) {
     if (prototype)
       hemisphere = text(prototype, "hemisphere");
     if (packed < 0)
@@ -5644,6 +5671,22 @@ public:
           });
       }
     }
+    // Transpose panels live across two successive captures. Prefer
+    // secondary storage away from the long-lived projection results.
+    // Even across banks, the previous tail and the two incoming panels
+    // need separate slice ports to overlap. Preserve every legal fallback.
+    if (bankFallback && planes==2 && packed && !prototype && !txExport &&
+        hemisphere=="east" && key.first>=0 && key.first<I(planner.nodes.size()) &&
+        key.second>=0 && planner.nodes[key.first].fifoPanelRows>0) {
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+        if (h.first!=0 || weightSlotSlices.count(h.second) ||
+            weightSlotSlices.count(h.second+1)) return false;
+        for (const auto port:forbiddenQueues) if (port)
+          for (I id:slices(port))
+            if (id==h.second || id==h.second+1) return false;
+        return true;
+      });
+    }
     if (!concurrentReadSlices.empty())
       std::stable_partition(homes.begin(),homes.end(),[&](const Key &candidate) {
         return llvm::none_of(concurrentReadSlices,[&](I slice) {
@@ -5792,6 +5835,13 @@ public:
     for(const auto& entry:live)request.row_candidates.push_back(field(entry.second,"base_row")+
         field(entry.second,"instruction_count"));
     for (auto [allocationBank,first] : homes) {
+      if (tryPeerReceive) {
+        bool reserved=false;
+        for (I p=0;p<planes;++p)
+          reserved |= weightSlotSlices.count(first+p) || dynamicPageSlices.count(first+p) ||
+                      llvm::is_contained(concurrentReadSlices,first+p);
+        if (reserved) continue;
+      }
       // A prototype is a preference, not permission to allocate past MEM.
       if (first < 0 || first + planes > s.target.memory().slices_per_hemisphere)
         continue;
@@ -5884,6 +5934,7 @@ public:
       cache[key]=p;live[key]=p;
       return p;
     }
+    if (tryPeerReceive) return {};
     if (!sharePrePvQueues && key.first>=0 && key.second==-3 && !valueSliceMap.empty() &&
         prototype && text(prototype,"dense_attention_role")=="value" &&
         planner.nodes[key.first].projectionConvGroup<0 &&
@@ -7925,6 +7976,59 @@ public:
       planner.strategySelections.push_back(J{{"node",head.name},{"selected","install_ws_during_previous_final_compute"},
           {"previous_page",nodes[previous].name},{"first_ws_bank",phase}});
     }
+  }
+
+  // Both halves are still needed in their original queues while the
+  // passive bridge is reading them. Reserve an independent receive pair
+  // for this node only, or keep the in-place two-round implementation.
+  void tryPeerReceivers(I ni,std::vector<mlir::DictionaryAttr> ports) {
+    auto &node=planner.nodes[ni];
+    if (!node.preferSplitPeerRhs || ni<2 || node.parallel>=0 ||
+        node.activationWindow>=0 || node.deviceTaskDrain ||
+        node.inputs.size()!=2 || node.outputs.size()!=1 || ports.size()!=6 ||
+        s.target.streams().streams_per_direction!=32 ||
+        s.target.memory().slices_per_hemisphere<32) return;
+    auto seed=planner.nodes[ni-1].function;
+    if (!seed) return;
+    auto a=seed->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+    auto z=node.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+    if (!a || a.size()!=2 || !z || z.size()!=3 || a[0]!=z[1] || a[1]!=z[0]) return;
+    Tensor tile;
+    tile.dtype="f32";
+    tile.shape={node.outputs[0].shape[0]/2,node.outputs[0].shape[1]/2};
+    V busy;
+    auto exclude=[&](mlir::DictionaryAttr p) {
+      for (I id:slices(p)) busy.push_back(id);
+    };
+    for(auto port:ports)exclude(port);
+    const Key low{ni,-520}, high{ni,-521};
+    if (suppliedOutputBindings) {
+      // Older bound graphs have no receiver probes. Only consume these
+      // optional records if the first one belongs to this pair. A partial
+      // or invalid reservation is still checked by selectOutputBinding,
+      // followed by full workspace and native body comparison.
+      if (nextOutputBinding>=suppliedOutputBindings.size()) return;
+      auto next=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
+      auto name="graph."+std::to_string(ni)+":"+std::to_string(low.second);
+      if (!next || next.get("name")!=s.b.getStringAttr(name)) return;
+    }
+    last[low]=ni;
+    auto l=allocate(low,tile,"both",1,{},ports,{},busy,false,false,true);
+    if(!l) {last.erase(low);return;}
+    ports.push_back(l);
+    exclude(l);
+    last[high]=ni;
+    auto h=allocate(high,tile,"both",1,{},ports,{},busy,false,false,true);
+    if(!h) {
+      memoryResourceAllocations.pop_back();
+      cache.erase(low);
+      live.erase(low);
+      last.erase(low);
+      last.erase(high);
+      return;
+    }
+    node.workspaces.push_back(l);
+    node.workspaces.push_back(h);
   }
 
   void planMemory() {
@@ -10124,6 +10228,7 @@ public:
           node.workspaces.push_back(home);
         }
         node.function->setAttr("ftlpu.row_chain_scratch",s.b.getArrayAttr(scratch));
+        if (node.preferSplitPeerRhs) tryPeerReceivers(ni,ports);
         // Only the unary prefix has the verified two-byte input pairs
         // available on both hemispheres. This is a private Tensor binding.
         if(splitPrefixSlot(node) && node.inputs.size()==1)
@@ -11226,6 +11331,19 @@ public:
       seed.function->setAttr("ftlpu.split_seed_read",a[0]);
     }
     n.function->setAttr("ftlpu.split_peer_rhs",a[0]);
+    if(auto it=cache.find({i,-520});it!=cache.end()) {
+      auto low=it->second, high=cache.at({i,-521});
+      std::set<I> used;
+      for(auto p:ports)for(I id:slices(p))used.insert(id);
+      for(auto p:{low,high}) {
+        if(!full(p,rows/2) || !llvm::is_contained(n.workspaces,p))
+          throw GraphSramAllocationFailure("invalid peer receive storage at "+n.name);
+        for(I id:slices(p))
+          if(!used.insert(id).second || weightSlotSlices.count(id) || dynamicPageSlices.count(id))
+            throw GraphSramAllocationFailure("conflicting peer receive queue at "+n.name);
+      }
+      n.function->setAttr("ftlpu.peer_receive_halves",s.b.getArrayAttr({low,high}));
+    }
     return true;
   }
 
@@ -11722,6 +11840,7 @@ public:
     }
     planMemory();
     for(auto &n:planner.nodes)if(n.function) {
+      n.function->removeAttr("ftlpu.peer_receive_halves");
       n.function->removeAttr("ftlpu.split_seed_write");
       n.function->removeAttr("ftlpu.split_seed_read");
     }
@@ -11872,6 +11991,7 @@ public:
       // and destination routing. All reads stay on distinct queues from
       // all writes. The FIFO advances at its native full-tile interval.
       const auto continueFifo=[&] {
+        if (joinPanelCapture(ni)) return true;
         if(!graphRegion || !graphRegion->barrier.empty() || graphRegion->fifoColumns.empty() ||
            !node.fifoTileTrain || node.inputs.size()!=1 || pairedWindows.empty())return false;
         const auto &first=planner.nodes[graphRegion->node];
@@ -13337,6 +13457,19 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
   planner.symbolicTilesOnly=!suppliedPlan;
+  planner.useFifoPanels=!suppliedPlan;
+  planner.quarterFifoPanels=!suppliedPlan;
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.fifo_quarters")) {
+    if(!suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.fifo_quarters") ||
+       !suppliedPlan->hasAttr("ftlpu.plan.fifo_panels"))
+      throw std::runtime_error("invalid FIFO panel partition");
+    planner.quarterFifoPanels=true;
+  }
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.fifo_panels")) {
+    if(!suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.fifo_panels"))
+      throw std::runtime_error("invalid FIFO panel selection");
+    planner.useFifoPanels=true;
+  }
   planner.replayNativeRegions=bool(suppliedPlan);
   if (suppliedPlan)
     for (auto region:suppliedPlan.getOps<mlir::ModuleOp>()) planner.savedNativeRegions.push_back(region);

@@ -312,13 +312,20 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 start=std::max(start,end);
             }
         }
+        auto received=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.peer_receive_halves");
+        if(received && (!peer || received.size()!=2 || firstQ!=0 || length!=4 ||
+                        continuations || subdivide || heldLhs || heldRhs))
+            return op.emitError("invalid parallel peer receive pair");
+        auto receive=[&](int part) {
+            return storageOf(llvm::cast<mlir::DictionaryAttr>(received[part]));
+        };
         if(peer) {
             const Storage staged=scratch(1,1);
             // Match the passive bridge of Scheduler::scalarDomain. The
             // opposite fabrics have independent reverse -> forward routes.
             // Complete each round on every superlane before reversing the
             // MEM queue roles. No VXM command consumes these streams here.
-            auto exchange=[&](Storage from,Storage to,bool high,int64_t at) {
+            auto exchange=[&](Storage from,Storage to,bool high,int64_t at,int stream) {
                 int64_t last=at;
                 for(int side=0;side<2;++side)for(int b=0;b<4;++b) {
                     const int64_t hop=(from.slice+b)/group+(to.slice+b)/group+2;
@@ -326,20 +333,31 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                     // rows are already in staged. D+count on either side
                     // is disjoint from the two live low bases 0 and rows.
                     const int64_t low=(side^owner.getInt()^1)*rows;
-                    mem(from,b,side,true,at,reverse+20+b,high?0:low,1);
-                    mem(to,b,1-side,false,at+hop,20+b,high?count:0,1);
+                    mem(from,b,side,true,at,reverse+stream+b,high?0:low,1);
+                    mem(to,b,1-side,false,at+hop,stream+b,high && !received?count:0,1);
                     last=std::max(last,at+hop+count-1+int64_t(target.throughput().tile_rows));
                 }
                 return last;
             };
-            start=exchange(staged,rhs,true,0);
-            start=exchange(rhs,staged,false,start);
+            if(received) {
+                // Separate receive queues let the two disjoint SR groups
+                // cross together. Retire all lanes before reusing SR16.
+                const auto high=exchange(staged,receive(1),true,0,20);
+                const auto low=exchange(rhs,receive(0),false,0,16);
+                start=std::max(low,high);
+            } else {
+                start=exchange(staged,rhs,true,0,20);
+                start=exchange(rhs,staged,false,start,20);
+            }
         }
-        // A local staging transfer ends at its destination MEM. Let the
-        // controller accept the command while staging drains, but keep
-        // every input read after all writes and the ICU refill interval.
-        // Leave inter-hemisphere exchanges and LUT skew on the old path.
-        if(start && heads==4 && !narrow && !sharedLut && !peer &&
+        // For local staging the frontier is the final destination write.
+        // A split peer exchange includes the last superlane in the frontier.
+        // In that case start the command only after the local lane has
+        // finished writing. Keep both exchange rounds intact. The first
+        // arithmetic read still follows the entire train and ICU refill.
+        const bool stagedPeer=peer && !received && heads==2 && binary && fullL && fullR &&
+            length==4 && firstQ==0 && !continuations && !subdivide;
+        if(start && ((heads==4 && !peer) || stagedPeer) && !narrow && !sharedLut &&
            reverse==32 && !function->hasAttr("ftlpu.reuse_row_chain_ports")) {
             constexpr int64_t refill=hw::kIcuFetchLatencyCycles+
                 hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
@@ -352,7 +370,9 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 longest=std::max<int64_t>(longest,*delay);
             }
             const auto lead=std::max<int64_t>(0,input-longest-refill);
-            start-=std::min(start,lead);
+            const int64_t skewBudget=stagedPeer?
+                std::max<int64_t>(0,int64_t(target.throughput().tile_rows)-1):start;
+            start-=std::min({start,lead,skewBudget});
         }
         resident.count=count;
         const auto duration=input+(count-1)*period+latency+target.throughput().tile_rows+3+skew;
@@ -378,7 +398,8 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
                 auto next=storageOf(llvm::cast<mlir::DictionaryAttr>(continuations[h]));
                 issue(next,side,true,edge+period*(count/2),port,4,0,true);
             }
-            if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
+            if(received)issue(receive(h),side,true,edge,port+2,4,0);
+            else if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
             else if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
                             h?0:offset[side][1]);
             // Only swap the two physical destinations. Arithmetic, ALU ports,

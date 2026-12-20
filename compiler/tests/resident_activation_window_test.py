@@ -127,6 +127,37 @@ def check(args, root):
         if len(matches) != 1 or not compute.intersection(page, matches[0]):
             raise AssertionError(('tail frame outside MXM computation', anchor))
 
+    # Each interior transpose transfers four contiguous panels and a
+    # retained suffix. Both edge words keep their original storage.
+    panels = 'ftlpu.plan.fifo_panels'
+    quarters = 'ftlpu.plan.fifo_quarters'
+    if plan.count(panels) != 1 or plan.count(quarters) != 1:
+        raise AssertionError('FIFO panel flags')
+    for i, column in enumerate(range(0, 1536, 320)):
+        producer = f'ffn.silu.r0.c{column}.x.r0.open64'
+        buffers = [line for line in plan.splitlines()
+                   if 'ftlpu.plan.buffer' in line and f'producer = "{producer}"' in line]
+        shapes = [re.search(r'-> tensor<(\d+)x320xbf16>', b) for b in buffers]
+        expected = [320] if i in (0, 4) else [64] * 5
+        if not all(shapes) or [int(m[1]) for m in shapes] != expected:
+            raise AssertionError((producer, buffers))
+    # An untyped flag must remain a unit attribute. The finer partition
+    # requires the enclosing panel selection on every saved Plan.
+    for old, new, diagnostic in (
+            (panels + ', ', '', 'invalid FIFO panel partition'),
+            (quarters, quarters + ' = true', 'invalid FIFO panel partition'),
+            (panels, panels + ' = 1 : i64', 'invalid FIFO panel selection')):
+        variant = plan.replace(old, new, 1)
+        if variant == plan:
+            raise AssertionError(old)
+        (root / 'panel-invalid.mlir').write_text(variant, encoding='utf8')
+        attempt = subprocess.run([*replay, 'panel-invalid.mlir', '--output', 'panel-invalid.json'],
+                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 encoding='utf8', errors='replace')
+        if (attempt.returncode != 1 or diagnostic not in attempt.stdout or
+                (root / 'panel-invalid.json').exists()):
+            raise AssertionError((old, attempt.stdout[-800:]))
+
     # The tail has two readers. Both must agree on which side holds each column.
     retained = 'previous_row_chain_input = 0 : i64, '
     ungrouped = 'groups = array<i64: -1,'

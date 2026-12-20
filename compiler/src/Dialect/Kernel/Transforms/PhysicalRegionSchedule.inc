@@ -69,6 +69,8 @@ std::map<std::string,I> physicalRelease;
 std::map<std::string,std::map<I,I>> physicalCalendar;
 std::map<std::string,I> physicalOrderedRelease;
 std::map<PhysicalRegion::RowBucket,std::pair<I,I>> physicalRowRelease;
+// Use one partition for all regions that can share this calendar.
+I physicalRowQuantum = 0;
 I physicalFence=0;
 bool separatePlanarStreamDirections=false;
 
@@ -160,7 +162,10 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
     region.reserve(prefix+".port",start,end);
     const I depth=s.target.memory().sram_depth_rows;
     if(lo<0 || hi>=depth || hi<lo) {lo=0;hi=depth-1;}
-    const I bucketSize=std::max<I>(1,units.tile_rows);
+    // Panel output boundaries need not fall on a superlane multiple.
+    // Refine the dependency buckets only. The queue, refill, skew and
+    // datapath reservations above are independent of the row partition.
+    const I bucketSize=std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum));
     for(I i=lo/bucketSize;i<=hi/bucketSize;++i) {
       auto &touches=region.rows[{queue,i}];
       const auto add=[&](std::optional<PhysicalRegion::Window> &touch) {

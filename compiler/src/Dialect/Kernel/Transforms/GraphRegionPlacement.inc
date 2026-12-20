@@ -14,6 +14,7 @@ struct GraphRegionMark {
   // delayed writeback are reserved for the entire train as a single region.
   struct Column { I node,first,end; };
   std::vector<Column> fifoColumns;
+  I panelConsumer=-1;
 };
 std::optional<GraphRegionMark> graphRegion;
 bool graphScheduleEnabled=false;
@@ -152,6 +153,7 @@ bool finishGraphRegion() {
     graphScheduleFloor=std::max({graphScheduleFloor,s.cursor,whole.end});
     fencePhysicalRegions(graphScheduleFloor);
     publishGraphReady(mark.node,graphScheduleFloor);
+    if(mark.panelConsumer>=0)publishGraphReady(mark.panelConsumer,graphScheduleFloor);
     physicalPlacements.push_back(J{{"node",mark.node},{"barrier",barrier}});
     return false;
   }
