@@ -342,6 +342,59 @@ def check_retained_captures(graph, ops, frames, timelines, launches, stops):
     assert words == 17 and early == {0: 8, 1: 8} and aligned == 14
 
 
+def check_projection_bands(graph, ops, frames, compute):
+    """Follow the last two K groups through the FP32 drain into each add."""
+    nodes = graph["nodes"]
+    homes = {a["name"]: a for a in graph["memory_resource_allocations"]}
+    split = [a for a in homes if a.endswith(":-760")]
+    assert len(split) == 8
+    consumers = set()
+    for name in split:
+        tile = int(name.split(".")[1].split(":")[0])
+        node = nodes[tile]
+        lo, hi = node["nominal_start"], node["nominal_end"]
+        bands = [homes[f"graph.{tile}:{slot}"] for slot in (0, -760, -761, -762)]
+        assert all(h["rows"] == 160 and h["live_start"] == tile for h in bands[1:])
+        end = bands[0]["live_end_exclusive"]
+        assert all(h["live_end_exclusive"] == end for h in bands)
+        writes = [o for o in ops if lo <= o["cycle"] < hi and not o["read"]]
+        assert len(writes) == 64 and all(not o["tap"] for o in writes)
+        # Each column pair drains the final 320-row Compute on both sides.
+        starts = sorted({a for a, b in compute if lo <= a < hi and b - a == 320})
+        assert len(starts) >= 2 and starts[-1] - starts[-2] == 320
+        for pair, start in enumerate(starts[-2:]):
+            # Two consecutive column bands each have four final arithmetic nodes.
+            user = nodes[end - 1 - (1 - pair) * 4]
+            consumers.add(user["name"])
+            first, last = user["nominal_start"], user["nominal_end"]
+            assert first in frames
+            transfer = [o for o in ops if first <= o["cycle"] < last]
+            assert all(o["repeat_interval"] == 6 for o in transfer)
+            reads = [o for o in transfer if o["read"] and o["packed_stream"] % 4 >= 2]
+            assert len(reads) == 32
+            for h, home in enumerate(bands):
+                base = home["base_row"] + pair * (80 if h else 320)
+                for byte, plane in enumerate(home["slices"]):
+                    for side in range(2):
+                        def matches(o):
+                            return (o["hemisphere"] == side and o["slice"] == plane
+                                    and o["bank"] == home["banks"][0] and o["address"] == base)
+
+                        write, = filter(matches, writes)
+                        read, = filter(matches, reads)
+                        assert write["packed_stream"] == 44 + byte and write["repeat_interval"] == 1
+                        assert read["packed_stream"] == 34 + side * 16 + h * 4 + byte % 2
+                        assert write["repeat_count"] == read["repeat_count"] == 80
+                        assert write["address_stride"] == read["address_stride"] == 1
+                        # MAX FIFO route delays depend on the physical four-slice group.
+                        assert write["cycle"] + plane // 4 == start + 106 + h * 80
+                        assert read["cycle"] + plane // 4 == first + 35 + byte // 2
+                        assert write["cycle"] + 80 + 19 + 12 <= read["cycle"]
+    assert consumers == {f"ffn.w2.kpage{k}.sum{c}{suffix}"
+                         for k, suffix in ((7680, ""), (11520, ".fp32"))
+                         for c in range(0, 5120, 640)}
+
+
 def check_captures(root):
     graph = json.loads((root / "graph_plan.json").read_bytes())
     check_sums(root, graph)
@@ -389,6 +442,7 @@ def check_captures(root):
                 start = int(fields["cycle"]) + int(fields["compute_offset"])
                 compute.append((start, start + int(fields["tokens"])))
     assert len(launches) == 93 and len(frames) == 531
+    check_projection_bands(graph, ops, frames, compute)
     check_staged_products(graph, frames, ops)
     check_retained_captures(graph, ops, frames, timelines, launches, stops)
     assert len(stops) == 107 and len(captures) == 46

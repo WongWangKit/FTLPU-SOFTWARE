@@ -238,3 +238,80 @@ void emitPairedProjectionSum(I ni) {
                          {"output_dtype",node.outputs[0].dtype},{"add_cycles",total},{"column_pairs",I(pairs.size())},
                          {"nominal_start",start},{"nominal_end",s.cursor}});
 }
+
+// Keep the first quarter in the native result. Each additional home holds
+// the same quarter of both consecutive column pairs, at offsets 0 and M/4.
+// Only two private complete local RHS views can consume this split result.
+bool tryProjectionBands=false, usedProjectionBands=false;
+std::map<I,std::vector<mlir::DictionaryAttr>> projectedRight;
+void planProjectionBands(Key key,llvm::ArrayRef<I> users,
+                         std::vector<mlir::DictionaryAttr> busy,mlir::DictionaryAttr &dest) {
+  const I word=s.target.memory().bytes_per_word;
+  if(!tryProjectionBands || !weightPingPong || word<=0 || word%4 ||
+     word!=s.target.throughput().mxm_rows || key.second!=0 || users.size()!=2 ||
+     users[0]<=key.first || users[0]>=users[1] || last.at(key)!=users[1] ||
+     retainedOutputHomes.count(key) || !fixedNativeDrain(key) ||
+     text(dest,"kind")!="fp32_hemisphere_pair_planar" || text(dest,"hemisphere")!="both" ||
+     field(dest,"bank_tile_rows") || field(dest,"address_stride")!=1 ||
+     field(dest,"instruction_count")!=2*word || dest.get("storage_shape") ||
+     dest.get("storage_offset") || slices(dest).size()!=4)return;
+  auto &n=planner.nodes.at(key.first);
+  if(n.outputs.size()!=1 || n.outputs.front().shape!=V{word,4*word} ||
+     n.outputs.front().dtype!="f32" || n.projectionPageFamily<0 || n.deviceTaskDrain ||
+     n.projectionVectorMember || n.projectionConvGroup>=0 || n.activationWindow>=0 ||
+     n.parallel>=0 || !n.function || n.function->hasAttr("ftlpu.imem_drain_after"))return;
+  auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(n.outputSlots[0].op);
+  if(!task || task.getKind()!="linear" || !task.getConfig().contains("acc_reduction") ||
+     !task.getConfig().contains("paired_w8_stripes") || s.group<=0 ||
+     !llvm::cast<mlir::RankedTensorType>(task.getWeight().getType()).getElementType().isInteger(8) ||
+     !llvm::cast<mlir::RankedTensorType>(task.getInput().getType()).getElementType().isBF16() || retainsMxmAccumulator(key))return;
+  auto config=task.getConfig();
+  auto stripes=config.getAs<mlir::IntegerAttr>("resident_token_stripes");
+  if(!config.contains("rhs_block_scales") || config.contains("linear_tiling") ||
+     config.contains("yield_before_final_compute") || (stripes && stripes.getInt()!=1) ||
+     !fc::target::NativeProjectionTiming::fits(s.target) ||
+     n.in.size()<2 || text(n.in[1],"kind")!="w8a16_mxm_weight_striped")return;
+  for(I j=0;j<2;++j) {
+    auto it=localSumRhs.find(users[j]);
+    if(it==localSumRhs.end() || it->second.source!=key || it->second.row ||
+       it->second.rows!=word || it->second.column!=2*word*j)return;
+    auto &u=planner.nodes.at(users[j]);
+    if(!u.function || u.deviceTaskDrain || !u.projectionPageSum || u.parallel>=0 ||
+       !u.function->hasAttr("ftlpu.previous_row_chain_input") ||
+       u.function->hasAttr("ftlpu.imem_drain_after") || u.inputs.size()!=2 ||
+       u.inputs.front().refs.empty() || u.inputs.front().refs.front().node!=users[j]-1)return;
+  }
+  for(I k=key.first+1;k<users.back();++k)
+    if(planner.nodes[k].deviceTaskDrain)return;
+  if(suppliedOutputBindings) {
+    if(nextOutputBinding>=suppliedOutputBindings.size())return;
+    auto next=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
+    if(!next || next.get("name")!=s.b.getStringAttr("graph."+std::to_string(key.first)+":-760"))return;
+  }
+  usedProjectionBands=true;
+  busy.push_back(dest);
+  Tensor tile;
+  tile.dtype="f32";
+  tile.shape={word/2,word};
+  llvm::SmallVector<mlir::Attribute> bands;
+  for(I k=0;k<3;++k) {
+    Key aux{key.first,-760-k};
+    last[aux]=users.back();
+    consumersByValue[aux]={users[0],users[1]};
+    auto p=allocate(aux,tile,"both",1,{},busy);
+    bands.push_back(p);
+    busy.push_back(p);
+    for(I j=0;j<2;++j)
+      projectedRight[users[j]].push_back(s.change(p,J{{"base_row",field(p,"base_row")+j*(word/4)},
+                                                    {"instruction_count",word/4}}));
+  }
+  mlir::NamedAttrList result(dest);
+  result.set("projection_row_bands",s.b.getArrayAttr(bands));
+  dest=result.getDictionary(&s.context);
+  cache[key]=live[key]=dest;
+}
+
+void excludeProjectionBands(I user,std::vector<mlir::DictionaryAttr> &busy) const {
+  if(auto it=projectedRight.find(user);it!=projectedRight.end())
+    busy.insert(busy.end(),it->second.begin(),it->second.end());
+}

@@ -328,6 +328,9 @@ public:
       : GraphSramAllocationFailure(reason), next(mode) {}
   DelayedRowMode next;
 };
+class ProjectionBandRetry : public GraphSramAllocationFailure {
+  using GraphSramAllocationFailure::GraphSramAllocationFailure;
+};
 class TerminalBandRetry : public GraphSramAllocationFailure {
   using GraphSramAllocationFailure::GraphSramAllocationFailure;
 };
@@ -6008,6 +6011,13 @@ public:
     for(const auto& entry:live)request.row_candidates.push_back(field(entry.second,"base_row")+
         field(entry.second,"instruction_count"));
     for (auto [allocationBank,first] : homes) {
+      if (key.second<=-760 && key.second>=-762 && usedProjectionBands) {
+        if(allocationBank!=0 || planes!=4 || first%s.group)continue;
+        bool reserved=false;
+        for(I b=0;b<planes;++b)
+          reserved |= weightSlotSlices.count(first+b) || dynamicPageSlices.count(first+b);
+        if(reserved)continue;
+      }
       if (tryPeerReceive) {
         bool reserved=false;
         for (I p=0;p<planes;++p)
@@ -10165,6 +10175,8 @@ public:
           const I words=node.outputs[oi].size()/(64*packedChains.at(ni).count);
           node.out[oi]=s.change(node.out[oi],J{{"instruction_count",words}});
         }
+        excludeProjectionBands(ni,busy);
+        if(node.projectionPageSum)excludeProjectionBands(ni+1,busy);
         // Retained slices are read by this task together with its logical
         // input. A lifetime check excludes overlapping addresses only. The
         // result also needs a different single-port queue, even at other rows.
@@ -10317,6 +10329,8 @@ public:
             }
           }
         }
+        if(oi==0 && node.projectionPageFamily>=0 && consumers.size()==2)
+          planProjectionBands(key,consumers,busy,dest);
         node.outputSlots[oi].set(dest);
         node.out[oi] = dest;
       }
@@ -10447,6 +10461,20 @@ public:
           if(streamPairs)
             node.function->setAttr("ftlpu.row_chain_continuations",s.b.getArrayAttr({old[1],old[5]}));
         }
+        if(auto it=projectedRight.find(ni);it!=projectedRight.end()) {
+          if(width!=3 || planes.size()!=9 || !prev || prev.getInt()!=0 ||
+             it->second.size()!=3 || !localSumRhs.count(ni) ||
+             node.in[1]!=localRowSumView(ni,1) || retained.size()!=3)
+            throw GraphSramAllocationFailure("incomplete split projection consumer at "+node.name);
+          for(I k=0;k<3;++k) {
+            auto p=it->second[k];
+            if(llvm::any_of(ports,[&](auto other){return overlap(p,other);}) ||
+               !retained.emplace(k*3+1,p).second)
+              throw GraphSramAllocationFailure("split projection queue conflict at "+node.name);
+            ports.push_back(p);
+          }
+          node.function->setAttr("ftlpu.projected_row_rhs",s.b.getUnitAttr());
+        }
         bool splitRhs=false;
         if(auto it=delayedHalves.find(ni);it!=delayedHalves.end()) {
           const I from=it->second, rows=node.inputs[1].shape[0];
@@ -10503,6 +10531,7 @@ public:
           if(subdivide && i==2*width)peer[0]=retained.at(width);
           if(splitRhs && i==7)peer[0]=retained.at(4);
           auto excluded=ports;
+          if(carried && node.projectionPageSum)excludeProjectionBands(ni+1,excluded);
           if(carried && delayedHalves.count(ni+1))
             excluded.push_back(cache.at({delayedHalves.at(ni+1),-502}));
           if(carried && planner.nodes.at(ni+1).inputs.size()==2) {
@@ -12280,6 +12309,7 @@ public:
     // every Plan replay before comparing any supplied Tensor program.
     for(auto &n:planner.nodes)if(n.function) {
       n.function->removeAttr("ftlpu.split_half_rhs");
+      n.function->removeAttr("ftlpu.projected_row_rhs");
       n.function->removeAttr("ftlpu.retained_row_rhs");
       n.function->removeAttr("ftlpu.retained_row_lhs");
     }
@@ -13778,7 +13808,7 @@ static void scheduleAttentionConsumers(Planner &planner,std::vector<Tensor> &fin
 
 static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     mlir::ModuleOp module, const fs::path &directory, bool retainNativeRhs,
-    bool useIndependentOutputRows, DelayedRowMode rowMode, bool tryTerminalBands, bool tryIndependentTails,
+    bool useIndependentOutputRows, DelayedRowMode rowMode, bool tryTerminalBands, bool tryProjectionBands, bool tryIndependentTails,
     bool allowConvOverlap, bool allowVectorOverlap,
     I &nativeRhsReuses, bool &plannedConvOverlap, bool &plannedVectorOverlap,
     const std::string &vectorFallbackReason, const std::string &normFallbackReason, I scaledMatvecHeadLimit,
@@ -14494,12 +14524,17 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   plannedVectorOverlap=llvm::any_of(planner.nodes,[](const Node& node){return node.projectionVectorMember || splitPrefixSlot(node);});
   linker.tryIndependentOutputRows=useIndependentOutputRows;
   linker.rowMode=rowMode;
+  linker.tryProjectionBands=tryProjectionBands;
   linker.tryTerminalBands=tryTerminalBands;
   try {
     mlir::OwningOpRef<mlir::ModuleOp> tensor;
     linker.build(tensorOnly ? &tensor : nullptr,boundTensor);
     if (tensorOnly) return tensor;
   } catch(const GraphSramAllocationFailure &error) {
+    if(linker.usedProjectionBands) {
+      if(boundTensor)throw;
+      throw ProjectionBandRetry(error.what());
+    }
     if(!linker.terminalBands.empty()) {
       if(boundTensor)throw;
       throw TerminalBandRetry(error.what());
@@ -14528,7 +14563,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     if(linker.placedIndependentOutputRows)throw GraphOutputPlacementRetry(error.what());
     throw;
   }
-  if(!linker.terminalBands.empty() || tightFitMemory || linker.placedIndependentOutputRows || !normHandoffs.empty()) {
+  if(linker.usedProjectionBands || !linker.terminalBands.empty() || tightFitMemory || linker.placedIndependentOutputRows || !normHandoffs.empty()) {
     // A capacity fit is only a candidate: native emitters may impose further
     // exact-cycle queue constraints. Validate before accepting the restart;
     // failure resumes the bounded shape/overlap fallbacks from the original
@@ -14537,6 +14572,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     verifier.enableVerifier(false);
     verifier.addNestedPass<mlir::func::FuncOp>(fc::create_verify_schedule_pass());
     if(mlir::failed(verifier.run(*linker.s.module))) {
+      if(linker.usedProjectionBands && !boundTensor)
+        throw ProjectionBandRetry("projection bands failed schedule verification");
       if(!linker.terminalBands.empty() && !boundTensor)
         throw TerminalBandRetry("terminal output bands failed schedule verification");
       if(!normHandoffs.empty())throw NormalizationHandoffRetry("partitioned normalization failed exact-cycle schedule verification");
@@ -14642,16 +14679,20 @@ static mlir::OwningOpRef<mlir::ModuleOp> runConnectedGraphStage(
       auto runStage=[&](const fs::path &outputPlan,mlir::ModuleOp selected) {
         // Rebuild from the same Plan on each attempt so a split-half
         // capacity miss does not discard independent whole-row reuse.
-        bool bands=true;
+        bool bands=true,projectionBands=true;
         auto mode=DelayedRowMode::WholeAndSplit;
         for(;;) {
           try {
             return lowerConnectedDecoderGraph(module,directory,retainNativeRhs,
-                                        useIndependentOutputRows,mode,bands,tryIndependentTails,
+                                        useIndependentOutputRows,mode,bands,projectionBands,tryIndependentTails,
                                         allowConvOverlap,allowVectorOverlap,nativeRhsReuses,
                                         plannedConvOverlap,plannedVectorOverlap,vectorFallbackReason,normFallbackReason,
                                         scaledMatvecHeadLimit,maxScaledMatvecHeadsUsed,tightFitMemory,
                                         weightPageRowLimit,effectiveWeightPageRows,allowPageFirst,usedPageFirst,pageSumPlacement,outputPlan,selected,tensorOnly,boundTensor);
+          } catch(const ProjectionBandRetry &error) {
+            if(std::getenv("FTLPU_GRAPH_PROGRESS"))llvm::errs()<<"projection bands: "<<error.what()<<"\n";
+            if(!projectionBands || boundTensor)throw;
+            projectionBands=false;
           } catch(const TerminalBandRetry &) {
             if(!bands || boundTensor)throw;
             bands=false;

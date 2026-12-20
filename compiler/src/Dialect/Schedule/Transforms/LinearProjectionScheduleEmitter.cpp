@@ -282,6 +282,19 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         - ((narrowPageLoad || vectorOverlap || solveOverlap) ? 1 : target.throughput().mxm_int8_load_streams_per_cycle);
     const auto grouped = op.getConfig().getAs<mlir::IntegerAttr>("output_groups_per_tile");
     const int64_t groupsPerTile = grouped ? grouped.getInt() : 1;
+    // The direct row consumer requires the striped accumulator drain.
+    // A generic contiguous write would leave the three extra homes empty.
+    if (resultPlacement.contains("projection_row_bands")) {
+        const auto kind=weightPlacement.getAs<mlir::StringAttr>("kind");
+        const auto stripes=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_stripes");
+        if (!resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands") ||
+            !fp32Partial || !blockScales || !weightType.getElementType().isInteger(8) ||
+            !inputType.getElementType().isBF16() || !kind || kind.getValue()!="w8a16_mxm_weight_striped" ||
+            !op.getConfig().contains("acc_reduction") || !op.getConfig().contains("paired_w8_stripes") ||
+            !target::NativeProjectionTiming::fits(target) || (stripes && stripes.getInt()!=1) ||
+            op.getConfig().contains("yield_before_final_compute"))
+            return op.emitOpError("projection bands require native striped W8 accumulator output");
+    }
     if (fp32Partial && (!localDequant || tokenBlocks != 1 || groupsPerTile != 1
         || replicated || tokenPartition || solveOverlap || vectorOverlap
         || op.getConfig().get("linear_tiling")
@@ -662,6 +675,20 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     (paired && (!chain || unitsPerSide != 2 || outputGroups != 2 ||
                         liveTiles != 4 || stripes != 8 || !pingPong || m != tile)))
                     return op.emitOpError("paired W8 plan and physical projection ports disagree");
+                // Each side drains two consecutive column groups. A row band
+                // changes only the receiving MEM queue, never the producer.
+                const auto bands=resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands");
+                if (bands && (!paired || !endsReduction || !fp32Partial || resultSlices.size()!=4 ||
+                        (resultStripe && resultStripe.getInt()) || m%4 || bands.size()!=3))
+                    return op.emitOpError("invalid native row-band projection drain");
+                if (bands) for (auto a:bands) {
+                    auto h=llvm::dyn_cast<mlir::DictionaryAttr>(a);
+                    if (!h || slices(h).size()!=4 ||
+                        h.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=m/2 ||
+                        h.getAs<mlir::IntegerAttr>("address_stride").getInt()!=1 ||
+                        h.getAs<mlir::StringAttr>("hemisphere").getValue()!="both")
+                        return op.emitOpError("invalid native projection band home");
+                }
                 // Native W8 reads the next scale on 1/2 and striped weights
                 // on 0 or 6 while consuming the shared BF16 pair on 8/9.
                 // Require distinct MEM slices, even across banks. Segmented
@@ -758,8 +785,22 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
                                     const auto slice = resultSlices[b];
                                     const auto write = result + WS::writeOffset(slice);
-                                    emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+g*m,
-                                        resultPort+b,m,1,1,"sram",-1,bank);
+                                    if (bands) {
+                                        const auto rows=m/4;
+                                        for (int64_t h=0;h<4;++h) {
+                                            auto receiver=h?llvm::cast<mlir::DictionaryAttr>(bands[h-1]):resultPlacement;
+                                            const auto plane=slices(receiver)[b];
+                                            const auto first=receiver.getAs<mlir::IntegerAttr>("base_row").getInt();
+                                            const auto destBank=receiver.getAs<mlir::IntegerAttr>("bank").getInt();
+                                            const auto at=result+h*rows+WS::writeOffset(plane);
+                                            emitMem(rewriter,op.getLoc(),at,base+plane,"write",first+g*(h?rows:m),
+                                                resultPort+b,rows,1,1,"sram",-1,destBank);
+                                            ready=std::max(ready,at+rows);
+                                        }
+                                    } else {
+                                        emitMem(rewriter,op.getLoc(),write,base+slice,"write",resultBase+g*m,
+                                            resultPort+b,m,1,1,"sram",-1,bank);
+                                    }
                                     ready = std::max(ready,write+m);
                                 }
                             }
