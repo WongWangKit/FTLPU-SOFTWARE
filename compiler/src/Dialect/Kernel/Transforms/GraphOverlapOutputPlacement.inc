@@ -6,6 +6,55 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
                         Key key, mlir::DictionaryAttr prototype) {
   const I index=key.first,output=key.second;
+  // A captured input word can start while the preceding conversion is
+  // still active. Keep its read slices available at both ends of the
+  // conversion when the normal planner can do so without spilling.
+  if(index>=0 && (output==0 || output<=-500)) {
+    for(I convert=index;convert<=index+1 && convert+1<I(planner.nodes.size());++convert) {
+      const auto &cast=planner.nodes[convert], &fifo=planner.nodes[convert+1];
+      if(!fifo.gatheredFifo || !fifo.fifoPanelRows || fifo.inputs.size()!=1 ||
+         fifo.inputs.front().external() || cast.activationWindow>=0 ||
+         cast.pairedColumnReader<0 || cast.inputs.size()!=1 || cast.outputs.size()!=1 ||
+         cast.inputs.front().dtype!="f32" || cast.outputs.front().dtype!="bf16")continue;
+      if(convert!=index && (cast.inputs.front().external() ||
+         cast.inputs.front().refs.empty() || cast.inputs.front().refs.front().node!=index))continue;
+      const auto sources=fifo.inputs.front().refs.producers();
+      if(sources.size()!=1 || sources.begin()->first>=index)continue;
+      auto source=cache.find(*sources.begin());
+      if(source==cache.end() || !source->second)continue;
+      const auto ids=slices(source->second);
+      auto trial=request;
+      std::erase_if(trial.candidates,[&](const auto &c) {
+        return llvm::any_of(c.slices,[&](I id){return llvm::is_contained(ids,id);});
+      });
+      if(!trial.candidates.empty())
+        if(auto chosen=resources.allocate(trial))return chosen;
+    }
+  }
+  // A one-word partial can feed the local half of a binary add
+  // directly. Prefer result queues that leave its read port available.
+  // The final binding still checks the peer and all scratch queues.
+  if (index>=0 && index<I(planner.nodes.size()) && output==0) {
+    auto &node=planner.nodes[index];
+    if (node.projectionPageSum && node.inputs.size()==2 && node.in.size()==2 &&
+        node.in[0] && node.in[1] && !node.inputs[1].external() &&
+        !node.inputs[1].refs.empty() && node.outputs.size()==1 &&
+        node.outputs.front().dtype=="f32" && node.stagedInputs.size()==2 &&
+        node.stagedInputs[0] && !node.stagedInputs[1]) {
+      auto ref=node.inputs[1].refs.front();
+      if (cache.count({ref.node,ref.output}))
+        if (auto owner=nativePageSumOwner(node,1);owner && !overlap(owner,node.in[0])) {
+          auto trial=request;
+          const auto planes=slices(owner);
+          std::erase_if(trial.candidates,[&](const auto &candidate) {
+            return llvm::is_contained(candidate.banks,field(owner,"bank")) &&
+                   llvm::any_of(candidate.slices,[&](I id){return llvm::is_contained(planes,id);});
+          });
+          if (!trial.candidates.empty() && trial.candidates.size()!=request.candidates.size())
+            if (auto home=resources.allocate(trial))return home;
+        }
+    }
+  }
   // During the last projection page, the unary chain reads the same
   // ports as its auxiliary tiles. Keep both main intermediates and those
   // tiles off the actual input, parameter and weight routes if possible.

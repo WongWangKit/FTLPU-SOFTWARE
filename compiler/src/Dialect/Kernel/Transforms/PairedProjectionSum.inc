@@ -11,6 +11,9 @@ I lastSumNode=-1, priorSumWorkEnd=0;
 using PageSumRegion=fc::plan::PageSumRegion;
 using PageSumPort = std::tuple<I,I,I>; // consumer, operand, column pair
 std::map<PageSumPort,PageSumRegion> pageSumReads;
+// A later reduction can have a complete ordinary FP32 accumulator on the
+// left and two native MXM words on the right. Only the latter needs a view.
+std::map<I,PageSumRegion> localSumRhs;
 std::set<Key> stripedPageSumSources;
 std::set<I> independentProjectionScales;
 
@@ -70,7 +73,7 @@ mlir::DictionaryAttr pairedSumView(const PageSumRegion &region) {
 // A resident binary row chain can consume a whole pair without staging:
 // E already owns the low word and W owns the high word. Later sums can
 // invert their reader, so prove both region maps and the local parity.
-bool localRowSum(I ni) {
+bool localRowSum(I ni,bool rhsOnly=false) const {
   auto &node=planner.nodes.at(ni);
   const I word=s.target.memory().bytes_per_word;
   if (planner.pageSumPlacement==PageSumPlacement::Independent ||
@@ -78,8 +81,9 @@ bool localRowSum(I ni) {
       node.inputs.size()!=2 || node.outputs.size()!=1 || node.outputs[0].dtype!="f32" ||
       node.outputs[0].shape!=V{word,2*word} || node.inactiveSumSide>=0 ||
       residentRowChainPlanes(planner,node).empty()) return false;
+  if (rhsOnly && specializedTilePort(ni,0)!="read_fp32_matrix") return false;
   std::set<Key> owners;
-  for (const auto &operand:node.inputs) {
+  for (auto [arg,operand]:llvm::enumerate(node.inputs)) {
     if (operand.external() || operand.dtype!="f32" || operand.shape!=node.outputs[0].shape ||
         operand.refs.empty()) return false;
     const auto r=operand.refs.front();
@@ -87,6 +91,14 @@ bool localRowSum(I ni) {
     if (key.first<0 || key.first>=ni || !owners.insert(key).second ||
         retainsMxmAccumulator(key) || !fixedNativeDrain(key)) return false;
     const auto &writer=planner.nodes.at(key.first);
+    if (rhsOnly && arg==0) {
+      if (!writer.projectionPageSum || writer.pairedPageSum || writer.pairedColumnReader!=1 ||
+          r.index || !operand.refs.isWholeProducer(r,operand.size()) ||
+          writer.outputs.at(key.second).shape!=operand.shape ||
+          text(writer.out.at(key.second),"kind")!="fp32_quad_planar" ||
+          text(writer.out.at(key.second),"hemisphere")!="both") return false;
+      continue;
+    }
     if (writer.projectionPageFamily<0 || writer.outputs.at(key.second).dtype!="f32" ||
         text(writer.out.at(key.second),"kind")!="fp32_hemisphere_pair_planar" ||
         text(writer.out.at(key.second),"hemisphere")!="both" ||
@@ -98,7 +110,10 @@ bool localRowSum(I ni) {
 }
 
 mlir::DictionaryAttr localRowSumView(I ni,I arg) {
-  const auto &region=pageSumReads.at({ni,arg,0});
+  const auto &region=arg==1 && localSumRhs.count(ni) ?
+      localSumRhs.at(ni) : pageSumReads.at({ni,arg,0});
+  if (localSumRhs.count(ni) && field(cache.at(region.source),"bank_tile_rows"))
+    throw GraphSramAllocationFailure("return to planning: local RHS needs an unstriped projection");
   auto home=pairedSumView(region);
   const auto ids=slices(home);
   if (home.get("planar_read") || home.get("native_read_home") ||
@@ -114,10 +129,23 @@ mlir::DictionaryAttr localRowSumView(I ni,I arg) {
 
 void bindLocalRowSum(I ni) {
   auto &node=planner.nodes.at(ni);
-  if (node.pairedPageSum || !pageSumReads.count({ni,0,0})) return;
+  const bool mixed=localSumRhs.count(ni);
+  if (node.pairedPageSum || (!mixed && !pageSumReads.count({ni,0,0}))) return;
   if (!node.function->hasAttr("ftlpu.row_chain_planes") || node.in.size()!=2)
     throw GraphSramAllocationFailure("return to planning: missing split row chain at "+node.name);
-  PairedSumInputs homes{localRowSumView(ni,0),localRowSumView(ni,1)};
+  auto lhs=[&]() {
+    if (!mixed) return localRowSumView(ni,0);
+    const auto r=node.inputs[0].refs.front();
+    const Key key{r.node,r.output};
+    auto a=cache.at(key);
+    if (a!=planner.nodes[key.first].out[key.second] || retainedOutputHomes.count(key) ||
+        text(a,"kind")!="fp32_quad_planar" || text(a,"hemisphere")!="both" ||
+        a.get("storage_shape") || a.get("storage_offset") || a.get("planar_read") ||
+        a.get("native_read_home") || field(a,"bank_tile_rows") || field(a,"address_stride")!=1)
+      throw GraphSramAllocationFailure("return to planning: local sum needs an intact FP32 accumulator");
+    return a;
+  };
+  PairedSumInputs homes{lhs(),localRowSumView(ni,1)};
   if (overlap(homes[0],homes[1]))
     throw GraphSramAllocationFailure("return to planning: local sum operands share a MEM ICU at "+node.name);
   for (I i=0;i<2;++i) {

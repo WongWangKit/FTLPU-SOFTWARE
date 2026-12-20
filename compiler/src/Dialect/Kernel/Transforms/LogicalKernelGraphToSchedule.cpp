@@ -3946,7 +3946,7 @@ public:
         });
   }
   void scalarDomain(mlir::DictionaryAttr src, mlir::DictionaryAttr dst, I a,
-                    I z, const Domain &d, bool tapLocal = false) {
+                    I z, const Domain &d, bool tapLocal = false, I passiveReady = -1) {
     I beat = cursor + 32, q = bridgeQueue(),
       n = product(V(d.count.begin(), d.count.end()));
     auto ss = slices(src), ds = slices(dst);
@@ -3954,6 +3954,11 @@ public:
                                   d.count[0] * d.count[1] * period};
     if (directPassiveCopy(src,dst)) {
       auto *before=&function.front().back();
+      // An immediately preceding native frame can prove its own drain.
+      // Use that bound only for this direct, cross-side affine transfer.
+      if (passiveReady>=cursor && passiveReady<=beat &&
+          text(src,"hemisphere")!=text(dst,"hemisphere"))
+        beat=passiveReady;
       // The preceding passive domain advanced the cursor past its last MEM
       // write on every superlane. There is no inward ALU operand to launch
       // early here. Reuse that drain only at an adjacent serial boundary.
@@ -4067,7 +4072,7 @@ public:
         {"destination_side",text(dst,"hemisphere")},{"destination_slice",ds[0]}});
   }
   void copy(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
-            const V &indices, const V &offsets, bool tapLocal = false) {
+            const V &indices, const V &offsets, bool tapLocal = false, I passiveReady = -1) {
     if (tapLocal && (text(src,"hemisphere")=="both" || text(dst,"hemisphere")=="both" ||
                      text(src,"hemisphere")==text(dst,"hemisphere") || !directPassiveCopy(src,dst)))
       throw GraphSramAllocationFailure("multicast requires a disjoint cross-hemisphere route");
@@ -4094,7 +4099,7 @@ public:
     }
     Domain d;
     if (affine(indices, offsets, d)) {
-      scalarDomain(src, dst, indices[0], offsets[0], d, tapLocal);
+      scalarDomain(src, dst, indices[0], offsets[0], d, tapLocal, passiveReady);
       return;
     }
     const bool batchRows=directPassiveCopy(src,dst);
@@ -4147,7 +4152,7 @@ public:
         reads.clear();writes.clear();
         for(I i:order) {reads.push_back(indices[i]);writes.push_back(offsets[i]);}
         if(affine(reads,writes,d)) {
-          scalarDomain(src,dst,reads.front(),writes.front(),d,tapLocal);
+          scalarDomain(src,dst,reads.front(),writes.front(),d,tapLocal,passiveReady);
           return;
         }
         auto candidate=regions(reads,writes);
@@ -4621,7 +4626,7 @@ public:
   // A peer drain owns two disjoint directions in sequence. An unrelated
   // full-word input may use another bridge pair over their combined span.
   struct PeerDrain {
-    I owner,begin,end;
+    I owner,begin,end,passiveReady;
     mlir::DictionaryAttr home;
     size_t transfers;
     mlir::Operation *last;
@@ -6943,7 +6948,7 @@ public:
                   s.concurrentTransportStreams.insert(lane+streams);
                 }
                 sharedStart=s.cursor=adjacentPeer->begin;
-                s.copy(from,far,words,offsets,true);
+                s.copy(from,far,words,offsets,true,adjacentPeer->passiveReady);
                 s.cursor=std::max(s.cursor,adjacentPeer->end);
                 adjacentPeer.reset();
               } else s.copy(from,far,words,offsets,true);
@@ -9336,7 +9341,7 @@ public:
           reserveProjectionConvQueues(ni,concurrentQueues);
           for(auto queue:concurrentQueues)if(overlap(p,queue))tightFitConflict=true;
         }
-        if (tightFitConflict && (pageSumReads.count({ni,idx,0}) || stripedProjectionPorts.count({ni,idx}) || stateFeedbackReads.count({ni,idx}) || repeatedProjectionRows.count({ni,idx}) ||
+        if (tightFitConflict && (localSumRhs.count(ni) || pageSumReads.count({ni,idx,0}) || stripedProjectionPorts.count({ni,idx}) || stateFeedbackReads.count({ni,idx}) || repeatedProjectionRows.count({ni,idx}) ||
                                  convWindowReads.count({ni,idx}) || pairedProjectionReads.count({ni,idx})))
           throw GraphSramAllocationFailure("saved State read overlaps a simultaneous contraction port at "+node.name+" operand "+std::to_string(idx));
         if ((node.stagedInputs[idx] && !tightFitConflict) || (node.recurrent && idx == 5)) continue;
@@ -11851,6 +11856,19 @@ public:
       if(i>=2 && n.preferSplitPeerRhs && bindSplitPeerRhs(i))
         deferredPeerColumns.insert(i-2);
     }
+    for (const auto &[ni,region]:localSumRhs) {
+      const auto &n=planner.nodes.at(ni);
+      const auto r=n.inputs[0].refs.front();
+      if (n.in[0]!=cache.at({r.node,r.output}) || n.in[1]!=localRowSumView(ni,1) ||
+          overlap(n.in[0],n.in[1]) || retainedOutputHomes.count(region.source))
+        throw GraphSramAllocationFailure("return to planning: local sum source changed at "+n.name);
+      for (I arg=0;arg<2;++arg)
+        if (!n.stagedInputs.at(arg) || n.inputSlots.at(arg).empty() ||
+            llvm::any_of(n.inputSlots.at(arg),[&](const auto &slot){
+              return !slot.op || slot.get()!=n.in.at(arg);
+            }) || overlap(n.in.at(arg),n.out.at(0)))
+          throw GraphSramAllocationFailure("return to planning: local sum port changed at "+n.name);
+    }
     for (const auto &[port,region]:pageSumReads) {
       const auto [ni,arg,group]=port;
       const auto &n=planner.nodes.at(ni);
@@ -11957,6 +11975,7 @@ public:
     }
     I normSafeStart=-1, normNextCursor=-1;
     I serialFrameNode=-1, serialFrameReady=-1, serialFrameCursor=-1;
+    mlir::Operation *conversionBegin=nullptr, *conversionEnd=nullptr;
     dynamicPageSlices=pagedSlices;
     I parallelStart = 0, parallelEnd = 0, residentStripeStart=0;
     std::pair<I,I> residentWeightStop{-1,-1};
@@ -12096,7 +12115,16 @@ public:
         if (node.pairedPageSum) { emitPairedProjectionSum(ni); continue; }
         if (node.planarBf16Product) { emitWideBf16Product(ni); continue; }
         if (node.videoGather) { emitVideoGather(ni); continue; }
-        if (node.gatheredFifo) { emitGatheredFifo(ni); continue; }
+        if (node.gatheredFifo) {
+          const bool followsConversion=ni>0 && serialFrameNode==ni-1 && lastStreamFence==ni-1 &&
+              serialFrameCursor==s.cursor && serialFrameReady<=s.cursor &&
+              graphRegion && graphRegion->node==ni &&
+              graphRegion->originalCursor==s.cursor && conversionBegin && conversionEnd &&
+              graphRegion->before==&s.function.front().back();
+          emitGatheredFifo(ni,followsConversion?conversionBegin:nullptr,
+                           followsConversion?conversionEnd:nullptr);
+          continue;
+        }
         if (node.planarNormEpsilon > 0) { emitPlanarRmsNorm(ni); continue; }
         if (node.planarRotaryDim) {
           emitPlanarRotary(ni);
@@ -12817,12 +12845,32 @@ public:
         const I exportSide=terminalExportSide();
         const auto transfers=s.transferRegions.size();
         const auto begin=s.cursor;
+        // Both peer copies and a disjoint adjacent tap follow the same
+        // serial cut. The cut covers the final superlane, the complete
+        // VXM command, MEM refill and the entire SR flight. Keep the
+        // original launch policy for other regions and non-affine moves.
+        I passiveReady=-1;
+        if (localFrameEnd>=0 && node.parallel<0 && graphRegion &&
+            graphRegion->barrier=="dynamic_prefetch" && onlyBindings(graphRegion->nativeEnd) &&
+            begin==end && end==nativeLast-1+fc::target::NativeProjectionTiming::graphIssueGuard &&
+            exportSide<0 && node.outputs.size()==1 && node.outputs[0].dtype=="bf16" &&
+            text(output,"kind")=="fp16_pair_planar" && slices(output).size()==2 &&
+            !retainedOutputHomes.count({ni,0}) && !s.deferTransportDrains &&
+            !s.pendingTransportDrain && !s.independentTapStreams &&
+            s.concurrentTransportStreams.empty()) {
+          const auto &topology=s.target.streams();
+          const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
+          const I refill=physicalIcuRefill();
+          passiveReady=std::max<I>({begin,start+localFrameEnd+refill,nativeLast+flight,
+                                  nativeLast+s.target.throughput().tile_rows+refill});
+        }
         for(I col=0;col<2;++col) {
           const bool west=(col==node.pairedColumnReader);
           if(exportSide==I(west))continue;
           const auto words=range(rows,col*rows);
           s.copy(s.change(output,J{{"hemisphere",west?"west":"east"}}),
-                 s.change(output,J{{"hemisphere",west?"east":"west"}}),words,words);
+                 s.change(output,J{{"hemisphere",west?"east":"west"}}),words,words,false,
+                 col==0 ? passiveReady : -1);
         }
         s.emit("timeline",J{{"name",node.name+".peer_columns"},{"start",begin},{"end",s.cursor}});
         if(graphRegion && graphRegion->barrier=="dynamic_prefetch" && exportSide<0 &&
@@ -12835,7 +12883,7 @@ public:
            node.outputs.size()==1 && node.outputs[0].dtype=="bf16" &&
            text(output,"kind")=="fp16_pair_planar" && slices(output).size()==2 &&
            2*rows==s.target.memory().bytes_per_word && !retainedOutputHomes.count({ni,0}))
-          adjacentPeer=PeerDrain{ni,begin,s.cursor,output,transfers+2,&s.function.front().back()};
+          adjacentPeer=PeerDrain{ni,begin,s.cursor,passiveReady,output,transfers+2,&s.function.front().back()};
       }
       for (I oi=0; oi<I(node.outputs.size()); ++oi)
         if (auto home = retainedOutputHomes.find({ni,oi}); home != retainedOutputHomes.end()) {
@@ -12874,6 +12922,15 @@ public:
          s.cursor==nativeLast-1+fc::target::NativeProjectionTiming::graphIssueGuard &&
          onlyBindings(graphRegion->nativeEnd)) {
         serialFrameNode=ni;
+        conversionBegin=conversionEnd=nullptr;
+        if(node.inputs.size()==1 && node.outputs.size()==1 &&
+           node.inputs.front().dtype=="f32" && node.outputs.front().dtype=="bf16" &&
+           node.residentComputeRegion && ni<lastPrefetchConsumer &&
+           graphRegion->barrier.empty() && !s.pendingTransportDrain &&
+           !s.deferTransportDrains && !pageRows && !node.residentAttention) {
+          conversionBegin=graphRegion->preparationEnd;
+          conversionEnd=graphRegion->nativeEnd;
+        }
         serialFrameCursor=s.cursor;
         serialFrameReady=std::max<I>(start+localFrameEnd+physicalIcuRefill(),
                                       nativeLast-1+s.target.throughput().tile_rows);
@@ -13902,7 +13959,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     // A paired native read can require two producer ICUs and all the
     // scratch queues at once. Retry from SSA with ordinary gathers;
     // a strict Plan replay instead reports the unsatisfied constraint.
-    if (pageSumPlacement!=PageSumPlacement::Independent && !linker.pageSumReads.empty())
+    if (pageSumPlacement!=PageSumPlacement::Independent &&
+        (!linker.pageSumReads.empty() || !linker.localSumRhs.empty()))
       throw GraphLocalRowSumRetry(error.what());
     if(linker.placedIndependentOutputRows)throw GraphOutputPlacementRetry(error.what());
     throw;

@@ -21,6 +21,7 @@ bool graphScheduleEnabled=false;
 bool inResidentAttention=false;
 std::string graphScheduleBoundary;
 I lastPrefetchConsumer=-1;
+I lastStreamFence=-1;
 std::set<I> dynamicPageSlices;
 I activeActivationPage=-1;
 mlir::Operation *residentWaveBegin=nullptr;
@@ -150,6 +151,7 @@ bool finishGraphRegion() {
   }
   const std::string barrier=mark.barrier.empty()?whole.fenceReason:mark.barrier;
   if(!barrier.empty()) {
+    if(barrier=="dynamic_weight_stream")lastStreamFence=mark.node;
     graphScheduleFloor=std::max({graphScheduleFloor,s.cursor,whole.end});
     fencePhysicalRegions(graphScheduleFloor);
     publishGraphReady(mark.node,graphScheduleFloor);

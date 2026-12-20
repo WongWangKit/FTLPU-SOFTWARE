@@ -156,7 +156,8 @@ bool joinPanelCapture(I ni) {
   return true;
 }
 
-void emitGatheredFifo(I ni) {
+void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
+                      mlir::Operation *conversionEnd=nullptr) {
   auto &node=planner.nodes[ni];
   const auto &value=node.inputs.front();
   const I rows=value.shape[0],cols=value.shape[1],word=s.target.memory().bytes_per_word;
@@ -194,6 +195,54 @@ void emitGatheredFifo(I ni) {
   I capture=s.cursor+1;
   for (const auto &run:runs) for (I slice:slices(run.home))
     capture=std::max(capture,s.cursor+1+s.target.transport_latency(E::Mem,E::SxmInput,D::East,slice).value()-run.beat);
+  // Only the input walk may overlap a serial conversion. Its two
+  // outward lanes must be unused even on the opposite direction of
+  // the VXM boundary. Reserve the entire source slice across banks.
+  // No SXM result is released until after the original serial cut.
+  bool concurrentInput=false;
+  constexpr I capturePort=18;
+  const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
+  if(conversionBegin && conversionEnd && graphRegion && graphRegion->barrier.empty() &&
+     node.fifoPanelRows && node.in.empty() && !node.mirroredJoin &&
+     node.residentComputeRegion && node.activationWindow<0 && node.parallel<0 &&
+     !node.deviceTaskDrain && !node.drainedFifoTile && !node.residentAttention &&
+     activeActivationPage<0 && ni<=lastPrefetchConsumer && weightPingPong &&
+     streams==32 && runs.size()==1 && rows==word && runs[0].stride==1 &&
+     node.inputs.size()==1 && !value.external() && value.refs.producers().size()==1 &&
+     value.refs.front().node>=0 && value.refs.front().node<ni-1) {
+    const auto ids=slices(runs.front().home);
+    I launch=-1;
+    bool safe=ids.size()==2 && llvm::none_of(ids,[&](I id){return dynamicPageSlices.count(id);});
+    for(auto home:node.out)for(I id:slices(home))if(dynamicPageSlices.count(id))safe=false;
+    for(auto *op=conversionBegin->getNextNode();op;op=op->getNextNode()) {
+      if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+        const I lane=m.getPackedStream()%streams;
+        if((lane>=capturePort && lane<capturePort+2) ||
+           (I(m.getHemisphere())==sourceSide && llvm::is_contained(ids,m.getSlice())) ||
+           dynamicPageSlices.count(m.getSlice()))safe=false;
+      } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(launch>=0 || !op->hasAttr("output_each"))safe=false;
+        launch=integer(op,"cycle");
+      } else if(!llvm::isa<fc::schedule::BindingOp>(op))safe=false;
+      if(op==conversionEnd)break;
+    }
+    // The only intervening operations may be untimed binding records.
+    for(auto *op=conversionEnd->getNextNode();op;op=op->getNextNode())
+      if(!llvm::isa<fc::schedule::BindingOp>(op) || op->hasAttr("cycle") ||
+         op->hasAttr("start"))safe=false;
+    if(safe && launch>=0 && launch<s.cursor) {
+      const auto &topology=s.target.streams();
+      const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
+      const I lead=capture-begin;
+      const I earliest=std::max<I>({launch+flight+lead,producerReady.at(ni)+lead,
+                                     s.cursor+flight-latency});
+      if(earliest<capture) {
+        capture=earliest;
+        begin=capture-lead;
+        concurrentInput=true;
+      }
+    }
+  }
   if(graphRegion && graphRegion->panelConsumer==ni && panels.end==s.cursor &&
       panels.last==&s.function.front().back() && streams==32) {
     // The previous capture streams are retired before reusing them.
@@ -214,7 +263,6 @@ void emitGatheredFifo(I ni) {
     }
   }
   panels=PanelCapture{};
-  const I latency = ftlpu::sxm_fifo::first_output_cycle(word, sl);
   // In a multi-engine window, leave the two product heads on SR
   // 0..3 and 16..19, passive transfers on 20..21 and MXM on 24..31.
   const bool activation=node.activationWindow>=0 &&
@@ -222,7 +270,7 @@ void emitGatheredFifo(I ni) {
   const bool duringGate=activation &&
       !planner.nodes[node.activationWindow+1].residentActivationTileCommands;
   const I port=activation?(duringGate?20:6):node.activationWindow>=0?2:4;
-  const I inputPort=activation?22:16;
+  const I inputPort=activation?22:concurrentInput?capturePort:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});

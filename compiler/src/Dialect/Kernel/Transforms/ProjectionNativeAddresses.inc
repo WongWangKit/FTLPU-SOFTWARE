@@ -45,40 +45,44 @@ void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy
 // A K-page partial is interleaved across the two hemispheres by N word.
 // The fixed FP32 add reads a copy on each side. Keep the producing side
 // in place when its MEM queues can feed the add alongside the other port.
-void planNativePageSumReads(Node &node) {
+mlir::DictionaryAttr nativePageSumOwner(Node &node,I i) {
+  if (node.parallel>=0 || node.inputs.size()!=2 || node.in.size()!=2 || node.out.size()!=1 ||
+      node.stagedInputs.size()!=2) return {};
   const I word=s.target.memory().bytes_per_word;
-  if (node.parallel>=0 || node.in.size()!=2 || node.out.size()!=1) return;
-  for (I i=0;i<2;++i) {
-    const auto &v=node.inputs[i];
-    auto staging=node.in[i];
-    if (node.stagedInputs[i] || v.refs.empty() || v.dtype!="f32" || v.shape.size()!=2 ||
-        v.shape[1]>word || text(staging,"kind")!="fp32_quad_planar" ||
-        text(staging,"hemisphere")!="both" || staging.get("planar_read")) continue;
-    const auto first=v.refs.front();
-    auto src=cache.at({first.node,first.output});
-    const auto &shape=planner.nodes[first.node].outputs[first.output].shape;
-    const auto planes=slices(src);
-    if (text(src,"kind")!="fp32_hemisphere_pair_planar" || text(src,"hemisphere")!="both" ||
-        !v.shape[0] || shape.size()!=2 || shape[1]%(2*word) || planes.size()!=4 ||
-        field(src,"bank_tile_rows") || field(src,"address_stride")!=1 ||
-        src.get("storage_shape") || src.get("storage_offset") || src.get("planar_read") || first.index<0) continue;
-    // The fixed ingress emits one consecutive four-slice READ3D group.
-    if (std::adjacent_find(planes.begin(),planes.end(),[](I a,I b){return b!=a+1;})!=planes.end()) continue;
-    const I col=first.index%shape[1], row=first.index/shape[1];
-    if (col%word || row+v.shape[0]>shape[0]) continue;
-    bool sameWord=true;
-    for (I j=0;sameWord && j<v.size();++j) {
-      const auto ref=v.refs[j];
-      sameWord=ref.node==first.node && ref.output==first.output &&
-          ref.index==first.index+(j/v.shape[1])*shape[1]+j%v.shape[1];
-    }
-    if (!sameWord) continue;
-    const I offset=(col/(2*word))*shape[0]+row;
-    if (offset+v.shape[0]>field(src,"instruction_count")) continue;
-    auto owner=s.change(src,J{{"kind","fp32_quad_planar"},{"hemisphere",col/word%2?"west":"east"},
-        {"base_row",field(src,"base_row")+offset},{"instruction_count",v.shape[0]}});
-    bindLocalPointwiseRead(node,i,owner,first.node);
+  const auto &v=node.inputs[i];
+  auto staging=node.in[i];
+  if (node.stagedInputs[i] || v.refs.empty() || v.dtype!="f32" || v.shape.size()!=2 ||
+      v.shape[1]>word || text(staging,"kind")!="fp32_quad_planar" ||
+      text(staging,"hemisphere")!="both" || staging.get("planar_read")) return {};
+  const auto first=v.refs.front();
+  auto src=cache.at({first.node,first.output});
+  const auto &shape=planner.nodes[first.node].outputs[first.output].shape;
+  const auto planes=slices(src);
+  if (text(src,"kind")!="fp32_hemisphere_pair_planar" || text(src,"hemisphere")!="both" ||
+      !v.shape[0] || shape.size()!=2 || shape[1]%(2*word) || planes.size()!=4 ||
+      field(src,"bank_tile_rows") || field(src,"address_stride")!=1 ||
+      src.get("storage_shape") || src.get("storage_offset") || src.get("planar_read") || first.index<0) return {};
+  // The fixed ingress emits one consecutive four-slice READ3D group.
+  if (std::adjacent_find(planes.begin(),planes.end(),[](I a,I b){return b!=a+1;})!=planes.end()) return {};
+  const I col=first.index%shape[1], row=first.index/shape[1];
+  if (col%word || row+v.shape[0]>shape[0]) return {};
+  bool sameWord=true;
+  for (I j=0;sameWord && j<v.size();++j) {
+    const auto ref=v.refs[j];
+    sameWord=ref.node==first.node && ref.output==first.output &&
+        ref.index==first.index+(j/v.shape[1])*shape[1]+j%v.shape[1];
   }
+  if (!sameWord) return {};
+  const I offset=(col/(2*word))*shape[0]+row;
+  if (offset+v.shape[0]>field(src,"instruction_count")) return {};
+  return s.change(src,J{{"kind","fp32_quad_planar"},{"hemisphere",col/word%2?"west":"east"},
+      {"base_row",field(src,"base_row")+offset},{"instruction_count",v.shape[0]}});
+}
+
+void planNativePageSumReads(Node &node) {
+  for (I i=0;i<2;++i)
+    if (auto owner=nativePageSumOwner(node,i))
+      bindLocalPointwiseRead(node,i,owner,node.inputs[i].refs.front().node);
 }
 
 // One captured K word per pixel is already exactly the input consumed by

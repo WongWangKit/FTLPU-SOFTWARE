@@ -1336,6 +1336,7 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
     return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
   }
   if (packedResultSides.count(n)) return "read_local_packed_update";
+  if (i==1 && allowFifoIdentity && localRowSum(n,true)) return "read_local_sum_rhs";
   auto selected=specializedTilePort(n,i,allowProjectionDirect);
   if (!selected.empty()) return selected;
   const auto &node=planner.nodes[n];
@@ -2249,7 +2250,8 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs() {
               ports.set("local_read",projectionWordOwner(src));
               if (contract=="gather_projection_peer_words") ports.set("peer_copy",b.getStringAttr("once_per_family"));
             }
-            if (contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix")
+            if (contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix" ||
+                contract=="read_local_sum_rhs")
               ports.set("distinct_from_inputs",b.getArrayAttr({b.getI64IntegerAttr(1-i)}));
             bool gather=contract.starts_with("gather_");
             use(buffers.at(src),node.name,port,gather?"copy":contract=="stream_transpose_words"?"sr_forward":"direct_read",
@@ -2647,7 +2649,8 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
           throw std::runtime_error("wrong projection word ownership or replica family at "+edge.getConsumer().str());
         if (contract=="read_flash_query_words" && edge.getPorts().get("local_read")!=projectionWordOwner(source))
           throw std::runtime_error("wrong Flash query word owner at "+edge.getConsumer().str());
-        if ((contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix") &&
+        if ((contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix" ||
+             contract=="read_local_sum_rhs") &&
             edge.getPorts().get("distinct_from_inputs")!=s.b.getArrayAttr({s.b.getI64IntegerAttr(1-port.second)}))
           throw std::runtime_error("contraction Plan must separate both FP32 operand queues");
       }
@@ -2758,6 +2761,7 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
   peerAlternatives.clear();
   competingReadPorts.clear();
   pageSumReads.clear();
+  localSumRhs.clear();
   stripedPageSumSources.clear();
   independentProjectionScales.clear();
   for(auto &n:planner.nodes)n.localNormalizationRows=false;
@@ -2834,6 +2838,16 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
         flashKvPreparation[port]=field(edge.getPorts(),"resident_from",-1);
         // The FU always reads the designated K/V port, including on reuse.
         explicitGathers.insert(port);
+      } else if (contract && contract.getValue()=="read_local_sum_rhs") {
+        const auto &node=planner.nodes.at(port.first);
+        auto region=pageSumRegion(node.inputs.at(1),0);
+        if (port.second!=1 || source!=region.source ||
+            !localSumRhs.emplace(port.first,region).second)
+          throw std::runtime_error("invalid native sum RHS at "+node.name);
+        const auto r=node.inputs[0].refs.front();
+        const Key peer{r.node,r.output};
+        independentMatrixPeers[source].insert(peer);
+        independentMatrixPeers[peer].insert(source);
       } else if (contract && contract.getValue()=="read_independent_fp32_matrix") {
         independentMatrixPorts[port]=source;
         const auto peer=planner.nodes[port.first].inputs[1-port.second].refs.front();

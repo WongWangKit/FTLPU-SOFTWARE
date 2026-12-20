@@ -81,6 +81,51 @@ def check_delayed_inputs(graph, *, assembled_tail=False):
         raise AssertionError('no delayed BF16 column on the alternate bank')
 
 
+def check_concurrent_capture(graph, schedule):
+    """Verify that an early FIFO input has a separate read path from the cast."""
+    timeline, transfers, captures = {}, [], []
+    for line in schedule.splitlines():
+        fields = {k: int(v) for k, v in re.findall(r'(\w+) = (\d+) :', line)}
+        if 'ftlpu.schedule.timeline ' in line and '.open64"' in line:
+            timeline[re.search(r'name = "([^"]+)"', line)[1]] = fields
+        elif 'ftlpu.schedule.mem_transfer ' in line:
+            fields['read'] = 'opcode = "read"' in line
+            transfers.append(fields)
+        elif 'ftlpu.schedule.sxm ' in line and 'source_streams = [18, 19]' in line:
+            if 'destination_streams = [36, 37]' not in line or 'opcode = "transpose"' not in line:
+                raise AssertionError(line)
+            captures.append(fields)
+
+    found = 0
+    for prev, node in zip(graph['nodes'], graph['nodes'][1:]):
+        if not prev['name'].endswith('.result') or node['name'] not in timeline:
+            continue
+        start, end = prev['nominal_start'], prev['nominal_end']
+        opening = timeline[node['name']]['start']
+        if opening >= end:
+            continue
+        sxm = [s for s in captures if opening <= s['cycle'] < end]
+        if len(sxm) != 1:
+            raise AssertionError((node['name'], sxm))
+        side = sxm[0]['hemisphere']
+        active = [m for m in transfers if start <= m['cycle'] < end and m['hemisphere'] == side]
+        feeds = [m for m in active if m['packed_stream'] in (18, 19)]
+        if (sorted(m['packed_stream'] for m in feeds) != [18, 19] or
+                len({m['slice'] for m in feeds}) != 2 or
+                any(not m['read'] or not opening <= m['cycle'] < sxm[0]['cycle'] or
+                    m['repeat_count'] != 320 or m['repeat_interval'] != 1 or
+                    m['address_stride'] != 1 or m['group_count'] != 1 or m['wave_count'] != 1
+                    for m in feeds)):
+            raise AssertionError((node['name'], feeds))
+        occupied = {m['slice'] for m in feeds}
+        for m in active:
+            if m not in feeds and (m['slice'] in occupied or m['packed_stream'] in (50, 51)):
+                raise AssertionError((node['name'], m))
+        found += 1
+    if not found or found != len(captures):
+        raise AssertionError(('unverified concurrent FIFO capture', found, len(captures)))
+
+
 def check(args, root):
     make_case(root)
     base = [args.compile.resolve(), '--input-stage', 'kernel', '--input', 'kernel.mlir',
@@ -104,6 +149,7 @@ def check(args, root):
     # Check the compiled frame interval only. Actual arithmetic overlap
     # must be measured from the runtime trace separately.
     schedule = (root / 'decoder_layer.schedule.mlir').read_text(encoding='utf8')
+    check_concurrent_capture(graph, schedule)
     compute, frames = set(), []
     for line in schedule.splitlines():
         if 'ftlpu.schedule.native_w8_tile ' in line:
