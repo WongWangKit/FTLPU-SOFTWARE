@@ -647,6 +647,7 @@ struct Node {
   bool replicateColumns = false;
   bool preferSplitPeerRhs = false;
   bool preferSplitSeedAssembly = false;
+  bool preferPairedSeedWindow = false;
   bool streamedTransposeJoin = false;
 };
 class Planner {
@@ -5801,6 +5802,53 @@ public:
             for(I sl:slices(rhs))
               if(sl==h.second || sl==h.second+1)return false;
           return true;
+        });
+      }
+    }
+    // Prefer a pair of output queues that do not obstruct the earlier
+    // projection's writeback. This only ranks candidates. The physical
+    // window still requires both halves, the two consumers and their full
+    // stream and memory reservations to be checked after allocation.
+    if(!suppliedOutputBindings && weightPingPong && key.first>=4 &&
+       key.first+2<I(planner.nodes.size()) && !txExport && planes==4 &&
+       hemisphere=="both" && planner.nodes[key.first+2].preferPairedSeedWindow &&
+       ((key.second==0 && rows==s.target.memory().bytes_per_word) ||
+        (key.second==-501 && packed && !prototype && rows>0 &&
+         rows*8==s.target.memory().bytes_per_word))) {
+      const auto &anchor=planner.nodes[key.first-4];
+      if(anchor.out.size()==1 && anchor.out[0]) {
+        const auto drain=slices(anchor.out[0]);
+        std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+          for(I p=h.second;p<h.second+planes;++p)
+            if(weightSlotSlices.count(p) || dynamicPageSlices.count(p) ||
+               llvm::is_contained(drain,p))return false;
+          return true;
+        });
+      }
+    }
+    // A full result can occupy the same ports as the pending high half
+    // even if their rows do not overlap. Prefer a different bank or slice
+    // group for the seed and the following refinement. Leave the original
+    // choices available if the alternatives cannot hold this result.
+    if(!suppliedOutputBindings && key.first>0 && key.second==0 && !txExport &&
+       planes==4 && rows==s.target.memory().bytes_per_word && hemisphere=="both") {
+      for(I inv:{key.first,key.first+1}) {
+        if(inv<2 || inv>=I(planner.nodes.size()) ||
+           !planner.nodes[inv].preferSplitSeedAssembly)continue;
+        auto half=cache.find(Key{inv-2,-501});
+        if(half==cache.end() || 4*field(half->second,"instruction_count")!=rows ||
+           text(half->second,"kind")!="fp32_quad_planar" ||
+           text(half->second,"hemisphere")!="both")continue;
+        if(inv==key.first) {
+          auto stage=cache.find(Key{inv-1,-500});
+          if(stage==cache.end() || stage->second!=half->second)continue;
+        }
+        const auto ids=slices(half->second);
+        const I bank=field(half->second,"bank");
+        std::stable_partition(homes.begin(),homes.end(),[&](Key choice) {
+          return choice.first!=bank || llvm::none_of(ids,[&](I slice) {
+            return choice.second<=slice && slice<choice.second+planes;
+          });
         });
       }
     }
@@ -11489,8 +11537,49 @@ public:
       }
       return true;
     };
+    // When a four-head tail has kept every quarter, two consecutive
+    // quarters can feed each of two independent add chains. The existing
+    // seed and refinement must share the same high half. Keep all the
+    // original scratch reservations so choosing this route never moves
+    // another live value or invalidates a saved fallback.
+    auto pairInsideWindow=[&]() {
+      if(!n.preferPairedSeedWindow || i<6 || !d.residentComputeRegion ||
+         d.activationWindow>=0 || d.opensActivationWindow ||
+         d.function->hasAttr("ftlpu.reuse_row_chain_ports") ||
+         !closesSplitWindow(planner,i-3))return false;
+      auto &tail=planner.nodes[i-3];
+      auto &page=planner.nodes[i-6];
+      auto prev=d.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
+      auto q=d.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+      auto t=tail.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+      if(!prev || prev.getInt()!=0 || !t || t.size()!=6 || !q || q.size()!=6 ||
+         q[0]!=t[1] || q[2]!=t[3] || q[4]!=t[5] || q[1]!=a[0] ||
+         tail.out.size()!=1 || !tail.function->hasAttr("ftlpu.keep_row_chain_output") ||
+         !full(tail.out[0],2*rows) || page.out.size()!=1 || !page.out[0] ||
+         d.pairedColumnReader!=(tail.pairedColumnReader^1))return false;
+      auto input=d.in[0];
+      if(input!=tail.out[0] &&
+         input!=withPlanarRead(tail.out[0],ReadPlan{rows,2,0,rows,1,0,rows}))return false;
+      const auto drain=slices(page.out[0]);
+      if(drain.empty())return false;
+      auto free=[&](mlir::DictionaryAttr home) {
+        for(I id:slices(home))
+          if(weightSlotSlices.count(id) || llvm::is_contained(drain,id))return false;
+        return true;
+      };
+      if(!free(rhs) || !free(tail.out[0]))return false;
+      for(unsigned k:{0u,1u,2u,4u})
+        if(!free(llvm::cast<mlir::DictionaryAttr>(q[k])))return false;
+      d.function->setAttr("ftlpu.row_chain_planes",s.b.getDenseI64ArrayAttr({4,4}));
+      d.function->setAttr("ftlpu.row_chain_scratch",s.b.getArrayAttr({q[2],q[1]}));
+      d.function->setAttr("ftlpu.row_chain_continuations",s.b.getArrayAttr({q[0],q[4]}));
+      d.function->setAttr("ftlpu.stream_quarter_pairs",s.b.getUnitAttr());
+      d.function->setAttr("ftlpu.keep_row_chain_output",s.b.getUnitAttr());
+      d.activationWindow=i-6;
+      return true;
+    };
     if(useSeedAssembly()) {
-      d.function->setAttr("ftlpu.split_seed_write",a[0]);
+      if(!pairInsideWindow())d.function->setAttr("ftlpu.split_seed_write",a[0]);
       seed.function->setAttr("ftlpu.split_seed_read",a[0]);
     }
     n.function->setAttr("ftlpu.split_peer_rhs",a[0]);

@@ -1231,7 +1231,8 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
   bool reserveSibling=false;
   if(privatePorts)for(auto &node:p.nodes)if(node.function)
     node.function.walk([&](fc::tensor::ProjectionTaskOp t){reserveSibling|=supportsPairedSweep(p,t.getConfig());});
-  const auto rowInputs=rowChainReaders(p,results);
+  std::set<I> sharedSeedInputs;
+  const auto rowInputs=rowChainReaders(p,results,&sharedSeedInputs);
   const auto exchanges=splitPeerCandidates(p,results,rowInputs);
   llvm::SmallVector<mlir::Attribute> ordered;
   for (auto &n:p.nodes) {
@@ -1240,6 +1241,10 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
       info.set("prefer_split_peer_rhs",b.getI64IntegerAttr(I(ordered.size())-2));
     if(exchanges.count(ordered.size()) && splitSeedAssemblyCandidate(p,I(ordered.size())))
       info.set("prefer_split_seed_assembly",b.getI64IntegerAttr(I(ordered.size())-2));
+    const I current=I(ordered.size());
+    if(current>=6 && exchanges.count(current) && splitSeedAssemblyCandidate(p,current) &&
+       sharedSeedInputs.count(current-2) && closesSplitWindow(p,current-3))
+      info.set("prefer_paired_seed_window",b.getI64IntegerAttr(current-6));
     if(auto it=rowInputs.find(ordered.size());it!=rowInputs.end())
       info.set("previous_row_chain_input",b.getI64IntegerAttr(it->second));
     if(auto planes=residentRowChainPlanes(p,n);!planes.empty())
@@ -1509,6 +1514,16 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       if(!shapes || shapes.size()!=6 || !llvm::all_of(shapes.asArrayRef(),[](I x){return x==4;}))
         throw std::runtime_error("invalid saved split seed quarters at "+n.name);
       n.preferSplitSeedAssembly=true;
+    }
+    n.preferPairedSeedWindow=false;
+    if(cfg.contains("prefer_paired_seed_window")) {
+      auto page=cfg.getAs<mlir::IntegerAttr>("prefer_paired_seed_window");
+      if(!page || !page.getType().isSignlessInteger(64) || i<6 ||
+         page.getInt()!=i-6 || !n.preferSplitSeedAssembly ||
+         !shared.count(i-2) || !closesSplitWindow(p,i-3) ||
+         !p.nodes[i-2].function->hasAttr("ftlpu.previous_row_chain_input"))
+        throw std::runtime_error("invalid saved paired seed window at "+n.name);
+      n.preferPairedSeedWindow=true;
     }
     if(!cfg.contains("prefer_split_peer_rhs"))continue;
     auto from=cfg.getAs<mlir::IntegerAttr>("prefer_split_peer_rhs");

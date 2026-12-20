@@ -205,6 +205,8 @@ def check_retained_unary(graph, schedule):
             events.append((first, last + 1, 'opcode = "read"' in line, f))
         else:
             frames[first] = first + f['frame_interval']
+    paired = {r['node'] + 4 for r in graph['physical_schedule']['regions']
+              if r.get('role') == 'anchored_weight_page'}
     checked = 0
     for node in graph['nodes']:
         name = node['name']
@@ -217,6 +219,35 @@ def check_retained_unary(graph, schedule):
                  if cmd <= t < end and read and m['packed_stream'] >= 32]
         # MAX routes each four-byte operand as a pair of two-byte samples.
         arrivals = sorted(m['cycle'] - cmd + m['slice'] // 4 + 1 for m in reads)
+        if node['node'] in paired:
+            # The fourth frame starts inside an active MXM window. Its
+            # input is two segments per port, each from a native tail write.
+            if not name.endswith('.denom') or end - cmd != 525:
+                raise AssertionError((name, end - cmd))
+            tail = graph['nodes'][node['node'] - 1]
+            source = [m for t, e, read, m in events if not read and
+                      tail['nominal_start'] <= t < tail['nominal_end'] and
+                      m['repeat_interval'] == 6]
+            if len(source) != len(reads) or len(reads) != 32:
+                raise AssertionError((name, len(source), len(reads)))
+            def address(m):
+                return tuple(m[k] for k in ('hemisphere', 'slice', 'bank', 'address'))
+            written = {address(m): m for m in source}
+            for m in reads:
+                prev = written.pop(address(m))
+                side = m['hemisphere']
+                stream = prev['packed_stream'] % 8
+                phase = 23 + 240 * ((stream // 2) % 2) + (m['slice'] % 4) // 2
+                arrival = m['cycle'] - cmd + m['slice'] // 4 + 1
+                if (any((x['repeat_count'], x['repeat_interval'], x['address_stride']) !=
+                        (40, 6, 1) for x in (prev, m)) or arrival != phase or
+                        m['packed_stream'] != 32 + side * 16 + 8 * (stream // 4) + stream % 2 or
+                        m['cycle'] - (prev['cycle'] + 39 * 6 + 1) < 19 + 12):
+                    raise AssertionError((name, prev, m))
+            if written or cmd - max(e for t, e in frames.items() if t < cmd) < 12:
+                raise AssertionError((name, cmd))
+            checked += 1
+            continue
         if arrivals != [23] * 16 + [24] * 16:
             raise AssertionError((name, arrivals))
         first = min(m['cycle'] for m in reads)
@@ -283,7 +314,7 @@ def check_retained_special(graph, schedule):
             gap = cmd - max(e for t, e in frames.items() if t < cmd)
             if first - cmd < 12 or first - prev < 40 or gap < 12:
                 raise AssertionError((name, first, prev, cmd, gap))
-    if counts != [3, 3]:
+    if counts != [5, 3]:
         raise AssertionError(('split special', counts))
 
 
@@ -303,7 +334,7 @@ def check(args, root):
     regions = graph['physical_schedule']['regions']
     anchors = [r for r in regions if r.get('role') == 'anchored_weight_page']
     budgets = [r for r in regions if r.get('role') == 'reverse_sr_budget']
-    if len(anchors) != 2 or len(budgets) != 6:
+    if len(anchors) != 2 or len(budgets) != 8:
         raise AssertionError((anchors, budgets))
     if any(r['free'] < r['required'] or
            len(set(r['earlier']) | set(r['member'])) != r['required'] for r in budgets):
@@ -327,8 +358,8 @@ def check(args, root):
             frames.append(range(first, first + int(fields['frame_interval'])))
     for anchor in anchors:
         index = anchor['node']
-        members = [b['node'] for b in budgets if index < b['node'] <= index + 3]
-        if sorted(members) != list(range(index + 1, index + 4)):
+        members = [b['node'] for b in budgets if index < b['node'] <= index + 4]
+        if sorted(members) != list(range(index + 1, index + 5)):
             raise AssertionError((anchor, members))
         tail = graph['nodes'][index + 3]
         if not tail['name'].endswith('.tail'):
@@ -337,6 +368,21 @@ def check(args, root):
         page = range(anchor['start'], anchor['end'])
         if len(matches) != 1 or not compute.intersection(page, matches[0]):
             raise AssertionError(('tail frame outside MXM computation', anchor))
+
+        denom = graph['nodes'][index + 4]
+        command = denom['nominal_start']
+        entry, = [m for m in budgets if m['node'] == index + 4]
+        ports = {32, 33, 40, 41, 48, 49, 56, 57}
+        frame, = [f for f in frames if f.start == command]
+        issue, = [line for line in schedule.splitlines()
+                  if 'ftlpu.schedule.native_vxm_frames ' in line and f'cycle = {command} :' in line]
+        fields = {k: int(v) for k, v in re.findall(r'(\w+) = (\d+) :', issue)}
+        if (fields['global_word'], fields['active_mask'], fields['resident_count'],
+                fields['immediate_mask']) != (609, 51, 80, 17):
+            raise AssertionError(issue)
+        if (set(entry['member']) != ports or entry['required'] != 16 or
+                not compute.intersection(page, frame, range(command + 23, command + 503, 6))):
+            raise AssertionError(('paired seed outside MXM computation', anchor))
 
     # Each interior transpose transfers four contiguous panels and a
     # retained suffix. Both edge words keep their original storage.
@@ -374,7 +420,9 @@ def check(args, root):
     ungrouped = 'groups = array<i64: -1,'
     parallel = 'groups = array<i64: 0,'
 
-    def change_tile(name, old, new, text=plan):
+    def change_tile(name, old, new, text=None):
+        if text is None:
+            text = plan
         pattern = r'\{[^{}]*tile = "ffn\.silu\.r0\.c0\.' + re.escape(name) + r'"[^{}]*\}'
         matches = re.findall(pattern, text)
         if len(matches) != 1 or matches[0].count(old) != 1:
@@ -396,6 +444,36 @@ def check(args, root):
         expected = 'invalid saved overlap constraints at ffn.silu.r0.c0.' + rejected
         if invalid.returncode != 1 or expected not in invalid.stdout or (root / 'invalid.json').exists():
             raise AssertionError((name, old, invalid.stdout[-800:]))
+
+    # A paired seed must refer to the actual window and both retained inputs.
+    key = 'prefer_paired_seed_window'
+    saved = f'{key} = {anchors[0]["node"]} : i64, '
+    seed = re.search(r'prefer_split_seed_assembly = (\d+) : i64, ', plan)
+    if not seed or plan.count(key) != 2 or plan.count(saved) != 1:
+        raise AssertionError('paired denominator preferences')
+    for variant in (
+            change_tile('inverse', saved, f'{key} = false, '),
+            change_tile('inverse', saved, saved.replace('i64', 'i32')),
+            change_tile('inverse', saved, f'{key} = 0 : i64, '),
+            change_tile('inverse', seed[0], ''),
+            change_tile('denom', retained, '')):
+        (root / 'wrong-seed.mlir').write_text(variant, encoding='utf8')
+        bad = subprocess.run([*replay, 'wrong-seed.mlir', '--output', 'wrong-seed.json'],
+                             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             encoding='utf8', errors='replace')
+        if (bad.returncode != 1 or (root / 'wrong-seed.json').exists() or
+                'invalid saved paired seed window at ffn.silu.r0.c0.inverse' not in bad.stdout):
+            raise AssertionError(bad.stdout[-800:])
+
+    # Replay older three-frame Plans independently of the optional fourth frame.
+    plan = re.sub(r'prefer_paired_seed_window = \d+ : i64, ', '', plan)
+    if key in plan:
+        raise AssertionError('unexpected paired seed annotation')
+    (root / 'three.mlir').write_text(plan, encoding='utf8')
+    subprocess.run([*replay, 'three.mlir', '--output', 'three.json'], cwd=root, check=True)
+    legacy = json.loads((root / 'graph_plan.json').read_bytes())
+    if sum(r.get('role') == 'reverse_sr_budget' for r in legacy['physical_schedule']['regions']) != 6:
+        raise AssertionError('three-member windows were not restored')
 
     # Replay must still accept the assembled form of each operand.
     seed = re.search(r'prefer_split_seed_assembly = (\d+) : i64, ', plan)

@@ -374,8 +374,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             !binary && !peer && !received && !subdivide && fullL && length==2;
         const bool stagedInput=start && ((heads==4 && !peer) || stagedPeer) &&
             !narrow && !sharedLut;
+        // Two independent peer receivers include all superlanes in start.
+        // Keep the launch after both exchanges and the full refill before
+        // the first MEM read. Only the input travel budget can shrink.
+        const bool drainedPeer=received && !sharedLut;
+        const bool shortenArrival=directUnary || drainedPeer;
         int64_t arrival=input;
-        if((stagedInput || directUnary) && reverse==32 &&
+        if((stagedInput || shortenArrival) && reverse==32 &&
            !function->hasAttr("ftlpu.reuse_row_chain_ports")) {
             constexpr int64_t refill=hw::kIcuFetchLatencyCycles+
                 hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
@@ -390,7 +395,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             const auto lead=std::max<int64_t>(0,input-longest-refill);
             const int64_t skewBudget=stagedPeer?
                 std::max<int64_t>(0,int64_t(target.throughput().tile_rows)-1):start;
-            if(directUnary) arrival-=lead;
+            if(shortenArrival) arrival-=lead;
             else start-=std::min({start,lead,skewBudget});
         }
         resident.count=count;
