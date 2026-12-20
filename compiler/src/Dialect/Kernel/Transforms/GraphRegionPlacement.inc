@@ -15,6 +15,9 @@ struct GraphRegionMark {
   struct Column { I node,first,end; };
   std::vector<Column> fifoColumns;
   I panelConsumer=-1;
+  // A single passive tap can drain before its concurrent peer exchange.
+  I tapEnd=-1;
+  V peerSlices;
 };
 std::optional<GraphRegionMark> graphRegion;
 bool graphScheduleEnabled=false;
@@ -52,6 +55,55 @@ void beginGraphRegion(I index) {
           (node.planarBf16Product && (wideProductLanes.at(index).slot ||
            (wideProductLanes.count(index+1) && wideProductLanes.at(index+1).first==index))))
     graphRegion->barrier="preplanned_parallel_group";
+}
+
+// The peer transfer uses 20/21 and its concurrent tap uses 22/23.
+// Allow only the first local row copy to borrow the tail of the peer
+// drain. Route both bytes outwards on an unused pair. Keep the rest of
+// the native program intact, including the distance to its first sample.
+I stageAfterTap(I node,I origin,I launch,std::set<mlir::Operation *> &local) {
+  const auto &mark=*graphRegion;
+  const auto &ports=s.target.streams();
+  const auto rows=s.target.throughput().tile_rows;
+  const I width=s.target.memory().bytes_per_word;
+  if(mark.tapEnd<0 || mark.barrier!="dynamic_prefetch" ||
+     mark.originalCursor!=s.cursor || mark.peerSlices.size()!=2 ||
+     s.transferRegions.size()!=mark.firstTransferRegion+1 ||
+     ports.streams_per_direction!=32 || ports.c2c_streams_per_direction>16 ||
+     width%8 || width<8 || rows<1 || ports.system_register_columns<=0 || s.pendingTransportDrain || s.deferTransportDrains ||
+     !s.concurrentTransportStreams.empty())return 0;
+  const I count=width/8;
+  const I flight=2*ports.system_register_columns+ports.mem_boundary_register_columns;
+  // Transport end already includes the final superlane skew. Account for
+  // the remainder of the flight and the entire refill after that skew.
+  const I wait=std::max<I>(physicalIcuRefill(),flight-(rows-1));
+  I lead=std::min<I>(s.cursor-mark.tapEnd-wait,count-wait);
+  if(lead<=0 || launch-origin<count+flight || producerReady[node]>s.cursor-lead)return 0;
+  for(auto *op=s.transferRegions.back().last->getNextNode();op;op=op->getNextNode())
+    if(op->hasAttr("cycle") || (op->hasAttr("start") &&
+       (!llvm::isa<fc::schedule::TimelineOp>(op) || integer(op,"end")!=s.cursor)))return 0;
+  std::set<std::tuple<I,I,bool>> seen;
+  I retired=0, next=launch-origin;
+  for(auto m:planner.nodes[node].function.getOps<fc::schedule::MemTransferOp>()) {
+    const I t=integer(m.getOperation(),"cycle")-origin, sr=m.getPackedStream();
+    if(t>=count) {
+      if(sr%32==16 || sr%32==17)next=std::min(next,t);
+      continue;
+    }
+    const bool read=m.getOpcode()=="read";
+    if((!read && m.getOpcode()!="write") || read!=(t==0) ||
+       (sr!=20 && sr!=21) || m.getRepeatCount()!=count ||
+       integer(m.getOperation(),"repeat_interval")!=1 || integer(m.getOperation(),"address_stride")!=1 ||
+       integer(m.getOperation(),"group_count",1)!=1 || integer(m.getOperation(),"wave_count",1)!=1 ||
+       m->hasAttr("address_binding") || dynamicPageSlices.count(m.getSlice()) ||
+       weightSlotSlices.count(m.getSlice()) ||
+       !seen.emplace(I(m.getHemisphere()),sr,read).second)return 0;
+    if(llvm::is_contained(mark.peerSlices,I(m.getSlice())))lead=std::min(lead,t);
+    retired=std::max(retired,t+count);
+    local.insert(m.getOperation());
+  }
+  // Require a complete read/write pair per byte on each hemisphere.
+  return seen.size()==8 && next>=retired+flight ? lead : 0;
 }
 
 // A closed transpose region may occupy the read-only prefix of a WS

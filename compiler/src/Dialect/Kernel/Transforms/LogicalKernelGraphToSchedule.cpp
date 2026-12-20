@@ -7064,6 +7064,13 @@ public:
                 }
                 sharedStart=s.cursor=adjacentPeer->begin;
                 s.copy(from,far,words,offsets,true,adjacentPeer->passiveReady);
+                if(adjacentPeer->passiveReady>=0 && graphRegion->originalCursor==adjacentPeer->end &&
+                   graphRegion->firstTransferRegion==adjacentPeer->transfers &&
+                   s.transferRegions.size()==adjacentPeer->transfers+1 &&
+                   s.cursor<adjacentPeer->end) {
+                  graphRegion->tapEnd=s.cursor;
+                  graphRegion->peerSlices=slices(adjacentPeer->home);
+                }
                 s.cursor=std::max(s.cursor,adjacentPeer->end);
                 adjacentPeer.reset();
               } else s.copy(from,far,words,offsets,true);
@@ -12772,12 +12779,15 @@ public:
              op->hasAttr("cycle") || op->hasAttr("start"))return false;
         return true;
       };
+      std::set<mlir::Operation *> stagedCopies;
       I commandLead=0, localFrameEnd=-1;
       if(serialFrame) {
         auto *frame=(*frames.begin()).getOperation();
         const I launch=integer(frame,"cycle"), period=integer(frame,"frame_interval");
         if(integer(frame,"frames")==1 && period>0) {
           localFrameEnd=launch+period;
+          if(launch>nativeOrigin && graphRegion->tapEnd>=0)
+            commandLead=stageAfterTap(ni,nativeOrigin,launch,stagedCopies);
           if(ni>0 && serialFrameNode==ni-1 && serialFrameCursor==s.cursor &&
              serialFrameReady<s.cursor && launch==nativeOrigin &&
              onlyBindings(graphRegion->before)) {
@@ -12908,6 +12918,8 @@ public:
             continue;
         }
         auto *copy = s.b.clone(op, mapping);
+        if(commandLead>0 && stagedCopies.count(&op))
+          s.set(copy,"packed_stream",integer(&op,"packed_stream")-20+16);
         copy->removeAttr("scale_binding");
         copy->removeAttr("address_binding");
         copy->removeAttr("address_binding_access");

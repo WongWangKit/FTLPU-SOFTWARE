@@ -159,9 +159,64 @@ def check_sums(root, graph):
     assert len(seen) == 10880
 
 
+def check_staged_products(root, graph):
+    """Check early row copies against their actual source, ports and drain."""
+    nodes = graph["nodes"]
+    transfers = graph["linker_mem_transports"]
+    frames, ops = [], []
+    with (root / "decoder_layer.schedule.mlir").open(encoding="utf-8") as f:
+        for line in f:
+            if "schedule.native_vxm_frames " in line:
+                frames.append(int(re.search(r"\bcycle = (\d+)", line)[1]))
+            if "schedule.mem_transfer " in line:
+                op = {k: int(v) for k, v in re.findall(r"(\w+) = (-?\d+) : i64", line)}
+                op["read"] = 'opcode = "read"' in line
+                ops.append(op)
+    leads = []
+    for i, node in enumerate(nodes):
+        if not node["name"].startswith("ffn.product.") or not node["name"].endswith(".fp32"):
+            continue
+        taps = [t for t in transfers if t["phase"] == node["name"] and t["local_tap"]]
+        if not taps or not i:
+            continue
+        peer = [t for t in transfers if t["phase"] == nodes[i - 1]["name"]]
+        if not peer:
+            continue
+        tap, = taps
+        assert len(peer) == 2 and peer[0]["start"] == tap["start"]
+        assert peer[0]["end"] == peer[1]["start"] and tap["vectors"] == 320
+        begin = node["nominal_start"]
+        # The reported end includes the other 19 superlanes. Require the
+        # full 40-cycle flight before using either source or stream again.
+        assert begin >= tap["end"] - 19 + 40
+        assert begin + 40 >= peer[1]["end"] - 19 + 40
+        launch, = [t for t in frames if begin <= t < node["nominal_end"]]
+        first = [m for m in ops if begin <= m["cycle"] < begin + 40]
+        assert len(first) == 8
+        assert all(m["repeat_count"] == 40 and m["repeat_interval"] == m["address_stride"] == 1
+                   and m["wave_count"] == m["group_count"] == 1 for m in first)
+        for side in range(2):
+            for plane in range(2):
+                pair = [m for m in first if m["hemisphere"] == side and m["packed_stream"] == 16 + plane]
+                rd, = [m for m in pair if m["read"]]
+                wr, = [m for m in pair if not m["read"]]
+                assert rd["cycle"] == begin
+                assert rd["slice"] == tap["destination_slice"] + plane
+                assert rd["bank"] == tap["destination_bank"]
+                assert rd["address"] - tap["destination_row"] == 40 + 160 * side
+                hop = wr["slice"] // 4 - rd["slice"] // 4
+                assert hop > 0 and wr["cycle"] == begin + hop
+                assert wr["cycle"] + 40 + 40 <= launch
+                if wr["slice"] in (peer[1]["source_slice"], peer[1]["source_slice"] + 1):
+                    assert wr["cycle"] >= peer[1]["end"]
+        leads.append(peer[1]["end"] - begin)
+    assert len(leads) == 44 and min(leads) > 0
+
+
 def check_captures(root):
     graph = json.loads((root / "graph_plan.json").read_bytes())
     check_sums(root, graph)
+    check_staged_products(root, graph)
     regions = [r for r in graph["physical_schedule"]["regions"]
                if r.get("role", "").endswith("_inside_accumulation")]
     counts = {"opening_inside_accumulation": 3, "panels_inside_accumulation": 2,
