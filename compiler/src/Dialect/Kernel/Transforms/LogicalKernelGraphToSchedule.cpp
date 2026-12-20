@@ -2442,6 +2442,17 @@ Tensor pairedRowView(const Tensor &value) {
         const auto &x=input.at(arg(op.getInput())), &gain=input.at(arg(op.getWeight()));
         const I tile=target.throughput().mxm_rows;
         const bool aligned=(x.shape[0]==1 || x.shape[0]%tile==0) && x.shape[1]%tile==0;
+        if(shortBiasedAttention && x.dtype=="bf16" && gain.dtype=="f32" &&
+           gain.external() && outputs[0].dtype=="bf16") {
+          const float epsilon=op.getEpsilon().convertToFloat();
+          if(x.shape[1]>=tile)return {residentRowNorm(name,x,gain,epsilon)};
+          bool complete=false;
+          auto packed=packedHeadRowWidth(x,tile);
+          if(!packed)throw std::runtime_error("unproven biased head input "+name);
+          auto rows=unpackNormRows(name,x,true,gain,epsilon,"bf16",complete,*packed);
+          if(!complete)throw std::runtime_error("unresolved biased head output "+name);
+          return {std::move(rows)};
+        }
         if (residentHeadRotary && x.external() && gain.external() &&
             x.dtype=="bf16" && gain.dtype=="f32" && outputs[0].dtype=="f32")
           return {lowerResidentHeadNorm(name,x,gain,op.getEpsilon().convertToFloat())};
@@ -2495,8 +2506,12 @@ Tensor pairedRowView(const Tensor &value) {
           std::vector<Tensor> pieces;
           for (I col=0;col<cols;col+=word) {
             const I width=std::min(word,cols-col);
-            pieces.push_back(planarAlu(name+".c"+std::to_string(col),sliceColumns(x,col,width),
-                                    sliceColumns(table,col,width),"add",false,0.f,"bf16"));
+            const auto part=name+".c"+std::to_string(col);
+            auto lhs=sliceColumns(x,col,width);
+            auto rhs=sliceColumns(table,col,width);
+            pieces.push_back(shortBiasedAttention
+                ? planarBinaryResult(part,lhs,rhs,"add","bf16")
+                : planarAlu(part,lhs,rhs,"add",false,0.f,"bf16"));
           }
           return {concat(pieces,1)};
         }
@@ -13567,9 +13582,15 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       !module->hasAttr("ftlpu.vector_bf16_spill") && !function->hasAttr("ftlpu.vector_bf16_spill");
   planner.shortVideoIngress=allowNativeVideo && planner.canPackShortVideo(function);
   planner.videoEgress=allowNativeVideo && planner.canUnpackNormalizedVideo(function);
-  if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress || planner.videoEgress) {
+  const bool savedShort=suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.short_biased_attention");
+  planner.shortBiasedAttention=allowNativeVideo && (!suppliedPlan || savedShort) &&
+      planner.canUseShortBiasedAttention(function);
+  if(savedShort && (!planner.shortBiasedAttention ||
+     !suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.short_biased_attention")))
+    throw std::runtime_error("invalid short biased attention plan");
+  if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress || planner.videoEgress || planner.shortBiasedAttention) {
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
-    if(gatedProjection || planner.shortVideoIngress || planner.videoEgress) policies.set("ftlpu.native_output_pieces",streamVxm);
+    if(gatedProjection || planner.shortVideoIngress || planner.videoEgress || planner.shortBiasedAttention) policies.set("ftlpu.native_output_pieces",streamVxm);
     policies.set("ftlpu.sxm_wide",streamVxm);
     policies.set("ftlpu.vector_fp32_ingress",streamVxm);
     policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
@@ -13667,6 +13688,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.shortBiasedAttention)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.short_biased_attention",mlir::UnitAttr::get(&context));
   planner.symbolicTilesOnly=!suppliedPlan;
   planner.useFifoPanels=!suppliedPlan;
   planner.allowIndependentTails=tryIndependentTails && !suppliedPlan;

@@ -1,6 +1,100 @@
 // Select an image-wide policy only for independent head norms ending
 // in a shape-only view and multi-axis rotation. Projected branches must
 // agree on the physical row width before the view flattens their heads.
+// A short bidirectional block has BF16 boundaries on both the biased
+// projections and head norms. Keep the resident FP32 head-norm path separate.
+bool shortBiasedAttention=false;
+bool canUseShortBiasedAttention(mlir::func::FuncOp fn) {
+  const I word=target.memory().bytes_per_word;
+  if(word<=32 || word!=target.throughput().mxm_rows ||
+     target.streams().streams_per_direction<28 || !supportsPlanarRmsNorm() ||
+     fn.getNumResults()!=1 || fn.getNumArguments()==0 ||
+     fn.getResultTypes()[0]!=fn.getArgument(0).getType())return false;
+  auto hidden=llvm::dyn_cast<mlir::RankedTensorType>(fn.getArgument(0).getType());
+  if(!hidden || hidden.getRank()!=2 || !hidden.getElementType().isBF16() ||
+     hidden.getDimSize(0)<=1 || hidden.getDimSize(0)>=word)return false;
+  I norms=0,rotations=0,attention=0,projections=0,biases=0,adds=0,gates=0;
+  for(auto &op:fn.front()) {
+    if(llvm::isa<fc::kernel::ReshapeOp,fc::kernel::TransposeOp,
+                 fc::kernel::SliceRowsOp,mlir::func::ReturnOp>(op))continue;
+    if(auto norm=llvm::dyn_cast<fc::kernel::RmsNormOp>(op)) {
+      if(!norm.getResult().getType().getElementType().isBF16() ||
+         norm.getResult().getType()!=norm.getInput().getType() ||
+         !norm.getWeight().getType().getElementType().isF32() ||
+         !llvm::isa<mlir::BlockArgument>(norm.getWeight()))return false;
+      ++norms;
+    } else if(auto mm=llvm::dyn_cast<fc::kernel::MatmulOp>(op)) {
+      if(!mm.getRhs().getType().getElementType().isInteger(8) ||
+         !llvm::isa<mlir::BlockArgument>(mm.getRhs()) || !op.hasAttr("rhs_block_scales") ||
+         !op.getResult(0).hasOneUse() || !llvm::isa<fc::kernel::BiasAddOp>(*op.getResult(0).getUsers().begin()))return false;
+      ++projections;
+    } else if(llvm::isa<fc::kernel::BiasAddOp>(op)) {
+      if(!op.getOperand(0).getDefiningOp<fc::kernel::MatmulOp>() ||
+         !llvm::isa<mlir::BlockArgument>(op.getOperand(1)) ||
+         !llvm::cast<mlir::RankedTensorType>(op.getResult(0).getType()).getElementType().isBF16())return false;
+      ++biases;
+    } else if(auto rope=llvm::dyn_cast<fc::kernel::MultiAxisRopeOp>(op)) {
+      auto view=rope.getInput().getDefiningOp<fc::kernel::ReshapeOp>();
+      if(!view || !view->getOperand(0).getDefiningOp<fc::kernel::RmsNormOp>() ||
+         !llvm::isa<mlir::BlockArgument>(rope.getPositions()) || !op.getResult(0).hasOneUse())return false;
+      ++rotations;
+    } else if(auto f=llvm::dyn_cast<fc::kernel::FlashAttentionOp>(op)) {
+      auto precision=op.getAttrOfType<mlir::StringAttr>("operand_precision");
+      auto ty=f.getQuery().getType();
+      if(!precision || precision.getValue()!="bf16_qkp" || f.getCausal() || f.getQueryPosition()!=0 ||
+         !ty.getElementType().isBF16() || ty.getRank()!=4 || ty.getDimSize(0)!=1 ||
+         ty.getDimSize(1)!=hidden.getDimSize(0) || ty.getDimSize(2)<=1 ||
+         ty.getDimSize(3)<=0 || ty.getDimSize(3)>=word ||
+         ty.getDimSize(2)*ty.getDimSize(3)!=hidden.getDimSize(1) ||
+         f.getKey().getType()!=ty || f.getValue().getType()!=ty || op.getResult(0).getType()!=ty)return false;
+      auto q=f.getQuery().getDefiningOp<fc::kernel::ReshapeOp>();
+      auto k=f.getKey().getDefiningOp<fc::kernel::ReshapeOp>();
+      auto v=f.getValue().getDefiningOp<fc::kernel::ReshapeOp>();
+      if(!q || !k || !v || q==k || !f.getQuery().hasOneUse() || !f.getKey().hasOneUse() ||
+         !q->getOperand(0).getDefiningOp<fc::kernel::MultiAxisRopeOp>() ||
+         !k->getOperand(0).getDefiningOp<fc::kernel::MultiAxisRopeOp>() ||
+         !v->getOperand(0).getDefiningOp<fc::kernel::BiasAddOp>())return false;
+      // A biased Q/K/V triple must consume the same normalized hidden
+      // state. Only its two private head norms can feed the rotations.
+      auto qRope=q->getOperand(0).getDefiningOp<fc::kernel::MultiAxisRopeOp>();
+      auto kRope=k->getOperand(0).getDefiningOp<fc::kernel::MultiAxisRopeOp>();
+      if(qRope==kRope || qRope.getPositions()!=kRope.getPositions() ||
+         !f.getValue().hasOneUse() || !op.getResult(0).hasOneUse())return false;
+      auto projection=[&](mlir::Value value) -> mlir::Operation * {
+        auto b=value.getDefiningOp<fc::kernel::BiasAddOp>();
+        if(!b || !value.hasOneUse() || value.getType()!=hidden)return nullptr;
+        auto mm=b->getOperand(0).getDefiningOp<fc::kernel::MatmulOp>();
+        return mm?mm.getOperation():nullptr;
+      };
+      auto headProjection=[&](fc::kernel::MultiAxisRopeOp rope) -> mlir::Operation * {
+        auto view=rope.getInput().getDefiningOp<fc::kernel::ReshapeOp>();
+        if(!view || !rope.getInput().hasOneUse())return nullptr;
+        auto norm=view->getOperand(0).getDefiningOp<fc::kernel::RmsNormOp>();
+        if(!norm || !norm.getResult().hasOneUse() || !norm.getInput().hasOneUse())return nullptr;
+        auto rows=norm.getInput().getDefiningOp<fc::kernel::ReshapeOp>();
+        auto shape=norm.getResult().getType();
+        if(!rows || shape.getRank()!=2 || shape.getDimSize(1)!=ty.getDimSize(3) ||
+           shape.getDimSize(0)!=ty.getDimSize(1)*ty.getDimSize(2))return nullptr;
+        return projection(rows->getOperand(0));
+      };
+      auto *qm=headProjection(qRope), *km=headProjection(kRope), *vm=projection(v->getOperand(0));
+      if(!qm || !km || !vm || qm==km || qm==vm || km==vm)return false;
+      auto shared=qm->getOperand(0);
+      auto inputNorm=shared.getDefiningOp<fc::kernel::RmsNormOp>();
+      if(!inputNorm || inputNorm.getInput()!=fn.getArgument(0) ||
+         shared!=km->getOperand(0) || shared!=vm->getOperand(0))return false;
+      ++attention;
+    } else if(auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(op)) {
+      if(!alu.getResult().getType().getElementType().isBF16() || alu.getReduce())return false;
+      if(alu.getKind()=="silu" && alu.getUseImmediate())++gates;
+      else if(alu.getUseImmediate() || !op.hasAttr("ftlpu.vector_require_fp32") ||
+              (alu.getKind()!="add" && alu.getKind()!="multiply"))return false;
+      else if(alu.getKind()=="add")++adds;
+    } else return false;
+  }
+  return attention==1 && rotations==2 && norms==4 && projections==6 && biases==6 && adds==2 && gates==1;
+}
+
 bool residentHeadRotary=false;
 I residentProjectionWidth=0;
 bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
@@ -16,6 +110,30 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
      word>1023)return false;
   I projected=0;
   std::set<mlir::Operation*> covered;
+  // Every projected head path must preserve its own cast and view.
+  // Recognize the same W8 boundary for Q, K and a projected V.
+  auto projection=[&](fc::kernel::ReshapeOp rows,I tokens,I width)->mlir::Value {
+    if(!rows || !rows->getResult(0).hasOneUse())return {};
+    auto cast=rows->getOperand(0).getDefiningOp<fc::kernel::VectorAluOp>();
+    if(!cast || cast.getKind()!="cast" || !cast.getUseImmediate() || cast.getReduce() ||
+       cast.getLhs()!=cast.getRhs() || !cast.getResult().hasOneUse() ||
+       !cast.getResult().getType().getElementType().isBF16())return {};
+    auto mm=cast.getLhs().getDefiningOp<fc::kernel::MatmulOp>();
+    if(!mm || !mm->hasAttr("rhs_block_scales") ||
+       !llvm::isa<mlir::BlockArgument>(mm.getLhs()) ||
+       !llvm::isa<mlir::BlockArgument>(mm.getRhs()) ||
+       !mm.getLhs().getType().getElementType().isBF16() ||
+       !mm.getRhs().getType().getElementType().isInteger(8) ||
+       !mm.getResult().getType().getElementType().isF32())return {};
+    for(auto *user:mm.getResult().getUsers())if(user!=cast.getOperation())return {};
+    const auto matrix=mm.getResult().getType().getShape();
+    if(matrix.size()!=2 || matrix[0]!=tokens || matrix[1]!=width ||
+       width<=0 || (projected && projected!=width))return {};
+    projected=width;
+    covered.insert({rows.getOperation(),cast.getOperation(),mm.getOperation()});
+    return mm.getLhs();
+  };
+  std::map<mlir::Operation*,mlir::Value> hidden;
   for(auto norm:fn.getOps<fc::kernel::RmsNormOp>()) {
     if(!llvm::isa<mlir::BlockArgument>(norm.getWeight()) ||
        !norm.getInput().getType().getElementType().isBF16() ||
@@ -43,37 +161,21 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
     auto rows=norm.getInput().getDefiningOp<fc::kernel::ReshapeOp>();
     if(!rows || !norm.getInput().hasOneUse() || dims[0]<=0 || dims[0]>word ||
        dims[1]<=1 || shape[0]%dims[1] || shape[0]/dims[1]!=dims[0])return false;
-    auto cast=rows->getOperand(0).getDefiningOp<fc::kernel::VectorAluOp>();
-    if(!cast || cast.getKind()!="cast" || !cast.getUseImmediate() || cast.getReduce() ||
-       cast.getLhs()!=cast.getRhs() || !cast.getResult().hasOneUse() ||
-       !cast.getResult().getType().getElementType().isBF16())return false;
-    auto mm=cast.getLhs().getDefiningOp<fc::kernel::MatmulOp>();
-    if(!mm || !mm->hasAttr("rhs_block_scales") ||
-       !llvm::isa<mlir::BlockArgument>(mm.getLhs()) ||
-       !llvm::isa<mlir::BlockArgument>(mm.getRhs()) ||
-       !mm.getLhs().getType().getElementType().isBF16() ||
-       !mm.getRhs().getType().getElementType().isInteger(8) ||
-       !mm.getResult().getType().getElementType().isF32())return false;
-    for(auto *user:mm.getResult().getUsers())if(user!=cast.getOperation())return false;
-    const auto matrix=mm.getResult().getType().getShape();
-    if(matrix.size()!=2 || matrix[0]!=dims[0] || matrix[1]<=0 ||
-       matrix[1]%dims[2] || matrix[1]/dims[2]!=dims[1] ||
-       (projected && projected!=matrix[1]))return false;
-    projected=matrix[1];
-    covered.insert({rows.getOperation(),cast.getOperation(),mm.getOperation()});
+    auto source=projection(rows,dims[0],dims[1]*dims[2]);
+    if(!source)return false;
+    hidden.emplace(rope.getOperation(),source);
   }
-  // Also admit one complete query/key word, with two independent
-  // external head norms and an external V. The rotations may be public.
+  // The single-head path accepts external Q/K/V and may expose both
+  // rotations. For projected heads, verify the entire path to the output.
   bool joint=false;
   for(auto flash:fn.getOps<fc::kernel::FlashAttentionOp>()) {
     auto precision=flash->getAttrOfType<mlir::StringAttr>("operand_precision");
     const auto type=flash.getQuery().getType();
-    if(joint || projected || !precision || precision.getValue()!="bf16_qkp" ||
+    if(joint || !precision || precision.getValue()!="bf16_qkp" ||
        flash.getCausal() || flash.getQueryPosition()!=0 ||
-       !llvm::isa<mlir::BlockArgument>(flash.getValue()) ||
        !type.getElementType().isBF16() || type.getRank()!=4 ||
        type.getDimSize(0)!=1 || type.getDimSize(1)!=word ||
-       type.getDimSize(2)!=1 || type.getDimSize(3)<=0 || type.getDimSize(3)>=word ||
+       type.getDimSize(2)<=0 || type.getDimSize(3)<=0 || type.getDimSize(3)>=word ||
        flash.getKey().getType()!=type || flash.getValue().getType()!=type ||
        flash->getResult(0).getType()!=type)return false;
     auto rotaryView=[&](mlir::Value input) -> mlir::Operation* {
@@ -89,6 +191,36 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
     auto *q=rotaryView(flash.getQuery());
     auto *k=rotaryView(flash.getKey());
     if(!q || !k || q==k)return false;
+    const I heads=type.getDimSize(2),width=type.getDimSize(3);
+    if(!projected) {
+      if(heads!=1 || !llvm::isa<mlir::BlockArgument>(flash.getValue()))return false;
+    } else {
+      // A complete, noncausal projected attention block. Only shape
+      // views may separate Q/K/V, Flash and its output projection.
+      if(heads<=1 || projected!=heads*width || hidden.size()!=2 ||
+         !hidden.count(q) || !hidden.count(k) || hidden.at(q)!=hidden.at(k) ||
+         !q->getResult(0).hasOneUse() || !k->getResult(0).hasOneUse() ||
+         !flash.getValue().hasOneUse() || !flash->getResult(0).hasOneUse())return false;
+      auto v=flash.getValue().getDefiningOp<fc::kernel::ReshapeOp>();
+      if(!v || v->getOperand(0).getType()!=mlir::RankedTensorType::get(
+          {word*heads,width},type.getElementType()))return false;
+      auto rows=v->getOperand(0).getDefiningOp<fc::kernel::ReshapeOp>();
+      if(projection(rows,word,projected)!=hidden.at(q))return false;
+      auto join=llvm::dyn_cast<fc::kernel::ReshapeOp>(*flash->getResult(0).getUsers().begin());
+      if(!join || !join->getResult(0).hasOneUse() ||
+         join->getResult(0).getType()!=mlir::RankedTensorType::get(
+            {word,projected},type.getElementType()))return false;
+      auto out=llvm::dyn_cast<fc::kernel::MatmulOp>(*join->getResult(0).getUsers().begin());
+      if(!out || out.getLhs()!=join->getResult(0) || !out->hasAttr("rhs_block_scales") ||
+         !llvm::isa<mlir::BlockArgument>(out.getRhs()) ||
+         !out.getRhs().getType().getElementType().isInteger(8) ||
+         !out.getResult().getType().getElementType().isF32() ||
+         out.getResult().getType().getShape()!=llvm::cast<mlir::RankedTensorType>(
+            hidden.at(q).getType()).getShape())return false;
+      auto *terminator=fn.front().getTerminator();
+      if(terminator->getNumOperands()!=1 || terminator->getOperand(0)!=out.getResult())return false;
+      covered.insert({v.getOperation(),join.getOperation(),out.getOperation()});
+    }
     joint=true;
     covered.insert(flash.getOperation());
   }
@@ -96,6 +228,60 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
     if(!llvm::isa<mlir::func::ReturnOp>(op) && !covered.count(&op))return false;
   residentProjectionWidth=projected;
   return !covered.empty();
+}
+
+// A head and a multi-word row use identical FP32 Newton arithmetic.
+Tensor residentRmsFactor(const std::string &prefix,const Tensor &sum,I hidden,float epsilon) {
+  auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
+  auto variance=planarImmediate(prefix+".epsilon",mean,"add",epsilon);
+  auto seed=planarImmediate(prefix+".seed",variance,"rsqrt");
+  auto product=planarAlu(prefix+".var_seed",variance,seed,"multiply");
+  auto correction=planarAlu(prefix+".newton",product,seed,"multiply",false,0.f,
+                            "f32",false,{{"multiply",-.5f},{"add",1.5f}});
+  auto factor=planarAlu(prefix+".factor",seed,correction,"multiply");
+  return factor;
+}
+
+// Reduce in word order. Only token lanes may be repeated. The last
+// channel block contributes its actual length to the sum of squares.
+Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gain,float epsilon) {
+  const I word=target.memory().bytes_per_word,hidden=x.shape[1],live=x.shape[0];
+  if(live<=0 || live>word || hidden<=0 || gain.size()!=hidden || !gain.external() ||
+     gain.dtype!="f32" || x.dtype!="bf16")
+    throw std::runtime_error("invalid resident row norm");
+  std::vector<Tensor> blocks,columns,inputWords;
+  Tensor sum;
+  for(I c=0;c<hidden;c+=word) {
+    const I n=std::min(word,hidden-c);
+    auto label=name+".c"+std::to_string(c);
+    auto part=sliceColumns(x,c,n);
+    if(x.external()) {
+      auto full=join(sliceColumns(x,c,word,true),label+".input",true);
+      part=sliceColumns(full,0,n);
+      inputWords.push_back(part);
+    }
+    blocks.push_back(planarGatherTranspose(label+".features",part,word,true));
+    auto &block=blocks.back();
+    auto partial=planarProductSum(label+".partial",block,block,true);
+    sum=c?planarAlu(label+".sum",sum,partial,"add"):partial;
+  }
+  if(x.external()) {
+    const V key=bf16InputKey(x);
+    if(!key.empty()) residentBf16Inputs.emplace(key,concat(inputWords,1));
+  }
+  auto factor=residentRmsFactor(name,sum,hidden,epsilon);
+  for(I c=0;c<hidden;c+=word) {
+    const I n=std::min(word,hidden-c);
+    const auto label=name+".c"+std::to_string(c);
+    V order;
+    for(I i=0;i<n;++i)for(I j=0;j<word;++j)order.push_back(c+i);
+    auto gamma=view(gain,order,{n,word});
+    auto weighted=planarAlu(label+".weighted",blocks[c/word],gamma,"multiply");
+    auto scaled=planarBinaryResult(label+".scaled",weighted,factor,"multiply","bf16");
+    auto restored=planarGatherTranspose(label+".restore",scaled,word,true);
+    columns.push_back(sliceColumns(sliceRows(restored,0,live),0,n));
+  }
+  return concat(columns,1);
 }
 
 // One FP32 arithmetic path for external, grouped and per-head FIFO input.
@@ -113,15 +299,11 @@ Tensor normalizeResidentHeadWords(const std::string &prefix,const Tensor &v,
   // The existing packed square matcher requires a multiple of 32 lanes.
   const bool fuse=word%32==0 && !std::getenv("FTLPU_DISABLE_RESIDENT_SQUARE_SUM");
   auto sum=planarProductSum(label+".partial",v,v,fuse);
-  auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
-  auto variance=planarImmediate(prefix+".epsilon",mean,"add",epsilon);
-  auto seed=planarImmediate(prefix+".seed",variance,"rsqrt");
-  auto product=planarAlu(prefix+".var_seed",variance,seed,"multiply");
-  auto correction=planarAlu(prefix+".newton",product,seed,"multiply",false,0.f,
-                            "f32",false,{{"multiply",-.5f},{"add",1.5f}});
-  auto factor=planarAlu(prefix+".factor",seed,correction,"multiply");
+  auto factor=residentRmsFactor(prefix,sum,hidden,epsilon);
   auto weighted=planarAlu(label+".weighted",v,gamma,"multiply");
   auto scaled=planarAlu(label+".scaled",weighted,factor,"multiply");
+  if(shortBiasedAttention)
+    scaled=planarImmediate(label+".round",scaled,"multiply",1.f,"bf16");
   return sliceRows(transpose2dView(scaled),0,live);
 }
 

@@ -160,17 +160,44 @@ void planPlanarHandoffs() {
       const Key source{ref.node,ref.output};
       const auto &result=planner.nodes[ref.node].outputs[ref.output];
       if (result.dtype!=value.dtype || result.shape.size()!=2) continue;
+      // A biased projection drains to a single side. The other
+      // operand and the result also need their own queues. An affine row
+      // map cannot by itself promise an in-place port on both sides.
+      if (planner.shortBiasedAttention && value.dtype=="bf16" &&
+          value.shape[0]>0 && value.shape[0]<word && result.shape==value.shape &&
+          planner.nodes[ref.node].projectionBias && consumer.parallel<0 &&
+          consumer.pairedColumnReader<0 && consumer.inputs.size()==2 &&
+          consumer.inputs[1-i].dtype=="bf16" &&
+          ((i==0 && consumer.inputs[1].shape==V{1,word}) ||
+           (i==1 && consumer.inputs[0].shape==value.shape)) &&
+          consumer.outputs.size()==1 && consumer.outputs[0].dtype=="f32" &&
+          ops.size()==1 && ops.front().getKind()=="multiply" &&
+          !ops.front().getUseImmediate() && !ops.front().getReduce() &&
+          tilePortContract(ni,i)=="gather_serial_vector_operand")
+        continue;
       // A direct FIFO capture pins the physical layout of its producer.
       // A second reader may have an affine logical view, but replacing the
       // shared BF16 drain with allocator-selected planar_words loses the
       // mirrored FIFO contract. Use the ordinary element-run path, which
       // can still select direct contiguous reads or an explicit gather.
-      if (value.dtype=="bf16" && fixedNativeDrain(source) &&
-          fixedDrainLayout(source)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"))) {
+      if (value.dtype=="bf16") {
         const auto readers=tileReaders.find(source);
         if (readers!=tileReaders.end() && llvm::any_of(readers->second,[&](Key port) {
               return port.second==0 && planner.nodes[port.first].gatheredFifo;
-            })) continue;
+            })) {
+          if (fixedNativeDrain(source) &&
+              fixedDrainLayout(source)==std::make_pair(std::string("fp16_pair_planar"),std::string("both")))
+            continue;
+          // A mirrored one-word ingress already supplies the same two
+          // planes. Keep the row contract for its direct FIFO reader.
+          auto ingress=symbolicIngress(source);
+          if (ingress && field(ingress,"word_groups")==1 &&
+              text(ingress,"layout")=="fp16_pair_planar" && text(ingress,"hemisphere")=="both" &&
+              llvm::any_of(readers->second,[&](Key port) {
+                const auto &n=planner.nodes[port.first];
+                return port.second==0 && n.gatheredFifo && fifoReadSide(n.inputs[0])>=0;
+              })) continue;
+        }
       }
       const I words=result.shape[0]*((result.shape[1]+word-1)/word);
       std::string reason;

@@ -433,7 +433,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       }
       const I pair=2*tile;
       // The second mirrored FP32 head reads byte streams 16..23.
-      const bool bilateral=pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
+      // Short rows need the native single-column FP32 add, not
+      // the separate compact paired-page program.
+      const bool bilateral=!shortBiasedAttention && pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
           target.memory().hemispheres==2 && target.streams().streams_per_direction>=24 && width>=pair;
       const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
       const I storedWidth=jointTail ? pair : bilateral ? paired : width;

@@ -191,7 +191,7 @@ Tensor softmaxInverse(const std::string &tile,const Tensor &total,I keys) {
 // in FP32 to retain probabilities that would flush to zero at the LUT.
 Tensor softmaxExponential(const std::string &halfName,const std::string &expName,
                           const Tensor &scores,const Tensor &maximum) {
-  if(residentHeadRotary) {
+  if(residentHeadRotary || shortBiasedAttention) {
     // NVX1 Exp occupies Q1. Finish the FP32 subtraction before Q0 scales.
     auto shifted=planarAlu(halfName+".shift",scores,maximum,"subtract");
     auto half=planarAlu(halfName,shifted,shifted,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
@@ -258,7 +258,7 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
 Tensor finishSoftmaxPage(const std::string &name,const Tensor &exponential,const Tensor &inverse,
                          I live,std::vector<Tensor> *probabilityWords) {
   // PV consumes BF16 probabilities rounded once after the FP32 product.
-  auto p=residentHeadRotary && probabilityWords
+  auto p=(residentHeadRotary || shortBiasedAttention) && probabilityWords
       ? planarBinaryResult(name,exponential,inverse,"multiply","bf16")
       : planarAlu(name,exponential,inverse,"multiply",false,0.f,probabilityWords?"bf16":"f32");
   if (!probabilityWords) return transposeRectangle(name+".token_major",p,0,p.shape[0],0,live);

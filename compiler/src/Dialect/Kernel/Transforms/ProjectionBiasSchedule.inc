@@ -105,8 +105,12 @@ void planProjectionBias(I ni) {
   for (I block = 0; block < I(blocks.size()); ++block) {
     const I source = blocks[block].front().side;
     const I destination = native ? source : 1-source;
-    node.out.push_back(allocate({ni, block}, node.outputs[block],
-                                destination ? "west" : "east", 1, {}, occupied));
+    // Each output word can have different simultaneous readers. Honor
+    // their recorded queue constraints without reserving sibling words.
+    const Key key{ni, block};
+    node.out.push_back(allocate(key, node.outputs[block],
+                                destination ? "west" : "east", 1, {},
+                                sharedReadExclusions(key, occupied)));
   }
 }
 

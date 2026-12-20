@@ -113,7 +113,20 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         auto tile=sliceColumns(sliceRows(x,batchIndex*tokens+t,rows),c,std::min(word,width-c));
         // The gathered FIFO resolves resident BF16 row homes per beat; an
         // external tensor still needs a binding before its first capture.
-        if (!(padTokens && tile.dtype=="bf16" && !tile.external()))
+        // Compact rotary already captured each token-major column tile
+        // in one mirrored FIFO output. Keep its full view for the next
+        // FIFO, including a short last column tile. Padding of individual
+        // reduction heads is still decided by paddedWordTranspose.
+        bool residentRows=padTokens && tile.dtype=="bf16" && !tile.external();
+        if (!padTokens && tile.dtype=="bf16" && !tile.external() && !tile.refs.empty()) {
+          const auto ref=tile.refs.front();
+          if (ref.node>=0 && ref.index==0 && tile.refs.isWholeProducer(ref,tile.size())) {
+            const auto &writer=nodes.at(ref.node);
+            residentRows=writer.gatheredFifo && writer.mirroredJoin &&
+                         writer.outputs.at(ref.output).shape==tile.shape;
+          }
+        }
+        if (!residentRows)
           tile=join(std::move(tile),part+".rows",true);
         auto features=padTokens && tile.dtype=="bf16"?planarGatherTranspose(part,tile,word,mirrorValues,localSpan,c):
                       padTokens?paddedWordTranspose(part,tile,false):
@@ -224,7 +237,9 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     // Full query words cannot pack additional heads in VXM lanes. Their
     // QK and PV tiles can still issue in parallel on independent MXMs.
     const bool fullWave=mirrorValues && qt==word && kt==word && directQ && directK;
-    const I headGroup=fullWave?std::min({heads,residentHeads,I(target.memory().hemispheres*
+    // A key-major QK result feeds each FP32 reduction without a packed
+    // FP32 row join. Each head still sees every key in the sequence.
+    const I headGroup=shortBiasedAttention?1:fullWave?std::min({heads,residentHeads,I(target.memory().hemispheres*
                                       target.throughput().mxms_per_hemisphere)}):
         !causal && kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
     for (I first=0;first<heads;first+=headGroup) {

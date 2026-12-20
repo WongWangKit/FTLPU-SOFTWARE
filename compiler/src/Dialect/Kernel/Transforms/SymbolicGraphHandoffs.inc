@@ -1333,7 +1333,8 @@ int fifoReadSide(const Tensor &value) const {
   return std::max(0,side);
 }
 std::map<I,int> savedFifoReadSides;
-llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool allowFifoIdentity=true) const {
+llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool allowFifoIdentity=true,
+                                 bool allowReductionDirect=true) const {
   if(i==0 && pairedWindows.count(n))return "read_local_score_stripes";
   if (i==0 && planner.nodes[n].gatheredFifo) {
     const auto side=fifoReadSide(planner.nodes[n].inputs[i]);
@@ -1341,7 +1342,7 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
   }
   if (packedResultSides.count(n)) return "read_local_packed_update";
   if (i==1 && allowFifoIdentity && localRowSum(n,true)) return "read_local_sum_rhs";
-  auto selected=specializedTilePort(n,i,allowProjectionDirect);
+  auto selected=specializedTilePort(n,i,allowProjectionDirect,allowReductionDirect);
   if (!selected.empty()) return selected;
   const auto &node=planner.nodes[n];
   if (!node.module || !node.function->hasAttr("ftlpu.tight_serial_schedule") || !node.in[i] ||
@@ -1422,7 +1423,8 @@ mlir::DictionaryAttr scalarTableGeometry(const Node &node,I i) const {
       b.getNamedAttr("head_stride",b.getI64IntegerAttr(v->stride)),
       b.getNamedAttr("row_repeat",b.getI64IntegerAttr(v->repeat))});
 }
-llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true) const {
+llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
+                                    bool allowReductionDirect=true) const {
   if (auto role=graphNativeReadPort(planner.nodes[n],i); !role.empty()) return role;
   if (sameStreamingFp32Source(planner.nodes[n],i)) return "gather_simultaneous_fp32_rows";
   if (stateFeedbackPort(n,i)) return "read_updated_state";
@@ -1437,7 +1439,41 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true) con
         if (!op || !op.getReduce()) return false;
         auto axis=op->template getAttrOfType<mlir::IntegerAttr>("reduction_axis");
         return axis && axis.getInt()==0;
-      })) return "gather_fp32_reduction_rows";
+      })) {
+    // A complete mirrored word matrix is already in reduction order.
+    // The consumer keeps its normal reduction seed and issue sequence.
+    const I width=s.target.memory().bytes_per_word;
+    const auto ref=v.refs.front();
+    // Enable this handoff only under the resident head policy.
+    // Other full-word reductions can have the same physical shape
+    // after padding and retain their existing assembly contract.
+    if (planner.residentHeadRotary && allowReductionDirect && i==0 &&
+        node.inputs.size()==1 && node.outputs.size()==1 &&
+        node.parallel<0 && node.projectionSolvePeer<0 && node.pointwiseGroup<0 &&
+        node.inputSlots[i].size()==2 && node.inputSlots[i][0].op==node.inputSlots[i][1].op &&
+        node.outputSlots.size()==1 && node.outputSlots[0].op==node.inputSlots[i][0].op &&
+        node.outputs.front().dtype=="f32" && node.outputs.front().shape==V{1,width} &&
+        text(node.in[i],"hemisphere")=="both" && v.shape==V{width,width} &&
+        ref.node>=0 && ref.node<n && ref.index==0 && v.refs.isWholeProducer(ref,v.size())) {
+      const Key key{ref.node,ref.output};
+      const auto &src=planner.nodes.at(ref.node);
+      auto *op=node.inputSlots[i].front().op;
+      auto kind=op->getAttrOfType<mlir::StringAttr>("reduction_kind");
+      auto seed=op->getAttrOfType<mlir::BoolAttr>("reduction_seed_first");
+      const bool ordered=kind && ((kind.getValue()=="add" && (!seed || !seed.getValue())) ||
+                                  (kind.getValue()=="max" && seed && seed.getValue()));
+      auto reduce=llvm::cast<fc::kernel::VectorAluOp>(op);
+      if (ordered && reduce.getKind()=="multiply" && reduce.getUseImmediate() &&
+          reduce.getImmediate().convertToFloat()==1.f && reduce.getLhs()==reduce.getRhs() &&
+          src.module && src.function->hasAttr("ftlpu.tight_serial_schedule") &&
+          src.parallel<0 && ref.output>=0 && ref.output<I(src.outputs.size()) &&
+          src.outputs[ref.output].shape==v.shape &&
+          src.outputs[ref.output].dtype=="f32" && fixedNativeDrain(key) &&
+          fixedDrainLayout(key)==std::make_pair(std::string("fp32_quad_planar"),std::string("both")))
+        return "read_serial_identity";
+    }
+    return "gather_fp32_reduction_rows";
+  }
   if (auto rows=packedScalarPort(node,i))
     return rows->singleTable ? "gather_shared_scalar_table" : "gather_scalar_rows";
   // A scalar VXM port needs one replicated element per MEM word. If
@@ -2609,7 +2645,8 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
           auto requested=edge.getPorts().getAs<mlir::StringAttr>("contract");
           const bool gather=requested && requested.getValue()=="gather_projection_activation_words";
           const bool staged=requested && requested.getValue()=="gather_serial_vector_operand";
-          selected->second=tilePortContract(port.first,port.second,!gather,!staged);
+          const bool reduction=requested && requested.getValue()=="gather_fp32_reduction_rows";
+          selected->second=tilePortContract(port.first,port.second,!gather,!staged,!reduction);
         }
         auto contract=sourceReadContract(selected->second,source);
         if (contract.empty()) contract=joinedWordContract(edge,planner.nodes[port.first],port.second);
