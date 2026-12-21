@@ -594,6 +594,24 @@ bool finishGraphRegion() {
     if(!page.empty() && page.fenceReason.empty() && !suffixWork) {
       const auto preparation=describePhysicalRegion(all.take_front(first-all.begin()));
       graphScheduleFloor=std::max({graphScheduleFloor,mark.originalCursor,preparation.end,page.first});
+      // A vector admission between the stop and its last weight consumer
+      // invalidates the mixed-page proof for the whole invocation. Derive
+      // the lower bound from each binding's first physical weight read.
+      if(planner.columnPipeline && mark.node+1<I(planner.nodes.size()) &&
+         planner.nodes[mark.node+1].activationWindow==mark.node &&
+         planner.nodes[mark.node+1].function &&
+         planner.nodes[mark.node+1].function->hasAttr("ftlpu.column_swiglu")) {
+        std::map<std::pair<I,I>,I> firstRead;
+        for(auto *op:native) {
+          if(!op->hasAttr("weight_page") || !op->hasAttr("address_binding") ||
+             !op->hasAttr("cycle"))continue;
+          const auto key=std::make_pair(integer(op,"address_binding"),integer(op,"weight_page"));
+          const I cycle=integer(op,"cycle");
+          auto [it,added]=firstRead.emplace(key,cycle);
+          if(!added)it->second=std::min(it->second,cycle);
+        }
+        for(auto &entry:firstRead)graphScheduleFloor=std::max(graphScheduleFloor,entry.second+1);
+      }
       fencePhysicalRegions(graphScheduleFloor);
       page.closed=true;
       resourceCalendar.commit(page,0);

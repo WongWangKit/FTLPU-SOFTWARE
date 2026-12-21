@@ -47,3 +47,18 @@ cl /std:c++20 /O2 /EHsc /MD /DNDEBUG /DFTLPU_EXPERIMENTAL_VXM_COLUMNS=1 /I"$buil
 ```
 
 最后一项在独立 MAX 整机夹具中读取实测镜像的第一条列指令，将起点设为零，以固定的测试 MEM 地址检查全部 20 个超行。验证 Gate=0xbf80、Up=0x3f87 输出 0xbe92，以及正负零。整图性能只依据原始模型包的实跑流水。旧程序用 NVX1。开启列模式的程序需要配套 CMODEL，不能用于默认硬件的成绩。
+
+## 投影流水实验
+
+在列程序测试命令上附加 `--pipeline`，对应 Kernel 的 `ftlpu.experimental_vxm_pipeline` 和 Plan 的 `ftlpu.plan.vxm_pipeline` 两个 UnitAttr。未命中的图保留原路。单独开启流水、伪造属性类型、删除保存的策略或破坏窗口锚点都应拒绝。读取已有 Plan 时验证完整 K 组、输入依赖和相邻窗口，禁止在归约中间切入。
+
+编译器按实体输入来源首次使用顺序提交 W1 的完整 ACC 链。有完整的 Down Projection 输入时，按原序优先提交就绪的 W2 链，与当前独立列程序共享窗口。物理分配优先让 W2 结果分带与列程序的两个输入分开，仍由原资源日历决定能否并行。锚点后首条列指令避开停点至本页权重就绪的闭区间。列指令按全部重复及最晚结果核对停点保护时间，两字节输入输出 SR 全程保留。旧可停顿指令仍按串行规则审核，证明失败时保留串行装载。
+
+H3 的 W1 每个原生 W8 尺度覆盖一个 320×320 块。Up 的 14,336 列占 44 个完整字及 256 列。第一个 Gate 字取跨界字的后 64 列和下一字的前 256 列。把 Gate 平移到另一半球的整字边界，会让一个物理块需要两套独立尺度。整字对侧生产仍需跨字拼接，两侧各两颗 MXM 已同时生产四个输出字。因此该实验保留原页、原尺度和真实 FIFO 对齐，按依赖交错生产。未为两侧分别复制带零掩码的 W8 块，也未修改量化。
+
+用同一配置分别运行无流水和有流水的列程序。复核完整 S320 时使用下列命令。输出包括每块 Up 和 Gate 的写入、就绪、首次读取与实际消费，及逐页停点、纯等待、链接 ICU 和实测窗口。W2 首算减 W1 末算为负时代表两个阶段交错，交错区的等待只能计一次。就绪时刻包含按硬件推导的末超行偏移。
+
+```powershell
+python -B compiler/tests/h3_vxm_column_overlap.py $serial $pipeline --require-live
+python -B compiler/tests/h3_vxm_column_evidence.py --candidate $pipeline --baseline $serial --reference $reference
+```

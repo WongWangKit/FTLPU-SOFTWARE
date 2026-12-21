@@ -23,11 +23,14 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("kernel", "target", "compiler", "out"):
         cli.add_argument("--" + name, type=Path, required=True)
+    cli.add_argument("--pipeline", action="store_true", help="Enable dependency-driven projection overlap")
     cli.add_argument("--legacy", action="store_true", help="Leave the extension disabled")
     cli.add_argument("--runner", type=Path)
     cli.add_argument("--exporter", type=Path)
     cli.add_argument("--reference", type=Path, help="Exact BF16 bytes or BF16 expanded to .f32")
     args = cli.parse_args()
+    if args.pipeline and args.legacy:
+        cli.error("--pipeline requires NVX2")
     if args.runner and not (args.exporter and args.reference):
         cli.error("Execution requires --exporter and --reference")
     out = args.out.resolve()
@@ -35,9 +38,11 @@ def main():
     target = args.target.resolve()
     kernel = args.kernel.read_text(encoding="utf-8")
     marker = "ftlpu.experimental_vxm_columns"
-    if marker in kernel or '"' in out.as_posix():
+    if marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or '"' in out.as_posix():
         raise ValueError("expected an unmarked Kernel and a plain directory name")
     prefix = "" if args.legacy else marker + ", "
+    if args.pipeline:
+        prefix = "ftlpu.experimental_vxm_pipeline, " + prefix
     kernel, changed = re.subn(r'ftlpu\.artifact_directory = "[^"]+"',
                               prefix + 'ftlpu.artifact_directory = "' + out.as_posix() + '"', kernel)
     if changed != 1:
@@ -53,13 +58,13 @@ def main():
               "--target-config", str(target), "--icu-compression", "raw-macro", "--sxm-architecture",
               "fifo", "--mxm-execution", "ws", "--require-resolved-handoffs"]
     audit = dict(commands=[], compiler=digest(args.compiler), kernel=digest(args.kernel),
-                 target=digest(target), experimental=not args.legacy, persistent_state=[],
+                 target=digest(target), experimental=not args.legacy, pipeline=args.pipeline, persistent_state=[],
                  logical_macs_by_op={"ffn.w1": m*k*width, "ffn.w2": m*hidden*k})
 
     def save():
         (out / "device-audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
 
-    def run(cmd, label, reject=False):
+    def run(cmd, label, reject=None):
         audit["commands"].append(cmd)
         audit["status"] = label
         save()
@@ -67,7 +72,7 @@ def main():
         with log.open("wb") as f:
             result = subprocess.run(cmd, cwd=out, env=env, stdout=f, stderr=subprocess.STDOUT)
         if reject:
-            if result.returncode != 1 or b"incompatible saved VXM column target" not in log.read_bytes():
+            if result.returncode != 1 or reject not in log.read_bytes():
                 raise AssertionError(f"expected explicit extension mismatch in {log}")
         else:
             result.check_returncode()
@@ -82,9 +87,27 @@ def main():
             raise ValueError("missing target contract in Plan")
         bad = out / "unmarked.mlir"
         bad.write_text(plan.replace(flag, "ftlpu.removed_contract"), encoding="utf-8")
-        run(common + ["--input-plan", bad.name] + replay, "reject", True)
+        run(common + ["--input-plan", bad.name] + replay, "reject", b"incompatible saved VXM column target")
         if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
             raise AssertionError("target mismatch produced an executable")
+    policy = "ftlpu.plan.vxm_pipeline"
+    if args.pipeline != (policy in plan):
+        raise ValueError("pipeline policy mismatch in Plan")
+    if args.pipeline:
+        altered = out / "altered-policy.mlir"
+        altered.write_text(plan.replace(policy, "ftlpu.removed_policy"), encoding="utf-8")
+        run(common + ["--input-plan", altered.name] + replay, "reject-policy",
+            b"incompatible saved VXM pipeline policy")
+        if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+            raise AssertionError("policy mismatch produced an executable")
+        if "opens_window = true" in plan:
+            orphan = out / "orphan-window.mlir"
+            orphan.write_text(plan.replace("opens_window = true", "opens_window = false", 1),
+                              encoding="utf-8")
+            run(common + ["--input-plan", orphan.name] + replay, "reject-window",
+                b"invalid VXM column projection window")
+            if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+                raise AssertionError("invalid window produced an executable")
     run(common + ["--input-plan", "plan.mlir"] + replay, "replay")
     tasks = json.loads((out / "tasks.json").read_bytes())
     image = out / "task0.ftlpu"

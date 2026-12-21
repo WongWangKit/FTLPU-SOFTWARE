@@ -65,10 +65,28 @@ public:
                         throw std::invalid_argument("invalid native MXM stream range");
                     for (std::size_t i = 0; i < width; ++i) {
                         if (mixed_floors_.empty()) stream_issues_[base+i].add(native_begin_, last);
-                        else mixed_mxm_streams_.insert(base+i);
+                        else mixed_native_streams_.insert(base+i);
                     }
                 };
                 for (const auto& image : program.native_compute_images) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                    // Keep both bytes of every column stream unavailable
+                    // for asynchronous weight traffic. This is in addition
+                    // to the actual MEM/SXM issues and the MXM reservations.
+                    if (image.kind == NativeComputeImage::Kind::Vxm && !mixed_floors_.empty()) {
+                        const auto decoded = decode_vxm_program_image(image.words);
+                        for (const auto& run : decoded.first.runs) {
+                            if (!run.command.columns) continue;
+                            for (const auto& c : run.command.columns->columns) {
+                                if (!c.active) continue;
+                                for (const auto* arg : {&c.lhs, &c.rhs})
+                                    if (arg->source == VxmColumnSource::Stream)
+                                        reserve(2 * arg->index, 2);
+                                if (c.emit) reserve(2 * c.output_pair, 2);
+                            }
+                        }
+                    }
+#endif
                     if (image.kind != NativeComputeImage::Kind::Mxm) continue;
                     const auto mxm = decode_mxm_program_image(image.words);
                     const auto& p = mxm.program;
@@ -211,9 +229,9 @@ public:
         for (std::size_t s=0;s<streams_;++s)
             available[s]=std::max({earliest,release(stream_issues_[s],stop,guard_),
                 crossing_release(stream_spans_[s],stop,guard_)});
-        // All decoded MXM ports stay reserved up to the checked stop.
+        // All decoded native ports stay reserved up to the checked stop.
         // Never erase real stream or MEM reservations for a serial lease.
-        for (const auto s : mixed_mxm_streams_)
+        for (const auto s : mixed_native_streams_)
             available[s] = std::max<std::uint64_t>(available[s], stop);
         const auto e=*std::min_element(available.begin(),available.end());
         if (e>stop) throw std::invalid_argument("no proved MEM/SR overlap lease before safe stop");
@@ -238,14 +256,14 @@ public:
             if (release(it->second,stop,tile_rows_)>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation MEM port");
         for (const auto s:streams)
-            if (s>=streams_ || (launch < stop && mixed_mxm_streams_.contains(s)) ||
+            if (s>=streams_ || (launch < stop && mixed_native_streams_.contains(s)) ||
                     std::max(release(stream_issues_[s],stop,guard_),
                     crossing_release(stream_spans_[s],stop,guard_))>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
     }
 private:
     MixedPageFloors mixed_floors_;
-    std::set<std::size_t> mixed_mxm_streams_;
+    std::set<std::size_t> mixed_native_streams_;
     std::set<std::uint64_t> mxm_stops_;
     std::uint64_t native_begin_{}, terminal_stop_{};
     void check_native_stop(std::uint32_t stop) const {

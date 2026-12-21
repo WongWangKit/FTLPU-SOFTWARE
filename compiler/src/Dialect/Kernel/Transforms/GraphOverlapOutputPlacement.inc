@@ -161,6 +161,23 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       }
     }
   }
+  // Auxiliary projection drains use independent queues. Prefer keeping
+  // them off the two already bound input routes of the concurrent frame.
+  // This is advisory only. Allocation and replay check full lifetimes.
+  if(planner.columnPipeline && output<=-760 && output>=-762 &&
+     index>=0 && index+1<I(planner.nodes.size()) &&
+     planner.nodes[index].opensActivationWindow) {
+    const auto &consumer=planner.nodes[index+1];
+    if(consumer.activationWindow==index && consumer.function &&
+       consumer.function->hasAttr("ftlpu.column_swiglu")) {
+      std::set<I> busy;
+      for(const auto &input:consumer.inputs)
+        for(auto source:input.refs.producers())
+          if(auto h=cache.find(source);h!=cache.end())
+            for(auto slice:slices(h->second))busy.insert(slice);
+      if(auto home=tryRoutes(busy,{},true))return home;
+    }
+  }
   if(index>=0 && index<I(planner.nodes.size()) &&
      (output>=0 || (output<=-100 && output>=-103 &&
                     planner.nodes[index].activationWindow>=0))) {
@@ -188,7 +205,12 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
           }
         } else reserve(p);
       }
-      for(auto p:page.out)reserve(p);
+      for(auto p:page.out) {
+        reserve(p);
+        if(planner.columnPipeline)
+          if(auto bands=p.getAs<mlir::ArrayAttr>("projection_row_bands"))
+            for(auto band:bands)reserve(llvm::cast<mlir::DictionaryAttr>(band));
+      }
       occupied.insert(weightSlotSlices.begin(),weightSlotSlices.end());
       // A FIFO gather or mirror can overlap its sibling activation only
       // if the earlier result is not sitting on the gather's read port.

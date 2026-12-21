@@ -169,11 +169,20 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
     }
     if (floors.size() < 2) return {};
     bool valid = true, mxm = false;
-    std::set<std::uint64_t> vectors;
+    // NVX2 validates all columns and fixed issue times, including the
+    // last result. It neither waits for data nor retries a failed read.
+    // NVX1 can stall, so its presence still serializes the entire epoch.
+    // Both kinds must respect the guard and stop-to-ready exclusion.
+    std::set<std::uint64_t> vectors, untimed;
+    bool timedColumns=false;
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX2")
+        if (std::string_view(kind) == "NVX1") {
             vectors.insert(begin);
-        else mxm = true;
+            untimed.insert(begin);
+        } else if (std::string_view(kind) == "NVX2") {
+            vectors.insert(begin);
+            timedColumns=true;
+        } else mxm = true;
         // Includes all repeats, even an apparently idle gap inside a run.
         const auto next = floors.upper_bound(begin);
         if (next != floors.end() && last >= next->first - guard) valid = false;
@@ -186,8 +195,8 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         // same-C consumer, is not the legacy prefix equality case.
         const auto next = vectors.lower_bound(stop);
         if (next != vectors.end() && *next <= ready) return {};
-        const auto first = vectors.lower_bound(previous);
-        if (first != vectors.end() && *first < stop) {
+        const auto first = untimed.lower_bound(previous);
+        if (first != untimed.end() && *first < stop) {
             ready = stop;
             serial = true;
         } else {
@@ -196,7 +205,7 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         }
         previous = stop;
     }
-    return serial && early ? floors : MixedPageFloors{};
+    return early && (serial || timedColumns) ? floors : MixedPageFloors{};
 }
 
 inline bool native_page_overlap_supported(const BinaryProgram& program)
