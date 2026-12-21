@@ -18,6 +18,7 @@
 #if FTLPU_HAS_NMX2_PROJECTION
 #include "ftlpu/compiler/Target/native_projection.hpp"
 #endif
+#include "ftlpu/compiler/Transforms/connected_pipeline.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
@@ -891,8 +892,9 @@ try {
                 ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         if (args.input_plan.empty())
             passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,planningOptions));
+        auto stages=ftlpu::compiler::create_connected_tensor_passes(
+            args.input_plan.string(),args.weight_bank,planningOptions);
+        passes.addNestedPass<mlir::func::FuncOp>(std::move(stages.allocate));
         if (mlir::failed(passes.run(loweringModule)))
             throw std::runtime_error("Kernel planning or Tensor allocation failed");
         passes.clear();
@@ -912,7 +914,7 @@ try {
                 throw std::invalid_argument(
                     "NMX2 does not support INT8 activations with INT32 accumulation");
         });
-        passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
+        passes.addNestedPass<mlir::func::FuncOp>(std::move(stages.schedule));
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
     }

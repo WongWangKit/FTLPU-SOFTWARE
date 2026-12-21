@@ -76,6 +76,18 @@ file(GLOB FTLPU_NATIVE_HEADERS CONFIGURE_DEPENDS
 # A selector-only change must not recompile the graph scheduler and
 # MatMul planner. Only the CLI consumes the CSA2 program interface here.
 list(FILTER FTLPU_NATIVE_HEADERS EXCLUDE REGEX "/(csa2_program|radix_select_program|resident_vector_program|moe_tile_program)[.]hpp$")
+# Every connected graph translation unit shares the internal Node and
+# Planner layouts. Track included implementations even with localized MSVC.
+file(GLOB FTLPU_CONNECTED_GRAPH_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/*.inc")
+set(FTLPU_CONNECTED_GRAPH_SOURCES
+    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Kernel/Transforms/ConnectedGraphPlanning.cpp
+    src/Dialect/Kernel/Transforms/ConnectedGraphPolicy.cpp
+    src/Dialect/Kernel/Transforms/ConnectedGraphLink.cpp
+)
+
 add_library(ftlpu_compiler
     src/Analysis/MemoryResourcePlanner.cpp
     src/Dialect/Kernel/IR/KernelDialect.cpp
@@ -83,7 +95,7 @@ add_library(ftlpu_compiler
     src/Dialect/Kernel/Analysis/FfnGraph.cpp
     src/Dialect/Kernel/Analysis/DecoderGraph.cpp
     src/Dialect/Kernel/Transforms/ConnectedKernelGraphToSchedule.cpp
-    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    ${FTLPU_CONNECTED_GRAPH_SOURCES}
     src/Dialect/Plan/IR/PlanDialect.cpp
     src/Dialect/Plan/Analysis/KernelRegions.cpp
     src/Dialect/Plan/Analysis/NormalizationHandoff.cpp
@@ -219,13 +231,19 @@ set_source_files_properties(${FTLPU_TARGET_MODEL_CONSUMER_SOURCES}
 # Append after setting OBJECT_DEPENDS for the full library. Reversing
 # this order silently drops the native codegen edges with localized MSVC.
 set_property(SOURCE
+    ${FTLPU_CONNECTED_GRAPH_SOURCES}
+    src/Dialect/Plan/Transforms/PlanPasses.cpp
+    tools/ftlpu_compile.cpp tools/ftlpu_opt.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Transforms/connected_pipeline.hpp")
+set_property(SOURCE
     src/Dialect/Plan/Analysis/KernelRegions.cpp
     src/Dialect/Plan/Analysis/ResidentMatmulPlan.cpp
     src/Dialect/Plan/Analysis/MoeMatmulPlan.cpp
     src/Dialect/Plan/IR/PlanDialect.cpp
     src/Dialect/Plan/Transforms/PlanPasses.cpp
     src/Dialect/Tensor/Transforms/BindResidentMatmuls.cpp
-    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    ${FTLPU_CONNECTED_GRAPH_SOURCES}
     src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
     src/Dialect/Command/Transforms/ScheduleToCommand.cpp
     src/Target/NativeProjection.cpp tools/ftlpu_compile.cpp
@@ -261,7 +279,7 @@ set_property(SOURCE src/Dialect/Kernel/IR/KernelDialect.cpp
 # NativeBinding is returned by value across Plan and Tensor translation units.
 # All consumers must use the same layout, including the embedded DecoderGraph.
 set_property(SOURCE
-    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    ${FTLPU_CONNECTED_GRAPH_SOURCES}
     src/Dialect/Plan/Analysis/KernelRegions.cpp
     src/Dialect/Plan/Transforms/PlanPasses.cpp
     src/Dialect/Tensor/Transforms/KernelToTensor.cpp
@@ -269,42 +287,13 @@ set_property(SOURCE
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/BlockFp8ActivationLowering.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/MhcGraphLowering.inc")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/CsaCompressorGraphLowering.inc")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/LayerNormGraphLowering.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/VideoBoundaryLowering.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarFifoTranspose.inc")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/IndexerGraphLowering.inc")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashTileLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryPlanarSchedule.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryTilePipeline.inc")
 set_property(SOURCE src/Dialect/Tensor/Transforms/KernelToTensor.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Tensor/Transforms/AttentionCoreBinding.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/AttentionScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/FlashTileScheduleEmitter.hpp")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionSolveOverlap.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionTransport.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SiluMultiplyEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScaledMatvecEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerSolveEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerMxmEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/WeightedGramEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/HeadWeightedProductEmitter.hpp")
-set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
-    APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarAccessPlanning.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarFeatureRows.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarHandoffs.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/NormalizationTilePlan.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarRmsNormLowering.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarRmsNormSchedule.inc"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/SymbolicGraphHandoffs.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarAccessEmitter.hpp")
 file(GLOB_RECURSE FTLPU_CMODEL_COMPILER_HEADERS CONFIGURE_DEPENDS
@@ -346,6 +335,8 @@ target_link_libraries(ftlpu_opt PRIVATE ftlpu_compiler)
 add_executable(ftlpu_translate tools/ftlpu_translate.cpp)
 set_target_properties(ftlpu_translate PROPERTIES OUTPUT_NAME "ftlpu-translate")
 target_link_libraries(ftlpu_translate PRIVATE ftlpu_compiler)
+# Append after the library-wide OBJECT_DEPENDS assignment.
+set_property(SOURCE ${FTLPU_CONNECTED_GRAPH_SOURCES} APPEND PROPERTY OBJECT_DEPENDS "${FTLPU_CONNECTED_GRAPH_HEADERS}")
 set_property(SOURCE tools/ftlpu_compile.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Native/csa2_program.hpp")
 add_executable(ftlpu_compile tools/ftlpu_compile.cpp)
@@ -361,6 +352,13 @@ add_executable(ftlpu_link_attention_ingress tools/ftlpu_link_attention_ingress.c
 target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
+add_executable(ftlpu_physical_resource_calendar_test tests/physical_resource_calendar_test.cpp)
+target_compile_features(ftlpu_physical_resource_calendar_test PRIVATE cxx_std_20)
+add_test(NAME ftlpu_physical_resource_calendar_test COMMAND ftlpu_physical_resource_calendar_test)
+add_executable(ftlpu_bound_memory_plan_test tests/bound_memory_plan_test.cpp)
+target_link_libraries(ftlpu_bound_memory_plan_test PRIVATE ftlpu_compiler)
+add_test(NAME ftlpu_bound_memory_plan_test COMMAND ftlpu_bound_memory_plan_test)
+
 if(Python3_Interpreter_FOUND)
     add_test(NAME kernel_frontend_test
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_frontend_test.py

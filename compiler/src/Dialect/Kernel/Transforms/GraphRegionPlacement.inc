@@ -80,9 +80,8 @@ bool tapRowQuarters(I ni,I origin,I launch,std::set<mlir::Operation *> &omit) {
      s.pendingTransportDrain || s.deferTransportDrains ||
      !s.concurrentTransportStreams.empty() || producerReady.at(ni)>s.cursor)return false;
   const I rows=word/2, chunk=rows/4;
-  const I flight=2*top.system_register_columns+top.mem_boundary_register_columns;
   const I sl=s.target.throughput().tile_rows;
-  if(s.cursor-mark.tapEnd<std::max<I>(physicalIcuRefill(),flight-(sl-1)))return false;
+  if(s.cursor-mark.tapEnd<physicalTapWait())return false;
   const auto &transfer=s.transferRegions.back();
   for(auto *op=transfer.last->getNextNode();op;op=op->getNextNode())
     if(op->hasAttr("cycle") || (op->hasAttr("start") &&
@@ -208,10 +207,10 @@ I stageAfterTap(I node,I origin,I launch,std::set<mlir::Operation *> &local) {
      width%8 || width<8 || rows<1 || ports.system_register_columns<=0 || s.pendingTransportDrain || s.deferTransportDrains ||
      !s.concurrentTransportStreams.empty())return 0;
   const I count=width/8;
-  const I flight=2*ports.system_register_columns+ports.mem_boundary_register_columns;
+  const I flight=physicalStreamFlight();
   // Transport end already includes the final superlane skew. Account for
   // the remainder of the flight and the entire refill after that skew.
-  const I wait=std::max<I>(physicalIcuRefill(),flight-(rows-1));
+  const I wait=physicalTapWait();
   I lead=std::min<I>(s.cursor-mark.tapEnd-wait,count-wait);
   if(lead<=0 || launch-origin<count+flight || producerReady[node]>s.cursor-lead)return 0;
   for(auto *op=s.transferRegions.back().last->getNextNode();op;op=op->getNextNode())
@@ -263,7 +262,7 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
   const auto &previous=planner.nodes[ni-(opening?4:3)];
   const auto &ports=s.target.streams();
   const I streams=ports.streams_per_direction;
-  const I flight=2*ports.system_register_columns+ports.mem_boundary_register_columns;
+  const I flight=physicalStreamFlight();
   const I sl=s.target.throughput().tile_rows;
   const I guard=std::max<I>(flight,sl+physicalIcuRefill());
   if(streams!=32 || ports.c2c_streams_per_direction>16 ||
@@ -468,7 +467,7 @@ std::map<I,GraphRegionMark> closedVectorFrames;
 std::optional<I> captureInFrame(I ni,I lead,I sourceSide,mlir::DictionaryAttr source) {
   const I first=captureBirth.at(ni);
   const auto &top=s.target.streams();
-  const I flight=2*top.system_register_columns+top.mem_boundary_register_columns;
+  const I flight=physicalStreamFlight();
   const I sl=s.target.throughput().tile_rows, width=s.target.memory().bytes_per_word;
   const I latency=ftlpu::sxm_fifo::first_output_cycle(width,sl);
   auto src=slices(source), dst=slices(cache.at({ni,-630}));
@@ -487,16 +486,11 @@ std::optional<I> captureInFrame(I ni,I lead,I sourceSide,mlir::DictionaryAttr so
     I frames=0;
     bool reached=false;
     for(auto *op=mark.before->getNextNode();op;op=op->getNextNode()) {
-      if(op->hasAttr("weight_page") || op->hasAttr("runtime_prefetch") ||
-         op->hasAttr("weight_ready_cycle"))return {};
+      if(physicalPageFence(op))return {};
       if(auto timeline=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
-        auto name=timeline.getName();
-        if(name.starts_with("imem.drain.") || name.contains(".imem.drain.") ||
-           name.starts_with("c2c.window.binding:") || name=="common_barrier.drain_cost" ||
-           op->hasAttr("cycle"))return {};
+        if(physicalTimelineFence(timeline.getName()) || op->hasAttr("cycle"))return {};
       } else if(auto bind=llvm::dyn_cast<fc::schedule::BindingOp>(op)) {
-        if(integer(op,"ready_cycle") || field(bind.getPlacement(),"page_rows") ||
-           op->hasAttr("cycle") || op->hasAttr("start"))return {};
+        if(physicalBindingFence(bind) || op->hasAttr("cycle") || op->hasAttr("start"))return {};
       } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
         if(++frames>1 || integer(op,"frames")!=1 || !op->hasAttr("output_each"))return {};
       } else if(!llvm::isa<fc::schedule::MemTransferOp>(op))return {};
@@ -572,7 +566,7 @@ bool finishGraphRegion() {
       graphScheduleFloor=std::max(graphScheduleFloor,wave.first);
       fencePhysicalRegions(graphScheduleFloor);
       wave.closed=true;
-      commitPhysicalRegion(wave,0);
+      resourceCalendar.commit(wave,0);
       latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,wave.end);
       publishGraphReady(mark.node,s.cursor);
       activeActivationPage=mark.node;
@@ -602,7 +596,7 @@ bool finishGraphRegion() {
       graphScheduleFloor=std::max({graphScheduleFloor,mark.originalCursor,preparation.end,page.first});
       fencePhysicalRegions(graphScheduleFloor);
       page.closed=true;
-      commitPhysicalRegion(page,0);
+      resourceCalendar.commit(page,0);
       latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,page.end);
       publishGraphReady(mark.node,s.cursor);
       activeActivationPage=mark.node;
@@ -613,10 +607,8 @@ bool finishGraphRegion() {
   }
   if(activeActivationPage>=0 || (mark.node<=lastPrefetchConsumer && planner.nodes[mark.node].residentComputeRegion)) {
     // C2C may fill either weight bank asynchronously during this epoch.
-    for(const auto &[key,touch]:whole.rows)
-      for(I slice:dynamicPageSlices)for(I side=0;side<2;++side)
-        if(key.first.starts_with("mem."+std::to_string(side)+"."+std::to_string(slice)+".bank"))
-          mark.barrier="dynamic_weight_queue";
+    if(llvm::any_of(dynamicPageSlices,[&](I slice){return whole.usesSlice(slice);}))
+      mark.barrier="dynamic_weight_queue";
     const I streams=s.target.streams().streams_per_direction;
     const I lanes=s.target.streams().c2c_streams_per_direction;
     if (activeActivationPage>=0 && residentPageRoute(planner.nodes[activeActivationPage])
@@ -626,17 +618,17 @@ bool finishGraphRegion() {
       V earlier,member;
       I free=0;
       for(I id=streams;id<2*streams;++id) {
-        const auto key="sr."+std::to_string(id);
-        if(physicalCalendar.count(key))earlier.push_back(id);
-        if(whole.windows.count(key))member.push_back(id);
-        if(!physicalCalendar.count(key) && !whole.windows.count(key))++free;
+        const bool previous=resourceCalendar.usesStream(id),current=whole.usesStream(id);
+        if(previous)earlier.push_back(id);
+        if(current)member.push_back(id);
+        if(!previous && !current)++free;
       }
       physicalPlacements.push_back(J{{"node",mark.node},{"role","reverse_sr_budget"},
           {"earlier",s.array(earlier)},{"member",s.array(member)},{"free",free},{"required",lanes}});
       if(free<lanes)mark.barrier="dynamic_weight_stream";
     } else {
       for(I id=streams-lanes;id<streams;++id)
-        if(whole.windows.count("sr."+std::to_string(id)) || whole.windows.count("sr."+std::to_string(id+streams)))
+        if(whole.usesStream(id) || whole.usesStream(id+streams))
           mark.barrier="dynamic_weight_stream";
     }
   }
@@ -754,7 +746,7 @@ bool finishGraphRegion() {
     }
     for(auto *op:group)if(op->hasAttr("ready_cycle"))
       floor=std::max(floor,region.first-integer(op,"ready_cycle"));
-    const I delta=part.delta=placePhysicalRegion(region,floor,limiter);
+    const I delta=part.delta=resourceCalendar.place(region,floor,limiter);
     if(limiter=="region_floor" && floor>graphScheduleFloor && floor==producerReady[mark.node])
       limiter="producer_ready";
     if(delta) {
@@ -768,7 +760,7 @@ bool finishGraphRegion() {
     overlappingRegionCount+=delta<0 && start<latestPhysicalIssueEnd;
     latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,end);
     latest=std::max(latest,end);
-    commitPhysicalRegion(region,delta);
+    resourceCalendar.commit(region,delta);
     if(mark.fifoColumns.size()>1) {
       for(const auto &column:mark.fifoColumns) {
         publishGraphReady(column.node,end);

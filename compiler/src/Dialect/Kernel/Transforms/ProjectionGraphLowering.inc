@@ -644,6 +644,23 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I col=paired;col<width;) {
           const bool two=nativePair && width-col>=pair;
           const I live=two ? pair:std::min(tile,width-col);
+          // Preserve the K-page order for every token. Match the stripes
+          // used by the bias and residual readers without padding the tail.
+          if(stripedBiasedAttention && !two && m>tile) {
+            std::vector<Tensor> rows;
+            for(I first=0;first<m;first+=tile) {
+              const I count=std::min(tile,m-first);
+              auto lhs=sliceColumns(sliceRows(sum,first,count),col,live);
+              auto rhs=sliceColumns(sliceRows(partial,first,count),col,live);
+              const auto tag=label+".sum"+std::to_string(col)+".t"+std::to_string(first);
+              const I addIndex=nodes.size();
+              rows.push_back(planarBinaryResult(tag,lhs,rhs,"add",sumDtype));
+              nodes.at(addIndex).projectionPageSum=true;
+            }
+            cols.push_back(concat(rows,0));
+            col+=live;
+            continue;
+          }
           auto left=sliceColumns(sum,col,live),right=sliceColumns(partial,col,live);
           bool halfRows=false;
           if(pairRemainderRows && next && nativePair && !two && live>0 && live<tile &&

@@ -226,10 +226,11 @@ std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocate(
     return finish();
 }
 
-std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocateSlicePairs(
-    const MemoryResourceRequest& request, int64_t pairs)
+namespace {
+// The exact same bank, side, alignment and row restrictions govern both
+// fresh placement and serialized Tensor replay.
+auto pairRoutes(const MemoryResourceRequest& request, int64_t pairs)
 {
-    if (pairs<=0 || pairs>limits_.slices/2 || request.rows<=0 || request.rows>limits_.rows) return std::nullopt;
     using Route=std::pair<std::vector<int64_t>,unsigned>;
     std::map<Route,std::map<int64_t,int64_t>> groupStarts;
     for (const auto &candidate:request.candidates) {
@@ -242,6 +243,50 @@ std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocateSlicePairs(
             if (!inserted) entry->second=std::min(entry->second,candidate.min_row);
         }
     }
+    return groupStarts;
+}
+} // namespace
+
+bool MemoryResourcePlanner::reserveBinding(const MemoryResourceRequest& request,
+                                            const MemoryResourceRegion& binding, int64_t pairs)
+{
+    if (binding.name != request.name || !binding.storage ||
+        binding.rows != request.rows || binding.live_start != request.live_start ||
+        binding.live_end != request.live_end || binding.reserve_queue != request.reserve_queue ||
+        binding.queue_accesses.size() != request.queue_accesses.size() || !valid(binding))
+        return false;
+    for (size_t i = 0; i < request.queue_accesses.size(); ++i) {
+        const auto expected = request.queue_accesses[i];
+        const auto actual = binding.queue_accesses[i];
+        if (expected.begin != actual.begin || expected.end != actual.end) return false;
+    }
+    if (!pairs) {
+        for (const auto &c : request.candidates)
+            if (c.slices == binding.slices && c.banks == binding.banks &&
+                c.hemispheres == binding.hemispheres && binding.base_row >= c.min_row)
+                return reserve(binding);
+        return false;
+    }
+    if (pairs < 0 || pairs > limits_.slices / 2 ||
+        binding.slices.size() != static_cast<size_t>(2 * pairs)) return false;
+    const auto routes = pairRoutes(request, pairs);
+    const auto route = routes.find({binding.banks, binding.hemispheres});
+    if (route == routes.end()) return false;
+    for (size_t i = 0; i < binding.slices.size(); i += 2) {
+        const auto low = binding.slices[i];
+        const auto allowed = route->second.find(low);
+        if (allowed == route->second.end() || binding.base_row < allowed->second ||
+            binding.slices[i+1] != low+1 || (i && binding.slices[i-2] >= low))
+            return false;
+    }
+    return reserve(binding);
+}
+
+std::optional<MemoryResourceRegion> MemoryResourcePlanner::allocateSlicePairs(
+    const MemoryResourceRequest& request, int64_t pairs)
+{
+    if (pairs<=0 || pairs>limits_.slices/2 || request.rows<=0 || request.rows>limits_.rows) return std::nullopt;
+    const auto groupStarts = pairRoutes(request, pairs);
     // Free pairs change only at a candidate's first legal row or at the end
     // of a live storage interval. All selected pairs have identical lifetimes.
     for (const auto &[route,starts]:groupStarts) {

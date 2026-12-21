@@ -87,6 +87,10 @@ public:
     // Restrict each pair to the routes already supplied by the caller.
     std::optional<MemoryResourceRegion> allocateSlicePairs(const MemoryResourceRequest& request,
                                                          int64_t pairs);
+    // Revalidate one fixed physical route without searching for rows. Nonzero
+    // pairs is legal only for an independently routed BF16 value operand.
+    bool reserveBinding(const MemoryResourceRequest& request,
+                        const MemoryResourceRegion& binding, int64_t pairs = 0);
     // For a reusable scratch port, bind the first legal low-row route for
     // every transfer length up to max_rows. Each entry extends the previous
     // length range. Only one drained transfer owns the port at a time.

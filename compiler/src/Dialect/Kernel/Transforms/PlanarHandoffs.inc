@@ -59,6 +59,15 @@ bool separatePlanarPorts(const Node &n,I i,I j) const {
   return fc::plan::readsConcurrently(captured,i,j);
 }
 
+// Include external arguments, but not inputs already captured by the reader.
+// The same peers constrain affine, contiguous and serial word transfers.
+V concurrentReadPorts(const Node &node,I input) const {
+  V peers;
+  for (I j=0;j<I(node.inputs.size());++j)
+    if (separatePlanarPorts(node,input,j)) peers.push_back(j);
+  return peers;
+}
+
 bool sameStreamingFp32Source(const Node &node,I i) const {
   // A one-row view still occupies its producer's MEM port when it is
   // streamed concurrently. Captured operands are excluded by the port test.
@@ -104,9 +113,8 @@ void bindSymbolicWordRead(fc::plan::PlanHandoffOp edge,Key source,Key port,ReadP
     throw std::runtime_error("duplicate Plan word read at "+node.name);
   const auto independent=edge.getPorts().getAs<mlir::ArrayAttr>("distinct_from_inputs");
   if (!independent) throw std::runtime_error("Plan word read is missing its independent port contract");
-  std::set<I> actual,required;
-  for (I other=0;other<I(node.inputs.size());++other)
-    if (separatePlanarPorts(node,i,other)) required.insert(other);
+  const auto peers=concurrentReadPorts(node,i);
+  std::set<I> actual,required(peers.begin(),peers.end());
   for (auto item:independent) {
     auto index=llvm::dyn_cast<mlir::IntegerAttr>(item);
     if (!index || !required.count(index.getInt()) || !actual.insert(index.getInt()).second)

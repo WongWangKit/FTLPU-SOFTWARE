@@ -11,63 +11,6 @@ Tensor transposeRectangle(const std::string &name, const Tensor &x,
 // Select the native vector policy only for a closed, single-use video
 // egress. An arbitrary LayerNorm or a shared hidden input is insufficient.
 bool videoEgress=false;
-bool canUnpackNormalizedVideo(mlir::func::FuncOp fn) const {
-  const I word=target.memory().bytes_per_word;
-  if (word<=32 || word%64 || word!=target.throughput().mxm_rows ||
-      word>target.memory().words_per_bank || target.memory().hemispheres!=2 ||
-      target.streams().streams_per_direction<18 || fn.getNumArguments()!=5 ||
-      !llvm::hasSingleElement(fn.getBody()) || fn.front().getOperations().size()!=6) return false;
-  auto it=fn.front().begin();
-  auto rows=llvm::dyn_cast<fc::kernel::SliceRowsOp>(*it++);
-  auto norm=llvm::dyn_cast<fc::kernel::LayerNormOp>(*it++);
-  auto mm=llvm::dyn_cast<fc::kernel::MatmulOp>(*it++);
-  auto bias=llvm::dyn_cast<fc::kernel::BiasAddOp>(*it++);
-  auto unpack=llvm::dyn_cast<fc::kernel::VideoPatchesOp>(*it++);
-  auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(*it);
-  if (!rows || !norm || !mm || !bias || !unpack || !ret || ret->getNumOperands()!=1 ||
-      norm.getInput()!=rows->getResult(0) || mm.getLhs()!=norm->getResult(0) ||
-      bias.getInput()!=mm.getResult() || unpack.getInput()!=bias.getResult() ||
-      ret->getOperand(0)!=unpack.getResult() || !unpack.getUnpack() ||
-      !unpack->hasAttr("ftlpu.channel_first_patch")) return false;
-  for (auto arg:fn.getArguments()) if (!arg.hasOneUse()) return false;
-  for (auto &op:fn.front())
-    for (auto result:op.getResults()) if (!result.hasOneUse()) return false;
-  const auto input=rows.getInput().getType();
-  const auto x=norm.getInput().getType(), w=mm.getRhs().getType();
-  const auto acc=mm.getResult().getType(), y=bias.getResult().getType();
-  const auto video=unpack.getResult().getType();
-  const auto eps=norm.getEpsilon().convertToFloat();
-  const I m=mm.getM(),k=mm.getK(),n=mm.getN(),offset=rows.getOffset();
-  if (m<=1 || m>target.memory().words_per_bank || m%word==1 || k<=word || n<=word ||
-      !std::isfinite(eps) || eps<=0 || !input.hasStaticShape() || input.getRank()!=2 ||
-      !input.getElementType().isBF16() || input.getDimSize(1)!=k ||
-      offset<0 || offset>input.getDimSize(0)-m ||
-      x.getShape()!=llvm::ArrayRef<I>({m,k}) || !x.getElementType().isBF16() ||
-      mm.getLhs().getType()!=x || norm.getGain().getType().getShape()!=llvm::ArrayRef<I>({k}) ||
-      !norm.getGain().getType().getElementType().isF32() ||
-      norm.getShift().getType()!=norm.getGain().getType()) return false;
-  const auto scales=mm->getAttrOfType<mlir::DenseF32ArrayAttr>("rhs_block_scales");
-  if (mm.getUnit()!="MXM" || mm.getRhsScale().convertToDouble()!=1.0 ||
-      mm->hasAttr("linear_tiling") || mm->hasAttr("mxm_precision") || !scales ||
-      I(scales.size())!=(1+(k-1)/word)*(1+(n-1)/word) ||
-      llvm::any_of(scales.asArrayRef(),[](float v){return !std::isfinite(v) || v<=0;}) ||
-      w.getShape()!=llvm::ArrayRef<I>({k,n}) || !w.getElementType().isInteger(8) ||
-      acc.getShape()!=llvm::ArrayRef<I>({m,n}) || !acc.getElementType().isF32() ||
-      bias.getBias().getType().getShape()!=llvm::ArrayRef<I>({n}) ||
-      !bias.getBias().getType().getElementType().isBF16() ||
-      y.getShape()!=acc.getShape() || !y.getElementType().isBF16()) return false;
-  const auto grid=unpack.getGrid(),patch=unpack.getPatch();
-  if (grid.size()!=3 || patch.size()!=3 || !video.getElementType().isBF16() ||
-      video.getRank()!=4 || video.getDimSize(0)<=0) return false;
-  I tokens=m,features=n;
-  for (I axis=0;axis<3;++axis) {
-    const I g=grid[axis],p=patch[axis],size=video.getDimSize(axis+1);
-    if (g<=0 || p<=0 || size<=0 || tokens%g || features%p || size%p || size/p!=g) return false;
-    tokens/=g;
-    features/=p;
-  }
-  return tokens==1 && features==video.getDimSize(0) && word%patch[2]==0;
-}
 
 // One token per VXM lane. Reduce contiguous channel runs, then combine the
 // partial sums across the full normalized axis. Center before squaring so

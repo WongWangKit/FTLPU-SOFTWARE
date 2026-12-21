@@ -1,61 +1,39 @@
-// A region is translated rigidly. Its instructions keep their relative
-// issue times, data paths and local loop domains. Only the boundary moves.
-struct PhysicalRegion {
-  using Window = std::pair<I,I>;
-  using Intervals=std::map<I,I>;
-  std::map<std::string,Window> windows;
-  std::map<std::string,Intervals> streamIntervals;
-  static void insertInterval(Intervals &intervals,I begin,I end) {
-    auto it=intervals.lower_bound(begin);
-    if(it!=intervals.begin() && std::prev(it)->second>=begin)it=std::prev(it);
-    while(it!=intervals.end() && it->first<=end) {
-      begin=std::min(begin,it->first);
-      end=std::max(end,it->second);
-      it=intervals.erase(it);
-    }
-    intervals.emplace_hint(it,begin,end);
-  }
-  template<class F> void visitReservations(const std::string &key,Window envelope,F visit) const {
-    // An open boundary may retain a live token through an apparent gap.
-    // Closed kernels own their routes end to end. Every forward event (and
-    // each tap/consumer) already reserves the full fabric flight time.
-    if(closed) {
-      auto streams=streamIntervals.find(key);
-      if(streams!=streamIntervals.end()) {
-        for(const auto &[start,end]:streams->second)visit(start,end);
-        return;
-      }
-    }
-    visit(envelope.first,envelope.second);
-  }
-  // Per bank, each tile-row bucket tracks its first and last read/write.
-  // Unknown address domains conservatively cover every bucket of the bank.
-  using RowBucket=std::pair<std::string,I>;
-  struct RowTouches {
-    std::optional<Window> reads,writes;
-  };
-  std::map<RowBucket,RowTouches> rows;
-  I first=std::numeric_limits<I>::max(), end=0;
-  std::string fenceReason;
-  // Supplied by the caller for an entire SRAM-to-SRAM kernel or transport.
-  // A sliced schedule may carry an unrepresented live SR across the cut.
-  bool closed=false;
-  bool usesVxmState=false;
-  bool needsOriginalOrder(const std::string &resource) const {
-    if(!closed)return true;
-    if(resource.starts_with("mem.") || resource.starts_with("sr."))return false;
-    if(resource=="vxm.chain")return usesVxmState;
-    return true;
-  }
-  bool empty() const { return windows.empty(); }
-  void reserve(const std::string &key,I from,I until) {
-    auto [it,inserted]=windows.emplace(key,Window{from,until});
-    if(!inserted) {
-      it->second.first=std::min(it->second.first,from);
-      it->second.second=std::max(it->second.second,until);
-    }
-  }
-};
+using ResourceCalendar=fc::analysis::PhysicalResourceCalendar;
+using PhysicalRegion=ResourceCalendar::Region;
+ResourceCalendar resourceCalendar;
+I physicalRowQuantum=0;
+bool separatePlanarStreamDirections=false;
+
+void fencePhysicalRegions(I end) { resourceCalendar.reset(end); }
+
+I physicalStreamFlight() const {
+  const auto &ports=s.target.streams();
+  return 2*ports.system_register_columns+ports.mem_boundary_register_columns;
+}
+
+// A candidate with an existing partner or persistent state cannot be
+// recolored or moved independently, even if all its SRAM rows are free.
+static bool independentRegion(const Node &node) {
+  return !node.recurrent && !node.nativeChunkwiseState && node.parallel<0 &&
+      node.projectionSolvePeer<0 && node.projectionConvGroup<0 && node.pointwiseGroup<0 &&
+      !node.residentProjectionInput && !node.streamedTransposeJoin;
+}
+
+static bool physicalTimelineFence(llvm::StringRef name) {
+  // Linked iMEM markers may include the parent kernel's dotted prefix.
+  return name.starts_with("imem.drain.") || name.contains(".imem.drain.") ||
+         name.starts_with("c2c.window.binding:") || name=="common_barrier.drain_cost";
+}
+
+static bool physicalBindingFence(fc::schedule::BindingOp bind) {
+  return integer(bind.getOperation(),"ready_cycle") ||
+         field(bind.getPlacement(),"page_rows") || bind->hasAttr("runtime_prefetch");
+}
+
+static bool physicalPageFence(mlir::Operation *op) {
+  return op->hasAttr("weight_page") || op->hasAttr("runtime_prefetch") ||
+         op->hasAttr("weight_ready_cycle");
+}
 
 static constexpr I physicalIcuRefill() {
   return ftlpu::hw::kIcuFetchLatencyCycles+
@@ -63,16 +41,10 @@ static constexpr I physicalIcuRefill() {
       ftlpu::hw::kIcuMacroAdmissionLookahead;
 }
 
-std::map<std::string,I> physicalRelease;
-// Coalesced reservations allow a later independent, closed kernel to fit
-// entirely in a previously unused interval without interleaving its macros.
-std::map<std::string,std::map<I,I>> physicalCalendar;
-std::map<std::string,I> physicalOrderedRelease;
-std::map<PhysicalRegion::RowBucket,std::pair<I,I>> physicalRowRelease;
-// Use one partition for all regions that can share this calendar.
-I physicalRowQuantum = 0;
-I physicalFence=0;
-bool separatePlanarStreamDirections=false;
+I physicalTapWait() const {
+  // A completed transfer already paid the skew through the final superlane.
+  return std::max<I>(physicalIcuRefill(),physicalStreamFlight()-(s.target.throughput().tile_rows-1));
+}
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
                                       bool anchoredWeightPage=false,bool knownPlanarRoutes=false,
@@ -102,14 +74,13 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
   });
   // A byte stream may be forwarded across the hemisphere boundary. Folding
   // directions and charging both fabrics is conservative for local traffic.
-  const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
+  const I flight=physicalStreamFlight();
   enum class Direction { Either, Forward, Reverse };
   const auto stream=[&](I id,I start,I end,Direction route=Direction::Either) {
     if(id<0 || id>=topology.encoded_streams) {region.fenceReason="unknown_stream";return;}
     const auto reserve=[&](I direction) {
-      const auto key="sr."+std::to_string(id%topology.streams_per_direction+direction*topology.streams_per_direction);
-      region.reserve(key,start,end+flight);
-      PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+flight);
+      const I index=id%topology.streams_per_direction+direction*topology.streams_per_direction;
+      region.reserveStream(index,start,end+flight);
     };
     // A page, its VXM frames and all sibling transfers share one
     // calendar. Never fold a passive copy onto forward SR alone while
@@ -148,41 +119,19 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         return fmt && fmt.getValue()=="raw_bf16" && !integer(op,"load_offset") &&
                integer(op,"tokens")==units.mxm_rows;
       });
-  const auto mem=[&](I side,I slice,I bank,I start,I end,I lo,I hi,bool reading,bool writing) {
-    const auto prefix="mem."+std::to_string(side)+"."+std::to_string(slice);
-    const auto queue=prefix+".bank"+std::to_string(bank);
-    const bool longRead=tiledWs && reading && !writing && end-start>=4*units.mxm_rows;
-    // Even with the next macro prefetched, a short instruction cannot
-    // catch a delay3 read still crossing the tile rows (3 vs 1 per hop).
-    const I skew=(3-1)*(units.tile_rows-1);
-    region.reserve(queue,start,longRead?end:end+refill);
-    if(!pairedWindows.empty() && skew>0)
-      region.reserve(queue+".drain",longRead?end:start,longRead?end+skew:end);
-    // Separate bank ICUs can still contend for the slice datapath.
-    region.reserve(prefix+".port",start,end);
-    const I depth=s.target.memory().sram_depth_rows;
-    if(lo<0 || hi>=depth || hi<lo) {lo=0;hi=depth-1;}
-    // Panel output boundaries need not fall on a superlane multiple.
-    // Refine the dependency buckets only. The queue, refill, skew and
-    // datapath reservations above are independent of the row partition.
-    const I bucketSize=std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum));
-    for(I i=lo/bucketSize;i<=hi/bucketSize;++i) {
-      auto &touches=region.rows[{queue,i}];
-      const auto add=[&](std::optional<PhysicalRegion::Window> &touch) {
-        if(!touch)touch=PhysicalRegion::Window{start,end};
-        else {
-          touch->first=std::min(touch->first,start);
-          touch->second=std::max(touch->second,end);
-        }
-      };
-      if(reading)add(touches.reads);
-      if(writing)add(touches.writes);
-    }
+  // All regions sharing a calendar must use one partition of the bank.
+  const PhysicalRegion::MemoryTiming timing{
+      refill,(3-1)*(I(units.tile_rows)-1),I(s.target.memory().sram_depth_rows),
+      std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum)),!pairedWindows.empty()};
+  const auto mem=[&](I side,I slice,I bank,I start,I end,I lo,I hi,
+                     bool reading,bool writing,bool delayed=false) {
+    const bool prefetched=tiledWs && reading && !writing && end-start>=4*units.mxm_rows;
+    region.reserveMemory(timing,side,slice,bank,start,end,lo,hi,reading,writing,prefetched,delayed);
   };
   // A rectangular affine domain reaches its extrema at corners. Blocked
   // outer groups and relocated indirect row bases keep a bank-wide hazard.
   const auto addressRange=[&](mlir::Operation *op,I base,I count,I stride) {
-    if(op->hasAttr("outer_group_size"))return PhysicalRegion::Window{-1,-1};
+    if(op->hasAttr("outer_group_size"))return ResourceCalendar::Window{-1,-1};
     I lo=base,hi=base;
     const auto axis=[&](I n,I increment) {
       const I extent=(n-1)*increment;
@@ -192,20 +141,16 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
     axis(count,stride);
     axis(integer(op,"wave_count",1),integer(op,"wave_address_stride"));
     axis(integer(op,"group_count",1),integer(op,"group_address_stride"));
-    return PhysicalRegion::Window{lo,hi};
+    return ResourceCalendar::Window{lo,hi};
   };
   for(auto *op:operations) {
     if(auto timeline=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
-      const auto name=timeline.getName();
-      // Linked iMEM markers may carry the parent kernel's dotted prefix.
-      if(name.starts_with("imem.drain.") || name.contains(".imem.drain.") ||
-         name.starts_with("c2c.window.binding:") || name=="common_barrier.drain_cost")
+      if(physicalTimelineFence(timeline.getName()))
         region.fenceReason="synchronization";
       continue;
     }
     if(auto bind=llvm::dyn_cast<fc::schedule::BindingOp>(op)) {
-      auto layout=bind.getPlacement();
-      if(integer(op,"ready_cycle") || field(layout,"page_rows") || op->hasAttr("runtime_prefetch"))
+      if(physicalBindingFence(bind))
         region.fenceReason="binding_readiness";
       continue;
     }
@@ -217,8 +162,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
     const bool anchoredRead=anchoredWeightPage && op->hasAttr("weight_page") &&
         llvm::isa<fc::schedule::MemTransferOp>(op) &&
         llvm::cast<fc::schedule::MemTransferOp>(op).getOpcode()=="read";
-    if(!anchoredRead && (op->hasAttr("weight_page") ||
-       op->hasAttr("runtime_prefetch") || op->hasAttr("weight_ready_cycle")))
+    if(!anchoredRead && physicalPageFence(op))
       region.fenceReason="weight_page";
     const I start=integer(op,"cycle");
     const I duration=integer(op,"duration",integer(op,"repeat_count",1));
@@ -242,23 +186,13 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       // uses are fenced separately; leave unresolved physical bases ordered.
       if(transfer.getAddressBinding().has_value())lo=hi=-1;
       const bool read=transfer.getOpcode()=="read";
-      mem(transfer.getHemisphere(),transfer.getSlice(),transfer.getBank().value_or(0),start,end,lo,hi,read,!read);
+      auto direct=op->getAttrOfType<mlir::BoolAttr>("delay3");
+      mem(transfer.getHemisphere(),transfer.getSlice(),transfer.getBank().value_or(0),
+          start,end,lo,hi,read,!read,anchoredWeightPage && direct && direct.getValue());
       // A local weight-stationary train retires these SR bytes at its
       // MXM input. Require every group to line up with a matching capture
       // on this hemisphere. Keep the full fabric flight for other routes.
       const I id=transfer.getPackedStream();
-      auto direct=op->getAttrOfType<mlir::BoolAttr>("delay3");
-      if (anchoredWeightPage && direct && direct.getValue()) {
-        // An activation uses one-cycle relays. Even a single parameter
-        // read using three-cycle relays can be overtaken at the last
-        // superlane. Reserve the full differential skew on its MEM port
-        // and bank before admitting any independent short domain.
-        const I release=end+(3-1)*(units.tile_rows-1);
-        const auto port="mem."+std::to_string(transfer.getHemisphere())+"."+
-            std::to_string(transfer.getSlice());
-        region.reserve(port+".port",start,release);
-        region.reserve(port+".bank"+std::to_string(transfer.getBank().value_or(0)),start,release);
-      }
       bool local=false;
       if(read && direct && direct.getValue() && resident && nativeResident &&
          !pairedWindows.empty() && id>=0 && id<topology.streams_per_direction &&
@@ -282,11 +216,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         local=groups>0 && groups<=I(captures.size());
         for(I g=0;local && g<groups;++g)
           local=captures.count(start+hop+g*units.mxm_rows)!=0;
-        if(local) {
-          const auto key="sr."+std::to_string(id);
-          region.reserve(key,start,end+hop);
-          PhysicalRegion::insertInterval(region.streamIntervals[key],start,end+hop);
-        }
+        if(local)region.reserveStream(id,start,end+hop);
       }
       if(!local)stream(id,start,end,id>=topology.streams_per_direction
           ? Direction::Reverse : Direction::Forward);
@@ -347,7 +277,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       if(frames<1 || period<1) {region.fenceReason="unbounded_native_vxm";continue;}
       end=start+frames*period;
       region.usesVxmState=true;
-      region.reserve("vxm.chain",start,end+refill);
+      region.reserveVxm(start,end+refill);
     } else if(nativeResident && llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
       const auto fmt=op->getAttrOfType<mlir::StringAttr>("weight_format");
       if(!fmt || fmt.getValue()!="raw_bf16") {
@@ -367,20 +297,18 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         units.mxm_weight_buffers>=2 && s.target.supports_mxm_weight_activation_overlap();
       // Dequant stages are downstream of the load issue port. Keep
       // result flight, buffer lifetimes and the last write as dependencies.
-      region.reserve("mxm.load."+unit,start,ws && tiledWs?start+tokens:(ws?compute:end)+refill);
-      region.reserve("mxm."+unit,ws?compute:start,ws && tiledWs?compute+tokens:end+refill);
+      region.reserveUnit("mxm.load."+unit,start,ws && tiledWs?start+tokens:(ws?compute:end)+refill);
+      region.reserveUnit("mxm."+unit,ws?compute:start,ws && tiledWs?compute+tokens:end+refill);
       if(ws) {
         // Reusing the same buffer still serializes its load with the prior
         // read. Only the other buffer may be filled during computation.
         auto buffer=op->getAttrOfType<mlir::BoolAttr>("buffer");
-        region.reserve("mxm.buffer."+unit+(buffer && buffer.getValue()?".1":".0"),
+        region.reserveUnit("mxm.buffer."+unit+(buffer && buffer.getValue()?".1":".0"),
                        start,compute+tokens);
         // Input SR flight is reserved at the MEM read. At the MXM this is a sink.
         for(I b=0;b<2;++b) {
           auto sink=[&](I id,I at,I last) {
-            auto key="sr."+std::to_string(id+b);
-            region.reserve(key,at,last);
-            PhysicalRegion::insertInterval(region.streamIntervals[key],at,last);
+            region.reserveStream(id+b,at,last);
           };
           sink(integer(op,"weight_stream"),start,tiledWs?start+tokens:compute);
           sink(integer(op,"activation_stream"),compute,compute+tokens);
@@ -424,7 +352,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       // Configuration time precedes lane execution. Hold both chains and
       // their implicit accumulator/feedback and fixed cross-hemisphere ports.
       const I tail=units.vxm_alus+std::max(units.swiglu_write_latency,units.accumulator_to_vxm_latency);
-      region.reserve("vxm.chain",start,end+tail+refill);
+      region.reserveVxm(start,end+tail+refill);
       // Stream/immediate operands and Previous within a closed chain have
       // no register lifetime after its pending outputs drain. Feedback and
       // scalar/accumulator state can survive multiple instructions.
@@ -481,7 +409,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         if(count<=0) {region.fenceReason="unknown_weight_load_count";continue;}
         end=start+count+(load.getGroupCount().value_or(1)-1)*load.getGroupInterval().value_or(1);
       }
-      region.reserve("mxm."+std::to_string(integer(op,"unit_id")),start,end+tail+refill);
+      region.reserveUnit("mxm."+std::to_string(integer(op,"unit_id")),start,end+tail+refill);
       const auto base=[&](llvm::StringRef attr){return integer(op,attr)%topology.streams_per_direction;};
       const auto str=[&](llvm::StringRef attr,llvm::StringRef fallback) {
         auto x=op->getAttrOfType<mlir::StringAttr>(attr);return x?x.getValue():fallback;
@@ -533,14 +461,14 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         const I width=s.target.memory().bytes_per_word, skew=units.tile_rows-1;
         const I offset=ftlpu::software::sxm_timing::wide_tile::first_output_cycle(width,units.tile_rows);
         const I last=end-1;
-        region.reserve(port,start,last+width+refill);
+        region.reserveUnit(port,start,last+width+refill);
         for(auto attr:sxm.getSourceStreams())
           stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,last+width+skew);
         for(auto attr:sxm.getDestinationStreams())
           stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start+offset,last+offset+width+skew);
       } else {
         const I tail=ftlpu::software::sxm_timing::wide_tile::execution_cycles;
-        region.reserve(port,start,end+tail+refill);
+        region.reserveUnit(port,start,end+tail+refill);
         for(auto attr:sxm.getSourceStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail,
             localFifo?Direction::Forward:Direction::Either);
         for(auto attr:sxm.getDestinationStreams())stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,end+tail,
@@ -551,90 +479,4 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
     region.end=std::max(region.end,end);
   }
   return region;
-}
-
-I placePhysicalRegion(const PhysicalRegion &region,I floor,std::string &limiter) const {
-  if(!region.fenceReason.empty() || region.empty()) {
-    limiter=region.empty() && region.fenceReason.empty()?"empty":region.fenceReason;
-    return 0;
-  }
-  I delta=std::max(floor,physicalFence)-region.first;
-  limiter="region_floor";
-  const auto require=[&](I after,const std::string &reason) {
-    if(after>delta) {delta=after;limiter=reason;}
-  };
-  // Preserve all physical RAW/WAR/WAW edges in graph order. Read/read
-  // and disjoint bucket pairs compete for ports but carry no data edge.
-  for(const auto &[key,touch]:region.rows) {
-    const auto prior=physicalRowRelease.find(key);
-    if(prior==physicalRowRelease.end())continue;
-    const auto [lastRead,lastWrite]=prior->second;
-    if(touch.reads)require(lastWrite-touch.reads->first,key.first+".RAW");
-    if(touch.writes)require(std::max(lastWrite,lastRead)-touch.writes->first,key.first+".WAR_WAW");
-  }
-  for(const auto &[resource,window]:region.windows) {
-    // FU-local weight/ACC/register/FIFO state follows original issue order.
-    // Open regions may exchange a live stream outside their own boundary.
-    const bool ordered=region.needsOriginalOrder(resource);
-    const auto &releases=ordered?physicalRelease:physicalOrderedRelease;
-    auto prior=releases.find(resource);
-    if(prior!=releases.end())require(prior->second-window.first,resource);
-  }
-  if(region.closed) {
-    // Each new conflict raises delta to the end of the conflicting prior
-    // interval. This fixed point finds the earliest legal translation of
-    // the complete set of resource windows, including the ICU refill tail.
-    I previous;
-    do {
-      previous=delta;
-      for(const auto &[resource,window]:region.windows) {
-        auto found=physicalCalendar.find(resource);
-        if(found==physicalCalendar.end())continue;
-        const auto &intervals=found->second;
-        region.visitReservations(resource,window,[&](I first,I last) {
-          const I begin=first+delta,end=last+delta;
-          auto it=intervals.lower_bound(begin);
-          if(it!=intervals.begin()) {
-            auto prior=std::prev(it);
-            if(prior->second>begin)it=prior;
-          }
-          if(it!=intervals.end() && it->first<end)
-            require(it->second-first,resource);
-        });
-      }
-    } while(delta!=previous && delta<0);
-  }
-  // Resource envelopes can overestimate holds in an already verified
-  // schedule. Only advance a region; never delay its original program.
-  return std::min<I>(0,delta);
-}
-
-void fencePhysicalRegions(I end) {
-  physicalFence=std::max(physicalFence,end);
-  physicalRelease.clear();
-  physicalOrderedRelease.clear();
-  physicalCalendar.clear();
-  physicalRowRelease.clear();
-}
-
-void commitPhysicalRegion(const PhysicalRegion &region,I delta) {
-  if(!region.fenceReason.empty()) {fencePhysicalRegions(region.end+delta);return;}
-  for(const auto &[resource,window]:region.windows) {
-    const I end=window.second+delta;
-    auto &release=physicalRelease[resource];
-    release=std::max(release,end);
-    if(region.needsOriginalOrder(resource)) {
-      auto &ordered=physicalOrderedRelease[resource];
-      ordered=std::max(ordered,end);
-    }
-    auto &intervals=physicalCalendar[resource];
-    region.visitReservations(resource,window,[&](I first,I last) {
-      PhysicalRegion::insertInterval(intervals,first+delta,last+delta);
-    });
-  }
-  for(const auto &[key,touch]:region.rows) {
-    auto &release=physicalRowRelease[key];
-    if(touch.reads)release.first=std::max(release.first,touch.reads->second+delta);
-    if(touch.writes)release.second=std::max(release.second,touch.writes->second+delta);
-  }
 }

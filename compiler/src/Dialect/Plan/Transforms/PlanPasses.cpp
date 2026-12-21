@@ -1,6 +1,11 @@
 #include "ftlpu/compiler/Dialect/Plan/IR/plan_dialect.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
+#include "ftlpu/compiler/Transforms/connected_pipeline.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
+#include "mlir/IR/OperationSupport.h"
+#include <map>
+#include <mutex>
+#include <cstdlib>
 #include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/fp8_weight_pages.hpp"
 #include "../../Kernel/Transforms/BlockFp8ActivationLowering.hpp"
@@ -200,8 +205,46 @@ struct KernelToPlan final : mlir::PassWrapper<KernelToPlan,mlir::OperationPass<F
     PlanPassOptions options;
 };
 
+// Shared only by the two explicitly paired passes, never by unrelated
+// compilations. MLIR may clone a nested pass for each worker.
+class TensorHandoff {
+    struct Entry {
+        mlir::DictionaryAttr parentAttrs;
+        mlir::OwningOpRef<Function> tensor;
+        std::unique_ptr<PreparedSchedule> proof;
+    };
+    std::mutex lock;
+    std::map<mlir::Operation *, Entry> pending;
+public:
+    void publish(Function f,std::unique_ptr<PreparedSchedule> proof) {
+        if (!proof) throw std::runtime_error("missing physical Tensor placement proof");
+        auto attrs=f->getParentOfType<mlir::ModuleOp>()->getAttrDictionary();
+        Entry entry{attrs,f.clone(),std::move(proof)};
+        std::lock_guard guard(lock);
+        if (!pending.emplace(f.getOperation(),std::move(entry)).second)
+            throw std::runtime_error("duplicate physical Tensor handoff");
+    }
+
+    std::unique_ptr<PreparedSchedule> consume(Function f) {
+        auto entry=[&] {
+            std::lock_guard guard(lock);
+            return pending.extract(f.getOperation());
+        }();
+        if (!entry) throw std::runtime_error("no placement proof for this Tensor");
+        auto &saved=entry.mapped();
+        if (f->getParentOfType<mlir::ModuleOp>()->getAttrDictionary()!=saved.parentAttrs ||
+            !mlir::OperationEquivalence::isEquivalentTo(f.getOperation(),saved.tensor->getOperation(),
+                mlir::OperationEquivalence::Flags::IgnoreLocations))
+            throw std::runtime_error("physical Tensor or source changed after placement");
+        if (std::getenv("FTLPU_GRAPH_PROGRESS"))
+            llvm::errs()<<"graph: scheduling verified Tensor without replanning\n";
+        return std::move(saved.proof);
+    }
+};
+
 struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PlanToTensor)
+    std::shared_ptr<TensorHandoff> handoff;
     PlanToTensor() = default;
     PlanToTensor(std::string file,int64_t bank,PlanPassOptions opts)
         : input(std::move(file)),weightBank(bank),options(opts) {}
@@ -274,7 +317,12 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             auto parent=f->getParentOfType<mlir::ModuleOp>();
             normalizePlanningKernel(f);
             mlir::OwningOpRef<mlir::ModuleOp> source=parent.clone();
-            auto physical=allocate_connected_plan(parent,*saved,directory,input.empty());
+            std::unique_ptr<PreparedSchedule> proof;
+            // The detached source survives replacement of f's body. Keep
+            // the accepted Plan and source attached until emission finishes.
+            auto physical=handoff
+                ? prepare_connected_plan(*source,*saved,directory,input.empty(),proof)
+                : allocate_connected_plan(parent,*saved,directory,input.empty());
             auto accepted=physical->getOps<mlir::ModuleOp>();
             if (!llvm::hasSingleElement(accepted)) throw std::runtime_error("allocation lost its accepted Plan");
             auto selected=*accepted.begin();
@@ -288,6 +336,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             f->removeAttr("ftlpu.logical_inputs");
             f->setAttr("ftlpu.bound_peer_relays",generated->getAttr("ftlpu.bound_peer_relays"));
             f->setAttr("ftlpu.bound_output_allocations",generated->getAttr("ftlpu.bound_output_allocations"));
+            f->setAttr("ftlpu.bound_memory_version",generated->getAttr("ftlpu.bound_memory_version"));
             if(auto readers=generated->getAttr("ftlpu.bound_half_readers"))
                 f->setAttr("ftlpu.bound_half_readers",readers);
             else
@@ -299,6 +348,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
                 m->setAttr("ftlpu.tensor.replay_kind",mlir::StringAttr::get(ctx,kind));
                 f.front().getOperations().insert(end->getIterator(),m.getOperation());
             }
+            if (handoff) handoff->publish(f,std::move(proof));
         } catch (const std::exception &e) { f.emitError(e.what()); signalPassFailure(); }
     }
     std::string input;
@@ -308,6 +358,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
 
 struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSchedule,mlir::OperationPass<Function>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorToConnectedSchedule)
+    std::shared_ptr<TensorHandoff> handoff;
     llvm::StringRef getArgument() const final { return "ftlpu-schedule-bound-tensor"; }
     llvm::StringRef getDescription() const final { return "Schedule and verify the placed connected Tensor graph"; }
     void runOnOperation() final {
@@ -328,11 +379,13 @@ struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSche
                 mlir::failed(plan::verifyResolvedHandoffs(saved)))
                 throw std::runtime_error("bound Tensor requires its verified Plan and Kernel");
             auto parent=f->getParentOfType<mlir::ModuleOp>();
-            auto physical=schedule_bound_tensor(f,source,saved,directory);
+            auto physical=handoff ? handoff->consume(f)->emit(f)
+                                  : schedule_bound_tensor(f,source,saved,directory);
             auto generated=*physical->getOps<Function>().begin();
             f.getBody().takeBody(generated.getBody());
             f.setType(generated.getFunctionType());
             f->removeAttr("ftlpu.bound_tensor_graph");
+            f->removeAttr("ftlpu.bound_memory_version");
             f->removeAttr("ftlpu.bound_output_allocations");
             f->removeAttr("ftlpu.bound_half_readers");
             f->removeAttr("ftlpu.bound_peer_relays");
@@ -359,6 +412,13 @@ std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t
 }
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank,PlanPassOptions options) {
     return std::make_unique<PlanToTensor>(std::move(input),weightBank,options);
+}
+ConnectedTensorPasses create_connected_tensor_passes(
+    std::string inputPlan, int64_t weightBank, PlanPassOptions options) {
+    auto allocation=std::make_unique<PlanToTensor>(std::move(inputPlan),weightBank,options);
+    auto schedule=std::make_unique<TensorToConnectedSchedule>();
+    allocation->handoff=schedule->handoff=std::make_shared<TensorHandoff>();
+    return {std::move(allocation),std::move(schedule)};
 }
 std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass() {
     return std::make_unique<TensorToConnectedSchedule>();

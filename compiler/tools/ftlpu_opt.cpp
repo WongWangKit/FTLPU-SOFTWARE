@@ -9,6 +9,7 @@
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
+#include "ftlpu/compiler/Transforms/connected_pipeline.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
@@ -475,9 +476,14 @@ try {
     if (args.pipeline == "ftlpu-kernel-to-tensor" || args.pipeline == "ftlpu-kernel-to-stream"
         || args.pipeline == "ftlpu-kernel-to-schedule" || args.pipeline == "ftlpu-kernel-to-commands") {
         pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,planningOptions));
-        if (args.pipeline!="ftlpu-kernel-to-tensor")
-            pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
+        if (args.pipeline=="ftlpu-kernel-to-tensor") {
+            pass_manager.addNestedPass<mlir::func::FuncOp>(
+                ftlpu::compiler::create_plan_to_tensor_pass({},args.weight_bank,planningOptions));
+        } else {
+            auto stages=ftlpu::compiler::create_connected_tensor_passes({},args.weight_bank,planningOptions);
+            pass_manager.addNestedPass<mlir::func::FuncOp>(std::move(stages.allocate));
+            pass_manager.addNestedPass<mlir::func::FuncOp>(std::move(stages.schedule));
+        }
     }
     if (args.pipeline == "ftlpu-kernel-to-stream" || args.pipeline == "ftlpu-kernel-to-schedule"
         || args.pipeline == "ftlpu-kernel-to-commands")

@@ -45,32 +45,75 @@ std::optional<FifoCaptureWord> fifoCaptureWord(const Tensor &value,I row) {
   return FifoCaptureWord{readHome,capture->offset,capture->side};
 }
 
-// Retain a complete word when a preceding stretch of independent native
-// frames can hide its capture. Logical panels keep their individual SSA uses.
-bool reserveCaptureWord(I ni) {
+static bool captureFrameCandidate(const Node &v) {
+  return v.module && v.residentComputeRegion && !v.deviceTaskDrain && v.parallel<0 &&
+         v.activationWindow<0 && !v.residentAttention && v.projectionConvGroup<0;
+}
+
+// Use the same structural limits for speculative route selection and
+// binding. This is only a candidate until captureInFrame proves every beat.
+I captureFrameStart(I ni) {
   const auto &a=planner.nodes[ni];
   const I word=s.target.memory().bytes_per_word;
   if(!weightPingPong || s.target.streams().streams_per_direction!=32 ||
      ni<2 || ni+1>=I(planner.nodes.size()) || !a.residentComputeRegion ||
      a.deviceTaskDrain || a.drainedFifoTile || a.activationWindow>=0 || a.parallel>=0 ||
      !a.gatheredFifo || a.mirroredJoin || a.outputs.size()!=5 ||
-     a.fifoPanelRows*5!=word || a.inputs.size()!=1 || !a.in.empty())return false;
+     a.fifoPanelRows*5!=word || a.inputs.size()!=1 || !a.in.empty())return -1;
   auto &b=planner.nodes[ni+1];
   if(!b.gatheredFifo || !b.mirroredJoin || b.inputs.size()!=1 ||
      b.deviceTaskDrain || b.drainedFifoTile || b.parallel>=0 || b.activationWindow>=0 ||
-     b.inputs[0].refs.empty())return false;
+     b.inputs[0].refs.empty())return -1;
   const auto &source=a.inputs.front();
   if(source.external() || source.dtype!="bf16" || source.shape!=V{word,word} ||
-     source.refs.empty() || source.refs.producers().size()!=1)return false;
+     source.refs.empty() || source.refs.producers().size()!=1)return -1;
   I first=ni;
-  while(first>0) {
-    const auto &v=planner.nodes[first-1];
-    if(!v.module || !v.residentComputeRegion || v.deviceTaskDrain || v.parallel>=0 ||
-       v.activationWindow>=0 || v.residentAttention || v.projectionConvGroup>=0)break;
-    --first;
-  }
+  while(first>0 && captureFrameCandidate(planner.nodes[first-1]))--first;
   if(ni-first<3 || source.refs.front().node<0 || source.refs.front().node>=first ||
-     first<1 || !planner.nodes[first-1].gatheredFifo)return false;
+     first<1 || !planner.nodes[first-1].gatheredFifo)return -1;
+  return first;
+}
+
+// A split unary frame takes its second pair of inputs from the previous
+// writer's auxiliary outputs. Keep its queues clear of the next FIFO read
+// when the normal allocator can satisfy every existing lifetime and port.
+std::set<I> preferredCaptureExclusions(I index,I output) {
+  if(!weightPingPong || !planner.quarterFifoPanels || memoryPlan.replaying() ||
+     index<=0 || index+2>=I(planner.nodes.size()) || output>-501)return {};
+  const auto &node=planner.nodes[index];
+  auto fn=node.function;
+  if(!fn || !captureFrameCandidate(node) || node.inputs.size()!=1 || node.outputs.size()!=1 ||
+     node.outputs[0].dtype!="f32")return {};
+  const I slot=-500-output;
+  auto planes=fn->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+  if(!planes || slot>=I(planes.size()) || slot%2!=1 || planes.asArrayRef()[slot]!=4)return {};
+  const I donor=fn->hasAttr("ftlpu.stream_quarter_pairs")?index:index+1;
+  const auto &frame=planner.nodes[donor];
+  auto reader=frame.function;
+  if(!reader || !reader->hasAttr("ftlpu.stream_quarter_pairs") ||
+     !reader->hasAttr("ftlpu.previous_row_chain_input") ||
+     (donor!=index && !fn->hasAttr("ftlpu.keep_row_chain_output")))return {};
+  I next=donor;
+  while(next<I(planner.nodes.size()) && captureFrameCandidate(planner.nodes[next]))++next;
+  if(next<=donor+1 || next+1>=I(planner.nodes.size()) || captureFrameStart(next)<0)return {};
+  const auto ref=planner.nodes[next].inputs.front().refs.front();
+  auto from=cache.find({ref.node,ref.output});
+  if(from==cache.end() || !from->second)return {};
+  const auto ids=slices(from->second);
+  std::set<I> busy(weightSlotSlices.begin(),weightSlotSlices.end());
+  busy.insert(ids.begin(),ids.end());
+  return busy;
+}
+
+// Retain a complete word when a preceding stretch of independent native
+// frames can hide its capture. Logical panels keep their individual SSA uses.
+bool reserveCaptureWord(I ni) {
+  const I first=captureFrameStart(ni);
+  if(first<0)return false;
+  const auto &a=planner.nodes[ni];
+  auto &b=planner.nodes[ni+1];
+  const auto &source=a.inputs.front();
+  const I word=s.target.memory().bytes_per_word;
   I end=ni+1;
   for(I i=0;i<5;++i) {
     const Key k{ni,i};
@@ -98,16 +141,34 @@ bool reserveCaptureWord(I ni) {
     if(v.inputs.size()!=1 || v.outputs.size()!=1 || v.in.size()!=1 || v.out.size()!=1 ||
        v.inputs.front().dtype!="f32" || v.outputs.front().dtype!="f32" ||
        occupied(v.in.front()) || occupied(v.out.front()))continue;
-    auto q=v.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
-    if(q && q.size()==2 && !occupied(llvm::cast<mlir::DictionaryAttr>(q[0])) &&
-        !occupied(llvm::cast<mlir::DictionaryAttr>(q[1])))possible=true;
+    const auto clearPair=[&](mlir::ArrayAttr ports) {
+      if(!ports || ports.size()!=2)return false;
+      for(auto attr:ports) {
+        auto home=llvm::dyn_cast<mlir::DictionaryAttr>(attr);
+        if(!home)return false;
+        auto planes=home.getAs<mlir::ArrayAttr>("slices");
+        if(!planes || planes.empty() || llvm::any_of(planes,[](mlir::Attribute id) {
+          return !llvm::isa<mlir::IntegerAttr>(id);
+        }) || occupied(home))return false;
+      }
+      return true;
+    };
+    if(!clearPair(v.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch")))continue;
+    // The second half of a split input uses two additional physical
+    // queues. This is a placement preference only: replay the recorded
+    // backing word and run the same timed checks even if it stays serial.
+    if(!memoryPlan.replaying()) {
+      const auto attr=v.function->getAttr("ftlpu.row_chain_continuations");
+      if(bool(attr)!=v.function->hasAttr("ftlpu.stream_quarter_pairs"))continue;
+      if(attr && !clearPair(llvm::dyn_cast<mlir::ArrayAttr>(attr)))continue;
+    }
+    possible=true;
   }
   if(!possible)return false;
   // Older bound Tensors list separate panel allocations.
   const Key key{ni,-630};
-  if(suppliedOutputBindings) {
-    if(nextOutputBinding>=suppliedOutputBindings.size())return false;
-    auto record=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
+  if(memoryPlan.replaying()) {
+    auto record=memoryPlan.peek();
     if(!record || record.get("name")!=s.b.getStringAttr("graph."+std::to_string(ni)+":-630"))return false;
   }
   const auto prefix=b.inputs[0].refs.front();
@@ -339,8 +400,7 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
       if(!llvm::isa<fc::schedule::BindingOp>(op) || op->hasAttr("cycle") ||
          op->hasAttr("start"))safe=false;
     if(safe && launch>=0 && launch<s.cursor) {
-      const auto &topology=s.target.streams();
-      const I flight=2*topology.system_register_columns+topology.mem_boundary_register_columns;
+      const I flight=physicalStreamFlight();
       const I lead=capture-begin;
       const I earliest=std::max<I>({launch+flight+lead,producerReady.at(ni)+lead,
                                      s.cursor+flight-latency});
@@ -463,8 +523,7 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
                          {"fifo_zero_rows",node.inputs.size()==2?word-rows:0},{"source_runs",I(runs.size())},{"capture_hemisphere",sourceSide?"west":"east"}});
   I lastWrite=0;
   if(longFrame)for(auto [id,t]:panels.lastWrite)lastWrite=std::max(lastWrite,t);
-  const I timelineEnd=longFrame?lastWrite+sl-1+
-     2*s.target.streams().system_register_columns+s.target.streams().mem_boundary_register_columns:s.cursor;
+  const I timelineEnd=longFrame?lastWrite+sl-1+physicalStreamFlight():s.cursor;
   s.emit("timeline",J{{"start",begin},{"end",timelineEnd},{"name",node.name}});
   if(node.fifoPanelRows && !activation && node.in.empty()) {
     panels.node=ni;

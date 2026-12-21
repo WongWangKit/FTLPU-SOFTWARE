@@ -11,6 +11,82 @@ static bool spreadQueryIngress(const Planner &p) {
   return false;
 }
 
+// A wide multi-row projection can pin more FP32 output than a bank
+// across both hemispheres. Bring each bias behind the last row of its
+// column page. Leave the matrix tiles and FP32-to-BF16 boundaries intact.
+static void orderStripedBiasPages(Planner &p,std::vector<Tensor> &outputs) {
+  if(!p.stripedBiasedAttention)return;
+  auto &nodes=p.nodes;
+  const auto &mem=p.target.memory();
+  const I bankBytes=mem.hemispheres*mem.slices_per_hemisphere*
+                    mem.words_per_bank*mem.bytes_per_word;
+  V order(nodes.size());
+  std::iota(order.begin(),order.end(),0);
+  bool changed=false;
+  for(I table=1;table+1<I(nodes.size());++table) {
+    const auto &bias=nodes[table];
+    if(!nodes[table+1].projectionBias || !bias.mirroredJoin || bias.module ||
+       bias.inputs.size()!=1 || !bias.inputs.front().external() ||
+       bias.inputs.front().dtype!="f32" || bias.deviceTaskDrain)continue;
+    I end=table+1, first=table, bytes=0;
+    V sequence{table};
+    std::set<I> pages;
+    bool ok=true;
+    while(end<I(nodes.size()) && nodes[end].projectionBias) {
+      const auto &n=nodes[end];
+      if(n.deviceTaskDrain || n.parallel>=0 || n.inputs.size()!=2 ||
+         n.inputs[1].refs.producers()!=std::vector<Key>{{table,0}}) {ok=false;break;}
+      // The same physical accumulator can straddle two logical
+      // token bands. Keep all of its reads in the same column page.
+      std::set<Key> sources;
+      I after=end;
+      while(after<I(nodes.size()) && nodes[after].projectionBias &&
+            nodes[after].biasWordOffset==n.biasWordOffset) {
+        const auto &piece=nodes[after];
+        if(piece.deviceTaskDrain || piece.parallel>=0 || piece.inputs.size()!=2 ||
+           piece.inputs[1].refs.producers()!=std::vector<Key>{{table,0}}) {ok=false;break;}
+        for(auto key:piece.inputs[0].refs.producers())sources.insert(key);
+        ++after;
+      }
+      if(!ok || sources.size()<2) {ok=false;break;}
+      for(auto [id,slot]:sources) {
+        if(id<0 || id>=table || slot || !pages.insert(id).second) {ok=false;break;}
+        const auto &v=nodes[id];
+        if(v.projectionPageFamily<0 || v.projectionWeightGroup>=0 ||
+           v.deviceTaskDrain || v.parallel>=0 || v.recurrent ||
+           v.inputs.size()!=2 || !v.inputs[1].external() ||
+           v.inputs[1].dtype!="i8" || v.outputs.size()!=1 ||
+           v.outputs[0].dtype!="f32" ||
+           (v.function && v.function->hasAttr("ftlpu.imem_drain_after"))) {
+          ok=false;break;
+        }
+        first=std::min(first,id);
+        bytes+=4*v.outputs[0].size();
+        sequence.push_back(id);
+      }
+      if(!ok)break;
+      while(end<after)sequence.push_back(end++);
+    }
+    if(!ok || bytes<=bankBytes || I(pages.size())!=table-first ||
+       I(sequence.size())!=end-first)continue;
+    // A closed rectangle may read only pre-existing activations. In
+    // particular, do not permute slices of a split K reduction.
+    for(I i:pages) {
+      const auto &n=nodes[i];
+      for(auto key:n.inputs[0].refs.producers())if(key.first>=first)ok=false;
+      if(!pages.count(n.projectionPageFamily))ok=false;
+      auto function=n.function;
+      if(function)for(auto op:function.getOps<fc::tensor::ProjectionTaskOp>())
+        if(op.getConfig().get("acc_reduction"))ok=false;
+    }
+    if(!ok)continue;
+    std::copy(sequence.begin(),sequence.end(),order.begin()+first);
+    changed=true;
+    table=end-1;
+  }
+  if(changed)applyGraphOrder(p,outputs,order);
+}
+
 // Move one independent group of score contractions into the preceding
 // window's reduction. Only do this within an image, never across a drain.
 // Kernel -> Plan saves this permutation. Replay uses restoreTileOrder.

@@ -16,9 +16,8 @@ bool allocatePrivateSxmInputs(llvm::ArrayRef<mlir::Operation*> group,I index) {
   for(auto op:next.function.getOps<fc::schedule::VxmOp>())peerVxm.push_back(op);
   if(peerVxm.empty())return false;
   const auto fixed=describePhysicalRegion(peerVxm);
-  const auto sr=[](I stream){return "sr."+std::to_string(stream);};
   const auto penalty=[&](I base) {
-    return I(fixed.windows.count(sr(base))+fixed.windows.count(sr(base+1)));
+    return I(fixed.usesStream(base)+fixed.usesStream(base+1));
   };
   const I streams=s.target.streams().streams_per_direction;
   const I width=ftlpu::software::sxm_timing::wide_tile::width;
@@ -83,17 +82,13 @@ bool allocatePrivateSxmInputs(llvm::ArrayRef<mlir::Operation*> group,I index) {
     // original placement. A proven FIFO capture consumes both byte planes
     // before passive forwarding; changing only the byte index keeps every
     // hop, direction, hemisphere, and capture/issue cycle identical.
-    const auto used=[&](I id){return destinations.count(id) || rest.windows.count(sr(id));};
+    const auto used=[&](I id){return destinations.count(id) || rest.usesStream(id);};
     if(used(old) || used(old+1))continue;
-    const I ready=std::max(physicalFence,producerReady[index]);
-    const auto available=[&](I id) {
-      auto release=physicalRelease.find(sr(id));
-      return release==physicalRelease.end() || release->second<=ready;
-    };
+    const I ready=std::max(resourceCalendar.fenceCycle(),producerReady[index]);
     I best=old;
     for(I base=0;base+1<streams;++base)
       if(penalty(base)<penalty(best) && !used(base) && !used(base+1) &&
-         available(base) && available(base+1))best=base;
+         resourceCalendar.streamReady(base,ready) && resourceCalendar.streamReady(base+1,ready))best=base;
     if(best==old)continue;
     for(auto read:producers)s.set(read,"packed_stream",best+I(read.getPackedStream())-old);
     for(auto sxm:consumers)sxm->setAttr("source_streams",s.b.getI64ArrayAttr({best,best+1}));
@@ -106,7 +101,5 @@ bool allocatePrivateSxmInputs(llvm::ArrayRef<mlir::Operation*> group,I index) {
 
 bool activePrivateStreamFence(I index) const {
   const auto &node=planner.nodes[index];
-  return !node.function || node.recurrent || node.nativeChunkwiseState || node.parallel>=0 ||
-      node.projectionSolvePeer>=0 || node.projectionConvGroup>=0 || node.pointwiseGroup>=0 ||
-      node.residentProjectionInput || node.streamedTransposeJoin;
+  return !node.function || !independentRegion(node);
 }

@@ -306,9 +306,8 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
   }
   for(I k=key.first+1;k<users.back();++k)
     if(planner.nodes[k].deviceTaskDrain)return;
-  if(suppliedOutputBindings) {
-    if(nextOutputBinding>=suppliedOutputBindings.size())return;
-    auto next=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
+  if(memoryPlan.replaying()) {
+    auto next=memoryPlan.peek();
     if(!next || next.get("name")!=s.b.getStringAttr("graph."+std::to_string(key.first)+":-760"))return;
   }
   usedProjectionBands=true;
