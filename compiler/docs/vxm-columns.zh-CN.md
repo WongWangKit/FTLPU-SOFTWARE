@@ -62,3 +62,19 @@ H3 的 W1 每个原生 W8 尺度覆盖一个 320×320 块。Up 的 14,336 列占
 python -B compiler/tests/h3_vxm_column_overlap.py $serial $pipeline --require-live
 python -B compiler/tests/h3_vxm_column_evidence.py --candidate $pipeline --baseline $serial --reference $reference
 ```
+
+## 同半球 W1 配对与输入搬运
+
+在上述流水配置上使用 `--pair-w1`，可将同一半球的两颗 MXM 分给 Up 与 Gate。再加 `--pair-overlap` 允许输入准备与后续独立的首个 K 页并行。两个开关均默认关闭，Kernel 和 Plan 必须记录相同的策略。复现时用三份全新输出目录，传入同一未标记的 Kernel、目标与原生参考。
+
+```powershell
+$common = @('--kernel',$kernel,'--target',$target,'--compiler',$compiler,'--runner',$runner,'--exporter',$exporter,'--reference',$reference,'--pipeline')
+python -B compiler/tests/h3_vxm_column_test.py @common --out $pipeline
+python -B compiler/tests/h3_vxm_column_test.py @common --pair-w1 --out $paired
+python -B compiler/tests/h3_vxm_column_test.py @common --pair-w1 --pair-overlap --out $overlapped
+python -B compiler/tests/h3_vxm_column_overlap.py $pipeline $paired $overlapped --require-live --require-paired
+```
+
+投影须来自外部 BF16 激活和带逐块尺度的 W8 权重，保留完整 K 累加，在末页转 BF16。行数等于物理字宽，每带四字，每半宽有正偶数个整字，余数为零或大于半字。其余形状沿用已有布局。配对后物理顺序为 E0、W0、E1、W1。每个 W8 字的所有 K 块尺度随字移动，在 SSA 引用中恢复逻辑列序。S320 的第 44 字含 Up 最后 256 列和 Gate 最初 64 列，它与第 89 字独立成带。完整带中的两颗同侧 MXM 在可广播时共读激活，最后一次 K 运算按共用结果端口的时序错开。核验应同时检查打包后权重和每行尺度，不能用物理文件同哈希代替逻辑等价。
+
+输入搬运按真实依赖识别连续的两次 Gate FIFO 转置与一次 Up 跨侧镜像。三段保持原有相对时距，整组进入可容纳它的独立首 K 页。检查动态权重片、MEM 片互斥、上下游发令边界、双向 SR 与整段排空。保留所有停点，在链接时复核真实 C2C 端口。无合格窗口时保留串行位置。首 K 页内的转置和复制重叠与 MXM、VXM 有效算术同拍分开统计。

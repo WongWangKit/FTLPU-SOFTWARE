@@ -423,6 +423,23 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
       recordPaging(source.str());
     const I band=physical.band_columns;
+    // A paired W8 stripe is ordered E0,W0,E1,W1. Keep quantization words
+    // intact. A partial Up word also owns the first lanes of Gate, so pair
+    // this boundary word with the final partial Gate word separately.
+    V packedWords;
+    if(columnPairW1 && packedActivationRegion && input.external() && weight.external() &&
+       weight.dtype=="i8" && keepAcc && narrowFinalPageSum && blockScales &&
+       !tailPair && activationPages.empty() && band==4*tile && m==tile &&
+       tile==target.memory().bytes_per_word && target.throughput().mxms_per_hemisphere==2 &&
+       k%tile==0 && n%2==0 && blockScales.size()==((n+tile-1)/tile)*(k/tile)) {
+      const I full=(n/2)/tile,tail=(n/2)%tile;
+      if(full>=2 && full%2==0 && (tail==0 || tail>tile/2)) {
+        const I gate=full+(tail!=0);
+        for(I i=0;i<full;i+=2)
+          packedWords.insert(packedWords.end(),{i,i+1,gate+i,gate+i+1});
+        if(tail)packedWords.insert(packedWords.end(),{full,gate+full});
+      }
+    }
     const bool independent=tailPair && keepAcc && band==4*tile &&
         n>band && n%band>0 && n%band<=tile && k%groupK==0 &&
         k==2*groupK && m==tile && activationPages.empty() &&
@@ -448,7 +465,29 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
       const I storedWidth=jointTail ? pair : bilateral ? paired : width;
       std::optional<Tensor> slicedWeight;
-      if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
+      if(!packedWords.empty()) {
+        auto &b=slicedWeight.emplace();
+        b.shape={k,storedWidth};
+        b.dtype=weight.dtype;
+        b.constant=weight.constant;
+        b.sourceContiguous=false;
+        b.sourceOffset=weight.sourceOffset+packedWords.at(column/tile)*tile;
+        b.sourceView=weight.sourceView+"/pair_words@"+std::to_string(weight.sourceOffset)+":"+
+            std::to_string(n)+","+std::to_string(tile)+","+std::to_string(storedWidth);
+        if(!weight.hasUnboundPayload()) {
+          if(I(weight.data.size())!=k*n)throw std::runtime_error("invalid packed W8 payload");
+          b.data.resize(b.size(),0);
+        }
+        for(I offset=0;offset<width;offset+=tile) {
+          const I from=packedWords.at((column+offset)/tile)*tile;
+          const I len=std::min(tile,width-offset);
+          if(from+len>n)throw std::runtime_error("invalid packed W8 word");
+          b.sourceView+=","+std::to_string(from);
+          if(!b.data.empty())
+            for(I r=0;r<k;++r)
+              std::memcpy(b.data.data()+r*storedWidth+offset,weight.data.data()+r*n+from,len);
+        }
+      } else if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
       const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
       Tensor bandOutput=output;
       bandOutput.shape={m,storedWidth};
@@ -555,7 +594,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               continue;
             }
             if (original>=column+width) {page.append(count/tile,1.f);continue;}
-            const auto part=blockScales.asArrayRef().slice((original/tile)*(k/tile)+first/tile,count/tile);
+            const I scaleWord=packedWords.empty()?original/tile:packedWords.at(original/tile);
+            const auto part=blockScales.asArrayRef().slice(scaleWord*(k/tile)+first/tile,count/tile);
             page.append(part.begin(),part.end());
           }
           pageAttrs.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,page));
@@ -730,6 +770,15 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         sum=cols.size()==1?std::move(cols.front()):concat(cols,1);
       }
       bands.push_back(storedWidth==width?std::move(sum):sliceColumns(sum,0,width));
+    }
+    if(!packedWords.empty()) {
+      // Undo the permutation in SSA references only. FIFO capture can still
+      // read a carry from one producer and a prefix from its successor.
+      std::vector<Tensor> logical(packedWords.size());
+      for(I col=0;col<n;col+=tile)
+        logical.at(packedWords.at(col/tile))=
+            sliceColumns(bands.at(col/band),col%band,std::min(tile,n-col));
+      return concat(logical,1);
     }
     return bands.size()==1 ? bands.front() : concat(bands,1);
   }

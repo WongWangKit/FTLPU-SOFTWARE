@@ -1,6 +1,9 @@
 """Read-only timeline audit for a complete H3 S320 W8 FFN on MAX FIFO.
 
 python -B h3_vxm_column_overlap.py old/FFN t4/FFN [t5/FFN ...] [--require-live]
+Add --validate-w1 to check W8 weights, scales and shared activation streams.
+Use --require-paired to require same-side W1 pairing in the last directory.
+The W1 pairing marker enables these checks automatically for comparisons.
 Directories hold graph_plan.json, *.schedule.mlir and optionally live/actual/
 (or live/runtime-evidence.zip). stdout is JSON. Intervals are half open.
 Only live results include observed resource intersections, MEM and page waits.
@@ -115,20 +118,287 @@ def schedule(root, graph):
     return pages, timeline, memory, starts, runs, stripes, issue_count
 
 
-def blocks(graph, timeline, memory, commands):
+def page_words(raw, blocks):
+    """Identify a page by its content, including K padding and the partly live last word."""
+    count = raw.shape[1]//320
+    words = []
+    for part in np.split(raw, count, axis=1):
+        word = blocks.get(digest(part.tobytes()))
+        check(word is not None, "W1 weight word differs from original KN data")
+        words.append(word)
+    return tuple(words)
+
+
+def verify_pairing(groups, require_paired):
+    standard = {tuple(range(i, min(i+4, 90))) for i in range(0, 90, 4)}
+    paired = {(44, 89)} | {(i, i+1, 45+i, 46+i) for i in range(0, 44, 2)}
+    check(len(groups) == 23 and (set(groups) == paired or
+          (not require_paired and set(groups) == standard)), "invalid W1 physical pairing")
+    if set(groups) == paired:
+        check(groups[0] == (44, 89), "boundary word pair must precede full pages")
+        return "same_hemisphere"
+    return "contiguous"
+
+
+def paired_marker(root):
+    """Do not infer the experimental policy from directory or projection names."""
+    def has(name, attr):
+        path = root/name
+        if not path.is_file():
+            return False
+        with path.open(encoding="utf-8") as f:
+            head = f.readline() if name == "plan.mlir" else f.read(8192)
+        hits = re.findall(r"\b"+re.escape(attr)+r"\b\s*(.)", head)
+        check(not hits or hits in ([","], ["}"]), f"invalid {attr} unit attribute")
+        return bool(hits)
+    enabled = has("kernel.mlir", "ftlpu.experimental_vxm_pair_w1")
+    check(has("plan.mlir", "ftlpu.plan.vxm_pair_w1") == enabled,
+          "Kernel and Plan disagree on same-side W1 pairing")
+    return enabled
+
+
+def packed_pages(root, w1):
+    """Check the actual v6 package tensors by binding, independent of their file order."""
+    def num(size=4):
+        b = fp.read(size)
+        check(len(b) == size, "truncated package")
+        return int.from_bytes(b, "little")
+
+    def name():
+        n = num()
+        check(n < 4096, "invalid package name")
+        return fp.read(n).decode()
+
+    seen = set()
+    with (root/"model.ftlpum").open("rb") as fp:
+        check(fp.read(8) == b"FTLPUM01" and num() == 6, "expected v6 model package")
+        name()
+        name()
+        for _ in range(num()):
+            label = name()
+            fp.seek(12, 1)
+            check(num() == 2, "unexpected weight rank")
+            shape = num(8), num(8)
+            check(num() == 0, "unexpected in-package quantization scales")
+            size = num(8)
+            if label in w1:
+                expected_shape, expected_digest = w1[label]
+                check(label not in seen and shape == expected_shape and size == shape[0]*shape[1]
+                      and digest(fp.read(size)) == expected_digest, "bad packed W1 " + label)
+                seen.add(label)
+            else:
+                fp.seek(size, 1)
+    check(seen == set(w1), "missing W1 weight in package")
+
+
+def route_meta(line):
+    p = {k: s or int(n) for k, s, n in FIELDS.findall(line)}
+    p["paired_w8_stripes"] = "true" if "paired_w8_stripes = true" in line else "false"
+    p["slices"] = tuple(map(int, re.search(r"\bslices = \[([0-9, ]+)\]", line)[1].split(",")))
+    return p
+
+
+def verify_w1(root, graph, pages, require_paired):
+    kernel = (root/"kernel.mlir").read_text(encoding="utf-8")
+    logical = json.loads(re.search(r"ftlpu\.logical_inputs = (\[.*?\])", kernel)[1])
+    x_bytes, w_bytes = (Path(path).read_bytes() for path in logical[:2])
+    x = np.frombuffer(x_bytes, "<u2").reshape(320, 5376)
+    w = np.frombuffer(w_bytes, "i1").reshape(5376, 28672)
+    literals = re.search(r'logical_name = "ffn\.w1"[^\n]*rhs_block_scales = array<f32: ([^>]+)>',
+                         kernel)[1]
+    bits = np.fromstring(literals, dtype="<f4", sep=",").reshape(90, 17).view("<u4")
+    rne = ((bits+0x7fff+((bits >> 16) & 1)) >> 16).astype("<u2")
+    # Reference rows and columns are padded only at their original global boundary.
+    blocks = {}
+    for k, size in ((0, 1920), (1920, 1920), (3840, 1600)):
+        blocks[k] = {}
+        for word in range(90):
+            ref = np.zeros((size, 320), "i1")
+            part = w[k:k+size, 320*word:320*(word+1)]
+            ref[:len(part), :part.shape[1]] = part
+            blocks[k][digest(ref.tobytes())] = word
+        check(len(blocks[k]) == 90, "ambiguous H3 W1 words")
+    inputs = [Path(path) for path in (root/"inputs.txt").read_text(encoding="utf-8").splitlines()]
+    path, = root.glob("*.schedule.mlir")
+    stops = [p["stop"] for p in pages]
+    bindings, tiles, reads = {}, defaultdict(list), Counter()
+    writes, legs, fifos = defaultdict(list), defaultdict(list), {}
+    with path.open(encoding="utf-8") as src:
+        for line in src:
+            if "ftlpu.schedule.binding " in line and 'access = "input"' in line and 'ffn.w1.' in line:
+                p = route_meta(line)
+                check(p["name"] not in bindings, "duplicate W1 binding")
+                bindings[p["name"]] = p
+            elif "ftlpu.schedule.native_w8_tile " in line:
+                p = {k: s or int(n) for k, s, n in FIELDS.findall(line)}
+                page = pages[bisect_right(stops, p["cycle"]+p["compute_offset"])-1]
+                if page["segment"] == "w1":
+                    p["scale_stream"] = int(re.search(r"parameter_streams = array<i32: (\d+)", line)[1])
+                    p["bf16_output"] = "bf16_output = true" in line
+                    tiles[page["node"]].append(p)
+            elif "ftlpu.schedule.sxm " in line and 'opcode = "transpose"' in line:
+                p = {k: s or int(n) for k, s, n in FIELDS.findall(line)}
+                def base(kind):
+                    a, b = map(int, re.search(kind+r"_streams = \[([0-9, ]+)\]", line)[1].split(","))
+                    check(b == a+1, "noncontiguous FIFO ports")
+                    return a
+                fifos[p["cycle"]] = p["hemisphere"], base("source"), base("destination")
+            elif "ftlpu.schedule.mem_transfer " in line:
+                p = {k: s or int(n) for k, s, n in FIELDS.findall(line)}
+                if p["group_count"] == p["wave_count"] == 1 and "address_binding" not in p:
+                    legs[p["hemisphere"], p["opcode"], p["packed_stream"]].append(p)
+                if p["opcode"] != "read":
+                    # Keep short writes and taps too. A whole-word check alone
+                    # can miss a later scratch allocation clobbering part of Up.
+                    writes["EW"[p["hemisphere"]], p["slice"], p["bank"]].append(p)
+                    continue
+                if p["group_count"] == p["wave_count"] == p["repeat_interval"] == 1:
+                    reads[p["cycle"], p["hemisphere"], p["slice"], p["bank"], p["packed_stream"],
+                          p["address"], p["repeat_count"], p["address_stride"]] += 1
+    activation = {}
+    for k, size in ((0, 1920), (1920, 1920), (3840, 1600)):
+        expected = np.zeros((320, size), "<u2")
+        part = x[:, k:k+size]
+        expected[:, :part.shape[1]] = part
+        owners = [p for name,p in bindings.items() if name.endswith(".input0") and
+                  inputs[p["index"]].read_bytes() == expected.tobytes()]
+        check(len(owners) == 1, f"W1 activation at K={k}")
+        activation[k] = owners[0]
+    mapping, package, groups, trains, compute, shared = {}, {}, [], {}, {}, 0
+    pending = []
+    for page in pages:
+        if page["segment"] != "w1":
+            continue
+        name, node = page["name"], page["node"]
+        desc, = graph["nodes"][node]["native_projections"]
+        size, width = desc["k"], desc["n"]
+        index = len(pending)
+        k = 1920*index
+        check(index < 3 and size == (1600 if index == 2 else 1920) and width in (640, 1280),
+              "unexpected W1 projection chain")
+        weight, scale = (bindings[name+s] for s in (".input1", ".w8_scales"))
+        check(weight["index"] == page["binding"] and weight["bank"] == page["bank"]
+              and weight["page_consumer_node"] == node and
+              (weight.get("paired_w8_stripes") == "true") == (width == 1280),
+              "inconsistent W1 page binding")
+        blob = inputs[weight["index"]].read_bytes()
+        package[f'input{weight["index"]}'] = ((size,width), digest(blob))
+        words = page_words(np.frombuffer(blob, "i1").reshape(size,width), blocks[k])
+        check(not pending or pending[-1] == words, f"W1 column order changed at K={k}")
+        page["w1_words"] = words
+        page["activation_binding"] = activation[k]["index"]
+        page["scale_binding"] = scale["index"]
+        pending.append(words)
+        if len(pending) == 3:
+            mapping[node] = words
+            groups.append(words)
+            pending.clear()
+        nk = size//320
+        scales = np.fromfile(inputs[scale["index"]], dtype="<u2").reshape(len(words)*nk,320)
+        check(np.all(scales == rne[list(words), k//320:k//320+nk].reshape(-1,1)),
+              f"scale word order or rounding mismatch at {name}")
+        per_unit = defaultdict(list)
+        for tile in tiles[node]:
+            per_unit[tile["unit_id"]].append(tile)
+        check(set(per_unit) == ({0,2} if len(words)==2 else {0,1,2,3}), "W1 active units")
+        per_activation = defaultdict(list)
+        for unit, work in per_unit.items():
+            side = unit//2
+            slot = 2*(unit%2)+side
+            check(len(work) == nk, "incomplete W1 K group")
+            for block,tile in enumerate(sorted(work,key=lambda x:x["cycle"]+x["compute_offset"])):
+                at = tile["cycle"] + tile["compute_offset"]
+                sr = tile["activation_stream"]
+                check((unit,at) not in compute and tile["tokens"] == 320, "duplicate W1 issue")
+                final = index == 2 and block == nk-1
+                backend = "acc_out" if final else ("store" if k == block == 0 else "acc_store")
+                check(tile["backend"] == backend and tile["bf16_output"] == final,
+                      "W1 accumulation or BF16 output boundary")
+                compute[unit,at] = (sr,tile["weight_stream"],tile["result_stream"],backend)
+                if final:
+                    home, = graph["nodes"][node]["direct_output_layouts"]
+                    for byte, sl in enumerate(home["slices"]):
+                        # MAX native weight-stationary Compute -> MEM for this plane.
+                        tick = at+106-sl//4
+                        matches = [w for w in writes["EW"[side],sl,home["bank"]]
+                                   if w["cycle"] == tick]
+                        check(len(matches)==1 and matches[0]["opcode"]=="write" and
+                              matches[0]["packed_stream"] == tile["result_stream"]+byte and
+                              matches[0]["address"] == home["base_row"]+(slot//2)*320 and
+                              matches[0]["repeat_count"] == 320 and matches[0]["address_stride"] == 1,
+                              f"W1 word {words[slot]} MXM result routing")
+                per_activation[side,block].append((unit, at, sr))
+                for role,home,edge,stream,row,count in (
+                    ("scale",scale,tile["cycle"],tile["scale_stream"],slot*nk+block,1),
+                    ("activation",activation[k],at,sr,320*block,320)):
+                    check(home["hemisphere"] == "both" and len(home["slices"]) == 2, role)
+                    for byte,sl in enumerate(home["slices"]):
+                        # MAX delay3 path to parameter/activation input.
+                        start = edge - (12-sl//4)
+                        item = (start,side,sl,home["bank"],stream+byte,home["base_row"]+row,
+                                count,int(count>1))
+                        check(reads[item] == 1, f"{name} {role} expected one MEM read {item}")
+                        if item in trains:
+                            check(role == "activation" and trains[item] == role, "duplicate scale")
+                        trains[item] = role
+        if len(words) == 4:
+            for (side, block), users in per_activation.items():
+                (_, a, sr0), (_, b, sr1) = sorted(users)
+                # In the last K block each column group drains separately on
+                # the common result stream. Other blocks share one MEM read.
+                final = index == 2 and block == nk-1
+                check(sr0 == sr1 and b-a == (320 if final else 0),
+                      f"{name} side {side} block {block} unexpected activation reuse")
+                shared += not final
+    check(not pending and len(package)==69 and len(compute)==1530, "W1 coverage")
+    check(shared == 704 and Counter(trains.values()) == {"activation": 1652, "scale": 3060},
+          "unexpected W1 read coverage")
+    layout = verify_pairing(groups, require_paired)
+    packed_pages(root, package)
+    result = dict(layout=layout, groups=groups, weight_pages=len(package),
+                  raw_weight_sha256=digest(w_bytes), raw_activation_sha256=digest(x_bytes),
+                  scales_f32_sha256=digest(bits.tobytes()), scale_words=1530,
+                  shared_activation_pairs=shared, compute_runs=len(compute),
+                  read_macros=Counter(trains.values()))
+    return mapping, result, trains, compute, writes, legs, fifos
+
+
+def check_retention(parts, writes):
+    """Protect the original word through each gate FIFO or Up read, including the tail."""
+    for part in parts:
+        for s in (part["up"], *part["gate"]):
+            for sl in s["slices"]:
+                for w in writes[s["side"], sl, s["bank"]]:
+                    if not s["write"][0] < w["cycle"] < s["read"][1]:
+                        continue
+                    base = w["address"]
+                    steps = [(w[axis+"_count"]-1)*w[stride] for axis, stride in
+                             (("repeat", "address_stride"), ("group", "group_address_stride"),
+                              ("wave", "wave_address_stride"))]
+                    lo = base+sum(min(0, x) for x in steps)
+                    hi = base+sum(max(0, x) for x in steps)
+                    check(hi < s["row"] or lo >= s["row"]+320,
+                          f"clobbered source for {s['reader']} at {w['cycle']}")
+
+
+def blocks(graph, timeline, memory, commands, mapping=None):
     names = {n["name"]: n for n in graph["nodes"]}
     writes = {}
     selected = set()
     for node in names.values():
         match = re.fullmatch(r"ffn\.w1\.columns(\d+)\.kpage\d+\.page0", node["name"])
-        if not match:
+        if mapping is not None:
+            if node["node"] not in mapping:
+                continue
+        elif not match:
             continue
         out, = node["direct_output_layouts"]
         if out["kind"] != "fp16_hemisphere_pair_planar":
             continue
         width = node["native_projections"][0]["n"]
         for offset in range(0, width, 320):
-            word = (int(match[1])+offset)//320
+            word = (mapping[node["node"]][offset//320] if mapping is not None
+                    else (int(match[1])+offset)//320)
             check(word not in writes, "ambiguous W1 word")
             writes[word] = (node, "EW"[(offset//320)%2], out["slices"], out["bank"],
                             out["base_row"] + (offset//640)*320)
@@ -207,9 +477,10 @@ class Live:
         return self.z is not None or (self.root/(ICU+"native_mxm_runs.csv")).exists()
 
 
-def mem_icu(live, selected):
+def mem_icu(live, selected, trains, routes):
     # command_ordinal excludes the pre-execution loads included in "instruction".
     actual, issues = {}, Counter()
+    remaining_sources, remaining_inputs, remaining_routes = set(selected), set(trains), set(routes)
     for side in "EW":
         for sl in range(44):
             for bank in range(2):
@@ -220,14 +491,39 @@ def mem_icu(live, selected):
                         continue
                     n = int(r["expanded_fu_issues"])
                     issues[op] += n
-                    if n != 320:
+                    if n != 320 and not (trains and n == 1 and op == "Read") and not (
+                            routes and n in (64, 192, 256)):
                         continue
                     f = fields(r["details"])
                     t = int(r["start_cycle"])
                     k = int(r["count0"])
+                    if trains and op == "Read" and k == n:
+                        stream = int(f["stream"][1:]) + (32 if f["stream"][0] == "W" else 0)
+                        issue = (t, "EW".index(side), sl, bank, stream, int(f["address_base"]),
+                                 n, int(f["induction_stride0"]))
+                        if issue in trains:
+                            check(issue in remaining_inputs, "duplicate W1 input train")
+                            remaining_inputs.remove(issue)
+                            key = op, side, sl, bank, f["stream"], int(f["command_ordinal"])
+                            check(key not in actual and int(r["end_cycle"]) == t+n-1 and
+                                  int(r["cycle_stride0"]) == 1, "W1 ICU read spacing")
+                            actual[key] = t, n, 1
+                            continue
                     target = (op, side, sl, bank, int(f["address_base"]), t, f["stream"], k)
+                    if target in routes:
+                        ii, stride = routes[target]
+                        check(target in remaining_routes and n == k and
+                              int(r["end_cycle"]) == t+(n-1)*ii and int(r["cycle_stride0"]) == ii and
+                              int(f["induction_stride0"]) == stride, "Gate/Up ICU mismatch")
+                        remaining_routes.remove(target)
+                        key = op, side, sl, bank, f["stream"], int(f["command_ordinal"])
+                        check(key not in actual, "duplicate route PC")
+                        actual[key] = t, n, ii
+                        continue
                     if target not in selected:
                         continue
+                    check(target in remaining_sources, "duplicate W1 source macro")
+                    remaining_sources.remove(target)
                     check(int(r["end_cycle"]) == t+319 and int(r["cycle_stride0"]) == 1 and
                           int(f["induction_stride0"]) == 320//k and
                           (k == 320 or (int(r["count1"]) == 160 and
@@ -235,21 +531,49 @@ def mem_icu(live, selected):
                           f"bad source MEM macro {target}")
                     key = op, side, sl, bank, f["stream"], int(f["command_ordinal"])
                     check(key not in actual, "duplicate physical PC")
-                    actual[key] = t
-    check(len(actual) == len(selected), f"source ICU {len(actual)} != {len(selected)}")
+                    actual[key] = t, 320, 1
+    expected = len(selected)+len(trains)+len(routes)
+    check(not remaining_sources and not remaining_inputs and not remaining_routes and len(actual) == expected,
+          f"source ICU {len(actual)} != {expected}")
     return actual, issues
 
 
-def capture(live, pages, starts, runs, selected, schedule_counts):
+def capture(live, pages, starts, runs, selected, schedule_counts, trains, compute, routes, transposes):
     cmd = [int(r["accept_cycle"]) for r in rows(live.read(ICU+"vxm_program.csv"))]
     check(starts == cmd, "linked VXM command timing changed")
-    exports = []
+    exports, matched_tiles, backends = [], {}, {}
     for r in rows(live.read(ICU+"native_mxm_runs.csv")):
         if r["stream"] == "compute":
             check(r["interval"] == "1", "MXM spacing")
             exports.append(tuple(int(r[x]) for x in ("start", "unit", "count")))
+            k = int(r["unit"]), int(r["start"])
+            if k in compute:
+                matched_tiles[k] = int(r["activation_stream"]), int(r["weight_q_stream"]), int(r["result_stream"])
+        elif r["stream"] == "backend" and compute:
+            k = int(r["unit"]), int(r["start"])-87
+            if k in compute:
+                check(k not in backends and r["count"] == "320" and r["interval"] == "1",
+                      "unexpected W1 backend train")
+                backends[k] = r["backend_op"].lower(), int(r["result_stream"])
+    check(matched_tiles == {k: v[:3] for k,v in compute.items()}, "W1 physical stream mismatch")
+    check(backends == {k: (v[3].replace("_",""), v[2]) for k,v in compute.items()},
+          "W1 physical backend mismatch")
     check(runs == sorted(exports), "linked MXM Compute differs")
-    actual, icu_counts = mem_icu(live, selected)
+    actual, icu_counts = mem_icu(live, selected, trains, routes)
+    sxm = {}
+    if transposes:
+        for side in "EW":
+            for r in rows(live.read(ICU+f"sxm_transpose_{side}.icu.csv")):
+                t = int(r["start_cycle"])
+                if r["phase"] != "execution" or t not in transposes:
+                    continue
+                f = fields(r["details"])
+                key = f"SXM.{side}.Transpose", int(f["command_ordinal"])
+                check(r["opcode"] == "SXM_FIFO_TRANSPOSE" and f["output_offset"] == "321" and
+                      transposes[t] == ("EW".index(side), int(f["source_stream_base"]),
+                                       int(f["destination_stream_base"])), "FIFO ICU ports")
+                sxm[key] = t
+        check(sorted(sxm.values()) == sorted(transposes), "Gate FIFO coverage")
     check(schedule_counts == icu_counts, f"MEM mismatch {schedule_counts} {icu_counts}")
     raw = live.read("runtime.pipeline.csv")
     invocation, = (r for r in rows(raw) if r["resource"] == "Session.Invocation")
@@ -270,6 +594,11 @@ def capture(live, pages, starts, runs, selected, schedule_counts):
             for a, b in spans(r):
                 check(a >= end, "early report readback")
                 diagnostic += b-a
+        elif name.startswith("SXM.") and name.endswith(".Transpose") and sxm:
+            key = name, int(fields(r["detail"])["pc"])
+            if key in sxm:
+                for a, b in spans(r):
+                    matched[key].extend(range(a, b))
         elif name.startswith("MEM."):
             _, side, op = name.split(".")
             if op not in OPS.values():
@@ -292,8 +621,10 @@ def capture(live, pages, starts, runs, selected, schedule_counts):
     for i, name in enumerate(MXM):
         check(np.array_equal(issued[i], active[name][ticks]), name)
     check(np.array_equal(ticks[starts], np.flatnonzero(active["VXM.Command"])), "VXM trace")
-    for key, t in actual.items():
-        check(np.array_equal(ticks[t:t+320], sorted(matched[key])), f"MEM trace {key}")
+    for key, (t, n, ii) in actual.items():
+        check(np.array_equal(ticks[t:t+n*ii:ii], sorted(matched[key])), f"MEM trace {key}")
+    for key, t in sxm.items():
+        check(np.array_equal(ticks[t:t+660], sorted(matched[key])), f"Gate transpose trace {key}")
     log = live.read("execution.log").decode(errors="replace")
     completed, = re.findall(r"^completed task 0 (.*)$", log, re.M)
     stats = fields(completed)
@@ -327,7 +658,13 @@ def capture(live, pages, starts, runs, selected, schedule_counts):
                     command_busy=int(active["VXM.CommandBusy"].sum()),
                     output_sha256=digest(live.read("output0.bin")), pipeline_sha256=digest(raw),
                     program_sha256=digest(live.read("task0/actual.runtime.ftlpu")),
-                    mem_issues=observed, verified_source_macros=len(actual))
+                    mem_issues=observed, verified_source_macros=len(selected))
+    if trains:
+        measured["verified_w1_input_macros"] = Counter(trains.values())
+        measured["verified_w1_streams"] = len(matched_tiles)
+    if transposes:
+        measured["verified_gate_transposes"] = len(sxm)
+        measured["verified_route_macros"] = len(routes)
     launches = {}
     boundaries = [*starts, len(ticks)]
     for t, stop in zip(starts, boundaries[1:]):
@@ -438,16 +775,209 @@ def measured_blocks(parts, ticks, launches):
             product_frame=launches[part["product_command"]])
 
 
-def review(root, require_live, live_dir=None):
+def route_plan(parts, pages, timeline, legs, fifos, writes, graph):
+    """Trace Gate carry, aligned copies and Up multicast to actual VXM read ports."""
+    transposes, routes, opened = {}, {}, {}
+    stops = [p["stop"] for p in pages]
+    regions = {graph["nodes"][p["first_node"]]["name"]:p
+               for p in graph["physical_schedule"]["regions"]
+               if p.get("role") == "column_inputs_inside_accumulation"}
+
+    def select(side, op, sr, condition, n=320, stride=1, ii=1, source=False):
+        found = [v for v in legs[side,op,sr] if v["repeat_count"] == n and
+                 v["repeat_interval"] == ii and v["address_stride"] == stride and condition(v)]
+        check(len(found)==1, f"{label} {op} side={side} sr={sr} count={n}: found {len(found)}")
+        v, = found
+        end = v["cycle"]+(n-1)*ii+20
+        check(not any(v["cycle"] < t < end for t in stops), f"{label} MEM route spans page")
+        if not source:
+            key = (OPS[op], "EW"[side], v["slice"], v["bank"], v["address"], v["cycle"],
+                   "EW"[sr//32]+str(sr%32), n)
+            routes[key] = ii, stride
+        return v
+
+    def sxm(name):
+        lo, hi = timeline[name]
+        start, = (t for t in fifos if lo <= t < hi)
+        check(not any(start < c < start+660 for c in stops), "Gate FIFO interrupted")
+        transposes[start] = fifos[start]
+        return (start, *fifos[start])
+
+    def local_write(t, side, dst, sr, op):
+        # FIFO SL0 sends first transposed row after 321 ticks at MAX column 12.
+        return select(dst,op,sr if side==dst else sr^32,lambda v:
+                      v["cycle"] == t+321+(12-v["slice"]//4 if side==dst else 14+v["slice"]//4))
+
+    def no_clobber(w, read):
+        for p in writes["EW"[w["hemisphere"]],w["slice"],w["bank"]]:
+            if not w["cycle"] < p["cycle"] < read:
+                continue
+            lo, hi = w["address"], w["address"]+320
+            check(p["address"] >= hi or (p["group_count"] == p["wave_count"] == 1 and
+                  p["address"]+(p["repeat_count"]-1)*p["address_stride"] < lo),
+                  f"{label} data overwritten at {p['cycle']}")
+
+    for part in parts:
+        label = f"ffn.product.r0.c{part['column']}"
+        align, side, input_sr, output_sr = sxm(label+".gate.r0.aligned")
+        check(side == 0, f"{label} expected East alignment")
+        ready = {"gate": 0, "up": 0}
+        first = {}
+        up_streams = []
+        for byte in range(2):
+            for idx, src in enumerate(part["gate"]):
+                name = src["reader"]
+                if (name,byte) not in opened:
+                    t, origin, a, b = sxm(name)
+                    check(origin == "EW".index(src["side"]), "Gate source side")
+                    select(origin, "read", a+byte, lambda v:
+                           v["cycle"] == src["read"][0] and v["cycle"]+12-v["slice"]//4 == t
+                           and (v["slice"],v["bank"],v["address"]) ==
+                           (src["slices"][byte],src["bank"],src["row"]), source=True)
+                    opened[name,byte] = t, local_write(t,origin,0,b+byte,"write")
+                t, written = opened[name,byte]
+                spans = [(0,256,64,1)] if idx == 0 else [(64,0,src["width"],1)]
+                if idx == 1 and src["width"] < 256:
+                    spans.append((64+src["width"],src["width"]-1,256-src["width"],0))
+                for beat,offset,n,stride in spans:
+                    v = select(0,"read",input_sr+byte,lambda p:
+                               p["cycle"]+12-p["slice"]//4 == align+beat and
+                               (p["slice"],p["bank"],p["address"]) ==
+                               (written["slice"],written["bank"],written["address"]+offset),n,stride)
+                    check(written["cycle"]+320+19 <= v["cycle"], f"{label} open-to-aligned")
+                    no_clobber(written, v["cycle"]+n)
+            gate = local_write(align,side,0,output_sr+byte,"write_tap")
+            remote = local_write(align,side,1,output_sr+byte,"write")
+            ready["gate"] = max(ready["gate"],gate["cycle"]+339,remote["cycle"]+339)
+            src = part["up"]
+            origin = "EW".index(src["side"])
+            sl = src["slices"][byte]
+            sr, = (s for (h,op,s),entries in legs.items() if h==origin and op=="read" and
+                   any(v["cycle"]==src["read"][0] and v["slice"]==sl and v["bank"]==src["bank"]
+                       and v["address"]==src["row"] for v in entries))
+            up_streams.append(sr)
+            a = src["read"][0]+sl//4
+            tap = select(origin,"write_tap",sr,lambda v: v["cycle"] == a-v["slice"]//4)
+            far = select(1-origin,"write",sr^32,lambda v: v["cycle"] == a+2+v["slice"]//4)
+            ready["up"] = max(ready["up"],tap["cycle"]+339,far["cycle"]+339)
+            for kind, write, port in (("gate",gate,32), ("up",far if origin else tap,34)):
+                v = select(0,"read",port+byte,lambda p:
+                           p["cycle"]+p["slice"]//4 == part["product_command"]+35 and
+                           (p["slice"],p["bank"],p["address"]) ==
+                           (write["slice"],write["bank"],write["address"]),ii=8)
+                first[kind] = min(first.get(kind,v["cycle"]),v["cycle"])
+                no_clobber(write, v["cycle"]+319*8+1)
+        for kind in ready:
+            check(first[kind] >= ready[kind], f"{label} {kind} used before drain")
+        name = part["gate"][-1]["reader"]
+        t = opened[name,0][0]
+        check(up_streams[1] == up_streams[0]+1, "Up multicast streams")
+        route = part["transport"] = dict(open=t, aligned=align, ready=ready, first_read=first,
+                                         up_sr=up_streams[0], input_sr=[fifos[t][1],input_sr])
+        if name in regions:
+            region = regions.pop(name)
+            index = bisect_right(stops,t)-1
+            page = pages[index]
+            check(index >= 0 and page["node"] == region["node"] and
+                  page["name"].endswith(".kpage0.page0") and region["advanced_by"] > 0 and
+                  route["input_sr"] == [8,8] and up_streams == [42,43] and
+                  stops[index]+40 <= region["start"] == timeline[name][0] <= t < align and
+                  max(ready.values()) <= region["end"] <= stops[index+1]-99-40,
+                  f"{label} invalid first-K placement")
+            route["first_k"] = dict(binding=page["binding"], segment=page["segment"],
+                                    start=region["start"], end=region["end"],
+                                    advanced_by=region["advanced_by"])
+    check(not regions, "orphan Gate/Up placement")
+    check(len(transposes) == 91, "missing Gate transpose")
+    return routes, transposes
+
+
+def transport_report(parts, pages, ticks=None):
+    margin = []
+    stops = [p["stop"] for p in pages]
+    def at(t):
+        return int(ticks[t]) if ticks is not None else t
+
+    for part in parts:
+        route = part["transport"]
+        ready = {k: at(t-1)+1 for k,t in route["ready"].items()}
+        reads = {k: at(t) for k,t in route["first_read"].items()}
+        crossings = {}
+        for k in reads:
+            check(reads[k] >= ready[k], f"{k} unfinished at first VXM MEM read")
+            margin.append(reads[k]-ready[k])
+            crossings[k] = [p["binding"] for c,p in zip(stops,pages)
+                            if route["ready"][k] <= c <= route["first_read"][k]]
+        if ticks is not None:
+            part["observed"]["transport"] = dict(open=at(route["open"]), aligned=at(route["aligned"]),
+                                                 ready=ready, first_read=reads,
+                                                 intervening_pages=crossings,
+                                                 waits={k: reads[k]-ready[k] -
+                                                        (route["first_read"][k]-route["ready"][k])
+                                                        for k in reads})
+    return min(margin)
+
+
+def first_k_report(parts, stripes, ticks=None, arithmetic=None):
+    """Use Compute slots inside moved work, excluding physical page waits."""
+    selected = [part for part in parts if "first_k" in part["transport"]]
+    def at(t):
+        return int(ticks[t]) if ticks is not None else t
+
+    def overlap(lo, hi):
+        if arithmetic is not None:
+            return int((arithmetic[at(lo):at(hi-1)+1] > 0).sum())
+        return len({c for seq in stripes.values() for t, _, n in seq
+                    for c in range(max(t,lo), min(t+n,hi))})
+
+    total = Counter()
+    for part in selected:
+        route = part["transport"]
+        r = route["first_k"]
+        lo, hi = r["start"],r["end"]
+        check(at(hi-1)+1-at(lo) == hi-lo, "interrupted first-K preparation")
+        up0, up1 = part["up"]["read"]
+        counts = dict(compute=overlap(lo,hi), open=overlap(route["open"], route["open"]+660),
+                      aligned=overlap(route["aligned"],route["aligned"]+660), up=overlap(up0,up1))
+        total.update(counts)
+        if ticks is None:
+            r["compute_intersections"] = counts
+        else:
+            part["observed"]["transport"]["first_k"] = dict(
+                binding=r["binding"], start=at(lo), end=at(hi-1)+1, compute_intersections=counts)
+    return dict(blocks=len(selected), compute_intersections=total)
+
+
+def review(root, require_live, live_dir=None, validate_w1=False, require_paired=False):
+    require_paired = paired_marker(root) or require_paired
     graph = json.loads((root/"graph_plan.json").read_bytes())
     pages, timeline, memory, cmd, runs, stripes, counts = schedule(root, graph)
-    parts, source = blocks(graph, timeline, memory, cmd)
+    mapping, trains, compute = None, {}, {}
+    routes, transposes = {}, {}
+    if validate_w1 or require_paired:
+        mapping, w1, trains, compute, writes, legs, fifos = verify_w1(root, graph, pages, require_paired)
+    parts, source = blocks(graph, timeline, memory, cmd, mapping)
     transfers = graph["linker_mem_transports"]
     estimate = dict(projections=project(stripes), frames=len(cmd), mem_issues=counts,
                     min_source_read_margin=validate_sources(parts, pages),
                     linker_transfers=len(transfers), linker_vectors=sum(t["vectors"] for t in transfers),
                     vxm_before_stop=sum(p["vxm_before_stop"] for p in pages))
     result = dict(root=str(root), static=estimate, pages=pages, parts=parts, state="static_only")
+    if mapping is not None:
+        check_retention(parts, writes)
+        if all(p["gate_command"] == p["product_command"] for p in parts):
+            routes, transposes = route_plan(parts, pages, timeline, legs, fifos, writes, graph)
+            estimate["min_transport_margin"] = transport_report(parts, pages)
+            estimate["first_k"] = first_k_report(parts,stripes)
+        estimate["w1"] = w1
+        if w1["layout"] == "same_hemisphere":
+            for p in parts:
+                up, gate = p["up"], p["gate"][-1]
+                last = p["column"] == 44*320
+                check(up["producer"] == gate["producer"] and
+                      (up["side"] == gate["side"]) == (not last) and
+                      gate["row"]-up["row"] == (0 if last else 320),
+                      f"incorrect W1 output pairing at {p['column']}")
     live_dir = live_dir or (root if (root/"device-audit.json").is_file() else root/"live")
     live = Live(live_dir)
     if not live.available():
@@ -455,7 +985,19 @@ def review(root, require_live, live_dir=None):
         return result
     audit = json.loads((live_dir/"device-audit.json").read_bytes())
     check(digest((root/"task0.ftlpu").read_bytes()) == audit["image"], "different static image")
-    ticks, measured, active, launches = capture(live, pages, cmd, runs, source, counts)
+    if mapping is not None:
+        if "logical_inputs" in audit:
+            for field in ("raw_activation_sha256", "raw_weight_sha256"):
+                check(w1[field] in audit["logical_inputs"].values(),
+                      "logical input differs from run: "+field)
+        with (root/"model.ftlpum").open("rb") as model:
+            check(hashlib.file_digest(model, "sha256").hexdigest() == audit["package"],
+                  "different model package")
+        check([digest(Path(path).read_bytes()) for path in
+               (root/"inputs.txt").read_text(encoding="utf-8").splitlines()] == audit["inputs"],
+              "physical input hashes differ from run")
+    ticks, measured, active, launches = capture(live, pages, cmd, runs, source, counts, trains, compute,
+                                               routes, transposes)
     if "outputs" in audit:
         check(audit["outputs"] == [measured["output_sha256"]], "output metadata")
     if "pipeline" in audit:
@@ -464,6 +1006,9 @@ def review(root, require_live, live_dir=None):
         live.z.close()
     measured["projections"] = project(stripes, ticks, active)
     measured_blocks(parts, ticks, launches)
+    if transposes:
+        measured["min_transport_margin"] = transport_report(parts, pages, ticks)
+        measured["first_k"] = first_k_report(parts, stripes, ticks, active[0])
     measured["min_source_read_margin"] = validate_sources(parts, pages, observed=True)
     measured["segments"] = {}
     for segment in ("w1", "w2"):
@@ -480,6 +1025,10 @@ def review(root, require_live, live_dir=None):
 
 
 def compare(a, b):
+    if "w1" in a["static"] and "w1" in b["static"]:
+        for field in ("raw_activation_sha256", "raw_weight_sha256", "scales_f32_sha256"):
+            check(a["static"]["w1"][field] == b["static"]["w1"][field],
+                  "W1 source changed: " + field)
     def serial(data, field):
         return {p["name"] for p in data["pages"] if p[field]}
     result = dict(reference=a["root"], candidate=b["root"])
@@ -509,8 +1058,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="+", type=Path)
     parser.add_argument("--require-live", action="store_true")
+    parser.add_argument("--validate-w1", action="store_true")
+    parser.add_argument("--require-paired", action="store_true")
     args = parser.parse_args()
-    cases = [review(root, args.require_live) for root in args.directories]
+    check_weights = args.validate_w1 or args.require_paired or any(
+        paired_marker(root) for root in args.directories)
+    cases = [review(root, args.require_live,
+                    validate_w1=check_weights,
+                    require_paired=args.require_paired and i+1 == len(args.directories))
+             for i, root in enumerate(args.directories)]
     print(json.dumps(dict(
         conventions=dict(intervals="[start,end)", clocks="static logical or observed physical",
                          interleaved="intersection of compute spans, not simultaneous arithmetic",

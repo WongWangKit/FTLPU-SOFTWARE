@@ -177,7 +177,7 @@ Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string
   return planarAlu(name,a,a,kind,true,value,dtype);
 }
 
-bool columnStreams=false,columnPipeline=false;
+bool columnStreams=false,columnPipeline=false,columnPairW1=false,columnInputOverlap=false;
 // Tile the logical activation before physical allocation. Keep cast and
 // multiply as two explicit SSA operations with a single shared boundary.
 Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &up) {

@@ -24,11 +24,19 @@ def main():
     for name in ("kernel", "target", "compiler", "out"):
         cli.add_argument("--" + name, type=Path, required=True)
     cli.add_argument("--pipeline", action="store_true", help="Enable dependency-driven projection overlap")
+    cli.add_argument("--pair-w1", action="store_true",
+                     help="Pair packed Up and Gate W8 words on sibling MXMs")
+    cli.add_argument("--pair-overlap", action="store_true",
+                     help="Schedule the paired inputs inside independent first K pages")
     cli.add_argument("--legacy", action="store_true", help="Leave the extension disabled")
     cli.add_argument("--runner", type=Path)
     cli.add_argument("--exporter", type=Path)
     cli.add_argument("--reference", type=Path, help="Exact BF16 bytes or BF16 expanded to .f32")
     args = cli.parse_args()
+    if args.pair_overlap and not args.pair_w1:
+        cli.error("--pair-overlap requires --pair-w1")
+    if args.pair_w1 and not args.pipeline:
+        cli.error("--pair-w1 requires --pipeline")
     if args.pipeline and args.legacy:
         cli.error("--pipeline requires NVX2")
     if args.runner and not (args.exporter and args.reference):
@@ -38,11 +46,17 @@ def main():
     target = args.target.resolve()
     kernel = args.kernel.read_text(encoding="utf-8")
     marker = "ftlpu.experimental_vxm_columns"
-    if marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or '"' in out.as_posix():
+    if (marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or
+            "ftlpu.experimental_vxm_pair_w1" in kernel or
+            "ftlpu.experimental_vxm_pair_overlap" in kernel or '"' in out.as_posix()):
         raise ValueError("expected an unmarked Kernel and a plain directory name")
     prefix = "" if args.legacy else marker + ", "
     if args.pipeline:
         prefix = "ftlpu.experimental_vxm_pipeline, " + prefix
+    if args.pair_w1:
+        prefix = "ftlpu.experimental_vxm_pair_w1, " + prefix
+    if args.pair_overlap:
+        prefix = "ftlpu.experimental_vxm_pair_overlap, " + prefix
     kernel, changed = re.subn(r'ftlpu\.artifact_directory = "[^"]+"',
                               prefix + 'ftlpu.artifact_directory = "' + out.as_posix() + '"', kernel)
     if changed != 1:
@@ -58,7 +72,8 @@ def main():
               "--target-config", str(target), "--icu-compression", "raw-macro", "--sxm-architecture",
               "fifo", "--mxm-execution", "ws", "--require-resolved-handoffs"]
     audit = dict(commands=[], compiler=digest(args.compiler), kernel=digest(args.kernel),
-                 target=digest(target), experimental=not args.legacy, pipeline=args.pipeline, persistent_state=[],
+                 target=digest(target), experimental=not args.legacy, pipeline=args.pipeline, pair_w1=args.pair_w1,
+                 pair_overlap=args.pair_overlap, persistent_state=[],
                  logical_macs_by_op={"ffn.w1": m*k*width, "ffn.w2": m*hidden*k})
 
     def save():
@@ -90,6 +105,26 @@ def main():
         run(common + ["--input-plan", bad.name] + replay, "reject", b"incompatible saved VXM column target")
         if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
             raise AssertionError("target mismatch produced an executable")
+    pairing = "ftlpu.plan.vxm_pair_w1"
+    if args.pair_w1 != (pairing in plan):
+        raise ValueError("W1 pairing policy mismatch in Plan")
+    if args.pair_w1:
+        bad = out / "unpaired.mlir"
+        bad.write_text(plan.replace(pairing, "ftlpu.removed_pairing"), encoding="utf-8")
+        run(common + ["--input-plan", bad.name] + replay, "reject-pair",
+            b"incompatible saved W1 pairing policy")
+        if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+            raise AssertionError("pairing mismatch produced an executable")
+    overlap = "ftlpu.plan.vxm_pair_overlap"
+    if args.pair_overlap != (overlap in plan):
+        raise ValueError("column input overlap mismatch in Plan")
+    if args.pair_overlap:
+        bad = out / "no-input-overlap.mlir"
+        bad.write_text(plan.replace(overlap, "ftlpu.removed_overlap"), encoding="utf-8")
+        run(common + ["--input-plan", bad.name] + replay, "reject-overlap",
+            b"incompatible saved column input overlap policy")
+        if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+            raise AssertionError("overlap mismatch produced an executable")
     policy = "ftlpu.plan.vxm_pipeline"
     if args.pipeline != (policy in plan):
         raise ValueError("pipeline policy mismatch in Plan")

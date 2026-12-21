@@ -74,6 +74,14 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     }
     values[arg] = std::move(t);
   }
+  if (function->hasAttr("ftlpu.experimental_vxm_pair_overlap") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap") ||
+       !function->hasAttr("ftlpu.experimental_vxm_pair_w1")))
+    throw std::runtime_error("column input overlap requires paired W1 and unit attribute");
+  if (function->hasAttr("ftlpu.experimental_vxm_pair_w1") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_w1") ||
+       !function->hasAttr("ftlpu.experimental_vxm_pipeline")))
+    throw std::runtime_error("paired W1 requires an explicit VXM pipeline and unit attribute");
   if (function->hasAttr("ftlpu.experimental_vxm_pipeline") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pipeline") ||
        !function->hasAttr("ftlpu.experimental_vxm_columns")))
@@ -85,6 +93,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
         target->throughput().tile_rows!=ftlpu::hw::kTileRows)
       throw std::runtime_error("incompatible VXM column target");
     planner.columnStreams=true;
+    planner.columnInputOverlap=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap");
+    planner.columnPairW1=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_w1");
     planner.columnPipeline=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pipeline");
 #else
     throw std::runtime_error("experimental VXM column target not enabled");
@@ -103,6 +113,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.columnInputOverlap)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_pair_overlap",mlir::UnitAttr::get(&context));
+  if(planner.columnPairW1)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_pair_w1",mlir::UnitAttr::get(&context));
   if(planner.columnPipeline)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_pipeline",mlir::UnitAttr::get(&context));
   if(planner.columnStreams)
@@ -199,6 +213,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
       "Plan -> Tensor requires replanning: VXM repeat output policy changed");
   savedChoices.verify("ftlpu.plan.vxm_rne_boundaries",boundaryRne && boundaryRne.getValue(),
       "Plan -> Tensor requires replanning: resident BF16 rounding changed");
+  savedChoices.verify("ftlpu.plan.vxm_pair_overlap",planner.columnInputOverlap,
+                      "incompatible saved column input overlap policy");
+  savedChoices.verify("ftlpu.plan.vxm_pair_w1",planner.columnPairW1,
+                      "incompatible saved W1 pairing policy");
   savedChoices.verify("ftlpu.plan.vxm_pipeline",planner.columnPipeline,
                       "incompatible saved VXM pipeline policy");
   savedChoices.verify("ftlpu.plan.vxm_columns",planner.columnStreams,

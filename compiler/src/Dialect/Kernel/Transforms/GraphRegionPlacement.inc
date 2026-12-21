@@ -15,6 +15,7 @@ struct GraphRegionMark {
   struct Column { I node,first,end; };
   std::vector<Column> fifoColumns;
   I panelConsumer=-1;
+  bool columnInputs=false;
   // A single passive tap can drain before its concurrent peer exchange.
   I tapEnd=-1;
   V peerSlices;
@@ -245,6 +246,48 @@ I stageAfterTap(I node,I origin,I launch,std::set<mlir::Operation *> &local) {
 // the stop. No frame, individual MEM train or ACC edge crosses a stop.
 std::optional<GraphRegionMark> previousPanels;
 std::optional<GraphRegionMark> openingCaptures;
+// Two serial FIFO transposes followed by a full-word passive multicast.
+// Preserve the three domains as a unit, including the carry dependency,
+// until the following independent first K page proves a legal window.
+std::optional<GraphRegionMark> columnPreparation;
+void rememberColumnPreparation(const GraphRegionMark &mark) {
+  auto prefix=std::move(columnPreparation);
+  columnPreparation.reset();
+  if(!planner.columnInputOverlap || mark.barrier!="dynamic_prefetch" ||
+     activeActivationPage>=0 || mark.panelConsumer>=0)return;
+  const auto &n=planner.nodes[mark.node];
+  const I word=s.target.memory().bytes_per_word;
+  if(n.function || n.deviceTaskDrain || n.drainedFifoTile || n.parallel>=0 ||
+     n.activationWindow>=0 || n.residentAttention || n.recurrent || n.fifoPanelRows ||
+     n.inputs.size()!=1 || n.inputs[0].external() || n.inputs[0].dtype!="bf16" ||
+     n.inputs[0].shape!=V{word,word} || n.outputs.size()!=1 ||
+     n.outputs[0].dtype!="bf16" || n.outputs[0].shape!=V{word,word})return;
+  if(n.gatheredFifo && n.in.empty() && !n.mirroredJoin) {
+    columnPreparation=mark;
+    return;
+  }
+  if(!prefix || prefix->firstTransfer!=mark.firstTransfer ||
+     prefix->firstTransferRegion!=mark.firstTransferRegion)return;
+  if(n.gatheredFifo && n.in.empty() && n.mirroredJoin && n.fifoCaptureSide==0 &&
+     prefix->node==mark.node-1 && prefix->panelConsumer<0) {
+    prefix->panelConsumer=mark.node;
+    columnPreparation=std::move(prefix);
+  } else if(!n.gatheredFifo && n.viewReason=="planned_mirrored_word_assembly" &&
+            prefix->node==mark.node-2 && prefix->panelConsumer==mark.node-1 &&
+            s.transportDomains.size()==mark.firstTransfer+1 &&
+            s.transferRegions.size()==mark.firstTransferRegion+1) {
+    auto &region=s.transferRegions.back();
+    auto *report=s.transportDomains.back().getAsObject();
+    if(n.inputs[0].refs.producers().size()!=1 ||
+       region.report!=mark.firstTransfer || region.first!=mark.before->getNextNode() ||
+       !report || report->getString("route")!="passive_sr_multicast" ||
+       report->getInteger("byte_planes")!=2 || report->getInteger("vectors")!=word ||
+       !report->getInteger("start") || !report->getInteger("end"))return;
+    prefix->panelConsumer=mark.node;
+    prefix->columnInputs=true;
+    previousPanels=std::move(prefix);
+  }
+}
 I placePanelsInReduction(I ni,I ingress,I start,I end) {
   if(!previousPanels || !graphRegion || !weightPingPong ||
      graphRegion->node!=ni || graphRegion->originalCursor!=ingress ||
@@ -254,12 +297,13 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
         (previousPanels->node!=ni-2 && previousPanels->node!=ni-3))) ||
      previousPanels->node<=0 || activeActivationPage>=0 ||
      ni>=lastPrefetchConsumer || start-ingress!=fc::target::GraphWeightPaging::pageIngress(s.target) ||
-     previousPanels->firstTransfer!=s.transportDomains.size() ||
-     previousPanels->firstTransferRegion!=s.transferRegions.size())return 0;
+     previousPanels->firstTransfer+size_t(previousPanels->columnInputs)!=s.transportDomains.size() ||
+     previousPanels->firstTransferRegion+size_t(previousPanels->columnInputs)!=s.transferRegions.size())return 0;
+  const bool column=previousPanels->columnInputs;
   const bool single=previousPanels->panelConsumer<0;
   const auto &page=planner.nodes[ni];
-  const bool opening=previousPanels->node==ni-3;
-  const auto &previous=planner.nodes[ni-(opening?4:3)];
+  const bool opening=!column && previousPanels->node==ni-3;
+  const auto &previous=planner.nodes[ni-((opening || column)?4:3)];
   const auto &ports=s.target.streams();
   const I streams=ports.streams_per_direction;
   const I flight=physicalStreamFlight();
@@ -273,13 +317,19 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
      previous.deviceTaskDrain || page.recurrent || page.residentAttention ||
      s.pendingTransportDrain || s.deferTransportDrains)return 0;
   for(const auto &input:page.inputs)if(!input.external())
-    for(auto source:input.refs.producers())if(source.first>=ni-(opening?3:2))return 0;
+    for(auto source:input.refs.producers())if(source.first>=ni-((opening || column)?3:2))return 0;
 
   auto &pair=*previousPanels;
   I drained=pair.originalCursor;
   // A single capture restores a short final K word. Keep the producing
   // transpose and its complete drain before the ingress window.
-  if(opening) {
+  if(column) {
+    // A page may not consume any of the three delayed inputs, or overwrite
+    // them before the assigned vector reader. Its only MEM ops are reads.
+    if(previous.parallel>=0 || previous.recurrent || previous.residentAttention)return 0;
+    for(I j=ni-3;j<ni;++j)
+      if(producerReady.at(j)>ingress)return 0;
+  } else if(opening) {
     // Two full native words from a completed projection, followed by a
     // mirrored word assembled from a suffix and prefix of their transposes.
     // Only relocate the entire serial sequence, with all MEM timings intact.
@@ -350,7 +400,8 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
 
   llvm::SmallVector<mlir::Operation*> fifo,projection;
   std::set<I> used;
-  const I count=opening?3:single?1:2;
+  const I count=(opening || column)?3:single?1:2;
+  I copies=0;
   I first=ingress,captures=0,markers=0,input=-1;
   // Leave forward 6/7 to the direct path and 16..31 to the page.
   // The two capture inputs are separate from the passive return on 4/5.
@@ -364,7 +415,16 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
          op->hasAttr("delay3") || integer(op,"group_count",1)!=1 ||
          integer(op,"wave_count",1)!=1 || integer(op,"repeat_interval",1)!=1 ||
          integer(op,"cycle")+mem.getRepeatCount()>ingress)return 0;
-      if(mem.getOpcode()=="read") {
+      if(column && integer(op,"cycle")<drained)return 0;
+      if(column && markers==2) {
+        // The passive copy has exactly two read/write/tap triples. Move
+        // the whole crossing from 20/21 to unused 10/11 in both directions.
+        const I lane=copies/3;
+        if(lane>=2 || mem.getRepeatCount()!=s.target.memory().bytes_per_word ||
+           integer(op,"address_stride")!=1 || sr!=20+lane+(copies%3==1?0:streams) ||
+           mem.getOpcode()!=(copies%3==0?"read":copies%3==1?"write":"write_tap"))return 0;
+        ++copies;
+      } else if(mem.getOpcode()=="read") {
         if(input<0 || (sr!=input && sr!=input+1))return 0;
       } else if((mem.getOpcode()!="write" && mem.getOpcode()!="write_tap") ||
                 (sr%streams!=4 && sr%streams!=5))return 0;
@@ -386,15 +446,26 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
       first=std::min<I>(first,integer(op,"cycle"));
     } else if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
       input=-1;
-      if(++markers>count || line.getName()!=planner.nodes[pair.node+markers-1].name ||
-         integer(op,"end")>ingress)return 0;
+      ++markers;
+      if(markers>count || integer(op,"end")>ingress)return 0;
+      if(column && markers==3) {
+        const auto source=planner.nodes[ni-1].inputs.front().refs.front().node;
+        if(source<0 || source>=pair.node ||
+           (line.getName()!="mem_materialize.native_column_view" &&
+            line.getName()!="mem_materialize."+planner.nodes[source].name) ||
+           integer(op,"end")!=*s.transportDomains.back().getAsObject()->getInteger("end"))
+          return 0;
+      } else if(line.getName()!=planner.nodes[pair.node+markers-1].name)return 0;
       first=std::min<I>(first,integer(op,"start"));
     } else return 0;
     if(op==graphRegion->before)break;
   }
-  if(captures!=count || markers!=captures || fifo.back()!=graphRegion->before ||
+  if(captures!=count-I(column) || markers!=count || copies!=(column?6:0) ||
+     fifo.empty() || fifo.back()!=graphRegion->before ||
      first>=ingress || ingress-first+2*guard>end-start)return 0;
 
+  if(column && (first<drained || fifo.size()<2 ||
+       s.transferRegions.back().last!=fifo[fifo.size()-2]))return 0;
   I windows=0,tiles=0,reductions=0;
   const auto reserved=[](I sr){return sr>=16 && sr<32;};
   for(auto *op=graphRegion->before->getNextNode();op;op=op->getNextNode()) {
@@ -445,7 +516,9 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
   for(auto *op:fifo) {
     shift(op,delay);
     if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
-      if(m.getOpcode()=="read")s.set(op,"packed_stream",low+m.getPackedStream()-16);
+      if(column && m.getPackedStream()%streams>=20)
+        s.set(op,"packed_stream",m.getPackedStream()-10);
+      else if(m.getOpcode()=="read")s.set(op,"packed_stream",low+m.getPackedStream()-16);
     } else if(llvm::isa<fc::schedule::SxmOp>(op)) {
       const I id=low+llvm::cast<mlir::IntegerAttr>(op->getAttrOfType<mlir::ArrayAttr>("source_streams")[0]).getInt()-16;
       op->setAttr("source_streams",s.b.getI64ArrayAttr({id,id+1}));
@@ -453,7 +526,11 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
   }
   for(auto *op:projection)shift(op,-advance);
   for(I i=0;i<count;++i)publishGraphReady(pair.node+i,ingress+delay+guard);
-  const auto role=opening?"opening_inside_accumulation":
+  if(column) {
+    auto &report=*s.transportDomains.back().getAsObject();
+    for(auto key:{"start","end"})report[key]=*report.getInteger(key)+delay;
+  }
+  const auto role=column?"column_inputs_inside_accumulation":opening?"opening_inside_accumulation":
       single?"padding_inside_accumulation":"panels_inside_accumulation";
   physicalPlacements.push_back(J{{"node",ni},{"role",role},
       {"first_node",pair.node},{"start",first+delay},{"end",ingress+delay},
@@ -650,6 +727,7 @@ bool finishGraphRegion() {
           mark.barrier="dynamic_weight_stream";
     }
   }
+  rememberColumnPreparation(mark);
   // Track only consecutive, fully allocated FIFO captures in one epoch.
   // An extra operation or a dynamic handoff blocks the move below.
   auto prefix=std::move(openingCaptures);
