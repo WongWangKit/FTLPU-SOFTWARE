@@ -1540,7 +1540,7 @@ Tensor pairedRowView(const Tensor &value) {
         }
         return {view(input[0],order,shape)};
       }
-    if (target.throughput().native_vxm_activations && parsedFunction.front().getOperations().size()==3 &&
+    if ((columnStreams || target.throughput().native_vxm_activations) && parsedFunction.front().getOperations().size()==3 &&
         input.size()==2 && outputs.size()==1) {
       auto silu=llvm::dyn_cast<fc::kernel::VectorAluOp>(parsedFunction.front().front());
       auto mul=llvm::dyn_cast<fc::kernel::VectorAluOp>(*std::next(parsedFunction.front().begin()));
@@ -1551,7 +1551,13 @@ Tensor pairedRowView(const Tensor &value) {
         auto gateArg=llvm::dyn_cast<mlir::BlockArgument>(silu.getLhs());
         if(upArg && gateArg && upArg!=gateArg && upArg.getType()==silu.getResult().getType() &&
            gateArg.getType()==upArg.getType() && mul.getResult().getType()==upArg.getType())
+        {
+          if(columnStreams && (!silu.getUseImmediate() || silu.getReduce() ||
+             silu.getRhs()!=silu.getLhs() || !silu.getResult().hasOneUse() ||
+             !mul->hasAttr("ftlpu.vector_require_fp32")))
+            throw std::runtime_error("unproven column activation precision");
           return {residentSwiGlu(name,input[gateArg.getArgNumber()],input[upArg.getArgNumber()])};
+        }
       }
     }
     if(parsedFunction.front().getOperations().size()==2) {

@@ -74,6 +74,17 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     }
     values[arg] = std::move(t);
   }
+  if (function->hasAttr("ftlpu.experimental_vxm_columns")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_columns") ||
+        target->streams().streams_per_direction!=32 || target->memory().hemispheres!=2 ||
+        target->throughput().tile_rows!=ftlpu::hw::kTileRows)
+      throw std::runtime_error("incompatible VXM column target");
+    planner.columnStreams=true;
+#else
+    throw std::runtime_error("experimental VXM column target not enabled");
+#endif
+  }
   std::map<I, llvm::SmallVector<mlir::Operation*>> groups;
   llvm::DenseMap<mlir::Operation*, I> groupOf;
   if (suppliedPlan) groups=fc::plan::readConnectedRegions(suppliedPlan,function);
@@ -87,6 +98,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.columnStreams)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_columns",mlir::UnitAttr::get(&context));
   if(planner.tileWideBias)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.tiled_projection_bias",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)
@@ -179,6 +192,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
       "Plan -> Tensor requires replanning: VXM repeat output policy changed");
   savedChoices.verify("ftlpu.plan.vxm_rne_boundaries",boundaryRne && boundaryRne.getValue(),
       "Plan -> Tensor requires replanning: resident BF16 rounding changed");
+  savedChoices.verify("ftlpu.plan.vxm_columns",planner.columnStreams,
+                      "incompatible saved VXM column target");
   savedChoices.verify("ftlpu.plan.native_vxm_activations",target->throughput().native_vxm_activations,
       "Plan -> Tensor requires replanning: native activation ISA selection differs");
   if(planCount(selectedPlan->getAttrDictionary(),"ftlpu.plan.word_lanes")!=target->memory().bytes_per_word)

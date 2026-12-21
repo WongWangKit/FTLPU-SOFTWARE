@@ -288,6 +288,24 @@ struct RuntimeExecutionTrace::InstructionDetails {
         constexpr const char* src[] = {"Stream","Immediate","Feedback","Previous",
                                        "Original","Auxiliary","Accumulator"};
         std::ostringstream out;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+        if (c.columns) {
+            const auto& p2 = *c.columns;
+            const auto count = r.count * (run->per_token ? (t ? t->task.valid_rows : vxm_rows) : 1);
+            out << "params=template run=" << (run - p->runs.begin())
+                << " isa=NVX2 first_column=" << p2.first_column << " compute=FP32 repeat="
+                << count << " interval=" << r.interval << " last_result_offset="
+                << vxm_column_last_result(p2, count, r.interval);
+            for (unsigned i = 0; i < p2.columns.size(); ++i) {
+                const auto& col = p2.columns[i];
+                if (!col.active) continue;
+                out << " column" << i << '=' << ops[unsigned(col.op)] << ',' << col.issue
+                    << ',' << vxm_column_result(col) << ',' << fmt[unsigned(col.output)];
+                if (col.emit) out << " emit_pair" << i << '=' << col.output_pair;
+            }
+            return out.str();
+        }
+#endif
         out << "params=template run=" << (run - p->runs.begin())
             << " global_word=" << g.encode() << " chain=" << (2u << g.chain)
             << " compute=" << fmt[unsigned(g.compute)] << " lhs=" << fmt[unsigned(g.lhs)]
@@ -541,9 +559,14 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     } else if (capture) {
         unsigned busy = 0, waiting = 0, consumed = 0, results = 0;
         for (std::size_t t = 0; t < VxmSlice::kTileCount; ++t) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+            const auto& out = vxm.tile_output(t);
+            busy += !vxm.tile_idle(t);
+#else
             const auto& tile = vxm.native_tile(t);
             const auto& out = tile.output();
             busy += !tile.idle();
+#endif
             consumed += std::ranges::any_of(out.consume, [](bool v) { return v; });
             results += std::ranges::any_of(out.valid, [](bool v) { return v; });
             // Required is the pre-edge request. Consume is the actual
@@ -571,17 +594,19 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const auto start = log.find(" SL=0 load=");
     if (start != std::string_view::npos) {
         const auto edge = log.substr(start, log.find('\n', start) - start);
+        const bool columns = edge.find(" columns=1") != std::string_view::npos;
         if (edge.find("load=1") != std::string_view::npos) {
             if (cycle > 0)
                 record_interval(cycle - 1, cycle, "VXM.Command",
-                    "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
+                    columns ? "NVX2_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one"
+                            : "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
                     details_ ? details_->vector_command(system) : std::string{});
-            emit("VXM.Configure", "configure", "NVX1_CONFIGURE", "evidence=observed sl=0");
+            emit("VXM.Configure", "configure", columns ? "NVX2_CONFIGURE" : "NVX1_CONFIGURE", "evidence=observed sl=0");
         }
         if (edge.find("execute=1") != std::string_view::npos)
-            emit("VXM.Execute", "execute", "NVX1_EXECUTE", "evidence=observed sl=0");
+            emit("VXM.Execute", "execute", columns ? "NVX2_EXECUTE" : "NVX1_EXECUTE", "evidence=observed sl=0");
         if (edge.find("done=1") != std::string_view::npos)
-            emit("VXM.Done", "done", "NVX1_DONE", "evidence=observed sl=0");
+            emit("VXM.Done", "done", columns ? "NVX2_DONE" : "NVX1_DONE", "evidence=observed sl=0");
     }
     if (!log.empty()) vxm_log_.str({});
 }

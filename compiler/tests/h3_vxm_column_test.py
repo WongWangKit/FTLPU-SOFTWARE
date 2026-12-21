@@ -1,0 +1,131 @@
+"""Compile and execute a supplied W8/BF16 H3 FFN Kernel with the NVX2 opt-in.
+
+Use a fresh output directory and a matching compiler, runner and exporter.
+This script changes only the artifact directory and the target selection.
+All tiling, physical scheduling and instruction encoding stay in C++.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+def digest(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ("kernel", "target", "compiler", "out"):
+        cli.add_argument("--" + name, type=Path, required=True)
+    cli.add_argument("--legacy", action="store_true", help="Leave the extension disabled")
+    cli.add_argument("--runner", type=Path)
+    cli.add_argument("--exporter", type=Path)
+    cli.add_argument("--reference", type=Path, help="Exact BF16 bytes or BF16 expanded to .f32")
+    args = cli.parse_args()
+    if args.runner and not (args.exporter and args.reference):
+        cli.error("Execution requires --exporter and --reference")
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    target = args.target.resolve()
+    kernel = args.kernel.read_text(encoding="utf-8")
+    marker = "ftlpu.experimental_vxm_columns"
+    if marker in kernel or '"' in out.as_posix():
+        raise ValueError("expected an unmarked Kernel and a plain directory name")
+    prefix = "" if args.legacy else marker + ", "
+    kernel, changed = re.subn(r'ftlpu\.artifact_directory = "[^"]+"',
+                              prefix + 'ftlpu.artifact_directory = "' + out.as_posix() + '"', kernel)
+    if changed != 1:
+        raise ValueError("expected a single entry function")
+    dims = re.findall(r'ftlpu\.kernel\.matmul".*?\bk = (\d+) : i64, m = (\d+) : i64, n = (\d+) : i64', kernel)
+    (k, m, width), (hidden, rows, output) = [tuple(map(int, triple)) for triple in dims]
+    if (width, rows, output) != (2*hidden, m, k):
+        raise ValueError("expected the two H3 projections")
+    (out / "kernel.mlir").write_text(kernel, encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("FTLPU_")}
+    env.update(FTLPU_SESSION_PROGRESS="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo")
+    common = [str(args.compiler.resolve()), "--input-stage", "kernel", "--input", "kernel.mlir",
+              "--target-config", str(target), "--icu-compression", "raw-macro", "--sxm-architecture",
+              "fifo", "--mxm-execution", "ws", "--require-resolved-handoffs"]
+    audit = dict(commands=[], compiler=digest(args.compiler), kernel=digest(args.kernel),
+                 target=digest(target), experimental=not args.legacy, persistent_state=[],
+                 logical_macs_by_op={"ffn.w1": m*k*width, "ffn.w2": m*hidden*k})
+
+    def save():
+        (out / "device-audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+
+    def run(cmd, label, reject=False):
+        audit["commands"].append(cmd)
+        audit["status"] = label
+        save()
+        log = out / (label + ".log")
+        with log.open("wb") as f:
+            result = subprocess.run(cmd, cwd=out, env=env, stdout=f, stderr=subprocess.STDOUT)
+        if reject:
+            if result.returncode != 1 or b"incompatible saved VXM column target" not in log.read_bytes():
+                raise AssertionError(f"expected explicit extension mismatch in {log}")
+        else:
+            result.check_returncode()
+
+    run(common + ["--emit-plan", "--output", "plan.mlir"], "plan")
+    replay = ["--emit-device-tasks", "--verify-icu-issues", "--device-task-inputs",
+              "inputs.txt", "--output", "tasks.json"]
+    plan = (out / "plan.mlir").read_text(encoding="utf-8")
+    flag = "ftlpu.plan.vxm_columns"
+    if not args.legacy:
+        if plan.count(flag) != 1:
+            raise ValueError("missing target contract in Plan")
+        bad = out / "unmarked.mlir"
+        bad.write_text(plan.replace(flag, "ftlpu.removed_contract"), encoding="utf-8")
+        run(common + ["--input-plan", bad.name] + replay, "reject", True)
+        if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+            raise AssertionError("target mismatch produced an executable")
+    run(common + ["--input-plan", "plan.mlir"] + replay, "replay")
+    tasks = json.loads((out / "tasks.json").read_bytes())
+    image = out / "task0.ftlpu"
+    package = out / "model.ftlpum"
+    schedule, = out.glob("*.schedule.mlir")
+    words = json.loads(target.read_bytes())["topology"]
+    word = words["tiles_per_slice"] * words["lanes_per_tile"]
+    expected = 0 if args.legacy else (hidden+word-1)//word
+    if schedule.read_bytes().count(b"ftlpu.column_program") != expected:
+        raise AssertionError("unexpected number of column programs")
+    audit.update(tasks=tasks, image=digest(image), package=digest(package),
+                 inputs=[digest(p) for p in (out / "inputs.txt").read_text().splitlines()],
+                 status="verified_static_only")
+    save()
+    if not args.runner:
+        return
+    runner = args.runner.resolve()
+    exporter = args.exporter.resolve()
+    actual = out / "actual"
+    audit.update(runner=digest(runner), exporter=digest(exporter), reference=digest(args.reference))
+    run([str(runner), "--package", str(package), str(out / "inputs.txt"), str(actual)], "execution")
+    shutil.copyfile(out / "execution.log", actual / "execution.log")
+    shutil.copyfile(target, actual / "target_config.json")
+    for index in range(len(tasks)):
+        task = actual / f"task{index}"
+        run([str(exporter), str(task / "actual.runtime.ftlpu"), str(task / "runtime_icu_programs"),
+             "--pre-execution-dir", str(task / "actual.pre_execution"), "--compute-imem-segments"],
+            f"export-{index}")
+    output = actual / "output0.bin"
+    reference = args.reference.read_bytes()
+    data = output.read_bytes()
+    if args.reference.suffix == ".f32":
+        reference_ok = (reference[0::4] == reference[1::4] == bytes(m*k)
+                        and data[0::2] == reference[2::4] and data[1::2] == reference[3::4])
+    else:
+        reference_ok = data == reference
+    if len(data) != m*k*2 or not reference_ok:
+        raise AssertionError("raw device output mismatch")
+    audit.update(status="bit_exact", outputs=[digest(output)], pipeline=digest(actual / "runtime.pipeline.csv"))
+    save()
+
+
+if __name__ == "__main__":
+    main()

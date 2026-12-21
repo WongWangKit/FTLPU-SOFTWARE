@@ -1360,7 +1360,8 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
   // final word: no padding lane can flow into a live result lane.
   const bool gate=node.inputs.size()==1 &&
       llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op).getKind()=="silu";
-  const bool product=i==1 && node.function->hasAttr("ftlpu.resident_narrow_product");
+  const bool product=(i==1 && node.function->hasAttr("ftlpu.resident_narrow_product")) ||
+      node.function->hasAttr("ftlpu.column_swiglu");
   if (allowFifoIdentity && (gate || product) && source.mirroredJoin &&
       (source.gatheredFifo || needsMirroredAssembly(source)) &&
       wanted=="fp16_pair_planar" && text(node.in[i],"hemisphere")=="both" &&

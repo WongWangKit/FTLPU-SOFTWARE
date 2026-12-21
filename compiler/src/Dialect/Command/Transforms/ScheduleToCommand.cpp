@@ -427,6 +427,30 @@ void lower_native_vxm_frames(mlir::OpBuilder& builder, mlir::Location loc,
             command.resident.accumulate = reduce;
             command.resident.output_each = stream;
         }
+        if (op->hasAttr("ftlpu.column_program")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+            auto attr=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");
+            if (!attr || op.getFrames()!=1 || op.getGlobalWord() || op.getActiveMask() ||
+                mask || !command.resident.output_each || !immediate ||
+                llvm::any_of(local,[](auto x){return x!=0;}) ||
+                llvm::any_of(*immediate,[](auto x){return x!=0;}))
+                throw std::invalid_argument("invalid VXM column domain");
+            auto a=attr.asArrayRef();
+            auto decoded=decode_vxm_program_image(std::vector<uint32_t>(a.begin(),a.end()));
+            if (decoded.second!=1 || decoded.first.runs.size()!=1)
+                throw std::invalid_argument("expected one column program");
+            auto &run=decoded.first.runs.front();
+            if (run.start || run.per_token || !run.command.columns ||
+                run.command.resident.count!=command.resident.count ||
+                run.command.resident.interval!=command.resident.interval ||
+                op.getFrameInterval()<=vxm_column_last_result(*run.command.columns,
+                    command.resident.count,command.resident.interval)+hw::kTileRows)
+                throw std::invalid_argument("inconsistent column timing");
+            command=run.command;
+#else
+            throw std::invalid_argument("experimental VXM column target required");
+#endif
+        }
         validate_vxm_command(command);
         const auto frames = op.getFrames(), interval = op.getFrameInterval(), start = op.getCycle();
         if (!frames || frames > kVxmProgramMaxRuns - program.runs.size())

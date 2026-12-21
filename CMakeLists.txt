@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 
 project(FTLPU_SOFTWARE LANGUAGES CXX)
 
+option(FTLPU_EXPERIMENTAL_VXM_COLUMNS "Build the explicit column VXM extension" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_COLUMNS=1)
+endif()
+
 option(FTLPU_ENABLE_ADDRESS_SANITIZER
     "Instrument FTLPU compiler and runtime targets with AddressSanitizer" OFF)
 

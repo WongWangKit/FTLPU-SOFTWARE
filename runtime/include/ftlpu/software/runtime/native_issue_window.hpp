@@ -43,6 +43,18 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
             const auto [vxm, rows] = decode_vxm_program_image(image.words);
             for (const auto& run : vxm.runs) {
                 const auto& cmd = run.command.resident;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                if (run.command.columns) {
+                    // The common drain guard already includes superlane skew.
+                    // The final execute pulse may precede the last ALU by
+                    // many hops. Reserve through the last result on SL0.
+                    const auto count = cmd.count * (run.per_token ? rows : 1u);
+                    const auto last = std::uint64_t(run.start) +
+                        vxm_column_last_result(*run.command.columns, count, cmd.interval);
+                    visit("NVX2", image.unit, std::uint64_t(run.start), last);
+                    continue;
+                }
+#endif
                 reserve("NVX1", run.start, std::uint64_t(cmd.count) * (run.per_token ? rows : 1),
                         cmd.interval, 0);
             }
@@ -120,7 +132,7 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
     bool valid = true;
     auto first_vector = std::numeric_limits<std::uint64_t>::max();
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1") {
+        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX2") {
             first_vector = std::min(first_vector, begin);
             return;
         }
@@ -159,7 +171,8 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
     bool valid = true, mxm = false;
     std::set<std::uint64_t> vectors;
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1") vectors.insert(begin);
+        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX2")
+            vectors.insert(begin);
         else mxm = true;
         // Includes all repeats, even an apparently idle gap inside a run.
         const auto next = floors.upper_bound(begin);

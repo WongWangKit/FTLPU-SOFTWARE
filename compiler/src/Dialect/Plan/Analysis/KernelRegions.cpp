@@ -498,7 +498,11 @@ KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::Decode
   }
   // Preserve the BF16 SiLU boundary while letting the product consume it
   // at the native multiplier input. A public or shared activation stays live.
-  if (model.throughput().native_vxm_activations)
+  if (model.throughput().native_vxm_activations
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+      || function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_columns")
+#endif
+      )
     for (auto silu : function.front().getOps<kernel::VectorAluOp>()) {
       if (silu.getKind()!="silu" || !silu.getResult().hasOneUse() ||
           !silu.getLhs().getType().getElementType().isBF16() ||
@@ -1393,7 +1397,9 @@ static ArrayAttr ordinaryVectorChains(Function f, const target::LPUTargetModel &
             schedule::vectorIssueColumns(stages,true).size()!=stages.size()) return {};
     }
     for (auto op:original)
-        if (!weightedProduct && !nativeSilu && !llvm::StringSwitch<bool>(op.getKind())
+        if (!weightedProduct && !nativeSilu &&
+            !(f->hasAttrOfType<UnitAttr>("ftlpu.column_swiglu") && op.getKind()=="silu") &&
+            !llvm::StringSwitch<bool>(op.getKind())
                 .Case("add",true).Case("subtract",true).Case("multiply",true).Case("negate",true)
                 .Case("max",true).Case("min",true).Case("exp",true).Case("log",true)
                 .Case("reciprocal",true).Case("rsqrt",true).Case("bypass",true).Case("cast",true)

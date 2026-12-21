@@ -1988,10 +1988,34 @@ void validate_native_compute_images(const BinaryProgram& program)
                 decode_mxm_program_image(image.words).program.unit != image.unit)
                 throw std::invalid_argument("invalid native MXM unit");
             break;
-        case NativeComputeImage::Kind::Vxm:
+        case NativeComputeImage::Kind::Vxm: {
             if (image.unit != 0) throw std::invalid_argument("invalid native VXM unit");
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+            const auto [vxm, rows] = decode_vxm_program_image(image.words);
+            for (const auto& run : vxm.runs) {
+                if (!run.command.columns) continue;
+                const auto& h = program.hardware;
+                if (h.vxm_alus != 16 || h.streams_per_direction != 32 ||
+                    h.tile_rows != hw::kTileRows || h.lanes_per_tile != hw::kLanesPerTile)
+                    throw std::invalid_argument("NVX2 target geometry mismatch");
+                const auto& cmd = run.command.resident;
+                const auto count = cmd.count * (run.per_token ? rows : 1u);
+                const auto last = std::uint64_t(run.start) +
+                    vxm_column_last_result(*run.command.columns, count, cmd.interval);
+                // The binary horizon is the final SL0 issue/result cycle.
+                // Barrier admission also accounts for all remaining lanes.
+                if (last > program.max_cycle)
+                    throw std::invalid_argument("NVX2 result beyond executable horizon");
+                for (const auto& barrier : program.barriers)
+                    if (barrier.stop_cycle > run.start &&
+                        barrier.stop_cycle < last + h.tile_rows + 1)
+                        throw std::invalid_argument("NVX2 command crosses common barrier");
+            }
+#else
             (void)decode_vxm_program_image(image.words);
+#endif
             break;
+        }
         default:
             throw std::invalid_argument("unknown native compute image kind");
         }

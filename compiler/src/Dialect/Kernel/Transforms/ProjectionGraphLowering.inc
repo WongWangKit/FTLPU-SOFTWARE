@@ -304,6 +304,14 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   // Check the logical word mapping before tiling; the handoff verifier
   // independently checks actual mirrored ports before accepting this plan.
   const bool segmentedActivation = [&] {
+    // Preserve the existing W8 grouping and accumulator chain for direct
+    // column drains. Segmented input selects a different row tiling before
+    // the physical word owners and the final projection ports are known.
+    if (columnStreams && !input.external() && !input.refs.empty()) {
+      const auto src=input.refs.front();
+      if (src.node>=0 && nodes.at(src.node).function &&
+          nodes.at(src.node).function->hasAttr("ftlpu.column_swiglu")) return false;
+    }
     if ((!limits.allow_bands && !attributes.get("acc_reduction")) || !blockScales ||
         quantizeActivation || input.external() ||
         input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
@@ -466,13 +474,21 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           const auto ref=input.refs[col];
           if(ref.node<0 || ref.output || ref.index) {matched=false;break;}
           const auto &source=nodes.at(ref.node);
-          matched=source.pairedColumnReader>=0 && source.outputs.size()==1 &&
-              source.outputs.front().shape==V{tile/2,2*tile} &&
-              source.outputs.front().dtype=="bf16" && source.replicateColumns;
+          // Both forms produce a complete mirrored word. The split
+          // producer packs the second half into the next column, while
+          // column programs drain a row-major word. The physical linker
+          // still proves the two owners and their actual ports.
+          const bool split=source.pairedColumnReader>=0 && source.replicateColumns &&
+              source.outputs.size()==1 && source.outputs.front().shape==V{tile/2,2*tile};
+          const bool whole=columnStreams && source.residentActivationTileCommands==1 &&
+              source.function && source.function->hasAttr("ftlpu.column_swiglu") &&
+              source.outputs.size()==1 && source.outputs.front().shape==V{tile,tile};
+          matched=(split || whole) && source.outputs.front().dtype=="bf16";
           for(I row=0;matched && row<tile;++row)for(I lane=0;lane<tile;++lane) {
             const auto r=input.refs[row*k+col+lane];
             if(r.node!=ref.node || r.output ||
-                r.index!=(row%(tile/2))*2*tile+(row/(tile/2))*tile+lane) {
+                r.index!=(split ? (row%(tile/2))*2*tile+(row/(tile/2))*tile+lane
+                                : row*tile+lane)) {
               matched=false;break;
             }
           }

@@ -177,6 +177,7 @@ Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string
   return planarAlu(name,a,a,kind,true,value,dtype);
 }
 
+bool columnStreams=false;
 // Tile the logical activation before physical allocation. Keep cast and
 // multiply as two explicit SSA operations with a single shared boundary.
 Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &up) {
@@ -193,19 +194,21 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
       const I count=std::min(word,gate.shape[1]-c);
       auto lhs=alignActivationColumns(sliceColumns(g,c,count),tile+".gate",openedGate);
       auto rhs=alignActivationColumns(sliceColumns(u,c,count),tile+".up",openedUp);
-      auto active=planarImmediate(tile+".silu",lhs,"silu",0.f,"f32");
+      auto active=columnStreams?lhs:planarImmediate(tile+".silu",lhs,"silu",0.f,"f32");
       auto irType=[&](const Tensor &t){std::string text;llvm::raw_string_ostream os(text);type(&context,t).print(os);return text;};
       const auto full=irType(active), narrow=irType(rhs);
+      const std::string contract=columnStreams?"ftlpu.column_swiglu":"ftlpu.resident_narrow_product";
+      const std::string activation=columnStreams?"silu":"cast";
       const auto source="module {func.func @product(%a:"+full+",%b:"+narrow+") -> "+narrow+
-          " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule, ftlpu.resident_narrow_product} {"
-          "%x=ftlpu.kernel.vector_alu %a,%a {kind=\"cast\",reduce=false,use_immediate=true,immediate=0.0:f32} : ("+full+","+full+")->"+narrow+
+          " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule, "+contract+"} {"
+          "%x=ftlpu.kernel.vector_alu %a,%a {kind=\""+activation+"\",reduce=false,use_immediate=true,immediate=0.0:f32} : ("+full+","+full+")->"+narrow+
           " %y=ftlpu.kernel.vector_alu %x,%b {kind=\"multiply\",reduce=false,use_immediate=false,immediate=0.0:f32} : ("+narrow+","+narrow+")->"+narrow+
           " return %y:"+narrow+"}}";
       Tensor result;result.shape=rhs.shape;result.dtype="bf16";
       cols.push_back(add(tile+".product",source,{active,rhs},{result})[0]);
       // Each of the two resident commands writes every row independently.
       // The BF16 product is the cut point; the FP32 temporary stays local.
-      nodes.back().residentActivationTileCommands=2;
+      nodes.back().residentActivationTileCommands=columnStreams?1:2;
     }
     bands.push_back(concat(cols,1));
   }
