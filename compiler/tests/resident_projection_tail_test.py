@@ -348,6 +348,7 @@ def check_projection_bands(graph, ops, frames, compute):
     homes = {a["name"]: a for a in graph["memory_resource_allocations"]}
     split = [a for a in homes if a.endswith(":-760")]
     assert len(split) == 16
+    transfers = []
     consumers = set()
     for name in split:
         tile = int(name.split(".")[1].split(":")[0])
@@ -397,8 +398,10 @@ def check_projection_bands(graph, ops, frames, compute):
                         assert write["cycle"] + plane // 4 == start + 106 + h * 80
                         assert read["cycle"] + plane // 4 == first + 35 + byte // 2
                         assert write["cycle"] + 80 + 19 + 12 <= read["cycle"]
+                        transfers.append((write, read, start, pair, h, first))
     assert len(consumers) == 32
     assert len({name for name, _ in consumers}) == 24
+    return transfers
 
 
 def check_captures(root):
