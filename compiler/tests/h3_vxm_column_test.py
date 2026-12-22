@@ -28,11 +28,21 @@ def main():
                      help="Pair packed Up and Gate W8 words on sibling MXMs")
     cli.add_argument("--pair-overlap", action="store_true",
                      help="Schedule the paired inputs inside independent first K pages")
+    for key in ("split-results", "aligned-weights", "ii1", "local-inputs"):
+        cli.add_argument("--" + key, action="store_true")
     cli.add_argument("--legacy", action="store_true", help="Leave the extension disabled")
     cli.add_argument("--runner", type=Path)
     cli.add_argument("--exporter", type=Path)
     cli.add_argument("--reference", type=Path, help="Exact BF16 bytes or BF16 expanded to .f32")
     args = cli.parse_args()
+    if args.local_inputs and not (args.ii1 and args.aligned_weights):
+        cli.error("--local-inputs requires --ii1 and --aligned-weights")
+    if args.aligned_weights and not args.split_results:
+        cli.error("--aligned-weights requires --split-results")
+    if args.split_results and not args.pair_w1:
+        cli.error("--split-results requires --pair-w1")
+    if args.ii1 and args.legacy:
+        cli.error("--ii1 requires NVX2")
     if args.pair_overlap and not args.pair_w1:
         cli.error("--pair-overlap requires --pair-w1")
     if args.pair_w1 and not args.pipeline:
@@ -46,7 +56,14 @@ def main():
     target = args.target.resolve()
     kernel = args.kernel.read_text(encoding="utf-8")
     marker = "ftlpu.experimental_vxm_columns"
-    if (marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or
+    extensions = {
+        "split_results": b"incompatible saved MXM result policy",
+        "aligned_weights": b"incompatible saved W8 scale boundary",
+        "ii1": b"incompatible VXM column throughput",
+        "local_inputs": b"incompatible column input ownership",
+    }
+    if (any("ftlpu.experimental_vxm_" + k in kernel for k in extensions) or
+            marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or
             "ftlpu.experimental_vxm_pair_w1" in kernel or
             "ftlpu.experimental_vxm_pair_overlap" in kernel or '"' in out.as_posix()):
         raise ValueError("expected an unmarked Kernel and a plain directory name")
@@ -57,6 +74,9 @@ def main():
         prefix = "ftlpu.experimental_vxm_pair_w1, " + prefix
     if args.pair_overlap:
         prefix = "ftlpu.experimental_vxm_pair_overlap, " + prefix
+    for key in extensions:
+        if getattr(args,key):
+            prefix = "ftlpu.experimental_vxm_" + key + ", " + prefix
     kernel, changed = re.subn(r'ftlpu\.artifact_directory = "[^"]+"',
                               prefix + 'ftlpu.artifact_directory = "' + out.as_posix() + '"', kernel)
     if changed != 1:
@@ -105,6 +125,16 @@ def main():
         run(common + ["--input-plan", bad.name] + replay, "reject", b"incompatible saved VXM column target")
         if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
             raise AssertionError("target mismatch produced an executable")
+    for key, reason in extensions.items():
+        name = "ftlpu.plan.vxm_" + key
+        if getattr(args,key) != (name in plan):
+            raise AssertionError("wrong policy for " + name)
+        if name in plan:
+            bad = out / ("invalid-" + key + ".mlir")
+            bad.write_text(plan.replace(name, "ftlpu.removed_" + key), encoding="utf-8")
+            run(common + ["--input-plan", bad.name] + replay, "reject-" + key, reason)
+            if (out / "tasks.json").exists() or (out / "model.ftlpum").exists():
+                raise AssertionError("mismatched policy produced a package")
     pairing = "ftlpu.plan.vxm_pair_w1"
     if args.pair_w1 != (pairing in plan):
         raise ValueError("W1 pairing policy mismatch in Plan")

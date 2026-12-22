@@ -180,7 +180,7 @@ static void schedulePairedWindowLookahead(Planner &p,std::vector<Tensor> &output
 static const llvm::StringRef projectionOverlapFlags[]={
     "projection_solve_overlap","projection_conv_overlap","activation_page_overlap",
     "paired_sum_overlap","projection_vector_overlap","projection_consumer_overlap",
-    "paired_w8_stripes","reserved_sibling_weight","paired_planar_drain","paired_activation_ports","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
+    "paired_w8_stripes","reserved_sibling_weight","paired_planar_drain","paired_activation_ports","split_mxm_results","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
 
 // Keep the K order and physical owner fixed across a page boundary.
 // Intervening activation tiles may not touch the accumulator or drain
@@ -195,7 +195,8 @@ static bool residentPageRoute(Node &node) {
   auto native=node.function.getOps<fc::schedule::NativeW8TileOp>();
   return !native.empty() && llvm::all_of(native,[](auto tile) {
     return tile.getActivationStream()==30 &&
-        (tile.getResultStream()==44 || (tile.getUnitId()%2==1 && tile.getResultStream()==46)) &&
+        (tile.getResultStream()==44 || (tile.getUnitId()%2==1 &&
+          (tile.getResultStream()==46 || tile.getResultStream()==40))) &&
         (tile.getWeightStream()==24 || tile.getWeightStream()==26);
   });
 }
@@ -1428,7 +1429,13 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
         // A packed projection has internal BF16 consumers. The two local
         // groups can share one activation read on the last K block when
         // all consumers can select the owning bank of each N word.
-        bool localDrain=p.packActivationScales && n.inputs[0].external() &&
+        // Result bases are per MXM, fixed across W1 BF16 and W2 FP32.
+        // A bank split is a separate decision: only BF16 readers proven
+        // below can consume both simultaneous writes directly.
+        const bool split=p.splitMxmResults && flags.get("resident_activation_overlap") &&
+            flags.get("resident_product_overlap");
+        if(split)flags.set("split_mxm_results",b.getBoolAttr(true));
+        bool localDrain=(p.packActivationScales || split) && n.inputs[0].external() &&
             flags.get("resident_activation_overlap") && flags.get("paired_w8_stripes") &&
             n.outputs.size()==1 && n.outputs[0].dtype=="bf16" &&
             p.target.memory().banks_per_slice==2;
@@ -1440,6 +1447,9 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
           for(const auto &reader:p.nodes)for(const auto &v:reader.inputs)
             for(auto src:v.refs.producers())if(src.first==id) {
               used=true;
+              if(split && reader.function && reader.function->hasAttr("ftlpu.column_swiglu") &&
+                 reader.inputs.size()==2 && p.localColumnPair(reader.inputs[0],reader.inputs[1]))
+                continue;
               if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
                  v.shape.size()==2 && v.shape[1]<=width))localDrain=false;
             }
@@ -1568,6 +1578,11 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       if (paired && (!paired.getValue() || reserved || !supportsPairedSweep(p,task.getConfig())))
         fail();
       if (reserved && (!reserved.getValue() || !privatePorts || !w8)) fail();
+      const auto split=saved.getAs<mlir::BoolAttr>("split_mxm_results");
+      if(bool(split)!=p.splitMxmResults || (split && (!split.getValue() ||
+         !w8 || !saved.contains("resident_product_overlap") ||
+         !saved.contains("resident_activation_overlap") || saved.contains("paired_activation_ports"))))
+        throw std::runtime_error("inconsistent disjoint MXM result ports in saved Plan");
       hasPaired|=bool(paired);
       hasReservation|=bool(reserved);
       missingReservation|=w8 && !paired && !reserved;

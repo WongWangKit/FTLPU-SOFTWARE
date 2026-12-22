@@ -64,7 +64,51 @@ class Capture:
         return self.z.read(name) if self.z else (self.actual / name).read_bytes()
 
 
-def columns(read, commands, intermediate, actual):
+def policy_marker(path, option):
+    root = path if (path/"kernel.mlir").is_file() else path.parent
+    def marked(name, attr):
+        if not (root/name).is_file():
+            return False
+        with (root/name).open(encoding="utf-8") as f:
+            head = f.readline() if name == "plan.mlir" else f.read(8192)
+        hits = re.findall(r"\b" + re.escape(attr) + r"\b\s*(.)", head)
+        check(not hits or hits in ([","], ["}"]), f"invalid {attr} unit attribute")
+        return bool(hits)
+    enabled = marked("kernel.mlir", "ftlpu.experimental_vxm_"+option)
+    check(enabled == marked("plan.mlir", "ftlpu.plan.vxm_"+option),
+          f"Kernel/Plan {option} disagreement")
+    return enabled
+
+
+def column_interval(path):
+    """Legacy exports default to II=8. II=1 must be explicit in both source and Plan."""
+    return 1 if policy_marker(path, "ii1") else 8
+
+
+def local_words(path, commands):
+    """Map NVX2 PCs to full W1 words. The padded last pair still uses multicast."""
+    if not policy_marker(path, "local_inputs"):
+        return {}
+    check(all(policy_marker(path, option) for option in
+              ("pair_w1", "split_results", "aligned_weights", "ii1")),
+          "local inputs require aligned split W1 and II1")
+    root = path if (path/"graph_plan.json").is_file() else path.parent
+    graph = json.loads((root/"graph_plan.json").read_bytes())
+    words = {}
+    for node in graph["nodes"]:
+        m = re.fullmatch(r"ffn\.product\.r0\.c(\d+)\.product", node["name"])
+        if not m:
+            continue
+        c = int(m[1])
+        pc, = (int(r["pc"]) for r in commands if r.get("isa") == "NVX2"
+               and node["nominal_start"] <= int(r["accept_cycle"]) < node["nominal_end"])
+        check(not c%320 and pc not in words, "unaligned or duplicate column word")
+        words[pc] = c//320
+    check(len(words) == 45 and set(words.values()) == set(range(45)), "W1 local word coverage")
+    return {pc:w for pc,w in words.items() if w < 44}
+
+
+def columns(read, commands, intermediate, actual, expected_ii=8, direct=None):
     raw = read(ICU + "nvx2_0.imem.bin")
     check(len(raw) % 4 == 0 and len(raw) <= 4 * (3 + 25 * 4096), "VXM capacity")
     check(actual.count(raw) == 1, "VXM image not unique in linked program")
@@ -92,9 +136,13 @@ def columns(read, commands, intermediate, actual):
                                   ("accept_cycle", "repeat", "interval", "active_mask")]
         cols = table[pc]
         check(cmd["isa"] == "NVX2" and set(cols) == set(CHAIN) and
-              count == 320 and ii >= 8 and cmd["flags"] == "6" and
+              count == 320 and ii == expected_ii and cmd["flags"] == "6" and
               mask == sum(1 << k for k in CHAIN), f"column run {pc}")
         packet = [start, 2, count, ii, 2, mask]
+        local = direct is not None and pc in direct
+        # W1 same-hemisphere packing puts the lower member of each pair
+        # on East, and the higher one on West. The result port stays fixed.
+        input_pair = 8*(direct[pc] % 2) if local else 0
         samples, issues = {}, {}
         for j, row in sorted(cols.items()):
             op, lhs, rhs = CHAIN[j]
@@ -122,7 +170,7 @@ def columns(read, commands, intermediate, actual):
                     hops = j - arg + (30 if j < arg else 0)
                     delay = issue - int(time) - hops
                 elif arg and arg.startswith("s"):
-                    kind, index, fmt, hops = "Stream", int(arg[1:]), "BF16", 1
+                    kind, index, fmt, hops = "Stream", input_pair+int(arg[1:]), "BF16", 1
                     time = row[side + "_source_offset"]
                     check(int(time) >= 2 and samples.setdefault(index, int(time)) == int(time),
                           f"stream sample {pc}/{j}")
@@ -142,8 +190,10 @@ def columns(read, commands, intermediate, actual):
                 packed |= v << (14 * k)
             packet.extend([packed, *literals])
         check(size == len(packet) and words[pos:pos+size] == packet, f"NVX2 binary PC {pc}")
+        check(samples == {input_pair:36,input_pair+1:36}, f"PC {pc} MAX operand sample")
         pos += size
         frames[pc] = dict(start=start, rows=count, interval=ii, samples=samples,
+                          input_pair=input_pair, local=local,
                           issues=issues, result=int(cols[1]["result_offset"]))
     check(pos == len(words) and set(frames) == set(table) and
           len(frames) == (intermediate+319)//320, "column coverage")
@@ -165,6 +215,9 @@ def memory(capture, frames):
     for byte in (0, 1):
         routes["E", "Read", f"W{byte}"] = ("gate", byte)
         routes["E", "Read", f"W{2+byte}"] = ("up", byte)
+        if any(f["input_pair"] for f in frames.values()):
+            routes["W", "Read", f"W{16+byte}"] = ("gate", byte)
+            routes["W", "Read", f"W{18+byte}"] = ("up", byte)
         routes["W", "Write", f"E{byte}"] = ("result", byte)
         routes["W", "Read", f"W{20+byte}"] = ("mirror_read", byte)
         routes["E", "Write", f"E{20+byte}"] = ("mirror_write", byte)
@@ -190,7 +243,7 @@ def memory(capture, frames):
             hop = {"gate": -offset, "up": -offset, "result": offset,
                    "mirror_read": 0, "mirror_write": 2*offset}[path[0]]
             key = (side, op, sl, bank, stream, int(fields["command_ordinal"]))
-            available[path, int(row["start_cycle"]) - hop].append((key, row, fields))
+            available[path, side, int(row["start_cycle"]) - hop].append((key, row, fields))
     expected = {}
     for pc, frame in frames.items():
         start, n, ii = (frame[k] for k in ("start", "rows", "interval"))
@@ -199,10 +252,13 @@ def memory(capture, frames):
         layout, macros = {}, []
         for tag in ("gate", "up", "result", "mirror_read", "mirror_write"):
             step = 1 if tag.startswith("mirror") else ii
-            at = (start + frame["samples"][int(tag == "up")] if tag in ("gate", "up")
+            pair = frame["input_pair"]
+            expected_side = ("W" if pair else "E") if tag in ("gate", "up") else (
+                "E" if tag == "mirror_write" else "W")
+            at = (start + frame["samples"][pair+int(tag == "up")] if tag in ("gate", "up")
                   else result if tag == "result" else ready)
             for b in (0, 1):
-                items = available[(tag, b), at]
+                items = available[(tag, b), expected_side, at]
                 check(len(items) == 1, f"PC {pc} missing/ambiguous {tag} byte {b} at {at}")
                 key, row, fields = items[0]
                 side, op, sl, bank, stream, ordinal = key
@@ -216,8 +272,8 @@ def memory(capture, frames):
                 rows = [base+i*si+j*sj for j in range(g) for i in range(m)]
                 check(0 <= sl-b < 43 and bank in (0, 1) and 0 <= min(rows)
                       and max(rows) < 2048 and len(set(rows)) == n, f"bad MEM rows {key}")
-                if tag not in ("gate", "up"):
-                    check(rows == list(range(base, base+n)), f"bad output progression {key}")
+                if frame["local"] or tag not in ("gate", "up"):
+                    check(rows == list(range(base, base+n)), f"bad MEM row progression {key}")
                 address = (sl-b, bank, rows)
                 check(layout.setdefault(tag, address) == address, f"byte-plane split {key}")
                 if tag.startswith("mirror"):
@@ -229,6 +285,11 @@ def memory(capture, frames):
                 macros.append(dict(role=tag, byte=b, side=side, op=op, slice=sl, bank=bank,
                                    stream=stream, pc=ordinal, first=first, last=last,
                                    interval=step, count=n))
+        if frame["local"]:
+            gs, gb, gr = layout["gate"]
+            us, ub, ur = layout["up"]
+            check(gs == us and gb != ub and gr[0] == ur[0]+n and ii == 1,
+                  f"PC {pc} unpaired direct W1 read")
         frame["mem_macros"] = macros
         frame["memory"] = {tag: dict(slice=sl, bank=bank, first=rows[0], last=rows[-1],
                                       rows_sha256=sha(np.asarray(rows, dtype="<u2").tobytes()))
@@ -374,7 +435,8 @@ def metrics(path, reference, hidden, intermediate, require_columns):
     commands = list(csv_rows(vxm))
     check(runs and commands, "missing execution programs")
     if require_columns or "isa" in commands[0]:
-        frames, image = columns(read, commands, intermediate, actual)
+        frames, image = columns(read, commands, intermediate, actual, column_interval(path),
+                                local_words(path, commands))
     else:
         frames, image = {}, None
     mem = memory(capture, frames)
@@ -393,6 +455,8 @@ def metrics(path, reference, hidden, intermediate, require_columns):
                   output_ready=end, diagnostic=diagnostic, output=sha(output),
                   compared_bf16=320*hidden, mismatches=0, commands=len(commands),
                   compute_runs=len(runs), frames=frames, column_count=len(frames),
+                  local_input_frames=sum(f["local"] for f in frames.values()),
+                  column_interval=column_interval(path) if frames else None,
                   column_slots=len(CHAIN)*320*len(frames), matched_mem_macros=len(mem),
                   matched_mem_issues=sum(map(len, mem.values())),
                   overlap=int(np.count_nonzero((matrix > 0) & (vector > 0) & net)),
@@ -425,12 +489,22 @@ def main():
     args.add_argument("--reference", type=Path, required=True)
     args.add_argument("--hidden", type=int, default=None)
     args.add_argument("--intermediate", type=int, default=None)
+    args.add_argument("--require-ii1", action="store_true")
+    args.add_argument("--require-local-inputs", action="store_true")
+    args.add_argument("--require-same-runner", action="store_true")
     opts = args.parse_args()
+    check(not opts.require_ii1 or column_interval(opts.candidate) == 1, "missing II1 policy")
+    check(not opts.require_local_inputs or policy_marker(opts.candidate, "local_inputs"),
+          "missing local-input policy")
+    check(not opts.require_same_runner or opts.baseline, "need a runner baseline")
     ref = opts.reference.read_bytes()
     candidate, after = metrics(opts.candidate, ref, opts.hidden, opts.intermediate, True)
     report = dict(candidate=after, reference=sha(ref), sequence=320, mxm_units=4, vxm_columns=16)
     if opts.baseline:
         baseline, before = metrics(opts.baseline, ref, after["hidden"], after["intermediate"], False)
+        if opts.require_same_runner:
+            for k in ("runner", "exporter"):
+                check(candidate.get(k) and candidate[k] == baseline.get(k), f"different or missing {k}")
         for k in ("target", "outputs", "persistent_state"):
             check(candidate[k] == baseline[k], f"baseline differs at {k}")
         if "logical_inputs" in candidate and "logical_inputs" in baseline:

@@ -331,7 +331,29 @@
         if (auto selected=serialMatrixReads.find({ni,idx}); selected!=serialMatrixReads.end()) {
           const auto &contract=selected->second.contract;
           const auto home=cache.at({firstRef.node,firstRef.output});
-          if (contract=="read_mxm_weight_columns") {
+          if (contract=="read_sibling_projection_word") {
+            const I w=s.target.memory().bytes_per_word;
+            const auto planes=slices(home);
+            const I group=firstRef.index/(2*w);
+            const I row=field(home,"base_row")+group*w;
+            if(node.inputs.size()!=2 || !planner.localColumnPair(node.inputs[0],node.inputs[1]) ||
+               text(home,"kind")!="fp16_hemisphere_pair_planar" || text(home,"hemisphere")!="both" ||
+               field(home,"bank_tile_rows")!=w || field(home,"instruction_count")!=2*w ||
+               field(home,"address_stride")!=1 || planes.size()!=2 || planes[1]!=planes[0]+1 ||
+               group!=1-idx || row<0 || row+w>s.target.memory().words_per_bank)
+              {
+                std::string reason;
+                llvm::raw_string_ostream os(reason);
+                os<<"invalid local sibling MXM word at "<<node.name<<" operand "<<idx
+                  <<" word "<<firstRef.index/w<<" layout "<<home;
+                throw GraphSramAllocationFailure(os.str());
+              }
+            const auto side=(firstRef.index/w)%2?"west":"east";
+            auto view=s.placement("fp16_pair_planar",planes,side,field(home,"bank")^group,row,w);
+            node.in[idx]=view;
+            for(auto &slot:node.inputSlots[idx])slot.set(view);
+            node.stagedInputs[idx]=true;
+          } else if (contract=="read_mxm_weight_columns") {
             if (!planMxmWeightColumns(ni,idx)) {
               std::string detail;
               llvm::raw_string_ostream os(detail);
@@ -1890,7 +1912,7 @@
         // row pieces. The allocator reserves both banks before choosing rows.
         bool pairedDrain=false;
         if (oi==0 && finals.size()==1 && node.outputs[oi].dtype=="bf16" &&
-            (node.residentWaveHead>=0 || (planner.packActivationScales && residentPageRoute(node)) ||
+            (node.residentWaveHead>=0 || ((planner.packActivationScales || planner.splitMxmResults) && residentPageRoute(node)) ||
              (ni+1==I(planner.nodes.size()) && finals.front().shape==node.outputs[oi].shape)) &&
             text(node.out[oi],"kind")=="fp16_hemisphere_pair_planar") {
           auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(node.outputSlots[oi].op);

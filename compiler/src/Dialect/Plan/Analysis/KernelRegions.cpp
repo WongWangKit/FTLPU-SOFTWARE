@@ -910,7 +910,7 @@ mlir::DictionaryAttr linearProjectionConfig(kernel::MatmulOp op,int64_t tile,boo
         if (op->hasAttr("ftlpu.triton_overlap_weights")) flags.set("overlap_weights",b.getBoolAttr(true));
     }
     if (isa<Float8E4M3FNType>(op.getRhs().getType().getElementType()) || op->hasAttr("rhs_block_scales"))
-        for (const char *key:{"rhs_scale_west","rhs_block_scales","graph_live_output_columns","graph_pair_order_reversed","acc_reduction"})
+        for (const char *key:{"rhs_scale_west","rhs_block_scales","rhs_scale_split","rhs_second_scales","graph_live_output_columns","graph_pair_order_reversed","acc_reduction"})
             if (auto value=op->getAttr(key)) flags.set(key,value);
     if (replicated || op->hasAttr("ftlpu.replicated_narrow_pair")) flags.set("replicated_result",b.getBoolAttr(true));
     if (op->hasAttr("ftlpu.replicated_narrow_pair"))

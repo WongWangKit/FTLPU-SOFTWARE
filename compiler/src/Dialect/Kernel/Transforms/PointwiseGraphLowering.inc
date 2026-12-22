@@ -178,6 +178,28 @@ Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string
 }
 
 bool columnStreams=false,columnPipeline=false,columnPairW1=false,columnInputOverlap=false;
+bool splitMxmResults=false, alignPackedWeights=false, pipelinedColumns=false, localColumnInputs=false;
+// A complete sibling pair is consumed on the hemisphere that owns both
+// words. The tail maps to two different hemispheres and is handled by
+// the ordinary joins. No inferred zeros or non-unit affine views.
+bool localColumnPair(const Tensor &gate,const Tensor &up) const {
+  const I w=target.memory().bytes_per_word;
+  if(!localColumnInputs || gate.external() || up.external() ||
+     gate.shape!=V{w,w} || up.shape!=gate.shape || gate.dtype!="bf16" || up.dtype!="bf16")return false;
+  const auto ref=up.refs.front();
+  if(ref.node<0 || ref.output || (ref.index!=0 && ref.index!=w))return false;
+  const auto &node=nodes.at(ref.node);
+  if(!node.module || node.outputs.size()!=1 || node.outputs[0].shape!=V{w,4*w} ||
+     node.outputs[0].dtype!="bf16")return false;
+  for(I j=0;j<w*w;++j) {
+    const I at=(j/w)*4*w+ref.index+j%w;
+    const auto a=gate.refs[j], b=up.refs[j];
+    if(a.node!=ref.node || b.node!=ref.node || a.output || b.output ||
+       b.index!=at || a.index!=at+2*w)return false;
+  }
+  return true;
+}
+std::set<I> alignedPairTails, alignedProductTails;
 // Tile the logical activation before physical allocation. Keep cast and
 // multiply as two explicit SSA operations with a single shared boundary.
 Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &up) {
@@ -192,12 +214,33 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
     for (I c=0;c<gate.shape[1];c+=word) {
       const auto tile=name+".r"+std::to_string(r)+".c"+std::to_string(c);
       const I count=std::min(word,gate.shape[1]-c);
-      auto lhs=alignActivationColumns(sliceColumns(g,c,count),tile+".gate",openedGate);
-      auto rhs=alignActivationColumns(sliceColumns(u,c,count),tile+".up",openedUp);
+      auto gatePart=sliceColumns(g,c,count), upPart=sliceColumns(u,c,count);
+      // Extend only a matching pair with a generated zero-weight suffix.
+      // The physical product then supplies the entire last input word of W2.
+      if(alignPackedWeights && count<word && rows==word && !gatePart.external() && !upPart.external()) {
+        const auto a=gatePart.refs.front(), b=upPart.refs.front();
+        if(a.node>=0 && a.node==b.node && a.output==b.output &&
+           a.index==word && !b.index && alignedPairTails.count(a.node)) {
+          const auto &pair=nodes.at(a.node).outputs.at(a.output);
+          if(pair.shape!=V{rows,2*word})throw std::runtime_error("invalid physical W8 pair");
+          for(I i=0;i<rows*count;++i) {
+            const auto x=gatePart.refs[i], y=upPart.refs[i];
+            const I start=i/count*(2*word)+i%count;
+            if(x.node!=a.node || y.node!=a.node || x.output!=a.output || y.output!=a.output ||
+               x.index!=start+word || y.index!=start)throw std::runtime_error("invalid W8 pair ordering");
+          }
+          gatePart=sliceColumns(pair,word,word);
+          upPart=sliceColumns(pair,0,word);
+        }
+      }
+      const bool local=localColumnPair(gatePart,upPart);
+      auto lhs=local?gatePart:alignActivationColumns(gatePart,tile+".gate",openedGate);
+      auto rhs=local?upPart:alignActivationColumns(upPart,tile+".up",openedUp);
       auto active=columnStreams?lhs:planarImmediate(tile+".silu",lhs,"silu",0.f,"f32");
       auto irType=[&](const Tensor &t){std::string text;llvm::raw_string_ostream os(text);type(&context,t).print(os);return text;};
       const auto full=irType(active), narrow=irType(rhs);
-      const std::string contract=columnStreams?"ftlpu.column_swiglu":"ftlpu.resident_narrow_product";
+      const std::string contract=columnStreams?
+          (pipelinedColumns?"ftlpu.column_swiglu, ftlpu.pipelined_columns":"ftlpu.column_swiglu"):"ftlpu.resident_narrow_product";
       const std::string activation=columnStreams?"silu":"cast";
       const auto source="module {func.func @product(%a:"+full+",%b:"+narrow+") -> "+narrow+
           " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule, "+contract+"} {"
@@ -205,7 +248,9 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
           " %y=ftlpu.kernel.vector_alu %x,%b {kind=\"multiply\",reduce=false,use_immediate=false,immediate=0.0:f32} : ("+narrow+","+narrow+")->"+narrow+
           " return %y:"+narrow+"}}";
       Tensor result;result.shape=rhs.shape;result.dtype="bf16";
-      cols.push_back(add(tile+".product",source,{active,rhs},{result})[0]);
+      auto product=add(tile+".product",source,{active,rhs},{result})[0];
+      if(count<product.shape[1])alignedProductTails.insert(product.refs.front().node);
+      cols.push_back(count==product.shape[1]?product:sliceColumns(product,0,count));
       // Each of the two resident commands writes every row independently.
       // The BF16 product is the cut point; the FP32 temporary stays local.
       nodes.back().residentActivationTileCommands=columnStreams?1:2;

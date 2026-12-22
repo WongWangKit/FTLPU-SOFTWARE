@@ -410,6 +410,17 @@
     // before activation/temporary planning so every consumer sees a stable row.
     // A scale table can serve several token stripes. Rank candidates against
     // every known activation home before allocating the one shared upload.
+    auto scaleTable=[](mlir::DictionaryAttr cfg) {
+      auto scales=cfg.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+      if(auto second=cfg.getAs<mlir::DenseF32ArrayAttr>("rhs_second_scales")) {
+        if(!scales || second.size()*2!=scales.size() || !cfg.get("rhs_scale_split"))
+          throw std::runtime_error("invalid secondary projection scales");
+        llvm::SmallVector<float> table(scales.asArrayRef());
+        table.append(second.asArrayRef().begin(),second.asArrayRef().end());
+        return mlir::DenseF32ArrayAttr::get(cfg.getContext(),table);
+      }
+      return scales;
+    };
     llvm::DenseMap<mlir::Attribute,V> scaleActivationSlices;
     for (I n:independentProjectionScales) {
       auto home=externalVectorHomes.find({n,0});
@@ -417,7 +428,7 @@
       if (home==externalVectorHomes.end() && incoming==overlapExternalBindings.end()) continue;
       auto placement=home!=externalVectorHomes.end()?home->second:incoming->second.p;
       auto op=llvm::cast<fc::tensor::ProjectionTaskOp>(planner.nodes[n].inputSlots[0][0].op);
-      auto &ports=scaleActivationSlices[op.getConfig().get("rhs_block_scales")];
+      auto &ports=scaleActivationSlices[scaleTable(op.getConfig())];
       for (I slice:slices(placement))
         if (!llvm::is_contained(ports,slice)) ports.push_back(slice);
       // A following page can consume its scales while the previous page
@@ -444,7 +455,7 @@
     llvm::DenseMap<mlir::Attribute,size_t> tableIndex;
     for (auto &node : planner.nodes) if (node.module)
       for (auto op : node.function.getOps<fc::tensor::ProjectionTaskOp>()) {
-        auto scales=op.getConfig().getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+        auto scales=scaleTable(op.getConfig());
         const auto element=op.getWeight().getType().getElementType();
         // E8M0 powers of two are exact on the existing BF16 parameter
         // port. Weight bytes remain E4M3FN through the native MXM load.

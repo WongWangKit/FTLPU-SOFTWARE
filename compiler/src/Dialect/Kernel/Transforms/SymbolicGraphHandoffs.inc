@@ -1339,6 +1339,11 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
     return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
   }
   if (packedResultSides.count(n)) return "read_local_packed_update";
+  const auto &reader=planner.nodes[n];
+  if(allowProjectionDirect && i<2 && reader.function &&
+     reader.function->hasAttr("ftlpu.column_swiglu") && reader.inputs.size()==2 &&
+     planner.localColumnPair(reader.inputs[0],reader.inputs[1]))
+    return "read_sibling_projection_word";
   if (i==1 && allowFifoIdentity && localRowSum(n,true)) return "read_local_sum_rhs";
   auto selected=specializedTilePort(n,i,allowProjectionDirect,allowReductionDirect);
   if (!selected.empty()) return selected;

@@ -375,12 +375,16 @@ void lower_native_matmul_tiles(mlir::OpBuilder& builder, mlir::Location loc,
             format.getValue() != "fp8_e4m3fn")
             throw std::invalid_argument("unknown native WS weight format");
         const bool raw = format && format.getValue() == "raw_bf16";
+        const auto split=op->getAttrOfType<mlir::IntegerAttr>("second_scale_at");
+        if (op->hasAttr("second_scale_at") && (!split || !split.getType().isSignlessInteger(64) || split.getInt()<=0))
+            throw std::invalid_argument("invalid native W8 scale boundary");
         compiler::matmul::append(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
             bounded(op.getTokens(), UINT32_MAX), static_cast<uint8_t>(bounded(op.getActivationStream(), 63)),
             op.getBuffer(), backend, static_cast<uint16_t>(bounded(op.getAccumulatorRow(), UINT16_MAX)),
             op.getBf16Output(), raw ? rtl::WeightFormat::Bf16Direct :
                 format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
-            raw ? compiler::matmul::Scale::None : compiler::matmul::Scale::TileBf16});
+            raw ? compiler::matmul::Scale::None : compiler::matmul::Scale::TileBf16}, {},
+            split ? bounded(split.getInt(),UINT32_MAX) : 0);
     }
     for (const auto& [unit, program] : programs) {
         const auto words = encode_mxm_program_image({program, 1, false});

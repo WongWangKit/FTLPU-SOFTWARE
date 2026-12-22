@@ -10,7 +10,8 @@ struct ColumnChain {
     unsigned sample;
     unsigned spacing=1;
 
-    explicit ColumnChain(unsigned at) : sample(at) {}
+    bool pipelined;
+    explicit ColumnChain(unsigned at,bool pipeline) : sample(at),pipelined(pipeline) {}
     Input external(unsigned index) const { return {Source::Stream,index,F::Bf16}; }
     Input constant(float f) const {
         return {Source::Immediate,0,F::Fp32,std::bit_cast<uint32_t>(f)};
@@ -30,7 +31,8 @@ struct ColumnChain {
         for(auto *arg:{&a,&b}) if(arg->source==Source::Stream) arg->delay=c.issue-1-sample;
         c.lhs=a;
         c.rhs=b;
-        spacing=std::max(spacing,rtl::vxm_operation_cycles(op));
+        spacing=std::max(spacing,pipelined ? ftlpu::vxm_column_initiation_interval(op) :
+                                     rtl::vxm_operation_cycles(op));
         return {Source::Column,col,output};
     }
     VxmCommand finish(Input result,unsigned count) {
@@ -47,11 +49,11 @@ struct ColumnChain {
     }
 };
 
-VxmCommand stableGateProduct(unsigned count,unsigned sample) {
+VxmCommand stableGateProduct(unsigned count,unsigned sample,bool pipeline,unsigned inputGroup) {
     using Op=rtl::VxmOperation;
-    ColumnChain chain(sample);
+    ColumnChain chain(sample,pipeline);
     chain.plan.first_column=2;
-    auto x=chain.external(0), up=chain.external(1);
+    auto x=chain.external(inputGroup), up=chain.external(inputGroup+1);
     auto neg=chain.step(2,Op::Negate,x);
     auto mag=chain.step(3,Op::Max,neg,x);
     auto arg=chain.step(4,Op::Multiply,mag,chain.constant(-0.5f));
@@ -83,12 +85,18 @@ mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,kernel::VectorAluO
     constexpr int64_t refill=hw::kIcuFetchLatencyCycles+
         hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
         hw::kIcuMacroAdmissionLookahead;
-    if(rows<1 || rows>kVxmResidentMaxCount || !out.both || !lhs.both || !rhs.both ||
+    const bool local=!lhs.both && !rhs.both && lhs.west==rhs.west &&
+        lhs.slice==rhs.slice && lhs.bank!=rhs.bank && lhs.base==rhs.base+rows &&
+        !lhs.access && !rhs.access && rows==target.memory().bytes_per_word &&
+        op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.pipelined_columns");
+    if(rows<1 || rows>kVxmResidentMaxCount || !out.both || (!local && (!lhs.both || !rhs.both)) ||
        out.tokenPartition || lhs.tokenPartition || rhs.tokenPartition || out.access ||
        lhs.broadcastRowRepeat || rhs.broadcastRowRepeat || group<=0 ||
        target.streams().streams_per_direction!=32 || sl!=hw::kTileRows)
         return op.emitError("VXM columns require a mirrored BF16 word per row");
-    const auto command=stableGateProduct(rows,sample);
+    const unsigned inputGroup=local && lhs.west ? 8 : 0;
+    const auto command=stableGateProduct(rows,sample,
+        op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.pipelined_columns"),inputGroup);
     const int64_t ii=command.resident.interval;
     const int64_t result=vxm_column_last_result(*command.columns,1,ii);
     const int64_t drain=result+(rows-1)*ii+sl+1;
@@ -103,8 +111,8 @@ mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,kernel::VectorAluO
             if (access.rowChunk<=0 || rows%access.rowChunk || access.rowStride!=1)
                 return op.emitError("unsupported column input view");
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,in.slice+b).value();
-            direct_domain_detail::emitMemDomain(r,loc,target,sample-hop,in.slice+b,
-                "read",in.base+access.offset,32+2*operand+b,access.rowChunk,ii,access.rowStride,
+            direct_domain_detail::emitMemDomain(r,loc,target,sample-hop,in.slice+b+(inputGroup?slices:0),
+                "read",in.base+access.offset,32+2*(inputGroup+operand)+b,access.rowChunk,ii,access.rowStride,
                 rows/access.rowChunk,ii*access.rowChunk,access.groupStride,1,1,0,-1,in.bank);
         }
         auto hop=target.transport_latency(E::VxmResult,E::Mem,D::East,out.slice+b).value();

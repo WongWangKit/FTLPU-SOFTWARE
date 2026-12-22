@@ -78,3 +78,25 @@ python -B compiler/tests/h3_vxm_column_overlap.py $pipeline $paired $overlapped 
 投影须来自外部 BF16 激活和带逐块尺度的 W8 权重，保留完整 K 累加，在末页转 BF16。行数等于物理字宽，每带四字，每半宽有正偶数个整字，余数为零或大于半字。其余形状沿用已有布局。配对后物理顺序为 E0、W0、E1、W1。每个 W8 字的所有 K 块尺度随字移动，在 SSA 引用中恢复逻辑列序。S320 的第 44 字含 Up 最后 256 列和 Gate 最初 64 列，它与第 89 字独立成带。完整带中的两颗同侧 MXM 在可广播时共读激活，最后一次 K 运算按共用结果端口的时序错开。核验应同时检查打包后权重和每行尺度，不能用物理文件同哈希代替逻辑等价。
 
 输入搬运按真实依赖识别连续的两次 Gate FIFO 转置与一次 Up 跨侧镜像。三段保持原有相对时距，整组进入可容纳它的独立首 K 页。检查动态权重片、MEM 片互斥、上下游发令边界、双向 SR 与整段排空。保留所有停点，在链接时复核真实 C2C 端口。无合格窗口时保留串行位置。首 K 页内的转置和复制重叠与 MXM、VXM 有效算术同拍分开统计。
+
+## 独立 MXM 返回流和单拍列流水
+
+在相同的输入、W8 码、分块尺度与参考下，以下各项按顺序叠加。仅为实验构建，默认不开。Plan 中的选项必须与 Kernel 一致。
+
+* `--split-results` 给每侧两颗 MXM 分别分配 SR44..47 和 SR40..43。W1 的两路 BF16 结果分别占各自前两条 SR，写同片不同 bank。两个权重流分别使用 24 和 26，两个单元共用激活。末次 K 也可广播。W2 写 FP32，保留对 MEM 和 ACC 的独立检查。
+* `--aligned-weights` 在编译期分别打包两个逻辑半宽，按原 KN 的列号取 W8 码。S320 的半宽为 14,336，Gate 的每个完整 320 列先用原块尾部的 64 列，再用下一块的 256 列。Load 按列反向，故先反量化 256 再反量化 64。第二个参数装入空闲参数 bank，保持一次连续 Load。末字低 256 列有效，补零不参与导出。W2 直接读取已证实补零的完整物理字。该布局无需 SXM，原始未对齐布局仍保留 FIFO 路径。
+* `--ii1` 在支持流水的 CModel 上每拍送入一行，保留特殊函数八级延迟、所有依赖与占用检查。每块一个 NVX2 帧，320 行各经过 15 级。SiLU 和最终门控乘积分别做 BF16 RNE。W2 的 36 帧另计。实验运行时可把超过同侧 RX 端口数的输入拆为多页，保持原有端口数。对照应使用同一运行时。
+* `--local-inputs` 在同侧两个合法的 BF16 结果 bank 直接读取，同一字的四个输入字节使用东侧 SR32..35 或西侧 SR48..51。完整的 44 个块无额外输入复制，跨侧末块保留两次搬运。此模式仍经 MEM 存储。双半球均满速产生时每拍有两对结果，当前完整的单个列程序每拍消费一对，不能把普通 SR 当成可无限等待的队列。
+
+实验分支为 `codex/vxm-columns-20261221`。使用 CModel ab87f22f 或兼容版本。沿用上文的实验编译器和运行时构建方法，使用原始无标记 Kernel 和各自独立的输出目录。
+
+```powershell
+$pair = @('--pair-w1','--pair-overlap','--split-results')
+python -B compiler/tests/h3_vxm_column_test.py @common @pair --aligned-weights --out $ii8
+python -B compiler/tests/h3_vxm_column_test.py @common @pair --aligned-weights --ii1 --out $ii1
+python -B compiler/tests/h3_vxm_column_test.py @common @pair --aligned-weights --ii1 --local-inputs --out $local
+python -B compiler/tests/h3_vxm_column_evidence.py --baseline $ii8 --candidate $local --reference $reference --require-same-runner --require-ii1 --require-local-inputs
+python -B compiler/tests/h3_vxm_column_overlap.py $ii8 $ii1 $local --require-live --require-same-runner --require-aligned-weights --require-ii1 --require-local-inputs
+```
+
+完整 FFN 的核验包括 W1 原始码和尺度边界、W2 归约顺序、实际 ICU、SXM 发令、双窗口和逐项结果。单独的双 MXM 直送试验仅验证单侧链路，使用 BF16 减法。RTL 独立试验仅验证双 tile 的特殊函数单元。完整 FFN 的测量范围为 CModel。

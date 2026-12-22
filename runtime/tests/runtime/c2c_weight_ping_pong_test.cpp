@@ -135,6 +135,19 @@ void test_planar_input_batch()
             wide.push_back(image(0, static_cast<std::uint16_t>(i), 0, 1));
         require(!plan_planar_input_batch(wide, 0, hardware, 0),
                 "batch assigned an unencodable C2C endpoint");
+        const auto waves = plan_planar_input_batch(wide, 0, hardware, 0, true);
+        require(waves && waves->pages.size()==2 && waves->pages[0].segments.size()==routes &&
+                waves->pages[1].segments.size()==1 && waves->fragments.size()==wide.size(),
+                "excess input did not start a fresh RX page");
+        auto gaps = wide;
+        gaps.push_back(image(0,0,3,1));
+        gaps.push_back(image(1,0,0,1));
+        const auto holes = plan_planar_input_batch(gaps, 0, hardware, 0, true);
+        require(holes && holes->pages.size()==3 && holes->pages[0].segments.size()==routes+1 &&
+                holes->pages[1].segments.size()==1 && holes->pages[2].segments.size()==1,
+                "next RX wave collided with a sparse queue");
+        gaps.push_back(image(0,0,3,1));
+        require(!plan_planar_input_batch(gaps,0,hardware,0,true), "waves accepted aliasing rows");
         C2cWeightPage single;
         single.bank = 0;
         require(configure_host_input_routes(single, hardware.c2c_streams_per_direction) == routes,

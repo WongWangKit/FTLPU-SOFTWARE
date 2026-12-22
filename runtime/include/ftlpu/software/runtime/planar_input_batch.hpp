@@ -59,7 +59,7 @@ struct PlanarInputBatch {
 // a descriptor, holes start another page. Refuse aliases before touching DDR.
 inline std::optional<PlanarInputBatch> plan_planar_input_batch(
     std::span<const PackedWeightImage> images, std::uint16_t bank,
-    const ExecutableHardwareConfig& hardware, std::uint64_t ddr)
+    const ExecutableHardwareConfig& hardware, std::uint64_t ddr, bool allowWaves = false)
 {
     const auto lanes = encodableC2cRoutes(hardware.c2c_streams_per_direction);
     if (images.size() < 2 || bank >= hardware.banks_per_slice || !lanes ||
@@ -90,6 +90,10 @@ inline std::optional<PlanarInputBatch> plan_planar_input_batch(
     });
     PlanarInputBatch result;
     std::array<std::size_t, hw::kHemispheres> used{};
+    // When all RX lanes of one side are occupied, start another
+    // submitted page after its last hole. Never issue two MEM queues
+    // on the same lane in a page. DDR fragments retain physical order.
+    std::array<std::size_t, hw::kHemispheres> first{}, nextWave{};
     std::size_t wave = 0;
     const PackedWeightSegment* previous = nullptr;
     for (const auto& part : parts) {
@@ -103,9 +107,16 @@ inline std::optional<PlanarInputBatch> plan_planar_input_batch(
         } else {
             if (same) ++wave;
             else {
-                wave = 0;
-                if (++used[s.hemisphere] > lanes) return std::nullopt;
+                const auto side = s.hemisphere;
+                if (used[side] == lanes) {
+                    if (!allowWaves) return std::nullopt;
+                    first[side] = nextWave[side];
+                    used[side] = 0;
+                }
+                wave = first[side];
+                ++used[side];
             }
+            nextWave[s.hemisphere] = std::max(nextWave[s.hemisphere], wave + 1);
             if (wave == result.pages.size()) {
                 result.pages.emplace_back();
                 result.pages.back().bank = bank;

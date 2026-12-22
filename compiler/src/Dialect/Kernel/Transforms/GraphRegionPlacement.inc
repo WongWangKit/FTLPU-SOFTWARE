@@ -489,7 +489,11 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
       // Reserve every byte of the result route even for a store
       // that leaves the partial sum inside the accumulator.
       const I result=integer(op,"result_stream",-1);
-      if(result<streams+low+4 || result+4>2*streams-ports.c2c_streams_per_direction ||
+      // The sibling's SR40..43 is idle during this first K page:
+      // store/acc_store below retire into ACC and cannot drive the SR.
+      const bool localAcc=(column || single) && planner.splitMxmResults &&
+          integer(op,"unit_id")%2==1 && result==streams+low;
+      if((!localAcc && result<streams+low+4) || result+4>2*streams-ports.c2c_streams_per_direction ||
          !backend || !params || !llvm::all_of(params.asArrayRef(),reserved) ||
          !reserved(integer(op,"weight_stream")) || !reserved(integer(op,"weight_stream")+1) ||
          !reserved(integer(op,"activation_stream")) || !reserved(integer(op,"activation_stream")+1) ||

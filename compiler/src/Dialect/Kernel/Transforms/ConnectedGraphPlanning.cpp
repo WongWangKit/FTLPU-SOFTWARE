@@ -74,6 +74,26 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     }
     values[arg] = std::move(t);
   }
+  if (function->hasAttr("ftlpu.experimental_vxm_local_inputs") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs") ||
+       !function->hasAttr("ftlpu.experimental_vxm_aligned_weights") ||
+       !function->hasAttr("ftlpu.experimental_vxm_ii1")))
+    throw std::runtime_error("local column reads require aligned pipelined inputs");
+  if (function->hasAttr("ftlpu.experimental_vxm_ii1") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_ii1") ||
+       !function->hasAttr("ftlpu.experimental_vxm_columns")))
+    throw std::runtime_error("pipelined columns require NVX2");
+  if (function->hasAttr("ftlpu.experimental_vxm_aligned_weights") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_aligned_weights") ||
+       !function->hasAttr("ftlpu.experimental_vxm_split_results") ||
+       target->throughput().mxm_weight_buffers!=2))
+    throw std::runtime_error("aligned W8 streams require split returns and two parameter banks");
+  if (function->hasAttr("ftlpu.experimental_vxm_split_results") &&
+      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results") ||
+       !function->hasAttr("ftlpu.experimental_vxm_pair_w1") ||
+       target->throughput().mxms_per_hemisphere!=2 || target->memory().banks_per_slice!=2 ||
+       target->throughput().mxm_result_streams!=4))
+    throw std::runtime_error("independent MXM returns require paired W1, two banks and four-byte result ports");
   if (function->hasAttr("ftlpu.experimental_vxm_pair_overlap") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap") ||
        !function->hasAttr("ftlpu.experimental_vxm_pair_w1")))
@@ -93,6 +113,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
         target->throughput().tile_rows!=ftlpu::hw::kTileRows)
       throw std::runtime_error("incompatible VXM column target");
     planner.columnStreams=true;
+    planner.localColumnInputs=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs");
+    planner.pipelinedColumns=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_ii1");
+    planner.alignPackedWeights=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_aligned_weights");
+    planner.splitMxmResults=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results");
     planner.columnInputOverlap=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap");
     planner.columnPairW1=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_w1");
     planner.columnPipeline=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pipeline");
@@ -113,6 +137,14 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.localColumnInputs)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_local_inputs",mlir::UnitAttr::get(&context));
+  if(planner.pipelinedColumns)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_ii1",mlir::UnitAttr::get(&context));
+  if(planner.alignPackedWeights)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_aligned_weights",mlir::UnitAttr::get(&context));
+  if(planner.splitMxmResults)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_split_results",mlir::UnitAttr::get(&context));
   if(planner.columnInputOverlap)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_pair_overlap",mlir::UnitAttr::get(&context));
   if(planner.columnPairW1)
@@ -215,6 +247,14 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
       "Plan -> Tensor requires replanning: VXM repeat output policy changed");
   savedChoices.verify("ftlpu.plan.vxm_rne_boundaries",boundaryRne && boundaryRne.getValue(),
       "Plan -> Tensor requires replanning: resident BF16 rounding changed");
+  savedChoices.verify("ftlpu.plan.vxm_local_inputs",planner.localColumnInputs,
+                      "incompatible column input ownership");
+  savedChoices.verify("ftlpu.plan.vxm_ii1",planner.pipelinedColumns,
+                      "incompatible VXM column throughput");
+  savedChoices.verify("ftlpu.plan.vxm_aligned_weights",planner.alignPackedWeights,
+                      "incompatible saved W8 scale boundary");
+  savedChoices.verify("ftlpu.plan.vxm_split_results",planner.splitMxmResults,
+                      "incompatible saved MXM result policy");
   savedChoices.verify("ftlpu.plan.vxm_pair_overlap",planner.columnInputOverlap,
                       "incompatible saved column input overlap policy");
   savedChoices.verify("ftlpu.plan.vxm_pair_w1",planner.columnPairW1,

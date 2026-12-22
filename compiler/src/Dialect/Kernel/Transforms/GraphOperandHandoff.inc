@@ -17,6 +17,7 @@ struct OperandHandoff {
   llvm::StringRef reason() const {
     if (contract.empty()) return "specialized reader of this logical region";
     return
+      contract=="read_sibling_projection_word" ? "consume a complete local word from the corresponding MXM result bank" :
       contract=="read_local_score_stripes" ? "read the native MXM drain on its local hemisphere, one queue pair per chain" :
       contract=="gather_single_side_projection_input" ? "stage single-sided activation words on the two native MXM read ports" :
       contract=="read_flash_query_words" ? "read aligned channel words at their producers using queues independent of the other Flash ports" :
@@ -103,7 +104,8 @@ void bindOperandHandoff(const OperandHandoff &handoff,mlir::DenseI64ArrayAttr ru
     graphNativeReadPorts[port]=contract.str();
     if (contract=="read_mirrored_matrix_words" || contract=="gather_unique_matrix_rows")
       matrixJoinReadViews[port]=ports.getAs<mlir::DictionaryAttr>("planar_read");
-  } else if (contract=="read_mxm_weight_columns" || contract=="read_mirrored_product_operand" ||
+  } else if (contract=="read_sibling_projection_word" ||
+             contract=="read_mxm_weight_columns" || contract=="read_mirrored_product_operand" ||
              contract=="read_serial_vector_words" || contract=="read_serial_identity" ||
              contract=="read_mirrored_solve_matrix")
     serialMatrixReads[port]={contract.str(),ports.getAs<mlir::DictionaryAttr>("planar_read"),
