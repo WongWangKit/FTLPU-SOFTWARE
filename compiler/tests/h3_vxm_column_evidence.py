@@ -101,7 +101,7 @@ def local_words(path, commands):
             continue
         c = int(m[1])
         pc, = (int(r["pc"]) for r in commands if r.get("isa") == "NVX2"
-               and node["nominal_start"] <= int(r["accept_cycle"]) < node["nominal_end"])
+               and node["nominal_start"] == int(r["accept_cycle"]))
         check(not c%320 and pc not in words, "unaligned or duplicate column word")
         words[pc] = c//320
     check(len(words) == 45 and set(words.values()) == set(range(45)), "W1 local word coverage")

@@ -672,6 +672,10 @@ def blocks(graph, timeline, memory, commands, mapping=None, aligned=False, local
 
     def command(name):
         n = names[name]
+        # A local column starts at its command. Its mirror drain can run
+        # concurrently with the following independent column.
+        if local and name.endswith(".product") and n["nominal_start"] in commands:
+            return n["nominal_start"]
         times = [t for t in commands if n["nominal_start"] <= t < n["nominal_end"]]
         check(len(times) == 1, f"ambiguous command {name}: {times}")
         return times[0]
@@ -716,6 +720,9 @@ def blocks(graph, timeline, memory, commands, mapping=None, aligned=False, local
                             sources_ready=max(x["ready"] for x in gate+[u]),
                             aligned=None if aligned else timeline[prefix+".r0.aligned"],
                             gate_command=gate_command, product_command=product))
+    if local:
+        check(len({r["product_command"] for r in records}) == len(records),
+              "multiple products attributed to one column command")
     return records, selected
 
 

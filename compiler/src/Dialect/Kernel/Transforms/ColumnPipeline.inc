@@ -26,6 +26,18 @@ static I columnChainEnd(Planner &p,I begin,bool inputExternal) {
     return -1;
   }
 
+// Two independent resident invocations can share a page epoch. The graph
+// order only offers candidates. The physical calendar serializes their
+// actual MEM, VXM and SR usage and retains all page fences.
+static bool localColumnCandidate(Planner &p,I i) {
+  auto &n=p.nodes.at(i);
+  const I word=p.target.memory().bytes_per_word;
+  return p.pipelinedColumns && p.localColumnInputs && n.function &&
+         n.function->hasAttr("ftlpu.column_swiglu") && n.inputs.size()==2 &&
+         p.localColumnPair(n.inputs[0],n.inputs[1]) &&
+         n.outputs.size()==1 && n.outputs.front().shape==V{word,word};
+}
+
 // A complete ACC reduction is indivisible. Move whole independent chains,
 // never a partial, and keep all scoreboarding in the physical calendar.
 // Pick W1 producers by first use of their actual slices, including carry
@@ -103,7 +115,18 @@ static void orderColumnPipeline(Planner &p,std::vector<Tensor> &results) {
       } else {
         for(I e:demand)if(position[e]<0){chain(e);anchor=e;break;}
       }
-      if(anchor>=0)windows.emplace_back(position[anchor],I(order.size()));
+      if(anchor>=0) {
+        const I a=position[anchor];
+        windows.emplace_back(a,I(order.size()));
+        if(starts.count(anchor) && i<products.back() && localColumnCandidate(p,i) && localColumnCandidate(p,i+1)) {
+          bool independent=true;
+          refs(i+1,[&](I src){if(position[src]<0 || position[src]>=a)independent=false;});
+          if(independent) {
+            append(i++);
+            windows.emplace_back(a,I(order.size()));
+          }
+        }
+      }
     }
     append(i);
   }
@@ -155,7 +178,9 @@ static void verifyColumnWindows(Planner &p) {
        (i+1==count || nodes[i+1].activationWindow!=i || !column(nodes[i+1])))fail();
     const I anchor=n.activationWindow;
     if(anchor<0)continue;
-    if(!column(n) || anchor+1!=i || !nodes[anchor].opensActivationWindow ||
+    if(anchor>=i || !column(n) || !nodes[anchor].opensActivationWindow ||
+       (anchor+1!=i && !(anchor+2==i && nodes[i-1].activationWindow==anchor &&
+                          localColumnCandidate(p,i-1) && localColumnCandidate(p,i))) ||
        n.function->hasAttr("ftlpu.imem_drain_after") ||
        n.residentActivationTileCommands!=1 || n.deviceTaskDrain || n.parallel>=0 ||
        n.inputs.size()!=2 || n.outputs.size()!=1 || n.outputs.front().shape!=V{word,word})fail();

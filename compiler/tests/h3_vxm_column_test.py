@@ -188,7 +188,42 @@ def main():
                 b"invalid VXM column projection window")
             if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
                 raise AssertionError("invalid window produced an executable")
+    dual = args.local_inputs and args.pair_overlap and (m, k, hidden) == (320, 5376, 14336)
+    if dual:
+        # Two adjacent column invocations may share an ACC tail. Moving
+        # the second back across even one page must fail on Plan replay.
+        members = list(re.finditer(
+            r'groups = array<i64: (?:-?\d+, ){6}(\d+)>[^{}]*tile = "ffn\.product\.r0\.c\d+\.product"', plan))
+        pair = next((b for a, b in zip(members, members[1:])
+                     if a[1] == b[1] and int(b[1]) > 0), None)
+        if not pair:
+            raise AssertionError("expected a shared projection window")
+        bad = out / "cross-page-column.mlir"
+        bad.write_text(plan[:pair.start(1)] + str(int(pair[1])-1) + plan[pair.end(1):],
+                       encoding="utf-8")
+        run(common + ["--input-plan", bad.name] + replay, "reject-cross-page",
+            b"invalid VXM column projection window")
+        if any((out / name).exists() for name in ("tasks.json", "model.ftlpum", "task0.ftlpu")):
+            raise AssertionError("cross-page column produced an executable")
     run(common + ["--input-plan", "plan.mlir"] + replay, "replay")
+    if dual:
+        graph = json.loads((out / "graph_plan.json").read_bytes())
+        regions = graph["physical_schedule"]["regions"]
+        budgets = {r["node"]: r for r in regions if r.get("role") == "reverse_sr_budget"}
+        pages = [r for r in regions if r.get("role") == "anchored_weight_page"]
+        columns = [n for n in graph["nodes"] if n["name"].endswith(".product")]
+        if len(columns) != 45 or len(budgets) != 44:
+            raise AssertionError("expected 44 local columns and one tail")
+        used = {}
+        for n in columns[:-1]:
+            budget = budgets[n["node"]]
+            if budget["free"] < budget["required"]:
+                raise AssertionError("insufficient prefetch streams")
+            page, = (r for r in pages if r["start"] <= n["nominal_start"] and
+                     n["nominal_end"] <= r["end"])
+            used[page["node"]] = used.get(page["node"], 0) + 1
+        if max(used.values()) != 2:
+            raise AssertionError("physical calendar did not place two columns")
     tasks = json.loads((out / "tasks.json").read_bytes())
     image = out / "task0.ftlpu"
     package = out / "model.ftlpum"
