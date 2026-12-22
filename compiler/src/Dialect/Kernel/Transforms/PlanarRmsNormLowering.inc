@@ -14,13 +14,16 @@ I residentProjectionWidth=0;
 // of any produced channel word so that each capture has a single home.
 std::map<V,Tensor> residentGainTables;
 bool shareStripeGains=false;
+bool pairSoftmaxRows=false;
 Tensor residentGainWord(const std::string &name,const Tensor &gain,I first,I count) {
   const I width=target.memory().bytes_per_word;
   if(first<0 || count<=0 || first>gain.size()-count || gain.dtype!="f32")
     throw std::runtime_error("invalid resident gain extent");
   // Reuse an immutable argument interval, never equal values from
   // different arguments. Keep gather views on their original path.
-  const bool reusable=shareStripeGains && gain.external() && gain.constant>=0 &&
+  // For projected heads keep the argument view visible to the physical
+  // binder. A join would force an extra gather before every multiply.
+  const bool reusable=shareStripeGains && !residentHeadRotary && gain.external() && gain.constant>=0 &&
                       gain.sourceContiguous && gain.sourceView.empty();
   const V key{gain.constant,gain.sourceOffset,gain.size(),first,count,width};
   if(reusable) {

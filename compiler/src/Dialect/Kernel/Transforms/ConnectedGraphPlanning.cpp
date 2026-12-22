@@ -123,6 +123,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_columns",mlir::UnitAttr::get(&context));
   if(planner.tileWideBias)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.tiled_projection_bias",mlir::UnitAttr::get(&context));
+  if(planner.pairSoftmaxRows)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_softmax_rows",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.shared_stripe_gains",mlir::UnitAttr::get(&context));
   if(planner.shortBiasedAttention)

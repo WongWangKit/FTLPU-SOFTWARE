@@ -136,7 +136,13 @@ static GraphFeatures selectGraphFeatures(Planner &planner, mlir::ModuleOp module
       striped && (!suppliedPlan || !suppliedPlan->hasAttr("ftlpu.plan.short_biased_attention")),
       "invalid striped biased attention plan");
   planner.shareStripeGains=saved.select("ftlpu.plan.shared_stripe_gains",
-      planner.stripedBiasedAttention,"invalid shared stripe gains");
+      planner.stripedBiasedAttention ||
+      (planner.residentHeadRotary && planner.residentProjectionWidth>0),
+      "invalid shared stripe gains");
+  planner.pairSoftmaxRows=saved.select("ftlpu.plan.paired_softmax_rows",
+      planner.residentHeadRotary && planner.residentProjectionWidth>0 &&
+      planner.target.memory().bytes_per_word%2==0,
+      "invalid paired softmax rows");
   planner.tileWideBias=saved.select("ftlpu.plan.tiled_projection_bias",
       planner.stripedBiasedAttention,"invalid tiled projection bias");
   planner.shortBiasedAttention=planner.stripedBiasedAttention ||

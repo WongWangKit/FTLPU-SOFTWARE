@@ -91,6 +91,34 @@
     identity += t.dtype;
     for (I d : t.shape)
       identity += "," + std::to_string(d);
+    // The same expanded head gain can feed disjoint vector frames. Its
+    // first upload already reserved the full SSA lifetime. Reuse only a
+    // matching view with a live, queue-compatible four-plane home.
+    if (planner.residentHeadRotary && planner.shareStripeGains &&
+        !forbiddenQueues.empty() && !directNativeIngress && !mirroredBinding &&
+        !fixedSourceBinding && !resolveOverlapNative && planner.isArgument(t) &&
+        t.dtype=="f32" && !t.sourceContiguous && !t.sourceView.empty() &&
+        text(original,"kind")=="fp32_quad_planar" &&
+        text(original,"hemisphere")=="both" && !original.get("storage_shape") &&
+        !original.get("planar_read") && t.shape.size()==2 &&
+        t.shape[1]==s.target.memory().bytes_per_word &&
+        field(original,"instruction_count")==t.shape[0]) {
+      for (const auto &[_,binding] : statics) {
+        const auto &parent=inputs[binding.index];
+        auto home=binding.p;
+        auto end=last.find({-2,binding.index});
+        if (parent.constant!=t.constant || parent.sourceContiguous ||
+            parent.sourceOffset!=t.sourceOffset || parent.shape!=t.shape ||
+            parent.dtype!=t.dtype || parent.sourceView!=t.sourceView ||
+            end==last.end() || end->second<directLastUse ||
+            text(home,"kind")!="fp32_quad_planar" || text(home,"hemisphere")!="both" ||
+            slices(home).size()!=4 || field(home,"instruction_count")!=t.shape[0] ||
+            field(home,"address_stride",1)!=1 || home.get("storage_shape") ||
+            home.get("planar_read") || home.get("native_read_home") ||
+            llvm::any_of(forbiddenQueues,[&](auto q){return overlap(q,home);}))continue;
+        return binding;
+      }
+    }
     if(!forbiddenQueues.empty()) identity += ":isolated:" + name;
     // A mirrored contraction home must not alias a same-valued single-side
     // upload: both physical fabrics will read their own matrix rows.

@@ -132,9 +132,37 @@ Tensor softmaxInverse(const std::string &tile,const Tensor &total,I keys) {
 
 // Halve the nonpositive argument before the FP16 exp lookup, then square
 // in FP32 to retain probabilities that would flush to zero at the LUT.
+// A mirrored score word has two identical copies. Execute the two
+// independent row ranges on opposite hemispheres. Only pointwise steps
+// use the folded view. Reductions still visit keys in the original order.
+bool pairedScorePage(const Tensor &x,const Tensor &coefficient) const {
+  const I w=target.memory().bytes_per_word;
+  return pairSoftmaxRows && x.dtype=="f32" && x.shape==V{w,w} &&
+      coefficient.dtype=="f32" && coefficient.shape==V{1,w};
+}
+Tensor foldScoreRows(const Tensor &x) {
+  const I h=x.shape[0]/2;
+  return concat({sliceRows(x,0,h),sliceRows(x,h,h)},1);
+}
+Tensor unfoldScoreRows(const Tensor &x) {
+  const I w=target.memory().bytes_per_word;
+  return concat({sliceColumns(x,0,w),sliceColumns(x,w,w)});
+}
+
 Tensor softmaxExponential(const std::string &halfName,const std::string &expName,
                           const Tensor &scores,const Tensor &maximum) {
   if(residentHeadRotary || shortBiasedAttention) {
+    if(pairedScorePage(scores,maximum)) {
+      auto x=foldScoreRows(scores);
+      auto high=concat({maximum,maximum},1);
+      auto delta=planarAlu(halfName+".shift",x,high,"subtract");
+      pairResidentColumns(nodes.back(),0,false);
+      auto h=planarAlu(halfName,delta,delta,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
+      pairResidentColumns(nodes.back(),1,false);
+      auto e=planarAlu(expName,h,h,"multiply");
+      pairResidentColumns(nodes.back(),0,true);
+      return unfoldScoreRows(e);
+    }
     // NVX1 Exp occupies Q1. Finish the FP32 subtraction before Q0 scales.
     auto shifted=planarAlu(halfName+".shift",scores,maximum,"subtract");
     auto half=planarAlu(halfName,shifted,shifted,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
@@ -201,6 +229,17 @@ Tensor packedLongSoftmaxRow(const std::string &name,const Tensor &scores,I row,I
 Tensor finishSoftmaxPage(const std::string &name,const Tensor &exponential,const Tensor &inverse,
                          I live,std::vector<Tensor> *probabilityWords) {
   // PV consumes BF16 probabilities rounded once after the FP32 product.
+  if(probabilityWords && pairedScorePage(exponential,inverse)) {
+    auto x=foldScoreRows(exponential);
+    auto scale=concat({inverse,inverse},1);
+    auto fp=planarAlu(name+".fp32",x,scale,"multiply");
+    pairResidentColumns(nodes.back(),1,false);
+    auto rounded=planarImmediate(name,fp,"multiply",1.f,"bf16");
+    pairResidentColumns(nodes.back(),0,true);
+    auto packed=paddedWordTranspose(name+".token_major",unfoldScoreRows(rounded),true);
+    probabilityWords->push_back(packed);
+    return sliceColumns(packed,0,exponential.shape[0]);
+  }
   auto p=(residentHeadRotary || shortBiasedAttention) && probabilityWords
       ? planarBinaryResult(name,exponential,inverse,"multiply","bf16")
       : planarAlu(name,exponential,inverse,"multiply",false,0.f,probabilityWords?"bf16":"f32");
