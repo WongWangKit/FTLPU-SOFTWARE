@@ -100,3 +100,19 @@ python -B compiler/tests/h3_vxm_column_overlap.py $ii8 $ii1 $local --require-liv
 ```
 
 完整 FFN 的核验包括 W1 原始码和尺度边界、W2 归约顺序、实际 ICU、SXM 发令、双窗口和逐项结果。单独的双 MXM 直送试验仅验证单侧链路，使用 BF16 减法。RTL 独立试验仅验证双 tile 的特殊函数单元。完整 FFN 的测量范围为 CModel。
+
+## Up 和 Gate 分别量化的可选对照
+
+权重来源为 MiniMax-H3 第 0 层的 BF16 子集。先按输出列切半，再在各自域内用同一 320×320 量化器。逻辑 W1 宽度保持 28,672，左右各 14,336 列。编译器将每半尾字补齐至 320，在每个 320×320 块上仅用一组尺度。保留原有 W2 及全部累加和舍入边界。
+
+输入的 W1 MatmulOp 需要 `ftlpu.rhs_independent_halves`，函数需要 `ftlpu.experimental_vxm_independent_scales` 与对齐的配对策略，Plan 持久化 `ftlpu.plan.vxm_independent_scales`。原版和独立版恰有相同数量的逻辑尺度，不能仅靠大小区分。无此输入声明的旧图继续使用原版。原始输入和 W2 必须与 CPU 记录一致，原始和独立量化各自按专属 CPU 原生参考逐位核验。另列两种结果对同一 BF16 全链和 FP32 参考的误差。
+
+```powershell
+python -B compiler/tests/h3_independent_w8.py --kernel $kernel --weights $officialSubset --out $q
+$run = @('--compiler',$compiler,'--target',$target,'--runner',$runner,'--exporter',$exporter,'--pipeline','--pair-w1','--pair-overlap','--split-results','--aligned-weights','--ii1','--local-inputs','--quantization-audit',"$q/audit.json")
+python -B compiler/tests/h3_vxm_column_test.py @run --kernel $kernel --reference "$q/original_w8.f32" --out $old
+python -B compiler/tests/h3_vxm_column_test.py @run --kernel "$q/kernel.mlir" --reference "$q/native_order_w8.f32" --out $new --independent-scales
+python -B compiler/tests/h3_vxm_column_overlap.py $old $new --require-live --require-same-runner --require-local-inputs --require-ii1 --require-independent-scales
+```
+
+CPU 参考使用单线程 PyTorch。checkpoint.bf16 用 BF16 的线性层、SiLU 和逐项乘法计算。checkpoint_fp32.f32 将原模型参数扩展到 FP32 计算。两者均由本地生成。输入为已导出的 S320 BF16 调制边界，不覆盖上游调制。

@@ -6,8 +6,10 @@ Use --require-paired to require same-side W1 pairing in the last directory.
 Pairing enables these checks automatically. Split results require full return
 ports per MXM, a simultaneous W1 return to two banks and serial W2 FP32 outputs.
 Use --require-split-results to reject a legacy last image even if both flags are missing.
---require-aligned-weights additionally requires aligned Gate weights in the last
-image, a second scale on the last 64 reversed-N beats and no SXM transpose.
+--require-aligned-weights requires aligned Gate weights and no SXM transpose.
+The original packed quantization switches scales on the last 64 reversed-N
+beats. --require-independent-scales requires separately quantized halves,
+exactly one scale per logical word/K block, and no parameter switch.
 Directories hold graph_plan.json, *.schedule.mlir and optionally live/actual/
 (or live/runtime-evidence.zip). stdout is JSON. Intervals are half open.
 Only live results include observed resource intersections, MEM and page waits.
@@ -179,6 +181,8 @@ def paired_marker(root):
     check(paired or not split, "split result ports without paired W1")
     aligned = policy_marker(root,"aligned_weights")
     check(split or not aligned, "aligned weights without split results")
+    check(not policy_marker(root,"independent_scales") or aligned,
+          "independent W1 scales require aligned weights")
     if policy_marker(root, "local_inputs"):
         check(aligned and policy_marker(root, "ii1"), "local inputs require aligned split W1 and II1")
     return paired
@@ -188,7 +192,7 @@ def result_bank(home, group):
     return home["bank"] ^ (group if home["bank_tile_rows"] else 0)
 
 
-def packed_pages(root, w1):
+def packed_pages(root, weights):
     """Check the actual v6 package tensors by binding, independent of their file order."""
     def num(size=4):
         b = fp.read(size)
@@ -212,14 +216,42 @@ def packed_pages(root, w1):
             shape = num(8), num(8)
             check(num() == 0, "unexpected in-package quantization scales")
             size = num(8)
-            if label in w1:
-                expected_shape, expected_digest = w1[label]
+            if label in weights:
+                expected_shape, expected_digest = weights[label]
                 check(label not in seen and shape == expected_shape and size == shape[0]*shape[1]
-                      and digest(fp.read(size)) == expected_digest, "bad packed W1 " + label)
+                      and digest(fp.read(size)) == expected_digest, "bad packed weight " + label)
                 seen.add(label)
             else:
                 fp.seek(size, 1)
-    check(seen == set(w1), "missing W1 weight in package")
+    check(seen == set(weights), "missing weight in package")
+
+
+def verify_w2_tail(kernel, source, inputs, pages, package):
+    """The physical last K page contains 640+256 live rows and 64 zeros."""
+    raw = Path(source).read_bytes()
+    w = np.frombuffer(raw, "i1").reshape(14336, 5376)
+    literals = re.search(r'logical_name = "ffn\.w2"[^\n]*rhs_block_scales = array<f32: ([^>]+)>',
+                         kernel)[1]
+    scales = np.fromstring(literals, dtype="<f4", sep=",").reshape(17, 45)
+    check(np.isfinite(scales).all() and (scales > 0).all(), "invalid W2 scales")
+    tail = {}
+    for p in pages:
+        m = re.fullmatch(r"ffn\.w2\.kpage11520\.columns(\d+)\.kpage1920\.page0", p["name"])
+        if not m:
+            continue
+        col = int(m[1])
+        live = min(1280,5376-col)
+        check(col in range(0,5376,1280) and col not in tail, "unexpected W2 tail page")
+        expected = np.zeros((960,1280 if live == 1280 else 640),"i1")
+        expected[:896,:live] = w[13440:,col:col+live]
+        label = f"input{p['binding']}"
+        check(label not in package and inputs[p["binding"]].read_bytes() == expected.tobytes(),
+              f"W2 last K word or padding at {col}")
+        package[label] = expected.shape,digest(expected.tobytes())
+        tail[col] = p["binding"]
+    check(set(tail) == set(range(0,5376,1280)), "incomplete W2 last K page")
+    return dict(raw_weight_sha256=digest(raw), scales_f32_sha256=digest(scales.tobytes()),
+                last_k_bindings=tail, last_word_valid_rows=256)
 
 
 def route_meta(line):
@@ -323,14 +355,24 @@ def result_routes(root, graph, pages, tiles, compute, writes, split):
 def verify_w1(root, graph, pages, require_paired):
     split = policy_marker(root,"split_results")
     aligned = policy_marker(root,"aligned_weights")
+    independent = policy_marker(root,"independent_scales")
+    switch_gate = aligned and not independent
     kernel = (root/"kernel.mlir").read_text(encoding="utf-8")
+    marker = r"\bftlpu\.rhs_independent_halves\b"
+    marked = [line for line in kernel.splitlines() if re.search(marker,line)]
+    check(len(marked) == int(independent) and (not marked or (
+          'logical_name = "ffn.w1"' in marked[0] and '"ftlpu.kernel.matmul"' in marked[0]
+          and re.findall(marker+r"\s*(.)",marked[0]) in ([","],["}"]))),
+          "W1 Matmul independent-halves UnitAttr disagrees with Kernel policy")
     logical = json.loads(re.search(r"ftlpu\.logical_inputs = (\[.*?\])", kernel)[1])
     x_bytes, w_bytes = (Path(path).read_bytes() for path in logical[:2])
     x = np.frombuffer(x_bytes, "<u2").reshape(320, 5376)
     w = np.frombuffer(w_bytes, "i1").reshape(5376, 28672)
     literals = re.search(r'logical_name = "ffn\.w1"[^\n]*rhs_block_scales = array<f32: ([^>]+)>',
                          kernel)[1]
-    bits = np.fromstring(literals, dtype="<f4", sep=",").reshape(90, 17).view("<u4")
+    scale_values = np.fromstring(literals, dtype="<f4", sep=",").reshape(90, 17)
+    check(np.isfinite(scale_values).all() and (scale_values > 0).all(), "invalid W1 scales")
+    bits = scale_values.view("<u4")
     rne = ((bits+0x7fff+((bits >> 16) & 1)) >> 16).astype("<u2")
     # Reference rows and columns are padded only at their original global boundary.
     blocks = {}
@@ -426,9 +468,10 @@ def verify_w1(root, graph, pages, require_paired):
             groups.append(words)
             pending.clear()
         nk = size//320
-        # Ascending logical Gate columns [0,64) use the previous quantization
-        # block. Reversed-N loading places them at Dequant beats [256,320).
-        secondary = [word-1 for word in words if word>=45] if aligned else []
+        # Only the old unbroken KN grid crosses a scale boundary within
+        # Gate. With separate 45-word grids the raw byte slices are the
+        # same shape, but Gate j always takes scale row 45+j.
+        secondary = [word-1 for word in words if word>=45] if switch_gate else []
         owners = list(words)+secondary
         scales = np.fromfile(inputs[scale["index"]], dtype="<u2").reshape(len(owners)*nk,320)
         check(np.all(scales == rne[owners, k//320:k//320+nk].reshape(-1,1)),
@@ -451,7 +494,7 @@ def verify_w1(root, graph, pages, require_paired):
                 check(tile["backend"] == backend and tile["bf16_output"] == final,
                       "W1 accumulation or BF16 output boundary")
                 compute[unit,at] = (sr,tile["weight_stream"],tile["result_stream"],backend)
-                switched = aligned and words[slot] >= 45
+                switched = switch_gate and words[slot] >= 45
                 check(tile.get("second_scale_at") == (256 if switched else None) and
                       tile["load_offset"] == 1, f"wrong W1 scale boundary {name}/{unit}")
                 if split:
@@ -512,20 +555,35 @@ def verify_w1(root, graph, pages, require_paired):
                 shared += not final
     check(not pending and len(package)==69 and len(compute)==1530, "W1 coverage")
     expected = Counter(activation=2*(1530-shared),scale=3060)
-    if aligned:
+    if switch_gate:
         expected["secondary_scale"] = 1530
+    if aligned:
         check(not fifos, "aligned W1 must be SXM-free")
     if split:
         check(len(weight_routes) == 6256, "expected 6256 W1 stripe reads")
     check(shared == (748 if split else 704) and Counter(trains.values()) == expected, "unexpected W1 read coverage")
     layout = verify_pairing(groups, require_paired, aligned)
+    w1_pages = len(package)
+    w2 = None
+    if independent or policy_marker(root, "local_inputs"):
+        w2 = verify_w2_tail(kernel,logical[2],inputs,pages,package)
     packed_pages(root, package)
-    result = dict(layout=layout, groups=groups, weight_pages=len(package),
+    result = dict(layout=layout, groups=groups, weight_pages=w1_pages,
                   raw_weight_sha256=digest(w_bytes), raw_activation_sha256=digest(x_bytes),
-                  scales_f32_sha256=digest(bits.tobytes()), scale_words=2295 if aligned else 1530,
+                  scales_f32_sha256=digest(bits.tobytes()), scale_words=2295 if switch_gate else 1530,
+                  independent_scales=independent, scale_switches=765 if switch_gate else 0,
                   aligned_weights=aligned, reversed_weight_macros=len(weight_routes),
                   shared_activation_pairs=shared, compute_runs=len(compute),
                   read_macros=Counter(trains.values()))
+    if w2:
+        result["w2"] = w2
+        # Both quantizers see identical tiles up to the last (partial)
+        # Up word. Bound the temporary copy to a small slab of the KN data.
+        prefix = hashlib.sha256()
+        for i in range(0, w.shape[0], 64):
+            prefix.update(w[i:i+64, :44*320].tobytes())
+        result["up_full_codes_sha256"] = prefix.hexdigest()
+        result["up_full_scales_sha256"] = digest(bits[:44].tobytes())
     result_policy, w2_writes = result_routes(root, graph, pages, tiles, compute, writes, split)
     if split:
         w2_writes.update(weight_routes)
@@ -735,7 +793,7 @@ def mem_icu(live, selected, trains, routes):
     return actual, issues
 
 
-def scale_launches(tiles, aligned):
+def scale_launches(tiles, switch_gate):
     """One native Load per block. Only the parameter and dequant streams may split."""
     launches = {}
     splits = 0
@@ -743,7 +801,7 @@ def scale_launches(tiles, aligned):
         for tile in page:
             unit, t, buf = tile["unit_id"], tile["cycle"], tile["buffer"]
             split = tile.get("second_scale_at", 0)
-            check(tile["load_offset"] == 1 and (not split or (aligned and split == 256)),
+            check(tile["load_offset"] == 1 and (not split or (switch_gate and split == 256)),
                   "unexpected scale transition")
             def put(op, start, count, word, bank):
                 key = (unit,op,start)
@@ -757,7 +815,7 @@ def scale_launches(tiles, aligned):
                 splits += 1
                 put("parameter",t+160,1,1-buf,1-buf)
                 put("dequant",t+257,64,1-buf,1-buf)
-    check(splits == (765 if aligned else 0), "scale-switch count")
+    check(splits == (765 if switch_gate else 0), "scale-switch count")
     return launches
 
 
@@ -1349,7 +1407,7 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
     result = dict(root=str(root), static=estimate, pages=pages, parts=parts, state="static_only")
     if mapping is not None:
         check_retention(parts, writes)
-        launches_expected = scale_launches(tiles, aligned)
+        launches_expected = scale_launches(tiles, aligned and not w1["independent_scales"])
         estimate["scale_runs"] = Counter(op for unit,op,t in launches_expected)
         if ports["split_results"]:
             estimate["nmx2_runs"] = verify_nmx2((root/"task0.ftlpu").read_bytes(),tiles,
@@ -1359,6 +1417,8 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
             estimate["min_transport_margin"] = transport_report(parts, pages)
             estimate["first_k"] = first_k_report(parts,stripes)
         estimate["w1"] = w1
+        if "w2" in w1:
+            estimate["w2"] = w1.pop("w2")
         estimate["result_routes"] = ports
         routes.update(w2_writes)
         if w1["layout"] == "same_hemisphere":
@@ -1386,6 +1446,9 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
             for field in ("raw_activation_sha256", "raw_weight_sha256"):
                 check(w1[field] in audit["logical_inputs"].values(),
                       "logical input differs from run: "+field)
+            if "w2" in estimate:
+                check(estimate["w2"]["raw_weight_sha256"] in audit["logical_inputs"].values(),
+                      "W2 logical input differs from run")
         with (root/"model.ftlpum").open("rb") as model:
             check(hashlib.file_digest(model, "sha256").hexdigest() == audit["package"],
                   "different model package")
@@ -1397,6 +1460,32 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
                                                launches_expected if ports else None, aligned, columns, ii)
     measured["runner"] = audit.get("runner")
     measured["exporter"] = audit.get("exporter")
+    measured["target"] = audit.get("target")
+    if "w2" in estimate:
+        output = live.read("output0.bin")
+        check(len(output) == 2*320*5376, "unexpected FFN output length")
+        expanded = (np.frombuffer(output,"<u2").astype("<u4") << 16).tobytes()
+        reference = audit["reference"]
+        if isinstance(reference, dict):
+            check(audit["status"] == "passed" and audit["native_mismatches"] == 0,
+                  "device comparison with native W8 reference failed")
+            expected = reference["reference"]["native_order_w8"]["sha256"]
+            check(digest(expanded) == expected, "output differs from native W8 reference")
+            check(reference["input"] == w1["raw_activation_sha256"] and
+                  reference["reductions"] == {"ffn.w1":None, "ffn.w2":3840},
+                  "native W8 input or reduction order differs")
+            measured["checkpoint_subset"] = reference["subset"]
+            measured["checkpoint_revision"] = reference["revision"]
+            if w1["independent_scales"]:
+                check(reference["independent"] == w1["raw_weight_sha256"] and
+                      reference["w2"] == estimate["w2"]["raw_weight_sha256"],
+                      "independent W8 weight provenance")
+                measured["original_w1_sha256"] = reference["original"]
+                measured["original_native_f32_sha256"] = reference["reference"]["original_w8"]["sha256"]
+        else:
+            check(audit["status"] == "bit_exact" and reference in (digest(output),digest(expanded)),
+                  "output differs from run reference")
+        measured["native_f32_sha256"] = digest(expanded)
     if "outputs" in audit:
         check(audit["outputs"] == [measured["output_sha256"]], "output metadata")
     if "pipeline" in audit:
@@ -1424,13 +1513,25 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
 
 
 def compare(a, b):
+    changed = False
     if "w1" in a["static"] and "w1" in b["static"]:
-        for field in ("raw_activation_sha256", "raw_weight_sha256", "scales_f32_sha256"):
-            check(a["static"]["w1"][field] == b["static"]["w1"][field],
-                  "W1 source changed: " + field)
+        left, right = a["static"]["w1"], b["static"]["w1"]
+        changed = left["independent_scales"] != right["independent_scales"]
+        check(left["raw_activation_sha256"] == right["raw_activation_sha256"], "W1 activation changed")
+        if changed:
+            check("w2" in a["static"] and "w2" in b["static"],
+                  "cross-quantization comparison requires both W2 tail checks")
+            for field in ("up_full_codes_sha256", "up_full_scales_sha256"):
+                check(left[field] == right[field], "unaffected W1 Up prefix changed: "+field)
+        for field in ("raw_weight_sha256", "scales_f32_sha256"):
+            if changed:
+                check(left[field] != right[field], "expected requantized W1 "+field)
+                check(a["static"]["w2"][field] == b["static"]["w2"][field], "W2 changed: "+field)
+            else:
+                check(left[field] == right[field], "W1 source changed: "+field)
     def serial(data, field):
         return {p["name"] for p in data["pages"] if p[field]}
-    result = dict(reference=a["root"], candidate=b["root"])
+    result = dict(reference=a["root"], candidate=b["root"], w1_quantization_changed=changed)
     for k in ("static", "observed"):
         if k not in a or k not in b:
             continue
@@ -1444,6 +1545,17 @@ def compare(a, b):
             mem_issues_delta={op: new["mem_issues"][op]-old["mem_issues"][op]
                               for op in OPS.values()})
         if k == "observed":
+            if changed:
+                check(old["target"] and old["target"] == new["target"] and
+                      old["native_f32_sha256"] and new["native_f32_sha256"],
+                      "cross-quantization comparison requires matching targets and separate references")
+                for field in ("checkpoint_subset", "checkpoint_revision"):
+                    check(old.get(field) and old[field] == new.get(field),
+                          "different or missing BF16 source: "+field)
+                legacy, split = (a,b) if b["static"]["w1"]["independent_scales"] else (b,a)
+                check(split["observed"]["original_w1_sha256"] == legacy["static"]["w1"]["raw_weight_sha256"]
+                      and split["observed"]["original_native_f32_sha256"] ==
+                      legacy["observed"]["native_f32_sha256"], "legacy W8 comparison changed")
             delta.update(same_output=old["output_sha256"] == new["output_sha256"],
                          pure_wait_delta=new["pure_wait"]-old["pure_wait"],
                          overlap_delta=new["overlap"]-old["overlap"],
@@ -1461,6 +1573,7 @@ def main():
     parser.add_argument("--require-paired", action="store_true")
     parser.add_argument("--require-split-results", action="store_true")
     parser.add_argument("--require-aligned-weights", action="store_true")
+    parser.add_argument("--require-independent-scales", action="store_true")
     parser.add_argument("--require-ii1", action="store_true")
     parser.add_argument("--require-local-inputs", action="store_true")
     parser.add_argument("--require-same-runner", action="store_true")
@@ -1477,6 +1590,9 @@ def main():
         check(policy_marker(args.directories[-1], "local_inputs"), "missing local-input policy")
     if args.require_aligned_weights:
         check(policy_marker(args.directories[-1],"aligned_weights"), "missing aligned weight policy")
+    if args.require_independent_scales:
+        check(policy_marker(args.directories[-1],"independent_scales"),
+              "missing independent W1 scale policy")
     if args.require_split_results:
         check(policy_marker(args.directories[-1],"split_results"), "missing split result policy")
     check_weights = args.validate_w1 or args.require_paired or any(
@@ -1491,9 +1607,15 @@ def main():
         for field in ("runner", "exporter"):
             values = {case["observed"][field] for case in cases}
             check(len(values) == 1 and all(values), f"different or missing {field}")
-    if args.require_aligned_weights and (args.require_live or args.require_same_runner):
-        check(len({case["observed"]["output_sha256"] for case in cases}) == 1,
-              "aligned-weight run differs from baseline")
+    if args.require_aligned_weights or args.require_independent_scales:
+        # Compare outputs bitwise within one quantization policy. A change in
+        # W1 codebook requires each run to match its own native reference.
+        outputs = {}
+        for case in cases:
+            if "observed" in case:
+                key = case["static"]["w1"]["independent_scales"]
+                out = case["observed"]["output_sha256"]
+                check(outputs.setdefault(key,out) == out, "aligned-weight run differs from baseline")
     print(json.dumps(dict(
         conventions=dict(intervals="[start,end)", clocks="static logical or observed physical",
                          interleaved="intersection of compute spans, not simultaneous arithmetic",

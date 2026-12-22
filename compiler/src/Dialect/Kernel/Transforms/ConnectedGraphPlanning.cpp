@@ -74,6 +74,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     }
     values[arg] = std::move(t);
   }
+  const bool independent=function->hasAttr("ftlpu.experimental_vxm_independent_scales");
+  if(independent && (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_independent_scales") ||
+                     !function->hasAttr("ftlpu.experimental_vxm_aligned_weights")))
+    throw std::runtime_error("independent scales require aligned W8 streams");
   if (function->hasAttr("ftlpu.experimental_vxm_local_inputs") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs") ||
        !function->hasAttr("ftlpu.experimental_vxm_aligned_weights") ||
@@ -113,6 +117,7 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
         target->throughput().tile_rows!=ftlpu::hw::kTileRows)
       throw std::runtime_error("incompatible VXM column target");
     planner.columnStreams=true;
+    planner.independentHalfScales=independent;
     planner.localColumnInputs=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs");
     planner.pipelinedColumns=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_ii1");
     planner.alignPackedWeights=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_aligned_weights");
@@ -137,6 +142,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.independentHalfScales)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_independent_scales",mlir::UnitAttr::get(&context));
   if(planner.localColumnInputs)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_local_inputs",mlir::UnitAttr::get(&context));
   if(planner.pipelinedColumns)
@@ -247,6 +254,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
       "Plan -> Tensor requires replanning: VXM repeat output policy changed");
   savedChoices.verify("ftlpu.plan.vxm_rne_boundaries",boundaryRne && boundaryRne.getValue(),
       "Plan -> Tensor requires replanning: resident BF16 rounding changed");
+  savedChoices.verify("ftlpu.plan.vxm_independent_scales",planner.independentHalfScales,
+                      "incompatible independent W8 scales");
   savedChoices.verify("ftlpu.plan.vxm_local_inputs",planner.localColumnInputs,
                       "incompatible column input ownership");
   savedChoices.verify("ftlpu.plan.vxm_ii1",planner.pipelinedColumns,
@@ -525,6 +534,15 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     }
     const I begin=planner.nodes.size();
     planner.packedActivationRegion=packedActivations.count(group)?packedActivations.at(group):fc::plan::PlanRegionOp{};
+    // Identically sized scale arrays can mean different quantization domains.
+    // Require the source declaration on the precise paired W8 projection.
+    for(auto *item:ops) {
+      const bool marked=item->hasAttr("ftlpu.rhs_independent_halves");
+      const bool wants=planner.independentHalfScales && planner.packedActivationRegion &&
+                       llvm::isa<fc::kernel::MatmulOp>(item) && item->hasAttr("rhs_block_scales");
+      if(marked!=wants || (marked && !item->hasAttrOfType<mlir::UnitAttr>("ftlpu.rhs_independent_halves")))
+        throw std::runtime_error("independent W8 domain mismatch");
+    }
     planner.replayActivationPages=bool(suppliedPlan);
     auto lowered = planner.lower(J{{"name",name ? name.getValue().str() : "region"+std::to_string(group)},
                                   {"kernel",source}},std::move(args),std::move(results),privateProjection,
@@ -538,6 +556,8 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
   };
   std::vector<Tensor> finals;
   for (auto value : function.front().getTerminator()->getOperands()) {materialize(value); finals.push_back(values.find(value)->second);}
+  if(independent && !planner.usedIndependentScales)
+    throw std::runtime_error("unsupported independent W8 projection geometry");
   for (auto [i, result] : llvm::enumerate(finals)) {
     if (!function.getResultAttr(i,"ftlpu.attention_cache_prefix")) continue;
     planner.persistentAttentionOutputs.insert(i);

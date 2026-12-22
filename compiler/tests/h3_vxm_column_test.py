@@ -28,13 +28,17 @@ def main():
                      help="Pair packed Up and Gate W8 words on sibling MXMs")
     cli.add_argument("--pair-overlap", action="store_true",
                      help="Schedule the paired inputs inside independent first K pages")
-    for key in ("split-results", "aligned-weights", "ii1", "local-inputs"):
+    for key in ("split-results", "aligned-weights", "ii1", "local-inputs", "independent-scales"):
         cli.add_argument("--" + key, action="store_true")
     cli.add_argument("--legacy", action="store_true", help="Leave the extension disabled")
+    cli.add_argument("--quantization-audit", type=Path,
+                     help="Independent-half CPU report for a matched pair of native references")
     cli.add_argument("--runner", type=Path)
     cli.add_argument("--exporter", type=Path)
     cli.add_argument("--reference", type=Path, help="Exact BF16 bytes or BF16 expanded to .f32")
     args = cli.parse_args()
+    if args.independent_scales and not args.aligned_weights:
+        cli.error("--independent-scales requires --aligned-weights")
     if args.local_inputs and not (args.ii1 and args.aligned_weights):
         cli.error("--local-inputs requires --ii1 and --aligned-weights")
     if args.aligned_weights and not args.split_results:
@@ -51,6 +55,16 @@ def main():
         cli.error("--pipeline requires NVX2")
     if args.runner and not (args.exporter and args.reference):
         cli.error("Execution requires --exporter and --reference")
+    provenance = None
+    if args.quantization_audit:
+        if not args.reference or args.reference.suffix != ".f32":
+            cli.error("quantization audit requires an expanded native .f32 reference")
+        provenance = json.loads(args.quantization_audit.read_bytes())
+        expected = "native_order_w8" if args.independent_scales else "original_w8"
+        reference = provenance["reference"][expected]
+        if digest(args.reference) != reference["sha256"]:
+            raise ValueError("independent-scale reference mismatch")
+        provenance["reference"]["native_order_w8"] = reference
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     target = args.target.resolve()
@@ -61,6 +75,7 @@ def main():
         "aligned_weights": b"incompatible saved W8 scale boundary",
         "ii1": b"incompatible VXM column throughput",
         "local_inputs": b"incompatible column input ownership",
+        "independent_scales": b"incompatible independent W8 scales",
     }
     if (any("ftlpu.experimental_vxm_" + k in kernel for k in extensions) or
             marker in kernel or "ftlpu.experimental_vxm_pipeline" in kernel or
@@ -211,7 +226,14 @@ def main():
         reference_ok = data == reference
     if len(data) != m*k*2 or not reference_ok:
         raise AssertionError("raw device output mismatch")
-    audit.update(status="bit_exact", outputs=[digest(output)], pipeline=digest(actual / "runtime.pipeline.csv"))
+    if provenance:
+        paths = json.loads(re.search(r"ftlpu\.logical_inputs = (\[.*?\])", kernel)[1])
+        weight_key = "independent" if args.independent_scales else "original"
+        hashes = [digest(p) for p in paths]
+        if hashes != [provenance[k] for k in ("input", weight_key, "w2")]:
+            raise ValueError("native reference inputs differ")
+        audit.update(reference=provenance, native_mismatches=0, logical_inputs=dict(zip(paths, hashes)))
+    audit.update(status="passed" if provenance else "bit_exact", outputs=[digest(output)], pipeline=digest(actual / "runtime.pipeline.csv"))
     save()
 
 

@@ -178,6 +178,7 @@ Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string
 }
 
 bool columnStreams=false,columnPipeline=false,columnPairW1=false,columnInputOverlap=false;
+bool independentHalfScales=false, usedIndependentScales=false;
 bool splitMxmResults=false, alignPackedWeights=false, pipelinedColumns=false, localColumnInputs=false;
 // A complete sibling pair is consumed on the hemisphere that owns both
 // words. The tail maps to two different hemispheres and is handled by

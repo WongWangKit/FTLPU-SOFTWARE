@@ -457,6 +457,14 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     const I shift=alignPackedWeights && !packedWords.empty() && (n/2)%tile ?
         tile-(n/2)%tile : 0;
     const I halfWords=(n/2+tile-1)/tile;
+    // Weights quantized separately for each half use the same physical
+    // placement but already have one scale per aligned word.
+    const bool splitScales=shift && !independentHalfScales;
+    if(independentHalfScales && packedActivationRegion && blockScales) {
+      if(packedWords.empty() || 2*halfWords*(k/tile)!=blockScales.size())
+        throw std::runtime_error("unsupported independent W8 scale count");
+      usedIndependentScales=true;
+    }
     const bool independent=tailPair && keepAcc && band==4*tile &&
         n>band && n%band>0 && n%band<=tile && k%groupK==0 &&
         k==2*groupK && m==tile && activationPages.empty() &&
@@ -615,12 +623,12 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
             const I scaleWord=packedWords.empty()?original/tile:packedWords.at(original/tile);
             const auto part=blockScales.asArrayRef().slice(scaleWord*(k/tile)+first/tile,count/tile);
             page.append(part.begin(),part.end());
-            if(shift && scaleWord>=halfWords) {
+            if(splitScales && scaleWord>=halfWords) {
               const auto prev=blockScales.asArrayRef().slice((scaleWord-1)*(k/tile)+first/tile,count/tile);
               second.append(prev.begin(),prev.end());
             }
           }
-          if(shift) {
+          if(splitScales) {
             if(I(second.size())*2!=I(page.size()) || reversedColumns)
               throw std::runtime_error("invalid paired W8 split scale map");
             pageAttrs.set("rhs_second_scales",mlir::DenseF32ArrayAttr::get(&context,second));
