@@ -1458,7 +1458,7 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
         node.outputSlots.size()==1 && node.outputSlots[0].op==node.inputSlots[i][0].op &&
         node.outputs.front().dtype=="f32" && node.outputs.front().shape==V{1,width} &&
         text(node.in[i],"hemisphere")=="both" && v.shape==V{width,width} &&
-        ref.node>=0 && ref.node<n && ref.index==0 && v.refs.isWholeProducer(ref,v.size())) {
+        ref.node>=0 && ref.node<n && ref.index==0) {
       const Key key{ref.node,ref.output};
       const auto &src=planner.nodes.at(ref.node);
       auto *op=node.inputSlots[i].front().op;
@@ -1467,11 +1467,32 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
       const bool ordered=kind && ((kind.getValue()=="add" && (!seed || !seed.getValue())) ||
                                   (kind.getValue()=="max" && seed && seed.getValue()));
       auto reduce=llvm::cast<fc::kernel::VectorAluOp>(op);
+      // Two mirrored columns occupy successive ranges in planar memory.
+      // Only the exact inverse row fold has the same physical read order
+      // as a square score page. Keep the original serial reduction.
+      const auto identity=[&]() {
+        const auto &shape=src.outputs[ref.output].shape;
+        if (shape==v.shape) return v.refs.isWholeProducer(ref,v.size());
+        const I half=width/2;
+        if (!planner.pairSoftmaxRows || width%2 || !half || ref.output!=0 ||
+            src.outputs.size()!=1 || shape!=V{half,2*width} ||
+            src.pairedColumnReader<0 || !src.replicateColumns ||
+            !kind || kind.getValue()!="add" || I(v.refs.size())!=v.size())
+          return false;
+        for (I j=0;j<v.size();++j) {
+          const I row=j/width;
+          const auto x=v.refs[j];
+          const I expected=(row%half)*(2*width)+(row/half)*width+j%width;
+          if (x.node!=ref.node || x.output!=ref.output || x.index!=expected)
+            return false;
+        }
+        return true;
+      };
       if (ordered && reduce.getKind()=="multiply" && reduce.getUseImmediate() &&
           reduce.getImmediate().convertToFloat()==1.f && reduce.getLhs()==reduce.getRhs() &&
           src.module && src.function->hasAttr("ftlpu.tight_serial_schedule") &&
           src.parallel<0 && ref.output>=0 && ref.output<I(src.outputs.size()) &&
-          src.outputs[ref.output].shape==v.shape &&
+          identity() &&
           src.outputs[ref.output].dtype=="f32" && fixedNativeDrain(key) &&
           fixedDrainLayout(key)==std::make_pair(std::string("fp32_quad_planar"),std::string("both")))
         return "read_serial_identity";
