@@ -1024,6 +1024,7 @@ public:
 
   #include "GraphBindingPreparation.inc"
   #include "LoadedPanelPipeline.inc"
+  #include "ColumnPageReduction.inc"
   #include "GraphProgramEmission.inc"
 
   void build(mlir::OwningOpRef<mlir::ModuleOp> *tensorOutput,mlir::func::FuncOp suppliedTensor) {

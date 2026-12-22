@@ -106,8 +106,22 @@ void pipelineLoadedPanels() {
          integer(op,"frames")!=1 || !q.vectors.empty())return;
       column=op;
     }
-    const I drained=column?prior+rows+fc::matmul::backend_offset()+flight
-                          :q.begin-(tail-prior);
+    // The page window already drains the full fabric. Pack up to its
+    // leading edge using the exact last retained issue, including the
+    // backend, rather than adding a second refill/flight before the guard.
+    I drained=prior+rows+fc::matmul::backend_offset();
+    for(auto op:p.vectors)if(op!=column)
+      drained=std::max(drained,at(op)+integer(op,"frame_interval"));
+    for(auto op:p.mem) {
+      auto m=llvm::cast<fc::schedule::MemTransferOp>(op);
+      if(integer(op,"group_count")!=1 || integer(op,"wave_count")!=1)return;
+      const I id=m.getPackedStream();
+      if(m.getOpcode()=="read" && (id==sr || id==sr+1) &&
+         at(op)+WS::hop(m.getSlice())==tail)continue;
+      if(at(op)>=tail && m.getOpcode()=="write" && outputs.count({m.getHemisphere(),id}))continue;
+      if(column && at(op)>=tail+rows+WS::resultOffset())continue;
+      drained=std::max<I>(drained,at(op)+(m.getRepeatCount()-1)*I(m.getRepeatInterval())+1);
+    }
     const I advance=q.begin-drained;
     if(advance<=0)return;
     if(prior+rows+fc::matmul::backend_offset()>drained || tail>drained)return;
@@ -120,7 +134,7 @@ void pipelineLoadedPanels() {
     std::set<I> suffixStreams;
     for(auto op:p.vectors) {
       if(column==op)finish=std::max(finish,at(op)+integer(op,"frame_interval")+head-tail);
-      else if(at(op)+integer(op,"frame_interval")+flight>drained)return;
+      else if(at(op)+integer(op,"frame_interval")>drained)return;
     }
     // Reconstruct each result byte at its source edge, not at a common
     // MEM time. Four independent 80-row destinations are legal too.

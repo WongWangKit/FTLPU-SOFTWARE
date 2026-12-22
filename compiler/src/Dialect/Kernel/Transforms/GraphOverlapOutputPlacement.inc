@@ -161,6 +161,28 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       }
     }
   }
+#ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO
+  // A later add can run on the same columns as the first add. Prefer
+  // independent queues for corresponding quarters of all four operands.
+  if(planner.pipelinedColumns && planner.independentHalfScales &&
+     output<=-760 && output>=-762 && consumersByValue.count(key)) {
+    QueueSet busy;
+    const auto part=size_t(-760-output);
+    for(I user:consumersByValue.at(key)) {
+      if(!localSumRhs.count(user))continue;
+      for(I prev=user-1;prev>=user-2 && projectedRight.count(prev);--prev) {
+        for(auto table:{&projectedLeft,&projectedRight}) {
+          auto it=table->find(prev);
+          if(it==table->end() || it->second.size()<=part)continue;
+          auto home=it->second[part];
+          for(I slice:slices(home))busy.insert({slice,field(home,"bank")});
+        }
+        if(projectedLeft.count(prev))break;
+      }
+    }
+    if(!busy.empty())if(auto home=tryRoutes({},busy,true))return home;
+  }
+#endif
   // Auxiliary projection drains use independent queues. Prefer keeping
   // them off the two already bound input routes of the concurrent frame.
   // This is advisory only. Allocation and replay check full lifetimes.

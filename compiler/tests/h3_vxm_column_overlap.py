@@ -66,6 +66,7 @@ def spans(r):
 def schedule(root, graph):
     column_ii = 1 if policy_marker(root, "ii1") else 8
     column_starts = set()
+    reduction_rows = 0
     windows, timeline, memory, starts, runs = {}, {}, defaultdict(list), [], []
     issued_at = {}
     issue_count = Counter()
@@ -93,6 +94,13 @@ def schedule(root, graph):
                 check(p["frames"] == 1, "unexpected batched VXM")
                 if "ftlpu.column_program" in line:
                     head = re.search(r"ftlpu\.column_program = array<i32: ([^>]+)>", line)
+                    packet = list(map(int, head[1].split(",")[:9]))
+                    if packet[7] == 0:
+                        check(packet[:7] == [0x3258564e,1,1,0,2,p["resident_count"],1] and
+                              packet[8] in (15,255) and p["resident_interval"] == 1, "page sum header")
+                        reduction_rows += p["resident_count"] * (2 if packet[8] == 255 else 1)
+                        starts.append(p["cycle"])
+                        continue
                     check(head and list(map(int, head[1].split(",")[:7])) ==
                           [0x3258564e, 1, 1, 0, 2, 320, column_ii] and
                           p["resident_count"] == 320 and p["resident_interval"] == column_ii and
@@ -138,6 +146,7 @@ def schedule(root, graph):
         stripes[pages[owner]["segment"]].append(run)
     check([sum(n for t, u, n in v) for v in stripes.values()] ==
           [90*17*320, 45*17*320], "unexpected W1/W2 compute slots")
+    check(reduction_rows in (0, 17*320), "incomplete page sum")
     check(column_ii != 1 or len(column_starts) == 45, "II1 needs 45 NVX2 frames")
     return pages, timeline, memory, starts, runs, stripes, issue_count, column_starts, column_ii
 
@@ -895,10 +904,11 @@ def capture(live, pages, starts, runs, selected, schedule_counts, trains, comput
     cmd = [int(r["accept_cycle"]) for r in vxm]
     check(starts == cmd, "linked VXM command timing changed")
     if column_starts:
-        check({int(r["accept_cycle"]) for r in vxm if r.get("isa")=="NVX2"} == column_starts,
+        gates = [r for r in vxm if r.get("isa")=="NVX2" and int(r["active_mask"]) not in (15,255)]
+        check({int(r["accept_cycle"]) for r in gates} == column_starts,
               "linked NVX2 frame set changed")
         check(all(int(r["interval"]) == column_ii and int(r["repeat"]) == 320
-                  for r in vxm if r.get("isa")=="NVX2"), "linked NVX2 interval or count")
+                  for r in gates), "linked NVX2 interval or count")
     exports, matched_tiles, backends = [], {}, {}
     carry_owner = {(u,t): p for p in pages for u,t in p.get("carried_compute", [])}
     scale_runs = {}

@@ -1146,6 +1146,7 @@
           {"storage","native_sram"},{"gathered",false},{"segments",std::move(segments)}});
     }
     pipelineLoadedPanels();
+    fuseTerminalPageSums();
     s.b.create<mlir::func::ReturnOp>(s.loc);
     (*s.module)->setAttr("ftlpu.graph_lowering",
                          s.b.getStringAttr("native_cpp"));

@@ -137,6 +137,31 @@ void test_tail()
     require(!native_page_overlap_supported(preload), "startup load used as actual cut");
 }
 
+void test_terminal_ports()
+{
+    auto p = candidate(false);
+    auto& image = p.native_compute_images.back();
+    auto v = decode_vxm_program_image(image.words).first;
+    auto tail = columns();
+    // W20/21 occurs exclusively in the suffix. W30/31 is also used in
+    // the paged prefix and must remain excluded from an early lease.
+    tail.columns->columns[4].rhs.index = 10;
+    v.runs.push_back({stop + 128, tail, false});
+    image.words = encode_vxm_program_image(v, rows);
+    require(mixed_page_floors(p).size() == 2, "missing terminal stop proof");
+    const std::array<std::size_t, 1> q{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
+    const std::array<std::uint16_t, 2> suffix{20,21}, shared{30,31};
+    const CommonOverlapCalendar calendar(p);
+    calendar.validate(first + 1, stop, q, suffix);
+    rejects([&] { calendar.validate(first + 1, stop, q, shared); },
+            "terminal use erased the prefix reservation");
+    v.runs.back().start = stop - 256;
+    image.words = encode_vxm_program_image(v, rows);
+    const CommonOverlapCalendar interior(p);
+    rejects([&] { interior.validate(first + 1, stop, q, suffix); },
+            "interior column treated as a terminal use");
+}
+
 void test_mem_lease()
 {
     // Real repeated raw MEM instructions on two physical queues. A free
@@ -179,6 +204,7 @@ void test_mem_lease()
 int main() try {
     test_epochs();
     test_tail();
+    test_terminal_ports();
     test_mem_lease();
     std::cout << "NVX2 mixed overlap proof passed\n";
     return 0;

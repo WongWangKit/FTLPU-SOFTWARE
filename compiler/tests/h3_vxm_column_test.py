@@ -271,8 +271,17 @@ def main():
     words = json.loads(target.read_bytes())["topology"]
     word = words["tiles_per_slice"] * words["lanes_per_tile"]
     expected = 0 if args.legacy else (hidden+word-1)//word
-    if schedule.read_bytes().count(b"ftlpu.column_program") != expected:
-        raise AssertionError("unexpected number of column programs")
+    packets = [re.search(r"ftlpu\.column_program = array<i32: ([^>]+)>", line)
+               for line in schedule.read_text().splitlines() if "ftlpu.column_program" in line]
+    headers = [list(map(int, p[1].split(",")[:9])) for p in packets]
+    gate = [p for p in headers if p[7] == 2]
+    if len(gate) != expected or any(p[5] != word for p in gate):
+        raise AssertionError("unexpected number of gate programs")
+    sums = [p for p in headers if p[7] != 2]
+    if sums and (any(p[7] or p[6] != 1 or p[8] not in (15,255) for p in sums)
+                 or sum(p[5]*(1 if p[8] == 15 else 2) for p in sums) != 17*word):
+        raise AssertionError("incomplete terminal reduction")
+    audit["reduction_commands"] = len(sums)
     audit.update(tasks=tasks, image=digest(image), package=digest(package),
                  inputs=[digest(p) for p in (out / "inputs.txt").read_text().splitlines()],
                  status="verified_static_only")

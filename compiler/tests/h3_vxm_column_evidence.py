@@ -108,7 +108,60 @@ def local_words(path, commands):
     return {pc:w for pc,w in words.items() if w < 44}
 
 
-def columns(read, commands, intermediate, actual, expected_ii=8, direct=None):
+def reduction_packet(cols, cmd, pos):
+    start, rows, mask = (int(cmd[k]) for k in ("accept_cycle","repeat","active_mask"))
+    check(mask in (15,255) and set(cols)==set(range(mask.bit_count()))
+          and cmd["interval"]=="1" and cmd["flags"]=="6", "page sum shape")
+    packet = [start,2,rows,1,0,mask]
+    issues, samples, results = {}, {}, {}
+    for j, row in sorted(cols.items()):
+        stage = j%4
+        bypass = stage==3
+        op = 0 if bypass else 1
+        issue, pair = int(row["issue_offset"]), int(row["output_pair"])
+        check(row["operation"]==("Bypass" if bypass else "Add") and int(row["op_code"])==op
+              and int(row["first_column"])==0 and int(row["accept_cycle"])==start
+              and int(row["result_offset"])==issue and int(row["interval"])==1
+              and int(row["repeat"])==rows and int(row["latency"])==1
+              and int(row["word_offset"])==pos+len(packet) and int(row["emit"])==bypass
+              and row["output_format"]==("BF16" if bypass else "FP32")
+              and (pair in (0,4) if bypass else pair==0), "page sum control")
+        packet.append(op | int(bypass)*48 | pair<<6 | issue<<9)
+        if bypass:
+            check(pair not in results, "duplicate sum output")
+            results[pair] = issue
+        else:
+            issues[j] = issue
+        fields = 0
+        for side in ("lhs","rhs"):
+            index = int(row[side+"_index"])
+            time = row[side+"_source_offset"]
+            delay = int(row[side+"_delay"])
+            if side=="lhs" and stage:
+                kind, hops = "Column", 1
+                check(index==j-1 and int(time)==issues[j-1], "page sum dependency")
+            elif bypass:
+                kind, hops = "None", 0
+                check(not time and not index and not delay, "unexpected conversion operand")
+            else:
+                kind, hops = "Stream", 1
+                arg = 0 if side=="lhs" else stage+1
+                source = ((j//4) ^ (arg==2)) if mask==255 else int(arg==1)
+                check(index==source*8+arg*2 and int(time)>=2, "page sum input")
+                samples[index] = int(time)
+            check(row[side+"_source"]==kind and row[side+"_format"]=="FP32"
+                  and not int(row[side+"_bits"]) and int(row[side+"_hops"])==hops
+                  and 0<=delay<=127 and (not time or int(time)+hops+delay==issue), "page sum edge")
+            wire = ["None","Stream","Column"].index(kind) | index<<2
+            if kind=="Stream":
+                wire |= delay<<7
+            fields |= wire << (14 if side=="rhs" else 0)
+        packet.append(fields)
+    return packet, dict(start=start, rows=rows, interval=1, samples=samples, issues=issues,
+                        results=results, result=max(results.values()), mem_macros=[])
+
+
+def columns(read, commands, intermediate, actual, expected_ii=8, direct=None, reductions=None):
     raw = read(ICU + "nvx2_0.imem.bin")
     check(len(raw) % 4 == 0 and len(raw) <= 4 * (3 + 25 * 4096), "VXM capacity")
     check(actual.count(raw) == 1, "VXM image not unique in linked program")
@@ -135,6 +188,11 @@ def columns(read, commands, intermediate, actual, expected_ii=8, direct=None):
         start, count, ii, mask = [int(cmd[k]) for k in
                                   ("accept_cycle", "repeat", "interval", "active_mask")]
         cols = table[pc]
+        if mask in (15,255) and cmd["isa"]=="NVX2" and reductions is not None:
+            packet, reductions[pc] = reduction_packet(cols, cmd, pos)
+            check(words[pos:pos+size]==packet, f"page sum binary PC {pc}")
+            pos += size
+            continue
         check(cmd["isa"] == "NVX2" and set(cols) == set(CHAIN) and
               count == 320 and ii == expected_ii and cmd["flags"] == "6" and
               mask == sum(1 << k for k in CHAIN), f"column run {pc}")
@@ -195,7 +253,7 @@ def columns(read, commands, intermediate, actual, expected_ii=8, direct=None):
         frames[pc] = dict(start=start, rows=count, interval=ii, samples=samples,
                           input_pair=input_pair, local=local,
                           issues=issues, result=int(cols[1]["result_offset"]))
-    check(pos == len(words) and set(frames) == set(table) and
+    check(pos == len(words) and set(frames) | set(reductions or {}) == set(table) and
           len(frames) == (intermediate+319)//320, "column coverage")
     return frames, sha(raw)
 
@@ -296,6 +354,68 @@ def memory(capture, frames):
                            for tag, (sl, bank, rows) in layout.items()}
     return expected
 
+
+
+def reduction_memory(capture, frames):
+    """Check the complete tail at the linked MEM queues, including the short column."""
+    if not frames:
+        return {}
+    first = min(f["start"] for f in frames.values())
+    demand, expected, outputs = {}, {}, set()
+    for pc, f in frames.items():
+        def add(side, op, sr, offset):
+            key = (side, op, sr, f["start"] + offset)
+            check(key not in demand, "duplicate page sum stream")
+            demand[key] = f["rows"]
+        for index, when in f["samples"].items():
+            for byte in range(4):
+                add("W" if index>=8 else "E", "Read", f"W{2*index+byte}", when)
+        for index, when in f["results"].items():
+            for byte in range(2):
+                add("W" if index<4 else "E", "Write", f"E{2*index+byte}", when)
+    queues = re.compile(ICU + r"mem_([EW])_slice(\d+)_bank(\d+)\.icu\.csv")
+    by_port = defaultdict(list)
+    for file in capture.files:
+        m = queues.fullmatch(file)
+        if not m:
+            continue
+        side, sl, bank = m.groups()
+        sl, bank = int(sl), int(bank)
+        for row in csv_rows(capture.read(file)):
+            if row["phase"]!="execution" or int(row["start_cycle"])<first:
+                continue
+            op = {"MEM_READ_MACRO":"Read","MEM_WRITE_MACRO":"Write"}[row["opcode"]]
+            fields = detail(row["details"])
+            start, end, n = (int(row[k]) for k in ("start_cycle","end_cycle","expanded_fu_issues"))
+            check(end-start+1==n and int(row["count0"])==n and int(row["cycle_stride0"])==1
+                  and fields["induction_target"]=="1" and fields["induction_stride0"]=="1",
+                  "non-contiguous sum train")
+            addr = int(fields["address_base"])
+            check(0<=addr<=2048-n, "sum address overflow")
+            sr = fields["stream"]
+            port = side, op, sr
+            ordinal = int(fields["command_ordinal"])
+            key = side,op,sl,bank,sr,ordinal
+            check(key not in expected, "duplicate sum queue PC")
+            expected[key] = np.arange(start,end+1)
+            normalized = start + (sl//4+1)*(1 if op=="Read" else -1)
+            by_port[port].append((normalized,n))
+            if op=="Write":
+                for r in range(addr,addr+n):
+                    a = (side,sl,bank,r)
+                    check(a not in outputs, "output alias")
+                    outputs.add(a)
+    for spans in by_port.values():
+        spans.sort()
+    for (*port, tick), n in sorted(demand.items()):
+        spans = by_port[tuple(port)]
+        while n:
+            check(spans and spans[0][0]==tick and spans[0][1]<=n, "missing sum SR or bad time")
+            _, size = spans.pop(0)
+            tick += size
+            n -= size
+    check(not any(by_port.values()) and len(outputs)==2*320*17, "page sum output coverage")
+    return expected
 
 
 def ranges(row):
@@ -434,13 +554,15 @@ def metrics(path, reference, hidden, intermediate, require_columns):
     runs = [r for r in csv_rows(mxm) if r["stream"] == "compute"]
     commands = list(csv_rows(vxm))
     check(runs and commands, "missing execution programs")
+    reductions = {}
     if require_columns or "isa" in commands[0]:
         frames, image = columns(read, commands, intermediate, actual, column_interval(path),
-                                local_words(path, commands))
+                                local_words(path, commands), reductions)
     else:
         frames, image = {}, None
     mem = memory(capture, frames)
-    ingress, diagnostic, net, matrix, vector = pipeline(raw, frames, commands, runs,
+    mem.update(reduction_memory(capture, reductions))
+    ingress, diagnostic, net, matrix, vector = pipeline(raw, frames | reductions, commands, runs,
                                                        mem, begin, end)
     cold, pure_wait = begin-ingress, int(end-begin-net.sum())
     if timing:
@@ -454,6 +576,7 @@ def metrics(path, reference, hidden, intermediate, require_columns):
                   kernel=audit.get("kernel"), package=audit["package"],
                   output_ready=end, diagnostic=diagnostic, output=sha(output),
                   compared_bf16=320*hidden, mismatches=0, commands=len(commands),
+                  reductions=reductions, reduction_commands=len(reductions),
                   compute_runs=len(runs), frames=frames, column_count=len(frames),
                   local_input_frames=sum(f["local"] for f in frames.values()),
                   column_interval=column_interval(path) if frames else None,
