@@ -431,8 +431,6 @@
       auto &ports=scaleActivationSlices[scaleTable(op.getConfig())];
       for (I slice:slices(placement))
         if (!llvm::is_contained(ports,slice)) ports.push_back(slice);
-      // A following page can consume its scales while the previous page
-      // is still reading its last activation stripe.
       const I group=planner.nodes[n].projectionWeightGroup;
       if(n>0 && group>=0 && planner.nodes[n-1].projectionWeightGroup>=0 &&
          planner.nodes[n-1].projectionWeightGroup!=group)
@@ -453,6 +451,7 @@
     };
     std::vector<ScaleRange> tables;
     llvm::DenseMap<mlir::Attribute,size_t> tableIndex;
+    I previousScaleNode=-1;
     for (auto &node : planner.nodes) if (node.module)
       for (auto op : node.function.getOps<fc::tensor::ProjectionTaskOp>()) {
         auto scales=scaleTable(op.getConfig());
@@ -460,6 +459,18 @@
         // E8M0 powers of two are exact on the existing BF16 parameter
         // port. Weight bytes remain E4M3FN through the native MXM load.
         if(!scales || (!element.isInteger(8) && !llvm::isa<mlir::Float8E4M3FNType>(element))) continue;
+        // When a resident panel crosses the stop the next Parameter
+        // can coincide with its last activation stripe. Include every
+        // projection, even those consuming an internal activation.
+        if(planner.pipelinedColumns && planner.independentHalfScales) {
+          if(previousScaleNode>=0)
+            if(auto prev=externalVectorHomes.find({previousScaleNode,0});prev!=externalVectorHomes.end()) {
+              auto &ports=scaleActivationSlices[scales];
+              for(I slice:slices(prev->second))
+                if(!llvm::is_contained(ports,slice))ports.push_back(slice);
+            }
+          previousScaleNode=&node-&planner.nodes.front();
+        }
         auto [pos,inserted]=tableIndex.try_emplace(scales,tables.size());
         // During a resident K handoff the next scale is read while the
         // previous page is still streaming activations. Allocate the table

@@ -67,6 +67,7 @@ def schedule(root, graph):
     column_ii = 1 if policy_marker(root, "ii1") else 8
     column_starts = set()
     windows, timeline, memory, starts, runs = {}, {}, defaultdict(list), [], []
+    issued_at = {}
     issue_count = Counter()
     path, = root.glob("*.schedule.mlir")
     with path.open(encoding="utf-8") as src:
@@ -84,7 +85,10 @@ def schedule(root, graph):
                     check(key not in windows and p["end"]-p["start"] == 99, "C2C window")
                     windows[key] = p["end"]
             elif kind == "native_w8_tile":
-                runs.append((p["cycle"]+p["compute_offset"], p["unit_id"], p["tokens"]))
+                run = (p["cycle"]+p["compute_offset"], p["unit_id"], p["tokens"])
+                check(run not in issued_at, "duplicate MXM run")
+                issued_at[run] = p["cycle"]
+                runs.append(run)
             elif kind == "native_vxm_frames":
                 check(p["frames"] == 1, "unexpected batched VXM")
                 if "ftlpu.column_program" in line:
@@ -129,7 +133,9 @@ def schedule(root, graph):
         a, unit, count = run
         i = bisect_right(stops, a)-1
         check(i >= 0 and (i+1 == len(stops) or a+count <= stops[i+1]), "MXM spans stop")
-        stripes[pages[i]["segment"]].append(run)
+        owner = bisect_right(stops, issued_at[run])-1
+        check(0 <= owner <= i <= owner+1, "invalid load epoch")
+        stripes[pages[owner]["segment"]].append(run)
     check([sum(n for t, u, n in v) for v in stripes.values()] ==
           [90*17*320, 45*17*320], "unexpected W1/W2 compute slots")
     check(column_ii != 1 or len(column_starts) == 45, "II1 needs 45 NVX2 frames")
@@ -339,7 +345,9 @@ def result_routes(root, graph, pages, tiles, compute, writes, split):
         if wide and issued:
             check(set(issued)==set(range(4)), "missing MXM result")
             for unit in (0,2):
-                check(issued[unit+1]-issued[unit] == (0 if dual else 320),
+                moved = unit+1 in page.get("carried_units", []) and unit not in page["carried_units"]
+                gap = issued[unit+1]-issued[unit]
+                check((not dual and gap > 320) if moved else gap == (0 if dual else 320),
                       "incorrect sibling MXM result spacing")
             page["return_compute"] = [issued[u] for u in range(4)]
     if split:
@@ -400,7 +408,22 @@ def verify_w1(root, graph, pages, require_paired):
                 bindings[p["name"]] = p
             elif "ftlpu.schedule.native_w8_tile " in line:
                 p = {k: s or int(n) for k, s, n in FIELDS.findall(line)}
-                page = pages[bisect_right(stops, p["cycle"]+p["compute_offset"])-1]
+                # Parameter, load and dequant identify the weight page.
+                # Compute can consume its resident buffer after a drained stop.
+                load_page = bisect_right(stops, p["cycle"])-1
+                compute_at = p["cycle"]+p["compute_offset"]
+                compute_page = bisect_right(stops, compute_at)-1
+                check(0 <= load_page <= compute_page <= load_page+1, "invalid panel epoch")
+                page = pages[load_page]
+                if compute_page != load_page:
+                    stop = stops[compute_page]
+                    check(p["backend"] in ("acc_store", "acc_out") and
+                          p["cycle"]+p["load_offset"]+320 <= stop-99 and
+                          compute_at >= stop+2 and (p["backend"] == "acc_out" or
+                          pages[compute_page]["segment"] == page["segment"]),
+                          "unsafe retained panel")
+                    page.setdefault("carried_units", []).append(p["unit_id"])
+                    page.setdefault("carried_compute", []).append((p["unit_id"],compute_at))
                 if page["segment"] == "w1":
                     p["scale_stream"] = int(re.search(r"parameter_streams = array<i32: (\d+)", line)[1])
                 p["bf16_output"] = "bf16_output = true" in line
@@ -877,6 +900,7 @@ def capture(live, pages, starts, runs, selected, schedule_counts, trains, comput
         check(all(int(r["interval"]) == column_ii and int(r["repeat"]) == 320
                   for r in vxm if r.get("isa")=="NVX2"), "linked NVX2 interval or count")
     exports, matched_tiles, backends = [], {}, {}
+    carry_owner = {(u,t): p for p in pages for u,t in p.get("carried_compute", [])}
     scale_runs = {}
     result_runs, issued_w1 = Counter(), 0
     stops = [p["stop"] for p in pages]
@@ -896,14 +920,14 @@ def capture(live, pages, starts, runs, selected, schedule_counts, trains, comput
             exports.append(tuple(int(r[x]) for x in ("start", "unit", "count")))
             k = int(r["unit"]), int(r["start"])
             if k in compute:
-                issued_w1 += pages[bisect_right(stops,k[1])-1]["segment"] == "w1"
+                issued_w1 += carry_owner.get(k,pages[bisect_right(stops,k[1])-1])["segment"] == "w1"
                 matched_tiles[k] = int(r["activation_stream"]), int(r["weight_q_stream"]), int(r["result_stream"])
         elif r["stream"] == "backend" and compute:
             k = int(r["unit"]), int(r["start"])-87
             if k in compute:
                 check(k not in backends and r["count"] == "320" and r["interval"] == "1",
                       "unexpected MXM backend train")
-                page = pages[bisect_right(stops,k[1])-1]
+                page = carry_owner.get(k,pages[bisect_right(stops,k[1])-1])
                 expect_bf16 = page["segment"] == "w1" and compute[k][3] == "acc_out"
                 check(bool(int(r["command_word"]) & 8192) == expect_bf16, "MXM BF16 conversion")
                 backends[k] = r["backend_op"].lower(), int(r["result_stream"])
@@ -1056,7 +1080,10 @@ def capture(live, pages, starts, runs, selected, schedule_counts, trains, comput
                 continue
             t = page["observed_return_compute"] = [int(ticks[c]) for c in page["return_compute"]]
             dual = page["node"] in ports["w1_dual_bank_nodes"]
-            check(t[0] == t[2] and t[1] == t[3] and t[1]-t[0] == (0 if dual else 320),
+            moved = set(page.get("carried_units", [])) == {1,3}
+            spacing = t[1]-t[0]
+            check(t[0] == t[2] and t[1] == t[3] and
+                  ((not dual and spacing > 320) if moved else spacing == (0 if dual else 320)),
                   "physical sibling return misalignment")
             returns[page["segment"]+("_dual" if dual else "_serial")] += 1
         measured["wide_return_pages"] = returns
@@ -1404,6 +1431,24 @@ def review(root, require_live, live_dir=None, validate_w1=False, require_paired=
     parts, source = blocks(graph, timeline, memory, cmd, mapping, aligned, local)
     if columns:
         check({p["product_command"] for p in parts} == columns, "NVX2 product coverage")
+    if mapping is not None:
+        for prev,nxt in zip(pages,pages[1:]):
+            for unit in prev.get("carried_units", []):
+                pending = max((t for t in tiles[prev["node"]] if t["unit_id"]==unit),
+                              key=lambda t:t["cycle"])
+                upcoming = [t for t in tiles[nxt["node"]] if t["unit_id"]==unit]
+                if not upcoming:
+                    check(pending["backend"]=="acc_out", "unmatched accumulator")
+                    continue
+                head = min(upcoming,key=lambda t:t["cycle"])
+                a = pending["cycle"]+pending["compute_offset"]
+                b = head["cycle"]+head["compute_offset"]
+                check(pending["buffer"] != head["buffer"] and
+                      a >= nxt["stop"] and b-a in (327,328) and
+                      ((pending["backend"]=="acc_out" and head["backend"]=="store") or
+                       (pending["backend"]=="acc_store" and head["backend"] in ("acc_store","acc_out")
+                        and pending["accumulator_row"] == head["accumulator_row"])),
+                      "resident panel was overwritten or misaligned")
     transfers = graph["linker_mem_transports"]
     estimate = dict(projections=project(stripes), frames=len(cmd), mem_issues=counts,
                     column_interval=ii if columns else None, column_frames=len(columns),

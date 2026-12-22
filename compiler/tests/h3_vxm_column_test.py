@@ -19,6 +19,44 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def check_loaded_panels(path):
+    """Check the 107-page S320 MAX case, independent of physical unit count per page."""
+    from bisect import bisect_right
+    with path.open(encoding="utf8") as source:
+        stops, tiles = [], []
+        for line in source:
+            if "c2c.window.binding:" in line and "schedule.timeline " in line:
+                stops.append(int(re.search(r"end = (\d+)", line)[1]))
+            if "schedule.native_w8_tile " in line:
+                fields = dict(re.findall(r'(\w+) = "?(\w+)', line))
+                start = int(fields["cycle"])
+                tiles.append((start, start + int(fields["compute_offset"]), fields))
+    if len(stops) != 107 or len(tiles) != 2295 or stops != sorted(set(stops)):
+        raise AssertionError("incomplete WS program")
+    epochs = [[] for _ in stops]
+    for load, compute, fields in tiles:
+        i = bisect_right(stops, load)-1
+        j = bisect_right(stops, compute)-1
+        if not 0 <= i <= j <= i+1 or int(fields["tokens"]) != 320:
+            raise AssertionError("invalid resident weight epoch")
+        if j > i and load+int(fields["load_offset"])+320 > stops[j]-99:
+            raise AssertionError("weight ingress crosses the drain guard")
+        epochs[i].append((load, compute, fields))
+    for stop, prev, nxt in zip(stops[1:], epochs, epochs[1:]):
+        last_parameter = max(a for a,_,_ in prev)
+        kept = [(c,t) for a,c,t in prev if a >= last_parameter-1]
+        first = min(a for a,_,_ in nxt)
+        if not kept or any(c != first for c,_ in kept):
+            raise AssertionError(f"uncovered first load at stop {stop}")
+        for c, t in kept:
+            unit = t["unit_id"]
+            following = sorted((a,b,n) for a,b,n in nxt if n["unit_id"] == unit)
+            if not following and t["backend"] == "acc_out":
+                continue
+            if not following or following[0][2]["buffer"] == t["buffer"]:
+                raise AssertionError(f"overwritten resident buffer at stop {stop}")
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("kernel", "target", "compiler", "out"):
@@ -207,6 +245,8 @@ def main():
             raise AssertionError("cross-page column produced an executable")
     run(common + ["--input-plan", "plan.mlir"] + replay, "replay")
     if dual:
+        if args.independent_scales and args.ii1:
+            check_loaded_panels(out / "decoder_layer.schedule.mlir")
         graph = json.loads((out / "graph_plan.json").read_bytes())
         regions = graph["physical_schedule"]["regions"]
         budgets = {r["node"]: r for r in regions if r.get("role") == "reverse_sr_budget"}
