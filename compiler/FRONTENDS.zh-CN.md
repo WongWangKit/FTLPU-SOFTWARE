@@ -17,6 +17,44 @@ python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir $b 
 
 ## 统一 PyTorch 导入
 
+### 入口与扩展规则
+
+`tools/export_hf.py` 只负责 CLI 参数和调用 `export_model`。所有正式 PyTorch 导出使用同一个
+[`import_exported_program`](tools/ftlpu_frontend/importer.py)。直接调用它可以省去捕获和打包。
+FX 记录节点的生产者和消费者，ATen 提供节点的算子语义，两者在同一张图上处理。
+
+| 输入 | 形成 ExportedProgram 的方式 | 后续动作 |
+|---|---|---|
+| HF 配置、`nn.Module` | 准备模块和输入，调用 `torch.export.export` | 导入一次 |
+| 已捕获的 `ExportedProgram` | 复用现有对象 | 导入一次 |
+| 可信 `.pt2` | `torch.export.load` 恢复 | 导入一次 |
+| 仅捕获、仅校验 Bundle | 保存归档或检查已有文件 | 不生成新 Kernel |
+
+新增支持时按以下边界修改，避免为同一模型再维护独立转换器。
+
+1. **算子**在 [ops.py](tools/ftlpu_frontend/ops.py) 用 `@register` 注册 ATen overload。注册表拒绝重复处理器。
+2. **组合语义**放入 [patterns](tools/ftlpu_frontend/patterns/)，检查外部读者、共享值和舍入边界。局部未命中时继续按原图逐节点转换。
+3. **模型边界**仅在权重变换或外部 ABI 有差异时，由同一导入器匹配后调用 [adapters](tools/ftlpu_frontend/adapters/)。共用 `KernelBuilder`、绑定和 C++ 校验。未支持的算子直接报告节点和原因，禁止换用另一套导入器重试。
+4. **手工用例**保留显式构造的逻辑图和 Kernel MLIR。前者通过 `ftlpu-graph-compile --emit-kernel` 进入 Kernel IR。PyTorch 导入失败时不得切换到这两个入口。
+
+### 公共 lowering
+
+```text
+Kernel IR → Plan IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu
+```
+
+Plan 决定分块和数据交接，Tensor 分配物理存储和端口，Stream 记录绑定后的 SSA 数据流、视图和路由。
+Schedule 分配周期并校验资源约束，Command 生成设备命令。固定设备 ABI 也走这条链路。
+Triton/TTIR 参与候选选择，未命中时继续应用公共 Kernel lowering。
+从保存的中间 IR 继续编译时复用同一组后续 pass。连接图的独立 Stream 重放无需原始模型或参数目录，
+其输入镜像应按模型数据保管。详见[阶段入口和重放命令](docs/compiler_architecture.zh-CN.md#ftlpu-stream-ir)。
+
+修改导入入口时运行 [frontend_unified_test.py](tests/frontend_unified_test.py)，检查四种输入的公共调用次数、
+CLI 与 API 输出的 Kernel、绑定及权重摘要，以及缺少算子规则时的失败行为。修改固定 ABI 时运行
+[device_schedule_replay_test.py](tests/device_schedule_replay_test.py)，比较直接编译与逐阶段重放的程序字节。
+
+### 使用方法
+
 HF 配置、`nn.Module`、`ExportedProgram` 和可信 PT2 归档共用一套导入器。捕获图中静态张量的签名、算子和数据流决定转换结果。正式导出必须通过 C++ 的 `ftlpu-verify-kernel`。通过 `--backend-tool`、环境变量 `FTLPU_OPT` 或 PATH 指定 `ftlpu_opt`。WSL 可指定挂载目录中的 Windows 可执行文件。使用新目录保存每次导出。
 
 ~~~powershell

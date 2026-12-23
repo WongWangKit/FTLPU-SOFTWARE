@@ -63,11 +63,17 @@ current hand-written LPU IR syntax used by the runtime test.
 ## Compiler Direction
 
 ```text
-FTLPU Kernel IR -> Plan -> Tensor -> Stream -> Schedule -> Command -> .ftlpu
+ExportedProgram (FX dataflow + ATen operators)
+  -> import_exported_program -> Kernel IR
+  -> Plan -> Tensor -> Stream -> Schedule -> Command -> .ftlpu
 ```
 
-HF and supported static ATen imports share the Kernel IR
-builder. Triton kernels enter selection through TTIR. A miss uses the common
+Use [export_model](compiler/tools/ftlpu_frontend/pipeline.py) for Hugging Face
+configs, PyTorch modules, exported programs and trusted PT2 files. All four
+use [one FX importer](compiler/tools/ftlpu_frontend/importer.py). Extend the
+[operator registry](compiler/tools/ftlpu_frontend/ops.py) and pattern matchers
+there. Handwritten fixtures join at Kernel IR. Fixed device ABIs also pass
+through Stream, Schedule and Command. Triton kernels enter selection through TTIR. A miss uses the common
 Kernel lowering. Keep multidimensional tiling, affine address analysis and
 paging in the compiler. Do not restore hardware 3D Loop encoders or CLI paths.
 

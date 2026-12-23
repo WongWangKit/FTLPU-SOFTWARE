@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,23 +15,54 @@ from ftlpu_frontend import export_model, import_exported_program
 from ftlpu_frontend.bundle import validate_bundle
 
 
-def test_module_program_archive_and_cli(tmp_path):
+def test_module_program_archive_and_cli(tmp_path, monkeypatch):
+    from ftlpu_frontend import hf, importer
+
     layer = torch.nn.Linear(32, 32, dtype=torch.bfloat16).eval()
     x = torch.ones(2, 32, dtype=torch.bfloat16)
     live = tmp_path / "live"
-    export_model(layer, live, example_inputs=(x,))
-    export_model(torch.export.export(layer, (x,)), tmp_path / "program")
-    export_model(live / "capture.pt2", tmp_path / "saved")
+    # Stub only checkpoint loading. Exercise the real HF entry and capture.
+    monkeypatch.setattr(hf, "load_model", lambda config: torch.nn.Sequential(layer))
+    config = {"model": str(tmp_path), "entry": "ftlpu_frontend.hf:submodule_entry",
+              "entry_options": {"module_path": "0"}, "load_dtype": "bfloat16",
+              "strict": False, "inputs": [{"name": "input", "shape": [2, 32],
+                                          "dtype": "bfloat16", "fill": 1}]}
+    convert = Mock(wraps=import_exported_program)
+    monkeypatch.setattr(importer, "import_exported_program", convert)
+    for name, source, options in [
+        ("live", layer, {"example_inputs": (x,)}),
+        ("hf", config, {}),
+        ("program", torch.export.export(layer, (x,)), {}),
+        ("saved", live / "capture.pt2", {}),
+    ]:
+        convert.reset_mock()
+        export_model(source, tmp_path / name, **options)
+        convert.assert_called_once()
+        assert isinstance(convert.call_args.args[0], torch.export.ExportedProgram)
     subprocess.run([sys.executable, "-B", str(ROOT / "tools/export_hf.py"), "--input-pt2",
                     str(live / "capture.pt2"), "--output", str(tmp_path / "cli")], check=True)
     index = validate_bundle(live)["kernel"]
-    for source in ("program", "saved", "cli"):
+    for source in ("hf", "program", "saved", "cli"):
         assert validate_bundle(tmp_path / source)["kernel"] == index
     data = json.loads((live / "bindings.json").read_text())
     assert [r["kind"] for r in data["operands"]] == ["PARAMETER", "PARAMETER", "USER_INPUT"]
     assert "file" not in data["operands"][-1]
     assert not (live / "graph.json").exists()
     assert "ftlpu.logical_inputs" not in (live / "model.kernel.mlir").read_text()
+
+
+def test_missing_aten_rule_cannot_fall_back_to_another_importer(tmp_path, monkeypatch):
+    from ftlpu_frontend.ops import RULES
+
+    class Add(torch.nn.Module):
+        def forward(self, x):
+            return x + x
+
+    monkeypatch.delitem(RULES, torch.ops.aten.add.Tensor)
+    with pytest.raises(ValueError, match="unsupported ATen operator"):
+        export_model(Add(), tmp_path, example_inputs=(torch.ones(2, 32),))
+    assert not (tmp_path / "model.kernel.mlir").exists()
+    assert not (tmp_path / "manifest.json").exists()
 
 
 def test_linear_rounds_once_and_separate_add_keeps_rounding():
