@@ -3095,6 +3095,7 @@ static void applyGraphOrder(Planner &planner,std::vector<Tensor> &finals,const V
 }
 #include "SymbolicTileOrder.inc"
 #include "ColumnPipeline.inc"
+#include "RotaryColumnPipeline.inc"
 #include "GraphFeatureSelection.inc"
 
 class Linker final : public PhysicalContext {
@@ -3128,7 +3129,8 @@ public:
       orderSplitRowPrefix(p,finals);
       orderTerminalPageSums(p,finals);
       orderColumnPipeline(p,finals);
-      verifyColumnWindows(p);
+      orderRotaryColumns(p,finals);
+      verifyColumnWindows(p); verifyRotaryColumns(p);
       if (p.kernelHandoffPlan) saveTileOrder(p,*p.kernelHandoffPlan,finals);
       indexTileReaders();
       planPlanarHandoffs();
@@ -3159,7 +3161,7 @@ public:
       for (const auto &out:n.outputs)
         physicalRowQuantum=std::gcd(physicalRowQuantum,I(out.shape[0]));
     restoreTileOrder(p,finals,suppliedPlan);
-    verifyColumnWindows(p);
+    verifyColumnWindows(p); verifyRotaryColumns(p);
     // Check the private conversion while it still contains the Kernel
     // operation. The scheduled function no longer owns that operation.
     for (I i=1;i<I(p.nodes.size());++i)
@@ -3899,8 +3901,35 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       planner.stripedBiasedAttention ||
       (planner.residentHeadRotary && planner.residentProjectionWidth>0),
       "invalid shared stripe gains");
+  if(function->hasAttr("ftlpu.experimental_vxm_qk")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk") ||
+       !planner.residentHeadRotary || !planner.residentProjectionWidth ||
+       planner.target.streams().streams_per_direction!=32 ||
+       !function.getOps<fc::kernel::FlashAttentionOp>().empty())
+      throw std::runtime_error("NVX2 Q/K requires standalone projected rotary heads");
+    for(auto op:function.getOps<fc::kernel::MultiAxisRopeOp>())
+      if(op.getInput().getType().getDimSize(0)!=planner.target.memory().bytes_per_word)
+        throw std::runtime_error("NVX2 Q/K requires complete token words");
+    planner.columnQK=true;
+#else
+    throw std::runtime_error("NVX2 Q/K requires the experimental column target");
+#endif
+  }
+  saved.verify("ftlpu.plan.column_qk",planner.columnQK,"NVX2 Q/K plan mismatch");
+  if(function->hasAttr("ftlpu.experimental_vxm_flash")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_flash") ||
+       !planner.residentHeadRotary || planner.target.streams().streams_per_direction!=32)
+      throw std::runtime_error("NVX2 FlashAttention requires resident rotary attention");
+    planner.columnFlash=true;
+#else
+    throw std::runtime_error("NVX2 FlashAttention requires the experimental column target");
+#endif
+  }
+  saved.verify("ftlpu.plan.column_flash",planner.columnFlash,"NVX2 FlashAttention plan mismatch");
   planner.pairSoftmaxRows=saved.select("ftlpu.plan.paired_softmax_rows",
-      planner.residentHeadRotary && planner.residentProjectionWidth>0 &&
+      planner.residentHeadRotary && planner.residentProjectionWidth>0 && !planner.columnFlash &&
       planner.target.memory().bytes_per_word%2==0,
       "invalid paired softmax rows");
   planner.tileWideBias=saved.select("ftlpu.plan.tiled_projection_bias",
@@ -4016,10 +4045,25 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     throw std::runtime_error("aligned W8 streams require split returns and two parameter banks");
   if (function->hasAttr("ftlpu.experimental_vxm_split_results") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results") ||
-       !function->hasAttr("ftlpu.experimental_vxm_pair_w1") ||
+       (!function->hasAttr("ftlpu.experimental_vxm_pair_w1") && !planner.columnQK) ||
        target->throughput().mxms_per_hemisphere!=2 || target->memory().banks_per_slice!=2 ||
        target->throughput().mxm_result_streams!=4))
-    throw std::runtime_error("independent MXM returns require paired W1, two banks and four-byte result ports");
+    throw std::runtime_error("independent MXM returns require paired W1 or NVX2 Q/K, two banks and four-byte result ports");
+  if(planner.columnQK)
+    planner.splitMxmResults=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results");
+  if (function->hasAttr("ftlpu.experimental_vxm_qk_products")) {
+    if(!planner.columnQK || !planner.splitMxmResults ||
+       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk_products"))
+      throw std::runtime_error("column product fusion requires split NVX2 Q/K");
+    planner.fuseColumnProducts=true;
+    planner.exposeValueProjection=function.getNumResults()==3;
+  }
+  if(function->hasAttr("ftlpu.experimental_vxm_qkv_overlap")) {
+    if(!planner.exposeValueProjection ||
+       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qkv_overlap"))
+      throw std::runtime_error("QKV overlap requires a projected V result");
+    planner.streamValueProjection=true;
+  }
   if (function->hasAttr("ftlpu.experimental_vxm_pair_overlap") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap") ||
        !function->hasAttr("ftlpu.experimental_vxm_pair_w1")))
@@ -4072,6 +4116,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_ii1",mlir::UnitAttr::get(&context));
   if(planner.alignPackedWeights)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_aligned_weights",mlir::UnitAttr::get(&context));
+  if(planner.streamValueProjection)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qkv_overlap",mlir::UnitAttr::get(&context));
+  if(planner.fuseColumnProducts)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qk_products",mlir::UnitAttr::get(&context));
   if(planner.splitMxmResults)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_split_results",mlir::UnitAttr::get(&context));
   if(planner.columnInputOverlap)
@@ -4084,6 +4132,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_columns",mlir::UnitAttr::get(&context));
   if(planner.tileWideBias)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.tiled_projection_bias",mlir::UnitAttr::get(&context));
+  if(planner.columnQK)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_qk",mlir::UnitAttr::get(&context));
+  if(planner.columnFlash)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_flash",mlir::UnitAttr::get(&context));
   if(planner.pairSoftmaxRows)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_softmax_rows",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)
@@ -4193,6 +4245,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
                       "incompatible VXM column throughput");
   savedChoices.verify("ftlpu.plan.vxm_aligned_weights",planner.alignPackedWeights,
                       "incompatible saved W8 scale boundary");
+  savedChoices.verify("ftlpu.plan.vxm_qkv_overlap",planner.streamValueProjection,
+                      "incompatible saved QKV overlap policy");
+  savedChoices.verify("ftlpu.plan.vxm_qk_products",planner.fuseColumnProducts,
+                      "incompatible saved Q/K product policy");
   savedChoices.verify("ftlpu.plan.vxm_split_results",planner.splitMxmResults,
                       "incompatible saved MXM result policy");
   savedChoices.verify("ftlpu.plan.vxm_pair_overlap",planner.columnInputOverlap,

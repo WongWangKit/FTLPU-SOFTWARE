@@ -227,8 +227,14 @@ static void verifyAccReductions(Planner &p) {
       if (active) {
         const bool prep=!n.function && !n.recurrent && !n.deviceTaskDrain &&
             !n.drainedFifoTile && (n.gatheredFifo || n.mirroredJoin);
+        const bool columnMember=p.columnQK && p.splitMxmResults && page>=0 &&
+            n.activationWindow==page && p.nodes[page].opensActivationWindow &&
+            n.function && n.function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows") &&
+            !n.deviceTaskDrain && n.parallel<0 && !n.recurrent && !n.nativeChunkwiseState &&
+            !n.function->hasAttr("ftlpu.imem_drain_after") &&
+            n.function.getOps<fc::tensor::ProjectionTaskOp>().empty();
         if (page<0 || !residentPageRoute(p.nodes[page]) ||
-            (!prep && !independentResidentMember(n,I(index)))) fail();
+            (!prep && !columnMember && !independentResidentMember(n,I(index)))) fail();
         // Neither the current nor an earlier partial sum is a MEM value.
         for(const auto &t:n.inputs)for(auto source:t.refs.producers())
           if(source.first>=owner && source.first<=page && residentPageRoute(p.nodes[source.first]))
@@ -666,11 +672,16 @@ static I residentPlaneGroups(const fc::target::GraphWeightPaging &paging) {
 static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
   const auto &hw=p.target.throughput();
   const auto m=cfg.getAs<mlir::IntegerAttr>("m"), n=cfg.getAs<mlir::IntegerAttr>("n");
+  // A three-word tail still has a fully padded four-word W8 page.
+  // Only E1 consumes the second group. W1 stays idle.
+  const auto live=cfg.getAs<mlir::IntegerAttr>("graph_live_output_columns");
+  const bool triple=p.columnQK && p.splitMxmResults && live &&
+      live.getInt()>2*hw.mxm_rows && live.getInt()<=3*hw.mxm_rows;
   return cfg.contains("acc_reduction") && hw.mxms_per_hemisphere==2 &&
       (hw.mxm_prefill_weight_streams>=2 || p.nativeW8SiblingPorts()) &&
       hw.mxm_weight_buffers==2 && p.target.supports_mxm_weight_activation_overlap() &&
       m && n && m.getInt()==hw.mxm_rows && n.getInt()==4*hw.mxm_rows &&
-      !cfg.contains("graph_live_output_columns") &&
+      (!cfg.contains("graph_live_output_columns") || triple) &&
       fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap;
 }
 
@@ -1445,6 +1456,12 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
               if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
                  v.shape.size()==2 && v.shape[1]<=width))localDrain=false;
             }
+          // A terminal projected V uses the existing split-bank output
+          // pieces. No internal consumer may assume a contiguous home.
+          if(p.exposeValueProjection && split && !used && results.size()==3) {
+            for(auto src:results[2].refs.producers())if(src.first==id && !src.second)
+              localDrain=used=true;
+          }
           localDrain &= used;
         }
         // Result stream IDs are bound for the whole invocation, including

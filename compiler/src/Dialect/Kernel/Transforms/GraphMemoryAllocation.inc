@@ -599,6 +599,21 @@
                std::make_tuple(b.first,pressure.at(b.second),b.second);
       });
     }
+    // Smaller mirrored tables (including W8 scales) can be read at
+    // the same time as larger tables and multiword projection inputs.
+    // Prefer independent queues, retaining the full list as a fallback.
+    if(planner.columnQK && planner.splitMxmResults && key.first==-2 &&
+       hemisphere=="both" && rows<=s.target.memory().bytes_per_word && packed) {
+      std::set<Key> active;
+      for(const auto &[id,home]:live)
+        if(id.first==-2 && field(home,"instruction_count")>rows)
+          for(I slice:slices(home))active.insert({field(home,"bank"),slice});
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+        for(I i=0;i<planes;++i)
+          if(active.count({h.first,h.second+i}) || weightSlotSlices.count(h.second+i))return false;
+        return true;
+      });
+    }
     for(const auto& entry:live)protect(entry.second,"graph.live",born,dead+1);
     // Operator-private queues are concurrent at production, not for the
     // entire residency of the retained result. Unknown/external requests

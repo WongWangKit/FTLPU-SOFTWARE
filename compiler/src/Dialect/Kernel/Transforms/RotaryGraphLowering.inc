@@ -193,6 +193,8 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     }
     const auto boundaryRne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
     auto op=[&](const char *label,const Tensor &a,const Tensor &b,const char *kind) {
+      if(columnQK)
+        return markColumnRows(planarAlu(prefix+label,a,b,kind,false,0.f,"bf16"));
       // Native binary spills keep the high FP32 half. For explicit RNE,
       // convert at each existing BF16 boundary, including both products.
       if (boundaryRne && boundaryRne.getValue()) {
@@ -203,11 +205,17 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     };
     // The two halves have the same ALU program after folding the sign
     // into the constant sine. Both products still round to BF16 before add.
-    auto direct=op(".cos_product",sliceRows(features,0,2*half),cosine,"multiply");
-    auto crossed=op(".sin_product",concat({high,low}),sine,"multiply");
-    std::vector<Tensor> chunks{op(".rotate",direct,crossed,"add")};
+    std::vector<Tensor> chunks;
+    if(columnQK && fuseColumnProducts) {
+      chunks.push_back(columnProducts(prefix+".rotate",
+          {sliceRows(features,0,2*half),cosine,concat({high,low}),sine}));
+    } else {
+      auto direct=op(".cos_product",sliceRows(features,0,2*half),cosine,"multiply");
+      auto crossed=op(".sin_product",concat({high,low}),sine,"multiply");
+      chunks.push_back(op(".rotate",direct,crossed,"add"));
+    }
     // Once the last rotary ALU commits its word, the live result is in MEM.
-    if (i+1==count && nodes.back().module)
+    if (i+1==count && nodes.back().module && !streamValueProjection)
       nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
     if (width>2*half) chunks.push_back(sliceRows(features,2*half,width-2*half));
     auto packed=concat(chunks);

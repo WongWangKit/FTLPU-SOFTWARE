@@ -318,7 +318,20 @@ bool handlePlanarInput(I ni,I operand,std::string *bindingFailure=nullptr) {
       fail("MXM LHS conflicts with resident K-tile sum");
       return true;
     }
-    if(fc::plan::readsConcurrently(captured,operand,other) && overlap(home,node.in[other])) {
+    // A second direct input has a bound producer but may not yet have
+    // replaced its prototype on this consumer. Check the selected queues.
+    auto peer=node.in[other];
+    if(planner.columnQK && planner.splitMxmResults && other>operand &&
+       node.function->hasAttr("ftlpu.column_compact_issue")) {
+      auto planned=planarHandoffs.find({ni,other});
+      if(planned!=planarHandoffs.end())
+        peer=cache.at(planned->second.source);
+    }
+    // The paired-product emitter requires its two independent arms
+    // to read opposite physical copies. Never waive same-side conflicts.
+    if(oppositeProductArms(node,operand,other) && text(home,"hemisphere")=="both" &&
+       text(peer,"hemisphere")=="both") continue;
+    if(fc::plan::readsConcurrently(captured,operand,other) && overlap(home,peer)) {
       fail("simultaneous MEM read conflicts with operand "+std::to_string(other));
       return true;
     }

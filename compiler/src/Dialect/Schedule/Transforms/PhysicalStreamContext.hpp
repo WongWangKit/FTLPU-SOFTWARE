@@ -691,7 +691,7 @@ struct PhysicalGraph {
     return value.constant >= 0 && value.constant < argumentCount;
   }
   bool mxmBufferOverlap = false;
-  bool columnInputOverlap = false, columnPipeline = false;
+  bool columnInputOverlap = false, columnPipeline = false, columnQK = false;
   bool pipelinedColumns = false, splitMxmResults = false, independentHalfScales = false;
   bool persistentState = false;
   bool hasAttention = false;

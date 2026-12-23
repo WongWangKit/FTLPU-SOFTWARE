@@ -847,6 +847,7 @@ void graphFields(PF &f, bool load, mlir::DictionaryAttr &zero, std::set<I> &defe
   };
   columnFlag("column_input_overlap", planner.columnInputOverlap);
   columnFlag("column_pipeline", planner.columnPipeline);
+  columnFlag("column_qk", planner.columnQK);
   columnFlag("pipelined_columns", planner.pipelinedColumns);
   columnFlag("split_mxm_results", planner.splitMxmResults);
   columnFlag("independent_half_scales", planner.independentHalfScales);

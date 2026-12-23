@@ -675,8 +675,14 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                     return op.emitOpError("paired planar drain requires independent BF16 result banks");
                 if (paired != op.getConfigAttr().contains("paired_w8_stripes") ||
                     (paired && (!chain || unitsPerSide != 2 || outputGroups != 2 ||
-                        liveTiles != 4 || stripes != 8 || !pingPong || m != tile)))
-                    return op.emitOpError("paired W8 plan and physical projection ports disagree");
+                        (liveTiles != 4 && !(liveTiles == 3 && (!endsReduction || (dualDrain && !fp32Partial)) &&
+                            op.getConfigAttr().contains("split_mxm_results") &&
+                            (!reverse || !reverse.getValue()))) ||
+                        stripes != 8 || !pingPong || m != tile)))
+                    return op.emitOpError("paired W8 plan and physical projection ports disagree")
+                        << " tiles=" << liveTiles << " stripes=" << stripes << " paired=" << paired
+                        << " end=" << endsReduction << " split=" << op.getConfigAttr().contains("split_mxm_results")
+                        << " dual=" << dualDrain << " fp32=" << fp32Partial;
                 // Each side drains two consecutive column groups. A row band
                 // changes only the receiving MEM queue, never the producer.
                 const auto bands=resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands");

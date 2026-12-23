@@ -5,6 +5,57 @@ bool tileWideBias=false;
 std::map<V,Tensor> residentGainTables;
 bool shareStripeGains=false;
 bool pairSoftmaxRows=false;
+bool columnFlash=false;
+bool fuseColumnProducts=false;
+bool exposeValueProjection=false,streamValueProjection=false;
+
+// Keep real SSA inputs and intermediate types in the Kernel. The second
+// product either scales the first result or forms the other arm of an add.
+Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args) {
+  const bool parallel=args.size()==4;
+  if(!parallel && args.size()!=3)throw std::runtime_error("invalid column product inputs");
+  Tensor result;
+  result.shape=args.front().shape;
+  result.dtype="bf16";
+  mlir::OpBuilder b(&context);
+  const auto loc=b.getUnknownLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> m=mlir::ModuleOp::create(loc);
+  llvm::SmallVector<mlir::Type> types;
+  for(auto &arg:args)types.push_back(type(&context,arg));
+  auto fn=mlir::func::FuncOp::create(loc,"products",b.getFunctionType(types,{type(&context,result)}));
+  fn->setAttr("ftlpu.vector_bf16_spill",b.getBoolAttr(true));
+  fn->setAttr("ftlpu.vector_independent_ports",b.getBoolAttr(true));
+  for(auto attr:{"ftlpu.tight_serial_schedule","ftlpu.column_rows","ftlpu.column_products"})
+    fn->setAttr(attr,b.getUnitAttr());
+  m->push_back(fn);
+  b.setInsertionPointToStart(fn.addEntryBlock());
+  auto alu=[&](llvm::StringRef kind,mlir::Value a,mlir::Value c,bool narrow) {
+    Tensor t=result;
+    if(!narrow)t.dtype="f32";
+    mlir::OperationState op(loc,fc::kernel::VectorAluOp::getOperationName());
+    op.addOperands({a,c});op.addTypes(type(&context,t));
+    op.addAttribute("kind",b.getStringAttr(kind));
+    op.addAttribute("use_immediate",b.getBoolAttr(false));
+    op.addAttribute("immediate",b.getF32FloatAttr(0.f));
+    op.addAttribute("reduce",b.getBoolAttr(false));
+    op.addAttribute("ftlpu.vector_require_fp32",b.getUnitAttr());
+    return b.create(op)->getResult(0);
+  };
+  auto x=alu("multiply",fn.getArgument(0),fn.getArgument(1),parallel);
+  if(parallel) {
+    auto y=alu("multiply",fn.getArgument(2),fn.getArgument(3),true);
+    x=alu("add",x,y,true);
+  } else x=alu("multiply",x,fn.getArgument(2),true);
+  b.create<mlir::func::ReturnOp>(loc,x);
+  std::string source;llvm::raw_string_ostream os(source);m->print(os);
+  return markColumnRows(add(label,source,args,{result})[0]);
+}
+Tensor markColumnRows(Tensor t) {
+  nodes.back().function->setAttr("ftlpu.column_rows",mlir::UnitAttr::get(&context));
+  if (columnQK && splitMxmResults)
+    nodes.back().function->setAttr("ftlpu.column_compact_issue",mlir::UnitAttr::get(&context));
+  return t;
+}
 Tensor residentGainWord(const std::string &name,const Tensor &gain,I first,I count) {
   const I width=target.memory().bytes_per_word;
   if(first<0 || count<=0 || first>gain.size()-count || gain.dtype!="f32")
@@ -129,6 +180,25 @@ Tensor normalizeResidentHeadWords(const std::string &prefix,const Tensor &v,
     throw std::runtime_error("invalid resident head feature words");
   const auto label=prefix+".c0";
   auto gamma=residentGainWord(label,gain,0,hidden);
+  if(columnQK) {
+    // Each lane contains one token. Accumulate feature squares in the
+    // original order. The last-row reduction must finish before rsqrt.
+    auto sum=markColumnRows(planarProductSum(label+".partial",v,v,true));
+    // Retain variance and the LUT seed on distinct column taps. Do not
+    // reassociate (variance * seed) * seed or move either rounding point.
+    auto factor=markColumnRows(pointwiseChain(prefix+".factor",sum,sum,"multiply",true,
+        1.f/hidden,"f32",false,{{"add",epsilon},{"rsqrt"},
+          {"multiply",0.f,ChainRhs::Intermediate,1},
+          {"multiply",0.f,ChainRhs::Intermediate,2},
+          {"multiply",-.5f},{"add",1.5f},{"multiply",0.f,ChainRhs::Intermediate,2}}));
+    if(fuseColumnProducts) {
+      auto scaled=columnProducts(label+".scaled",{v,gamma,factor});
+      return sliceRows(transpose2dView(scaled),0,live);
+    }
+    auto weighted=markColumnRows(planarAlu(label+".weighted",v,gamma,"multiply"));
+    auto scaled=markColumnRows(planarAlu(label+".scaled",weighted,factor,"multiply",false,0.f,"bf16"));
+    return sliceRows(transpose2dView(scaled),0,live);
+  }
   // The existing packed square matcher requires a multiple of 32 lanes.
   const bool fuse=word%32==0 && !std::getenv("FTLPU_DISABLE_RESIDENT_SQUARE_SUM");
   auto sum=planarProductSum(label+".partial",v,v,fuse);

@@ -633,10 +633,10 @@ bool finishGraphRegion() {
       // A vector admission between the stop and its last weight consumer
       // invalidates the mixed-page proof for the whole invocation. Derive
       // the lower bound from each binding's first physical weight read.
-      if(planner.columnPipeline && mark.node+1<I(planner.nodes.size()) &&
+      if((planner.columnPipeline || planner.columnQK) && mark.node+1<I(planner.nodes.size()) &&
          planner.nodes[mark.node+1].activationWindow==mark.node &&
          planner.nodes[mark.node+1].function &&
-         planner.nodes[mark.node+1].function->hasAttr("ftlpu.column_swiglu")) {
+         (planner.columnQK || planner.nodes[mark.node+1].function->hasAttr("ftlpu.column_swiglu"))) {
         std::map<std::pair<I,I>,I> firstRead;
         for(auto *op:native) {
           if(!op->hasAttr("weight_page") || !op->hasAttr("address_binding") ||
