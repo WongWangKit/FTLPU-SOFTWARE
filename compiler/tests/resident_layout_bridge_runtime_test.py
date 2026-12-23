@@ -1,69 +1,65 @@
-#!/usr/bin/env python3
-"""Hardware layout bridges preserve tensor values inside SRAM."""
+"""Check resident planar intermediates through the connected Kernel planner."""
 import argparse
-import subprocess
-import sys
+import os
 from pathlib import Path
+import subprocess
 import numpy as np
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from resident_schedule import Schedule, parse_attr, attr, CompiledType
-from qwen3_5_compiled_layer import bf16
 
 
-def main():
+def check(args, rows, columns, dtype):
+    directory = args.output_dir.resolve() / f"{rows}x{columns}_{dtype}"
+    directory.mkdir(parents=True, exist_ok=True)
+    values = np.random.default_rng(91).normal(0, .4, (rows, columns)).astype("<f4")
+    if dtype == "bf16":
+        values = (values.view("<u4") >> 16).astype("<u2")
+    values.tofile(directory / "input.bin")
+    tensor = f"tensor<{rows}x{columns}x{dtype}>"
+    wide = f"tensor<{rows}x{columns}xf32>"
+    view = f"tensor<{rows*columns//32}x32xf32>"
+    drain = f"tensor<{rows*columns//32}x32x{dtype}>"
+    # The two multiplies exercise planar ingress and drain with an FP32
+    # intermediate. Both factors are exact powers of two.
+    # Single-word rows need no view. Keep this case to exercise NVX1
+    # region selection for two consecutive immediate operations.
+    reshape = columns != 32
+    before = f"%v = ftlpu.kernel.reshape %a : ({wide}) -> {view}" if reshape else ""
+    after = f"%out = ftlpu.kernel.reshape %b : ({drain}) -> {tensor}" if reshape else ""
+    operand = "%v" if reshape else "%a"
+    result = "%out" if reshape else "%b"
+    source = f"""module {{
+  func.func @bridge(%x: {tensor}) -> {tensor} attributes {{
+    ftlpu.logical_inputs = ["{directory.as_posix()}/input.bin"],
+    ftlpu.artifact_directory = "{directory.as_posix()}"}} {{
+    %a = ftlpu.kernel.vector_alu %x, %x {{kind="multiply", reduce=false,
+      use_immediate=true, immediate=2.0:f32}} : ({tensor}, {tensor}) -> {wide}
+    {before}
+    %b = ftlpu.kernel.vector_alu {operand}, {operand} {{kind="multiply", reduce=false,
+      use_immediate=true, immediate=0.5:f32}} : ({view}, {view}) -> {drain}
+    {after}
+    return {result} : {tensor}
+  }}
+}}
+"""
+    (directory / "kernel.mlir").write_text(source, encoding="utf8")
+    subprocess.run([args.compile.resolve(), "--input", "kernel.mlir", "--input-stage", "kernel",
+                    "--target-config", args.target_config.resolve(), "--icu-compression", "raw-macro",
+                    "--verify-icu-issues", "--output", "test.ftlpu"], cwd=directory, check=True)
+    schedule = (directory / "decoder_layer.schedule.mlir").read_text()
+    assert "ftlpu.schedule.native_vxm_frames " in schedule
+    assert b"NVX1" in (directory / "test.ftlpu").read_bytes()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FTLPU_")}
+    env["FTLPU_FILE_RUNNER_MODEL_SESSION"] = "1"
+    subprocess.run([args.runner.resolve(), "test.ftlpu", "inputs.txt", "actual", "runtime.pipeline.csv"],
+                   env=env, cwd=directory, check=True)
+    assert (directory / "actual.0.bin").read_bytes() == values.tobytes(), directory.name
+    print(directory.name, "passed bitwise")
+
+
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("opt", "compile", "runner", "output-dir"):
+    for name in ("compile", "runner", "target-config", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    fixture = Path(__file__).parent / "Inputs/depthwise_conv1d_kernel4.kernel.mlir"
-    probe_ir=args.output_dir / "target.schedule.mlir"
-    subprocess.run([str(args.opt.resolve()),"--input",str(fixture),"--pipeline","ftlpu-kernel-to-schedule","--output",str(probe_ir)],check=True)
-    header = probe_ir.read_text().splitlines()[0]
-    target = parse_attr(header[header.index("ftlpu.target = ") + 15:-3])
-    rng = np.random.default_rng(91)
-    for name, rows, columns, dtype, packing, hemisphere in (
-        ("unpack_cross", 3, 64, "bf16", False, "west"),
-        ("unpack_direct", 3, 64, "bf16", False, "east"),
-        ("unpack_fp32_bits", 2, 32, "f32", False, "east"),
-        ("pack_replicated", 3, 64, "bf16", True, "both"),
-    ):
-        shape = (rows, columns)
-        planes = 4 if dtype == "f32" else 2
-        packed = dict(kind="fp32_quad_planar" if planes == 4 else "fp16_pair_planar", slices=list(range(planes)), base_row=0, bank=0, hemisphere=hemisphere if packing else "east", instruction_count=rows*columns//32, address_stride=1)
-        scalar = dict(kind="fp32_scalar_broadcast_planar" if planes == 4 else "fp16_scalar_broadcast_planar", slices=list(range(32,32+planes)), base_row=4096, bank=1, hemisphere="west" if packing else hemisphere, instruction_count=rows*columns, address_stride=1)
-        source, dest = (scalar, packed) if packing else (packed, scalar)
-        schedule = Schedule(target)
-        bindings = []
-        tensor = CompiledType(shape,dtype)
-        for index, placement in enumerate((source,dest)):
-            values = dict(access="input" if index == 0 else "output", index=0, role="activation" if index == 0 else "result", name=name, bytes=rows*columns*(4 if dtype == "f32" else 2), placement=placement)
-            bindings.append(f"%bind{index} = ftlpu.schedule.binding " + ("%data " if index == 0 else "") + attr(values) + f" : ({tensor if index == 0 else ''}) -> {tensor}")
-        arguments = [f"%data: {tensor}"]
-        values = rng.normal(0,.4,shape).astype(np.float32)
-        values = bf16(values) if dtype == "bf16" else values
-        prefix = args.output_dir / name
-        input_file = prefix.with_suffix(".input.bin")
-        ((values.view(np.uint32)>>16).astype("<u2") if dtype == "bf16" else values.astype("<f4")).tofile(input_file)
-        inputs = [input_file.resolve()]
-        if packing:
-            schedule.pack(source,dest,shape,np.arange(values.size))
-            maskp = dict(kind="fp32_quad_planar",slices=[48,49,50,51],base_row=0,bank=1,hemisphere="east",instruction_count=4,address_stride=1)
-            bindings.append("%maskbinding = ftlpu.schedule.binding %masks " + attr(dict(access="input",index=1,role="activation",name="masks",bytes=512,placement=maskp)) + " : (tensor<4x32xf32>) -> tensor<4x32xf32>")
-            arguments.append("%masks: tensor<4x32xf32>")
-            masks=np.zeros((4,32),np.float32)
-            for tile in range(4): masks[tile,tile*8:(tile+1)*8]=1
-            mask_file=prefix.with_suffix(".mask.bin");masks.astype("<f4").tofile(mask_file);inputs.append(mask_file.resolve())
-        else: schedule.unpack_view(source,dest,shape,np.arange(values.size),np.arange(values.size))
-        ir=prefix.with_suffix(".schedule.mlir");ir.write_text(schedule.module(bindings,arguments))
-        binary=prefix.with_suffix(".ftlpu")
-        subprocess.run([str(args.compile.resolve()),"--input",str(ir),"--input-stage","verified-schedule","--output",str(binary)],check=True)
-        listing=prefix.with_suffix(".inputs.txt");listing.write_text("\n".join(map(str,inputs))+"\n")
-        subprocess.run([str(args.runner.resolve()),str(binary),str(listing),str(prefix)],check=True)
-        actual=np.fromfile(str(prefix)+".0.bin","<f4" if dtype=="f32" else "<u2")
-        expected=values.view(np.uint32).reshape(-1) if dtype=="f32" else (values.view(np.uint32)>>16).astype(np.uint16).reshape(-1)
-        np.testing.assert_array_equal(actual.view(np.uint32) if dtype=="f32" else actual,expected,err_msg=name)
-        print(name+" passed bitwise")
-
-
-if __name__ == "__main__": main()
+    for rows, columns in ((3, 64), (2, 32)):
+        for dtype in ("bf16", "f32"):
+            check(args, rows, columns, dtype)

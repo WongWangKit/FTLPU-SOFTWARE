@@ -79,25 +79,6 @@ bool same_read_body(schedule::MemReadOp lhs, schedule::MemReadOp rhs,
             == placement_without_slices(rhs.getPlacement(), context);
 }
 
-bool same_vxm_body(schedule::VxmOp lhs, schedule::VxmOp rhs)
-{
-    for (llvm::StringRef name : {"queue", "opcode", "lhs_kind",
-             "lhs_index", "lhs_immediate", "lhs_stream_source", "lhs_stream_tap",
-             "rhs_kind", "rhs_index", "rhs_stream_source", "rhs_stream_tap",
-             "rhs_immediate", "cast_target", "output_stream",
-               "input_hemisphere", "output_hemisphere", "scale_binding",
-               "chain_depth",
-               "accumulator_reset", "accumulator_write", "accumulator_emit",
-               "accumulator_reset_first", "accumulator_emit_last",
-             "local_scalar_write"})
-        if (lhs->getAttr(name) != rhs->getAttr(name))
-            return false;
-    return lhs.getRepeatCount() == 1 && rhs.getRepeatCount() == 1
-        && lhs.getWaveCount().value_or(1) == 1
-        && rhs.getWaveCount().value_or(1) == 1
-        && lhs.getResult().getType() == rhs.getResult().getType();
-}
-
 std::optional<int64_t> sxm_permute_map_delta(
     schedule::SxmOp lhs, schedule::SxmOp rhs)
 {
@@ -403,7 +384,6 @@ public:
         compressMxmDequantWaves(function, builder);
         compressMxmComputeWaves(function, builder);
         compressMxmIssues(function, *target, builder);
-        compressVxm(function, builder);
         compressSxm(function, builder);
         function->setAttr(
             "ftlpu.schedule.compressed", builder.getUnitAttr());
@@ -1181,73 +1161,6 @@ private:
             index = end;
         }
         for (schedule::MemReadOp operation : toErase)
-            operation.erase();
-    }
-
-    void compressVxm(
-        mlir::func::FuncOp function, mlir::Builder& builder)
-    {
-        llvm::SmallVector<schedule::VxmOp> operations;
-        function.walk(
-            [&](schedule::VxmOp op) { operations.push_back(op); });
-        llvm::sort(operations,
-            [](schedule::VxmOp lhs, schedule::VxmOp rhs) {
-                return lhs.getQueue() != rhs.getQueue()
-                    ? lhs.getQueue() < rhs.getQueue()
-                    : lhs.getCycle() < rhs.getCycle();
-            });
-        llvm::SmallVector<schedule::VxmOp> toErase;
-        for (std::size_t index = 0; index < operations.size();) {
-            schedule::VxmOp first = operations[index];
-            std::size_t end = index + 1;
-            if (end >= operations.size()
-                || !same_vxm_body(first, operations[end])) {
-                ++index;
-                continue;
-            }
-              const int64_t interval =
-                  operations[end].getCycle() - first.getCycle();
-              // VXM repeat_count is a datapath hold count, not an ICU
-              // issue-loop with a programmable interval.
-              if (interval != 1) {
-                ++index;
-                continue;
-            }
-            ++end;
-            while (end < operations.size()
-                && static_cast<int64_t>(end - index)
-                    < kMaxRepeatCount) {
-                const int64_t repeat =
-                    static_cast<int64_t>(end - index);
-                if (!same_vxm_body(first, operations[end])
-                    || operations[end].getCycle()
-                        != first.getCycle() + repeat * interval)
-                    break;
-                ++end;
-            }
-
-            schedule::VxmOp representative = first;
-            for (std::size_t candidate = index + 1;
-                 candidate < end; ++candidate)
-                if (operations[candidate]->isBeforeInBlock(
-                        representative))
-                    representative = operations[candidate];
-            representative->setAttr(
-                "cycle", builder.getI64IntegerAttr(first.getCycle()));
-            representative->setAttr("repeat_count",
-                builder.getI64IntegerAttr(end - index));
-            representative->setAttr(
-                "repeat_interval", builder.getI64IntegerAttr(interval));
-            for (std::size_t erase = index; erase < end; ++erase) {
-                if (operations[erase] == representative)
-                    continue;
-                operations[erase].getResult().replaceAllUsesWith(
-                    representative.getResult());
-                toErase.push_back(operations[erase]);
-            }
-            index = end;
-        }
-        for (schedule::VxmOp operation : toErase)
             operation.erase();
     }
 

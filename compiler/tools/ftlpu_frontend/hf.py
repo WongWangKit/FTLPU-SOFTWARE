@@ -100,7 +100,7 @@ def checkpoint_metadata(model, config):
     else:
         from transformers.utils.hub import cached_file
         resolved = cached_file(config["model"], "config.json",
-                               revision=getattr(model.config, "_commit_hash", None) or config["revision"],
+                               revision=getattr(getattr(model, "config", None), "_commit_hash", None) or config["revision"],
                                local_files_only=True,
                                subfolder=config["load_options"].get("subfolder", ""),
                                cache_dir=config["load_options"].get("cache_dir"))

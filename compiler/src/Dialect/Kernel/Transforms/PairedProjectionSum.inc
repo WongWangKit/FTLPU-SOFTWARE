@@ -1,22 +1,3 @@
-// One issue of a mirrored VXM head adds two independent N words. Each
-// operand is a native FP32 MXM (or VXM) hemisphere pair, in physical order.
-// The caller accounts for the cross-hemisphere drain in the next W8 page.
-using PairedSumInputs=std::array<mlir::DictionaryAttr,2>;
-std::map<I,std::vector<PairedSumInputs>> pairedSumInputs;
-mlir::Operation *lastSumIssue=nullptr;
-I lastSumNode=-1, priorSumWorkEnd=0;
-
-// A pair names two adjacent logical N words on the two local MEM heads.
-// Keep producer coordinates in the Plan until planMemory has allocated it.
-using PageSumRegion=fc::plan::PageSumRegion;
-using PageSumPort = std::tuple<I,I,I>; // consumer, operand, column pair
-std::map<PageSumPort,PageSumRegion> pageSumReads;
-// A later reduction can have a complete ordinary FP32 accumulator on the
-// left and two native MXM words on the right. Only the latter needs a view.
-std::map<I,PageSumRegion> localSumRhs;
-std::set<Key> stripedPageSumSources;
-std::set<I> independentProjectionScales;
-
 PageSumRegion pageSumRegion(const Tensor &operand,I pairIndex,bool opposite=false) const {
   const I word=s.target.memory().bytes_per_word;
   return checkedPageSumRegion(planner,operand,word,pairIndex,opposite);
@@ -175,80 +156,6 @@ void planPairedProjectionSum(I ni) {
     node.out.push_back(allocate(key,node.outputs[i],"both",1,prototype,occupied));
   }
 }
-
-void emitPairedProjectionSum(I ni) {
-  auto &node=planner.nodes[ni];
-  const auto &pairs=pairedSumInputs.at(ni);
-  const I rows=node.outputs.front().shape[0], total=I(pairs.size())*rows;
-  I lead=0;
-  for (const auto &p:pairs) for (auto h:p) for (I slice:slices(h)) lead=std::max(lead,slice/s.group);
-  I start=s.cursor+lead+1;
-  if(graphScheduleEnabled && graphScheduleBoundary.empty() && ni>lastPrefetchConsumer &&
-     lastSumIssue && lastSumNode==ni-1 && node.activationWindow<0 &&
-     planner.nodes[lastSumNode].activationWindow<0) {
-    // Identical mirrored add chains accept a new row every cycle. The old
-    // result may still be travelling to MEM when the new operands enter.
-    const I candidate=integer(lastSumIssue,"cycle")+integer(lastSumIssue,"repeat_count");
-    std::set<I> draining;
-    for(auto home:planner.nodes[lastSumNode].out)
-      for(I slice:slices(home))draining.insert(slice);
-    const bool separate=llvm::all_of(pairs,[&](const PairedSumInputs &p){
-      return llvm::all_of(p,[&](auto home){
-        return llvm::none_of(slices(home),[&](I slice){return draining.count(slice);});
-      });
-    });
-    if(separate && candidate-lead>=std::max({producerReady[ni],graphScheduleFloor,priorSumWorkEnd}))
-      start=std::min(start,candidate);
-  }
-  priorSumWorkEnd=latestPhysicalIssueEnd;
-  lastSumNode=ni;
-  for (I group=0;group<I(pairs.size());++group) for (I side=0;side<2;++side) {
-    for (I operand=0;operand<2;++operand) {
-      // A shared VXM issue needs both physical heads to have valid bytes.
-      // For an odd final N word, its unused head reads a prior live word.
-      // The valid head performs the tail add; the unused result is discarded.
-      const bool unused=group+1==I(pairs.size()) && side==node.inactiveSumSide;
-      auto src=s.change(pairs[unused?0:group][operand],J{{"hemisphere",side?"west":"east"}});
-      const auto planes=slices(src);
-      for (I byte=0;byte<4;++byte)
-        s.mem(start+group*rows-planes[byte]/s.group,src,byte,"read",field(src,"base_row"),
-              s.target.streams().streams_per_direction+side*16+operand*4+byte,{rows,1,1},{1,0,0});
-    }
-  }
-  for (I col=0;col<8;++col) {
-    s.vxm(start,col,col?"bypass":"add",col?"previous":"stream_f32",0,col?"immediate":"stream_f32",
-          col?0:4,"local","local","west",col==7 && node.outputs[0].dtype=="bf16"?"bf16":"fp32",
-          col==7?6:-1,total);
-    if(!col)lastSumIssue=&s.function.front().back();
-  }
-  I offset=0;
-  for (I i=0;i<I(node.out.size());++i) {
-    const I count=rows*(node.outputs[i].shape[1]/(2*s.target.memory().bytes_per_word));
-    for (I side=0;side<2;++side) {
-      auto home=s.change(node.out[i],J{{"hemisphere",side?"west":"east"}});
-      const I live=(offset+count==total && 1-side==node.inactiveSumSide)?count-rows:count;
-      for (I byte=0;byte<node.outputs[i].bytes();++byte) {
-        const I write=start+offset+9+slices(home)[byte]/s.group;
-        if (live) s.mem(write,home,byte,"write",field(home,"base_row"),(1-side)*8+6+byte,{live,1,1},{1,0,0});
-        s.cursor=std::max(s.cursor,write+count+s.target.throughput().tile_rows);
-      }
-    }
-    offset+=count;
-  }
-  s.emit("timeline",J{{"name",node.name},{"start",start},{"end",s.cursor}});
-  nodeRanges.push_back(J{{"node",ni},{"name",node.name},{"paired_fp32_sum",true},
-                         {"output_dtype",node.outputs[0].dtype},{"add_cycles",total},{"column_pairs",I(pairs.size())},
-                         {"nominal_start",start},{"nominal_end",s.cursor}});
-}
-
-// Keep the first quarter in the native result. Each additional home holds
-// the same quarter of both consecutive column pairs, at offsets 0 and M/4.
-// Only two complete private views of the same input port can consume
-// this split result. The first add may take two such projections. Later
-// adds have an already resident left operand and take one projection.
-bool tryProjectionBands=false, usedProjectionBands=false;
-bool tryFirstAddBands=false, usedFirstAddBands=false;
-std::map<I,std::vector<mlir::DictionaryAttr>> projectedLeft, projectedRight;
 void planProjectionBands(Key key,llvm::ArrayRef<I> users,
                          std::vector<mlir::DictionaryAttr> busy,mlir::DictionaryAttr &dest) {
   const I word=s.target.memory().bytes_per_word;
@@ -306,11 +213,7 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
   }
   for(I k=key.first+1;k<users.back();++k)
     if(planner.nodes[k].deviceTaskDrain)return;
-  if(suppliedOutputBindings) {
-    if(nextOutputBinding>=suppliedOutputBindings.size())return;
-    auto next=llvm::dyn_cast<mlir::DictionaryAttr>(suppliedOutputBindings[nextOutputBinding]);
-    if(!next || next.get("name")!=s.b.getStringAttr("graph."+std::to_string(key.first)+":-760"))return;
-  }
+
   usedProjectionBands=true;
   if(firstAdd)usedFirstAddBands=true;
   auto &readers=operand?projectedRight:projectedLeft;

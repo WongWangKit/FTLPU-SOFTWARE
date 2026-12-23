@@ -1,4 +1,4 @@
-#include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/device_schedule.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/compiler/Dialect/Command/IR/command_dialect.hpp"
@@ -211,32 +211,6 @@ void require_materialized(mlir::LogicalResult result,
     if (mlir::failed(result))
         throw std::runtime_error(("invalid direct " + unit +
             " lowering: " + llvm::StringRef(error)).str());
-}
-
-void create_vxm_command(mlir::OpBuilder& builder, schedule::VxmOp op)
-{
-    target::validateVxmChainControls(op);
-    const auto contiguous = op.getRepeatInterval() == 1;
-    const bool contiguousWaves = contiguous
-        && op.getWaveInterval().value_or(1) == op.getRepeatCount();
-    const int64_t runCount = contiguousWaves
-        ? op.getRepeatCount() * op.getWaveCount().value_or(1) : op.getRepeatCount();
-    const int64_t launches = contiguous ? 1 : op.getRepeatCount();
-    for (int64_t wave = 0; wave < (contiguousWaves ? 1 : op.getWaveCount().value_or(1)); ++wave) {
-        for (int64_t launch = 0; launch < launches; ++launch) {
-            mlir::OperationState state(op.getLoc(), command::VxmOp::getOperationName());
-            state.addAttributes(op->getAttrs());
-            state.attributes.erase("wave_count");
-            state.attributes.erase("wave_interval");
-            state.attributes.set("cycle", builder.getI64IntegerAttr(op.getCycle()
-                + wave * op.getWaveInterval().value_or(1)
-                + launch * op.getRepeatInterval()));
-            state.attributes.set("repeat_count", builder.getI64IntegerAttr(
-                contiguous ? runCount : 1));
-            state.attributes.set("repeat_interval", builder.getI64IntegerAttr(1));
-            builder.create(state);
-        }
-    }
 }
 
 mlir::LogicalResult create_sxm_command(mlir::OpBuilder& builder,
@@ -460,6 +434,10 @@ public:
     void runOnOperation() final
     {
         mlir::func::FuncOp function = getOperation();
+        if(function->hasAttr("ftlpu.device_schedule")){
+            if(mlir::failed(device::lower(function)))signalPassFailure();
+            return;
+        }
         bool has_commands = false;
         function.walk([&](command::NativeMxmProgramOp) { has_commands = true; });
         function.walk([&](command::NativeVxmProgramOp) { has_commands = true; });
@@ -471,7 +449,6 @@ public:
         function.walk([&](command::MxmDequantOp) {
             has_commands = true;
         });
-        function.walk([&](command::VxmOp) { has_commands = true; });
         function.walk([&](command::SxmOp) { has_commands = true; });
         function.walk([&](command::MacroOp) { has_commands = true; });
         if (has_commands) {
@@ -483,6 +460,13 @@ public:
         // Reject obsolete distributed schedules before mutating any IR.
         // NMX2 tiles already carry their native routing and launch metadata.
         auto checked = function.walk([](mlir::Operation* op) {
+            // Generic operations can also arrive from a programmatic IR client.
+            if (op->getName().getStringRef() == "ftlpu.schedule.vxm") {
+                auto error = op->emitOpError("retired per-ALU schedule, recompile Kernel IR for NVX1");
+                for (auto key : {"ftlpu.logical_region", "opcode", "cycle"})
+                    if (auto value = op->getAttr(key)) error << " " << key << "=" << value;
+                return mlir::WalkResult::interrupt();
+            }
             if (!llvm::isa<schedule::MxmLoadOp, schedule::MxmComputeOp,
                            schedule::MxmAccumulatorReadOp, schedule::MxmIssueOp,
                            schedule::MxmDequantOp, schedule::MxmAccumulateOp>(op))
@@ -497,7 +481,6 @@ public:
         }
 
         llvm::SmallVector<schedule::MemReadOp> reads;
-        llvm::SmallVector<schedule::VxmOp> vxms;
         llvm::SmallVector<schedule::SxmOp> sxms;
         llvm::SmallVector<schedule::MemTransferOp> mem_transfers;
         llvm::SmallVector<schedule::MemWriteRead2DOp> mem_write_reads;
@@ -510,9 +493,6 @@ public:
         llvm::SmallVector<schedule::MemWriteOp> writes;
         function.walk([&](schedule::MemReadOp op) {
             reads.push_back(op);
-        });
-        function.walk([&](schedule::VxmOp op) {
-            vxms.push_back(op);
         });
         function.walk([&](schedule::SxmOp op) {
             sxms.push_back(op);
@@ -532,7 +512,7 @@ public:
         function.walk([&](schedule::MemWriteOp op) {
             writes.push_back(op);
         });
-        if (reads.empty() && vxms.empty() && sxms.empty() && mem_transfers.empty()
+        if (reads.empty() && sxms.empty() && mem_transfers.empty()
             && native_tiles.empty() && native_frames.empty() && mem_write_reads.empty()
             && bindings.empty() && timelines.empty() && writes.empty()) {
             function.emitError("requires Schedule IR operations");
@@ -550,8 +530,6 @@ public:
         mlir::OpBuilder builder(&getContext());
         builder.setInsertionPointToStart(&function.getBody().front());
         try {
-            if (!native_frames.empty() && !vxms.empty())
-                throw std::invalid_argument("one VXM cannot execute compact and native programs in the same image");
             lower_native_vxm_frames(builder, function.getLoc(), native_frames);
             lower_native_matmul_tiles(builder, function.getLoc(), native_tiles);
         } catch (const std::exception& error) {
@@ -561,6 +539,9 @@ public:
         }
         for (auto tile : native_tiles) tile.erase();
         for (auto frame : native_frames) frame.erase();
+        // Standalone native tasks can begin with a frame. The insertion
+        // iterator into that erased operation must not be reused.
+        builder.setInsertionPointToStart(&function.getBody().front());
         llvm::SmallDenseSet<unsigned> bound_inputs;
         int64_t outputReadyCycle = 0;
         for (schedule::MemWriteOp write : writes)
@@ -854,10 +835,6 @@ public:
             create_mem_write_read_2d_command(builder, transfer, target);
             transfer.erase();
         }
-        for (schedule::VxmOp vxm : vxms) {
-            builder.setInsertionPointAfter(vxm);
-            create_vxm_command(builder, vxm);
-        }
         for (schedule::SxmOp sxm : sxms) {
             builder.setInsertionPointAfter(sxm);
             if (mlir::failed(create_sxm_command(builder, sxm))) {
@@ -1005,10 +982,10 @@ public:
         // Stream route aliases they consume, and aliases before bindings.
         llvm::SmallVector<mlir::Operation*> lowered_ops;
         function.walk([&](mlir::Operation* op) {
-            if (llvm::isa<schedule::MemReadOp, schedule::VxmOp, schedule::SxmOp,
+            if (llvm::isa<schedule::MemReadOp, schedule::SxmOp,
                     schedule::MemTransferOp, schedule::MemWriteOp,
                     schedule::BindingOp, schedule::TimelineOp,
-                    stream::RouteOp, stream::DequantizeOp>(op))
+                    stream::RouteOp>(op))
                 lowered_ops.push_back(op);
         });
         for (auto it = lowered_ops.rbegin(); it != lowered_ops.rend(); ++it) {

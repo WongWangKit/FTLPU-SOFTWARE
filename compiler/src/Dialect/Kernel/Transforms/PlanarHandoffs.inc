@@ -1,10 +1,3 @@
-// Logical BF16 word handoffs. Construct this table once after the graph is
-// ordered, before choosing weight slots, allocating SRAM or binding inputs.
-struct PlanarHandoff {
-  Key source;
-  ReadPlan view;
-};
-
 // A vector port requiring mirrored words must gather an alternating
 // hemisphere result, including a BF16 drain from the final MXM K page.
 bool needsPairedWordGather(const Node &consumer,I operand) const {
@@ -116,14 +109,6 @@ void bindSymbolicWordRead(fc::plan::PlanHandoffOp edge,Key source,Key port,ReadP
   if (actual!=required)
     throw std::runtime_error("Plan omits an independent read port at "+node.name);
 }
-std::map<Key,PlanarHandoff> planarHandoffs; // (consumer, operand)
-std::set<Key> sharedPlanarResults;
-// Keep consumer ports, including external arguments and materialized views.
-// Their execution queues can differ from the homes of their producers.
-std::map<Key,std::set<Key>> competingReadPorts;
-std::map<Key,std::string> peerFallbacks;
-std::map<Key,std::string> peerAlternatives;
-bool consumingSavedPlan=false;
 
 // The failed allocation has committed no address. Apply the alternative that
 // Kernel → Plan declared for this result before asking for a single-side home.
@@ -305,5 +290,3 @@ llvm::json::Array reportPlanarHandoffs() const {
   }
   return result;
 }
-
-#include "SymbolicGraphHandoffs.inc"

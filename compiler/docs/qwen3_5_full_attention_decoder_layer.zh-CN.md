@@ -25,39 +25,16 @@ Q 和 attention gate 在量化后按 head 拆分，保留共同的 scale。
 
 ## 编译和执行
 
-Python 只提供 checkpoint 导入、整层语义 Kernel IR 和独立参考方程。
-整层进入与 Qwen2.5 相同的 `KernelToTensor`：`match_attention_graph`
-识别完整 attention 子图，`match_ffn_graph` 识别 Gate/Up/Swish/Multiply/Down，
-由 `FunctionMemoryPlanner` 和原生 attention/FFN 内存规划分配物理存储。
-随后统一经过 `TensorToStream`、`StreamToSchedule`、调度验证与直接 ICU
-指令 lowering。此测试不调用 LogicalGraph 编译器，不逐算子编译后拼接。
-四处 RMSNorm 的 gamma 统一由整层常量规划分配；attention 的 Q/K norm
-直接采用该分配并锁定 bank，避免后续权重 bank 分配把 gamma 移入
-RoPE 表所在位置。
-分页内存规划将持久 causal mask 放在 activation 区，避免 FFN 提前预取
-覆盖 softmax 尚未使用的常量；串行 projection 的首个权重 MEM 读取也必须
-在前一阶段跨半球 SR 搬运完成后，才能安全进入 page-ready SYNC。
+Python 导入 checkpoint、生成单层 Kernel IR 和独立参考。C++ 在 Plan 阶段描述
+投影分块、RMSNorm 和输出门的输入访问方式。Tensor 阶段确定布局与物理分配，
+Stream 通过 SSA、元素区间和绑定输入镜像描述数据流。导出后可以从新目录
+独立运行 `ftlpu-stream-to-schedule`，再以 `--input-stage verified-schedule`
+编译。对 Q/K 归一化的绑定检查使用该次生成的 Schedule。
 
-FFN 使用原生 fused FFN lowering。Stream IR 中只有一个额外的独立
-linear projection，即 attention gate；Gate/Up/Down 属于完整 FFN 子图。
-Qwen3.5 必需差异为 Q/K head RMSNorm、partial RoPE、attention output
-gate 和权重导入时的 `1 + gamma`。通用 `sigmoid_multiply` 在 VXM 上
-展开为 negate/exp/add/reciprocal/multiply，不向 CModel 添加模型算子。
-测试显式关闭 projection/RoPE overlap，采用 vector MXM 和 tail attention。
-
-整个 decoder 层生成一个连续 ICU program，权重由真实 DDR/C2C
-页传输与编译器生成的同步指令供给。中间张量由编译器管理 SRAM，
-无 host 中间结果计算或传输。整层 QKV 输入直接采用共享 RMSNorm 的
-`fp16_mxm_distributed_16` 布局；C++ attention lowering 将它转换到高地址
-planar staging，串行 Q/K/V 复用该缓冲，避免 Q Norm/RoPE 写入 query-IW
-时破坏后续 projection 的输入。O projection、residual、post RMSNorm
-和 FFN 直接按共享布局衔接，不经过逐节点归档程序。最终输出由 C2C
-从编译器规划的分布式存储导出为连续 BF16 张量。
-
-`native_dense_gated_decoder_layer_runtime_test` 使用与真实权重测试相同的
-整层入口，同时断言 FFN 被整体识别、额外 linear projection 只有一处，
-并与独立数值参考比较。当前复制 gate 布局支持 seq32 单 token tile；
-其他 token tile 数会明确报错，不静默套用该布局。
+`native_dense_gated_decoder_layer_runtime_test` 覆盖合成 S32，H256，I384，
+Q2/KV1，D256，W8A16。它删除原始输入目录后再重放，核对打包输入、最终程序
+和单层 BF16 输出，并测试非法元素区间。该用例不使用跨请求 KV cache。
+真实 H1024 权重及其内存需求需用下方独立用例验证。
 
 独立 `gated_attention_runtime_test` 使用 256 维 head、partial RoPE
 和 GQA，直接比较 attention 输出，防止 residual 掩盖 attention 错误。

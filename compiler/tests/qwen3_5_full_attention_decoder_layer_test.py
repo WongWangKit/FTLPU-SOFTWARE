@@ -14,6 +14,33 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from qwen3_5_full_attention import load, quantize, dense_layer_source, dense_layer_inputs, reference, bf16
 
 
+def bind_dense_inputs(source, out, values):
+    # Keep logical inputs separate from packed bindings written by the compiler.
+    files = []
+    for i, (value, dtype) in enumerate(values):
+        path = out / f"logical_input{i}.bin"
+        data = (bf16(value).view(np.uint32) >> 16).astype('<u2') if dtype == 'bf16' else value.astype('i1')
+        data.tofile(path)
+        files.append(path.resolve().as_posix())
+    header, body = source.read_text().split("\n", 1)
+    assert header.endswith(" {")
+    header = header[:-2] + " attributes {ftlpu.logical_inputs=" + json.dumps(files) + \
+        ",ftlpu.artifact_directory=" + json.dumps(out.resolve().as_posix()) + "} {"
+    source.write_text(header + "\n" + body)
+
+
+def check_dense_stream(stream):
+    assert 'ftlpu.stream_graph' in stream and 'ftlpu.stream.region' in stream
+    assert 'ftlpu.schedule.' not in stream and 'ftlpu.command.' not in stream
+    assert 'ftlpu.connected_graph_schedule' not in stream
+    assert 'ftlpu.tensor.replay_kind' not in stream
+    assert not re.search(r'ftlpu\.(kernel|plan|tensor)\.\w+\s',stream)
+    assert 'ftlpu.stream.vxm' in stream and 'ftlpu.stream.mxm' in stream
+    assert '.sigmoid' in stream and '.normalize' in stream
+    assert '.output_gate' in stream and '.core' in stream
+    assert 'ftlpu.stream.write' in stream
+
+
 def metrics(actual, expected):
     a,b=actual.astype(np.float64).ravel(),expected.astype(np.float64).ravel()
     if not np.isfinite(a).all(): raise AssertionError('non-finite CModel output')
@@ -24,6 +51,27 @@ def metrics(actual, expected):
 def validate_head_norm_bindings(schedule, expected_heads):
     """Internal projected heads must never inherit paged-weight relocation."""
     lines=schedule.splitlines()
+    # A tiled graph has one internal input per head and tile. The gamma
+    # and causal mask live in physical input slots throughout prefetch.
+    bindings=[line for line in lines if 'ftlpu.schedule.binding ' in line]
+    projected=[line for line in bindings if re.search(
+        r'name = "[^"]+\.(?:query|key)_norm\.head\d+\.rows\d+\.c\d+\.squares\.operand"',line)]
+    if projected:
+        names={re.search(r'(query|key)_norm\.head\d+',line)[0] for line in projected}
+        assert len(names)==expected_heads,names
+        assert all('access = "internal"' in line and 'paged_weight' not in line for line in projected)
+        active=[line for line in bindings if 'access = "input"' in line]
+        gamma=[line for line in active if re.search(r'(?:query|key)_norm\.head\d+.*\.scaled\.input1"',line)]
+        masks=[line for line in active if '.mask.input1"' in line]
+        assert gamma and masks,'expected bound head weights and causal mask'
+        weights=set()
+        for line in active:
+            for v in re.findall(r'page_storage_slices = \[([^]]+)\]',line):
+                weights.update(map(int,v.split(',')))
+        for line in gamma+masks:
+            slices=re.search(r'\bslices = \[([^]]+)\]',line)[1]
+            assert 'paged_weight' not in line and weights.isdisjoint(map(int,slices.split(','))),line
+        return
     heads=[i for i,line in enumerate(lines) if 'ftlpu.schedule.binding ' in line
         and re.search(r'name = "attention\.(?:query|key)_norm_input\.head\d+"',line)]
     if len(heads)!=expected_heads:
@@ -76,14 +124,7 @@ def main():
         (out/'graph_plan.json').unlink(missing_ok=True)
         source=out/'decoder_layer.kernel.mlir'
         source.write_text(dense_layer_source(len(x),config,scales))
-        inputs=[]
-        for i,(value,dtype) in enumerate(dense_layer_inputs(x,weights,packed)):
-            path=out/f'input{i}.bin'
-            if dtype=='bf16': (bf16(value).view(np.uint32)>>16).astype('<u2').tofile(path)
-            else: value.astype('i1').tofile(path)
-            roles={2:'query',3:'key',4:'value',5:'output',8:'attention_gate',10:'gate',11:'up',12:'down'}
-            inputs.append(str(path)+(f'\t{scales[roles[i]]:.9e}' if dtype=='i8' else ''))
-        (out/'inputs.txt').write_text('\n'.join(inputs)+'\n')
+        bind_dense_inputs(source, out, dense_layer_inputs(x, weights, packed))
         opt=a.opt or a.compile.resolve().with_name('ftlpu_opt.exe' if sys.platform=='win32' else 'ftlpu_opt')
         common=['--target-config',str(a.target_config.resolve()),'--weight-bank','0',
             '--mxm-execution','ws','--ffn-schedule','fused','--projection-rope-overlap','off',
@@ -91,20 +132,7 @@ def main():
         subprocess.run([str(opt),'--input',str(source),'--output',str(out/'decoder_layer.stream.mlir'),
             '--pipeline','ftlpu-kernel-to-stream',*common],check=True)
         stream=(out/'decoder_layer.stream.mlir').read_text()
-        assert stream.count('ftlpu.stream.softmax_task')==1
-        assert 'ftlpu.stream.swish_task' in stream and 'ftlpu.stream.sigmoid_multiply_task' in stream
-        assert stream.count('kind = "linear"')==1, 'FFN must use the native dense FFN subgraph'
-        assert 'ftlpu.graph_lowering' not in stream and 'ftlpu.connected_graph_schedule' not in stream
-        for placement in re.findall(r'\b(?:query|key)_norm_weight = \{([^{}]+)\}',stream):
-            assert 'bank_locked = true' in placement
-        (out/'lowering_path.json').write_text(json.dumps(dict(
-            entry='whole_function_kernel_ir',logical_graph_json_used=False,
-            pipeline=['KernelToTensor (attention/FFN match + dense memory planning)',
-                'TensorToStream','StreamToSchedule (primitive FFN + attention)',
-                'VerifySchedule','ScheduleToCommand'],
-            native_attention_subgraphs=stream.count('ftlpu.stream.softmax_task'),native_ffn_subgraphs=stream.count('ftlpu.stream.swish_task'),
-            standalone_projections=stream.count('kind = "linear"'),
-            ffn_schedule='fused',attention_schedule='tail',projection_rope_overlap=False),indent=2)+'\n')
+        check_dense_stream(stream)
         subprocess.run([str(opt),'--input',str(out/'decoder_layer.stream.mlir'),'--output',str(out/'decoder_layer.schedule.mlir'),
             '--pipeline','ftlpu-stream-to-schedule',*common],check=True)
         if a.sxm_architecture in ('fifo','wide'):
@@ -161,7 +189,7 @@ def main():
         hidden_size=config['hidden_size'],intermediate_size=config['intermediate_size'],query_heads=config['num_attention_heads'],
         kv_heads=config['num_key_value_heads'],head_dim=config['head_dim'],rotary_dim=int(config['head_dim']*.25),
         includes_ffn=True,attention_output_gate=True,qk_norm=True,synthetic_weights=False,program_count=1,runtime_run_calls=1,
-        host_intermediate_transfers=0,arithmetic_backend='CModel ICU/FU',hardware_lowering='shared dense KernelToTensor + primitive FFN + attention schedule',
+        host_intermediate_transfers=0,arithmetic_backend='CModel ICU/FU',hardware_lowering='Kernel -> Plan -> Tensor -> Stream -> Schedule -> Command',
         input_source='official embedding rows 0..seq_len-1, isolated layer stimulus',checkpoint_provenance=provenance,
         compiler_binary_bytes=binary.stat().st_size,runtime_binary_bytes=runtime_binary.stat().st_size,
         execution_stats=stats,runtime_fifo_transpose_issues=fifo_issues,numerical_comparisons=comparisons,

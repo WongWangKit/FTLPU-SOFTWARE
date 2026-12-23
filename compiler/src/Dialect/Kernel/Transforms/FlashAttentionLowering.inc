@@ -77,20 +77,6 @@ Tensor flashExpDifference(const std::string &name, const Tensor &x, const Tensor
   return flashBinaryThenUnary(name,x,y,"subtract","exp");
 }
 
-Tensor flashSumInverse(const std::string &name, const Tensor &x) {
-  Tensor out;out.shape={1,x.shape[1]};out.dtype="f32";
-  const auto ty=[&](const Tensor &t){std::string s;llvm::raw_string_ostream os(s);type(&context,t).print(os);return s;};
-  const auto xt=ty(x),ot=ty(out);
-  const auto source="module { func.func @stage(%x: "+xt+") -> "+ot+
-      " attributes {ftlpu.vector_bf16_spill = false} { "
-      "%sum = ftlpu.kernel.vector_alu %x, %x {kind = \"multiply\", use_immediate = true, "
-      "immediate = 1.0 : f32, reduce = true, reduction_axis = 0 : i64, reduction_kind = \"add\"} : ("+xt+", "+xt+") -> "+ot+
-      " %inverse = ftlpu.kernel.vector_alu %sum, %sum {kind = \"reciprocal\", use_immediate = true, "
-      "immediate = 0.0 : f32, reduce = false} : ("+ot+", "+ot+") -> "+ot+
-      " return %inverse : "+ot+" } }";
-  return add(name,source,{x},{out})[0];
-}
-
 // A value-channel word shares one query's coefficient across all its lanes.
 Tensor flashRowCoefficients(const std::string &name, Tensor x, I live, I tile,
                             const std::string &dtype="f32") {
@@ -116,8 +102,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
        q.shape[3]<=32 || k.shape[2]!=1 || !policies.get("ftlpu.vxm_rne_boundaries") ||
        target.memory().bytes_per_word!=32 || target.throughput().mxm_rows!=32 ||
        target.throughput().mxm_weight_buffers<2 || !target.supports_mxm_weight_activation_overlap() ||
-       q.shape[2]*(q.shape[3]/32)>target.memory().sram_depth_rows ||
-       nativeFlashTileEligible(q,k,v,position)) return false;
+       q.shape[2]*(q.shape[3]/32)>target.memory().sram_depth_rows) return false;
     bool striped=false;
     for(I i=0;i<q.size();i+=32) {
       const auto ref=q.refs[i];
@@ -148,8 +133,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
        q.shape[0]%2==0 && q.shape[1]==1 && k.shape[2]==1 && q.shape[2]%tile==0 &&
        q.shape[3]>tile && q.shape[3]%tile==0 &&
        q.shape[2]*(q.shape[3]/tile)<=target.memory().sram_depth_rows &&
-       target.throughput().mxm_weight_buffers>=2 && target.supports_mxm_weight_activation_overlap() &&
-       !nativeFlashTileEligible(q,k,v,position)) {
+       target.throughput().mxm_weight_buffers>=2 && target.supports_mxm_weight_activation_overlap()) {
       auto rows=q;rows.shape={q.shape[0]*q.shape[2],q.shape[3]};
       std::vector<Tensor> pairs;
       for(I first=0;first<rows.shape[0];first+=2*q.shape[2]) {
@@ -165,8 +149,6 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
     auto value=same?key:retain(v,".value_ingress");
     return lowerFlashAttention(name,query,key,value,out,scale,causal,position,sinks);
   }
-  if(nativeFlashTileEligible(q,k,v,position))
-    return lowerNativeFlashTile(name,q,k,v,out,scale,causal,position,sinks);
   const I firstNode=nodes.size();
   const I batch=q.shape[0], qt=q.shape[1], qh=q.shape[2], kd=q.shape[3];
   const I kt=k.shape[1], kh=k.shape[2], vd=v.shape[3], group=qh/kh;
@@ -332,12 +314,9 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         auto probability=flashExpDifference(prefix+".shift_exp",score,nextMax);
         pairColumns(1,false);
         // A one-key tile already is its FP32 column sum; reuse the producer.
-        const bool singleBlock=first==0 && (first+tile>=kt ||
-            (causal && first+tile>position+(qr+live-1)/group));
-        Tensor blockSum;
-        if(singleBlock && keys>1 && !sinks)
-          inverse=flashSumInverse(prefix+".row_sum_inverse",probability);
-        else blockSum=keys==1?probability:
+        // Keep the accumulator and the reciprocal in distinct NVX1
+        // frames. The terminal inverse below consumes the FP32 sum.
+        Tensor blockSum=keys==1?probability:
             flashTimeOp(prefix+".row_sum",probability,"multiply","f32",nullptr,1.f,"add");
         pairColumns(0,true);
         if(!update && sinks) {

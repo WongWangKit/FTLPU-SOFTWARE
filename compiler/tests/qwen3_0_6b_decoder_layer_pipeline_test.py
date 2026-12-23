@@ -120,7 +120,7 @@ def main() -> None:
         "--pipeline", "ftlpu-schedule-to-commands", *common,
     ], "closed-form-schedule-to-hardware-commands")
     command_text = command.read_text(encoding="utf-8")
-    vxm = command_text.count("ftlpu.command.vxm")
+    vxm = command_text.count("ftlpu.command.native_vxm_program")
     sxm_macros = sum(1 for line in command_text.splitlines()
                      if "ftlpu.command.macro" in line
                      and re.search(r"\bkind = [56] : i64", line))

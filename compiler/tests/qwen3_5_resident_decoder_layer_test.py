@@ -149,7 +149,7 @@ def validate_compiler_plan(directory):
         raise AssertionError('missing first RMSNorm schedule')
     native_start=int(native_start.group(1))
     for line in schedule.splitlines():
-        if 'ftlpu.schedule.mem_transfer ' not in line and 'ftlpu.schedule.vxm ' not in line:
+        if 'ftlpu.schedule.mem_transfer ' not in line and 'ftlpu.schedule.native_vxm_frames ' not in line:
             continue
         issue=re.search(r'\bcycle = (\d+) : i64',line)
         if issue and int(issue.group(1))<native_start:
@@ -210,7 +210,7 @@ def validate_compiler_plan(directory):
     qkv_last=max(i for i,line in enumerate(lines)
         if 'name = "in_proj_qkv.page' in line and '.linear_projection"' in line)
     conv_input=binding_line('conv1d_silu.block0.operand')
-    if any('ftlpu.schedule.vxm ' in line for line in lines[qkv_last+1:conv_input]):
+    if any('ftlpu.schedule.native_vxm_frames ' in line for line in lines[qkv_last+1:conv_input]):
         raise AssertionError('QKV-to-Conv byte-plane transfer used an ALU copy')
     return plan,path
 

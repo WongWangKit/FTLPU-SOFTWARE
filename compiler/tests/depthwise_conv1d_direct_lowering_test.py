@@ -40,36 +40,22 @@ def main() -> None:
 
     stream = run(args.tool, args.input, args.output_dir / "conv.stream.mlir",
                  "ftlpu-kernel-to-stream")
-    require(stream, ["ftlpu.stream.depthwise_conv1d_task",
-                     "input_stream_base", "weight_stream_base"], "Stream IR")
+    require(stream, ["ftlpu.stream.sequence", "ftlpu.stream.step", "ports = array<i64: 32, 34"], "Stream IR")
 
     schedule = run(args.tool, args.input, args.output_dir / "conv.schedule.mlir",
                    "ftlpu-kernel-to-schedule")
-    require(schedule, ["ftlpu.schedule.mem_transfer",
-                       "ftlpu.schedule.vxm",
-                       'opcode = "multiply"',
-                       'opcode = "add"',
-                       'opcode = "reciprocal"',
+    require(schedule, ["ftlpu.schedule.mem_transfer", "ftlpu.schedule.native_vxm_frames",
                        'name = "depthwise_conv1d"'], "Schedule IR")
-    for line in schedule.splitlines():
-        if "ftlpu.schedule.vxm" in line and 'input_hemisphere = "east"' not in line:
-            raise AssertionError("increasing Conv1D VALU chain must propagate east")
-    vxm_ops = [line for line in schedule.splitlines()
-               if "ftlpu.schedule.vxm" in line]
-    # Kernel=4, causal seq32: the first three tokens have 1, 2 and 3
-    # valid taps, followed by 29 complete four-tap reductions.
-    def repeat_count(line):
-        return int(re.search(r"repeat_count = (\d+)", line).group(1))
-    products = [line for line in vxm_ops if 'chain_depth = 2' in line
-                and 'opcode = "multiply"' in line]
-    reductions = [line for line in vxm_ops if 'chain_depth = 2' in line
-                  and 'opcode = "add"' in line]
-    if sum(map(repeat_count, products)) != 122 or sum(map(repeat_count, reductions)) != 122:
-        raise AssertionError("Conv1D lost a valid causal tap")
-    if sum('accumulator_reset = true' in line for line in reductions) != 32:
-        raise AssertionError("Conv1D must reset its accumulator once per token")
-    require(schedule, ['rhs_kind = "original"', 'chain_depth = 8'],
-            "SiLU must retain the input within the VXM chain")
+    frames = [line for line in schedule.splitlines() if "ftlpu.schedule.native_vxm_frames " in line]
+    def counts(opcode):
+        return [int(re.search(r"resident_count = (\d+)", line)[1]) for line in frames
+                if f"local_words = array<i32: {opcode}," in line]
+    # Four valid tap ranges and a final SiLU multiply. No padded input
+    # participates in arithmetic and narrowing happens only after SiLU.
+    assert counts(3) == [32, 31, 30, 29, 32]
+    assert counts(1) == [31, 30, 29]
+    assert "global_word = 353 " in frames[-1]
+    assert "ftlpu.schedule.vxm " not in schedule
     if 'opcode = "fma"' in schedule or 'opcode = "fms"' in schedule:
         raise AssertionError("depthwise schedule still contains fused VXM opcodes")
     if "depthwise_conv1d_task" in schedule:
@@ -80,7 +66,7 @@ def main() -> None:
     command = run(args.tool, args.input, args.output_dir / "conv.command.mlir",
                   "ftlpu-kernel-to-commands")
     require(command, ["ftlpu.command.macro",
-                      "ftlpu.command.vxm",
+                      "ftlpu.command.native_vxm_program",
                       'name = "depthwise_conv1d"'], "Command IR")
     if "depthwise_conv1d_task" in command:
         raise AssertionError("depthwise task survived command lowering")

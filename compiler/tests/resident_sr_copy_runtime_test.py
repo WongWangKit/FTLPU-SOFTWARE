@@ -14,7 +14,7 @@ def main():
     for name in ('opt','compile','runner','output-dir'):p.add_argument('--'+name,type=Path,required=True)
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     probe=out/'probe.schedule.mlir'
-    subprocess.run([str(a.opt.resolve()),'--input',str(Path(__file__).parent/'Inputs/depthwise_conv1d_kernel4.kernel.mlir'),
+    subprocess.run([str(a.opt.resolve()),'--input',str(Path(__file__).parent/'Inputs/command_bf16_binary_test.kernel.mlir'),
                     '--pipeline','ftlpu-kernel-to-schedule','--output',str(probe)],check=True)
     header=probe.read_text().splitlines()[0]
     target=parse_attr(header[header.index('ftlpu.target = ')+15:-3])
@@ -36,7 +36,7 @@ def main():
                    name=name,bytes=shape[0]*shape[1]*planes,placement=placement)
             bindings.append(f'%b{index} = ftlpu.schedule.binding '+('%data ' if index==0 else '')+attr(v)+f' : ({tensor if index==0 else ""}) -> {tensor}')
         source=schedule.module(bindings,[f'%data: {tensor}'])
-        if 'ftlpu.schedule.vxm' in source:raise AssertionError('raw SR route emitted a VXM instruction')
+        if 'ftlpu.schedule.native_vxm_frames' in source:raise AssertionError('raw SR route emitted a VXM instruction')
         prefix=out/name;ir=prefix.with_suffix('.schedule.mlir');ir.write_text(source,encoding='utf-8')
         binary=prefix.with_suffix('.ftlpu')
         subprocess.run([str(a.compile.resolve()),'--input',str(ir),'--input-stage','verified-schedule','--output',str(binary)],check=True)

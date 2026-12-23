@@ -13,5 +13,5 @@ mlir::ArrayAttr plan_attention(mlir::func::FuncOp, const PlanPassOptions&);
 class LPUTargetModel;
 software::runtime::ExecutableHardwareConfig residentHardware(const LPUTargetModel& model);
 std::optional<software::runtime::BinaryProgram>
-emit_bound_matmuls(mlir::ModuleOp module, software::runtime::OperatorMap *map);
+instantiate_resident_tasks(mlir::ModuleOp module, software::runtime::OperatorMap *map);
 } // namespace ftlpu::compiler::target

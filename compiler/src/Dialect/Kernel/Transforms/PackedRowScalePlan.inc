@@ -1,11 +1,3 @@
-// A partitioned update consumes the original FP32 words on their owning
-// hemisphere. A mirrored operand can use either copy on each beat.
-struct PackedUpdateWord {
-  mlir::DictionaryAttr home;
-  I offset;
-  I owner; // -1 for a word resident in both hemispheres
-};
-
 std::optional<PackedUpdateWord> packedUpdateWord(const Tensor &value, I index, bool scalarWord) {
   const auto ref=value.refs[index];
   const auto home=cache.at({ref.node,ref.output});

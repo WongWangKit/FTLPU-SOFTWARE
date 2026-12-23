@@ -1,6 +1,6 @@
 // Independent planar words travel through two symmetric native heads. The
 // production wiring sends each result to the other hemisphere.
-mlir::LogicalResult emitResidentActivation(mlir::IRRewriter& r,kernel::VectorAluOp op,
+mlir::LogicalResult emitResidentActivation(mlir::IRRewriter& r,stream::VxmOp op,
     const target::LPUTargetModel& target,const Storage& lhs,const Storage& rhs,
     const Storage& out,int64_t columnWords,bool narrowProduct)
 {

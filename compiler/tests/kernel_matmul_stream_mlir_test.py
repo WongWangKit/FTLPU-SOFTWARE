@@ -32,7 +32,7 @@ def main():
     run(args.tool, args.input, args.output, "ftlpu-kernel-to-stream")
     text = args.output.read_text(encoding="utf-8")
     expected = [
-        "ftlpu.stream.matmul",
+        "ftlpu.stream.mxm",
         "unit_id = 0 : i64",
         "weight_buffer = 0 : i64",
         'direction = "east"',

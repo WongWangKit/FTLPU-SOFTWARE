@@ -62,7 +62,7 @@ mlir::LogicalResult lower_matmul(
         target::StreamEndpoint::Mem, target::StreamEndpoint::MxmActivation,
         -1, 0,
         op.getLhsAddress(), op.getLhsPlacement(), op.getLhsBytes(), *lhs_latency);
-    auto matmul = rewriter.create<stream::MatmulOp>(op.getLoc(),
+    auto matmul = rewriter.create<stream::MxmOp>(op.getLoc(),
         lhs_route.getOutput(), rhs_route.getOutput(), op.getResult().getType(),
         op.getM(), op.getN(), op.getK(), 0, 0);
     auto result_route = make_route(matmul.getResult(), *result_binding,

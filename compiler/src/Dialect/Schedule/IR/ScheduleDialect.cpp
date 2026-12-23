@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/device_task.hpp"
 // Keep generated wave/repeat accessors rebuilt after Schedule ODS changes.
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 
@@ -459,122 +460,6 @@ LogicalResult MxmComputeOp::verify()
     return success();
 }
 
-LogicalResult VxmOp::verify()
-{
-    auto targetModel = target::LPUTargetModel::from_operation(*this);
-    if (failed(targetModel)) return failure();
-    const auto& target = *targetModel;
-    const int64_t chainDepth = getChainDepth().value_or(8);
-    const int64_t waveCount = getWaveCount().value_or(1);
-    const int64_t waveInterval = getWaveInterval().value_or(1);
-    if (getCycleAttr().getInt() < 0
-        || !target.is_valid_vxm_alu(getQueue())
-        || (chainDepth != 2 && chainDepth != 4 && chainDepth != 8
-            && chainDepth != 16)
-        || getRepeatCount() <= 0 || getRepeatInterval() <= 0
-        || waveCount <= 0 || waveInterval <= 0)
-        return emitOpError("contains invalid cycle, ALU queue, or repeat metadata: cycle=")
-            << getCycle() << ", queue=" << getQueue()
-            << ", opcode=" << getOpcode()
-            << ", lhs=" << getLhsKind() << "(" << getLhsIndex() << ")"
-            << ", rhs=" << getRhsKind() << "(" << getRhsIndex() << ")"
-            << ", output_stream=" << getOutputStream()
-            << ", chain_depth=" << chainDepth
-            << ", repeat_count=" << getRepeatCount()
-            << ", repeat_interval=" << getRepeatInterval();
-    int64_t launchSpan = 0;
-    if (llvm::MulOverflow(
-            static_cast<int64_t>(getRepeatCount()) - 1,
-            static_cast<int64_t>(getRepeatInterval()), launchSpan))
-        return emitOpError("VXM configuration sequence overflows int64");
-    if (waveCount > 1 && waveInterval <= launchSpan)
-        return emitOpError("VXM waves overlap their configuration runs");
-    if (getAccumulatorReset().value_or(false)
-        && !getAccumulatorWrite().value_or(false))
-        return emitOpError(
-            "accumulator_reset requires accumulator_write");
-    if (!getAccumulatorWrite().value_or(false)
-        && !getAccumulatorEmit().value_or(true))
-        return emitOpError(
-            "accumulator_emit=false requires accumulator_write");
-    if (getAccumulatorResetFirst().value_or(false)
-        && !getAccumulatorReset().value_or(false))
-        return emitOpError(
-            "accumulator_reset_first requires accumulator_reset");
-    if (getAccumulatorEmitLast().value_or(false)
-        && (!getAccumulatorWrite().value_or(false)
-            || !getAccumulatorEmit().value_or(true)))
-        return emitOpError(
-            "accumulator_emit_last requires an emitting accumulator write");
-    if (getLocalScalarWrite().value_or(false)
-        && getAccumulatorWrite().value_or(false))
-        return emitOpError(
-            "local_scalar_write cannot be combined with accumulator_write");
-    const auto opcode = getOpcode();
-    if (opcode != "pass" && opcode != "bypass" && opcode != "cast"
-        && opcode != "add" && opcode != "subtract"
-        && opcode != "multiply"
-        && opcode != "negate"
-        && opcode != "max" && opcode != "exp"
-        && opcode != "reciprocal" && opcode != "rsqrt" && opcode != "log")
-        return emitOpError("contains an unsupported hardware VXM opcode");
-    const auto valid_kind = [](StringRef kind) {
-        return kind == "alu" || kind == "stream_i8"
-            || kind == "stream_f16" || kind == "stream_bf16"
-            || kind == "stream_f32"
-            || kind == "immediate" || kind == "previous"
-            || kind == "original" || kind == "auxiliary"
-            || kind == "accumulator" || kind == "feedback";
-    };
-    if (!valid_kind(getLhsKind()) || !valid_kind(getRhsKind()))
-        return emitOpError("contains an invalid operand kind");
-    const auto isStreamOperand = [](StringRef kind) {
-        return kind == "stream_i8" || kind == "stream_f16"
-            || kind == "stream_bf16" || kind == "stream_f32";
-    };
-    const auto validStreamSource = [&](StringRef kind,
-                                       llvm::StringRef attributeName) {
-        const auto source =
-            (*this)->getAttrOfType<mlir::StringAttr>(attributeName);
-        if (!source) return true;
-        return isStreamOperand(kind)
-            && (source.getValue() == "local"
-                || source.getValue() == "east"
-                || source.getValue() == "west");
-    };
-    if (!validStreamSource(getLhsKind(), "lhs_stream_source")
-        || !validStreamSource(getRhsKind(), "rhs_stream_source"))
-        return emitOpError(
-            "stream source must be local/east/west and requires a stream operand");
-    const auto valid_operand = [&](StringRef kind, int64_t index) {
-        if (kind == "immediate") return index == 0;
-        if (kind == "previous" || kind == "original"
-            || kind == "auxiliary" || kind == "accumulator"
-            || kind == "feedback")
-            return index == 0;
-        if (kind == "alu")
-            return index >= 0 && index < target.throughput().vxm_alus;
-        if (kind == "stream_i8" || kind == "stream_f16"
-            || kind == "stream_bf16" || kind == "stream_f32")
-            return index >= 0
-                && index + 1 < target.streams().encoded_streams;
-        return false;
-    };
-    if (!valid_operand(getLhsKind(), getLhsIndex())
-        || !valid_operand(getRhsKind(), getRhsIndex()))
-        return emitOpError("contains an invalid operand index: queue=")
-            << getQueue() << ", opcode=" << getOpcode()
-            << ", lhs=" << getLhsKind() << "(" << getLhsIndex() << ")"
-            << ", rhs=" << getRhsKind() << "(" << getRhsIndex() << ")";
-    const int64_t output = getOutputStreamAttr().getInt();
-    if (output < -1 || output >= target.streams().encoded_streams)
-        return emitOpError("contains an invalid output stream");
-    if ((getInputHemisphere() != "east" && getInputHemisphere() != "west")
-        || (getOutputHemisphere() != "east" && getOutputHemisphere() != "west"))
-        return emitOpError("hemisphere must be east or west");
-    return success();
-}
-
 LogicalResult MxmAccumulateOp::verify()
 {
     if (getRepeatCount() <= 0 || getRepeatInterval() <= 0
@@ -731,10 +616,9 @@ LogicalResult MemWriteOp::verify()
             return emitOpError("scheduled MEM write does not match its physical slices");
         return success();
     }
-    const bool vxm = static_cast<bool>(getInput().getDefiningOp<VxmOp>());
     auto instruction_count = placement.getAs<IntegerAttr>("instruction_count");
-    const auto expected_direction = vxm ? "east" : "west";
-    const int64_t expected_streams = vxm ? 1 : target.throughput().mxm_result_streams;
+    const auto expected_direction = "west";
+    const int64_t expected_streams = target.throughput().mxm_result_streams;
     if (getDirection() != expected_direction || getStreamCount() != expected_streams
         || !instruction_count || getDuration() != instruction_count.getInt())
         return emitOpError("stream count or duration does not match the result route");
@@ -1260,6 +1144,7 @@ LogicalResult SxmOp::verify()
 
 void ScheduleDialect::initialize()
 {
+    addOperations<ftlpu::compiler::device::ScheduleTask>();
     addOperations<
 #define GET_OP_LIST
 #include "ftlpu/compiler/Dialect/Schedule/IR/ScheduleOps.cpp.inc"

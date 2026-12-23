@@ -48,8 +48,8 @@ def effective_config(config: dict) -> dict:
         not isinstance(result["revision"], str) or not result["revision"]
     ):
         raise ValueError("revision must be null or a nonempty string")
-    if not isinstance(result["exporter"], str) or not result["exporter"]:
-        raise ValueError("exporter must be a nonempty string")
+    if result["exporter"] != "torch_export":
+        raise ValueError("exporter must be torch_export")
     if result["load_dtype"] not in ("float32", "float16", "bfloat16"):
         raise ValueError("load_dtype must be float32, float16 or bfloat16")
     if not isinstance(result["strict"], bool):

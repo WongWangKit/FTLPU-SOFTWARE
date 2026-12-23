@@ -76,20 +76,20 @@ BindingOp createBinding(mlir::IRRewriter& rewriter,
 }
 
 mlir::FailureOr<mlir::Value> emitLinearProjection(
-    mlir::IRRewriter& rewriter, stream::ProjectionTaskOp op,
+    mlir::IRRewriter& rewriter, stream::MxmOp op,
     const target::LPUTargetModel& target, int64_t outputIndex)
 {
     const auto memoryPlan = *op.getMemoryPlan();
-    const auto replicatedAttr = op.getConfig().getAs<mlir::BoolAttr>("replicated_result");
+    const auto replicatedAttr = op.getConfigAttr().getAs<mlir::BoolAttr>("replicated_result");
     const bool replicated = replicatedAttr && replicatedAttr.getValue();
     const auto overlapAttr =
-        op.getConfig().getAs<mlir::BoolAttr>("projection_solve_overlap");
+        op.getConfigAttr().getAs<mlir::BoolAttr>("projection_solve_overlap");
     const bool solveOverlap = overlapAttr && overlapAttr.getValue();
     const auto convOverlapAttr =
-        op.getConfig().getAs<mlir::BoolAttr>("projection_conv_overlap");
+        op.getConfigAttr().getAs<mlir::BoolAttr>("projection_conv_overlap");
     const bool convOverlap = convOverlapAttr && convOverlapAttr.getValue();
     const auto vectorOverlapAttr =
-        op.getConfig().getAs<mlir::BoolAttr>("projection_vector_overlap");
+        op.getConfigAttr().getAs<mlir::BoolAttr>("projection_vector_overlap");
     const bool vectorOverlap = convOverlap ||
         (vectorOverlapAttr && vectorOverlapAttr.getValue());
     const auto inputPlacement =
@@ -98,11 +98,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         memoryPlan.getAs<mlir::DictionaryAttr>("weight");
     const auto resultPlacement =
         memoryPlan.getAs<mlir::DictionaryAttr>("result");
-    const auto mAttr = op.getConfig().getAs<mlir::IntegerAttr>("m");
-    const auto nAttr = op.getConfig().getAs<mlir::IntegerAttr>("n");
-    const auto kAttr = op.getConfig().getAs<mlir::IntegerAttr>("k");
+    const auto mAttr = op.getConfigAttr().getAs<mlir::IntegerAttr>("m");
+    const auto nAttr = op.getConfigAttr().getAs<mlir::IntegerAttr>("n");
+    const auto kAttr = op.getConfigAttr().getAs<mlir::IntegerAttr>("k");
     const auto scaleAttr =
-        op.getConfig().getAs<mlir::FloatAttr>("rhs_scale");
+        op.getConfigAttr().getAs<mlir::FloatAttr>("rhs_scale");
     if (!inputPlacement || !weightPlacement || !resultPlacement
         || !mAttr || !nAttr || !kAttr || !scaleAttr) {
         op.emitError("linear projection has an incomplete physical plan");
@@ -113,16 +113,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const auto weightSlices = slices(weightPlacement);
     const auto resultSlices = slices(resultPlacement);
     const auto inputType =
-        llvm::cast<mlir::RankedTensorType>(op.getInput().getType());
+        llvm::cast<mlir::RankedTensorType>(op.getLhs().getType());
     const auto weightType =
-        llvm::cast<mlir::RankedTensorType>(op.getWeight().getType());
+        llvm::cast<mlir::RankedTensorType>(op.getRhs().getType());
     const auto resultType =
         llvm::cast<mlir::RankedTensorType>(op.getResult().getType());
     const int64_t m = mAttr.getInt();
     const int64_t n = nAttr.getInt();
     const int64_t k = kAttr.getInt();
-    const auto blockScales = op.getConfig().getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
-    if (op.getConfig().get("rhs_block_scales") && (!blockScales
+    const auto blockScales = op.getConfigAttr().getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+    if (op.getConfigAttr().get("rhs_block_scales") && (!blockScales
         || (!weightType.getElementType().isInteger(8) &&
             (!llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType()) || m!=32))
         || k % target.throughput().mxm_rows || n % (2*target.throughput().mxm_rows)
@@ -187,8 +187,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const int64_t resultBase =
         resultPlacement.getAs<mlir::IntegerAttr>("base_row").getInt();
     const int64_t resultBank = resultPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
-    const int64_t inputBinding = argumentIndex(op.getInput());
-    const int64_t weightBinding = argumentIndex(op.getWeight());
+    const int64_t inputBinding = argumentIndex(op.getLhs());
+    const int64_t weightBinding = argumentIndex(op.getRhs());
     // FP8 tile scales are explicit constants on the projection.
     const int64_t scaleBinding = llvm::isa<mlir::Float8E4M3FNType>(
         weightType.getElementType()) ? -1 : weightBinding;
@@ -199,17 +199,17 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     }
 
     rewriter.setInsertionPoint(op);
-    if (inputBinding >= 0) createBinding(rewriter, op.getLoc(), op.getInput(), inputBinding,
+    if (inputBinding >= 0) createBinding(rewriter, op.getLoc(), op.getLhs(), inputBinding,
         "input", "activation",
-        llvm::cast<mlir::RankedTensorType>(op.getInput().getType()),
+        llvm::cast<mlir::RankedTensorType>(op.getLhs().getType()),
         inputPlacement);
-    createBinding(rewriter, op.getLoc(), op.getWeight(), weightBinding,
+    createBinding(rewriter, op.getLoc(), op.getRhs(), weightBinding,
         "input", "weight",
-        llvm::cast<mlir::RankedTensorType>(op.getWeight().getType()),
+        llvm::cast<mlir::RankedTensorType>(op.getRhs().getType()),
         weightPlacement);
 
     const llvm::StringRef dataFormat = lpu_16bit_data_format(
-        llvm::cast<mlir::RankedTensorType>(op.getInput().getType())
+        llvm::cast<mlir::RankedTensorType>(op.getLhs().getType())
             .getElementType());
     const auto readLatency = [&](int64_t slice) {
         return slice
@@ -264,42 +264,30 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     // and the wide transpose uses forward 16..19. Keep MXM activations on
     // 20/21, with MXM results on reverse
     // 10/11 (packed 42/43), outside VXM reverse operand ports 0..7/16..23.
-    const auto consumerAttr=op.getConfig().getAs<mlir::BoolAttr>("projection_consumer_overlap");
-    const bool consumerOverlap=vectorOverlap && consumerAttr && consumerAttr.getValue();
-    const auto pageFlag=op.getConfig().getAs<mlir::BoolAttr>("activation_page_overlap");
-    const bool pageActivation=pageFlag && pageFlag.getValue();
-    // A concurrent FP32 page sum uses both VXM input groups. Move the
-    // MXM activation and result ports while preserving block-W8 IW width.
-    const auto sumFlag=op.getConfig().getAs<mlir::BoolAttr>("paired_sum_overlap");
-    const bool independentPorts=pageActivation || (sumFlag && sumFlag.getValue());
-    const int64_t resultStream = independentPorts ? 10 : vectorOverlap ? 10 : (solveOverlap ? 8 : 0);
-    const auto activationStreamFor = [&](int64_t hemisphere) {
-        return independentPorts ? 10 : consumerOverlap ? 20 : vectorOverlap ? 10 : solveOverlap ? 8 : hemisphere * 2;
-    };
-    const bool narrowPageLoad=pageActivation && target.throughput().mxm_prefill_weight_streams
-        < target.throughput().mxm_int8_load_streams_per_cycle;
-    const int64_t weightStreamBase = target.streams().streams_per_direction
-        - ((narrowPageLoad || vectorOverlap || solveOverlap) ? 1 : target.throughput().mxm_int8_load_streams_per_cycle);
-    const auto grouped = op.getConfig().getAs<mlir::IntegerAttr>("output_groups_per_tile");
+    const auto sumFlag=op.getConfigAttr().getAs<mlir::BoolAttr>("paired_sum_overlap");
+    const auto ports=op.getPortsAttr().asArrayRef();
+    const int64_t resultStream=ports[2], weightStreamBase=ports[3];
+    const auto activationStreamFor=[&](int64_t hemisphere) {return ports[hemisphere];};
+    const auto grouped = op.getConfigAttr().getAs<mlir::IntegerAttr>("output_groups_per_tile");
     const int64_t groupsPerTile = grouped ? grouped.getInt() : 1;
     // The direct row consumer requires the striped accumulator drain.
     // A generic contiguous write would leave the three extra homes empty.
     if (resultPlacement.contains("projection_row_bands")) {
         const auto kind=weightPlacement.getAs<mlir::StringAttr>("kind");
-        const auto stripes=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_stripes");
+        const auto stripes=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_token_stripes");
         if (!resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands") ||
             !fp32Partial || !blockScales || !weightType.getElementType().isInteger(8) ||
             !inputType.getElementType().isBF16() || !kind || kind.getValue()!="w8a16_mxm_weight_striped" ||
-            !op.getConfig().contains("acc_reduction") || !op.getConfig().contains("paired_w8_stripes") ||
+            !op.getConfigAttr().contains("acc_reduction") || !op.getConfigAttr().contains("paired_w8_stripes") ||
             !target::NativeProjectionTiming::fits(target) || (stripes && stripes.getInt()!=1) ||
-            op.getConfig().contains("yield_before_final_compute"))
+            op.getConfigAttr().contains("yield_before_final_compute"))
             return op.emitOpError("projection bands require native striped W8 accumulator output");
     }
     if (fp32Partial && (!localDequant || tokenBlocks != 1 || groupsPerTile != 1
         || replicated || tokenPartition || solveOverlap || vectorOverlap
-        || op.getConfig().get("linear_tiling")
-        || (op.getConfig().getAs<mlir::BoolAttr>("overlap_weights") &&
-            op.getConfig().getAs<mlir::BoolAttr>("overlap_weights").getValue())))
+        || op.getConfigAttr().get("linear_tiling")
+        || (op.getConfigAttr().getAs<mlir::BoolAttr>("overlap_weights") &&
+            op.getConfigAttr().getAs<mlir::BoolAttr>("overlap_weights").getValue())))
         return op.emitOpError("FP32 accumulator export requires a local-dequant single token tile with four planar result streams");
     const int64_t accumulatorRows =
         target.throughput().mxm_accumulator_blocks * tile;
@@ -329,7 +317,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         target.throughput().mxm0_accumulator_latency;
     const float scale =
         static_cast<float>(scaleAttr.getValueAsDouble());
-    const auto westScale=op.getConfig().getAs<mlir::FloatAttr>("rhs_scale_west");
+    const auto westScale=op.getConfigAttr().getAs<mlir::FloatAttr>("rhs_scale_west");
     const auto scaleFor=[&](int64_t hemisphere) {
         return hemisphere && westScale?static_cast<float>(westScale.getValueAsDouble()):scale;
     };
@@ -393,7 +381,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         }
     };
 
-    if (const auto tiling = op.getConfig().getAs<mlir::DictionaryAttr>("linear_tiling")) {
+    if (const auto tiling = op.getConfigAttr().getAs<mlir::DictionaryAttr>("linear_tiling")) {
         const auto bm = tiling.getAs<mlir::IntegerAttr>("block_m");
         const auto bn = tiling.getAs<mlir::IntegerAttr>("block_n");
         const auto bk = tiling.getAs<mlir::IntegerAttr>("block_k");
@@ -602,7 +590,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         return createBinding(rewriter, loc, {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
     }
 
-    const auto overlap = op.getConfig().getAs<mlir::BoolAttr>("overlap_weights");
+    const auto overlap = op.getConfigAttr().getAs<mlir::BoolAttr>("overlap_weights");
     if (localDequant && tokenBlocks == 1 && groupsPerTile == 1
         && (!overlap || !overlap.getValue())) {
         const int64_t accumulatorAddress = accumulatorBase;
@@ -624,13 +612,13 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         const int64_t unitsPerSide = target.throughput().mxms_per_hemisphere;
         const bool fp8Blocks = llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType());
         if (blockScales && (weightType.getElementType().isInteger(8) || fp8Blocks)) {
-            const auto home=op.getConfig().getAs<mlir::DictionaryAttr>("w8_scale_home");
+            const auto home=op.getConfigAttr().getAs<mlir::DictionaryAttr>("w8_scale_home");
             if (!home || slices(home).size()!=2 || replicated || tokenPartition ||
                 solveOverlap || vectorOverlap)
                 return op.emitOpError("block W8 projection requires a two-plane scale home and ordinary planar operands");
             const auto planes=slices(home);
-            const auto stripeCountAttr=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_stripes");
-            const auto stripeIndexAttr=op.getConfig().getAs<mlir::IntegerAttr>("resident_token_index");
+            const auto stripeCountAttr=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_token_stripes");
+            const auto stripeIndexAttr=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_token_index");
             const int64_t stripeCount=stripeCountAttr?stripeCountAttr.getInt():1;
             const int64_t stripeIndex=stripeIndexAttr?stripeIndexAttr.getInt():0;
             // Each side of an ordinary striped page owns alternating N tiles.
@@ -641,24 +629,24 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             using WS = target::NativeProjectionTiming;
             if (weightKind && weightKind.getValue() == "w8a16_mxm_weight_striped" &&
                 inputType.getElementType().isBF16() && stripeCount == 1 &&
-                !op.getConfig().contains("yield_before_final_compute") &&
+                !op.getConfigAttr().contains("yield_before_final_compute") &&
                 WS::fits(target)) {
                 const int64_t weightBank = weightPlacement.getAs<mlir::IntegerAttr>("bank").getInt();
                 const int64_t scaleBank = home.getAs<mlir::IntegerAttr>("bank").getInt();
                 const int64_t scaleBase = home.getAs<mlir::IntegerAttr>("base_row").getInt();
-                const auto liveColumns = op.getConfig().getAs<mlir::IntegerAttr>("graph_live_output_columns");
+                const auto liveColumns = op.getConfigAttr().getAs<mlir::IntegerAttr>("graph_live_output_columns");
                 const int64_t liveTiles = liveColumns && liveColumns.getInt() > 0
                     ? 1 + (liveColumns.getInt()-1)/tile : n/tile;
                 if (liveColumns && liveColumns.getInt() <= 0)
                     return op.emitOpError("invalid cropped W8 projection width");
-                const auto reverse = op.getConfig().getAs<mlir::BoolAttr>("graph_pair_order_reversed");
+                const auto reverse = op.getConfigAttr().getAs<mlir::BoolAttr>("graph_pair_order_reversed");
                 const auto resultStripe = resultPlacement.getAs<mlir::IntegerAttr>("bank_tile_rows");
                 if (liveTiles <= 0 || liveTiles > n / tile ||
                     (resultStripe && resultStripe.getInt() && resultStripe.getInt() != m))
                     return op.emitOpError("invalid native W8 result tile placement");
                 int64_t cursor = stagingEnd + WS::launch;
                 int64_t ready = cursor;
-                const auto chain=op.getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
+                const auto chain=op.getConfigAttr().getAs<mlir::DictionaryAttr>("acc_reduction");
                 const bool startsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()==0;
                 const bool endsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()+k==
                     chain.getAs<mlir::IntegerAttr>("total_k").getInt();
@@ -667,11 +655,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 namespace mm = compiler::matmul;
                 const mm::UnitMap owners{unitsPerSide, std::min<int64_t>(unitsPerSide, outputGroups)};
                 const bool paired = weightPlacement.contains("paired_w8_stripes");
-                const bool dualDrain=op.getConfig().contains("paired_planar_drain");
+                const bool dualDrain=op.getConfigAttr().contains("paired_planar_drain");
                 if (dualDrain && (!paired || (endsReduction && (fp32Partial || !resultStripe ||
                         resultStripe.getInt()!=m || resultSlices.size()!=2))))
                     return op.emitOpError("paired planar drain requires independent BF16 result banks");
-                if (paired != op.getConfig().contains("paired_w8_stripes") ||
+                if (paired != op.getConfigAttr().contains("paired_w8_stripes") ||
                     (paired && (!chain || unitsPerSide != 2 || outputGroups != 2 ||
                         liveTiles != 4 || stripes != 8 || !pingPong || m != tile)))
                     return op.emitOpError("paired W8 plan and physical projection ports disagree");
@@ -716,19 +704,19 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         const int64_t compute = cursor + int64_t(broadcast) + WS::computeOffset(tile);
                         // The resident product uses fixed VXM inputs and
                         // outputs on SR 0..3, 8..9, 16..21 (folded IDs).
-                        const bool productWindow=op.getConfig().contains("resident_product_overlap");
+                        const bool productWindow=op.getConfigAttr().contains("resident_product_overlap");
                         // Four VXM heads occupy low forward SRs. Keep all
                         // MXM ingress on distinct high forward routes. RX
                         // independently leases reverse SRs at runtime.
-                        const bool activationWindow=op.getConfig().contains("resident_activation_overlap");
+                        const bool activationWindow=op.getConfigAttr().contains("resident_activation_overlap");
                         const bool siblingWeight=owners.local(g)==1 &&
-                            (paired || op.getConfig().contains("reserved_sibling_weight"));
+                            (paired || op.getConfigAttr().contains("reserved_sibling_weight"));
                         const int64_t weightStream = activationWindow ? (siblingWeight ? 26 : 24)
                             : siblingWeight ? 6 : productWindow ? 4 : 0;
                         const int64_t activationPort=activationWindow?30:productWindow?14:8;
                         // Keep both output pairs below the VXM's second hemisphere
                         // input ports while the activation and projection overlap.
-                        const bool pairedPorts=op.getConfig().contains("paired_activation_ports");
+                        const bool pairedPorts=op.getConfigAttr().contains("paired_activation_ports");
                         const int64_t resultPort=(productWindow?44:48)+
                             ((dualDrain || pairedPorts)?2*owners.local(g):0);
                         const int64_t result = compute + WS::resultOffset();
@@ -808,8 +796,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         ready = std::max(ready,result+m);
                         if (broadcast && g == 0) continue;
                         const int64_t drained = ready + WS::launch;
-                        if (op.getConfig().contains("resident_k_chain") &&
-                            (!endsReduction || op.getConfig().contains("resident_join_next")) &&
+                        if (op.getConfigAttr().contains("resident_k_chain") &&
+                            (!endsReduction || op.getConfigAttr().contains("resident_join_next")) &&
                             kb+1==reductionBlocks && g+1==outputGroups) {
                             if ((!dualDrain && outputGroups!=1) || reductionBlocks%2 || !pingPong || stagingEnd)
                                 return op.emitOpError("resident K boundary has incompatible WS phase");
@@ -847,16 +835,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 rewriter.create(timeline);
                 return createBinding(rewriter,op.getLoc(),{},outputIndex,"output","result",resultType,resultPlacement).getValue();
             }
-            if (op.getConfig().contains("acc_reduction"))
+            if (op.getConfigAttr().contains("acc_reduction"))
                 return op.emitOpError("planned ACC handoff requires native striped W8 execution");
             if (stripeCount<1 || stripeIndex<0 || stripeIndex>=stripeCount ||
                 stripeCount>accumulatorRows/m || (stripeCount>1 &&
                 (!pingPong || outputGroups!=unitsPerSide || stagingEnd || !fp32Partial)))
                 return op.emitOpError("incompatible resident WS token stripes");
             const auto burstRows=stripeCount*m;
-            const auto previousRows=op.getConfig().getAs<mlir::IntegerAttr>("previous_resident_rows");
-            const auto wsPhase=op.getConfig().getAs<mlir::IntegerAttr>("resident_ws_phase");
-            const bool yieldFinal=op.getConfig().contains("yield_before_final_compute");
+            const auto previousRows=op.getConfigAttr().getAs<mlir::IntegerAttr>("previous_resident_rows");
+            const auto wsPhase=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_ws_phase");
+            const bool yieldFinal=op.getConfigAttr().contains("yield_before_final_compute");
             const int64_t resultBytes=fp32Partial?4:2;
             const auto resultStripe=resultPlacement.getAs<mlir::IntegerAttr>("bank_tile_rows");
             const bool splitResultBanks=resultStripe && resultStripe.getInt()!=0;
@@ -866,11 +854,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             if (splitResultBanks && (resultStripe.getInt()!=m || unitsPerSide!=2 ||
                 writeStream+unitsPerSide*resultBytes>target.streams().streams_per_direction))
                 return op.emitOpError("striped W8 result requires one row tile per bank and distinct MXM result streams");
-            const auto liveColumns=op.getConfig().getAs<mlir::IntegerAttr>("graph_live_output_columns");
+            const auto liveColumns=op.getConfigAttr().getAs<mlir::IntegerAttr>("graph_live_output_columns");
             if (liveColumns && (liveColumns.getInt()<=0 || liveColumns.getInt()>n))
                 return op.emitOpError("invalid live column count for a cropped projection page");
             const int64_t liveTiles=liveColumns ? 1+(liveColumns.getInt()-1)/tile : n/tile;
-            const auto order=op.getConfig().getAs<mlir::BoolAttr>("graph_pair_order_reversed");
+            const auto order=op.getConfigAttr().getAs<mlir::BoolAttr>("graph_pair_order_reversed");
             const int64_t scaleBase=home.getAs<mlir::IntegerAttr>("base_row").getInt();
             const int64_t scaleBank=home.getAs<mlir::IntegerAttr>("bank").getInt();
             // Scale and weight use the existing IW ingress, in successive slots.
@@ -1540,22 +1528,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 if (localDequant) {
                     emitMxmDequant(rewriter, op.getLoc(), cycle, unit, scaleFor(hemisphere), columnLoad ? 32 : 4, 1, scaleBinding);
                 } else {
-                    for (int64_t lane = 0; lane < target.throughput().lanes_per_tile; ++lane) {
-                        const int64_t multiplyColumn = hemisphere == 0 ? lane
-                            : target.throughput().vxm_alus - 1 - lane;
-                        const int64_t castColumn = hemisphere == 0 ? 8 + lane
-                            : target.throughput().vxm_alus - 1 - (8 + lane);
-                        emitVxmConfigured(rewriter, op.getLoc(), op.getWeight(), cycle,
-                            multiplyColumn, "multiply", "stream_i8",
-                            target.streams().streams_per_direction + lane, 0.0f,
-                            "immediate", 0, scale, "fp32", -1, hemi, hemi,
-                            weightBinding, 8, 4, 1);
-                        emitVxmConfigured(rewriter, op.getLoc(), op.getWeight(), cycle + 1,
-                            castColumn, "cast", "alu", multiplyColumn, 0.0f,
-                            "immediate", 0, 0.0f, dataFormat,
-                            localMxm * target.throughput().mxm_load_streams_per_cycle + lane * 2,
-                            hemi, hemi, -1, 8, 4, 1);
-                    }
+                    op.emitOpError("NMX2 projection requires local weight dequantization");
+                    return mlir::failure();
                 }
                 MxmDomain loadDomain;
                 loadDomain.repeat_count = columnLoad ? 32 : 4;
@@ -1677,12 +1651,12 @@ mlir::LogicalResult lowerLinearProjectionSchedules(
     mlir::IRRewriter& rewriter, mlir::func::FuncOp function,
     const target::LPUTargetModel& target)
 {
-    llvm::SmallVector<stream::ProjectionTaskOp> projections;
-    function.walk([&](stream::ProjectionTaskOp op) {
-        if (op.getKind() == "linear") projections.push_back(op);
+    llvm::SmallVector<stream::MxmOp> projections;
+    function.walk([&](stream::MxmOp op) {
+        if (op.getConfigAttr()) projections.push_back(op);
     });
     int64_t outputIndex = 0;
-    for (stream::ProjectionTaskOp projection : projections) {
+    for (stream::MxmOp projection : projections) {
         auto result = emitLinearProjection(
             rewriter, projection, target, outputIndex++);
         if (mlir::failed(result)) return mlir::failure();

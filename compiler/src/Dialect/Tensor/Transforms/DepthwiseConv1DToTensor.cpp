@@ -33,27 +33,13 @@ mlir::LogicalResult lower_depthwise_conv1d(kernel::DepthwiseConv1DOp op,
             {make_task_allocation(rewriter, *allocation,
                 make_placement_attr(rewriter, *allocation))});
     };
-    const auto resultType = llvm::cast<mlir::RankedTensorType>(
-        op.getResult().getType());
+
 
     auto input = customPlan(op.getInput(), PlacementKind::Activation,
         {32, 33}, port("input_allocations"));
-    // Keep fixed-chain coefficients off the projection result pair so the
-    // two operands can be read concurrently without an ingress copy.
-    const llvm::SmallVector<int64_t> weightSlices = resultType.getElementType().isBF16()
-        ? llvm::SmallVector<int64_t>{24, 25, 26, 27, 28, 29, 30, 31}
-        : llvm::SmallVector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7};
     auto weight = customPlan(op.getWeight(), PlacementKind::Weight,
-        weightSlices, port("weight_allocations"));
-    const bool distributedOutput = port("result_allocations").getAs<mlir::StringAttr>("kind").getValue()
-        == "fp16_mxm_distributed_16";
-    llvm::SmallVector<int64_t> resultSlices;
-    if (distributedOutput) {
-        for (int64_t slice = 8; slice < 24; ++slice)
-            resultSlices.push_back(slice);
-    } else {
-        resultSlices = {48, 49};
-    }
+        {24,25,26,27,28,29,30,31}, port("weight_allocations"));
+    const llvm::SmallVector<int64_t> resultSlices{34,35};
     auto result = customPlan(op.getResult(), PlacementKind::FinalResult,
         resultSlices, port("result_allocations"));
     auto bytes = get_static_tensor_bytes(op.getResult().getType());
@@ -61,29 +47,13 @@ mlir::LogicalResult lower_depthwise_conv1d(kernel::DepthwiseConv1DOp op,
         || mlir::failed(result) || mlir::failed(bytes))
         return op.emitError("cannot allocate depthwise Conv1D buffers");
 
-    const int64_t paddedBytes =
-        (resultType.getDimSize(0) + op.getKernelSize() - 1)
-        * resultType.getDimSize(1) * 2;
     llvm::SmallVector<mlir::Attribute, 4> scratch;
     for (int64_t index = 0; index < 3; ++index) {
-        auto allocation = allocator.allocate(
-            index == 0 ? PlacementKind::Activation
-                       : index == 1 ? PlacementKind::VxmResult
-                       : index == 2 ? PlacementKind::VxmResult1
-                                    : PlacementKind::Result,
-            index == 0 ? paddedBytes : *bytes);
-        if (mlir::failed(allocation))
-            return op.emitError("cannot allocate depthwise Conv1D scratch");
-        if (index == 0) {
-            // Four independent read ports feed the four tap multipliers.
-            // Replicate the padded input via non-consuming MEM write taps.
-            allocation->slices = {34, 35, 36, 37, 38, 39, 40, 41};
-            allocation->bytes = 4 * paddedBytes;
-        } else {
-            const int64_t first = 42 + 2 * (index - 1);
-            allocation->slices = {first, first + 1};
-        }
-        auto descriptor=port(index==0?"padded":index==1?"conv_result":"silu_result");
+        auto descriptor=port(index==0?"sum":index==1?"product":"temporary");
+        const int64_t first=8+4*index;
+        const auto count=descriptor.getAs<mlir::IntegerAttr>("words").getInt();
+        auto allocation = std::make_optional(fixed_allocation(PlacementKind::Result,
+            {first,first+1,first+2,first+3},0,count,2*(*bytes),"fp32_quad_planar","both",0));
         allocation->address_stride=1;
         allocation->layout=descriptor.getAs<mlir::StringAttr>("kind").getValue().str();
         allocation->hemisphere=descriptor.getAs<mlir::StringAttr>("hemisphere").getValue().str();
@@ -110,11 +80,6 @@ mlir::LogicalResult lower_depthwise_conv1d(kernel::DepthwiseConv1DOp op,
                 return slice >= 0 && slice < target->memory().slices_per_hemisphere;
             });
     };
-    // The fixed BF16 chain does not use the legacy second SiLU image. Do not
-    // invent storage for an unused, out-of-range compatibility descriptor.
-    // Keep existing legal descriptors unchanged for established targets.
-    if (resultType.getElementType().isBF16() && !legal(getPlacement(scratch.back())))
-        scratch.pop_back();
     if (llvm::any_of(scratch, [&](mlir::Attribute a) { return !legal(getPlacement(a)); })) {
         // Historical homes are preferences. A smaller target must allocate
         // real private queues before the graph plans its live public values.

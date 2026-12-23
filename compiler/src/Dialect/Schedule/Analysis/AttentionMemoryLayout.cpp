@@ -34,23 +34,23 @@ mlir::FailureOr<mlir::DictionaryAttr> planAttentionCoreMemory(
     return tensor::bindAttentionCoreMemory(builder,config,target,selectedResources);
 }
 
-AttentionMemoryLayout::AttentionMemoryLayout(const AttentionTaskGraph& op,
+AttentionMemoryLayout::AttentionMemoryLayout(mlir::DictionaryAttr config, mlir::DictionaryAttr plan,
     const target::LPUTargetModel& target, bool gatedContext)
-    : target_(target), seqLen_(op.getSeqLen()), kvSeqLen_(op.getKvSeqLen()),
-      hidden_(op.getHidden()),
-      queryHeads_(op.getQueryHeads()), kvHeads_(op.getKvHeads()),
-      headBlocks_(op.getHeadDim() / target.throughput().mxm_rows)
+    : target_(target), seqLen_(config.getAs<mlir::IntegerAttr>("seq_len").getInt()), kvSeqLen_(config.contains("kv_seq_len") ? config.getAs<mlir::IntegerAttr>("kv_seq_len").getInt() : seqLen_),
+      hidden_(config.getAs<mlir::IntegerAttr>("hidden").getInt()),
+      queryHeads_(config.getAs<mlir::IntegerAttr>("query_heads").getInt()), kvHeads_(config.getAs<mlir::IntegerAttr>("kv_heads").getInt()),
+      headBlocks_(config.getAs<mlir::IntegerAttr>("head_dim").getInt() / target.throughput().mxm_rows)
 {
     ropeStagingHeadStride_=seqLen_;
     if (const auto resident =
-            op.config().getAs<mlir::IntegerAttr>(
+            config.getAs<mlir::IntegerAttr>(
                 "kv_cache_resident_tokens"))
         kvStorageTokens_ = resident.getInt();
     else if (const auto capacity =
-                 op.config().getAs<mlir::IntegerAttr>(
+                 config.getAs<mlir::IntegerAttr>(
                      "kv_cache_capacity"))
         kvStorageTokens_ = capacity.getInt();
-    const auto plan = op.getMemoryPlan();
+
     for (std::size_t group = 0; group < queryIwSlices_.size(); ++group)
         queryIwSlices_[group] = target_.attention_query_iw_slices(
             static_cast<int64_t>(group));

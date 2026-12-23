@@ -1,6 +1,6 @@
 # FTLPU 编译器架构
 
-编译器以 Kernel IR 为输入。原生投影和 FFN 在 Tensor 分配后直接生成 NMX2/NVX1。详见[前端说明](../../tools/README.frontend.md)。下文中的 Block8 性能记录属于历史版本。
+公共计算图与固定设备 ABI 都经过 Kernel → Plan → Tensor → Stream → Schedule → Command。MEM/SXM 使用 raw macro，MXM/VXM 使用 NMX2 和 NVX1。旧实验的布局及性能数据仅供追溯。
 
 [English](compiler_architecture.md) | [简体中文](compiler_architecture.zh-CN.md)
 
@@ -22,7 +22,7 @@ Kernel generators / supported torch.export graphs
 
 ![FTLPU IR 与 pass pipeline](images/ftlpu-pass-pipeline.zh-CN.svg)
 
-图中标为“Pass”的节点对应 `getArgument()` 返回的实际 MLIR pass 名称。`AttentionToTensor.cpp`、`FfnToStream.cpp` 和各 Schedule emitter 是 Pass 2、Pass 3 或 Pass 4 内部按算子分派的 lowerer，不是单独加入 pass manager 的 MLIR pass。Schedule compression 和 verification 仍在 Schedule IR 内原地变换或校验；`ftlpu-translate` 是从 Command IR 到 `.ftlpu` 的序列化工具，不是 pass。
+各阶段的 CLI 对应下表。独立算子也经公共 Kernel lowering。图中旧的算子专用 Stream task 已移除。
 
 | 需要停留的产物 | `ftlpu-opt --pipeline` | 实际 pass 顺序 |
 | --- | --- | --- |
@@ -193,7 +193,7 @@ Matmul placement 同时记录 CModel 所需的 row geometry。通用独立 matmu
 
 FFN 在这一层表示为通用的物理 task 图：两个 `ftlpu.tensor.matmul_task` projection、一个 `ftlpu.tensor.swish_task`、一个 `ftlpu.tensor.elementwise_task` 和一个 down projection matmul task。每个 matmul 分别记录 operand 和 result 的 allocation 列表。空的 result allocation 表示数据仍停留在 MXM accumulator 或 stream 中，不写入 MEM。elementwise 的结果带有东西半球两份 allocation，down projection 同时消费这两份 hidden 存储。地址、placement、字节数和量化参数由实际使用它们的 primitive op 携带，不再隐藏在单个 `ftlpu.tensor.ffn` 中。
 
-Attention 在 Tensor 层同样表示为 primitive SSA 图。Query、key、value 和 output projection 使用 `projection_task`；RoPE、QK/PV batch matmul、softmax，以及 probability/value transpose 都是独立 task。物理 memory plan 被拆成互不重叠的 task-local dictionary，22 个具名 buffer 各自只有一个 owner。Tensor-to-Stream 会校验完整 producer graph，并在分配 route 时重建只读的聚合视图。过时的 compound `ftlpu.tensor.attention` 已删除。
+Tensor 层记录 Attention 的物理分配。规划确定计算分区和分块，Stream 连接端口，Schedule 分配周期。
 
 #### 地址规划边界
 
@@ -211,7 +211,9 @@ Attention 在 Tensor 层同样表示为 primitive SSA 图。Query、key、value 
 
 因此 compiler 负责 layout 合法性、slice 选择、row span、有符号 address stride、算子 scratch 和 relocation metadata。Runtime 可以把可 relocation 的 resident binding 移到相同 ABI/hemisphere/slice 上另一个公共 `base_row`，但不能静默改变 layout 或 slice topology。Package 级算法见[地址规划与 relocation](../../runtime/docs/model_package.zh-CN.md#地址规划与-relocation)。
 
-#### 当前 SmolLM2-135M decoder-layer profile
+#### 历史 SmolLM2-135M decoder-layer profile
+
+以下地址和布局只用于解释旧产物。当前编译器不使用此表作为默认布局或验收基线。
 
 完整 decoder-layer 测试使用手写的 Kernel IR 函数：序列长度 128、hidden size 576、9 个 query head、3 个 KV head、head dimension 64，以及 1536 维 FFN hidden。当前计算图为：
 
@@ -297,47 +299,32 @@ Prefill 与 token decode 应该分别做 shape-specialized compilation：prefill
 
 ### FTLPU Stream IR
 
-Stream IR 将 MEM 中的 tensor tile 映射到 LPU stream：
+`ftlpu-kernel-to-stream` 和 `ftlpu-tensor-to-stream` 在分配绝对周期前停止。运行 `ftlpu-verify-stream` 做结构检查。普通图用 `ftlpu-stream-to-schedule` 继续，或用 `ftlpu-compile --input-stage stream` 重放。原有 `ftlpu-tensor-to-schedule` 内部串联相同两步。
 
-- 每条 stream 都有 source 和 sink，例如 `MEM:A -> MXM0:lhs`；
-- 每条 stream 记录方向内连续的 stream range 和 stream register id；
-- 每条 stream 记录起始地址、字节数和端点功能单元；
-- MXM/VXM post-processing stream 必须显式表达，不能隐含在 kernel 中；
-- 当指令天然沿南到北的 tile chain 传递时，stream 表示为长逻辑向量，不把 20 个物理 tile 展开成独立 IR op。
+| 表达 | 物理约束 |
+|---|---|
+| `stream.region`、`stream.write` | 引用 Tensor 分配的端口、scratch 和输出视图。SSA 与 routes 记录生产者、元素区间和驻留或传输关系。 |
+| `stream.route`、`stream.mxm` | 显式的端点、方向、SR 和延迟，或带绑定配置的 W8A16 投影。投影端口按两侧激活、结果和权重排列。 |
+| `stream.vxm` | 已绑定的向量运算和运算链。保留精度边界、归约顺序和端口。 |
+| `stream.sequence`、`stream.step` | 有序的向量读写。视图字段为行偏移、步长、首平面、平面数。写后读顺序包含递推状态。 |
 
-该层概念上类似 IREE Stream，但由 FTLPU 自有并直接建模真实 LPU 数据移动。
+`ConnectedTensorGraph.inc` 导出物理布局和已绑定的输入镜像。`TensorToStream.cpp` 生成 SSA 边及物理路由。连接图 Stream 文件携带输入字节，应按模型数据保管。将该文件单独复制到新目录并保持目标配置一致即可重放。`SchedulePhysicalGraph.cpp` 读取带版本的绑定信息，检查源区间，在输出目录恢复输入文件。`ScheduleStreamRegions.inc` 负责跨区域流水和传输时序。此阶段无需读取 Kernel、Plan 或原始参数文件。
 
-`ftlpu.stream.route` 记录方向内连续范围 `[stream_base, stream_base + stream_count)`、物理 MEM 边界 `register_id`、source/destination endpoint、显式功能单元 id、MEM 地址、字节数和固定 transport latency。MEM endpoint 的 unit id 为 `-1`，MXM endpoint 标识 MXM0 或 MXM1。`ftlpu.stream.matmul` 还记录选中的 MXM unit 和 weight-buffer id。
+常驻矩阵、FFN、Attention、CSA2 和动态 MoE 统一经过 Stream → Schedule → Command。导出常驻设备 ABI 时指定 `--icu-compression raw-macro`，保持目标和权重策略一致。`DeviceSchedule.cpp` 为各次启动建立时序表，核对目标模板，并在编码前再次检查时序。专家仍由设备动态选择。编译器能识别 packed FP4 页 ABI，因缺少原生 MXM 量化支持会明确拒绝编译。
 
-每个 `ftlpu.tensor.matmul` 变为两条 eastbound MEM-to-MXM route、一个 `ftlpu.stream.matmul` 和一条 westbound MXM-to-MEM route。MXM weight route 在 IW load 期间占用 16 条 stream；activation compute 使用 1 条 stream；每个 int32 result 使用连续 4 条 byte stream。
-
-Stream allocator 内部使用 SSA op 顺序判断 stream range 能否安全复用，但不会在 Stream IR 中输出逻辑 lifetime stage。精确发射和到达 cycle 由 Stream-to-Schedule 分配。
-
-公开 Stream IR 中的 FFN 也已经拆成 primitive 图。Gate 和 up 分别表示为 `ftlpu.stream.matmul_task`，共享一条 activation route，并使用各自的反量化 weight route。`swish_task` 和 `kind = "multiply"` 的 `elementwise_task` 显式表达 VXM 数据流以及东西半球的两份 hidden allocation。随后，两条 hidden MEM-to-MXM route 分别送入两个 down matmul task；最后由 `kind = "add_quant"` 的 `elementwise_task` 合并 partial，并持有最终 result allocation。每个 matmul task 都显式记录 MXM unit、weight buffer 和 result stream range。当前 Stream-to-Schedule 会在内部把该图整理为已有 scheduler descriptor，但 Kernel-to-Stream pipeline 不会输出 compound FFN op。
-
-Attention 同样表示为 SSA 连接的 primitive 图：query/key/value `projection_task` 连接两个 `rope_task`，随后依次连接 QK `batch_matmul_task`、`softmax_task`、probability/value `transpose_task`、PV `batch_matmul_task` 和 output `projection_task`。每条 route 只挂在实际拥有该传输的 task 上，不再把一份全局 route 数组复制到每个 projection。共享的物理 memory plan 由 output projection 唯一持有；Schedule analysis 会在分配精确 cycle 前收集并校验完整图。公开 Stream IR 不再包含过时的 compound `ftlpu.stream.attention`。
-
-#### Tensor-to-Stream 实现结构
-
-`TensorToStream.cpp` 现在只作为 pass driver：收集经过校验的 task graph、持有共享 stream allocator、分派 lowering，并拒绝任何未处理的 Tensor task。具体生成逻辑分别位于 `AttentionToStream.cpp`、`FfnToStream.cpp`、`MatmulToStream.cpp` 和 `SwigluToStream.cpp`。
-
-Tensor 与 Stream Attention 共用模板化 graph view 和拓扑 matcher。两层包装只分别聚合物理 memory plan 或 route。Attention route lifetime 由 `StreamRoutePlan` 生成，materializer 只分配计划中的 route 并生成 MLIR，不再内嵌第二份 lifetime 表。
-
-Attention 的物理 slice 集合和 SRAM row 通过 `LPUTargetModel` 布局策略接口选择。Lowering 代码不再携带字面量 slice 列表和 row 地址；weight geometry 使用 target 配置中的 lane 与 MXM 参数。
-
-### 调度计划与 IR 生成
-
-Stream-to-Schedule 已拆分为与 MLIR 无关的计划层和 MLIR 生成层。`SchedulePlan` 是统一的 task DAG。每个 task 都包含稳定 ID 和名称、功能类型、模型阶段、最早 cycle、持续时间、资源窗口，以及带固定 transport latency 的生产者依赖。计划会在 `ResourceScheduler` 分配精确 cycle 前检查重复名称、非法依赖和依赖环。
-
-Attention 分为 Projection、RoPE、Softmax、PV 和 OutputProjection 五组 planner/emitter。Planner 在不持有 `IRRewriter` 的情况下生成 projection work、QK/PV work wave 和五阶段 DAG；各阶段 emitter 只读取不可变计划并生成 Schedule IR。RoPE 虽然拥有独立 planner 和 emitter 模块，但仍在每个 Q/K projection 小块完成后立即融合执行，不会被强制串行化。Attention 物理内存布局属于 Analysis；Softmax planner 会预约 VXM/MEM 窗口并返回每个 work wave、每个半球的精确 cycle，Softmax emitter 不再持有资源调度器。
-
-FFN 使用可复用的 WeightLoad、Projection、Swish 和 DownProjection schedule builder。Gate/Up 和 Down 共用同一套 weight dequant 与 MXM load emitter。物理 16 列 SR VXM 的 SwiGLU 不依赖隐含的 `original` / `auxiliary` 保留。Gate 投影沿 West SR 路由写回：上游 Gate 副本 slice 用 `WriteTap` 保存第二份 BF16 Gate，下游 slice 正常写入第一份（Qwen 当前专用 slice 布局为上游 2/3、下游 0/1，具体 slice 由 target 布局给出）。两份 Gate 使用独立 MEM ICU 读出，第二份相对第一份延迟 8 周期，Up 延迟 9 周期，以补偿两个 LUT 和第一个 multiply 的流水延迟。East 链在 C0–C5 执行 negate、exp、add、reciprocal、multiply Gate、multiply Up；West 链按 C15–C10 镜像执行。中间结果始终保留 FP32，末端转 BF16，不再把 sigmoid 写回 MEM 后分阶段重读。Gate 原始输入、Gate 副本和 Up 分别使用 E8/E12/E10（West 为 W16/W20/W18）BF16 stream，避开内部 FP32 SR。该路径仍等待完整 Gate/Up 投影结果就绪，并要求两份 Gate 的驻留布局可容纳整个投影结果；不满足布局约束时编译报错。`FfnProjectionTimeline` 和 `FfnDownProjectionTimeline` 描述每个 reduction block、weight ping-pong buffer、M tile compute cycle，以及预取下一块权重时使用的 activation stream segment。过时的 compound `ftlpu.stream.ffn` 和 `ftlpu.stream.attention` 已删除；公开 Stream IR 只保留 primitive task 和 route op。
+```sh
+ftlpu_opt --input layer.stream.mlir --pipeline ftlpu-stream-to-schedule --target-config target.json --icu-compression raw-macro --output layer.schedule.mlir
+ftlpu_opt --input layer.schedule.mlir --pipeline ftlpu-schedule-to-commands --target-config target.json --icu-compression raw-macro --output layer.command.mlir
+ftlpu-compile --input layer.command.mlir --input-stage command --target-config target.json --icu-compression raw-macro --output layer.ftlpu
+```
 
 ### LPU Target Model
 
 `LPUTargetModel` 是编译器侧唯一的硬件参数来源，包含：MEM geometry、每个方向 32 条 stream、64 个 packed selector、12 个 MEM 边界 register column、额外的 SXM-to-MXM column、MXM 维度和吞吐、支持的 endpoint route、register mapping 及 transport latency。Latency 表示从 producer 发射到 consumer 可见，并包含 CModel tick phase；lowering pass 必须查询 target model，不能嵌入补偿 cycle。
 
-#### MXM 执行策略自动选择
+#### 历史 MXM 策略与当前约束
+
+下列早期策略参数仅用于阅读旧实验。当前入口以工具帮助为准，MXM 使用 NMX2，VXM 使用 NVX1。
 
 `MxmExecutionStrategyPlanner` 根据 tensor 类型、矩阵尺寸、结果放置要求和 `LPUTargetModel` 能力选择执行策略。对于满足约束的 BF16 activation、INT8 weight projection，planner 会原子地选择 `Int8DequantBF16` 权重输入和 `Block8` compute：Schedule 使用 8 条原始 INT8 weight stream、MXM 本地反量化、16 条分布式 BF16 activation stream，并对每个 32 行输出块发射 4 次 8 行 compute。如果硬件能力、数据类型、对齐、stream 宽度或 accumulator 结果放置的任一条件不满足，planner 会完整回退到 VXM dequant、Direct16 load 和 Vector compute，不会产生硬件不支持的混合策略。
 
@@ -347,7 +334,7 @@ FFN 使用可复用的 WeightLoad、Projection、Swish 和 DownProjection schedu
 
 通用 W8A16 linear projection、FFN 和 Attention projection 都已接入该策略。Attention 的 Q/K/V 与 O projection 使用 MXM 本地 INT8 反量化和 Block8 compute；激活乘激活的 QK、PV 仍使用 Vector compute。projection 的两个 32-column half 分别使用独立 weight buffer，并以 4-cycle Block8 issue 交错执行。wavefront IW 只在上一条 compute 已经消费某一 weight column 后才覆盖该列，因此 dequant/load 可以与 compute 重叠且不会破坏在途 tile。最后一个 partial 使用 MXM accumulator 内建的 BF16 `stream + clear` 路径。Q/K 将 MXM 的 16 条 westbound result stream 写入 MEM staging FIFO，RoPE 再以每 cycle 一个 token 的速度排水，同时下一段 MXM projection 继续运行；RoPE 的 VXM 结果使用 east streams 20..23，避开并行 MXM 的生产流。Query RoPE 直接写入共享 KV head 所在半球，删除原有的 projection 尾部 VXM pass。标准 FTLPU Kernel IR 中的 Q/K projection bias add 会在 MXM 结果舍入为 BF16 后，由两个独立 multiply 列产生乘积，再由 add/subtract 列完成 RoPE 组合；VXM ISA 不提供融合乘加或融合乘减。无 bias 的 V projection 仍可直接写入 distributed16 placement；存在 V bias 时，BF16 MXM 结果先经过 VXM add/bypass chain，再由 VXM 输出写入 distributed16 MEM。PV context 只重排一次成为可复用的 distributed16 O-projection input，O result 保持 distributed16，供后续 residual/RMSNorm 消费。O projection 让两个半球并发执行，singleton output group 在两个权重 buffer 间交替，下一 pair 的权重预取与上一 pair 的结果写回重叠，并把每个 Block8 结果直接写入源半球分片。SmolLM2-135M、seq_len=128 的完整 Attention schedule 从 127,907 cycle 降至 38,215 cycle，减少 70.12%；Q/K/V+RoPE、causal softmax、PV 和 O projection 均通过 CModel 数值基线。32x64x64 projection 在 CModel 上与 BF16 golden 完全一致，Schedule 从 legacy 的 195 cycle 降至 136 cycle。真实 SmolLM2-135M、4096 列 LM-head shard 从 83,136 cycle 降至 44,544 cycle，减少 46.42%，CModel 结果完全一致。
 
-RMSNorm 固定使用 VXM feedback Tensor/Stream/Schedule lowering。它的 Schedule emitter 统一协调 distributed MEM read、SXM permutation、VXM reduction 与 feedback、最终 FP32-to-FP16 cast、东西半球写入，以及可选的 VXM-to-MXM layout 恢复。旧的 MXM reduction lowering 及其命令行策略选项已删除。
+公共 RMSNorm 按形状和精度选择分解。Tensor 绑定输入、权重和临时区，Stream 记录归约、向量数据流及精度边界。固定程序中的归一化随所属设备区域一起生成。新增实现优先使用 planar 布局。
 
 架构探索期间可以通过 JSON 覆盖 target 参数：
 
@@ -368,7 +355,7 @@ JSON 可以覆盖 `memory`、`streams` 和 `throughput` 三组字段；未指定
 Schedule IR 是已调度的底层 target IR，包含：
 
 - 显式 cycle number；
-- 显式 MEM/MXM/VXM queue；
+- MEM/SXM 队列及 NMX2、NVX1 原生程序
 - 显式 NOP 和 repeat 机会；
 - `mem_read_weight`、`mem_read_activation`、`mxm_load`、`mxm_compute`、`mem_write` 等 stage-level op；queue command 展开属于 Command lowering。
 
@@ -382,7 +369,9 @@ Attention 不再生成 compound `ftlpu.schedule.attention`。它的硬件程序�
 
 ### FTLPU Command IR
 
-Command IR 是稳定的编译器/runtime 边界。`ftlpu-schedule-to-command` pass 移除 Schedule SSA graph，生成 `ftlpu.command.binding`、`ftlpu.command.mem`、`ftlpu.command.mxm`、`ftlpu.command.vxm` 和 `ftlpu.command.sxm`。Binding 描述输入/输出 index、shape、元素类型、字节数和物理 placement。Result 由 binding 及其物理 MEM write command 表示，不再作为 SSA tensor 返回。
+Command IR 是编译器与运行时之间的边界。 `ftlpu-schedule-to-command` 将原生计算程序编码为 `ftlpu.command.native_mxm_program` (NMX2) 和 `ftlpu.command.native_vxm_program` (NVX1)。输入输出由 `ftlpu.command.binding` 描述。
+
+Plan 根据算子和目标选择原生向量策略，回放时检查输出方式与 BF16 舍入边界。每个 `ftlpu.schedule.native_vxm_frames` 操作描述连续帧。外层每帧占一条 NVX1 命令，帧内 resident repeat 不增加指令数。编译器在任务切分时检查整个重复区间。Linear 的 FP32 累加值先加偏置，再显式转为 BF16，采用最接近偶数舍入。
 
 普通 command 对应 ICU queue 的一条功能指令和可选的单指令 Repeat 或 Repeat2D control。多指令 affine pattern 在 macro 模式下使用自包含的 coarse ICU descriptor 表示，不再使用依赖历史指令的控制命令。320x320 GEMM 生成 16 条 weight MEM command、1 条 activation MEM command、4 条 result MEM command、1 条 IW command 和 1 条 Compute command。VXM command 携带 ALU opcode、带类型的 stream/ALU/immediate operand、cast target、output stream 和 repeat 元数据。Command op 被显式标记为有 side effect，因此 MLIR canonicalization 不会删除硬件工作。
 

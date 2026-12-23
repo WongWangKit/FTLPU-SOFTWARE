@@ -257,34 +257,6 @@ def MxmAccumulatorReadOp : FTLPU_Schedule_Op<"mxm_accumulator_read"> {
   let hasVerifier = 1;
 }
 
-def VxmOp : FTLPU_Schedule_Op<"vxm", [MemoryEffects<[MemWrite]>]> {
-    let summary = "Cycle-accurate instruction for one VXM ALU queue";
-    let arguments = (ins AnyRankedTensor:$gate, AnyRankedTensor:$up,
-        I64Attr:$cycle, I64Attr:$queue, StrAttr:$opcode,
-        OptionalAttr<I64Attr>:$chain_depth,
-        StrAttr:$lhs_kind, I64Attr:$lhs_index, F32Attr:$lhs_immediate,
-      OptionalAttr<StrAttr>:$lhs_stream_source,
-      OptionalAttr<BoolAttr>:$lhs_stream_tap,
-      StrAttr:$rhs_kind, I64Attr:$rhs_index, F32Attr:$rhs_immediate,
-      OptionalAttr<StrAttr>:$rhs_stream_source,
-      OptionalAttr<BoolAttr>:$rhs_stream_tap,
-      StrAttr:$cast_target, I64Attr:$output_stream,
-      I64Attr:$repeat_count, I64Attr:$repeat_interval,
-      OptionalAttr<I64Attr>:$wave_count,
-      OptionalAttr<I64Attr>:$wave_interval,
-      StrAttr:$input_hemisphere, StrAttr:$output_hemisphere,
-      OptionalAttr<I64Attr>:$scale_binding,
-      OptionalAttr<BoolAttr>:$accumulator_reset,
-      OptionalAttr<BoolAttr>:$accumulator_write,
-      OptionalAttr<BoolAttr>:$accumulator_emit,
-      OptionalAttr<BoolAttr>:$accumulator_reset_first,
-      OptionalAttr<BoolAttr>:$accumulator_emit_last,
-      OptionalAttr<BoolAttr>:$local_scalar_write);
-  let results = (outs AnyRankedTensor:$result);
-  let assemblyFormat = "$gate `,` $up attr-dict `:` functional-type(operands, results)";
-  let hasVerifier = 1;
-}
-
 def MxmAccumulateOp : FTLPU_Schedule_Op<"mxm_accumulate"> {
   let summary = "Commit an MXM result into its local accumulator or output stream";
   let arguments = (ins AnyRankedTensor:$input, I64Attr:$cycle,

@@ -1,7 +1,7 @@
 """Generic resident Schedule IR assembly and hardware layout bridges.
 
-Only tensor geometry is inspected. All data movement/conversion is emitted as
-MEM 3-D domains, SXM transpose/permute domains and ordinary VXM instructions.
+The fixture supports passive, bit-preserving SR copies. Vector conversions
+and packed layout changes require the C++ connected Kernel planner.
 """
 from __future__ import annotations
 import copy
@@ -111,59 +111,16 @@ class Schedule:
         self.slices = target['memory']['slices_per_hemisphere']
         self.group = target['streams']['mem_slices_per_register_group']
         self.period = 32 // target['throughput']['mem_read_bytes_per_cycle']
-        self.bridge_domains=0
-        self.raw_sr_copies=False
-
-    def bridge_queue(self):
-        base=(4,6,12,14)[self.bridge_domains%4]
-        self.bridge_domains+=1
-        return base
-
-    @staticmethod
-    def bridge_result(beat,source,dest,base):
-        latency=((19 if source=='west' else 12) if dest=='east' else (24 if source=='west' else 17))
-        if source==dest:latency+=(base-4)*2*(1 if source=='east' else -1)
-        return beat+latency
-
-    def emit(self, kind, values, operands='', type_='tensor<1x32xf32>'):
-        suffix = ''
-        if kind == 'vxm':
-            name = f'%bridge{self.counter}'; self.counter += 1
-            self.lines.append(f'{name} = ftlpu.schedule.vxm %dummy, %dummy {attr(values)} : ({type_}, {type_}) -> {type_}')
-        else: self.lines.append(f'ftlpu.schedule.{kind} {attr(values)}{suffix}')
+        self.raw_sr_copies=True
 
     def mem(self, cycle, placement, plane, opcode, address, stream, counts=(1,1,1), strides=(0,0,0), intervals=(1,1,1)):
-        self.emit('mem_transfer', dict(cycle=int(cycle), hemisphere=int(placement['hemisphere']=='west'),
+        values = dict(cycle=int(cycle), hemisphere=int(placement['hemisphere']=='west'),
             slice=placement['slices'][plane], bank=placement.get('bank',0), opcode=opcode,
             address=int(address), packed_stream=stream, repeat_count=counts[0], repeat_interval=intervals[0],
             address_stride=strides[0], wave_count=counts[1], wave_interval=intervals[1], wave_address_stride=strides[1],
-            group_count=counts[2], group_interval=intervals[2], group_address_stride=strides[2]))
+            group_count=counts[2], group_interval=intervals[2], group_address_stride=strides[2])
 
-    def vxm(self, cycle, queue=0, kind='cast', lhs='stream_f32', lhs_index=0,
-            rhs='immediate', rhs_index=0, source='west', rhs_source='west', output='west',
-            format_='fp32', out=-1, count=1, interval=None):
-        values = dict(cycle=int(cycle), queue=queue, opcode=kind, chain_depth=8,
-            lhs_kind=lhs, lhs_index=lhs_index, lhs_immediate=0.0,
-            rhs_kind=rhs, rhs_index=rhs_index, rhs_immediate=0.0,
-            cast_target=format_, output_stream=out, repeat_count=count, repeat_interval=1,
-            input_hemisphere='east', output_hemisphere='east' if output=='west' else 'west')
-        if interval is not None:
-            values['repeat_count']=1
-            values['wave_count']=count
-            values['wave_interval']=interval
-        if lhs.startswith('stream'): values['lhs_stream_source'] = source
-        if rhs.startswith('stream'): values['rhs_stream_source'] = rhs_source
-        self.emit('vxm', values)
-
-    def sxm(self, cycle, hemisphere, opcode, sources, destinations, map_, count=1, interval=1, row=None, waves=1, wave_interval=1,map_stride=0):
-        values=dict(cycle=int(cycle),hemisphere=int(hemisphere=='west'),opcode=opcode,
-            source_streams=sources,destination_streams=destinations,permute_map=map_,weight_layout='resident_layout_bridge',
-            repeat_count=count,repeat_interval=interval)
-        values['wave_count']=waves;values['wave_interval']=wave_interval
-        if row is not None: values['output_row'] = row
-        if map_stride: values['permute_map_stride']=map_stride
-        if opcode=='transpose' and len(sources)==2: values['input_row']=9
-        self.emit('sxm',values)
+        self.lines.append(f'ftlpu.schedule.mem_transfer {attr(values)}')
 
     def scalar_copy(self, source, dest, indices, offsets=None):
         """Affine runs are formed from tensor-view geometry, never FU traces."""
@@ -191,48 +148,19 @@ class Schedule:
             end=pos+1
             while end<len(indices) and int(indices[end]-indices[end-1])==src_stride and int(offsets[end]-offsets[end-1])==dst_stride: end+=1
             count=end-pos
-            beat=self.cursor+32
-            queue=self.bridge_queue()
-            n=len(source['slices'])
-            for plane in range(n):
-                slice_=source['slices'][plane]
-                self.mem(beat-(slice_//self.group+1),source,plane,'read',source['base_row']+int(indices[pos]),32+plane,
-                    (count,1,1),(src_stride,0,0),(self.period,1,1))
-            self.vxm(beat-1,queue=queue,lhs='stream_f32' if n==4 else 'stream_bf16',source=source['hemisphere'],
-                output=dest['hemisphere'], count=count)
-            self.vxm(beat-1,queue=queue+1,lhs='previous',source=source['hemisphere'],output=dest['hemisphere'],
-                format_='fp32' if len(dest['slices'])==4 else 'bf16',out=24,count=count)
-            result=self.bridge_result(beat,source['hemisphere'],dest['hemisphere'],queue)
-            for plane in range(len(dest['slices'])):
-                self.mem(result+dest['slices'][plane]//self.group+1,dest,plane,'write',dest['base_row']+int(offsets[pos]),24+plane,
-                    (count,1,1),(dst_stride,0,0),(self.period,1,1))
-            self.cursor=result+count*self.period+96
+            self.scalar_domain(source, dest, int(indices[pos]), int(offsets[pos]),
+                               (count, 1, 1), (src_stride, 0, 0), (dst_stride, 0, 0))
             pos=end
 
-    def scalar_domain(self,source,dest,src_offset,dst_offset,counts,src_strides,dst_strides):
-        if self.raw_sr_copies and self.raw_mem_domain(source,dest,src_offset,dst_offset,counts,src_strides,dst_strides):
-            return
-        beat=self.cursor+32
-        queue=self.bridge_queue()
-        intervals=(self.period,counts[0]*self.period,counts[0]*counts[1]*self.period)
-        count=int(np.prod(counts));n=len(source['slices'])
-        for plane in range(n):
-            slice_=source['slices'][plane]
-            self.mem(beat-(slice_//self.group+1),source,plane,'read',source['base_row']+src_offset,32+plane,
-                counts,src_strides,intervals)
-        self.vxm(beat-1,queue=queue,lhs='stream_f32' if n==4 else 'stream_bf16',source=source['hemisphere'],output=dest['hemisphere'],count=count)
-        self.vxm(beat-1,queue=queue+1,lhs='previous',output=dest['hemisphere'],format_='fp32' if len(dest['slices'])==4 else 'bf16',out=24,count=count)
-        result=self.bridge_result(beat,source['hemisphere'],dest['hemisphere'],queue)
-        for plane in range(len(dest['slices'])):
-            self.mem(result+dest['slices'][plane]//self.group+1,dest,plane,'write',dest['base_row']+dst_offset,24+plane,
-                counts,dst_strides,intervals)
-        self.cursor=result+count*self.period+96
+    def scalar_domain(self, source, dest, src_offset, dst_offset, counts, src_strides, dst_strides):
+        if not self.raw_mem_domain(source, dest, src_offset, dst_offset, counts, src_strides, dst_strides):
+            raise ValueError("copy requires a C++ Kernel plan for routing or precision conversion")
 
     def raw_mem_domain(self,source,dest,src_offset,dst_offset,counts,src_strides,dst_strides):
         """Copy bytes through directed SR links; no VALU configuration/cast.
 
         Same-fabric copies require a reachable downstream MEM boundary.
-        Cross-fabric copies use the existing passive sixteen-column SR chain.
+        Cross-fabric copies use the passive bridge at the MEM boundary.
         Streams 20..23 avoid the active RMSNorm/Conv operand channels, including
         the mirrored RMSNorm channels 16..19. Paging sees the MEM SR usage.
         """
@@ -242,7 +170,7 @@ class Schedule:
             sg,dg=src//self.group,dst//self.group
             if source['hemisphere']!=dest['hemisphere']:
                 read_stream=52+plane;write_stream=20+plane
-                latency=sg+self.target['throughput']['vxm_alus']+dg+3
+                latency=sg+dg+2  # MEM boundary and passive SR bridge, no ALU traversal
             elif sg<dg:
                 read_stream=write_stream=20+plane;latency=dg-sg
             elif sg>dg:
@@ -257,186 +185,8 @@ class Schedule:
         self.cursor=start+int(np.prod(counts))*self.period+max(p[2] for p in paths)+96
         return True
 
-    def unpack(self, source, dest, shape, needed=None):
-        """Packed [rows, columns] to row-major scalar broadcast."""
-        rows, columns=shape
-        byte_count=len(dest['slices'])
-        paired=source['kind']=='fp16_hemisphere_pair_planar'
-        step=64 if paired else 32
-        needed_columns=set(int(index)%columns for index in needed) if needed is not None else set(range(columns))
-        for column in range(min(columns,step)):
-            selected=[c for c in range(column,columns,step) if c in needed_columns]
-            if not selected: continue
-            if selected!=list(range(selected[0],selected[-1]+1,step)):raise ValueError('non-affine packed columns')
-            column=selected[0];blocks=len(selected)
-            hemi=('west' if (column//32)%2 else 'east') if paired else source['hemisphere']
-            if byte_count == 4 and hemi != dest['hemisphere']:
-                raise ValueError('FP32 packed bridge requires a same-hemisphere archive')
-            src=copy.deepcopy(source); src['hemisphere']=hemi
-            address=(column//64 if paired else column//32)*rows
-            tile, lane=(column%32)//8,column%8
-            for pair in range(byte_count//2):
-                transpose=self.cursor+32
-                interval=128
-                for plane in range(2):
-                    slice_=src['slices'][2*pair+plane]
-                    self.mem(transpose-(14-slice_//self.group),src,2*pair+plane,'read',src['base_row']+address,16+plane,
-                        (rows,blocks,1),(1,rows,0),(interval,rows*interval,1))
-                self.sxm(transpose,hemi,'transpose',[16,17],list(range(16,32)),list(range(32)),rows,interval,waves=blocks,wave_interval=rows*interval)
-                permute=transpose+5
-                map_=[tile*8+i%8 for i in range(32)]
-                direct=hemi==dest['hemisphere']
-                output_base=32 if direct else 48
-                self.sxm(permute,hemi,'permute',list(range(16,32)),list(range(output_base,output_base+16)),map_,rows,interval,row=9+lane if lane<7 else 7,waves=blocks,wave_interval=rows*interval)
-                # Selected transpose row has one scalar in all 32 lanes. Pass
-                # it through the ordinary VXM to the destination fabric.
-                beat=permute+15
-                if direct:
-                    result=permute+1
-                else:
-                    self.vxm(beat-1,queue=4,lhs='stream_bf16',lhs_index=16+2*lane,source=hemi,output=dest['hemisphere'],count=rows*blocks,interval=interval)
-                    self.vxm(beat-1,queue=5,lhs='previous',source=hemi,output=dest['hemisphere'],format_='bf16',out=0,count=rows*blocks,interval=interval)
-                    result=beat+(19 if dest['hemisphere']=='east' else (24 if hemi=='west' else 17))
-                for plane in range(2):
-                    self.mem((permute+14-dest['slices'][2*pair+plane]//self.group if direct else result+dest['slices'][2*pair+plane]//self.group+1),dest,2*pair+plane,'write',dest['base_row']+column,(32+2*lane+plane if direct else plane),
-                        (rows,blocks,1),(columns,step,0),(interval,rows*interval,1))
-                self.cursor=result+rows*blocks*interval+96
-
-    def pack(self, source, dest, shape, indices, word_offsets=None):
-        """Scalar broadcast to a packed vector, using four masked 8-lane groups.
-
-        The eight source values are first staged on independent MEM pairs.
-        Each transpose produces an eight-feature vector repeated on four
-        tiles. Generic VXM masks/FP32 adds assemble the four feature groups.
-        No host reads or numerical evaluation are involved.
-        """
-        rows, columns=shape
-        if columns%32: raise ValueError('packed destination requires columns divisible by 32')
-        words=rows*(columns//32)
-        word_offsets=np.arange(words) if word_offsets is None else np.asarray(word_offsets)
-        write_domain=affine_geometry(np.arange(words),word_offsets)
-        if write_domain is None: raise ValueError('non-affine packed output word geometry')
-        write_counts,_,write_strides=write_domain
-        write_intervals=(32,write_counts[0]*32,write_counts[0]*write_counts[1]*32)
-        indices=np.asarray(indices).reshape(rows,columns)
-        floats=len(source['slices'])==4
-        # The staging area is reserved independently of the archived values.
-        staging=dict(kind='fp16_pair_planar',slices=[],base_row=0,bank=1,hemisphere='east')
-        for byte_pair in range(2 if floats else 1):
-            # Byte pairs can be packed independently without any arithmetic
-            # on their representation. FP32 masks operate on the decoded
-            # BF16 pair; this is restricted below to actual BF16 values.
-            if floats: raise ValueError('FP32 scalar-to-packed bridge is not yet implemented')
-            for slot in range(8):
-                selected=[]
-                for block in range(columns//32):
-                    for row in range(rows):
-                        for tile in range(4): selected.append(int(indices[row,block*32+tile*8+slot]))
-                staging['slices']=[32+slot*2,33+slot*2]
-                self.scalar_copy(source,staging,selected)
-        ping=[dict(kind='fp32_quad_planar',slices=list(range(i,i+4)),base_row=0,bank=1,hemisphere='east') for i in (0,4)]
-        masks=dict(kind='fp32_quad_planar',slices=[48,49,50,51],base_row=0,bank=1,hemisphere='east')
-        for tile in range(4):
-            transpose=self.cursor+32
-            interval=32
-            for slot in range(8):
-                staging['slices']=[32+slot*2,33+slot*2]
-                for plane in range(2):
-                    slice_=staging['slices'][plane]
-                    self.mem(transpose-(14-slice_//self.group),staging,plane,'read',tile,slot*2+plane,
-                        (words,1,1),(4,0,0),(interval,1,1))
-            self.sxm(transpose,'east','transpose',list(range(16)),list(range(16,32)),list(range(32)),words,interval)
-            permute=transpose+5
-            # Only row 0 is emitted. Reserve W24..31 for C2C instead of
-            # assigning unused crossbar rows to those transport streams.
-            self.sxm(permute,'east','permute',list(range(16,32)),list(range(32,48)),[i%8 for i in range(32)],words,interval,row=9)
-            beat=permute+15
-            for plane in range(4):
-                self.mem(beat-(masks['slices'][plane]//self.group+1),masks,plane,'read',tile,40+plane,
-                    (words,1,1),(0,0,0),(interval,1,1))
-            self.vxm(beat-1,kind='multiply',lhs='stream_bf16',rhs='stream_f32',lhs_index=0,rhs_index=8,source='east',rhs_source='east',count=words,interval=interval)
-            last=1
-            if tile:
-                previous=ping[(tile-1)%2]
-                for plane in range(4):
-                    self.mem(beat+1-(previous['slices'][plane]//self.group+1),previous,plane,'read',0,44+plane,
-                        (words,1,1),(1,0,0),(interval,1,1))
-                self.vxm(beat-1,queue=1,kind='add',lhs='previous',rhs='stream_f32',rhs_index=12,rhs_source='east',count=words,interval=interval)
-                last=2
-            output=ping[tile%2] if tile!=3 else dest
-            hemis=['east','west'] if output['hemisphere']=='both' else [output['hemisphere']]
-            for hemi in hemis:
-                # Both fabrics cannot receive one VXM result simultaneously;
-                # duplicate final packing for replicated projection inputs.
-                if len(hemis)>1 and hemi=='west': continue
-                self.vxm(beat-1,queue=last,lhs='previous',output=hemi,
-                    format_='fp32' if tile!=3 else 'bf16',out=0,count=words,interval=interval)
-                result=beat+(18 if hemi=="west" else 2*last+3)
-                output_copy=dict(output,hemisphere=hemi)
-                for plane in range(len(output['slices'])):
-                    self.mem(result+output['slices'][plane]//self.group+1,output_copy,plane,'write',output['base_row']+(int(word_offsets[0]) if tile==3 else 0),plane,
-                        write_counts if tile==3 else (words,1,1),write_strides if tile==3 else (1,0,0),write_intervals if tile==3 else (interval,1,1))
-            self.cursor=result+words*interval+96
-        if dest['hemisphere']=='both':
-            self.scalar_copy(dict(dest,hemisphere='east'),dict(dest,hemisphere='west'),word_offsets,word_offsets)
-
-    def unpack_view(self,source,dest,source_shape,indices,offsets):
-        """Move an aligned tensor view from packed words into scalar rows."""
-        rows,columns=source_shape
-        indices=np.asarray(indices);offsets=np.asarray(offsets)
-        paired=source['kind']=='fp16_hemisphere_pair_planar'
-        step=64 if paired else 32
-        _,word_counts=np.unique(np.unique(indices)//32,return_counts=True)
-        full_words=bool(len(word_counts) and np.all(word_counts==32))
-        selectors=[(lane,h) for h in range(2 if paired else 1) for lane in range(8)] if full_words else [(r,None) for r in range(min(step,columns))]
-        for residue,half in selectors:
-            selected=np.flatnonzero((indices%8==residue)&((indices%columns//32)%2==half)) if full_words and paired else np.flatnonzero(indices%8==residue) if full_words else np.flatnonzero(indices%columns%step==residue)
-            if not len(selected):continue
-            src=dict(source,hemisphere=('west' if (half if full_words else residue//32) else 'east') if paired else source['hemisphere'])
-            words=(indices[selected]%columns//step)*rows+indices[selected]//columns
-            domain=affine_geometry(words,offsets[selected])
-            if domain is None: raise ValueError('non-affine unpacked tensor view')
-            counts,src_strides,dst_strides=domain
-            intervals=(32,counts[0]*32,counts[0]*counts[1]*32)
-            n=int(np.prod(counts));tile,lane=(0 if full_words else (residue%32)//8),residue%8
-            for pair in range(len(dest['slices'])//2):
-                transpose=self.cursor+32
-                for plane in range(2):
-                    slice_=src['slices'][2*pair+plane]
-                    self.mem(transpose-(14-slice_//self.group),src,2*pair+plane,'read',src['base_row']+int(words[0]),16+plane,counts,src_strides,intervals)
-                self.sxm(transpose,src['hemisphere'],'transpose',[16,17],list(range(16,32)),list(range(32)),counts[0],32,waves=counts[1]*counts[2],wave_interval=counts[0]*32)
-                permute=transpose+5;direct=src['hemisphere']==dest['hemisphere']
-                if len(dest['slices'])==4 and not direct:raise ValueError('FP32 unpack requires the same hemisphere')
-                base=32
-                destinations=list(range(base,base+16))
-                self.sxm(permute,src['hemisphere'],'permute',list(range(16,32)),destinations,[tile*8+i%8 for i in range(32)],counts[0],32,row=9+lane if lane<7 else 7,waves=counts[1]*counts[2],wave_interval=counts[0]*32,map_stride=8 if full_words else 0)
-                if not direct:
-                    beat=permute+15
-                    self.vxm(beat-1,queue=4,lhs='stream_bf16',lhs_index=2*lane,source=src['hemisphere'],output=dest['hemisphere'],count=n,interval=32)
-                    self.vxm(beat-1,queue=5,lhs='previous',output=dest['hemisphere'],format_='bf16',out=0,count=n,interval=32)
-                    result=beat+((19 if src['hemisphere']=='west' else 12) if dest['hemisphere']=='east' else (24 if src['hemisphere']=='west' else 17))
-                for plane in range(2):
-                    cycle=permute+14-dest['slices'][2*pair+plane]//self.group if direct else result+dest['slices'][2*pair+plane]//self.group+1
-                    self.mem(cycle,dest,2*pair+plane,'write',dest['base_row']+int(offsets[selected][0]),32+2*lane+plane if direct else plane,counts,dst_strides,intervals)
-                self.cursor=permute+n*32+32
-
-    def packed_copy(self, source, dest, words):
-        beat=self.cursor+32
-        n=len(source['slices'])
-        for plane in range(n):
-            self.mem(beat-(source['slices'][plane]//self.group+1),source,plane,'read',source['base_row'],32+plane,
-                (words,1,1),(1,0,0),(self.period,1,1))
-        self.vxm(beat-1,lhs='stream_f32' if n==4 else 'stream_bf16',source=source['hemisphere'],count=words)
-        self.vxm(beat-1,queue=1,lhs='previous',output=dest['hemisphere'],format_='fp32' if n==4 else 'bf16',out=0,count=words)
-        result=beat+(32 if source['hemisphere']=='west' else 17)
-        for plane in range(n):
-            self.mem(result+dest['slices'][plane]//self.group+1,dest,plane,'write',dest['base_row'],plane,
-                (words,1,1),(1,0,0),(self.period,1,1))
-        self.cursor=result+words*self.period+96
-
     def module(self, bindings, arguments=()):
-        dummy='%dummy: tensor<1x32xf32>'
-        args=', '.join([dummy]+list(arguments))
+        args=', '.join(arguments)
         return 'module attributes {ftlpu.target = '+attr(self.target)+'} {\nfunc.func @resident('+args+') {\n'+\
             '\n'.join(bindings+self.lines)+ '\nreturn\n}\n}\n'
 
@@ -449,12 +199,13 @@ class ResidentLinker:
     Lifetime allocation follows graph edges. This intentionally serial first
     implementation does not claim C2C overlap or optimized layout traffic.
     """
-    def __init__(self, graph, finals, direct_initial_inputs=(), direct_edges=(), raw_sr_copies=False):
+    def __init__(self, graph, finals, direct_initial_inputs=(), direct_edges=(), raw_sr_copies=True):
         self.graph,self.finals=graph,list(finals)
         first=graph.nodes[0]['schedule'].read_text().splitlines()[0]
         target=parse_attr(first[first.index('ftlpu.target = ')+15:-3])
         self.schedule=Schedule(target)
-        self.schedule.raw_sr_copies=raw_sr_copies
+        if not raw_sr_copies:
+            raise ValueError("resident fixtures only support passive SR copies")
         self.direct_outputs={}
         for producer,consumer in direct_edges:
             ni,idx=consumer
@@ -724,7 +475,7 @@ class ResidentLinker:
         if scalar_source and scalar_dest:
             s.scalar_copy(source,dest,indices,positions)
         elif not scalar_source and scalar_dest:
-            s.unpack_view(source,dest,source_shape,indices,positions)
+            raise ValueError("layout unpacking requires the C++ connected Kernel plan")
         elif not scalar_source:
             columns=source_shape[1];rows=source_shape[0]
             for hemi in ('east','west') if source['hemisphere']=='both' else (source['hemisphere'],):
@@ -739,14 +490,7 @@ class ResidentLinker:
                 for dsthemi in ('east','west') if dest['hemisphere']=='both' else (dest['hemisphere'],):
                     s.scalar_copy(dict(source,hemisphere=hemi),dict(dest,hemisphere=dsthemi),srcwords,dstwords)
         else:
-            positions=np.asarray(positions);indices=np.asarray(indices)
-            rr=np.unique(positions//dest_shape[1]);cc=np.unique(positions%dest_shape[1])
-            if len(rr)*len(cc)!=len(positions) or len(cc)%32 or np.any(np.diff(cc)!=1):
-                raise ValueError('scalar packing requires a rectangular aligned view')
-            order=np.argsort(positions)
-            first=positions[order].reshape(len(rr),len(cc))[:,::32]
-            offsets=self.packed_words(dest_shape,first.T.reshape(-1))
-            s.pack(source,dest,(len(rr),len(cc)),indices[order],offsets)
+            raise ValueError("layout packing requires the C++ connected Kernel plan")
 
     def materialize(self,value,dest):
         for key,indices,positions in value.segments():

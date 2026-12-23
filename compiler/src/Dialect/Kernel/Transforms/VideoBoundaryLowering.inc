@@ -171,7 +171,7 @@ std::optional<Tensor> batchedChannelFirstUnpack(const std::string &name,const Te
 // all K channels. Each immutable W8 projection must have
 // one FP32 bias add and an explicit BF16 result. Check the entire image:
 // VXM arithmetic policy cannot be inferred from a single video operation.
-bool shortVideoIngress=false;
+
 bool canPackShortVideo(mlir::func::FuncOp fn) const {
   const I word=target.memory().bytes_per_word;
   const bool moments=fn.getNumArguments()==3 && fn.front().getOperations().size()==5;

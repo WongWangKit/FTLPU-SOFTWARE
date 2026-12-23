@@ -1,5 +1,32 @@
 # PyTorch Export IR 接入 FTLPU 的验证
 
+## 当前 FX 前端
+
+[导入入口和适用范围](../compiler/FRONTENDS.zh-CN.md)包括自动识别模型边界、普通 ATen 和子图转换。原有实验脚本已改用同一套 FX 数据流匹配与权重绑定。下方的固定图指纹和旧调度结果仅描述历史实验。
+
+在仓库根目录中，使用与样例匹配的 PyTorch 2.9 CPU 和 Transformers 5.20.2。以下命令需要本地 GLM 和 MoE 小模型材料，输出目录需为空或尚未创建。
+
+~~~sh
+export FTLPU_OPT=build/compiler/ftlpu_opt
+r=tmp/fx-validation
+glm=out/hf-other-models-preflight-20261022-final/fixtures/glm4
+python -B compiler/tests/export_ir_frontend_probe.py "$r" glm moe
+python -B compiler/tests/export_ir_kernel_probe.py glm "$r/glm" "$r/kernel/glm"
+python -B compiler/tests/export_ir_kernel_probe.py moe "$r/moe" "$r/kernel/moe"
+python -B compiler/tests/glm4_full_export.py capture "$r/prefill" --fixture "$glm"
+python -B compiler/tests/glm4_full_export.py replay "$r/prefill"
+# 检查权重转换、因果掩码反例及 C++ 对未注册 embedding 的拒绝
+python -B compiler/tests/glm4_full_export.py check-import "$r/prefill"
+~~~
+
+另用历史基准目录核对独立权重参考、重命名和语义反例。该目录包含旧版参考绑定，不能用本轮输出替换。
+
+~~~sh
+python -B compiler/tests/pt2_kernel_import_test.py out/export-ir-validation-20261118/confirmed --glm-fixture "$glm" --moe-fixture out/moe-first-v1/top3
+~~~
+
+## 2026-11-18 历史实验
+
 2026-11-18，在工作树 HEAD `1b4f582` 上使用本地随机权重、WSL 的 PyTorch 2.9 CPU 环境及 Transformers 5.20.2。捕获对象为 GLM-4 第一层 decoder 和 Qwen3-Next 单个 MoE block。捕获后直接导入 Kernel MLIR。
 
 | 项目 | GLM-4 decoder | Qwen3-Next MoE |

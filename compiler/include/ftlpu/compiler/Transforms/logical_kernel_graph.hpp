@@ -33,7 +33,4 @@ mlir::OwningOpRef<mlir::ModuleOp> plan_connected_kernel(
 mlir::OwningOpRef<mlir::ModuleOp> allocate_connected_plan(
     mlir::ModuleOp kernel, mlir::ModuleOp plan, const std::filesystem::path &directory,
     bool returnToPlannerOnConflict);
-mlir::OwningOpRef<mlir::ModuleOp> schedule_bound_tensor(
-    mlir::func::FuncOp tensor, mlir::ModuleOp sourceKernel, mlir::ModuleOp selectedPlan,
-    const std::filesystem::path &directory);
 } // namespace ftlpu::compiler

@@ -45,7 +45,7 @@ mlir::DictionaryAttr savedResidentMatmuls(Function f,mlir::ModuleOp saved, const
 }
 
 void requireKernelInput(Function f) {
-    if (f->hasAttr("ftlpu.bound_native_tensor") || f->hasAttr("ftlpu.bound_tensor_graph") || f->hasAttr("ftlpu.connected_graph_schedule"))
+    if (f->hasAttr("ftlpu.bound_native_tensor") || f->hasAttr("ftlpu.bound_tensor_graph") || f->hasAttr("ftlpu.stream_graph"))
         throw std::runtime_error("expected Kernel IR before memory planning");
     auto requireSymbolicField=[](mlir::NamedAttribute field, llvm::StringRef owner) {
         auto key=field.getName().getValue();
@@ -273,13 +273,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             fs::path directory=artifactDirectory(f);
             auto parent=f->getParentOfType<mlir::ModuleOp>();
             normalizePlanningKernel(f);
-            mlir::OwningOpRef<mlir::ModuleOp> source=parent.clone();
             auto physical=allocate_connected_plan(parent,*saved,directory,input.empty());
-            auto accepted=physical->getOps<mlir::ModuleOp>();
-            if (!llvm::hasSingleElement(accepted)) throw std::runtime_error("allocation lost its accepted Plan");
-            auto selected=*accepted.begin();
-            selected->remove();
-            saved=selected;
             auto generated=*physical->getOps<Function>().begin();
             f.getBody().takeBody(generated.getBody());
             f.setType(generated.getFunctionType());
@@ -293,12 +287,8 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
             else
                 f->removeAttr("ftlpu.bound_half_readers");
             f->setAttr("ftlpu.bound_tensor_graph",mlir::UnitAttr::get(ctx));
-            auto *end=f.front().getTerminator();
-            for (auto [kind,m]:{std::pair<llvm::StringRef,mlir::ModuleOp>{"kernel",source.release()},
-                                {"plan",saved.release()}}) {
-                m->setAttr("ftlpu.tensor.replay_kind",mlir::StringAttr::get(ctx,kind));
-                f.front().getOperations().insert(end->getIterator(),m.getOperation());
-            }
+            for(auto key:{"ftlpu.physical_graph","ftlpu.origin_report"})
+                f->setAttr(key,generated->getAttr(key));
         } catch (const std::exception &e) { f.emitError(e.what()); signalPassFailure(); }
     }
     std::string input;
@@ -306,47 +296,6 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
     PlanPassOptions options;
 };
 
-struct TensorToConnectedSchedule final : mlir::PassWrapper<TensorToConnectedSchedule,mlir::OperationPass<Function>> {
-    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorToConnectedSchedule)
-    llvm::StringRef getArgument() const final { return "ftlpu-schedule-bound-tensor"; }
-    llvm::StringRef getDescription() const final { return "Schedule and verify the placed connected Tensor graph"; }
-    void runOnOperation() final {
-        auto f=getOperation();
-        if (!f->hasAttr("ftlpu.bound_tensor_graph")) return;
-        try {
-            auto directory=artifactDirectory(f);
-            auto *ctx=f.getContext();
-            mlir::ModuleOp source,saved;
-            for (auto m:f.getOps<mlir::ModuleOp>()) {
-                auto kind=m->getAttrOfType<mlir::StringAttr>("ftlpu.tensor.replay_kind");
-                if (!kind) continue;
-                if (kind.getValue()=="kernel" && !source) source=m;
-                else if (kind.getValue()=="plan" && !saved) saved=m;
-                else throw std::runtime_error("ambiguous bound Tensor replay input");
-            }
-            if (!source || !saved || mlir::failed(plan::verifySymbolicPlan(saved)) ||
-                mlir::failed(plan::verifyResolvedHandoffs(saved)))
-                throw std::runtime_error("bound Tensor requires its verified Plan and Kernel");
-            auto parent=f->getParentOfType<mlir::ModuleOp>();
-            auto physical=schedule_bound_tensor(f,source,saved,directory);
-            auto generated=*physical->getOps<Function>().begin();
-            f.getBody().takeBody(generated.getBody());
-            f.setType(generated.getFunctionType());
-            f->removeAttr("ftlpu.bound_tensor_graph");
-            f->removeAttr("ftlpu.bound_output_allocations");
-            f->removeAttr("ftlpu.bound_half_readers");
-            f->removeAttr("ftlpu.bound_peer_relays");
-            f->setAttr("ftlpu.connected_graph_schedule",mlir::UnitAttr::get(ctx));
-            for (auto a:(*physical)->getAttrs()) parent->setAttr(a.getName(),a.getValue());
-            std::error_code ec;
-            llvm::raw_fd_ostream schedule((directory/"decoder_layer.schedule.mlir").string(),ec);
-            if (ec) throw std::runtime_error(ec.message());
-            parent.print(schedule);
-            schedule.close();
-            if (schedule.has_error()) throw std::runtime_error("could not write physical schedule");
-        } catch (const std::exception &e) { f.emitError(e.what()); signalPassFailure(); }
-    }
-};
 } // namespace
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output) {
     return create_kernel_to_plan_pass(std::move(output),{});
@@ -359,9 +308,6 @@ std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t
 }
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input,int64_t weightBank,PlanPassOptions options) {
     return std::make_unique<PlanToTensor>(std::move(input),weightBank,options);
-}
-std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass() {
-    return std::make_unique<TensorToConnectedSchedule>();
 }
 mlir::LogicalResult plan::verifyPlanSource(mlir::ModuleOp selected,mlir::ModuleOp module) {
     auto functions=module.getOps<Function>();
@@ -388,6 +334,5 @@ mlir::LogicalResult plan::verifyPlanSource(mlir::ModuleOp selected,mlir::ModuleO
 void register_plan_passes() {
     static mlir::PassRegistration<KernelToPlan> planning;
     static mlir::PassRegistration<PlanToTensor> allocation;
-    static mlir::PassRegistration<TensorToConnectedSchedule> scheduling;
 }
 } // namespace ftlpu::compiler

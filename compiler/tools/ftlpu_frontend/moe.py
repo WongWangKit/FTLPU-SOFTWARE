@@ -25,35 +25,28 @@ class MoeKernel:
     operands: tuple[torch.Tensor, ...]
 
     def write(self, path: Path):
-        def tensor_type(value):
+        from .kernel import KernelBuilder, tensor_type
+        builder = KernelBuilder(None)
+        names = []
+        for i, value in enumerate(self.operands):
             if value.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError(f"unsupported MoE operand dtype: {value.dtype}")
-            dims = "x".join(str(dim) for dim in value.shape)
-            return f"tensor<{dims}x{'bf16' if value.dtype == torch.bfloat16 else 'f32'}>"
+            ty = tensor_type(value.shape, "bf16" if value.dtype == torch.bfloat16 else "f32")
+            names.append(builder.declare(f"arg{i}", ty))
+        builder.emit("result", "moe", names, builder.types[names[0]], routing_attributes(self.policy))
+        path.write_text(builder.render("moe", ["result"]), encoding="utf-8")
 
-        types = [tensor_type(value) for value in self.operands]
-        arguments = [f"%arg{i}" for i in range(len(types))]
-        signature = ", ".join(f"{arg}: {ty}" for arg, ty in zip(arguments, types))
-        policy = self.policy
-        normalize = str(policy.normalize).lower()
-        choice_bias = str(policy.choice_bias).lower()
-        attributes = (
-            f'k = {policy.k} : i64, score_function = "{policy.score_function}", '
-            f'group_reduce = "{policy.group_reduce}", groups = {policy.groups} : i64, '
-            f'top_groups = {policy.top_groups} : i64, choice_bias = {choice_bias}, '
-            f'normalize = {normalize}, routed_scale = {policy.routed_scale:.8e} : f32, '
-            f'shared_expert = "{policy.shared_expert}"'
-        )
-        path.write_text(
-            "module {\n"
-            f"  func.func @moe({signature}) -> {types[0]} {{\n"
-            f'    %result = "ftlpu.kernel.moe"({", ".join(arguments)}) '
-            f'{{{attributes}}} : ({", ".join(types)}) -> {types[0]}\n'
-            f"    return %result : {types[0]}\n"
-            "  }\n"
-            "}\n",
-            encoding="utf-8",
-        )
+
+def routing_attributes(policy):
+    normalize = str(policy.normalize).lower()
+    choice_bias = str(policy.choice_bias).lower()
+    return (
+        f'k = {policy.k} : i64, score_function = "{policy.score_function}", '
+        f'group_reduce = "{policy.group_reduce}", groups = {policy.groups} : i64, '
+        f'top_groups = {policy.top_groups} : i64, choice_bias = {choice_bias}, '
+        f'normalize = {normalize}, routed_scale = {policy.routed_scale:.8e} : f32, '
+        f'shared_expert = "{policy.shared_expert}"'
+    )
 
 
 def recognize_moe(module, hidden: torch.Tensor) -> MoeKernel:

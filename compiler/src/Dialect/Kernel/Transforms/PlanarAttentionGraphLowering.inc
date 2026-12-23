@@ -27,7 +27,7 @@ bool planarAttentionEligible(fc::kernel::AttentionGraph &a) {
   for(auto op:{a.query,a.key,a.value,a.output})
     if(!op.getLhs().getType().getElementType().isBF16() || !op.getRhs().getType().getElementType().isInteger(8))return false;
   return wide && wide.getValue() && a.query.getM()==32 &&
-      (d==64 || d==128 || d==256) && a.key_rope.getHeads()%2==0 && ordinary(a.query_rope) && ordinary(a.key_rope);
+      (d==64 || d==128 || d==256) && (a.key_rope.getHeads()%2==0 || (a.key_rope.getHeads()==1 && a.query_rope.getHeads()%2==0)) && ordinary(a.query_rope) && ordinary(a.key_rope);
 }
 
 std::vector<Tensor> lowerPlanarAttention(const std::string &name,
@@ -84,20 +84,26 @@ std::vector<Tensor> lowerPlanarAttention(const std::string &name,
     nodes.back().function->setAttr("ftlpu.vector_independent_ports",mlir::BoolAttr::get(&context,true));
   }
   auto q4=q,k4=k,v4=v;q4.shape={1,32,h,d};k4.shape=v4.shape={1,32,kh,d};
+  // Split even Q groups between the two physical MXMs. Repeated
+  // references alias the same producer. The logical cache keeps one head.
+  if (kh==1) {
+    auto share=[&](Tensor x) {
+      x.shape={32,d};
+      Tensor alias=concat({x,x},1);
+      alias.shape={1,32,2,d};
+      return alias;
+    };
+    k4=share(k4);
+    v4=share(v4);
+  }
   if(!nativeFlashTileEligible(q4,k4,v4,0))
     throw std::runtime_error("planar attention tile exceeds target working set");
-  auto c=lowerNativeFlashTile(name+".core",q4,k4,v4,q4,a.softmax.getScale().convertToFloat(),a.softmax.getCausal(),0);
+  auto c=lowerFlashAttention(name+".core",q4,k4,v4,q4,a.softmax.getScale().convertToFloat(),a.softmax.getCausal(),0);
   c.shape={32,h*d};
   if(a.output_gate) {
     const auto gate=argument(a.output_gate.getGate());
-    auto sigmoid=gate;sigmoid.dtype="f32";
-    const auto ct=ty(c),gt=ty(gate),st=ty(sigmoid);
-    const auto source="module { func.func @gate(%x: "+ct+", %g: "+gt+") -> "+ct+
-        " attributes {ftlpu.vector_bf16_spill = true, ftlpu.vector_independent_ports = true} {"
-        " %s = ftlpu.kernel.vector_alu %g, %g {kind = \"sigmoid\", use_immediate = true, immediate = 0.0 : f32, reduce = false} : ("+gt+", "+gt+") -> "+st+
-        " %y = ftlpu.kernel.vector_alu %x, %s {kind = \"multiply\", use_immediate = false, immediate = 0.0 : f32, reduce = false} : ("+ct+", "+st+") -> "+ct+
-        " return %y : "+ct+" } }";
-    c=add(name+".output_gate",source,{c,gate},{c})[0];
+    auto sigmoid=planarImmediate(name+".gate_sigmoid",gate,"sigmoid");
+    c=planarBinaryResult(name+".output_gate",c,sigmoid,"multiply","bf16");
   }
   auto result=projection(".output",a.output,c);
   std::vector<Tensor> outputs;

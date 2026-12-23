@@ -162,61 +162,68 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
     return metrics
 
 
-def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=False,
-                 rtol=1e-4, atol=1e-5, backend_tool=None,
-                 backend_pipeline="ftlpu-verify-kernel", loaded_model=None,
-                 inputs_override=None, input_provenance=None, prepared_entry=None,
-                 bundle_version=1, attention_precision=None) -> dict:
-    """Export one model. An alternate exporter is a callable(ep, output).
-
-    It writes the same native metadata/NPY/MLIR layout and may return a callable
-    for numerical verification. No registry or plugin lifecycle is required.
-    """
-    if bundle_version not in (1, 2):
-        raise ValueError("unsupported bundle manifest version")
+def export_model(model, output, *, example_inputs=None, verify_numerics=False,
+                 rtol=1e-4, atol=1e-5, backend_tool=None, backend_pipeline="ftlpu-verify-kernel",
+                 attention_precision=None, capture_only=False, state=None, input_provenance=None):
+    """Export an HF configuration, nn.Module, ExportedProgram or trusted PT2 path."""
     output = Path(output)
     require_empty_output(output)
-    report = Report(output, config)
+    hf_config = isinstance(model, dict)
+    report = Report(output, model if hf_config else {"source": type(model).__name__})
     report.log(output=str(output.resolve()), tool_versions=report.value["tool_versions"])
     with report.stage("configuration"):
-        config = effective_config(config)
-        if exporter is None and config["exporter"] != "torch_export":
-            raise ValueError("alternate exporters require export_model(..., exporter=callable)")
+        config = effective_config(model) if hf_config else None
+        if capture_only and (backend_pipeline != "ftlpu-verify-kernel" or attention_precision or state):
+            raise ValueError("capture-only cannot select a Kernel precision, state or pipeline")
+        if backend_pipeline != "ftlpu-verify-kernel" and not backend_tool:
+            raise ValueError("an additional backend pipeline requires --backend-tool")
+    with report.stage("loading"):
+        import torch
+        from .capture import load_archive
+        exported = None
+        inputs = example_inputs
+        checkpoint = {"status": "unknown"}
+        if hf_config:
+            from .hf import load_model, prepare_entry, checkpoint_metadata
+            model = load_model(config)
+            checkpoint = checkpoint_metadata(model, config)
+            wrapped, inputs = (prepare_entry(model, config) if inputs is None
+                               else prepare_entry(model, config, inputs))
+        elif isinstance(model, torch.nn.Module):
+            if inputs is None:
+                raise ValueError("nn.Module export requires example_inputs")
+            wrapped = model
+        else:
+            exported = model if isinstance(model, torch.export.ExportedProgram) else load_archive(Path(model))
+            if verify_numerics or inputs is not None:
+                raise ValueError("PT2 import has no source module for example_inputs or numerical comparison")
+            wrapped = model = None
+    with report.stage("capture"):
+        if exported is None:
+            with torch.inference_mode():
+                exported = torch.export.export(wrapped, inputs, strict=config["strict"] if hf_config else False)
+        # HF attention can retain non-serializable Python callbacks. Functionalize
+        # the capture before recording its signature so the saved graph agrees.
+        if capture_only and any(n.op == "call_function" and
+                                getattr(n.target, "__name__", "") == "lazy_load_decompositions"
+                                for n in exported.graph.nodes):
+            exported = exported.run_decompositions({})
+        (output / "capture_graph.txt").write_text(str(exported.graph_module), encoding="utf-8")
+        capture = capture_signature(exported, wrapped if hf_config and config["quantization"] != "none" else model)
+        if not hf_config:
+            config = {"model": type(model).__name__ if model is not None else "ExportedProgram",
+                      "entry": "forward", "entry_options": {}, "revision": None, "loader": None,
+                      "load_dtype": None, "quantization": "none", "verification": "strict_torch_close",
+                      "exporter": "torch_export",
+                      "inputs": [dict(name=x["name"], shape=x["shape"], dtype=x["dtype"])
+                                 for x in capture["inputs"] if x["kind"] == "USER_INPUT"]}
         report.value["effective_configuration"] = config
         write_json(output / "configuration.json", config)
-        report.log(effective_configuration=config)
-    with report.stage("loading"):
-        import faulthandler
-        timeout_log = (output / "loading_stack.txt").open("w", encoding="utf-8")
-        faulthandler.dump_traceback_later(120, repeat=True, file=timeout_log)
-        from .hf import load_model, prepare_entry, checkpoint_metadata
-        try:
-            model = loaded_model if loaded_model is not None else load_model(config)
-            checkpoint = checkpoint_metadata(model, config)
-            if prepared_entry is None:
-                wrapped, inputs = (prepare_entry(model, config) if inputs_override is None
-                                   else prepare_entry(model, config, inputs_override))
-            else:
-                from .hf import validate_inputs
-                wrapped = prepared_entry
-                if inputs_override is None:
-                    raise ValueError("a prepared entry requires explicit validated inputs")
-                inputs = validate_inputs(inputs_override, config)
-            if input_provenance is not None and hasattr(wrapped, "profile"):
-                wrapped.profile["activation"].update(input_provenance)
-        finally:
-            faulthandler.cancel_dump_traceback_later()
-            timeout_log.close()
+        model_config = getattr(model, "config", None)
         source = {"model": config["model"], "requested_revision": config["revision"],
-                  "resolved_commit": getattr(model.config, "_commit_hash", None),
-                  "model_type": model.config.model_type, "loader": config["loader"],
+                  "resolved_commit": getattr(model_config, "_commit_hash", None),
+                  "model_type": getattr(model_config, "model_type", config["model"]), "loader": config["loader"],
                   "entry": config["entry"], "entry_options": config["entry_options"]}
-    with report.stage("capture"):
-        import torch
-        with torch.inference_mode():
-            exported = torch.export.export(wrapped, inputs, strict=config["strict"])
-        (output / "capture_graph.txt").write_text(str(exported.graph_module), encoding="utf-8")
-        capture = capture_signature(exported, model if config["quantization"] == "none" else wrapped)
         if config["quantization"] != "none":
             roles_by_target = {entry["target"]: entry for entry in wrapped.profile["roles"].values()}
             for item in capture["inputs"]:
@@ -228,13 +235,13 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
                 item["hf_names"] = [source_name]
         write_json(output / "capture_signature.json", capture)
         loaded_state_dtypes = {name: str(value.dtype).removeprefix("torch.")
-                               for name, value in model.named_parameters(remove_duplicate=False)}
+                               for name, value in model.named_parameters(remove_duplicate=False)} if model is not None else {}
         numerics = _numerics(config, checkpoint, capture, loaded_state_dtypes)
         numerics["transformations"].extend(getattr(wrapped, "frontend_transformations", []))
         if hasattr(wrapped, "frontend_backend_profile"):
             numerics["backend_numeric_profile"] = wrapped.frontend_backend_profile
             numerics["backend_numeric_contract"] = "existing BF16 RMSNorm backend; arithmetic and rounding differ from HF, explicitly compared"
-        if inputs_override is not None:
+        if example_inputs is not None:
             from .tensor_io import numpy_tensor
             import numpy as np
             (output / "validation").mkdir(exist_ok=True)
@@ -248,19 +255,27 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
         with report.stage("profile_reference"):
             from .profile_validation import save_profile_evidence
             report.value["profile_comparison"] = save_profile_evidence(model, wrapped, inputs, output)
-    with report.stage("conversion"):
-        if exporter is None:
-            if bundle_version == 2:
-                torch.export.save(exported, output / "capture.pt2")
-            else:
-                from .torch_export import save_program
-                save_program(exported, output, capture)
-            program = None
+    with report.stage("conversion") as stage:
+        torch.export.save(exported, output / "capture.pt2")
+        module = None
+        if not capture_only:
+            from .importer import import_exported_program
+            module = import_exported_program(exported, backend_tool=backend_tool,
+                                             attention_precision=attention_precision, state=state)
+            kernel = module.write(output)
+            stage["boundary"] = module.abi["boundary"]
+            stage["patterns"] = module.abi.get("patterns", [])
+            report.value["backend_verification"] = {"status": "passed", "pipeline": "ftlpu-verify-kernel"}
         else:
-            program = exporter(exported, output)
+            stage["capture_only"] = True
+            report.value["backend_verification"] = {"status": "not_requested"}
     with report.stage("bundle_validation"):
         manifest = create_manifest(output, config, capture, source, report.value["tool_versions"], numerics,
-                                   version=bundle_version)
+                                   version=2)
+        if module is not None:
+            from .bundle import kernel_index
+            manifest["kernel"] = kernel_index(output)
+            write_json(output / "manifest.json", manifest)
         if config["quantization"] != "none":
             manifest["backend_profile"] = "backend_profile.json"
             manifest["validation_inputs"] = [
@@ -268,7 +283,7 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
             manifest["profile_evidence"] = [str(path.relative_to(output)).replace("\\", "/")
                                             for path in sorted((output / "validation").iterdir())]
             write_json(output / "manifest.json", manifest)
-        if inputs_override is not None:
+        if example_inputs is not None:
             manifest["validation_inputs"] = [
                 {"file": f"validation/input_{index}.npy", "shape": list(value.shape),
                  "dtype": str(value.dtype).removeprefix("torch.")}
@@ -281,41 +296,30 @@ def export_model(config: dict, output: Path, *, exporter=None, verify_numerics=F
         manifest["numerics"]["export_signature_dtypes"] = sorted({
             spec["dtype"] for func in manifest["functions"]
             for spec in func["arguments"] + func["outputs"]})
-        function = manifest["functions"][0]
         manifest["numerics"]["export_tensor_dtypes"] = sorted({
             DTYPES.get(dtype, dtype) for dtype in re.findall(
                 r"tensor<(?:[0-9]+x)*([a-z][a-z0-9]*)>",
-                (output / function["mlir"]).read_text(encoding="utf-8"))
-        }) if function.get("mlir") else manifest["numerics"]["export_signature_dtypes"]
+                kernel.read_text(encoding="utf-8"))
+        }) if module is not None else manifest["numerics"]["export_signature_dtypes"]
         write_json(output / "manifest.json", manifest)
         report.log(manifest=str((output / "manifest.json").resolve()),
-                   functions=function.get("mlir") or function.get("archive") or manifest["capture_archive"],
+                   functions=manifest.get("kernel", {}).get("mlir", manifest["capture_archive"]),
                    parameters=len(manifest["tensors"]), constants=len(manifest["constants"]))
     report.value["numerical_verification"] = {"status": "not_requested"}
     if verify_numerics:
         with report.stage("numerical_verification"):
-            if exporter is None:
-                from .torch_export import load_saved_program
-                program = load_saved_program(output, manifest)
-            if not callable(program):
-                raise ValueError("exporter did not provide an executable program for verification")
+            from .capture import load_saved_program
+            program = load_saved_program(output, manifest)
             report.value["numerical_verification"] = {"status": "passed", **_compare(
                 wrapped, exported, inputs, program, rtol, atol, output, config["verification"])}
-    report.value["backend_verification"] = {"status": "not_requested"}
-    if backend_tool is not None:
+    if backend_pipeline != "ftlpu-verify-kernel":
+        from .kernel import tool_path
         with report.stage("backend") as stage:
-            if function.get("mlir"):
-                kernel = output / function["mlir"]
-            else:
-                from .aten import import_exported_program
-                tool = Path(backend_tool).resolve()
-                compiler = tool.with_name("ftlpu-graph-compile" + tool.suffix)
-                names = [x["name"] for x in capture["inputs"] if x["kind"] == "USER_INPUT"]
-                kernel = import_exported_program(
-                    exported, dict(zip(names, inputs, strict=True)), output / "kernel",
-                    graph_compiler=compiler, attention_precision=attention_precision)
-            command = [str(backend_tool), "--input", str(kernel),
-                       "--output", str(output / "backend.mlir"), "--pipeline", backend_pipeline]
+            if inputs is not None:
+                names = [s["name"] for s in capture["inputs"] if s["kind"] == "USER_INPUT"]
+                kernel = module.bind(output, dict(zip(names, inputs, strict=True)), tool=backend_tool)
+            command = [str(backend_tool), "--input", tool_path(kernel, backend_tool),
+                       "--output", tool_path(output / "backend.mlir", backend_tool), "--pipeline", backend_pipeline]
             stage["command"] = command
             result = subprocess.run(command, capture_output=True)
             (output / "backend.stdout.txt").write_bytes(result.stdout)

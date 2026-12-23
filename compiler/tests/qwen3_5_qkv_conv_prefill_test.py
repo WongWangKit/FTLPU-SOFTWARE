@@ -176,23 +176,22 @@ def main():
                for line in schedule.splitlines() if 'ftlpu.schedule.sxm ' in line and
                int(re.search(r'cycle = (\d+)', line).group(1)) < gate_end):
             raise AssertionError('gate branches must not introduce SXM layout conversion')
-        gate_chains = {}
+        gate_chains = []
         for line in schedule.splitlines():
-            if 'ftlpu.schedule.vxm ' not in line:
+            if 'ftlpu.schedule.native_vxm_frames ' not in line:
                 continue
             cycle = int(re.search(r'cycle = (\d+)', line).group(1))
             if not gate_start <= cycle < gate_end:
                 continue
-            queue = int(re.search(r'queue = (\d+)', line).group(1))
-            opcode = re.search(r'opcode = "([^"]+)"', line).group(1)
-            gate_chains.setdefault(cycle, {})[queue] = opcode
-        beta_chain = gate_chains[min(gate_chains)]
-        if any([beta_chain.get(column) for column in columns] != [
-                'negate', 'exp', 'add', 'reciprocal', 'cast']
-               for columns in (range(5), range(15, 10, -1))):
+            mask = int(re.search(r'active_mask = (\d+)', line).group(1))
+            words = re.search(r'local_words = array<i32: ([^>]+)>', line).group(1)
+            chain = [int(word) & 31 for i, word in enumerate(words.split(','))
+                     if mask & (1 << i)]
+            gate_chains.append((cycle, chain))
+        # On NVX1 LUT columns 1 and 3 select exp and reciprocal.
+        if not gate_chains or min(gate_chains)[1][:4] != [4, 6, 1, 6]:
             raise AssertionError('beta must lower to a continuous four-operation ALU chain')
-        if not any('multiply' in chain.values() and 'add' in chain.values()
-                   for chain in gate_chains.values()):
+        if not any(3 in chain and 1 in chain for _, chain in gate_chains):
             raise AssertionError('softplus polynomial multiply/add must share an ALU chain')
     names = [node['name'] for node in plan['nodes']]
     allowed = ('in_proj_qkv.', 'conv1d_silu.', 'conv_layout_group')

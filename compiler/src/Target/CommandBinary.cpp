@@ -1,5 +1,4 @@
 #include "ftlpu/compiler/Target/mxm_weight_mode.hpp"
-#include "ftlpu/compiler/Target/vxm_chain_lowering.hpp"
 // Keep this translation unit rebuilt when BinaryProgram or binding ABI evolves.
 #include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/software/runtime/raw_macro_layout.hpp"
@@ -1298,10 +1297,15 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
     };
     module.walk([&](command::MxmOp op) { require_native(op); });
     module.walk([&](command::MxmDequantOp op) { require_native(op); });
-    module.walk([&](command::VxmOp op) { require_native(op); });
+    // Also reject unregistered operations from permissive MLIR contexts.
+    module.walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() == "ftlpu.command.vxm") require_native(op);
+    });
     module.walk([&](command::SxmOp op) { collect_sxm(op, queues); });
 
     module.walk([&](command::MacroOp op) {
+        if (static_cast<QueueKind>(op.getKind()) == QueueKind::Vxm)
+            throw std::invalid_argument("VXM requires an NVX1 image, not a Macro queue");
         auto encoded=command::readMacroCommand(op);
         const auto schedule=software::runtime::decode_macro_schedule_command(encoded);
         const auto final=schedule.start_cycle+(schedule.inner_count-1)*schedule.inner_interval
@@ -1313,11 +1317,6 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         for (const auto kind : {QueueKind::MxmLoad, QueueKind::MxmCompute, QueueKind::MxmDequant})
             if (queues.contains({kind, unit}) || macroQueues.contains({kind, unit}))
                 throw std::runtime_error("a native MXM unit cannot also receive legacy MXM packets");
-    if (nativeVxm) {
-        for (unsigned q = 0; q < 8; ++q)
-            if (queues.contains({QueueKind::Vxm,q}) || macroQueues.contains({QueueKind::Vxm,q}))
-                throw std::runtime_error("a native VXM cannot also receive compact VXM packets");
-    }
     if (queues.empty() && macroQueues.empty() && nativeImages.empty() && !nativeVxm) {
         // A pure word view needs only ingress and egress. The raw-macro
         // transport linker below emits these queues from the saved bindings.
@@ -1639,33 +1638,21 @@ software::runtime::BinaryProgram translate_command_module(mlir::ModuleOp module)
         });
     const auto commonBarrierAttr = module->getAttrOfType<mlir::BoolAttr>(
         "ftlpu.common_barrier_protocol");
-    // VXM uses one physical iMEM word per native command. Reloading an
-    // oversized queue at compiler-declared drains uses the common protocol.
-    const bool needsVxmReload = program.hardware.common_barrier_encoding_version == 1
-        && std::ranges::any_of(program.timelines, [](const auto& interval) {
-            return interval.name.starts_with("imem.drain.");
-        })
-        && std::ranges::any_of(program.queues, [&](const QueueProgram& queue) {
-            return queue.kind == software::runtime::QueueKind::Vxm
-                && queue.commands.size() > program.hardware.icu_vxm_imem_depth;
+    // QCTL does not encode SXM synchronization with a native VXM store.
+    // This applies equally to projected tiles and to attention regions.
+    const bool needsSharedBarrier = nativeVxm && std::ranges::any_of(
+        program.queues, [](const QueueProgram& queue) {
+            return queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute;
         });
-    if (needsVxmReload && compressionMode == IcuCompressionMode::RawMacro
-        && std::ranges::any_of(program.timelines, [](const auto& interval) {
-            return interval.name.starts_with("imem.drain.reduction_tile.");
-        })) {
-        // The scalar broadcast can finish its stores while its last SR word
-        // is still crossing the fabric. Reload the reduction at a drained
-        // accumulator instead. Independent operators retain their own cuts.
-        std::erase_if(program.timelines, [](const auto& interval) {
-            return interval.name == "imem.drain.scalar_broadcast";
-        });
-    }
+    if (needsSharedBarrier && (program.hardware.common_barrier_encoding_version != 1 ||
+                               !program.hardware.common_barrier_capacity))
+        throw std::runtime_error("NVX1 with SXM requires common barrier support");
     // Paged Macro programs use the common-barrier linker directly. The retired
     // Native loop linker must not be used to manufacture a paging recipe.
     if (compressionMode == IcuCompressionMode::RawMacro && requiresDirectLowering
         && program.weight_page_uses.empty()
         && program.hardware.queue_control_version == 1
-        && !(commonBarrierAttr && commonBarrierAttr.getValue()) && !needsVxmReload) {
+        && !(commonBarrierAttr && commonBarrierAttr.getValue()) && !needsSharedBarrier) {
         // Keep the compact unpacked plan and its
         // coarse domains for a checked final paging link after relocation.
         emit_compiled_mem_write_sync(program);

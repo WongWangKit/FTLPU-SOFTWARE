@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp"
 #include "../src/Dialect/Schedule/Transforms/AttentionEmitterUtils.hpp"
 #include "../src/Dialect/Schedule/Transforms/CommonBarrierSchedule.hpp"
@@ -31,7 +32,6 @@ int main() try
     }
     mlir::MLIRContext context;
     context.getOrLoadDialect<mlir::func::FuncDialect>();
-    context.getOrLoadDialect<stream::StreamDialect>();
     context.getOrLoadDialect<schedule::ScheduleDialect>();
     mlir::OpBuilder builder(&context);
     auto module = mlir::ModuleOp::create(builder.getUnknownLoc());
@@ -70,12 +70,19 @@ int main() try
         builder.getNamedAttr("query_heads", builder.getI64IntegerAttr(9)),
         builder.getNamedAttr("kv_heads", builder.getI64IntegerAttr(3)),
         builder.getNamedAttr("head_dim", builder.getI64IntegerAttr(64))});
-    schedule::AttentionTaskGraph graph;
-    graph.output = builder.create<stream::ProjectionTaskOp>(builder.getUnknownLoc(),
-        type, block->getArgument(0), block->getArgument(1), mlir::Value{},
-        "output", config, builder.getDictionaryAttr(entries), builder.getArrayAttr({}));
-    const target::LPUTargetModel target;
-    const schedule::AttentionMemoryLayout layout(graph, target);
+    auto currentConfig=config;
+    auto memory=builder.getDictionaryAttr(entries);
+    // The 576-wide fixture below is partitioned into 18 logical blocks
+    // of 32 rows regardless of the host compiler's default target.
+    const target::LPUTargetModel defaults;
+    auto fixtureMemory = defaults.memory();
+    auto fixtureUnits = defaults.throughput();
+    fixtureMemory.bytes_per_word = 32;
+    fixtureUnits.mxm_rows = fixtureUnits.mxm_columns = 32;
+    fixtureUnits.tile_rows = 4;
+    fixtureUnits.lanes_per_tile = 8;
+    const target::LPUTargetModel target(fixtureMemory, defaults.streams(), fixtureUnits);
+    const schedule::AttentionMemoryLayout layout(currentConfig,memory,target);
     using Kind = schedule::AttentionProjectionKind;
     const auto require = [](bool condition, const char* message) {
         if (!condition) throw std::logic_error(message);
@@ -99,21 +106,21 @@ int main() try
         "Key high products changed their shared placement");
     mlir::NamedAttrList wideConfig(config);
     wideConfig.set("head_dim", builder.getI64IntegerAttr(128));
-    graph.output.setConfigAttr(wideConfig.getDictionary(&context));
-    const schedule::AttentionMemoryLayout wideHead(graph, target);
+    currentConfig=wideConfig.getDictionary(&context);
+    const schedule::AttentionMemoryLayout wideHead(currentConfig,memory,target);
     require(wideHead.ropeProductAddress(Kind::Key, 1, 1, 1, 127)
             == 500 + 7 * 128 + 127,
         "wide Key RoPE product has the wrong pair-block stride");
-    graph.output.setConfigAttr(config);
+    currentConfig=config;
     productAttrs.back() = builder.getNamedAttr("bank_interleaved", builder.getBoolAttr(false));
     entries[entries.size() - 2] = builder.getNamedAttr("rope_product", builder.getDictionaryAttr(productAttrs));
-    graph.output.setMemoryPlanAttr(builder.getDictionaryAttr(entries));
-    const schedule::AttentionMemoryLayout legacy(graph, target);
+    memory=builder.getDictionaryAttr(entries);
+    const schedule::AttentionMemoryLayout legacy(currentConfig,memory,target);
     require(legacy.ropeProductAddress(Kind::Key, 0, 0, 0, 0) == 100 + 36 * 64,
         "legacy RoPE product addressing changed");
     entries.push_back(builder.getNamedAttr("input",placement(123,40,2)));
-    graph.output.setMemoryPlanAttr(builder.getDictionaryAttr(entries));
-    const schedule::AttentionMemoryLayout planarInput(graph,target);
+    memory=builder.getDictionaryAttr(entries);
+    const schedule::AttentionMemoryLayout planarInput(currentConfig,memory,target);
     require(planarInput.activationSlices().size()==2
             && planarInput.activationSlices()[0]==40
             && planarInput.activationSlices()[1]==41,
@@ -122,13 +129,13 @@ int main() try
     tileConfig.set("seq_len",builder.getI64IntegerAttr(32));
     tileConfig.set("query_heads",builder.getI64IntegerAttr(32));
     tileConfig.set("head_dim",builder.getI64IntegerAttr(128));
-    graph.output.setConfigAttr(tileConfig.getDictionary(&context));
+    currentConfig=tileConfig.getDictionary(&context);
     mlir::NamedAttrList rawPlacement(placement(5376,0,16));
     rawPlacement.set("instruction_count",builder.getI64IntegerAttr(512));
     rawPlacement.set("head_block_stride",builder.getI64IntegerAttr(4));
     entries.push_back(builder.getNamedAttr("rope_staging",rawPlacement.getDictionary(&context)));
-    graph.output.setMemoryPlanAttr(builder.getDictionaryAttr(entries));
-    const schedule::AttentionMemoryLayout compactRaw(graph,target);
+    memory=builder.getDictionaryAttr(entries);
+    const schedule::AttentionMemoryLayout compactRaw(currentConfig,memory,target);
     int64_t last=5375;
     for(int64_t head=0;head<32;++head)for(int64_t blockIndex=0;blockIndex<4;++blockIndex)
         for(int64_t row=0;row<4;++row) {
@@ -139,16 +146,16 @@ int main() try
     rawPlacement.erase("head_block_stride");
     rawPlacement.set("instruction_count",builder.getI64IntegerAttr(4096));
     entries.back()=builder.getNamedAttr("rope_staging",rawPlacement.getDictionary(&context));
-    graph.output.setMemoryPlanAttr(builder.getDictionaryAttr(entries));
-    const schedule::AttentionMemoryLayout legacyRaw(graph,target);
+    memory=builder.getDictionaryAttr(entries);
+    const schedule::AttentionMemoryLayout legacyRaw(currentConfig,memory,target);
     require(legacyRaw.ropeStagingAddress(Kind::Query,31,3,0,3)==5376+127*32+3,
         "legacy raw staging addressing changed without a compact-stride contract");
-    graph.output.setConfigAttr(config);
+    currentConfig=config;
     // Global queue IDs must be decoded with the IR target, independent of
     // the topology with which this compiler/test executable was built.
     mlir::IRRewriter rewriter(&context);
     for (int64_t sliceCount : {36,48,52,64}) {
-        auto memory=target.memory();
+        auto memory=defaults.memory();
         memory.slices_per_hemisphere=sliceCount;
         memory.dedicated_slice_roles=1;
         memory.w8a16_weight_slice_base=20;
@@ -159,10 +166,10 @@ int main() try
         memory.w8a16_output_weight_spare_slices={28,29};
         memory.w8a16_fused_gate_temp_slices={0,4,8,12};
         memory.w8a16_fused_up_temp_slices={1,5,9,13};
-        auto streams=target.streams();
+        auto streams=defaults.streams();
         streams.mem_boundary_register_columns=sliceCount/streams.mem_slices_per_register_group+1;
         streams.system_register_columns=streams.mem_boundary_register_columns+2;
-        auto throughput=target.throughput();
+        auto throughput=defaults.throughput();
         throughput.mem_to_sxm_latency=streams.system_register_columns-2;
         throughput.mem_to_mxm_latency=streams.system_register_columns;
         throughput.vxm_weight_to_iw_latency=streams.system_register_columns;
@@ -173,7 +180,7 @@ int main() try
         module->setAttr("ftlpu.target",resized.to_attribute(&context));
         module->setAttr("ftlpu.icu_compression",builder.getStringAttr("raw-macro"));
         if(resized.icu_memory().common_barrier_encoding_version==1)
-            require(schedule::requestsRawMacroBarriers(graph.output.getOperation(),resized),
+            require(schedule::requestsRawMacroBarriers(block->getParentOp(),resized),
                 "raw-macro paging must author common windows without an explicit CLI flag");
         rewriter.setInsertionPointToEnd(block);
         schedule::attention_detail::emitMemDomain(rewriter,builder.getUnknownLoc(),

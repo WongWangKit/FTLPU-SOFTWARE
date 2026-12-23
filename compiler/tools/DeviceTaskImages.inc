@@ -43,13 +43,10 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
         if(at!=cutTiles.end() && at->first<scheduleField(op,"end"))
             op->setAttr("start",mlir::Builder(module.getContext()).getI64IntegerAttr(at->first));
     });
-    // Compact and native VXM use distinct frontends. Split at the last
-    // fully drained tile between incompatible groups.
-    constexpr uint64_t compactVxm=UINT64_MAX, nativeVxm=UINT64_MAX-1;
-    std::map<uint64_t,bool> formats;
+    // NVX1 has one command store shared by all vector chains.
+    constexpr uint64_t nativeVxm=UINT64_MAX;
     module.walk([&](mlir::Operation *op) {
         auto type=op->getName().getStringRef();
-        if(type=="ftlpu.schedule.vxm")++launches[scheduleField(op,"cycle")][compactVxm];
         // append_frames emits one NVX1 command per independent frame.
         // Resident repeats are encoded inside that command.
         if(type=="ftlpu.schedule.native_vxm_frames") {
@@ -58,21 +55,7 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
                 throw std::runtime_error("one indivisible VXM frame domain exceeds the native image budget");
             launches[scheduleField(op,"cycle")][nativeVxm]+=frames;
         }
-        if(type=="ftlpu.schedule.native_vxm_frames" || type=="ftlpu.schedule.vxm")
-            formats.emplace(scheduleField(op,"cycle"),type=="ftlpu.schedule.native_vxm_frames");
     });
-    for(auto it=formats.begin();it!=formats.end() && std::next(it)!=formats.end();++it) {
-        auto next=std::next(it);
-        if(next->second==it->second)continue;
-        auto cut=cutTiles.upper_bound(it->first);
-        if(cut!=cutTiles.end() && cut->first<=next->first)continue;
-        auto drain=drains.upper_bound(next->first);
-        if(drain==drains.begin() || std::prev(drain)->first<=it->first)
-            throw std::runtime_error("incompatible VXM programs need an explicit tile drain");
-        --drain;
-        starts.push_back(drain->first);
-        cutTiles.emplace(*drain);
-    }
     // Only a Plan tile drain is a legal handoff. Internal transport drains
     // have no tensor lifetime boundary, even if all of their queues are idle.
     if (!launches.empty()) {
@@ -112,8 +95,7 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
                 for (const auto &[unit,cost]:next->second) portion[unit]+=cost;
             bool split=false;
             for (const auto &[unit,cost]:portion) {
-                const auto limit=unit==compactVxm ? ftlpu::hw::kIcuVxmImemDepth :
-                    unit==nativeVxm ? ftlpu::kVxmProgramMaxRuns : ftlpu::kMxmProgramMaxRuns;
+                const auto limit=unit==nativeVxm ? ftlpu::kVxmProgramMaxRuns : ftlpu::kMxmProgramMaxRuns;
                 if (cost>limit)
                     throw std::runtime_error("no complete Plan drain within compute instruction budget");
                 split|=used[unit]+cost>limit;
@@ -188,7 +170,7 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
                 auto exclusiveEnd=scheduleField(op,"end");
                 if (exclusiveEnd<=start) throw std::runtime_error("empty task timeline");
                 last=exclusiveEnd-1;
-            } else if (type=="ftlpu.schedule.mem_transfer" || type=="ftlpu.schedule.vxm" ||
+            } else if (type=="ftlpu.schedule.mem_transfer" ||
                        type=="ftlpu.schedule.mxm_dequant" || type=="ftlpu.schedule.mxm_issue" ||
                        type=="ftlpu.schedule.sxm") {
                 for (auto [count,interval]:{std::pair{"repeat_count","repeat_interval"},

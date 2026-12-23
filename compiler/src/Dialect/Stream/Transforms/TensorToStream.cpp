@@ -1,4 +1,9 @@
+#include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
+#include "ftlpu/compiler/Dialect/Stream/Transforms/physical_graph.hpp"
+#include "ftlpu/compiler/Dialect/Stream/Analysis/projection_ports.hpp"
 #include "TensorToStreamLowering.hpp"
+#include "SequenceBuilder.hpp"
+#include "DeviceRegions.hpp"
 
 #include "ftlpu/compiler/Transforms/passes.hpp"
 
@@ -25,137 +30,203 @@ mlir::LogicalResult lower_linear_projection(
         op.emitError("linear projection requires input/weight/result memory plans");
         return mlir::failure();
     }
-    const auto route = [&](llvm::StringRef role,
-                           llvm::StringRef source,
-                           llvm::StringRef destination,
-                           llvm::StringRef direction,
-                           int64_t streamBase, int64_t streamCount,
-                           mlir::DictionaryAttr placement) {
-        return rewriter.getDictionaryAttr({
-            rewriter.getNamedAttr(
-                "role", rewriter.getStringAttr(role)),
-            rewriter.getNamedAttr(
-                "source", rewriter.getStringAttr(source)),
-            rewriter.getNamedAttr(
-                "destination", rewriter.getStringAttr(destination)),
-            rewriter.getNamedAttr(
-                "direction", rewriter.getStringAttr(direction)),
-            rewriter.getNamedAttr("stream_base",
-                rewriter.getI64IntegerAttr(streamBase)),
-            rewriter.getNamedAttr("stream_count",
-                rewriter.getI64IntegerAttr(streamCount)),
-            rewriter.getNamedAttr(
-                "register_id", rewriter.getI64IntegerAttr(0)),
-            rewriter.getNamedAttr("placement", placement),
-        });
-    };
-    llvm::SmallVector<mlir::Attribute> routes {
-        route("activation", "MEM", "MXM.activation", "east",
-            0, 2, input),
-        route("weight_i8", "MEM", "VXM", "west",
-            0, context.target.throughput().lanes_per_tile, weight),
-        route("weight_bf16", "VXM", "MXM.weight", "east",
-            0, context.target.throughput().mxm_load_streams_per_cycle,
-            weight),
-        route("result", "MXM.accumulator", "MEM", "east",
-            0, context.target.throughput().mxm_result_streams * 2,
-            result),
-    };
-
+    const auto config=op.getConfig();
     rewriter.setInsertionPoint(op);
-    mlir::OperationState state(
-        op.getLoc(), stream::ProjectionTaskOp::getOperationName());
-    state.addOperands({op.getInput(), op.getWeight()});
+    mlir::OperationState state(op.getLoc(),stream::MxmOp::getOperationName());
+    state.addOperands({op.getInput(),op.getWeight()});
     state.addTypes(op.getResult().getType());
-    state.addAttributes({
-        rewriter.getNamedAttr(
-            "kind", rewriter.getStringAttr("linear")),
-        rewriter.getNamedAttr("config", op.getConfig()),
-        rewriter.getNamedAttr("memory_plan", plan),
-        rewriter.getNamedAttr(
-            "routes", rewriter.getArrayAttr(routes)),
-    });
-    auto lowered = llvm::cast<stream::ProjectionTaskOp>(
-        rewriter.create(state));
-    rewriter.replaceOp(op, lowered.getResult());
-    context.stage += 4;
+    for(auto key:{"m","n","k"})state.addAttribute(key,config.get(key));
+    state.addAttribute("unit_id",rewriter.getI64IntegerAttr(0));
+    state.addAttribute("weight_buffer",rewriter.getI64IntegerAttr(0));
+    state.addAttribute("config",config);
+    state.addAttribute("memory_plan",plan);
+    state.addAttribute("ports",stream::projectionPorts(config,context.target));
+    rewriter.replaceOp(op,rewriter.create(state)->getResults());
     return mlir::success();
 }
 
-mlir::FailureOr<llvm::SmallVector<FfnTaskGraph, 2>>
-collect_ffn_task_graphs(mlir::func::FuncOp function)
-{
-    llvm::SmallVector<FfnTaskGraph, 2> ffns;
-    llvm::SmallVector<tensor::MatmulTaskOp> task_matmuls;
-    function.walk(
-        [&](tensor::MatmulTaskOp op) { task_matmuls.push_back(op); });
-    for (tensor::MatmulTaskOp down : task_matmuls) {
-        auto multiply =
-            down.getLhs().getDefiningOp<tensor::ElementwiseTaskOp>();
-        if (!multiply || multiply.getKind() != "multiply") continue;
-        auto swish =
-            multiply.getLhs().getDefiningOp<tensor::SwishTaskOp>();
-        auto gate = swish
-            ? swish.getInput().getDefiningOp<tensor::MatmulTaskOp>()
-            : tensor::MatmulTaskOp{};
-        auto up =
-            multiply.getRhs().getDefiningOp<tensor::MatmulTaskOp>();
-        if (!swish || !gate || !up || gate.getLhs() != up.getLhs())
-            continue;
-
-        const auto input =
-            get_task_allocation(gate.getLhsAllocations(), 0);
-        const auto gate_weight =
-            get_task_allocation(gate.getRhsAllocations(), 0);
-        const auto up_weight =
-            get_task_allocation(up.getRhsAllocations(), 0);
-        const auto down_weight =
-            get_task_allocation(down.getRhsAllocations(), 0);
-        const auto hidden0 =
-            get_task_allocation(multiply.getResultAllocations(), 0);
-        const auto hidden1 =
-            get_task_allocation(multiply.getResultAllocations(), 1);
-        const auto result =
-            get_task_allocation(down.getResultAllocations(), 0);
-        const auto gate_scale =
-            gate.getConfig().getAs<mlir::FloatAttr>("rhs_scale");
-        const auto up_scale =
-            up.getConfig().getAs<mlir::FloatAttr>("rhs_scale");
-        const auto hidden_scale =
-            multiply.getConfig().getAs<mlir::FloatAttr>("output_scale");
-        const auto hidden_zero_point =
-            multiply.getConfig().getAs<mlir::IntegerAttr>(
-                "output_zero_point");
-        const auto down_lhs_scale =
-            down.getConfig().getAs<mlir::FloatAttr>("lhs_scale");
-        const auto down_rhs_scale =
-            down.getConfig().getAs<mlir::FloatAttr>("rhs_scale");
-        const auto output_scale =
-            down.getConfig().getAs<mlir::FloatAttr>("output_scale");
-        const auto output_zero_point =
-            down.getConfig().getAs<mlir::IntegerAttr>(
-                "output_zero_point");
-        if (mlir::failed(input) || mlir::failed(gate_weight)
-            || mlir::failed(up_weight) || mlir::failed(down_weight)
-            || mlir::failed(hidden0) || mlir::failed(hidden1)
-            || mlir::failed(result) || !gate_scale || !up_scale
-            || !hidden_scale || !hidden_zero_point || !down_lhs_scale
-            || !down_rhs_scale || !output_scale || !output_zero_point) {
-            down.emitError("incomplete physical FFN task plan");
-            return mlir::failure();
+mlir::LogicalResult lowerNative(mlir::func::FuncOp fn, const target::LPUTargetModel &target) {
+    mlir::IRRewriter r(fn.getContext());
+    stream::StreamAllocator allocator(target);
+    int64_t stage=0;
+    LoweringContext context{target,allocator,r,stage};
+    llvm::SmallVector<kernel::VectorAluOp> vectors;
+    for(auto v:fn.getOps<kernel::VectorAluOp>()) vectors.push_back(v);
+    for(size_t i=0;i<vectors.size();) {
+        auto head=vectors[i];
+        auto packed=head->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed");
+        if(!packed)return head.emitOpError("missing bound vector ports");
+        auto columns=head->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.vector_issue_columns");
+        if(!columns) {
+            auto selected=schedule::vectorIssueColumns(llvm::ArrayRef(vectors).drop_front(i),packed.getValue());
+            columns=r.getDenseI64ArrayAttr(selected);
+            head->setAttr("ftlpu.vector_issue_columns",columns);
         }
-
-        ffns.push_back(FfnTaskGraph{
-            gate, up, swish, multiply, down, *input, *gate_weight,
-            *up_weight, *down_weight, *hidden0, *hidden1, *result,
-            gate_scale, up_scale, hidden_scale, hidden_zero_point,
-            down_lhs_scale, down_rhs_scale, output_scale,
-            output_zero_point,
-        });
+        if(columns.empty() || columns.size()>vectors.size()-i)return head.emitOpError("invalid VXM chain");
+        i+=columns.size();
     }
-    return ffns;
+    for(auto &op:llvm::make_early_inc_range(fn.front())) {
+        if(llvm::isa<mlir::func::ReturnOp>(op))continue;
+        if(auto v=llvm::dyn_cast<kernel::VectorAluOp>(op)) {
+            r.setInsertionPoint(v);
+            mlir::OperationState state(v.getLoc(),stream::VxmOp::getOperationName());
+            state.addOperands(v->getOperands());
+            state.addTypes(v->getResultTypes());
+            state.addAttributes(v->getAttrs());
+            r.replaceOp(v,r.create(state)->getResults());
+        } else if(auto projection=llvm::dyn_cast<tensor::ProjectionTaskOp>(op)) {
+            if(projection.getKind()!="linear")return op.emitOpError("expected a planned MXM tile");
+            if(mlir::failed(lower_linear_projection(projection,context)))return mlir::failure();
+        } else if(auto matmul=llvm::dyn_cast<tensor::MatmulOp>(op)) {
+            if(mlir::failed(lower_matmul(matmul,context)))return mlir::failure();
+        } else if(auto scan=llvm::dyn_cast<tensor::GatedDeltaRuleTaskOp>(op)) {
+            SequenceBuilder(r,&op,target).recurrent(scan);
+        } else if(auto conv=llvm::dyn_cast<tensor::DepthwiseConv1DTaskOp>(op)) {
+            SequenceBuilder(r,&op,target).convolution(conv);
+        } else return op.emitOpError("missing physical dataflow, use the public connected Kernel lowering");
+    }
+    fn->removeAttr("ftlpu.bound_native_tensor");
+    return mlir::success();
+}
+} // namespace
+
+static mlir::ArrayAttr streamHandoffs(mlir::ArrayAttr inputs,mlir::Builder &b) {
+    llvm::SmallVector<mlir::Attribute> routes;
+    for(auto [port,value]:llvm::enumerate(inputs)) {
+        auto input=llvm::cast<mlir::DictionaryAttr>(value);
+        auto placed=input.getAs<mlir::BoolAttr>("input_already_resident");
+        mlir::NamedAttrList route;
+        route.set("target_port",b.getI64IntegerAttr(port));
+        route.set("delivery",b.getStringAttr(placed && placed.getValue() ? "resident" :
+            input.contains("external_index") ? "ingress" : "transfer"));
+        if(auto regions=input.get("regions"))route.set("sources",regions);
+        for(auto key:{"source_offset_elements","source_view"})
+            if(auto attr=input.get(key))route.set(key,attr);
+        if(auto source=input.get("external_index"))route.set("external_index",source);
+        routes.push_back(route.getDictionary(b.getContext()));
+    }
+    return b.getArrayAttr(routes);
 }
 
+mlir::LogicalResult routeBoundTiles(mlir::func::FuncOp fn) {
+    mlir::IRRewriter r(fn.getContext());
+    auto model=target::LPUTargetModel::from_operation(fn);
+    if(mlir::failed(model))return mlir::failure();
+    for(auto &op:llvm::make_early_inc_range(fn.front())) {
+        if(llvm::isa<mlir::func::ReturnOp,mlir::ModuleOp>(op))continue;
+        auto tile=llvm::dyn_cast<tensor::BoundTileOp>(op);
+        if(!tile && !llvm::isa<tensor::BoundResultViewOp>(op))
+            return op.emitOpError("unexpected operation in bound Tensor");
+        r.setInsertionPoint(&op);
+        mlir::OperationState state(op.getLoc(),tile ? stream::RegionOp::getOperationName() :
+            stream::WriteOp::getOperationName());
+        state.addOperands(op.getOperands());
+        state.addTypes(op.getResultTypes());
+        state.addAttributes(op.getAttrs());
+        if(tile) {
+            state.addAttribute("routes",streamHandoffs(tile.getInputPorts(),r));
+            llvm::SmallVector<mlir::Attribute> ports;
+            for(auto input:tile.getInputPorts()) {
+                mlir::NamedAttrList port(llvm::cast<mlir::DictionaryAttr>(input));
+                for(auto key:{"regions","external_index","source_offset_elements","source_view","input_already_resident"})
+                    port.erase(key);
+                ports.push_back(port.getDictionary(fn.getContext()));
+            }
+            state.attributes.set("input_ports",r.getArrayAttr(ports));
+            for(auto module:tile.getBody().front().getOps<mlir::ModuleOp>())
+                for(auto native:module.getOps<mlir::func::FuncOp>())
+                    if(!native.isDeclaration() && mlir::failed(lowerNative(native,*model)))return mlir::failure();
+            state.addRegion()->takeBody(tile.getBody());
+        }
+        r.replaceOp(&op,r.create(state)->getResults());
+    }
+    // Direct BF16 weights use the dedicated hardware pair. The NMX2 image
+    // still has one quantized route and one return route for the whole unit.
+    bool projections=false;
+    fn.walk([&](stream::MxmOp){projections=true;});
+    if(projections)fn.walk([&](stream::VxmOp op){
+        if(op->hasAttr("mxm_precision"))op->setAttr("ftlpu.shared_mxm_route",r.getUnitAttr());
+    });
+    fn->removeAttr("ftlpu.bound_tensor_graph");
+    fn->setAttr("ftlpu.stream_graph",r.getUnitAttr());
+    return mlir::success();
+}
+
+mlir::LogicalResult verifyStreamGraph(mlir::func::FuncOp fn) {
+    if(!fn.getBody().hasOneBlock())return fn.emitError("expected one Stream block");
+    const bool graph=fn->hasAttr("ftlpu.stream_graph");
+    mlir::Builder b(fn.getContext());
+    auto status=fn.walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *op) {
+        auto fail=[&](llvm::StringRef reason) {
+            op->emitOpError(reason);
+            return mlir::WalkResult::interrupt();
+        };
+        auto name=op->getName().getStringRef();
+        if(name.starts_with("ftlpu.schedule.") || name.starts_with("ftlpu.command.") || op->hasAttr("cycle"))
+            return fail("timed operation at the Stream boundary");
+        if(auto m=llvm::dyn_cast<mlir::ModuleOp>(op)) {
+            if(!llvm::isa<stream::RegionOp>(op->getParentOp()))return fail("unexpected nested module");
+        } else if(auto region=llvm::dyn_cast<stream::RegionOp>(op)) {
+            if(fn->hasAttr("ftlpu.stream_device")) {
+                if(graph || op->getParentOp()!=fn.getOperation() || !region.getBody().front().empty() ||
+                   !region->getAttrOfType<mlir::DictionaryAttr>("config"))
+                    return fail("invalid fixed device Stream region");
+                return mlir::WalkResult::advance();
+            }
+            if(!graph || op->getParentOp()!=fn.getOperation() ||
+               region.getOutputPorts().size()!=op->getNumResults() ||
+               region.getRoutes().size()!=region.getInputPorts().size())
+                return fail("inconsistent Stream port or handoff");
+            llvm::SmallVector<bool> consumed(op->getNumOperands(),false);
+            for(auto [index,item]:llvm::enumerate(region.getRoutes())) {
+                auto route=llvm::dyn_cast<mlir::DictionaryAttr>(item);
+                if(!route || route.get("target_port")!=b.getI64IntegerAttr(index))
+                    return fail("invalid Stream destination port");
+                auto delivery=route.getAs<mlir::StringAttr>("delivery");
+                auto sources=route.getAs<mlir::ArrayAttr>("sources");
+                auto external=route.getAs<mlir::IntegerAttr>("external_index");
+                if(!delivery || bool(sources)==bool(external) ||
+                   (delivery.getValue()!="resident" && delivery.getValue()!=(external?"ingress":"transfer")))
+                    return fail("invalid Stream delivery");
+                if(sources)for(auto attr:sources) {
+                    auto source=llvm::dyn_cast<mlir::DictionaryAttr>(attr);
+                    auto id=source ? source.getAs<mlir::IntegerAttr>("operand") : mlir::IntegerAttr{};
+                    if(!id || id.getInt()<0 || id.getInt()>=op->getNumOperands() ||
+                       !source.getAs<mlir::DenseI64ArrayAttr>("element_runs"))
+                        return fail("invalid Stream source operand");
+                    consumed[id.getInt()]=true;
+                }
+            }
+            if(llvm::is_contained(consumed,false))return fail("unused Stream producer edge");
+            for(auto src:op->getOperands())
+                if(!src.getDefiningOp<stream::RegionOp>())return fail("unbound Stream producer");
+        } else if(auto write=llvm::dyn_cast<stream::WriteOp>(op)) {
+            if(!graph || op->getParentOp()!=fn.getOperation())return fail("unbound Stream output");
+        } else if(auto seq=llvm::dyn_cast<stream::SequenceOp>(op)) {
+            if(seq.getInputs().size()!=op->getNumOperands() || seq.getOutputs().size()!=op->getNumResults() ||
+               seq.getBody().front().empty() || !op->getAttrOfType<mlir::StringAttr>("label"))
+                return fail("incomplete Stream sequence");
+        } else if(auto step=llvm::dyn_cast<stream::StepOp>(op)) {
+            auto lut=step.getLut();
+            if(!llvm::isa<stream::SequenceOp>(op->getParentOp()) || !step.getRows() ||
+               step.getPortsAttr()!=stream::vectorPorts(b,lut==3 || lut==7 ? 4 : 2))
+                return fail("invalid paired VXM binding");
+        } else if(auto v=llvm::dyn_cast<stream::VxmOp>(op)) {
+            if(!op->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed"))
+                return fail("missing VXM packing");
+            for(auto key:{"ftlpu.vector_lhs_placement","ftlpu.vector_rhs_placement","ftlpu.vector_result_placement"})
+                if(!op->getAttrOfType<mlir::DictionaryAttr>(key))return fail("missing VXM placement");
+        } else if(!llvm::isa<mlir::func::FuncOp,mlir::func::ReturnOp,stream::RouteOp,stream::MxmOp>(op))
+            return fail("expected physical Stream IR");
+        return mlir::WalkResult::advance();
+    });
+    if(status.wasInterrupted())return mlir::failure();
+    if(fn->hasAttr("ftlpu.stream_device"))return verifyDeviceRegions(fn);
+    if(graph && !fn->getAttrOfType<mlir::DictionaryAttr>("ftlpu.physical_graph"))return fn.emitError("missing physical graph");
+    return mlir::success();
+}
+
+namespace {
 class LowerTensorToStreamPass final
     : public mlir::PassWrapper<LowerTensorToStreamPass,
           mlir::OperationPass<mlir::func::FuncOp>> {
@@ -174,148 +245,22 @@ public:
     void runOnOperation() final
     {
         mlir::func::FuncOp function = getOperation();
-        if (function->hasAttr("ftlpu.connected_graph_schedule")) return;
-        if (!function.getBody().hasOneBlock()) {
-            function.emitError(
-                "stream allocation currently requires a single-block function");
-            signalPassFailure();
-            return;
-        }
-
-        auto target_model =
-            target::LPUTargetModel::from_operation(function);
-        if (mlir::failed(target_model)) {
-            signalPassFailure();
-            return;
-        }
-        const target::LPUTargetModel& target = *target_model;
-        stream::StreamAllocator allocator(target);
-        mlir::IRRewriter rewriter(&getContext());
-
-        auto ffns = collect_ffn_task_graphs(function);
-        auto attentions = tensor::collectAttentionTaskGraphs(function);
-        if (mlir::failed(ffns) || mlir::failed(attentions)) {
-            signalPassFailure();
-            return;
-        }
-
-        llvm::SmallVector<tensor::MatmulOp> matmuls;
-        llvm::SmallVector<tensor::SwigluOp> swiglus;
-        llvm::SmallVector<tensor::L2NormTaskOp> l2Norms;
-        llvm::SmallVector<tensor::RmsNormTaskOp> rmsNorms;
-        llvm::SmallVector<tensor::DepthwiseConv1DTaskOp> depthwiseConvs;
-        llvm::SmallVector<tensor::GatedDeltaRuleTaskOp> gatedDeltaRules;
-        llvm::SmallVector<tensor::ProjectionTaskOp> linearProjections;
-        function.walk(
-            [&](tensor::MatmulOp op) { matmuls.push_back(op); });
-        function.walk(
-            [&](tensor::SwigluOp op) { swiglus.push_back(op); });
-        function.walk([&](tensor::L2NormTaskOp op) { l2Norms.push_back(op); });
-        function.walk(
-            [&](tensor::RmsNormTaskOp op) { rmsNorms.push_back(op); });
-        function.walk([&](tensor::DepthwiseConv1DTaskOp op) {
-            depthwiseConvs.push_back(op);
-        });
-        function.walk([&](tensor::GatedDeltaRuleTaskOp op) {
-            gatedDeltaRules.push_back(op);
-        });
-        function.walk([&](tensor::ProjectionTaskOp op) {
-            if (op.getKind() == "linear")
-                linearProjections.push_back(op);
-        });
-
-        int64_t stage = 0;
-        LoweringContext context{target, allocator, rewriter, stage};
-        for (tensor::AttentionTaskGraph graph : *attentions) {
-            if (mlir::failed(lower_attention(graph, context))) {
-                signalPassFailure();
-                return;
+        try {
+            if(!function.getBody().hasOneBlock())throw std::runtime_error("expected one Tensor block");
+            if(routeDeviceRegions(function)) {
+                if(mlir::failed(verifyStreamGraph(function)))signalPassFailure();
+            } else if(function->hasAttr("ftlpu.bound_tensor_graph")) {
+                if(mlir::failed(routeBoundTiles(function)) || mlir::failed(verifyStreamGraph(function)))signalPassFailure();
+            } else {
+                auto model=target::LPUTargetModel::from_operation(function);
+                if(mlir::failed(model) || mlir::failed(lowerNative(function,*model)) || mlir::failed(verifyStreamGraph(function)))signalPassFailure();
             }
-        }
-        for (FfnTaskGraph& graph : *ffns) {
-            if (mlir::failed(lower_ffn(graph, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::L2NormTaskOp op : l2Norms) {
-            if (mlir::failed(lower_l2_norm(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::RmsNormTaskOp op : rmsNorms) {
-            if (mlir::failed(lower_rms_norm(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::DepthwiseConv1DTaskOp op : depthwiseConvs) {
-            if (mlir::failed(lower_depthwise_conv1d(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::GatedDeltaRuleTaskOp op : gatedDeltaRules) {
-            if (mlir::failed(lower_gated_delta_rule(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::ProjectionTaskOp op : linearProjections) {
-            if (mlir::failed(lower_linear_projection(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        llvm::SmallVector<tensor::ElementwiseTaskOp> elementwiseOps;
-        function.walk([&](tensor::ElementwiseTaskOp op) {
-            elementwiseOps.push_back(op);
-        });
-        for (tensor::ElementwiseTaskOp op : elementwiseOps) {
-            if (mlir::failed(lower_elementwise(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::SwigluOp op : swiglus) {
-            if (mlir::failed(lower_swiglu(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-        for (tensor::MatmulOp op : matmuls) {
-            if (mlir::failed(lower_matmul(op, context))) {
-                signalPassFailure();
-                return;
-            }
-        }
-
-        mlir::Operation* unlowered_task = nullptr;
-        function.walk([&](mlir::Operation* operation) {
-            if (!unlowered_task
-                && (llvm::isa<tensor::MatmulTaskOp>(operation)
-                    || llvm::isa<tensor::SwishTaskOp>(operation)
-                    || llvm::isa<tensor::DepthwiseConv1DTaskOp>(operation)
-                    || llvm::isa<tensor::GatedDeltaRuleTaskOp>(operation)
-                    || llvm::isa<tensor::ElementwiseTaskOp>(operation)
-                    || llvm::isa<tensor::ProjectionTaskOp>(operation)
-                    || llvm::isa<tensor::RopeTaskOp>(operation)
-                    || llvm::isa<tensor::BatchMatmulTaskOp>(operation)
-                    || llvm::isa<tensor::SoftmaxTaskOp>(operation)
-                    || llvm::isa<tensor::L2NormTaskOp>(operation)
-                    || llvm::isa<tensor::RmsNormTaskOp>(operation)
-                    || llvm::isa<tensor::TransposeTaskOp>(operation)))
-                unlowered_task = operation;
-        });
-        if (unlowered_task) {
-            unlowered_task->emitError(
-                "tensor task graph is not supported by stream lowering");
+        } catch(const std::exception &e) {
+            function.emitError(e.what());
             signalPassFailure();
         }
     }
 };
-
 } // namespace
 
 std::unique_ptr<mlir::Pass> create_lower_tensor_to_stream_pass()

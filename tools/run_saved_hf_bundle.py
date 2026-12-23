@@ -17,7 +17,7 @@ def run_saved_bundle(root: Path) -> dict:
     import numpy as np
     import torch
     from torch.utils._pytree import tree_flatten
-    from ftlpu_frontend.torch_export import load_saved_program
+    from ftlpu_frontend.capture import load_saved_program
     from ftlpu_frontend.tensor_io import torch_tensor
 
     start = time.perf_counter()

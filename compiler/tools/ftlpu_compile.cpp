@@ -1,3 +1,5 @@
+#include "ftlpu/compiler/Dialect/Plan/IR/plan_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Stream/Transforms/physical_graph.hpp"
 #include "mlir/IR/IRMapping.h"
 #include "ftlpu/compiler/Analysis/csa2_graph.hpp"
 // BinaryProgram crosses this tool/library ABI boundary by value.
@@ -14,7 +16,7 @@
 #include "ftlpu/compiler/Native/native_matmul.hpp"
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
-#include "ftlpu/compiler/Target/packed_fp4_page.hpp"
+#include "ftlpu/compiler/Target/device_binary.hpp"
 #if FTLPU_HAS_NMX2_PROJECTION
 #include "ftlpu/compiler/Target/native_projection.hpp"
 #endif
@@ -310,124 +312,6 @@ ftlpu::compiler::target::LPUTargetModel load_target(
     return *parsed;
 }
 
-llvm::json::Value read_triton_json(llvm::StringRef path, llvm::StringRef description)
-{
-    const auto file = llvm::MemoryBuffer::getFile(path);
-    if (!file)
-        throw std::runtime_error(("cannot read " + description + ": " + path).str());
-    auto json = llvm::json::parse((*file)->getBuffer());
-    if (!json)
-        throw std::runtime_error(("invalid " + description + ": " +
-                                  llvm::toString(json.takeError())).str());
-    return std::move(*json);
-}
-
-void select_moe_profile(
-    llvm::StringRef path, std::uint64_t target_abi,
-    ftlpu::compiler::native::MoeTileConfig& config)
-{
-    const auto json = read_triton_json(path, "Triton tuning table");
-    const auto* root = json.getAsObject();
-    if (!root || root->getString("format") != "ftlpu.triton-tuning.v1" ||
-        root->getInteger("schedule_revision") != 1)
-        throw std::runtime_error("invalid Triton tuning table for dynamic MoE");
-    const auto* profiles = root->getArray("moe_profiles");
-    if (!profiles) {
-        if (root->get("moe_profiles"))
-            throw std::runtime_error("invalid Triton MoE profile list");
-        llvm::errs() << "Triton MoE: no measured profiles, using native expert\n";
-        return;
-    }
-    bool matched = false;
-    const auto context = "lpu32/nmx2/bf16/h" + std::to_string(config.hidden_width)
-        + "/f" + std::to_string(config.expert_width) + "/rows4/softmax/sigmoid";
-    for (const auto& entry : *profiles) {
-        const auto* profile = entry.getAsObject();
-        if (!profile)
-            throw std::runtime_error("invalid Triton MoE profile");
-        if (profile->getString("context") != llvm::StringRef(context))
-            continue;
-        const auto* shape = profile->getArray("shape");
-        const auto baseline = profile->getInteger("baseline_cycles");
-        const auto cycles = profile->getInteger("cycles");
-        const auto direct = profile->getBoolean("gate_direct");
-        const auto reuse = profile->getBoolean("reuse_gate_weight");
-        const auto abi_text = profile->getString("target_abi");
-        std::uint64_t measured_abi = 0;
-        if (!shape || shape->size() != 3 || !baseline || !cycles ||
-            *cycles <= 0 || *cycles >= *baseline || !direct || !reuse ||
-            (!*direct && !*reuse) || !abi_text || abi_text->getAsInteger(0, measured_abi))
-            throw std::runtime_error("invalid measured Triton MoE configuration");
-        if (measured_abi != target_abi || (*shape)[0].getAsInteger() != config.tokens ||
-            (*shape)[1].getAsInteger() != config.experts ||
-            (*shape)[2].getAsInteger() != config.k)
-            continue;
-        if (matched)
-            throw std::runtime_error("duplicate measured Triton MoE shape");
-        matched = true;
-        config.gate_direct = *direct;
-        config.gate_weight_reuse = *reuse;
-        llvm::errs() << "Triton MoE profile selected (" << *baseline << " -> "
-                     << *cycles << " measured cycles)\n";
-    }
-    if (!matched)
-        llvm::errs() << "Triton MoE: no matching measured shape, using native expert\n";
-}
-
-// CSA2 has a runtime-dependent Radix workset, so its executable contains
-// static Indexer instruction images and a separate host-driven Radix plan.
-bool lower_csa2(mlir::ModuleOp module, const Args& args,
-               bool configured_target)
-{
-#if !FTLPU_HAS_CSA2_RADIX
-    throw std::runtime_error("CSA2 Radix requires an LPU32 profile with sufficient memory");
-#else
-    namespace csa2 = ftlpu::software::runtime::csa2;
-    namespace emit = ftlpu::compiler::native::csa2;
-    using namespace ftlpu::compiler::tensor;
-    const auto functions = module.getOps<mlir::func::FuncOp>();
-    if (!llvm::hasSingleElement(functions))
-        throw std::runtime_error("CSA2 emission requires one bound Tensor function");
-    auto [score, top] = ftlpu::compiler::csa2Tasks<IndexerScoreTaskOp,Top512TaskOp>(*functions.begin());
-    mlir::Builder builder(module.getContext());
-    if ((score && score.getPhysicalPorts() != csa2Ports(builder, true)) ||
-        (top && top.getPhysicalPorts() != csa2Ports(builder, false)))
-        throw std::runtime_error("CSA2 Tensor ports conflict with the executable ABI");
-    if (!configured_target ||
-        args.weight_bank >= 0 ||
-        args.verify_icu_issues || args.common_barrier ||
-        !args.triton.manifest.empty())
-        throw std::runtime_error("CSA2 requires its configured LPU32 FIFO SXM target and placement");
-    if (mlir::failed(mlir::verify(module)))
-        throw std::runtime_error("invalid CSA2 Tensor IR");
-    const auto scores = score ? score.getScores().getType() : top.getScores().getType();
-    const auto count = scores.getDimSize(0);
-    if (count < 512 || count > 16384 || (top && top.getIndices().getType().getDimSize(0) != 512))
-        throw std::runtime_error("CSA2 lowering requires 512..16384 candidates");
-    csa2::ExecutionPlan plan{static_cast<csa2::U>(count)};
-    if (score) {
-        const auto query = score.getQuery().getType();
-        const auto heads = query.getDimSize(0);
-        const auto dimension = query.getDimSize(1);
-        if (heads > 32 || dimension > 128)
-            throw std::runtime_error("CSA2 Indexer exceeds the Direct16 head or dimension limit");
-        const auto buffers = score->getAttrOfType<mlir::IntegerAttr>("ftlpu.weight_buffers");
-        if (!buffers || buffers.getInt() < 1 || buffers.getInt() > 2)
-            throw std::runtime_error("CSA2 requires a bound MXM weight buffer count");
-        plan.indexer = emit::lower_indexer({plan.candidates,
-            static_cast<csa2::U>(heads), static_cast<csa2::U>(dimension)}, score.getGroupsPerPage(),
-            static_cast<csa2::U>(buffers.getInt()));
-    }
-    if (top) plan.top512 = emit::lower_top512(plan.candidates, top.getPackLimit());
-    if (args.output.has_parent_path())
-        std::filesystem::create_directories(args.output.parent_path());
-    csa2::write_csa2_plan(plan, args.output);
-    return true;
-#endif
-}
-
-// MoE owns a dynamic device workset. Static Tensor/Stream scheduling cannot
-// expand its expert tasks without evaluating the router at compile time.
 // Native run descriptors have stable identities prior to serialization.
 // Only emit mappings explicitly recorded by the owning lowering.
 void write_operator_map(const Args &args, const ftlpu::software::runtime::OperatorMap &runs,
@@ -446,123 +330,6 @@ void write_operator_map(const Args &args, const ftlpu::software::runtime::Operat
         llvm::errs() << "warning: no native operator mapping available for this lowering\n";
 }
 
-// Select before Kernel -> Plan so direct compilation and saved plans
-// use the same RCU dispatch width, MEM domains and NMX2 task repeats.
-void select_moe_template(ftlpu::compiler::kernel::MoeOp moe, const Args& args,
-                         std::uint64_t target_abi)
-{
-    auto config = ftlpu::compiler::plan::moeConfig(moe);
-    const auto h = config.hidden_width, intermediate = config.expert_width;
-
-    if (!args.triton.manifest.empty()) {
-        const auto json = read_triton_json(args.triton.manifest, "Triton expert manifest");
-        const auto* root = json.getAsObject();
-        const auto* kernels = root ? root->getArray("kernels") : nullptr;
-        const auto* expert = kernels && kernels->size() == 1 ? kernels->front().getAsObject() : nullptr;
-        const auto* rows = expert ? expert->getArray("valid_rows") : nullptr;
-        const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
-        if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
-            || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
-            || expert->getInteger("h") != h || expert->getInteger("f") != intermediate
-            || !rows || (rows->size() != 2 && rows->size() != 4)
-            || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
-            || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
-            || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
-            || !expert->getBoolean("reuse_gate_weight") || args.triton.block_n || !args.triton.loop_order.empty())
-            throw std::runtime_error("expected a BF16 Gate/Up expert matching H, F and verified row masks");
-        for (auto [i,row] : llvm::enumerate(*rows))
-            if (row.getAsInteger() != static_cast<int64_t>(i+1))
-                throw std::runtime_error("Triton expert requires consecutive masks from one row");
-        if (const auto* flag = expert->get("retime_gate_reuse"); flag && !flag->getAsBoolean())
-            throw std::runtime_error("expected boolean retime_gate_reuse");
-        if (args.triton.tuning_table.empty()) {
-            config.gate_direct = *expert->getBoolean("gate_direct");
-            config.gate_weight_reuse = *expert->getBoolean("reuse_gate_weight");
-            config.retime_gate_reuse = expert->getBoolean("retime_gate_reuse").value_or(false);
-        } else {
-            select_moe_profile(args.triton.tuning_table, target_abi, config);
-        }
-        if (config.gate_direct || config.retime_gate_reuse)
-            throw std::runtime_error("NMX2 does not support legacy direct Gate or task retiming");
-        if (config.gate_weight_reuse && (rows->size()!=4 || !*expert->getBoolean("reuse_gate_weight")))
-            throw std::runtime_error("NMX2 expert reuse requires TTIR for Rows=1..4");
-        const auto taskRows = config.gate_weight_reuse ? 4u : 2u;
-        moe->setAttr("ftlpu.triton_expert_rows", mlir::Builder(moe.getContext()).getI64IntegerAttr(taskRows));
-        llvm::errs() << "Triton BF16 expert NMX2 task_rows=" << taskRows
-                     << " reuse_gate_weight=" << config.gate_weight_reuse << '\n';
-    }
-}
-
-bool lower_moe(mlir::ModuleOp module, const Args& args)
-{
-    using MoeOp=ftlpu::compiler::tensor::MoeTileTaskOp;
-    MoeOp moe;
-    unsigned count = 0;
-    module.walk([&](MoeOp op) { moe = op; ++count; });
-    if (!count) return false;
-    mlir::Builder builder(module.getContext());
-    if (moe.getPhysicalPorts()!=ftlpu::compiler::tensor::expertTilePorts(builder))
-        throw std::runtime_error("physical ports do not match the device expert templates");
-
-    auto function = moe->getParentOfType<mlir::func::FuncOp>();
-    auto functions = module.getOps<mlir::func::FuncOp>();
-    if (args.input_stage != InputStage::Kernel || count != 1 ||
-        !function || function.isDeclaration() || !function.getBody().hasOneBlock() ||
-        std::distance(functions.begin(), functions.end()) != 1)
-        throw std::runtime_error("MoE lowering requires a standalone Kernel function");
-    auto& block = function.getBody().front();
-    auto result = llvm::dyn_cast<mlir::func::ReturnOp>(block.getTerminator());
-    if (&block.front() != moe.getOperation() || !result ||
-        moe->getNextNode() != result.getOperation() ||
-        result.getNumOperands() != 1 || result.getOperand(0) != moe.getResult() ||
-        block.getNumArguments() != moe.getNumOperands())
-        throw std::runtime_error("MoE function must return its single MoE result");
-    for (unsigned i = 0; i < moe.getNumOperands(); ++i)
-        if (moe.getOperand(i) != block.getArgument(i))
-            throw std::runtime_error("MoE operands must follow the function ABI order");
-
-    if (args.weight_bank >= 0 || args.verify_icu_issues)
-        throw std::runtime_error("MoE tile uses its own fixed packed-macro schedule and bank placement");
-
-    auto config = ftlpu::compiler::plan::moeConfig(moe);
-    const ftlpu::compiler::native::MoeTilePlan *selected = nullptr;
-#if FTLPU_HAS_NMX2_PROJECTION
-    const auto selection = ftlpu::compiler::plan::readMoeMatmuls(
-        moe->getAttrOfType<mlir::DictionaryAttr>("ftlpu.moe_matmuls"), config);
-    selected = &selection;
-#endif
-#if FTLPU_HAS_NMX2_PROJECTION
-    auto profile = ftlpu::compiler::target::LPUTargetModel::from_operation(module.getOperation());
-    if (mlir::failed(profile)) throw std::runtime_error("invalid MoE target");
-    const auto active = profile->throughput().mxms_per_hemisphere;
-    if (active < 1 || active > std::int64_t(ftlpu::hw::kMxmsPerHemisphere) ||
-        profile->abi_fingerprint() != ftlpu::software::runtime::lpu_32stream_target_abi(active) ||
-        profile->to_attribute(module.getContext()).get("icu_memory") !=
-            load_target({}).to_attribute(module.getContext()).get("icu_memory"))
-        throw std::runtime_error("MoE tile requires the configured LPU32 target");
-#endif
-    ftlpu::software::runtime::OperatorMap runs;
-    auto *map = args.emit_operator_map ? &runs : nullptr;
-    auto tile = ftlpu::compiler::native::build_moe_tile_program(config, map, selected);
-    if (args.output.has_parent_path())
-        std::filesystem::create_directories(args.output.parent_path());
-#if FTLPU_HAS_NMX2_PROJECTION
-    tile.program.hardware.mxms_per_hemisphere = static_cast<std::uint32_t>(active);
-    tile.program.target_name = profile->name();
-    tile.program.target_abi = ftlpu::software::runtime::executable_target_abi(tile.program.hardware);
-    for (auto& block : tile.program.native_blocks) {
-        block.hardware = tile.program.hardware;
-        block.target_name = tile.program.target_name;
-        block.target_abi = tile.program.target_abi;
-    }
-#endif
-    ftlpu::software::runtime::write_binary_program(tile.program, args.output);
-    write_operator_map(args, runs, tile.program);
-    return true;
-}
-
-// Give a plain Kernel SSA module the same logical binding contract as an
-// imported graph. The connected planner owns physical binding order and files.
 std::vector<std::filesystem::path> connected_outputs(const Args &args, const std::filesystem::path &directory)
 {
     namespace fs = std::filesystem;
@@ -654,6 +421,7 @@ try {
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect,
         ftlpu::compiler::kernel::KernelDialect,
+        ftlpu::compiler::plan::PlanDialect,
         ftlpu::compiler::tensor::TensorDialect,
         ftlpu::compiler::stream::StreamDialect,
         ftlpu::compiler::schedule::ScheduleDialect,
@@ -668,7 +436,9 @@ try {
     auto funcs = module->getOps<mlir::func::FuncOp>();
     const bool connectedKernel = args.input_stage == InputStage::Kernel && !args.emit_plan &&
         llvm::hasSingleElement(funcs) && (*funcs.begin())->hasAttr("ftlpu.logical_inputs");
-    if (!args.input_plan.empty() || connectedKernel) {
+    const bool connectedStream=args.input_stage==InputStage::Stream &&
+        llvm::hasSingleElement(funcs) && (*funcs.begin())->hasAttr("ftlpu.stream_graph");
+    if (!args.input_plan.empty() || connectedKernel || connectedStream) {
         if (!llvm::hasSingleElement(funcs))
             throw std::runtime_error("--input-plan requires one Kernel function");
         const auto dir = std::filesystem::absolute(args.output).parent_path();
@@ -720,11 +490,12 @@ try {
     (*module)->setAttr("ftlpu.projection_rope_overlap",
         mlir::BoolAttr::get(&context, projectionRopeOverlapEnabled));
 
-    const auto target = load_target(args.target_config);
-    const bool hasCsa2 = module->walk([](mlir::Operation *op) {
-        return llvm::isa<ftlpu::compiler::kernel::IndexerScoreOp,ftlpu::compiler::kernel::Top512IndicesOp>(op)
-            ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
-    }).wasInterrupted();
+    auto target = load_target(args.target_config);
+    if(args.target_config.empty() && args.input_stage!=InputStage::Kernel && (*module)->hasAttr("ftlpu.target")){
+        auto inherited=ftlpu::compiler::target::LPUTargetModel::from_operation(*module);
+        if(mlir::failed(inherited))throw std::runtime_error("invalid serialized target");
+        target=*inherited;
+    }
     if (!args.target_config.empty()
         || args.input_stage == InputStage::Stream)
         (*module)->setAttr("ftlpu.target", target.to_attribute(&context));
@@ -798,78 +569,13 @@ try {
     else
         planningOptions.io = PlanIo::Scheduled;
 #endif
-    bool expertManifest = false;
-    if (!args.triton.manifest.empty()) {
-        module->walk([&](ftlpu::compiler::kernel::MoeOp op) {
-            select_moe_template(op, args, target.abi_fingerprint());
-            expertManifest = true;
-        });
-    }
     if (args.emit_plan) {
         mlir::PassManager passes(&context);
-        if (!expertManifest && !args.triton.manifest.empty())
+        if (!args.triton.manifest.empty())
             passes.addPass(ftlpu::compiler::create_select_triton_kernels_pass(args.triton));
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_kernel_to_plan_pass(args.output.string(),planningOptions));
         return mlir::failed(passes.run(*module)) ? 1 : 0;
-    }
-    if (args.input_stage == InputStage::Kernel &&
-        (hasCsa2 || module->walk([](mlir::Operation *op) {
-            return llvm::isa<ftlpu::compiler::kernel::PackedFp4ProjectionOp,ftlpu::compiler::kernel::MoeOp>(op)
-                ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
-        }).wasInterrupted())) {
-        mlir::PassManager fixed(&context);
-        if (args.input_plan.empty()) fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_kernel_to_plan_pass({},planningOptions));
-        fixed.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,planningOptions));
-        if (mlir::failed(fixed.run(*module))) return 1;
-        if (hasCsa2)
-            return lower_csa2(*module, args, target.to_attribute(&context) == load_target({}).to_attribute(&context)) ? 0 : 1;
-        using PackedFp4ProjectionOp=ftlpu::compiler::tensor::PackedFp4PageTaskOp;
-        PackedFp4ProjectionOp packed;
-        module->walk([&](PackedFp4ProjectionOp op) { packed=op; });
-        if (packed) {
-            mlir::Builder builder(&context);
-            if (packed.getPhysicalPorts()!=ftlpu::compiler::tensor::packedPagePorts(builder))
-                throw std::runtime_error("physical ports do not match the packed FP4 page ABI");
-            auto fn=packed->getParentOfType<mlir::func::FuncOp>();
-            const auto functions=module->getOps<mlir::func::FuncOp>();
-            auto ret=llvm::dyn_cast<mlir::func::ReturnOp>(fn.front().getTerminator());
-            if (std::distance(functions.begin(),functions.end())!=1 || !fn.getBody().hasOneBlock() ||
-                fn.front().getOperations().size()!=2 || fn.getNumArguments()!=3 ||
-                !ret || ret.getNumOperands()!=1 || ret.getOperand(0)!=packed.getResult() ||
-                packed.getInput()!=fn.getArgument(0) || packed.getWeights()!=fn.getArgument(1) ||
-                packed.getScales()!=fn.getArgument(2))
-                throw std::runtime_error("packed FP4 currently requires a standalone projection page with ABI (x, w, scales)");
-            if (target.to_attribute(&context)!=load_target({}).to_attribute(&context) ||
-                target.memory().bytes_per_word!=32 || packed.getInput().getType().getDimSize(0)!=1 ||
-                packed.getWeights().getType().getDimSize(0)!=32 ||
-                args.weight_bank>=0 ||
-                args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is)
-                throw std::runtime_error("packed FP4 page requires the configured LPU32 WS target and M1/N32");
-            std::ostringstream body;
-            ftlpu::compiler::target::emitPackedFp4Page(body,packed.getInput().getType().getDimSize(1)/32,
-                true,true,packed.getResult().getType().getElementType().isBF16());
-            auto lowered=mlir::parseSourceString<mlir::ModuleOp>(body.str(),&context);
-            if (!lowered) throw std::runtime_error("invalid packed FP4 page Command IR");
-            for (auto attr:(*module)->getAttrs())
-                if (!(*lowered)->hasAttr(attr.getName()))
-                    (*lowered)->setAttr(attr.getName(),attr.getValue());
-            module=std::move(lowered);
-            (*module)->setAttr("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
-            (*module)->setAttr("ftlpu.command_lowering",mlir::StringAttr::get(&context,"direct"));
-            (*module)->setAttr("ftlpu.icu_compression",mlir::StringAttr::get(&context,"raw-macro"));
-            args.input_stage=InputStage::Command;
-        }
-#if !FTLPU_HAS_NMX2_PROJECTION
-        if (!args.target_config.empty() &&
-            target.to_attribute(&context) != load_target({}).to_attribute(&context)) {
-            bool hasMoe = false;
-            module->walk([&](ftlpu::compiler::tensor::MoeTileTaskOp) { hasMoe = true; });
-            if (hasMoe)
-                throw std::runtime_error("MoE tile requires the configured LPU32 target");
-        }
-#endif
-        if (lower_moe(*module, args)) return 0;
     }
     const bool canRetrySerialWeights=args.input_plan.empty()
         && (args.input_stage==InputStage::Kernel)
@@ -878,6 +584,7 @@ try {
     if(canRetrySerialWeights)
         sourceModule=mlir::cast<mlir::ModuleOp>((*module)->clone());
     ftlpu::software::runtime::OperatorMap runs;
+    bool containerWritten=false;
     const auto lowerProgram=[&](mlir::ModuleOp loweringModule) {
         runs.clear();
     mlir::PassManager passes(&context);
@@ -896,14 +603,6 @@ try {
         if (mlir::failed(passes.run(loweringModule)))
             throw std::runtime_error("Kernel planning or Tensor allocation failed");
         passes.clear();
-#if FTLPU_HAS_NMX2_PROJECTION
-        if (auto program = ftlpu::compiler::target::emit_bound_matmuls(
-                loweringModule,args.emit_operator_map ? &runs : nullptr)) {
-            if (!args.output.parent_path().empty())
-                std::filesystem::create_directories(args.output.parent_path());
-            return std::move(*program);
-        }
-#endif
         // NMX2 accepts INT8 weights with BF16 activations. The historical
         // integer dot product has no equivalent integer accumulator path.
         loweringModule.walk([](ftlpu::compiler::tensor::MatmulOp op) {
@@ -912,9 +611,11 @@ try {
                 throw std::invalid_argument(
                     "NMX2 does not support INT8 activations with INT32 accumulation");
         });
-        passes.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_schedule_bound_tensor_pass());
         passes.addNestedPass<mlir::func::FuncOp>(
             ftlpu::compiler::create_lower_tensor_to_stream_pass());
+        if(mlir::failed(passes.run(loweringModule)))
+            throw std::runtime_error("physical Stream routing failed");
+        passes.clear();
     }
     if (args.input_stage == InputStage::Kernel
         || args.input_stage == InputStage::Stream)
@@ -957,6 +658,13 @@ try {
     std::filesystem::create_directories(args.output.parent_path(), error);
     if (args.pass_timing) llvm::errs() << "compile: encoding ICU image\n";
     if (args.pass_timing) loweringModule->setAttr("ftlpu.report_encoding_progress", mlir::UnitAttr::get(&context));
+    for(auto f:loweringModule.getOps<mlir::func::FuncOp>())if(f->hasAttr("ftlpu.device_commands")){
+        auto result=ftlpu::compiler::device::encode(loweringModule,args.emit_operator_map?&runs:nullptr,args.output,
+            {args.weight_bank>=0,args.verify_icu_issues,args.common_barrier,!args.triton.manifest.empty(),
+             args.mxm_execution_policy==ftlpu::compiler::target::MxmExecutionPolicy::Is});
+        containerWritten=result.containerWritten;
+        return std::move(result.program);
+    }
     return ftlpu::compiler::target::translate_command_module(loweringModule);
     };
     ftlpu::software::runtime::BinaryProgram program;
@@ -964,7 +672,7 @@ try {
     int64_t selectedCompactQueryGroups=-1;
     try {
         program=lowerProgram(*module);
-        if (args.emitDeviceTasks) return 0;
+        if (args.emitDeviceTasks || containerWritten) return 0;
     } catch(const ftlpu::compiler::target::IcuImemCapacityError& capacity) {
         const auto inherited=sourceModule
             ? (*sourceModule)->getAttrOfType<mlir::BoolAttr>("ftlpu.mxm_compact_serial_kv")
@@ -1077,9 +785,13 @@ try {
                   << " max_cycle=" << program.max_cycle << '\n';
     }
     if (args.pass_timing) llvm::errs() << "compile: writing ICU image\n";
+    const bool residentAttention=llvm::hasSingleElement(module->getOps<mlir::func::FuncOp>()) &&
+        (*module->getOps<mlir::func::FuncOp>().begin())->hasAttr("ftlpu.device_commands") &&
+        (*module->getOps<mlir::func::FuncOp>().begin()).front().front().getAttr("implementation")==
+            mlir::StringAttr::get(&context,"resident_attention");
     if (connectedKernel) {
         auto f=*module->getOps<mlir::func::FuncOp>().begin();
-        if (f->hasAttr("ftlpu.bound_resident_matmuls") || f->hasAttr("ftlpu.bound_nmx2_attention")) {
+        if (f->hasAttr("ftlpu.bound_resident_matmuls") || residentAttention) {
             // The native ABI packs these original arguments in CModel runtime.
             // Forward their file list, never materialize a second weight layout.
             auto files=f->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs");
@@ -1110,7 +822,7 @@ try {
         [](const auto& binding) { return binding.paged_weight; });
     resourcePlan << "{\n  \"strategy\": \""
         << (llvm::hasSingleElement(module->getOps<mlir::func::FuncOp>()) &&
-            (*module->getOps<mlir::func::FuncOp>().begin())->hasAttr("ftlpu.bound_nmx2_attention")
+            residentAttention
             ? "native_attention" : selectedCompactQueryGroups>=0 ? "serial_kv" :
             !program.native_blocks.empty() ? (pagedWeights == 1 ? "native_paged_projection" : "native_paged_ffn") :
             program.native_compute_images.empty() ? "default" : "native_compute")

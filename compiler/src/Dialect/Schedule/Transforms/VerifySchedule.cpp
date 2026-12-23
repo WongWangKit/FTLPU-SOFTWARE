@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/device_schedule.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
@@ -264,18 +265,10 @@ private:
             return reserveInterval(operation, base + "icu", op.getCycle(),
                 op.getCycle() + std::max(writeLast, readLast) + 1);
         }
-        if (auto op = llvm::dyn_cast<schedule::VxmOp>(operation)) {
-            // Reserve ICU configuration launches, not FU execution cycles.
-            // A following configuration may be prefetched into Next/FIFO while
-            // Current repeats; the Superlane never interleaves their execution.
-            for (int64_t wave=0; wave<op.getWaveCount().value_or(1); ++wave) {
-                auto result=reserve(operation,"vxm."+std::to_string(op.getQueue()),
-                    op.getCycle()+wave*op.getWaveInterval().value_or(1),
-                    op.getRepeatInterval()==1 ? 1 : op.getRepeatCount(),
-                    op.getRepeatInterval());
-                if(result.wasInterrupted())return result;
-            }
-            return mlir::WalkResult::advance();
+        if (auto op = llvm::dyn_cast<schedule::NativeVxmFramesOp>(operation)) {
+            // An NVX1 frame configures the entire vector unit. Only the
+            // outer frames launch commands. The resident repeat stays local.
+            return reserve(operation, "vxm", op.getCycle(), op.getFrames(), op.getFrameInterval());
         }
         if (auto op = llvm::dyn_cast<schedule::SxmOp>(operation)) {
             for (int64_t wave = 0;
@@ -366,6 +359,10 @@ public:
     {
         if (mlir::failed(mlir::verify(getOperation()))) {
             signalPassFailure();
+            return;
+        }
+        if(getOperation()->hasAttr("ftlpu.device_schedule")){
+            if(mlir::failed(device::verify(getOperation())))signalPassFailure();
             return;
         }
         ScheduleVerifier verifier(getOperation());

@@ -1,12 +1,3 @@
-// Included in Linker. Preserve native attention/partial-RoPE words for the
-// local MXM. Replicate only missing remote words, once per full-K page family.
-// The two MXMs can then issue consecutive rows without competing for one MEM
-// ICU. The native projection emitter retains its existing K32/N schedule.
-struct ProjectionReplica { mlir::DictionaryAttr source,destination; I sourceRow,destinationRow,count;
-  I blocks=1,sourceStep=0,destinationStep=0; };
-std::map<I,std::vector<ProjectionReplica>> projectionReplicas;
-std::map<I,mlir::DictionaryAttr> projectionNativeInputs;
-
 // A shared activation or its peer replica must remain readable on every
 // weight page of the family. Pages may use different weight and scale ICUs.
 void excludeProjectionReadQueues(const Node &page,std::vector<mlir::DictionaryAttr> &busy) const {
@@ -334,14 +325,4 @@ bool planProjectionNativeAddresses(I ni,I operand) {
       {"replica_reused",false},{"copied_vectors",copied},{"direct_vectors",2*blocks*32-copied},
       {"page_family",family},{"segments",I(descriptors.size())},{"row_stride",repeatedRow?0:1}});
   return true;
-}
-
-void emitProjectionReplicas(I ni) {
-  auto found=projectionReplicas.find(ni);if(found==projectionReplicas.end())return;
-  s.transportReason="projection_remote_replication";
-  for(const auto &copy:found->second)
-    s.scalarDomain(copy.source,copy.destination,copy.sourceRow-field(copy.source,"base_row"),
-        copy.destinationRow-field(copy.destination,"base_row"),
-        Domain{{copy.count,copy.blocks,1},{1,copy.sourceStep,0},{1,copy.destinationStep,0}});
-  s.transportReason="consumer_layout_conversion";
 }
