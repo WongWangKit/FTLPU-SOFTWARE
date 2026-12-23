@@ -288,6 +288,24 @@ struct RuntimeExecutionTrace::InstructionDetails {
         constexpr const char* src[] = {"Stream","Immediate","Feedback","Previous",
                                        "Original","Auxiliary","Accumulator"};
         std::ostringstream out;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+        if (c.columns) {
+            const auto& p2 = *c.columns;
+            const auto count = r.count * (run->per_token ? (t ? t->task.valid_rows : vxm_rows) : 1);
+            out << "params=template run=" << (run - p->runs.begin())
+                << " isa=NVX2 first_column=" << p2.first_column << " compute=FP32 repeat="
+                << count << " interval=" << r.interval << " last_result_offset="
+                << vxm_column_last_result(p2, count, r.interval);
+            for (unsigned i = 0; i < p2.columns.size(); ++i) {
+                const auto& col = p2.columns[i];
+                if (!col.active) continue;
+                out << " column" << i << '=' << ops[unsigned(col.op)] << ',' << col.issue
+                    << ',' << vxm_column_result(col) << ',' << fmt[unsigned(col.output)];
+                if (col.emit) out << " emit_pair" << i << '=' << col.output_pair;
+            }
+            return out.str();
+        }
+#endif
         out << "params=template run=" << (run - p->runs.begin())
             << " global_word=" << g.encode() << " chain=" << (2u << g.chain)
             << " compute=" << fmt[unsigned(g.compute)] << " lhs=" << fmt[unsigned(g.lhs)]
@@ -467,6 +485,13 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
         if (!system.routing_combine().idle())
             observe("MoE.CombineActive", "evidence=observed");
     }
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    // A held latch retains its valid bit but produces no new edge.
+    if (system.compute_frozen()) {
+        if (capture) observe("ICU.ComputeFrozen", "evidence=observed");
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < hw::kMxmCount; ++i) {
         const auto local = i % hw::kMxmsPerHemisphere;
         if (local >= perSide) continue;
@@ -541,9 +566,14 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     } else if (capture) {
         unsigned busy = 0, waiting = 0, consumed = 0, results = 0;
         for (std::size_t t = 0; t < VxmSlice::kTileCount; ++t) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+            const auto& out = vxm.tile_output(t);
+            busy += !vxm.tile_idle(t);
+#else
             const auto& tile = vxm.native_tile(t);
             const auto& out = tile.output();
             busy += !tile.idle();
+#endif
             consumed += std::ranges::any_of(out.consume, [](bool v) { return v; });
             results += std::ranges::any_of(out.valid, [](bool v) { return v; });
             // Required is the pre-edge request. Consume is the actual
@@ -571,17 +601,19 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const auto start = log.find(" SL=0 load=");
     if (start != std::string_view::npos) {
         const auto edge = log.substr(start, log.find('\n', start) - start);
+        const bool columns = edge.find(" columns=1") != std::string_view::npos;
         if (edge.find("load=1") != std::string_view::npos) {
             if (cycle > 0)
                 record_interval(cycle - 1, cycle, "VXM.Command",
-                    "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
+                    columns ? "NVX2_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one"
+                            : "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
                     details_ ? details_->vector_command(system) : std::string{});
-            emit("VXM.Configure", "configure", "NVX1_CONFIGURE", "evidence=observed sl=0");
+            emit("VXM.Configure", "configure", columns ? "NVX2_CONFIGURE" : "NVX1_CONFIGURE", "evidence=observed sl=0");
         }
         if (edge.find("execute=1") != std::string_view::npos)
-            emit("VXM.Execute", "execute", "NVX1_EXECUTE", "evidence=observed sl=0");
+            emit("VXM.Execute", "execute", columns ? "NVX2_EXECUTE" : "NVX1_EXECUTE", "evidence=observed sl=0");
         if (edge.find("done=1") != std::string_view::npos)
-            emit("VXM.Done", "done", "NVX1_DONE", "evidence=observed sl=0");
+            emit("VXM.Done", "done", columns ? "NVX2_DONE" : "NVX1_DONE", "evidence=observed sl=0");
     }
     if (!log.empty()) vxm_log_.str({});
 }
@@ -607,7 +639,11 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             std::move(resource), std::move(detail), 1, true, std::move(data));
     };
     // Keep main's SL0 arithmetic lanes separate from instruction launches.
-    if (native_vxm_) {
+    if (native_vxm_
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+        && !system.compute_frozen()
+#endif
+    ) {
         if (!system.vxm_unit().command_ready())
             record("VXM.CommandBusy", "native command port unavailable after tick");
         const auto arithmetic = system.vxm_unit().arithmetic_stages(0);
@@ -845,6 +881,56 @@ void RuntimeExecutionTrace::write_csv(
     std::unordered_map<std::size_t, std::vector<std::size_t>> outer_records;
     std::unordered_map<std::size_t, std::size_t> merged_bytes;
     auto events = events_;
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    // MAC is a derived wave, issued before a later HOLD is known. Slice
+    // the wave in physical time, counting only enabled propagation edges.
+    std::vector<std::pair<std::int64_t, std::int64_t>> frozen;
+    for (const auto& e : events)
+        if (e.resource == "ICU.ComputeFrozen")
+            for (std::size_t i = 0; i < e.repeat_count; ++i) {
+                auto offset = static_cast<std::int64_t>(i) * e.repeat_interval;
+                frozen.emplace_back(e.start_cycle + offset, e.end_cycle + offset);
+            }
+    if (!frozen.empty()) {
+        std::ranges::sort(frozen);
+        std::vector<Event> split;
+        std::erase_if(events, [&](const Event& e) {
+            if (!e.resource.ends_with(".MAC")) return false;
+            auto stop = std::ranges::lower_bound(frozen, e.start_cycle,
+                {}, [](auto interval) { return interval.second; });
+            if (stop == frozen.end() || stop->first >= e.end_cycle +
+                static_cast<std::int64_t>(e.repeat_count - 1) * e.repeat_interval) return false;
+            auto emit = [&](std::int64_t begin, std::int64_t end, std::size_t n) {
+                if (begin >= end || !n) return;
+                auto& part = split.emplace_back(e);
+                part.start_cycle = begin;
+                part.end_cycle = std::min(end, window_end_);
+                part.repeat_count = part.issue_count = n;
+                if (n == 1) part.repeat_interval = 0;
+            };
+            std::size_t clean = 0;
+            for (std::size_t i = 0; i < e.repeat_count; ++i) {
+                auto start = e.start_cycle + static_cast<std::int64_t>(i) * e.repeat_interval;
+                auto end = start + (e.end_cycle - e.start_cycle);
+                while (stop != frozen.end() && stop->second <= start) ++stop;
+                if (stop == frozen.end() || end <= stop->first) continue;
+                auto shift = static_cast<std::int64_t>(clean) * e.repeat_interval;
+                emit(e.start_cycle + shift, e.end_cycle + shift, i - clean);
+                for (auto it = stop; it != frozen.end() && it->first < end; ++it) {
+                    emit(start, it->first, 1);
+                    end += it->second - std::max(it->first, start);
+                    start = it->second;
+                }
+                if (start < window_end_) emit(start, end, 1);
+                clean = i + 1;
+            }
+            auto shift = static_cast<std::int64_t>(clean) * e.repeat_interval;
+            emit(e.start_cycle + shift, e.end_cycle + shift, e.repeat_count - clean);
+            return true;
+        });
+        events.insert(events.end(), split.begin(), split.end());
+    }
+#endif
     std::ranges::sort(events, [](const Event& left, const Event& right) {
         if (left.start_cycle != right.start_cycle)
             return left.start_cycle < right.start_cycle;

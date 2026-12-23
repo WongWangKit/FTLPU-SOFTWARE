@@ -22,6 +22,7 @@
 #include <array>
 #include <set>
 
+#include <bit>
 namespace ftlpu::compiler::schedule {
 namespace {
 mlir::DictionaryAttr placement(mlir::IRRewriter& r,
@@ -200,7 +201,28 @@ Storage storageOf(mlir::DictionaryAttr p)
 #include "VectorFusionEmitter.hpp"
 #include "ScaledMatvecEmitter.hpp"
 #include "ResidentVectorStream.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#include "VxmColumnEmitter.hpp"
+#endif
 #include "PackedRowScaleEmitter.hpp"
+
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+// Check the same quantization and single-use boundaries during Kernel
+// planning and when replaying the physical Stream independently.
+template <class Op>
+bool isColumnGateProduct(llvm::ArrayRef<Op> ops) {
+    if (ops.size()!=2)
+        return false;
+    auto head=ops.front(), tail=ops.back();
+    auto func=head->template getParentOfType<mlir::func::FuncOp>();
+    return func && func->template hasAttrOfType<mlir::UnitAttr>("ftlpu.column_swiglu") &&
+        head.getKind()=="silu" && head.getUseImmediate() && head.getLhs()==head.getRhs() &&
+        !head.getReduce() && head.getResult().hasOneUse() && tail.getLhs()==head.getResult() &&
+        tail.getKind()=="multiply" && !tail.getUseImmediate() && !tail.getReduce() &&
+        head.getLhs().getType()==tail.getResult().getType() && tail.getRhs().getType()==head.getLhs().getType() &&
+        head.getResult().getType()==head.getLhs().getType() && head.getLhs().getType().getElementType().isBF16();
+}
+#endif
 
 // One streamed head followed by immediate operations. Keep multi-use values
 // and quantizing edges as boundaries. This plan also determines SRAM lifetimes:
@@ -216,6 +238,10 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
         return first;
     };
     auto head = ops.front();
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (packed && isColumnGateProduct(ops))
+        return {0,1};
+#endif
     if (packed && ops.size()==2 && head->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.resident_narrow_product") &&
         head.getKind()=="cast" && head.getResult().getType().getElementType().isBF16() &&
         kernel::VectorAluOp(ops[1]).getKind()=="multiply" && kernel::VectorAluOp(ops[1]).getLhs()==head.getResult() && head.getResult().hasOneUse())
@@ -326,6 +352,22 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
     const bool narrowProduct = chain.size()==2 && op.getKind()=="cast" && tail.getKind()=="multiply" &&
         tail.getLhs()==op.getResult() && !tail.getUseImmediate() && !tail.getReduce() &&
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.resident_narrow_product");
+    if (op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_swiglu")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+        if (!packed || packedColumns!=1 || !isColumnGateProduct(chain))
+            return op.emitError("expected one BF16 SiLU with a single BF16 multiply consumer");
+        rhsStorage=storageOf(tail->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_rhs_placement"));
+        bindInput(tail.getRhs(),tail.getRhs().getType(),rhsStorage);
+        if(mlir::failed(emitColumnGateProduct(r,op,target,lhsStorage,rhsStorage,outStorage)))
+            return mlir::failure();
+        auto result=bind({},outType,0,"output",outStorage);
+        r.replaceOp(tail,result.getValue());
+        r.eraseOp(op);
+        return mlir::success();
+#else
+        return op.emitError("VXM column target required");
+#endif
+    }
     if (narrowProduct) {
         rhsStorage=storageOf(tail->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_rhs_placement"));
         bindInput(tail.getRhs(),tail.getRhs().getType(),rhsStorage);

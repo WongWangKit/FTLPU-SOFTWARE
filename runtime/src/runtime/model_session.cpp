@@ -883,7 +883,13 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
     if (!ids.empty()) ids += '+';
     ids += std::to_string(b.index);
   }
-  const auto batch = plan_planar_input_batch(images, *bank, program.hardware, executable_ddr4_address_);
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+  constexpr bool allowInputWaves = true;
+#else
+  constexpr bool allowInputWaves = false;
+#endif
+  const auto batch = plan_planar_input_batch(images, *bank, program.hardware,
+                                             executable_ddr4_address_, allowInputWaves);
   if (!batch) return false;
 
   auto address = executable_ddr4_address_;

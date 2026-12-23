@@ -592,6 +592,13 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
         for(const auto& queue:program.queues) queue_progress_.push_back({queue.kind,queue.index});
     common_barrier_protocol_ = program.common_barrier_protocol;
     transport_overlap_protocol_ = program.transport_overlap_protocol;
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    const bool freeze = frozen_page_program(program);
+    if (freeze && (!transport_overlap_protocol_ || !common_barrier_protocol_ ||
+                   program.queue_control_protocol || program.barriers.empty()))
+        throw std::invalid_argument("page hold requires separate, synchronized weight transport");
+    system_.set_compute_hold_enabled(freeze);
+#endif
     system_.icu().set_transport_overlap_enabled(transport_overlap_protocol_);
     if(!timed) load_transport_queue_programs_into_icu(program.transport_queues, system_.icu());
     for (const auto& page : common_transports_) {
@@ -2251,6 +2258,17 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
         ordered.push_back(std::move(common_transports_[*next]));
     }
     common_transports_ = std::move(ordered);
+    const bool independent = frozen_page_program(program);
+    std::uint32_t previous = 0;
+    for (auto& page : common_transports_) {
+        page.dma_cycle = page.launch_cycle;
+        // Only the next page is eligible, after the last page committed
+        // and its clock has resumed. No change to the RX launch tag,
+        // calendar or storage proof. FIFO credits throttle a late lease.
+        if (independent && previous && previous < page.launch_cycle)
+            page.dma_cycle = previous + 1;
+        previous = page.stop_cycle;
+    }
 }
 
 bool CModelRuntime::common_transport_launched(std::uint32_t launch) const
@@ -2339,15 +2357,19 @@ void CModelRuntime::advance_common_transport()
     if (!common_barrier_protocol_) return;
     for (auto& page : common_transports_) {
         if (page.committed) continue;
-        if (!page.launched) {
-            if (executed_cycles_ < page.launch_cycle) return;
+        if (!page.rx_launched) {
+            if (executed_cycles_ < page.dma_cycle) return;
+            const bool lease = executed_cycles_ >= page.launch_cycle;
             for (std::size_t side = 0; side < hw::kHemispheres; ++side) {
                 if (!(page.hemisphere_mask & (1U << side))) continue;
                 const auto hemisphere = static_cast<Hemisphere>(side);
-                system_.icu().notify_tagged(IcuLocation::C2cDma(hemisphere), page.launch_event);
-                system_.icu().notify_tagged(IcuLocation::C2cRx(hemisphere), page.launch_event);
+                if (!page.launched)
+                    system_.icu().notify_tagged(IcuLocation::C2cDma(hemisphere), page.launch_event);
+                if (lease)
+                    system_.icu().notify_tagged(IcuLocation::C2cRx(hemisphere), page.launch_event);
             }
             page.launched = true;
+            page.rx_launched = lease;
             return;
         }
         for (const auto& [queue, vectors] : page.mem_commit_targets) {
@@ -2488,7 +2510,7 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
                     "logical_cycle="+std::to_string(page.stop_cycle));
     if(queue_control_protocol_ && (!timed_program_load_ || c2c_system_->program_loader().started())) sample_queue_progress();
     if (common_barrier_protocol_ || queue_control_protocol_) {
-        const bool compute = !system_.common_compute_resources_drained();
+        const bool compute = enabled && !system_.common_compute_resources_drained();
         bool dma = false, rx = false;
         std::size_t commits = 0;
         for (std::size_t h=0;h<hw::kHemispheres;++h) {

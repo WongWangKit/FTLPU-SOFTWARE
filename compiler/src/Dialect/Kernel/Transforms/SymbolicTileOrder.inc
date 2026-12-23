@@ -11,6 +11,82 @@ static bool spreadQueryIngress(const PhysicalGraph &p) {
   return false;
 }
 
+// A wide multi-row projection can pin more FP32 output than a bank
+// across both hemispheres. Bring each bias behind the last row of its
+// column page. Leave the matrix tiles and FP32-to-BF16 boundaries intact.
+static void orderStripedBiasPages(Planner &p,std::vector<Tensor> &outputs) {
+  if(!p.stripedBiasedAttention)return;
+  auto &nodes=p.nodes;
+  const auto &mem=p.target.memory();
+  const I bankBytes=mem.hemispheres*mem.slices_per_hemisphere*
+                    mem.words_per_bank*mem.bytes_per_word;
+  V order(nodes.size());
+  std::iota(order.begin(),order.end(),0);
+  bool changed=false;
+  for(I table=1;table+1<I(nodes.size());++table) {
+    const auto &bias=nodes[table];
+    if(!nodes[table+1].projectionBias || !bias.mirroredJoin || bias.module ||
+       bias.inputs.size()!=1 || !bias.inputs.front().external() ||
+       bias.inputs.front().dtype!="f32" || bias.deviceTaskDrain)continue;
+    I end=table+1, first=table, bytes=0;
+    V sequence{table};
+    std::set<I> pages;
+    bool ok=true;
+    while(end<I(nodes.size()) && nodes[end].projectionBias) {
+      const auto &n=nodes[end];
+      if(n.deviceTaskDrain || n.parallel>=0 || n.inputs.size()!=2 ||
+         n.inputs[1].refs.producers()!=std::vector<Key>{{table,0}}) {ok=false;break;}
+      // The same physical accumulator can straddle two logical
+      // token bands. Keep all of its reads in the same column page.
+      std::set<Key> sources;
+      I after=end;
+      while(after<I(nodes.size()) && nodes[after].projectionBias &&
+            nodes[after].biasWordOffset==n.biasWordOffset) {
+        const auto &piece=nodes[after];
+        if(piece.deviceTaskDrain || piece.parallel>=0 || piece.inputs.size()!=2 ||
+           piece.inputs[1].refs.producers()!=std::vector<Key>{{table,0}}) {ok=false;break;}
+        for(auto key:piece.inputs[0].refs.producers())sources.insert(key);
+        ++after;
+      }
+      if(!ok || sources.size()<2) {ok=false;break;}
+      for(auto [id,slot]:sources) {
+        if(id<0 || id>=table || slot || !pages.insert(id).second) {ok=false;break;}
+        const auto &v=nodes[id];
+        if(v.projectionPageFamily<0 || v.projectionWeightGroup>=0 ||
+           v.deviceTaskDrain || v.parallel>=0 || v.recurrent ||
+           v.inputs.size()!=2 || !v.inputs[1].external() ||
+           v.inputs[1].dtype!="i8" || v.outputs.size()!=1 ||
+           v.outputs[0].dtype!="f32" ||
+           (v.function && v.function->hasAttr("ftlpu.imem_drain_after"))) {
+          ok=false;break;
+        }
+        first=std::min(first,id);
+        bytes+=4*v.outputs[0].size();
+        sequence.push_back(id);
+      }
+      if(!ok)break;
+      while(end<after)sequence.push_back(end++);
+    }
+    if(!ok || bytes<=bankBytes || I(pages.size())!=table-first ||
+       I(sequence.size())!=end-first)continue;
+    // A closed rectangle may read only pre-existing activations. In
+    // particular, do not permute slices of a split K reduction.
+    for(I i:pages) {
+      const auto &n=nodes[i];
+      for(auto key:n.inputs[0].refs.producers())if(key.first>=first)ok=false;
+      if(!pages.count(n.projectionPageFamily))ok=false;
+      auto function=n.function;
+      if(function)for(auto op:function.getOps<fc::tensor::ProjectionTaskOp>())
+        if(op.getConfig().get("acc_reduction"))ok=false;
+    }
+    if(!ok)continue;
+    std::copy(sequence.begin(),sequence.end(),order.begin()+first);
+    changed=true;
+    table=end-1;
+  }
+  if(changed)applyGraphOrder(p,outputs,order);
+}
+
 // Move one independent group of score contractions into the preceding
 // window's reduction. Only do this within an image, never across a drain.
 // Kernel -> Plan saves this permutation. Replay uses restoreTileOrder.
@@ -104,7 +180,7 @@ static void schedulePairedWindowLookahead(Planner &p,std::vector<Tensor> &output
 static const llvm::StringRef projectionOverlapFlags[]={
     "projection_solve_overlap","projection_conv_overlap","activation_page_overlap",
     "paired_sum_overlap","projection_vector_overlap","projection_consumer_overlap",
-    "paired_w8_stripes","reserved_sibling_weight","paired_planar_drain","paired_activation_ports","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
+    "paired_w8_stripes","reserved_sibling_weight","paired_planar_drain","paired_activation_ports","split_mxm_results","resident_k_chain","resident_wave_start","resident_join_next","resident_product_overlap","resident_activation_overlap"};
 
 // Keep the K order and physical owner fixed across a page boundary.
 // Intervening activation tiles may not touch the accumulator or drain
@@ -1345,7 +1421,13 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
         // A packed projection has internal BF16 consumers. The two local
         // groups can share one activation read on the last K block when
         // all consumers can select the owning bank of each N word.
-        bool localDrain=p.packActivationScales && n.inputs[0].external() &&
+        // Result bases are per MXM, fixed across W1 BF16 and W2 FP32.
+        // A bank split is a separate decision: only BF16 readers proven
+        // below can consume both simultaneous writes directly.
+        const bool split=p.splitMxmResults && flags.get("resident_activation_overlap") &&
+            flags.get("resident_product_overlap");
+        if(split)flags.set("split_mxm_results",b.getBoolAttr(true));
+        bool localDrain=(p.packActivationScales || split) && n.inputs[0].external() &&
             flags.get("resident_activation_overlap") && flags.get("paired_w8_stripes") &&
             n.outputs.size()==1 && n.outputs[0].dtype=="bf16" &&
             p.target.memory().banks_per_slice==2;
@@ -1357,6 +1439,9 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
           for(const auto &reader:p.nodes)for(const auto &v:reader.inputs)
             for(auto src:v.refs.producers())if(src.first==id) {
               used=true;
+              if(split && reader.function && reader.function->hasAttr("ftlpu.column_swiglu") &&
+                 reader.inputs.size()==2 && p.localColumnPair(reader.inputs[0],reader.inputs[1]))
+                continue;
               if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
                  v.shape.size()==2 && v.shape[1]<=width))localDrain=false;
             }
@@ -1485,6 +1570,11 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
       if (paired && (!paired.getValue() || reserved || !supportsPairedSweep(p,task.getConfig())))
         fail();
       if (reserved && (!reserved.getValue() || !privatePorts || !w8)) fail();
+      const auto split=saved.getAs<mlir::BoolAttr>("split_mxm_results");
+      if(bool(split)!=p.splitMxmResults || (split && (!split.getValue() ||
+         !w8 || !saved.contains("resident_product_overlap") ||
+         !saved.contains("resident_activation_overlap") || saved.contains("paired_activation_ports"))))
+        throw std::runtime_error("inconsistent disjoint MXM result ports in saved Plan");
       hasPaired|=bool(paired);
       hasReservation|=bool(reserved);
       missingReservation|=w8 && !paired && !reserved;

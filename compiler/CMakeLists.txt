@@ -1,5 +1,25 @@
 find_package(Python3 COMPONENTS Interpreter)
 
+if(FTLPU_EXPERIMENTAL_PAGE_HOLD)
+    set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+        src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+        src/Target/CommandBinary.cpp
+        src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS FTLPU_EXPERIMENTAL_PAGE_HOLD=1)
+endif()
+
+option(FTLPU_EXPERIMENTAL_VXM_FP32_IO
+    "Enable fused projection sums on NVX2 with four-byte external SR inputs" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_FP32_IO)
+    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+        message(FATAL_ERROR "FP32 column I/O requires FTLPU_EXPERIMENTAL_VXM_COLUMNS")
+    endif()
+    set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+        src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS FTLPU_EXPERIMENTAL_VXM_FP32_IO=1)
+endif()
+
+
 # The compiler consumes FTLPU Kernel IR and depends only on LLVM/MLIR.
 set(FTLPU_LLVM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/llvm-project" CACHE PATH
     "Pinned LLVM project source directory")
@@ -1612,3 +1632,19 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalStreamContext.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalStreamFields.inc"
 )
+
+# Include the routing and bank-lease helpers on localized MSVC builds.
+file(GLOB FTLPU_CONNECTED_GRAPH_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/*.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/*.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/VxmColumnEmitter.hpp")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${FTLPU_CONNECTED_GRAPH_HEADERS}")
+add_executable(ftlpu_physical_resource_calendar_test tests/physical_resource_calendar_test.cpp)
+target_compile_features(ftlpu_physical_resource_calendar_test PRIVATE cxx_std_20)
+add_test(NAME ftlpu_physical_resource_calendar_test COMMAND ftlpu_physical_resource_calendar_test)
+add_executable(ftlpu_bound_memory_plan_test tests/bound_memory_plan_test.cpp)
+target_link_libraries(ftlpu_bound_memory_plan_test PRIVATE ftlpu_compiler)
+add_test(NAME ftlpu_bound_memory_plan_test COMMAND ftlpu_bound_memory_plan_test)

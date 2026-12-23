@@ -226,24 +226,6 @@ Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &ar
   out.shape=post?residual.shape:V{1,hidden};
   return out;
 }
-bool canUseResidentHc(mlir::func::FuncOp fn) const {
-  const I word=target.memory().bytes_per_word;
-  if(word<32 || word%32)return false;
-  bool found=false;
-  for(auto &op:fn.front()) {
-    if(llvm::isa<fc::kernel::TransposeOp,fc::kernel::ReshapeOp,mlir::func::ReturnOp>(op))
-      continue;
-    if(!llvm::isa<fc::kernel::HcMixesOp,fc::kernel::HcPreOp,fc::kernel::HcPostOp>(op))
-      return false;
-    const auto shape=llvm::cast<mlir::RankedTensorType>(op.getOperand(0).getType()).getShape();
-    if(shape.empty() || shape[0]<=0 || shape[0]%32)return false;
-    if(llvm::isa<fc::kernel::HcMixesOp>(op) &&
-       (!supportsResidentColumns(32) || shape.size()!=3 || shape[1]*shape[2]%64))
-      return false;
-    found=true;
-  }
-  return found;
-}
 bool residentMhc() const {
   return policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries") &&
          target.memory().bytes_per_word>=32 && target.memory().bytes_per_word%32==0;

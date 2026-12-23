@@ -6,6 +6,100 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
                         Key key, mlir::DictionaryAttr prototype) {
   const I index=key.first,output=key.second;
+  // These preferences constrain a single attempt. Keep the complete
+  // request for the fallback, including its queue and lifetime guards.
+  using QueueSet=std::set<std::pair<I,I>>; // (slice,bank)
+  const auto tryRoutes=[&](const std::set<I> &avoidSlices,
+                           const QueueSet &avoidQueues=QueueSet{},
+                           bool requireChange=false,
+                           mlir::DictionaryAttr lastChoice={})
+      -> std::optional<fc::analysis::MemoryResourceRegion> {
+    auto trial=request;
+    std::erase_if(trial.candidates,[&](const auto &candidate) {
+      for(I slice:candidate.slices) {
+        if(avoidSlices.count(slice))return true;
+        for(I bank:candidate.banks)if(avoidQueues.count({slice,bank}))return true;
+      }
+      return false;
+    });
+    if(trial.candidates.empty() ||
+       (requireChange && trial.candidates.size()==request.candidates.size()))return {};
+    if(lastChoice) {
+      const auto ids=slices(lastChoice);
+      std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
+          [&](const auto &candidate) {
+            return !llvm::is_contained(candidate.banks,field(lastChoice,"bank")) ||
+                   llvm::none_of(candidate.slices,[&](I id){return llvm::is_contained(ids,id);});
+          });
+    }
+    return resources.allocate(trial);
+  };
+  // When a later binary reader can keep the three output bands in place,
+  // sharing any of their queues with its LHS forces a complete reassembly.
+  const auto sharedReaderLhs=[&](const Node &n) -> mlir::DictionaryAttr {
+    auto fn=n.function;
+    if(!fn || !fn->hasAttr("ftlpu.share_row_chain_output"))return {};
+    const auto it=consumersByValue.find(key);
+    if(it==consumersByValue.end() || it->second.size()!=2)return {};
+    const auto &user=planner.nodes.at(it->second.back());
+    if(user.inputs.size()!=2 || user.inputs[0].external() || user.inputs[0].refs.empty())return {};
+    auto r=user.inputs[0].refs.front();
+    auto h=cache.find({r.node,r.output});
+    return h!=cache.end()?h->second:mlir::DictionaryAttr{};
+  };
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // The first quarter remains in the producer's main allocation.
+  // Preserve independent queues through the final BF16 write as well.
+  if(planner.independentHalfScales && planner.pipelinedColumns &&
+     index>=3 && output==0 && pairedSumRounds.count(index) &&
+     projectedLeft.count(index-3) && !consumersByValue.count(key)) {
+    QueueSet reads;
+    for(I add=index-3;add<index;++add) {
+      const auto &sum=planner.nodes[add];
+      if(!sum.projectionPageSum)break;
+      for(const auto &arg:sum.inputs)if(!arg.external())
+        for(auto src:arg.refs.producers()) {
+          if(src.first>=index-3)continue;
+          auto found=cache.find(src);
+          if(found!=cache.end() && found->second)
+            for(I slice:slices(found->second))
+              reads.insert({slice,field(found->second,"bank")});
+        }
+    }
+    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+  }
+  // Primary FP32 words (including the short last column) can be consumed
+  // in one frame with earlier page sums. Prefer queues distinct from all
+  // already placed leaves of that sum, even across a chain of adds.
+  if(planner.independentHalfScales && planner.pipelinedColumns &&
+     output==0 && index>=0 && prototype &&
+     text(prototype,"kind")=="fp32_hemisphere_pair_planar" &&
+     consumersByValue.count(key)) {
+    QueueSet reads;
+    for(I user:consumersByValue.at(key)) {
+      while(user>index && user<I(planner.nodes.size())) {
+        const auto &sum=planner.nodes[user];
+        if(!sum.projectionPageSum || sum.inputs.size()!=2)break;
+        for(const auto &arg:sum.inputs)if(!arg.external())
+          for(auto src:arg.refs.producers()) {
+            if(src.first<0 || src.first>=index)continue;
+            auto found=cache.find(src);
+            if(found==cache.end() || !found->second)continue;
+            for(auto slice:slices(found->second))
+              reads.insert({slice,field(found->second,"bank")});
+          }
+        if(sum.inputs.front().external() || sum.inputs.front().refs.empty())break;
+        auto prev=sum.inputs.front().refs.front().node;
+        if(prev<0 || prev>=user)break;
+        user=prev;
+      }
+    }
+    if(!reads.empty()) {
+      std::set<I> weights(weightSlotSlices.begin(),weightSlotSlices.end());
+      if(auto home=tryRoutes(weights,reads,true))return home;
+    }
+  }
+#endif
   // A partial sum can outlive several later reductions. Sharing a
   // slice and bank with the next weight page blocks its receive queue
   // even when the rows are disjoint. Prefer a non-weight slice, and
@@ -25,15 +119,25 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
         auto reduction=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
         if (reduction && field(reduction,"first_k")+field(cfg,"k")==field(reduction,"total_k")) {
           const auto ids=slices(next.in[1]);
-          auto trial=request;
-          std::erase_if(trial.candidates,[&](const auto &candidate) {
-            return llvm::any_of(candidate.slices,[&](I id){return weightSlotSlices.count(id) || llvm::is_contained(ids,id);});
-          });
-          if (!trial.candidates.empty() && trial.candidates.size()!=request.candidates.size())
-            if (auto home=resources.allocate(trial))return home;
+          std::set<I> busy(weightSlotSlices.begin(),weightSlotSlices.end());
+          busy.insert(ids.begin(),ids.end());
+          if(auto home=tryRoutes(busy,{},true))return home;
         }
       }
     }
+  }
+  if(!prototype && output<=-501)
+    if(auto busy=preferredCaptureExclusions(index,output);!busy.empty())
+      if(auto home=tryRoutes(busy,{},true))return home;
+  // A FIFO donor's output choice also affects the next unary frame.
+  // Prefer to preserve its later binary read, retaining all legal routes.
+  if(weightPingPong && planner.quarterFifoPanels &&
+     !prototype && output<=-501 && index>0 && index<I(planner.nodes.size()) &&
+     captureFrameCandidate(planner.nodes[index])) {
+    auto prior=planner.nodes[index-1].function;
+    if(prior && prior->hasAttr("ftlpu.stream_quarter_pairs"))
+      if(auto lhs=sharedReaderLhs(planner.nodes[index]))
+        if(auto home=tryRoutes({}, {},false,lhs))return home;
   }
   // A captured input word can start while the preceding conversion is
   // still active. Keep its read slices available at both ends of the
@@ -52,12 +156,7 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       auto source=cache.find(*sources.begin());
       if(source==cache.end() || !source->second)continue;
       const auto ids=slices(source->second);
-      auto trial=request;
-      std::erase_if(trial.candidates,[&](const auto &c) {
-        return llvm::any_of(c.slices,[&](I id){return llvm::is_contained(ids,id);});
-      });
-      if(!trial.candidates.empty())
-        if(auto chosen=resources.allocate(trial))return chosen;
+      if(auto home=tryRoutes(std::set<I>(ids.begin(),ids.end())))return home;
     }
   }
   // A one-word partial can feed the local half of a binary add
@@ -73,14 +172,9 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       auto ref=node.inputs[1].refs.front();
       if (cache.count({ref.node,ref.output}))
         if (auto owner=nativePageSumOwner(node,1);owner && !overlap(owner,node.in[0])) {
-          auto trial=request;
-          const auto planes=slices(owner);
-          std::erase_if(trial.candidates,[&](const auto &candidate) {
-            return llvm::is_contained(candidate.banks,field(owner,"bank")) &&
-                   llvm::any_of(candidate.slices,[&](I id){return llvm::is_contained(planes,id);});
-          });
-          if (!trial.candidates.empty() && trial.candidates.size()!=request.candidates.size())
-            if (auto home=resources.allocate(trial))return home;
+          QueueSet busy;
+          for(I id:slices(owner))busy.emplace(id,field(owner,"bank"));
+          if(auto home=tryRoutes({},busy,true))return home;
         }
     }
   }
@@ -111,35 +205,72 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
 
         // A shared auxiliary output can feed a second reader after
         // intervening frames. Prefer queues distinct from its bound LHS.
-        mlir::DictionaryAttr lhs;
-        if(scratch && n.function->hasAttr("ftlpu.share_row_chain_output")) {
-          const auto it=consumersByValue.find(key);
-          if(it!=consumersByValue.end() && it->second.size()==2) {
-            const auto &user=planner.nodes.at(it->second.back());
-            if(user.inputs.size()==2 && !user.inputs[0].external() && !user.inputs[0].refs.empty()) {
-              auto r=user.inputs[0].refs.front();
-              if(auto h=cache.find({r.node,r.output});h!=cache.end())lhs=h->second;
-            }
-          }
-        }
+        auto lhs=scratch ? sharedReaderLhs(n) : mlir::DictionaryAttr{};
         // Temporaries may retire before the first drain. The physical
         // calendar still checks intervals and serializes any collision.
-        for(bool skipDrain:{true,false}) {
-          auto trial=request;
-          std::erase_if(trial.candidates,[&](const auto &candidate) {
-            return llvm::any_of(candidate.slices,[&](I id){
-              return reads.count(id) || (skipDrain && drain.count(id));
-            });
-          });
-          if(lhs)std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
-              [&](const auto &candidate) {
-                if(!llvm::is_contained(candidate.banks,field(lhs,"bank")))return true;
-                return llvm::none_of(candidate.slices,[&](I id){return llvm::is_contained(slices(lhs),id);});
-              });
-          if(!trial.candidates.empty())
-            if(auto chosen=resources.allocate(trial))return chosen;
-        }
+        drain.insert(reads.begin(),reads.end());
+        if(auto home=tryRoutes(drain,{},false,lhs))return home;
+        if(auto home=tryRoutes(reads,{},false,lhs))return home;
       }
+    }
+  }
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // A fused terminal conversion consumes the projected quarters directly.
+  // Keep its result off every input queue in the same quarter, including
+  // operands whose logical add has already released its input. Otherwise
+  // a write waits for the entire read macro and its refill.
+  if(planner.pipelinedColumns && planner.independentHalfScales &&
+     index>=3 && pairedSumRounds.count(index) && terminalBands.count(index) &&
+     output<=-501 && output>=-505 && (-501-output)%2==0) {
+    const auto quarter=size_t((-501-output)/2);
+    QueueSet reads;
+    for(I add=index-3;add<index;++add)
+      for(const auto *table:{&projectedLeft,&projectedRight}) {
+        auto it=table->find(add);
+        if(it==table->end() || it->second.size()<=quarter)continue;
+        auto input=it->second[quarter];
+        for(I slice:slices(input))reads.insert({slice,field(input,"bank")});
+      }
+    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+  }
+#endif
+#ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO
+  // A later add can run on the same columns as the first add. Prefer
+  // independent queues for corresponding quarters of all four operands.
+  if(planner.pipelinedColumns && planner.independentHalfScales &&
+     output<=-760 && output>=-762 && consumersByValue.count(key)) {
+    QueueSet busy;
+    const auto part=size_t(-760-output);
+    for(I user:consumersByValue.at(key)) {
+      if(!localSumRhs.count(user))continue;
+      for(I prev=user-1;prev>=user-2 && projectedRight.count(prev);--prev) {
+        for(auto table:{&projectedLeft,&projectedRight}) {
+          auto it=table->find(prev);
+          if(it==table->end() || it->second.size()<=part)continue;
+          auto home=it->second[part];
+          for(I slice:slices(home))busy.insert({slice,field(home,"bank")});
+        }
+        if(projectedLeft.count(prev))break;
+      }
+    }
+    if(!busy.empty())if(auto home=tryRoutes({},busy,true))return home;
+  }
+#endif
+  // Auxiliary projection drains use independent queues. Prefer keeping
+  // them off the two already bound input routes of the concurrent frame.
+  // This is advisory only. Allocation and replay check full lifetimes.
+  if(planner.columnPipeline && output<=-760 && output>=-762 &&
+     index>=0 && index+1<I(planner.nodes.size()) &&
+     planner.nodes[index].opensActivationWindow) {
+    const auto &consumer=planner.nodes[index+1];
+    if(consumer.activationWindow==index && consumer.function &&
+       consumer.function->hasAttr("ftlpu.column_swiglu")) {
+      std::set<I> busy;
+      for(const auto &input:consumer.inputs)
+        for(auto source:input.refs.producers())
+          if(auto h=cache.find(source);h!=cache.end())
+            for(auto slice:slices(h->second))busy.insert(slice);
+      if(auto home=tryRoutes(busy,{},true))return home;
     }
   }
   if(index>=0 && index<I(planner.nodes.size()) &&
@@ -147,7 +278,7 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                     planner.nodes[index].activationWindow>=0))) {
     const auto &current=planner.nodes[index];
     std::set<I> occupied;
-    std::set<Key> projectionQueues;
+    QueueSet projectionQueues;
     const auto reserve=[&](mlir::DictionaryAttr placement) {
       if(placement)for(auto slice:slices(placement))occupied.insert(slice);
     };
@@ -169,7 +300,12 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
           }
         } else reserve(p);
       }
-      for(auto p:page.out)reserve(p);
+      for(auto p:page.out) {
+        reserve(p);
+        if(planner.columnPipeline)
+          if(auto bands=p.getAs<mlir::ArrayAttr>("projection_row_bands"))
+            for(auto band:bands)reserve(llvm::cast<mlir::DictionaryAttr>(band));
+      }
       occupied.insert(weightSlotSlices.begin(),weightSlotSlices.end());
       // A FIFO gather or mirror can overlap its sibling activation only
       // if the earlier result is not sitting on the gather's read port.
@@ -191,38 +327,40 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       }
     }
     if(!projectionQueues.empty()) {
-      auto trial=request;
-      std::erase_if(trial.candidates,[&](const auto &candidate) {
-        for(I slice:candidate.slices)for(I bank:candidate.banks)
-          if(projectionQueues.count({slice,bank}))return true;
-        return false;
-      });
-      // Different banks have separate ICU queues but share the slice port.
-      // Try disjoint slices first. Keep the queue-only fallback for targets
-      // where a shorter transfer can still fit between two K words.
-      for(bool avoidPeers : {true,false}) {
-        auto preferred=trial;
-        std::erase_if(preferred.candidates,[&](const auto &candidate) {
-          for(I slice:candidate.slices) {
-            if(avoidPeers && occupied.count(slice))return true;
-            for(const auto &q:projectionQueues)if(q.first==slice)return true;
-          }
-          return false;
-        });
-        if(!preferred.candidates.empty())
-          if(auto selected=resources.allocate(preferred))return selected;
+      // Prefer disjoint ports. The queue-only fallback allows a shorter
+      // transfer on the opposite bank to fit between two K words.
+      std::set<I> ports;
+      for(const auto &queue:projectionQueues)ports.insert(queue.first);
+      auto combined=ports;
+      combined.insert(occupied.begin(),occupied.end());
+      if(auto home=tryRoutes(combined))return home;
+      if(auto home=tryRoutes(ports))return home;
+      if(auto home=tryRoutes({},projectionQueues))return home;
+    }
+    if(!occupied.empty())
+      if(auto home=tryRoutes(occupied))return home;
+  }
+  // A split BF16 word is bound before its projection result is allocated.
+  // Prefer a different queue from each reader's provisional drain so that
+  // the projection can capture the original word. Keep the regular request
+  // as the fallback and recheck the final drain against every source.
+  if (weightPingPong && planner.stripedBiasedAttention && output==0 &&
+      index>=0 && index<I(planner.nodes.size()) && prototype &&
+      planner.nodes[index].activationWindow<0 && projectionWordReaders.count(key) &&
+      splitRowProjectionSource(key)) {
+    std::set<Key> drains;
+    for (I reader:projectionWordReaders.at(key)) {
+      const auto &page=planner.nodes.at(reader);
+      if (reader<=index || page.projectionPageFamily<0 || page.parallel>=0)continue;
+      for (I oi=0;oi<I(page.out.size());++oi) {
+        auto result=page.out[oi];
+        if (!result || retainsMxmAccumulator({reader,oi}) ||
+            text(result,"kind")!="fp32_hemisphere_pair_planar")continue;
+        for (I id:slices(result))drains.insert({id,field(result,"bank")});
       }
-      if(!trial.candidates.empty())
-        if(auto selected=resources.allocate(trial))return selected;
     }
-    if(!occupied.empty()) {
-      auto trial=request;
-      std::erase_if(trial.candidates,[&](const auto &candidate) {
-        return llvm::any_of(candidate.slices,[&](I s){return occupied.count(s);});
-      });
-      if(!trial.candidates.empty())
-        if(auto selected=resources.allocate(trial))return selected;
-    }
+    if(!drains.empty())
+      if(auto home=tryRoutes({},drains,true))return home;
   }
   auto baseline=resources.allocate(request);
   if(!tryIndependentOutputRows || !baseline || index<=0 || output<0 || !prototype || tightFitMemory ||
@@ -234,9 +372,7 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
   if(policy && !policy.getValue())return baseline;
 
   const auto ordinary=[](const Node &n) {
-    return n.module && !n.recurrent && !n.nativeChunkwiseState && n.parallel<0 &&
-        n.projectionSolvePeer<0 && n.projectionConvGroup<0 && n.pointwiseGroup<0 &&
-        !n.residentProjectionInput && !n.streamedTransposeJoin;
+    return n.module && independentRegion(n);
   };
   if(!ordinary(node))return baseline;
   I peerIndex=index-1;

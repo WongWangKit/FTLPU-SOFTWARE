@@ -349,12 +349,16 @@ void lower_native_matmul_tiles(mlir::OpBuilder& builder, mlir::Location loc,
             format.getValue() != "fp8_e4m3fn")
             throw std::invalid_argument("unknown native WS weight format");
         const bool raw = format && format.getValue() == "raw_bf16";
+        const auto split=op->getAttrOfType<mlir::IntegerAttr>("second_scale_at");
+        if (op->hasAttr("second_scale_at") && (!split || !split.getType().isSignlessInteger(64) || split.getInt()<=0))
+            throw std::invalid_argument("invalid native W8 scale boundary");
         compiler::matmul::append(program, {raw ? 0u : cycle, edge(op.getLoadOffset()), edge(op.getComputeOffset()),
             bounded(op.getTokens(), UINT32_MAX), static_cast<uint8_t>(bounded(op.getActivationStream(), 63)),
             op.getBuffer(), backend, static_cast<uint16_t>(bounded(op.getAccumulatorRow(), UINT16_MAX)),
             op.getBf16Output(), raw ? rtl::WeightFormat::Bf16Direct :
                 format && format.getValue()=="fp8_e4m3fn" ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
-            raw ? compiler::matmul::Scale::None : compiler::matmul::Scale::TileBf16});
+            raw ? compiler::matmul::Scale::None : compiler::matmul::Scale::TileBf16}, {},
+            split ? bounded(split.getInt(),UINT32_MAX) : 0);
     }
     for (const auto& [unit, program] : programs) {
         const auto words = encode_mxm_program_image({program, 1, false});
@@ -400,6 +404,30 @@ void lower_native_vxm_frames(mlir::OpBuilder& builder, mlir::Location loc,
             command.resident.interval = spacing.getInt();
             command.resident.accumulate = reduce;
             command.resident.output_each = stream;
+        }
+        if (op->hasAttr("ftlpu.column_program")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+            auto attr=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");
+            if (!attr || op.getFrames()!=1 || op.getGlobalWord() || op.getActiveMask() ||
+                mask || !command.resident.output_each || !immediate ||
+                llvm::any_of(local,[](auto x){return x!=0;}) ||
+                llvm::any_of(*immediate,[](auto x){return x!=0;}))
+                throw std::invalid_argument("invalid VXM column domain");
+            auto a=attr.asArrayRef();
+            auto decoded=decode_vxm_program_image(std::vector<uint32_t>(a.begin(),a.end()));
+            if (decoded.second!=1 || decoded.first.runs.size()!=1)
+                throw std::invalid_argument("expected one column program");
+            auto &run=decoded.first.runs.front();
+            if (run.start || run.per_token || !run.command.columns ||
+                run.command.resident.count!=command.resident.count ||
+                run.command.resident.interval!=command.resident.interval ||
+                op.getFrameInterval()<=vxm_column_last_result(*run.command.columns,
+                    command.resident.count,command.resident.interval)+hw::kTileRows)
+                throw std::invalid_argument("inconsistent column timing");
+            command=run.command;
+#else
+            throw std::invalid_argument("experimental VXM column target required");
+#endif
         }
         validate_vxm_command(command);
         const auto frames = op.getFrames(), interval = op.getFrameInterval(), start = op.getCycle();

@@ -135,7 +135,7 @@ inline void append_parameter(MxmProgram& program, unsigned at, rtl::WeightScaleM
 
 // One physical launch for all producers of NMX2. Task templates bind the
 // token count and ping-pong buffer at dispatch, never at graph compile time.
-inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = {})
+inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = {}, unsigned secondScaleAt = 0)
 {
     const auto config = mxm_program_config(program);
     const auto columns = static_cast<std::uint32_t>(config.columns * config.outputs);
@@ -161,7 +161,11 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     // Gapped panels require a run per panel. Repeating by column would
     // interleave several different runs on one queue.
     const auto sweeps = blocks;
-    const auto extra = sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
+    if (secondScaleAt && (t.task || affine || !parameter || t.format!=rtl::WeightFormat::Int8 ||
+                          secondScaleAt<=columns/2 || secondScaleAt>=columns ||
+                          t.load_cycle-t.parameter_cycle!=1))
+        throw std::invalid_argument("invalid native W8 dequant scale transition");
+    const auto extra = (secondScaleAt ? 2 : 0) + sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
     if (program.runs.size() + run_count(t.scale) + extra > kMxmProgramMaxRuns)
         throw std::invalid_argument("native MXM program capacity/stream");
     if (!t.load_cycle || !t.tokens || !t.interval ||
@@ -184,7 +188,14 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     };
     auto& runs = program.runs;
     runs.push_back({MxmStream::Load, t.load_cycle, blocks, step, load, 0, false, t.task});
-    runs.push_back(sweep(0));
+    if (secondScaleAt) {
+        // Load is continuous. Only the parameter bank changes at the
+        // quantization boundary, in decreasing logical column order.
+        append_parameter(program,t.parameter_cycle+columns/2,rtl::WeightScaleMode::Bf16,!t.buffer);
+        runs.push_back({MxmStream::Dequant,t.load_cycle,secondScaleAt,1,dequant});
+        runs.push_back({MxmStream::Dequant,t.load_cycle+secondScaleAt,columns-secondScaleAt,1,
+                        rtl::DequantInstruction{t.format,!t.buffer}.encode()});
+    } else runs.push_back(sweep(0));
     runs.push_back({MxmStream::Compute, t.compute_cycle, count, period, compute, 0, dynamic, t.task});
     runs.push_back({MxmStream::Backend, at, reduce ? 1u : count, reduce ? t.interval : period,
                     word, acc || affine ? 1 : 0, dynamic});

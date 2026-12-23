@@ -45,6 +45,15 @@ inline void emitResidentDomain(mlir::OpBuilder& r, mlir::Location loc,
     field("active_mask",active); field("immediate_mask",mask);
     state.addAttribute("immediate_bits",r.getDenseI32ArrayAttr(immediates));
     state.addAttribute("local_words",r.getDenseI32ArrayAttr(words));
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (command.columns) {
+        VxmProgram image;
+        image.runs.push_back({0,command,false});
+        const auto encoded=encode_vxm_program_image(image);
+        state.addAttribute("ftlpu.column_program",r.getDenseI32ArrayAttr(
+            llvm::SmallVector<int32_t>(encoded.begin(),encoded.end())));
+    }
+#endif
     r.create(state);
 }
 

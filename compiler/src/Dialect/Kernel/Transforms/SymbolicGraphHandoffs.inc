@@ -1203,9 +1203,7 @@ std::optional<ReadPlan> serialMxmColumns(const Tensor &rhs,I k) const {
 mlir::DictionaryAttr serialVectorQueueContract(const Node &node,I operand,llvm::StringRef contract) const {
   if (contract!="read_serial_vector_words") return {};
   mlir::Builder b(&s.context);
-  V peers;
-  for (I i=0;i<I(node.inputs.size());++i)
-    if (separatePlanarPorts(node,operand,i)) peers.push_back(i);
+  const auto peers=concurrentReadPorts(node,operand);
   // The reader cannot move an immutable external operand after ingress.
   // Reserve its queue when placing the producer, even if the graph fits
   // without a tight-memory retry. Disjoint rows do not add a read port.
@@ -1311,6 +1309,11 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
     return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
   }
   if (packedResultSides.count(n)) return "read_local_packed_update";
+  const auto &reader=planner.nodes[n];
+  if(allowProjectionDirect && i<2 && reader.function &&
+     reader.function->hasAttr("ftlpu.column_swiglu") && reader.inputs.size()==2 &&
+     planner.localColumnPair(reader.inputs[0],reader.inputs[1]))
+    return "read_sibling_projection_word";
   if (i==1 && allowFifoIdentity && localRowSum(n,true)) return "read_local_sum_rhs";
   auto selected=specializedTilePort(n,i,allowProjectionDirect,allowReductionDirect);
   if (!selected.empty()) return selected;
@@ -1333,7 +1336,8 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
   // final word: no padding lane can flow into a live result lane.
   const bool gate=node.inputs.size()==1 &&
       llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op).getKind()=="silu";
-  const bool product=i==1 && node.function->hasAttr("ftlpu.resident_narrow_product");
+  const bool product=(i==1 && node.function->hasAttr("ftlpu.resident_narrow_product")) ||
+      node.function->hasAttr("ftlpu.column_swiglu");
   if (allowFifoIdentity && (gate || product) && source.mirroredJoin &&
       (source.gatheredFifo || needsMirroredAssembly(source)) &&
       wanted=="fp16_pair_planar" && text(node.in[i],"hemisphere")=="both" &&
@@ -1425,7 +1429,7 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
         node.outputSlots.size()==1 && node.outputSlots[0].op==node.inputSlots[i][0].op &&
         node.outputs.front().dtype=="f32" && node.outputs.front().shape==V{1,width} &&
         text(node.in[i],"hemisphere")=="both" && v.shape==V{width,width} &&
-        ref.node>=0 && ref.node<n && ref.index==0 && v.refs.isWholeProducer(ref,v.size())) {
+        ref.node>=0 && ref.node<n && ref.index==0) {
       const Key key{ref.node,ref.output};
       const auto &src=planner.nodes.at(ref.node);
       auto *op=node.inputSlots[i].front().op;
@@ -1434,11 +1438,32 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
       const bool ordered=kind && ((kind.getValue()=="add" && (!seed || !seed.getValue())) ||
                                   (kind.getValue()=="max" && seed && seed.getValue()));
       auto reduce=llvm::cast<fc::kernel::VectorAluOp>(op);
+      // Two mirrored columns occupy successive ranges in planar memory.
+      // Only the exact inverse row fold has the same physical read order
+      // as a square score page. Keep the original serial reduction.
+      const auto identity=[&]() {
+        const auto &shape=src.outputs[ref.output].shape;
+        if (shape==v.shape) return v.refs.isWholeProducer(ref,v.size());
+        const I half=width/2;
+        if (!planner.pairSoftmaxRows || width%2 || !half || ref.output!=0 ||
+            src.outputs.size()!=1 || shape!=V{half,2*width} ||
+            src.pairedColumnReader<0 || !src.replicateColumns ||
+            !kind || kind.getValue()!="add" || I(v.refs.size())!=v.size())
+          return false;
+        for (I j=0;j<v.size();++j) {
+          const I row=j/width;
+          const auto x=v.refs[j];
+          const I expected=(row%half)*(2*width)+(row/half)*width+j%width;
+          if (x.node!=ref.node || x.output!=ref.output || x.index!=expected)
+            return false;
+        }
+        return true;
+      };
       if (ordered && reduce.getKind()=="multiply" && reduce.getUseImmediate() &&
           reduce.getImmediate().convertToFloat()==1.f && reduce.getLhs()==reduce.getRhs() &&
           src.module && src.function->hasAttr("ftlpu.tight_serial_schedule") &&
           src.parallel<0 && ref.output>=0 && ref.output<I(src.outputs.size()) &&
-          src.outputs[ref.output].shape==v.shape &&
+          identity() &&
           src.outputs[ref.output].dtype=="f32" && fixedNativeDrain(key) &&
           fixedDrainLayout(key)==std::make_pair(std::string("fp32_quad_planar"),std::string("both")))
         return "read_serial_identity";
@@ -2059,6 +2084,8 @@ bool allReadPageSumPairs(mlir::Value value) {
   });
 }
 
+#include "GraphOperandHandoff.inc"
+
 mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
   namespace plan=fc::plan;
   s.context.getOrLoadDialect<plan::PlanDialect>();
@@ -2170,25 +2197,10 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
             "keep activation reads independent of the next block scale load" : "external input region",empty,ports);
       } else if (node.pairedPageSum || localRowSums.count(n)) {
         for (I group=0;group<v.shape[1]/pairWidth;++group) {
-          auto region=pageSumRegion(v,group);
-          auto view=b.getDictionaryAttr({
-              b.getNamedAttr("kind",b.getStringAttr("fp32_page_sum_pair")),
-              b.getNamedAttr("source_row",b.getI64IntegerAttr(region.row)),
-              b.getNamedAttr("source_column",b.getI64IntegerAttr(region.column)),
-              b.getNamedAttr("rows",b.getI64IntegerAttr(region.rows)),
-              b.getNamedAttr("consumer_pair",b.getI64IntegerAttr(group)),
-              b.getNamedAttr("pair_count",b.getI64IntegerAttr(v.shape[1]/pairWidth))});
-          mlir::NamedAttrList constraints;
-          constraints.set("read_heads",b.getStringAttr("east_and_west_local"));
-          constraints.set("result_heads",b.getStringAttr("opposite"));
-          constraints.set("distinct_from_input",b.getI64IntegerAttr(1-i));
-          if (node.inactiveSumSide>=0 && group+1==v.shape[1]/pairWidth) {
-            constraints.set("inactive_head",b.getStringAttr(node.inactiveSumSide?"west":"east"));
-            constraints.set("inactive_replays_pair",b.getI64IntegerAttr(0));
-          }
-          use(buffers.at(region.source),node.name,port,"direct_read",
-              "each VXM head reads its native FP32 word on independent operand ports",view,
-              constraints.getDictionary(&s.context));
+          const auto transfer=describePageSum(port,group);
+          use(buffers.at(transfer.region.source),node.name,port,"direct_read",
+              "each VXM head reads its native FP32 word on independent operand ports",
+              transfer.view,transfer.ports);
         }
       } else if(i==0 && node.localNormalizationRows) {
         auto ports=b.getDictionaryAttr({b.getNamedAttr("contract",b.getStringAttr("local_sxm_word_input")),
@@ -2199,8 +2211,7 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
       } else if (auto it=planarHandoffs.find(port);
                  it!=planarHandoffs.end() && usesAffineView(port)) {
         llvm::SmallVector<mlir::Attribute> independent;
-        for (I other=0;other<I(node.inputs.size());++other)
-          if (separatePlanarPorts(node,i,other)) independent.push_back(b.getI64IntegerAttr(other));
+        for (I other:concurrentReadPorts(node,i)) independent.push_back(b.getI64IntegerAttr(other));
         auto ports=b.getDictionaryAttr({b.getNamedAttr("distinct_from_inputs",b.getArrayAttr(independent))});
         mlir::NamedAttrList view(fc::analysis::encodePlanarRead(b,it->second.view));
         view.set("kind",b.getStringAttr("affine_word_view"));
@@ -2213,65 +2224,8 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
           auto view=b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr("element_runs")),
               b.getNamedAttr("elements",b.getI64IntegerAttr(v.size())),
               b.getNamedAttr("runs",b.getDenseI64ArrayAttr(runs))});
-          if (!contract.empty()) {
-            mlir::NamedAttrList ports;
-            ports.set("contract",b.getStringAttr(contract));
-            if(contract=="read_local_score_stripes")
-              ports.set("stripe",b.getI64IntegerAttr(scoreStripe.at(src)));
-            if(contract=="read_local_packed_update" && packedChains.count(n)) {
-              const auto &spec=packedChains.at(n);
-              if(i==0)ports.set("column_chain",b.getI64IntegerAttr(spec.columns.at(src)));
-              else ports.set("coefficient_taps",b.getI64IntegerAttr(spec.count));
-            }
-            if(contract=="gather_paired_fifo_rows")
-              ports.set("east_first_rows",b.getI64IntegerAttr(ftlpu::sxm_fifo::width));
-            if(contract=="gather_mirrored_fifo_tiles" || contract=="gather_paired_fifo_rows")
-              ports.set("distinct_destination_queues",b.getBoolAttr(true));
-            if (auto route=scalarPackRoute(src,node,i,contract); !route.empty())
-              ports.set("wide_scalar_pack",b.getStringAttr(route));
-            if (contract=="gather_shared_scalar_table") ports.set("scalar_table",scalarTableGeometry(node,i));
-            if (auto queues=serialVectorQueueContract(node,i,contract)) ports.set("read_queues",queues);
-            if (auto geometry=serialReadGeometry(node,i,contract)) ports.set("planar_read",geometry);
-            if (contract=="read_segmented_mxm_rhs") {
-              ports.set("k_rows_per_head",b.getI64IntegerAttr(v.shape.front()/2));
-              ports.set("distinct_from_mxm_ports",b.getUnitAttr());
-            }
-            if (contract=="read_flash_query_words") {
-              ports.set("local_read",projectionWordOwner(src));
-              ports.set("exclude_flash_workspaces",b.getUnitAttr());
-            }
-            if (contract=="gather_flash_kv_tile" || contract=="read_resident_flash_kv") {
-              const auto layout=fc::plan::flashKvLayout(i);
-              ports.set("lane_axis",b.getStringAttr(layout.laneAxis));
-              ports.set("even_head_side",b.getStringAttr(layout.evenHeadSide));
-              if (contract=="read_resident_flash_kv") ports.set("resident_from",b.getI64IntegerAttr(n-1));
-            }
-            if (contract=="gather_projection_peer_words" || contract=="read_mirrored_projection_words") {
-              ports.set("replica_family",b.getI64IntegerAttr(node.projectionPageFamily));
-              ports.set("local_read",projectionWordOwner(src));
-              if (contract=="gather_projection_peer_words") ports.set("peer_copy",b.getStringAttr("once_per_family"));
-            }
-            if (contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix" ||
-                contract=="read_local_sum_rhs")
-              ports.set("distinct_from_inputs",b.getArrayAttr({b.getI64IntegerAttr(1-i)}));
-            bool gather=contract.starts_with("gather_");
-            use(buffers.at(src),node.name,port,gather?"copy":contract=="stream_transpose_words"?"sr_forward":"direct_read",
-                contract=="read_local_score_stripes" ? "read the native MXM drain on its local hemisphere, one queue pair per chain" :
-                contract=="gather_single_side_projection_input" ? "stage single-sided activation words on the two native MXM read ports" :
-                contract=="read_flash_query_words" ? "read aligned channel words at their producers using queues independent of the other Flash ports" :
-                contract=="read_resident_flash_kv" ? "the preceding Flash tile consumed the same logical K/V view on the same port" :
-                contract=="gather_flash_kv_tile" ? "prepare head-partitioned K/V words in the lane order required by the Flash port" :
-                contract=="gather_projection_peer_words" ? "read each native MXM word locally and copy only its missing peer once per page family" :
-                contract=="gather_scalar_rows" ? "broadcast the selected FP32 scalar to every channel lane of the consumer row" :
-                contract=="gather_scalar_vxm_channels" ? "unpack channel words from the saved producers into the scalar VXM input port" :
-                contract=="gather_reduction_word_lanes" ? "transpose complete mirrored words on the reader side and drain the lanes at the saved scalar offsets" :
-                contract=="gather_scalar_vector_rows" ? "pack complete FP32 reduction rows into the VXM channel-word port" :
-                contract=="gather_scalar_projection_rows" ? "pack complete rows of scalar BF16 tile results into the MXM channel-word port" :
-                contract=="gather_paired_fifo_rows" ? "all paired MXM weight readers consume local rows only, transpose each row tile once on its owning hemisphere" :
-                contract=="gather_mirrored_fifo_tiles" ? "stream complete BF16 transpose tiles across source boundaries using independent MEM read and write queues" :
-                gather?"assemble the saved producer ranges at the consumer port":"read the saved view of the native producer result",
-                view,ports.getDictionary(&s.context));
-          } else use(buffers.at(src),node.name,port,"existing_lowering","specialized reader of this logical region",view,empty);
+          const auto transfer=describeOperand(port,src,contract);
+          use(buffers.at(src),node.name,port,transfer.kind(),transfer.reason(),view,transfer.ports);
         }
       }
     }
@@ -2391,17 +2345,11 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
     auto contract=joinedWordContract(edge,planner.nodes.at(ni),edge.getInputAttr().getInt());
     if (contract.empty()) continue;
     const bool direct=contract=="read_contiguous_vector_rows";
-    edge->setAttr("kind",b.getStringAttr(direct?"direct_read":"copy"));
-    mlir::NamedAttrList ports;
-    ports.set("contract",b.getStringAttr(contract));
-    if (direct) {
-      const auto &reader=planner.nodes.at(ni);
-      V peers;
-      for (I j=0;j<I(reader.inputs.size());++j)
-        if (separatePlanarPorts(reader,edge.getInputAttr().getInt(),j)) peers.push_back(j);
-      ports.set("distinct_from_inputs",b.getDenseI64ArrayAttr(peers));
-    }
-    edge->setAttr("ports",ports.getDictionary(&s.context));
+    auto owner=edge.getBuffer().getDefiningOp<plan::PlanBufferOp>();
+    const Key key{integer(owner,"producer_index"),owner.getOutputAttr().getInt()};
+    const auto transfer=describeOperand({ni,edge.getInputAttr().getInt()},key,contract);
+    edge->setAttr("kind",b.getStringAttr(transfer.kind()));
+    edge->setAttr("ports",transfer.ports);
     const auto reason=direct?"read contiguous producer rows through independent MEM queues":
         contract=="gather_scalar_columns"?"transpose packed producer columns to the scalar VXM input":
         contract=="gather_scalar_word_lanes"?"drain complete producer words to the saved scalar offsets":
@@ -2430,8 +2378,11 @@ void writeSymbolicHandoffs(mlir::ModuleOp module,const fs::path &path) {
 // Both the one-shot pipeline and the standalone placement stage enter here.
 // The latter supplies the parsed module from disk and bypasses plan selection.
 // Match every tile endpoint, including caller-visible uses, to the source Kernel
-// decomposition. This validates membership only; it never chooses a layout.
-void verifyTilePlanCoverage(mlir::ModuleOp module) {
+// decomposition. Verify the descriptor once per source edge and pass the
+// validated contracts straight to the binder. No physical layout is chosen.
+using VerifiedOperands=std::map<mlir::Operation*,OperandHandoff>;
+VerifiedOperands verifyTilePlanCoverage(mlir::ModuleOp module) {
+  VerifiedOperands checked;
   namespace plan=fc::plan;
   std::map<Key,std::set<Key>> internal;
   std::map<Key,ElementRuns> relativeViews;
@@ -2571,7 +2522,7 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
       auto ingress=!out && port.second==0 ? symbolicIngress({port.first,0}) : mlir::DictionaryAttr{};
       if (edge.getPorts().get("c2c_ingress")!=ingress)
         throw std::runtime_error("invalid saved C2C input port at "+edge.getConsumer().str());
-      if (!external.erase(port) || source.first!=-1 || owner.getProducer()!="input."+std::to_string(t.constant) ||
+      if (!edge.getView().empty() || !external.erase(port) || source.first!=-1 || owner.getProducer()!="input."+std::to_string(t.constant) ||
           owner.getBuffer().getType()!=type(&s.context,t) ||
           integer(owner,"source_offset_elements",-1)!=t.sourceOffset ||
           (name ? name.getValue().str() : std::string{})!=t.sourceView ||
@@ -2623,44 +2574,10 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
           if (!first && prior->second!=choice)
             throw std::runtime_error("mixed Flash preparations on one port at "+edge.getConsumer().str());
         }
-        if (contract.empty() ? (bool(saved) || edge.getKind()!="existing_lowering") :
-            (!saved || saved.getValue()!=contract ||
-             edge.getKind()!=(contract.starts_with("gather_") ? "copy" : contract=="stream_transpose_words" ? "sr_forward" : "direct_read")))
+        const auto transfer=describeOperand(port,source,contract);
+        if (edge.getKind()!=transfer.kind() || edge.getPorts()!=transfer.ports)
           throw std::runtime_error("invalid saved tile operand at "+edge.getConsumer().str()+" input "+std::to_string(port.second));
-        if(contract=="read_local_score_stripes" && field(edge.getPorts(),"stripe",-1)!=scoreStripe.at(source))
-          throw std::runtime_error("invalid score stripe in paired window");
-        if(contract=="gather_paired_fifo_rows" &&
-           field(edge.getPorts(),"east_first_rows",-1)!=ftlpu::sxm_fifo::width)
-          throw std::runtime_error("paired FIFO row ownership mismatch at "+edge.getConsumer().str());
-        if((contract=="gather_mirrored_fifo_tiles" || contract=="gather_paired_fifo_rows") &&
-            edge.getPorts().get("distinct_destination_queues")!=s.b.getBoolAttr(true))
-          throw std::runtime_error("FIFO transpose requires disjoint MEM queues at "+edge.getConsumer().str());
-        if(contract=="read_local_packed_update" && packedChains.count(port.first)) {
-          const auto &spec=packedChains.at(port.first);
-          if(port.second==0 ? field(edge.getPorts(),"column_chain",-1)!=spec.columns.at(source)
-                            : field(edge.getPorts(),"coefficient_taps",-1)!=spec.count)
-            throw std::runtime_error("invalid packed scale port at "+edge.getConsumer().str());
-        }
-        auto packRoute=scalarPackRoute(source,planner.nodes[port.first],port.second,contract);
-        if (edge.getPorts().get("wide_scalar_pack")!=(packRoute.empty()?mlir::StringAttr{}:s.b.getStringAttr(packRoute)))
-          throw std::runtime_error("invalid scalar pack route at "+edge.getConsumer().str());
-        if (edge.getPorts().get("read_queues")!=serialVectorQueueContract(planner.nodes[port.first],port.second,contract))
-          throw std::runtime_error("saved serial read queues disagree with Kernel at "+edge.getConsumer().str());
-        if (contract=="gather_shared_scalar_table" &&
-            edge.getPorts().get("scalar_table")!=scalarTableGeometry(planner.nodes[port.first],port.second))
-          throw std::runtime_error("saved scalar broadcast table disagrees with Kernel at "+edge.getConsumer().str());
-        if (edge.getPorts().get("planar_read")!=serialReadGeometry(planner.nodes[port.first],port.second,contract))
-          throw std::runtime_error("saved relative planar word addresses disagree with Kernel at "+edge.getConsumer().str());
-        if ((contract=="gather_projection_peer_words" || contract=="read_mirrored_projection_words") &&
-            (edge.getPorts().get("local_read")!=projectionWordOwner(source) ||
-             field(edge.getPorts(),"replica_family",-1)!=planner.nodes[port.first].projectionPageFamily))
-          throw std::runtime_error("wrong projection word ownership or replica family at "+edge.getConsumer().str());
-        if (contract=="read_flash_query_words" && edge.getPorts().get("local_read")!=projectionWordOwner(source))
-          throw std::runtime_error("wrong Flash query word owner at "+edge.getConsumer().str());
-        if ((contract=="read_local_packed_update" || contract=="read_independent_fp32_matrix" ||
-             contract=="read_local_sum_rhs") &&
-            edge.getPorts().get("distinct_from_inputs")!=s.b.getArrayAttr({s.b.getI64IntegerAttr(1-port.second)}))
-          throw std::runtime_error("contraction Plan must separate both FP32 operand queues");
+        checked.emplace(edge.getOperation(),transfer);
       }
     }
     const bool group=variant && variant.getValue()=="fp32_page_sum_pair";
@@ -2684,6 +2601,7 @@ void verifyTilePlanCoverage(mlir::ModuleOp module) {
   if (!external.empty() || local!=requiredLocal ||
       llvm::any_of(internal,[](const auto &entry){return !entry.second.empty();}))
     throw std::runtime_error("incomplete Plan: missing a Kernel consumer, public output or local SXM input");
+  return checked;
 }
 
 void bindSymbolicHandoffs(mlir::ModuleOp module) {
@@ -2698,7 +2616,7 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
   if (bool(relay) != bool(wide && wide.getValue()))
     throw std::runtime_error("saved graph Plan lacks the selected transport contract or selects an unavailable transport");
   if (relay) peerRelayPlanes=relay.getAs<mlir::DenseI64ArrayAttr>("word_planes");
-  verifyTilePlanCoverage(module);
+  const auto checked=verifyTilePlanCoverage(module);
   constrainedHomes.clear();
   joinedRegions.clear();
   ingressGeometry.clear();
@@ -2796,111 +2714,20 @@ void bindSymbolicHandoffs(mlir::ModuleOp module) {
       auto &mapping=savedViews[port];
       for (size_t j=0;j<runs.size();j+=4)
         mapping.push_back({runs[j],{source.first,source.second,runs[j+1]},runs[j+2],runs[j+3]});
-    }
-    if (edge.getView().getAs<mlir::StringAttr>("kind")==b.getStringAttr("element_runs")) {
-      const Key port{integer(edge,"consumer_index"),edge.getInputAttr().getInt()};
-      auto contract=edge.getPorts().getAs<mlir::StringAttr>("contract");
-      if (contract && (contract.getValue()=="gather_fifo_capture_words" ||
-          contract.getValue()=="read_fifo_east_words" || contract.getValue()=="read_fifo_west_words"))
-        savedFifoReadSides[port.first]=contract.getValue()=="gather_fifo_capture_words"?-1:
-                                       int(contract.getValue()=="read_fifo_west_words");
-      if (contract && (contract.getValue()=="gather_scalar_columns" || contract.getValue()=="gather_scalar_word_lanes" ||
-                       contract.getValue()=="gather_reduction_word_lanes"))
-        scalarColumnGathers.insert({port,source});
-      if (auto route=edge.getPorts().getAs<mlir::StringAttr>("wide_scalar_pack"))
-        selectedPackRoutes[{port,source}]=route.getValue().str();
-      if (contract && port.first>=0 &&
-          contract.getValue()==graphNativeReadPort(planner.nodes[port.first],port.second))
-      {
-        graphNativeReadPorts[port]=contract.getValue().str();
-        if (contract.getValue()=="read_mirrored_matrix_words" || contract.getValue()=="gather_unique_matrix_rows")
-          matrixJoinReadViews[port]=edge.getPorts().getAs<mlir::DictionaryAttr>("planar_read");
-      }
-      else if (contract && (contract.getValue()=="read_mxm_weight_columns" || contract.getValue()=="read_mirrored_product_operand" || contract.getValue()=="read_serial_vector_words" || contract.getValue()=="read_serial_identity" ||
-                            contract.getValue()=="read_mirrored_solve_matrix"))
-        serialMatrixReads[port]={contract.getValue().str(),edge.getPorts().getAs<mlir::DictionaryAttr>("planar_read"),
-                                 edge.getPorts().getAs<mlir::DictionaryAttr>("read_queues")};
-      else if (contract && contract.getValue()=="read_contiguous_vector_rows") {
-        auto runs=edge.getView().getAs<mlir::DenseI64ArrayAttr>("runs");
-        const auto &reader=planner.nodes.at(port.first);
-        V peers;
-        for (I j=0;j<I(reader.inputs.size());++j) if (separatePlanarPorts(reader,port.second,j)) {
-          peers.push_back(j);
-          competingReadPorts[source].insert({port.first,j});
-        }
-        if (edge.getPorts().get("distinct_from_inputs")!=b.getDenseI64ArrayAttr(peers))
-          throw std::runtime_error("saved contiguous row read lost its independent ports at "+reader.name);
-        contiguousRowReads[port]={source,runs.asArrayRef()[1]/s.target.memory().bytes_per_word};
-      }
-      else if (contract && contract.getValue()=="read_local_packed_update") boundPackedUpdates.insert(port.first);
-      else if (contract && contract.getValue()=="read_mirrored_mxm_lhs") mxmWholeLhsReads.insert(port);
-      else if (contract && contract.getValue()=="gather_shared_scalar_table")
-        plannedScalarTables[port]=edge.getPorts().getAs<mlir::DictionaryAttr>("scalar_table");
-      else if (contract && contract.getValue()=="read_partitioned_k_sum") mxmPartialReads.insert(port);
-      else if (contract && contract.getValue()=="read_segmented_mxm_rhs") {
-        auto runs=edge.getView().getAs<mlir::DenseI64ArrayAttr>("runs").asArrayRef();
-        mxmRhsReads[port][source]=V(runs.begin(),runs.end());
-      } else if (contract && contract.getValue()=="read_flash_query_words")
-        flashQueryReaders[source].insert(port.first);
-      else if (contract && (contract.getValue()=="read_resident_flash_kv" || contract.getValue()=="gather_flash_kv_tile")) {
-        flashKvPreparation[port]=field(edge.getPorts(),"resident_from",-1);
-        // The FU always reads the designated K/V port, including on reuse.
-        explicitGathers.insert(port);
-      } else if (contract && contract.getValue()=="read_local_sum_rhs") {
-        const auto &node=planner.nodes.at(port.first);
-        if(!localRowSum(port.first,true))
-          throw std::runtime_error("unproved local sum RHS at "+node.name);
-        auto region=pageSumRegion(node.inputs.at(1),0,node.pairedColumnReader==1);
-        if (port.second!=1 || source!=region.source ||
-            !localSumRhs.emplace(port.first,region).second)
-          throw std::runtime_error("invalid native sum RHS at "+node.name);
-        const auto r=node.inputs[0].refs.front();
-        const Key peer{r.node,r.output};
-        independentMatrixPeers[source].insert(peer);
-        independentMatrixPeers[peer].insert(source);
-      } else if (contract && contract.getValue()=="read_independent_fp32_matrix") {
-        independentMatrixPorts[port]=source;
-        const auto peer=planner.nodes[port.first].inputs[1-port.second].refs.front();
-        independentMatrixPeers[source].insert({peer.node,peer.output});
-      } else if (contract && (contract.getValue()=="gather_projection_peer_words" ||
-                             contract.getValue()=="read_mirrored_projection_words")) {
-        stripedProjectionPorts.insert(port);
-        projectionWordOwners[source]=edge.getPorts().getAs<mlir::DictionaryAttr>("local_read");
-      } else if (contract && contract.getValue()=="read_repeated_projection_row")
-        repeatedProjectionRows.insert(port);
-      else if (contract && contract.getValue()=="read_projection_words")
-        projectionWordReaders[source].insert(port.first);
-      else if (edge.getKind()=="copy") explicitGathers.insert(port);
-      else if (contract && contract.getValue()=="read_paired_projection_word") pairedProjectionReads.insert(port);
-      else if (contract && (contract.getValue()=="read_striped_conv_window" || contract.getValue()=="read_planar_conv_window"))
-        convWindowReads[port]=contract.getValue()=="read_striped_conv_window";
-      else if (edge.getKind()=="direct_read")
-        stateFeedbackReads[port]={source,contract && (contract.getValue()=="read_gate_row" ||
-                                                       contract.getValue()=="read_packed_coefficient_row")};
+      if (port.first>=0) bindOperandHandoff(checked.at(edge.getOperation()),runs);
       continue;
     }
     if (edge.getView().getAs<mlir::StringAttr>("kind")==b.getStringAttr("fp32_page_sum_pair")) {
-      const auto view=edge.getView();
-      const auto coord=[&](llvm::StringRef key){return view.getAs<mlir::IntegerAttr>(key).getInt();};
       const I consumer=integer(edge,"consumer_index");
-      const I arg=edge.getInputAttr().getInt(),group=coord("consumer_pair");
+      const I arg=edge.getInputAttr().getInt(),group=field(edge.getView(),"consumer_pair",-1);
       const auto &node=planner.nodes.at(consumer);
-      const auto &producer=planner.nodes.at(source.first);
-      const auto &operand=node.inputs.at(arg);
-      const PageSumRegion region{source,coord("source_row"),coord("source_column"),coord("rows")};
-      const auto element=[&](I index) {
-        const auto ref=operand.refs[index];
-        return fc::plan::PageSumElement{{ref.node,ref.output},ref.index};
-      };
-      const auto inactive=edge.getPorts().getAs<mlir::StringAttr>("inactive_head");
-      const I head=inactive ? (inactive.getValue()=="west" ? 1 : 0) : -1;
-      if ((!node.pairedPageSum && !localRowSum(consumer)) || edge.getConsumer()!=node.name || owner.getProducer()!=producer.name ||
-          coord("pair_count")!=operand.shape.at(1)/pairWidth ||
-          head!=(group+1==coord("pair_count") ? node.inactiveSumSide : -1) ||
-          !fc::plan::matchesPageSumRegion(operand.shape,producer.outputs.at(source.second).shape,pairWidth/2,
-                                         group,region,element))
+      if ((!node.pairedPageSum && !localRowSum(consumer)) || edge.getConsumer()!=node.name ||
+          owner.getProducer()!=planner.nodes.at(source.first).name)
+        throw std::runtime_error("invalid partial-sum operand at "+node.name);
+      const auto transfer=describePageSum({consumer,arg},group);
+      if (source!=transfer.region.source || edge.getView()!=transfer.view || edge.getPorts()!=transfer.ports)
         throw std::runtime_error("stored partial-sum region does not match its Kernel operand: "+node.name);
-      if (!pageSumReads.emplace(PageSumPort{consumer,arg,group},region).second)
+      if (!pageSumReads.emplace(PageSumPort{consumer,arg,group},transfer.region).second)
         throw std::runtime_error("duplicate FP32 page-sum input pair");
       continue;
     }

@@ -1,0 +1,389 @@
+// Lower an entire terminal chain of split projection sums in one transaction.
+// Leave the original program intact unless both the column graph and every
+// physical port in the replacement can be proven from the linked schedule.
+void fuseTerminalPageSums() {
+#ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO
+  // A BF16-only NVX2 header must fail at build time if this option is requested.
+  static_assert(requires { ftlpu::vxm_column_pairs(ftlpu::rtl::Format::Fp32); });
+  using Op=mlir::Operation*;
+  using End=fc::target::StreamEndpoint;
+  using Dir=fc::target::StreamDirection;
+  using Input=ftlpu::VxmColumnInput;
+  using S=ftlpu::VxmColumnSource;
+  using F=ftlpu::rtl::Format;
+  using O=ftlpu::rtl::VxmOperation;
+  const I word=s.target.memory().bytes_per_word, count=word/4;
+  const I sl=s.target.throughput().tile_rows, refill=physicalIcuRefill();
+  const I n=planner.nodes.size();
+  if(!planner.pipelinedColumns || !planner.independentHalfScales ||
+     !weightPingPong || terminalBands.empty() || !graphScheduleEnabled ||
+     !graphScheduleBoundary.empty() || word%8 || count<=0 ||
+     s.target.streams().streams_per_direction!=32)return;
+  I first=*terminalBands.begin()-3;
+  if(first<0 || n-first<4 || (n-first)%4)return;
+  std::map<I,llvm::json::Object*> info;
+  for(auto &v:nodeRanges)if(auto obj=v.getAsObject())
+    if(auto id=obj->getInteger("node"))info[*id]=obj;
+  const bool narrow=!terminalBands.count(n-1);
+  const I stop=n-(narrow?4:0);
+  for(I i=first;i<n;++i) {
+    auto &u=planner.nodes[i];
+    I stage=(i-first)%4;
+    if(!info.count(i) || !info[i]->getInteger("nominal_start") ||
+       !u.function || u.deviceTaskDrain || u.parallel>=0 || u.activationWindow>=0 ||
+       u.function->hasAttr("ftlpu.imem_drain_after") ||
+       u.outputs.size()!=1 || u.outputs[0].shape!=V{i<stop?word:word/2,2*word} ||
+       u.outputs[0].dtype!=(stage==3?"bf16":"f32") ||
+       u.inputs.size()!=(stage==3?1:2) || retainedOutputHomes.count({i,0}))return;
+    if(stage && (u.inputs[0].refs.empty() || u.inputs[0].refs.front().node!=i-1))return;
+    if(stage<3) {
+      auto it=consumersByValue.find({i,0});
+      if(!u.projectionPageSum || it==consumersByValue.end() ||
+         it->second.size()!=1 || !llvm::is_contained(it->second,i+1) ||
+         (i<stop && (!projectedRight.count(i) || (!stage && !projectedLeft.count(i)))))return;
+    } else if(!pairedSumRounds.count(i) || (i<stop && !terminalBands.count(i)) ||
+              consumersByValue.count({i,0}) || !last.count({i,0}) || last.at({i,0})!=n)return;
+  }
+  auto start=[&](I i){return *info.at(i)->getInteger("nominal_start");};
+  const I begin=start(first);
+  std::vector<Op> obsolete,frames,mem;
+  for(auto &op:s.function.front()) {
+    if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
+      if(integer(&op,"end")<=begin)continue;
+      if(integer(&op,"start")<begin || !line.getName().starts_with("mem_materialize."))return;
+    } else {
+      if(!op.hasAttr("cycle") || integer(&op,"cycle")<begin)continue;
+      if(llvm::isa<fc::schedule::MemTransferOp>(op))mem.push_back(&op);
+      else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op))frames.push_back(&op);
+      else return;
+      if(op.hasAttr("delay3") || op.hasAttr("runtime_prefetch") ||
+         op.hasAttr("weight_ready_cycle"))return;
+    }
+    obsolete.push_back(&op);
+  }
+  if(I(frames.size())!=n-first)return;
+  auto cycle=[](Op p){return integer(p,"cycle");};
+  llvm::sort(frames,[&](Op a,Op b){return cycle(a)<cycle(b);});
+  I moves=0,cut=s.cursor;
+  for(auto &r:s.transportDomains) {
+    auto obj=r.getAsObject();
+    if(!obj || !obj->getInteger("start"))return;
+    if(*obj->getInteger("start")<begin){if(moves)return;continue;}
+    const I i=stop+std::max<I>(0,moves/2-1);
+    if(!narrow || moves>=8 || obj->getInteger("byte_planes")!=4 ||
+       obj->getInteger("vectors")!=word/2 || obj->getString("phase")!=llvm::StringRef(planner.nodes[i].name))
+      return;
+    cut=std::min(cut,*obj->getInteger("start"));
+    ++moves;
+  }
+  if(moves!=(narrow?8:0))return;
+  using Port=std::tuple<I,I,I>;
+  auto port=[](Op p){return Port{integer(p,"hemisphere"),integer(p,"bank"),integer(p,"slice")};};
+  auto addr=[](Op p){return integer(p,"address");};
+  auto stream=[](Op p){return integer(p,"packed_stream");};
+  auto read=[](Op p){return p->getAttrOfType<mlir::StringAttr>("opcode").getValue()=="read";};
+  // Retain the exact linked byte planes. The original NVX1 chain changes
+  // hemisphere at every operation, including the last RNE conversion.
+  using Key4=std::tuple<I,I,I,I>; // node, physical side, head, operand (2=output)
+  std::map<Key4,std::vector<Op>> planes;
+  std::array<std::vector<Op>,8> tail;
+  std::array<std::vector<Op>,2> tailOut;
+  for(I i=first;i<n;++i) {
+    auto p=frames[i-first];
+    bool round=(i-first)%4==3;
+    if(cycle(p)<start(i) || (i+1<n && cycle(p)>=start(i+1)) ||
+       integer(p,"frames")!=1 || integer(p,"resident_count")!=(i<stop?count:count/2) ||
+       integer(p,"global_word")!=(round?353:614) || integer(p,"active_mask")!=255 ||
+       p->hasAttr("ftlpu.column_program"))return;
+  }
+  for(auto p:mem) {
+    if(integer(p,"address_stride")!=1 || integer(p,"group_count")!=1 ||
+       integer(p,"wave_count")!=1)return;
+    I side=integer(p,"hemisphere"),sr=stream(p);
+    if(side<0 || side>1)return;
+    if(cycle(p)>=cut) {
+      if(!narrow)return;
+      if(read(p) && integer(p,"repeat_count")==word/2) {
+        for(I j=0;j<moves;++j) {
+          auto &r=*s.transportDomains[s.transportDomains.size()-moves+j].getAsObject();
+          if(cycle(p)>=*r.getInteger("start") && cycle(p)<*r.getInteger("end") &&
+             r.getInteger("source_row")==addr(p) && r.getInteger("source_bank")==integer(p,"bank") &&
+             r.getString("source_side")==llvm::StringRef(side?"west":"east"))
+            tail[j].push_back(p);
+        }
+      }
+      if(!read(p) && cycle(p)>=cycle(frames.back()) && integer(p,"repeat_interval")==6 &&
+         sr/2==(1-side)*4)tailOut[side].push_back(p);
+      continue;
+    }
+    I i=first;
+    while(i+1<stop && start(i+1)<=cycle(p))++i;
+    if(integer(p,"repeat_count")!=count || integer(p,"repeat_interval")!=6)return;
+    if(read(p)) {
+      I pos=sr-32-16*side;
+      if(pos<0 || pos>=16)return;
+      planes[{i,side,pos/4,(pos%4)/2}].push_back(p);
+    } else {
+      I pos=sr-8*(1-side);
+      if(pos<0 || pos>=8)return;
+      planes[{i,side,pos/2,2}].push_back(p);
+    }
+  }
+  auto order=[](std::vector<Op> &ps,I width){
+    if(I(ps.size())!=width)return false;
+    llvm::sort(ps,[](Op a,Op b){return integer(a,"slice")<integer(b,"slice");});
+    for(I b=0;b<width;++b)
+      if(integer(ps[b],"slice")!=integer(ps.front(),"slice")+b ||
+         integer(ps[b],"bank")!=integer(ps.front(),"bank") ||
+         integer(ps[b],"address")!=integer(ps.front(),"address"))return false;
+    return true;
+  };
+  for(auto &[key,ps]:planes)
+    if(!order(ps,(std::get<0>(key)-first)%4==3 && std::get<3>(key)==2?2:4))return;
+  for(I i=first;i<stop;++i)for(I side=0;side<2;++side)for(I h=0;h<4;++h) {
+    for(I arg=0;arg<3;++arg)if(((i-first)%4!=3 || arg!=1) && !planes.count({i,side,h,arg}))return;
+    if((i-first)%4) {
+      auto a=planes.at({i-1,side,h,2}).front(),b=planes.at({i,side,h,0}).front();
+      if(port(a)!=port(b) || addr(a)!=addr(b))return;
+    }
+  }
+  if(narrow) {
+    for(auto &ps:tail)if(!order(ps,4))return;
+    for(auto &ps:tailOut)if(!order(ps,2))return;
+  }
+
+  struct Transfer { Op original; I at,sr,offset; };
+  struct Frame {
+    I launch,interval;
+    ftlpu::VxmCommand cmd;
+    std::vector<Transfer> transfers;
+  };
+  std::vector<Frame> program;
+  std::map<I,std::pair<I,I>> windows;
+  std::map<Port,I> freeAt;
+  std::map<Port,std::vector<std::pair<I,I>>> outputs;
+  I now=begin;
+  for(I i=first;i<n;i+=4) {
+    const bool partial=i==stop;
+    const I base=now;
+    for(I h=0;h<4;++h) {
+      Frame f{};
+      ftlpu::VxmColumnProgram graph{};
+      std::map<Port,I> used;
+      // Each chain consumes four independent FP32 words. Queue reuse
+      // constrains the sampling edge, not the entire preceding operation.
+      for(I side=0;side<(partial?1:2);++side) {
+        const I outSide=partial?h/2:side;
+        auto &out=partial?tailOut[outSide]:planes.at({i+3,side,h,2});
+        std::array<Input,4> operands;
+        std::array<I,4> samples;
+        for(I arg=0;arg<4;++arg) {
+          auto &in=partial?tail[2*arg+h/2]:
+             planes.at({i+std::max<I>(0,arg-1),arg==2?1-side:side,h,arg?1:0});
+          I src=integer(in.front(),"hemisphere"), offset=partial?h%2*count:0;
+          I sample=(s.target.memory().slices_per_hemisphere+s.group-1)/s.group;
+          V hops;
+          for(Op p:in) {
+            auto hop=s.target.transport_latency(End::Mem,End::VxmInput,Dir::West,integer(p,"slice"));
+            if(!hop)return;
+            hops.push_back(*hop);
+            sample=std::max<I>(sample,used[port(p)]+*hop);
+            for(auto [a,b]:outputs[port(p)])
+              if(addr(p)+offset<b && a<addr(p)+offset+count)return;
+          }
+          I pair=8*src+2*arg;
+          operands[arg]={S::Stream,unsigned(pair),F::Fp32};
+          samples[arg]=sample;
+          for(I b=0;b<4;++b) {
+            I t=sample-hops[b];
+            f.transfers.push_back({in[b],t,32+2*pair+b,offset});
+            used[port(in[b])]=t+count+refill;
+          }
+        }
+        unsigned ready=0;
+        for(unsigned j=0;j<4;++j) {
+          unsigned col=unsigned(4*side)+j;
+          auto &c=graph.columns[col];
+          c.active=true;
+          c.op=j==3?O::Bypass:O::Add;
+          I issue=j?ready+1:samples[0]+1;
+          if(j!=3)issue=std::max(issue,samples[j+1]+1);
+          else {
+            c.emit=true;
+            c.output=F::Bf16;
+            c.output_pair=unsigned((1-outSide)*4);
+            for(auto p:out) {
+              auto hop=s.target.transport_latency(End::VxmResult,End::Mem,Dir::East,integer(p,"slice"));
+              if(!hop)return;
+              issue=std::max<I>(issue,used[port(p)]-*hop);
+            }
+          }
+          if(issue>ftlpu::kVxmColumnMaxIssue ||
+             (j && issue-ready-1>ftlpu::kVxmColumnMaxDelay))return;
+          c.issue=unsigned(issue);
+          if(j)c.lhs={S::Column,col-1,F::Fp32};
+          else {
+            c.lhs=operands[0];
+            c.lhs.delay=unsigned(issue-1-samples[0]);
+          }
+          if(j<3) {
+            c.rhs=operands[j+1];
+            c.rhs.delay=unsigned(issue-1-samples[j+1]);
+          }
+          if(std::max(c.lhs.delay,c.rhs.delay)>ftlpu::kVxmColumnMaxDelay)return;
+          ready=ftlpu::vxm_column_result(c);
+        }
+        for(I b=0;b<2;++b) {
+          Op p=out[b];
+          I hop=*s.target.transport_latency(End::VxmResult,End::Mem,Dir::East,integer(p,"slice"));
+          I offset=partial?h%2*count:0;
+          outputs[port(p)].emplace_back(addr(p)+offset,addr(p)+offset+count);
+          f.transfers.push_back({p,ready+hop,8*(1-outSide)+b,offset});
+        }
+      }
+      auto &cmd=f.cmd;
+      cmd.resident.config={};
+      cmd.resident.output=true;
+      cmd.resident.output_each=true;
+      cmd.resident.count=count;
+      cmd.resident.interval=1;
+      cmd.columns=graph;
+      ftlpu::validate_vxm_command(cmd);
+      f.interval=ftlpu::vxm_column_last_result(graph,count,1)+sl+1;
+      I earliest=begin;
+      for(auto &t:f.transfers)earliest=std::max(earliest,freeAt[port(t.original)]-t.at);
+      // Adjacent quarters with the same physical column program and
+      // compatible ports can form one uninterrupted II=1 row domain.
+      if(h && !partial) {
+        auto &prev=program.back();
+        const I offset=prev.cmd.resident.count;
+        std::vector<std::uint32_t> a,b;
+        ftlpu::encode_vxm_columns(a,*prev.cmd.columns);
+        ftlpu::encode_vxm_columns(b,graph);
+        if(prev.launch+offset>=earliest && a==b &&
+           offset+count<=ftlpu::kVxmResidentMaxCount) {
+          for(auto t:f.transfers) {
+            t.at+=offset;
+            freeAt[port(t.original)]=prev.launch+t.at+count+refill;
+            prev.transfers.push_back(t);
+          }
+          prev.cmd.resident.count+=count;
+          prev.interval+=count;
+          ftlpu::validate_vxm_command(prev.cmd);
+          now+=count;
+          continue;
+        }
+      }
+      now=std::max(now,earliest);
+      f.launch=now;
+      for(auto &t:f.transfers)
+        freeAt[port(t.original)]=now+t.at+count+refill;
+      now+=f.interval;
+      program.push_back(std::move(f));
+    }
+    windows.emplace(i,std::make_pair(base,now));
+  }
+  I end=now;
+  for(auto [port,t]:freeAt)end=std::max<I>(end,t-refill+sl-1);
+  if(end>=s.cursor)return;
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // Run already materialized reductions during the final, input-only
+  // MXM sweep. The first reverse result occupies the same SRs as the
+  // vector inputs and is an absolute end to this opportunity. Keep the
+  // complete frame, MEM tails, and all superlanes inside the free region.
+  auto overlapPrefix=[&] {
+    I cut=0;
+    const I flight=physicalStreamFlight();
+    for(auto &op:s.function.front())
+      if(auto tl=llvm::dyn_cast<fc::schedule::TimelineOp>(op))
+        if(tl.getName().starts_with("c2c.window.binding:"))
+          cut=std::max(cut,integer(&op,"end"));
+    if(!cut || cut+2*flight>=begin)return;
+    I limit=begin,launch=cut+flight+1;
+    std::vector<Op> concurrent;
+    for(auto &op:s.function.front()) {
+      if(!op.hasAttr("cycle") || cycle(&op)>=begin)continue;
+      if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+        if(integer(&op,"group_count")!=1 || integer(&op,"wave_count")!=1)return;
+        I release=cycle(&op)+(m.getRepeatCount()-1)*I(m.getRepeatInterval())+1+
+            (op.hasAttr("delay3")?3:1)*(sl-1)+refill;
+        if(release<=cut)continue;
+        if(!read(&op)) {
+          if(cycle(&op)<cut)return;
+          limit=std::min(limit,cycle(&op)-flight);
+        } else if(stream(&op)>=s.target.streams().streams_per_direction)return;
+        concurrent.push_back(&op);
+      } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(cycle(&op)+integer(&op,"frame_interval")+flight>cut)return;
+      } else if(llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+        auto name=op.getAttrOfType<mlir::StringAttr>("backend");
+        if(!name)return;
+        if(name.getValue()=="acc_out") {
+          I first=cycle(&op)+integer(&op,"compute_offset")+
+              fc::target::NativeProjectionTiming::resultOffset();
+          if(first+integer(&op,"tokens")+flight>cut)
+            limit=std::min(limit,first-flight);
+        }
+      } else return;
+    }
+    I split=begin;
+    for(auto &f:program) {
+      I t=launch+f.launch-begin;
+      if(t+f.interval>limit)break;
+      bool ok=true;
+      for(const auto &r:f.transfers) {
+        auto src=r.original;
+        I first=t+r.at;
+        if(first+count+sl-1>limit){ok=false;break;}
+        for(auto peer:concurrent) {
+          if(port(peer)==port(src)) {
+            I time=cycle(peer),span=(integer(peer,"repeat_count")-1)*integer(peer,"repeat_interval")+1;
+            if((time+span+refill>first && time<first+count+refill) ||
+               ((!read(peer) || !read(src)) &&
+                addr(peer)<addr(src)+r.offset+count &&
+                addr(src)+r.offset<=addr(peer)+(integer(peer,"repeat_count")-1)*integer(peer,"address_stride")))
+              ok=false;
+          }
+          if(integer(peer,"hemisphere")==integer(src,"hemisphere") && stream(peer)==r.sr &&
+             cycle(peer)<first+count+flight &&
+             cycle(peer)+(integer(peer,"repeat_count")-1)*integer(peer,"repeat_interval")+1+flight>first)
+            ok=false;
+        }
+      }
+      if(!ok)break;
+      split=f.launch+f.interval;
+    }
+    if(split==begin || split>=now)return;
+    const I saving=split-begin;
+    auto move=[&](I x){return x<split?launch+x-begin:x-saving;};
+    for(auto &f:program)f.launch=move(f.launch);
+    for(auto &[owner,range]:windows) {
+      range.first=move(range.first);
+      range.second=move(range.second-1)+1;
+    }
+    end-=saving;
+  };
+  overlapPrefix();
+#endif
+  for(auto &f:program) {
+    fc::schedule::emitResidentDomain(s.b,s.loc,f.cmd,1,f.interval,f.launch);
+    for(auto &t:f.transfers) {
+      auto p=s.b.clone(*t.original);
+      s.set(p,"cycle",f.launch+t.at);
+      s.set(p,"packed_stream",t.sr);
+      s.set(p,"address",addr(t.original)+t.offset);
+      s.set(p,"repeat_interval",1);
+      s.set(p,"repeat_count",count);
+    }
+  }
+  for(Op p:obsolete)p->erase();
+  for(I j=0;j<moves;++j)s.transportDomains.pop_back();
+  for(auto [owner,range]:windows)for(I j=0;j<4;++j) {
+    auto &record=*info.at(owner+j);
+    record["nominal_start"]=range.first;
+    record["nominal_end"]=owner+4==n?end:range.second;
+    record["column_reduction_owner"]=owner;
+  }
+  s.cursor=end;
+#endif
+}

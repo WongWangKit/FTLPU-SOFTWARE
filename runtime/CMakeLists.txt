@@ -14,6 +14,9 @@ target_include_directories(gdn_vector32_solve_test PRIVATE
 add_test(NAME gdn_vector32_solve_test COMMAND gdn_vector32_solve_test
     "${CMAKE_CURRENT_BINARY_DIR}/gdn_vector32_solve_results")
 
+if(FTLPU_EXPERIMENTAL_PAGE_HOLD)
+    add_compile_definitions(FTLPU_EXPERIMENTAL_PAGE_HOLD=1)
+endif()
 add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
@@ -210,6 +213,12 @@ target_link_libraries(common_overlap_link_test PRIVATE ftlpu_software)
 add_executable(binary_barrier_test tests/runtime/binary_barrier_test.cpp)
 target_link_libraries(binary_barrier_test PRIVATE ftlpu_software)
 add_test(NAME binary_barrier_test COMMAND $<TARGET_FILE:binary_barrier_test>)
+
+if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    add_executable(nvx2_overlap_test tests/runtime/nvx2_overlap_test.cpp)
+    target_link_libraries(nvx2_overlap_test PRIVATE ftlpu_software)
+    add_test(NAME nvx2_overlap_test COMMAND $<TARGET_FILE:nvx2_overlap_test>)
+endif()
 
 add_executable(native_compute_image_test tests/runtime/native_compute_image_test.cpp)
 target_link_libraries(native_compute_image_test PRIVATE ftlpu_software)

@@ -838,6 +838,18 @@ void graphFields(PF &f, bool load, mlir::DictionaryAttr &zero, std::set<I> &defe
   f.fieldIO(load, "policies", planner.policies);
   f.fieldIO(load, "argument_count", planner.argumentCount);
   f.fieldIO(load, "mxm_buffer_overlap", planner.mxmBufferOverlap);
+  // Older Stream files predate column fusion and use the original scheduler.
+  auto columnFlag = [&](llvm::StringRef name, bool &value) {
+    if (load && !f.fields.get(name))
+      value = false;
+    else if (load || value)
+      f.fieldIO(load, name, value);
+  };
+  columnFlag("column_input_overlap", planner.columnInputOverlap);
+  columnFlag("column_pipeline", planner.columnPipeline);
+  columnFlag("pipelined_columns", planner.pipelinedColumns);
+  columnFlag("split_mxm_results", planner.splitMxmResults);
+  columnFlag("independent_half_scales", planner.independentHalfScales);
   f.fieldIO(load, "distributed_conv_output", planner.distributedConvOutput);
   f.fieldIO(load, "used_alternate_sum_pages", planner.usedAlternateSumPages);
   f.fieldIO(load, "tight_fit_memory", tightFitMemory);

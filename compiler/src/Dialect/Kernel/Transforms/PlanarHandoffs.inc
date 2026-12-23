@@ -111,7 +111,7 @@ void bindSymbolicWordRead(fc::plan::PlanHandoffOp edge,Key source,Key port,ReadP
 }
 
 // The failed allocation has committed no address. Apply the alternative that
-// Kernel â†’ Plan declared for this result before asking for a single-side home.
+// Kernel ¡ú Plan declared for this result before asking for a single-side home.
 bool selectPeerFallback(Key source) {
   const auto alt=peerAlternatives.find(source);
   if (alt==peerAlternatives.end() || alt->second!="local_read_peer_staging") return false;

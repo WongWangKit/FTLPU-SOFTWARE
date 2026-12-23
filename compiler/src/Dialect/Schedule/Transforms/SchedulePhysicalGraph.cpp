@@ -21,6 +21,9 @@ public:
 #include "WideBf16ProductSchedule.inc"
 #include "RotaryTilePipeline.inc"
 #include "PhysicalStreamGraph.inc"
+#include "LoadedPanelPipeline.inc"
+#include "ColumnPageReduction.inc"
+#include "ElasticPageCuts.inc"
 #include "ScheduleStreamRegions.inc"
 };
 } // namespace

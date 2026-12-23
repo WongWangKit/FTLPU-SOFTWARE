@@ -121,6 +121,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const int64_t m = mAttr.getInt();
     const int64_t n = nAttr.getInt();
     const int64_t k = kAttr.getInt();
+    const auto secondScales=op.getConfigAttr().getAs<mlir::DenseF32ArrayAttr>("rhs_second_scales");
+    const auto scaleSplit=op.getConfigAttr().getAs<mlir::IntegerAttr>("rhs_scale_split");
     const auto blockScales = op.getConfigAttr().getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
     if (op.getConfigAttr().get("rhs_block_scales") && (!blockScales
         || (!weightType.getElementType().isInteger(8) &&
@@ -627,6 +629,18 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             // physical K tile. Keep the Plan's activation/scale/result homes.
             const auto weightKind = weightPlacement.getAs<mlir::StringAttr>("kind");
             using WS = target::NativeProjectionTiming;
+            if (scaleSplit || secondScales) {
+                if (!scaleSplit || !secondScales || !weightKind ||
+                    weightKind.getValue()!="w8a16_mxm_weight_striped" || fp8Blocks ||
+                    !inputType.getElementType().isBF16() || stripeCount!=1 ||
+                    op.getConfigAttr().contains("yield_before_final_compute") || !WS::fits(target) ||
+                    !op.getConfigAttr().contains("acc_reduction") || !op.getConfigAttr().contains("split_mxm_results") ||
+                    secondScales.size()*2!=blockScales.size() || scaleSplit.getInt()<=tile/2 ||
+                    scaleSplit.getInt()>=tile || (n!=2*tile && n!=4*tile) ||
+                    home.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=blockScales.size()+secondScales.size() ||
+                    llvm::any_of(secondScales.asArrayRef(),[](float x){return !std::isfinite(x) || x<=0.f;}))
+                    return op.emitOpError("invalid native W8 split scale binding");
+            }
             if (weightKind && weightKind.getValue() == "w8a16_mxm_weight_striped" &&
                 inputType.getElementType().isBF16() && stripeCount == 1 &&
                 !op.getConfigAttr().contains("yield_before_final_compute") &&
@@ -717,8 +731,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         // Keep both output pairs below the VXM's second hemisphere
                         // input ports while the activation and projection overlap.
                         const bool pairedPorts=op.getConfigAttr().contains("paired_activation_ports");
-                        const int64_t resultPort=(productWindow?44:48)+
-                            ((dualDrain || pairedPorts)?2*owners.local(g):0);
+                        // Keep a full FP32 return lane per local MXM for the
+                        // entire invocation, even for two-byte BF16 bursts.
+                        const bool splitResults=op.getConfigAttr().contains("split_mxm_results");
+                        if (splitResults && (!activationWindow || !productWindow || pairedPorts ||
+                            unitsPerSide!=2 || target.streams().streams_per_direction!=32 ||
+                            target.throughput().mxm_result_streams!=4))
+                            return op.emitOpError("invalid independent MXM result route");
+                        const int64_t resultPort=splitResults ?
+                            44-4*owners.local(g) :
+                            (productWindow?44:48)+((dualDrain || pairedPorts)?2*owners.local(g):0);
                         const int64_t result = compute + WS::resultOffset();
                         for (int64_t side = 0; side < 2; ++side) {
                             if (2*g + (reverse && reverse.getValue() ? 1-side : side) >= liveTiles) continue;
@@ -733,6 +755,16 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             };
                             for (int byte = 0; byte < 2; ++byte) {
                                 read(parameter,planes[byte],scaleBase+(g*2+side)*reductionBlocks+kb,
+                                    (activationWindow?28:productWindow?10:1)+byte,1,1,0,scaleBank);
+                                op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
+                            }
+                            const auto secondWord=g*2+side-n/(2*tile);
+                            const bool switchScale=scaleSplit && secondWord>=0;
+                            if (switchScale) for (int byte=0;byte<2;++byte) {
+                                // Parameter bytes use the same physical route as the
+                                // first scale. Preload the inactive bank mid-sweep.
+                                read(parameter+tile/2,planes[byte],
+                                    scaleBase+blockScales.size()+secondWord*reductionBlocks+kb,
                                     (activationWindow?28:productWindow?10:1)+byte,1,1,0,scaleBank);
                                 op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
                             }
@@ -768,6 +800,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 kb % target.throughput().mxm_weight_buffers,
                                 fp8Blocks ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
                                 reduction, accumulatorBase, !fp32Partial);
+                            if (switchScale) op->getPrevNode()->setAttr("second_scale_at",scaleSplit);
                             if (last) {
                                 const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
                                 for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
@@ -820,6 +853,35 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // the next load uses an alternate buffer or unit.
                             if (successor == mm::Prefetch::PairedEgress)
                                 cursor += m; // different unit, no same-ACC dependency
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+                            // At steady state each buffer is reused every two
+                            // K steps. The first shifted write reaches the
+                            // array after dequantization. The last activation
+                            // of the old panel must already have left it at
+                            // that edge. The two streams have identical skew.
+                            else if (successor == mm::Prefetch::NextK && pingPong &&
+                                     activationWindow && !fp8Blocks && !scaleSplit &&
+                                     m == tile && !(m%2) && reductionBlocks>1 &&
+                                     rtl::Config::accumulator_banks==2 &&
+                                     rtl::Config::read_to_write%2 &&
+                                     target.throughput().mxm_weight_buffers==2 &&
+                                     chain && !(paired && !dualDrain && startsReduction && !endsReduction &&
+                                        chain.getAs<mlir::IntegerAttr>("total_k").getInt()<2*k) &&
+                                     !op.getConfigAttr().contains("resident_k_chain") &&
+                                     (!paired || (broadcast &&
+                                        (dualDrain || !endsReduction || kb+2<reductionBlocks)))) {
+                                const int64_t reuse=compute-cursor+m+1-
+                                    WS::loadOffset-rtl::Config::dequant_stages;
+                                // Keep successive row-zero reads on the same
+                                // bank phase. A pending write is on the other
+                                // bank (odd read-to-write distance).
+                                auto step=std::max({period,(reuse+1)/2,
+                                    int64_t(rtl::Config::read_to_write+1),tile});
+                                step+=step%2;
+                                cursor+=std::min(step,WS::prefetchPeriod(
+                                    tile,m,period,compute-cursor,false));
+                            }
+#endif
                             else
                                 cursor += WS::prefetchPeriod(tile, m, period, compute - cursor,
                                     fp8Blocks && !paired && successor != mm::Prefetch::NextUnit);

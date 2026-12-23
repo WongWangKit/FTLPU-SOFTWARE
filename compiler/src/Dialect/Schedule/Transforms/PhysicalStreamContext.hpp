@@ -1,4 +1,5 @@
 #pragma once
+#include "../../Kernel/Transforms/PhysicalResourceCalendar.hpp"
 #include "ftlpu/compiler/Dialect/Stream/Transforms/physical_graph.hpp"
 #include "ftlpu/compiler/Native/vxm_capabilities.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
@@ -674,7 +675,8 @@ static bool hasResidentNativeRoute(Node &node) {
   return !native.empty() && llvm::all_of(native, [](auto tile) {
     return tile.getActivationStream() == 30 &&
            (tile.getResultStream() == 44 ||
-            (tile.getUnitId() % 2 == 1 && tile.getResultStream() == 46)) &&
+            (tile.getUnitId() % 2 == 1 &&
+             (tile.getResultStream() == 46 || tile.getResultStream() == 40))) &&
            (tile.getWeightStream() == 24 || tile.getWeightStream() == 26);
   });
 }
@@ -689,6 +691,8 @@ struct PhysicalGraph {
     return value.constant >= 0 && value.constant < argumentCount;
   }
   bool mxmBufferOverlap = false;
+  bool columnInputOverlap = false, columnPipeline = false;
+  bool pipelinedColumns = false, splitMxmResults = false, independentHalfScales = false;
   bool persistentState = false;
   bool hasAttention = false;
   llvm::json::Array strategySelections;
@@ -1696,81 +1700,42 @@ struct PhysicalContext {
   std::vector<Tensor> inputs;
   llvm::json::Array nodeRanges;
 
-  // A region is translated rigidly. Its instructions keep their relative
-  // issue times, data paths and local loop domains. Only the boundary moves.
-  struct PhysicalRegion {
-    using Window = std::pair<I, I>;
-    using Intervals = std::map<I, I>;
-    std::map<std::string, Window> windows;
-    std::map<std::string, Intervals> streamIntervals;
-    static void insertInterval(Intervals &intervals, I begin, I end) {
-      auto it = intervals.lower_bound(begin);
-      if (it != intervals.begin() && std::prev(it)->second >= begin)
-        it = std::prev(it);
-      while (it != intervals.end() && it->first <= end) {
-        begin = std::min(begin, it->first);
-        end = std::max(end, it->second);
-        it = intervals.erase(it);
-      }
-      intervals.emplace_hint(it, begin, end);
-    }
-    template <class F>
-    void visitReservations(const std::string &key, Window envelope, F visit) const {
-      // An open boundary may retain a live token through an apparent gap.
-      // Closed kernels own their routes end to end. Every forward event (and
-      // each tap/consumer) already reserves the full fabric flight time.
-      if (closed) {
-        auto streams = streamIntervals.find(key);
-        if (streams != streamIntervals.end()) {
-          for (const auto &[start, end] : streams->second)
-            visit(start, end);
-          return;
-        }
-      }
-      visit(envelope.first, envelope.second);
-    }
-    // Per bank, each tile-row bucket tracks its first and last read/write.
-    // Unknown address domains conservatively cover every bucket of the bank.
-    using RowBucket = std::pair<std::string, I>;
-    struct RowTouches {
-      std::optional<Window> reads, writes;
-    };
-    std::map<RowBucket, RowTouches> rows;
-    I first = std::numeric_limits<I>::max(), end = 0;
-    std::string fenceReason;
-    // Supplied by the caller for an entire SRAM-to-SRAM kernel or transport.
-    // A sliced schedule may carry an unrepresented live SR across the cut.
-    bool closed = false;
-    bool usesVxmState = false;
-    bool needsOriginalOrder(const std::string &resource) const {
-      if (!closed)
-        return true;
-      if (resource.starts_with("mem.") || resource.starts_with("sr."))
-        return false;
-      if (resource == "vxm.chain")
-        return usesVxmState;
-      return true;
-    }
-    bool empty() const { return windows.empty(); }
-    void reserve(const std::string &key, I from, I until) {
-      auto [it, inserted] = windows.emplace(key, Window{from, until});
-      if (!inserted) {
-        it->second.first = std::min(it->second.first, from);
-        it->second.second = std::max(it->second.second, until);
-      }
-    }
-  };
+  using ResourceCalendar=fc::analysis::PhysicalResourceCalendar;
+  using PhysicalRegion=ResourceCalendar::Region;
+  ResourceCalendar resourceCalendar;
+  I physicalRowQuantum=0;
+  bool separatePlanarStreamDirections=false;
 
-  std::map<std::string, I> physicalRelease;
-  // Coalesced reservations allow a later independent, closed kernel to fit
-  // entirely in a previously unused interval without interleaving its macros.
-  std::map<std::string, std::map<I, I>> physicalCalendar;
-  std::map<std::string, I> physicalOrderedRelease;
-  std::map<PhysicalRegion::RowBucket, std::pair<I, I>> physicalRowRelease;
-  // Use one partition for all regions that can share this calendar.
-  I physicalRowQuantum = 0;
-  I physicalFence = 0;
-  bool separatePlanarStreamDirections = false;
+  void fencePhysicalRegions(I end) { resourceCalendar.reset(end); }
+
+  I physicalStreamFlight() const {
+    const auto &ports=s.target.streams();
+    return 2*ports.system_register_columns+ports.mem_boundary_register_columns;
+  }
+
+  // A candidate with an existing partner or persistent state cannot be
+  // recolored or moved independently, even if all its SRAM rows are free.
+  static bool independentRegion(const Node &node) {
+    return !node.recurrent && !node.nativeChunkwiseState && node.parallel<0 &&
+        node.projectionSolvePeer<0 && node.projectionConvGroup<0 && node.pointwiseGroup<0 &&
+        !node.residentProjectionInput && !node.streamedTransposeJoin;
+  }
+
+  static bool physicalTimelineFence(llvm::StringRef name) {
+    // Linked iMEM markers may include the parent kernel's dotted prefix.
+    return name.starts_with("imem.drain.") || name.contains(".imem.drain.") ||
+           name.starts_with("c2c.window.binding:") || name=="common_barrier.drain_cost";
+  }
+
+  static bool physicalBindingFence(fc::schedule::BindingOp bind) {
+    return integer(bind.getOperation(),"ready_cycle") ||
+           field(bind.getPlacement(),"page_rows") || bind->hasAttr("runtime_prefetch");
+  }
+
+  static bool physicalPageFence(mlir::Operation *op) {
+    return op->hasAttr("weight_page") || op->hasAttr("runtime_prefetch") ||
+           op->hasAttr("weight_ready_cycle");
+  }
 
   // Physical regions contain already relocated ICU domains. Changing a
   // region's anchor must move every FU, stream and timing annotation together.
@@ -1791,6 +1756,7 @@ struct PhysicalContext {
     };
     std::vector<Column> fifoColumns;
     I panelConsumer = -1;
+    bool columnInputs = false;
     // A single passive tap can drain before its concurrent peer exchange.
     I tapEnd = -1;
     V peerSlices;

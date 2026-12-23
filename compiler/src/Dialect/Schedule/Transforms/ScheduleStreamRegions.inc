@@ -1419,6 +1419,9 @@
       residentOutputs.push_back(J{{"index",i},{"shape",s.array(value.shape)},{"dtype",value.dtype},
           {"storage","native_sram"},{"gathered",false},{"segments",std::move(segments)}});
     }
+    pipelineLoadedPanels();
+    fuseTerminalPageSums();
+    compactResidentPageCuts();
     s.b.create<mlir::func::ReturnOp>(s.loc);
     (*s.module)->setAttr("ftlpu.graph_lowering",
                          s.b.getStringAttr("native_cpp"));

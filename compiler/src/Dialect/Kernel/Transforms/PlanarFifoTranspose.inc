@@ -1,29 +1,72 @@
-// Retain a complete word when a preceding stretch of independent native
-// frames can hide its capture. Logical panels keep their individual SSA uses.
-bool reserveCaptureWord(I ni) {
+static bool captureFrameCandidate(const Node &v) {
+  return v.module && v.residentComputeRegion && !v.deviceTaskDrain && v.parallel<0 &&
+         v.activationWindow<0 && !v.residentAttention && v.projectionConvGroup<0;
+}
+
+// Use the same structural limits for speculative route selection and
+// binding. This is only a candidate until captureInFrame proves every beat.
+I captureFrameStart(I ni) {
   const auto &a=planner.nodes[ni];
   const I word=s.target.memory().bytes_per_word;
   if(!weightPingPong || s.target.streams().streams_per_direction!=32 ||
      ni<2 || ni+1>=I(planner.nodes.size()) || !a.residentComputeRegion ||
      a.deviceTaskDrain || a.drainedFifoTile || a.activationWindow>=0 || a.parallel>=0 ||
      !a.gatheredFifo || a.mirroredJoin || a.outputs.size()!=5 ||
-     a.fifoPanelRows*5!=word || a.inputs.size()!=1 || !a.in.empty())return false;
+     a.fifoPanelRows*5!=word || a.inputs.size()!=1 || !a.in.empty())return -1;
   auto &b=planner.nodes[ni+1];
   if(!b.gatheredFifo || !b.mirroredJoin || b.inputs.size()!=1 ||
      b.deviceTaskDrain || b.drainedFifoTile || b.parallel>=0 || b.activationWindow>=0 ||
-     b.inputs[0].refs.empty())return false;
+     b.inputs[0].refs.empty())return -1;
   const auto &source=a.inputs.front();
   if(source.external() || source.dtype!="bf16" || source.shape!=V{word,word} ||
-     source.refs.empty() || source.refs.producers().size()!=1)return false;
+     source.refs.empty() || source.refs.producers().size()!=1)return -1;
   I first=ni;
-  while(first>0) {
-    const auto &v=planner.nodes[first-1];
-    if(!v.module || !v.residentComputeRegion || v.deviceTaskDrain || v.parallel>=0 ||
-       v.activationWindow>=0 || v.residentAttention || v.projectionConvGroup>=0)break;
-    --first;
-  }
+  while(first>0 && captureFrameCandidate(planner.nodes[first-1]))--first;
   if(ni-first<3 || source.refs.front().node<0 || source.refs.front().node>=first ||
-     first<1 || !planner.nodes[first-1].gatheredFifo)return false;
+     first<1 || !planner.nodes[first-1].gatheredFifo)return -1;
+  return first;
+}
+
+// A split unary frame takes its second pair of inputs from the previous
+// writer's auxiliary outputs. Keep its queues clear of the next FIFO read
+// when the normal allocator can satisfy every existing lifetime and port.
+std::set<I> preferredCaptureExclusions(I index,I output) {
+  if(!weightPingPong || !planner.quarterFifoPanels ||
+     index<=0 || index+2>=I(planner.nodes.size()) || output>-501)return {};
+  const auto &node=planner.nodes[index];
+  auto fn=node.function;
+  if(!fn || !captureFrameCandidate(node) || node.inputs.size()!=1 || node.outputs.size()!=1 ||
+     node.outputs[0].dtype!="f32")return {};
+  const I slot=-500-output;
+  auto planes=fn->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+  if(!planes || slot>=I(planes.size()) || slot%2!=1 || planes.asArrayRef()[slot]!=4)return {};
+  const I donor=fn->hasAttr("ftlpu.stream_quarter_pairs")?index:index+1;
+  const auto &frame=planner.nodes[donor];
+  auto reader=frame.function;
+  if(!reader || !reader->hasAttr("ftlpu.stream_quarter_pairs") ||
+     !reader->hasAttr("ftlpu.previous_row_chain_input") ||
+     (donor!=index && !fn->hasAttr("ftlpu.keep_row_chain_output")))return {};
+  I next=donor;
+  while(next<I(planner.nodes.size()) && captureFrameCandidate(planner.nodes[next]))++next;
+  if(next<=donor+1 || next+1>=I(planner.nodes.size()) || captureFrameStart(next)<0)return {};
+  const auto ref=planner.nodes[next].inputs.front().refs.front();
+  auto from=cache.find({ref.node,ref.output});
+  if(from==cache.end() || !from->second)return {};
+  const auto ids=slices(from->second);
+  std::set<I> busy(weightSlotSlices.begin(),weightSlotSlices.end());
+  busy.insert(ids.begin(),ids.end());
+  return busy;
+}
+
+// Retain a complete word when a preceding stretch of independent native
+// frames can hide its capture. Logical panels keep their individual SSA uses.
+bool reserveCaptureWord(I ni) {
+  const I first=captureFrameStart(ni);
+  if(first<0)return false;
+  const auto &a=planner.nodes[ni];
+  auto &b=planner.nodes[ni+1];
+  const auto &source=a.inputs.front();
+  const I word=s.target.memory().bytes_per_word;
   I end=ni+1;
   for(I i=0;i<5;++i) {
     const Key k{ni,i};

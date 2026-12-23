@@ -43,6 +43,18 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
             const auto [vxm, rows] = decode_vxm_program_image(image.words);
             for (const auto& run : vxm.runs) {
                 const auto& cmd = run.command.resident;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                if (run.command.columns) {
+                    // The common drain guard already includes superlane skew.
+                    // The final execute pulse may precede the last ALU by
+                    // many hops. Reserve through the last result on SL0.
+                    const auto count = cmd.count * (run.per_token ? rows : 1u);
+                    const auto last = std::uint64_t(run.start) +
+                        vxm_column_last_result(*run.command.columns, count, cmd.interval);
+                    visit("NVX2", image.unit, std::uint64_t(run.start), last);
+                    continue;
+                }
+#endif
                 reserve("NVX1", run.start, std::uint64_t(cmd.count) * (run.per_token ? rows : 1),
                         cmd.interval, 0);
             }
@@ -98,6 +110,32 @@ inline const BinaryTimeline* common_page_window(const BinaryProgram& program,
     return selected;
 }
 
+// The one-edge window encodes a HOLD before the next logical issue, not
+// a drained ingress. Recognize only a complete experimental page table.
+// The compiler asks this question before setting transport_overlap_protocol.
+inline bool frozen_page_program(const BinaryProgram& program)
+{
+#if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    if (!program.common_barrier_protocol || program.weight_page_uses.empty())
+        return false;
+    for (const auto& w : program.timelines)
+        if (w.name.starts_with("c2c.window.binding:") &&
+            (w.end_cycle <= w.start_cycle || w.end_cycle - w.start_cycle != 1))
+            return false;
+    for (const auto& use : program.weight_page_uses)
+        if (!use.runtime_prefetch || !common_page_window(program, use)) return false;
+    bool mxm = false, nvx2 = false;
+    visit_native_issue_windows(program, [&](std::string_view kind, auto, auto, auto) {
+        mxm |= kind == "NMX2";
+        nvx2 |= kind == "NVX2";
+    });
+    return mxm && nvx2;
+#else
+    (void)program;
+    return false;
+#endif
+}
+
 // A stop inside a multi-page task must be a declared page rendezvous. Each
 // NMX2 descriptor owns its entire admission-to-last-issue span, including
 // repeat gaps. NVX1 backpressure has no such fixed end. A mixed task
@@ -120,7 +158,7 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
     bool valid = true;
     auto first_vector = std::numeric_limits<std::uint64_t>::max();
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1") {
+        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX2") {
             first_vector = std::min(first_vector, begin);
             return;
         }
@@ -144,6 +182,7 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         program.max_cycle > std::numeric_limits<std::uint32_t>::max()) return {};
     const auto guard = common_compute_drain_guard(program.hardware);
     if (!guard) return {};
+    const bool frozen = frozen_page_program(program);
     MixedPageFloors floors;
     for (const auto& use : program.weight_page_uses) {
         // A startup load is not an executed barrier. Do not infer a cut
@@ -151,21 +190,42 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         if (!use.runtime_prefetch || use.ready_cycle >= program.max_cycle) return {};
         const auto* window = common_page_window(program, use);
         if (!window || window->start_cycle >= window->end_cycle ||
-            window->end_cycle - window->start_cycle < guard) return {};
+            (!frozen && window->end_cycle - window->start_cycle < guard)) return {};
         auto& ready = floors[window->end_cycle];
         ready = std::max(ready, use.ready_cycle);
     }
-    if (floors.size() < 2) return {};
+    if (floors.size() < 2 && !frozen) return {};
     bool valid = true, mxm = false;
-    std::set<std::uint64_t> vectors;
+    // NVX2 validates all columns and fixed issue times, including the
+    // last result. It neither waits for data nor retries a failed read.
+    // NVX1 can stall, so its presence still serializes the entire epoch.
+    // Both kinds must respect the guard and stop-to-ready exclusion.
+    std::set<std::uint64_t> vectors, untimed;
+    bool timedColumns=false;
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1") vectors.insert(begin);
-        else mxm = true;
+        if (std::string_view(kind) == "NVX1") {
+            vectors.insert(begin);
+            untimed.insert(begin);
+        } else if (std::string_view(kind) == "NVX2") {
+            vectors.insert(begin);
+            timedColumns=true;
+        } else mxm = true;
         // Includes all repeats, even an apparently idle gap inside a run.
         const auto next = floors.upper_bound(begin);
-        if (next != floors.end() && last >= next->first - guard) valid = false;
+        if (next == floors.end()) return;
+        // Only deterministic NMX2 descriptors may straddle a held edge.
+        // Keep the binary's all-superlane NVX2 exclusion and the legacy
+        // backpressure guard for NVX1, including very early first stops.
+        if (frozen && std::string_view(kind) == "NMX2") return;
+        const auto tail = frozen && std::string_view(kind) == "NVX2"
+            ? std::uint64_t(program.hardware.tile_rows) : guard;
+        if (next->first <= tail || last >= next->first - tail) valid = false;
     });
     if (!valid || !mxm || vectors.empty()) return {};
+    // A backpressured legacy vector run cannot be proven idle from its
+    // issue count. It may only appear after the entire frozen domain.
+    if (frozen && !untimed.empty() && *untimed.begin() <= floors.rbegin()->first)
+        return {};
     std::uint64_t previous = 0;
     bool serial = false, early = false;
     for (auto& [stop, ready] : floors) {
@@ -173,8 +233,8 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         // same-C consumer, is not the legacy prefix equality case.
         const auto next = vectors.lower_bound(stop);
         if (next != vectors.end() && *next <= ready) return {};
-        const auto first = vectors.lower_bound(previous);
-        if (first != vectors.end() && *first < stop) {
+        const auto first = untimed.lower_bound(previous);
+        if (first != untimed.end() && *first < stop) {
             ready = stop;
             serial = true;
         } else {
@@ -183,11 +243,12 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         }
         previous = stop;
     }
-    return serial && early ? floors : MixedPageFloors{};
+    return (frozen || (early && (serial || timedColumns))) ? floors : MixedPageFloors{};
 }
 
 inline bool native_page_overlap_supported(const BinaryProgram& program)
 {
+    if (frozen_page_program(program)) return !mixed_page_floors(program).empty();
     return native_prefix_covers_pages(program) || drained_mxm_page_stops(program).has_value()
         || !mixed_page_floors(program).empty();
 }

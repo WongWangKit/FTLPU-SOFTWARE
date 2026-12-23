@@ -1,0 +1,78 @@
+{
+  "sheet": "H3",
+  "order": 10013,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "性能优化",
+    "updated": "2026-12-23",
+    "blocker": "",
+    "next_action": "含外存仍受权重供给限制。继续评估传输重叠和页布局，保持原有 FIFO 深度、带宽和精度。",
+    "reviewer": "",
+    "software": "独立实验 18bee540f279 · 编译器 45e0163f9da8",
+    "cmodel": "独立实验 393d76c57744 · runner 95d1870e14b1",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-hold-20261223/device/device-audit.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-hold-20261223/device/actual/task0/runtime_icu_programs/index.csv",
+    "command": "python -B validation/h3_page_hold_evidence.py --baseline ../vxm-sum-20261223/device --candidate device --reference reference.f32 --require-net-90",
+    "mac": "54.34682% / 88.72769%"
+  },
+  "data": {
+    "id": "H3-FFN-NVX2-HOLD-S320",
+    "model": "MiniMax H3",
+    "scope": "完整 FFN 换页冻结与 W2 并行 · S320 · NVX2 实验",
+    "shape": "BF16 [320,5376] → 28672 → 14336 → BF16 [320,5376]",
+    "target": "LPU-MAX FIFO · NVX2 实验分支（非默认硬件） · 4 MXM · 16 VXM",
+    "precision": "W8 分块权重、BF16 激活、FP32 累加",
+    "result": "原生 W8 逐位一致，净 MXM 达 90%。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 332372,
+    "mxm": "55.23931% / 90.18479%",
+    "vxm": "4.36860% / 7.13226%",
+    "timing": "含外存 / 净 332,372 / 203,582 拍。4 MXM 55.23931% / 90.18479%，16 VXM 4.36860% / 7.13226%，有效 MAC 54.34682% / 88.72769%。总窗 [0,332372)，调用 [13189,332372)，初装 13,189，纯等页 115,601，诊断回读另计 11,200 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "净窗口 229,361 → 203,582 拍，节省 25,779。纯等页增加 21,432 拍，含外存 336,719 → 332,372 拍，变化 -4,347 拍（-1.29%）。",
+    "todo": "含外存仍受权重供给限制。继续评估传输重叠和页布局，保持原有 FIFO 深度、带宽和精度。",
+    "review": "两版相同 Plan、219 个输入和原生 W8 参考。45 块 SwiGLU 每块单遍、II=1，保留两次 BF16 舍入，SXM 零发令。1,720,320 项输出零位差。",
+    "detail": "净双空闲 27,177 → 2,802 拍。跨页双空闲 21,286 → 236。W2 归约指令 35 → 28。MXM 与 VXM 有效同拍 16,204 → 17,116。",
+    "pipeline": "Pipeline Viewer",
+    "segments": "实际 ICU 程序索引",
+    "step2": "验收记录与命令",
+    "step3": "逐块流水与性能归因",
+    "trace_scope": "第 0 层完整 FFN，BF16 [320,5376] 输入输出，无持久状态。LPU-MAX FIFO、NVX2 列流水、W8 权重。只验实验分支的 CModel，未验 RTL、综合或完整模型。",
+    "idle": null,
+    "total_window": 332372,
+    "net_window": 203582
+  },
+  "meta": {
+    "id": {
+      "series": "H3 · NVX2 实验",
+      "previous": "minimax_h3/H3-OMNI-FFN"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-hold-20261223/device/actual/runtime.pipeline.csv",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 79592e46b5dc8951be9c5c245e90ae3da37dd29676208d5c3116cea8805636eb",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-hold-20261223/device/actual/task0/runtime_icu_programs/index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-hold-20261223/device/device-audit.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-vxm-hold-ffn_s320.md"
+    }
+  }
+}

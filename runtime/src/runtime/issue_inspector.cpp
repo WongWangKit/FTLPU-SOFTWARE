@@ -403,7 +403,8 @@ std::optional<std::vector<MemIssueRun>> inspect_mem_macro_runs(
     for (const auto& span : *spans) {
         const auto mem = isa::decode_mem_instruction(words64(queue.commands[span.command_index]));
         runs.push_back({span.first, span.last, mem.stream,
-            mem.opcode == MemOpcode::Gather ? std::optional<std::size_t>(mem.map_stream) : std::nullopt, span.stride});
+            mem.opcode == MemOpcode::Gather ? std::optional<std::size_t>(mem.map_stream) : std::nullopt,
+            span.stride, mem.delay3});
     }
     return runs;
 }

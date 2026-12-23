@@ -230,6 +230,17 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
             }
           if (resident) padded=sliceRows(source,ref.index/tile,live);
         }
+        if (!resident && alignPackedWeights && alignedProductTails.count(ref.node) &&
+            writer.residentActivationTileCommands==1 &&
+            source.shape==V{live,tile} && source.dtype=="bf16" && !ref.index) {
+          resident=true;
+          for(I row=0;row<live;++row)for(I col=0;col<tail;++col) {
+            const auto value=input.refs[(t+row)*k+first+col];
+            if(value.node!=ref.node || value.output!=ref.output || value.index!=row*tile+col)
+              resident=false;
+          }
+          if(resident)padded=source;
+        }
         if (!resident) {
           auto rectangle=sliceColumns(sliceRows(input,t,live),first,tail);
           auto features=planarGatherTranspose(p+".features",std::move(rectangle),live,false);
@@ -323,6 +334,14 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   // Check the logical word mapping before tiling; the handoff verifier
   // independently checks actual mirrored ports before accepting this plan.
   const bool segmentedActivation = [&] {
+    // Preserve the existing W8 grouping and accumulator chain for direct
+    // column drains. Segmented input selects a different row tiling before
+    // the physical word owners and the final projection ports are known.
+    if (columnStreams && !input.external() && !input.refs.empty()) {
+      const auto src=input.refs.front();
+      if (src.node>=0 && nodes.at(src.node).function &&
+          nodes.at(src.node).function->hasAttr("ftlpu.column_swiglu")) return false;
+    }
     if ((!limits.allow_bands && !attributes.get("acc_reduction")) || !blockScales ||
         quantizeActivation || input.external() ||
         input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
@@ -434,6 +453,37 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     if(auto source=attributes.getAs<mlir::StringAttr>("graph_full_projection_name"))
       recordPaging(source.str());
     const I band=physical.band_columns;
+    // A paired W8 stripe is ordered E0,W0,E1,W1. Keep quantization words
+    // intact. A partial Up word also owns the first lanes of Gate, so pair
+    // this boundary word with the final partial Gate word separately.
+    V packedWords;
+    if(columnPairW1 && packedActivationRegion && input.external() && weight.external() &&
+       weight.dtype=="i8" && keepAcc && narrowFinalPageSum && blockScales &&
+       !tailPair && activationPages.empty() && band==4*tile && m==tile &&
+       tile==target.memory().bytes_per_word && target.throughput().mxms_per_hemisphere==2 &&
+       k%tile==0 && n%2==0 && blockScales.size()==((n+tile-1)/tile)*(k/tile)) {
+      const I full=(n/2)/tile,tail=(n/2)%tile;
+      if(full>=2 && full%2==0 && (tail==0 || tail>tile/2)) {
+        const I gate=full+(tail!=0);
+        for(I i=0;i<full;i+=2)
+          packedWords.insert(packedWords.end(),{i,i+1,gate+i,gate+i+1});
+        if(tail)packedWords.insert(packedWords.end(),{full,gate+full});
+      }
+    }
+    // N is packed as two logical halves. A word of the second half
+    // can straddle two quantization blocks. Preserve both scale tables
+    // and the exact reversed-N transition in the native load.
+    const I shift=alignPackedWeights && !packedWords.empty() && (n/2)%tile ?
+        tile-(n/2)%tile : 0;
+    const I halfWords=(n/2+tile-1)/tile;
+    // Weights quantized separately for each half use the same physical
+    // placement but already have one scale per aligned word.
+    const bool splitScales=shift && !independentHalfScales;
+    if(independentHalfScales && packedActivationRegion && blockScales) {
+      if(packedWords.empty() || 2*halfWords*(k/tile)!=blockScales.size())
+        throw std::runtime_error("unsupported independent W8 scale count");
+      usedIndependentScales=true;
+    }
     const bool independent=tailPair && keepAcc && band==4*tile &&
         n>band && n%band>0 && n%band<=tile && k%groupK==0 &&
         k==2*groupK && m==tile && activationPages.empty() &&
@@ -457,9 +507,32 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       const bool bilateral=!narrowFinalPageSum && !shortBiasedAttention && pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
           target.memory().hemispheres==2 && target.streams().streams_per_direction>=24 && width>=pair;
       const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
-      const I storedWidth=jointTail ? pair : bilateral ? paired : width;
+      const I storedWidth=shift ? ((width+tile-1)/tile)*tile : jointTail ? pair : bilateral ? paired : width;
       std::optional<Tensor> slicedWeight;
-      if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
+      if(!packedWords.empty()) {
+        auto &b=slicedWeight.emplace();
+        b.shape={k,storedWidth};
+        b.dtype=weight.dtype;
+        b.constant=weight.constant;
+        b.sourceContiguous=false;
+        b.sourceOffset=weight.sourceOffset+packedWords.at(column/tile)*tile;
+        b.sourceView=weight.sourceView+(shift?"/aligned_pair_words@":"/pair_words@")+std::to_string(weight.sourceOffset)+":"+
+            std::to_string(n)+","+std::to_string(tile)+","+std::to_string(storedWidth);
+        if(!weight.hasUnboundPayload()) {
+          if(I(weight.data.size())!=k*n)throw std::runtime_error("invalid packed W8 payload");
+          b.data.resize(b.size(),0);
+        }
+        for(I offset=0;offset<width;offset+=tile) {
+          const I index=packedWords.at((column+offset)/tile);
+          const I from=index*tile-(index>=halfWords?shift:0);
+          const I len=shift?std::min(tile,n/2-index%halfWords*tile):std::min(tile,width-offset);
+          if(from+len>n)throw std::runtime_error("invalid packed W8 word");
+          b.sourceView+=","+std::to_string(from);
+          if(!b.data.empty())
+            for(I r=0;r<k;++r)
+              std::memcpy(b.data.data()+r*storedWidth+offset,weight.data.data()+r*n+from,len);
+        }
+      } else if (band<n || storedWidth!=width) slicedWeight=sliceColumns(weight,column,storedWidth,true);
       const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
       Tensor bandOutput=output;
       bandOutput.shape={m,storedWidth};
@@ -485,13 +558,21 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           const auto ref=input.refs[col];
           if(ref.node<0 || ref.output || ref.index) {matched=false;break;}
           const auto &source=nodes.at(ref.node);
-          matched=source.pairedColumnReader>=0 && source.outputs.size()==1 &&
-              source.outputs.front().shape==V{tile/2,2*tile} &&
-              source.outputs.front().dtype=="bf16" && source.replicateColumns;
+          // Both forms produce a complete mirrored word. The split
+          // producer packs the second half into the next column, while
+          // column programs drain a row-major word. The physical linker
+          // still proves the two owners and their actual ports.
+          const bool split=source.pairedColumnReader>=0 && source.replicateColumns &&
+              source.outputs.size()==1 && source.outputs.front().shape==V{tile/2,2*tile};
+          const bool whole=columnStreams && source.residentActivationTileCommands==1 &&
+              source.function && source.function->hasAttr("ftlpu.column_swiglu") &&
+              source.outputs.size()==1 && source.outputs.front().shape==V{tile,tile};
+          matched=(split || whole) && source.outputs.front().dtype=="bf16";
           for(I row=0;matched && row<tile;++row)for(I lane=0;lane<tile;++lane) {
             const auto r=input.refs[row*k+col+lane];
             if(r.node!=ref.node || r.output ||
-                r.index!=(row%(tile/2))*2*tile+(row/(tile/2))*tile+lane) {
+                r.index!=(split ? (row%(tile/2))*2*tile+(row/(tile/2))*tile+lane
+                                : row*tile+lane)) {
               matched=false;break;
             }
           }
@@ -549,7 +630,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
             count==groupK && kernelHandoffPlan ? width/(4*tile)*(4*tile) : 0;
         const I reversedColumns=reversePrefix ? reversePrefix : (reversed ? paired : 0);
         if(blockScales) {
-          llvm::SmallVector<float> page;
+          llvm::SmallVector<float> page, second;
           for(I col=0;col<storedWidth;col+=tile) {
             const I original=column+(col<reversedColumns ? ((col/tile)^1)*tile : col);
             if(jointTail && col==tile) {
@@ -558,8 +639,19 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               continue;
             }
             if (original>=column+width) {page.append(count/tile,1.f);continue;}
-            const auto part=blockScales.asArrayRef().slice((original/tile)*(k/tile)+first/tile,count/tile);
+            const I scaleWord=packedWords.empty()?original/tile:packedWords.at(original/tile);
+            const auto part=blockScales.asArrayRef().slice(scaleWord*(k/tile)+first/tile,count/tile);
             page.append(part.begin(),part.end());
+            if(splitScales && scaleWord>=halfWords) {
+              const auto prev=blockScales.asArrayRef().slice((scaleWord-1)*(k/tile)+first/tile,count/tile);
+              second.append(prev.begin(),prev.end());
+            }
+          }
+          if(splitScales) {
+            if(I(second.size())*2!=I(page.size()) || reversedColumns)
+              throw std::runtime_error("invalid paired W8 split scale map");
+            pageAttrs.set("rhs_second_scales",mlir::DenseF32ArrayAttr::get(&context,second));
+            pageAttrs.set("rhs_scale_split",mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),tile-shift));
           }
           pageAttrs.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,page));
         }
@@ -663,6 +755,23 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I col=paired;col<width;) {
           const bool two=nativePair && width-col>=pair;
           const I live=two ? pair:std::min(tile,width-col);
+          // Preserve the K-page order for every token. Match the stripes
+          // used by the bias and residual readers without padding the tail.
+          if(stripedBiasedAttention && !two && m>tile) {
+            std::vector<Tensor> rows;
+            for(I first=0;first<m;first+=tile) {
+              const I count=std::min(tile,m-first);
+              auto lhs=sliceColumns(sliceRows(sum,first,count),col,live);
+              auto rhs=sliceColumns(sliceRows(partial,first,count),col,live);
+              const auto tag=label+".sum"+std::to_string(col)+".t"+std::to_string(first);
+              const I addIndex=nodes.size();
+              rows.push_back(planarBinaryResult(tag,lhs,rhs,"add",sumDtype));
+              nodes.at(addIndex).projectionPageSum=true;
+            }
+            cols.push_back(concat(rows,0));
+            col+=live;
+            continue;
+          }
           auto left=sliceColumns(sum,col,live),right=sliceColumns(partial,col,live);
           bool halfRows=false;
           if(pairRemainderRows && next && nativePair && !two && live>0 && live<tile &&
@@ -715,7 +824,24 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         }
         sum=cols.size()==1?std::move(cols.front()):concat(cols,1);
       }
-      bands.push_back(storedWidth==width?std::move(sum):sliceColumns(sum,0,width));
+      if(shift && width!=storedWidth) {
+        const auto ref=sum.refs.front();
+        if(ref.node<0 || ref.index || sum.shape!=V{m,2*tile} ||
+           nodes.at(ref.node).outputs.at(ref.output).shape!=sum.shape)
+          throw std::runtime_error("invalid aligned pair tail");
+        alignedPairTails.insert(ref.node);
+      }
+      bands.push_back(shift || storedWidth==width?std::move(sum):sliceColumns(sum,0,width));
+    }
+    if(!packedWords.empty()) {
+      // Undo the permutation in SSA references only. FIFO capture can still
+      // read a carry from one producer and a prefix from its successor.
+      std::vector<Tensor> logical(packedWords.size());
+      for(I col=0;col<n;col+=tile)
+        logical.at(packedWords.at(col/tile))=
+            sliceColumns(bands.at(col/band),col%band,shift?
+                std::min(tile,n/2-packedWords.at(col/tile)%halfWords*tile):std::min(tile,n-col));
+      return concat(logical,1);
     }
     return bands.size()==1 ? bands.front() : concat(bands,1);
   }
@@ -821,6 +947,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         const auto source = blockScales.asArrayRef().slice(original * (k / tile), k / tile);
         pageScales.append(source.begin(), source.end());
       }
+      if(config.get("rhs_scale_split") && (width!=n || column || order.span))
+        throw std::runtime_error("split scale map cannot be reordered");
       config.set("rhs_block_scales", b.getDenseF32ArrayAttr(pageScales));
     }
     mlir::OperationState state(loc, fc::kernel::MatmulOp::getOperationName());

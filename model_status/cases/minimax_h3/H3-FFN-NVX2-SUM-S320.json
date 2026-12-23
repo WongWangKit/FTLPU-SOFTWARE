@@ -1,0 +1,78 @@
+{
+  "sheet": "H3",
+  "order": 10012,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "性能优化",
+    "updated": "2026-12-23",
+    "blocker": "",
+    "next_action": "跟踪页内 3,690 拍及 W2 尾段 1,697 拍。保留硬件换页保护，单列纯等页。",
+    "reviewer": "",
+    "software": "实验分支 9a30b39d1 · 未推送 · 编译器 ffe34741d35c",
+    "cmodel": "实验分支 ab87f22 + FP32 列输入 · runner 0dac59dd7d86",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-sum-20261223/device/device-audit.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-sum-20261223/device/actual/task0/runtime_icu_programs/index.csv",
+    "command": "python -B validation/h3_vxm_column_evidence.py --candidate device --reference reference.f32",
+    "mac": "53.64521% / 78.75515%"
+  },
+  "data": {
+    "id": "H3-FFN-NVX2-SUM-S320",
+    "model": "MiniMax H3",
+    "scope": "完整 FFN 逐页排空与 W2 归约 · S320 · NVX2 实验",
+    "shape": "BF16 [320,5376] → 28672 → 14336 → BF16 [320,5376]",
+    "target": "LPU-MAX FIFO · NVX2 实验分支（非默认硬件） · 4 MXM · 16 VXM",
+    "precision": "W8 分块权重、BF16 激活、FP32 累加",
+    "result": "本版原生 W8 逐位一致，45 块各一遍。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 336719,
+    "mxm": "54.52618% / 80.04848%",
+    "vxm": "4.31220% / 6.33063%",
+    "timing": "含外存 / 净 336,719 / 229,361 拍。4 MXM 54.52618% / 80.04848%，16 VXM 4.31220% / 6.33063%，有效 MAC 53.64521% / 78.75515%。总窗 [0,336719)，调用 [13189,336719)，初装 13,189，纯等页 94,169，诊断回读另计 14,770 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "同一 MAX CModel 和独立量化 W8，含外存 353,036 → 336,719 拍，缩短 16,317 拍（4.62%）。净窗口缩短 18,105 拍。",
+    "todo": "跟踪页内 3,690 拍及 W2 尾段 1,697 拍。保留硬件换页保护，单列纯等页。",
+    "review": "图链接搬运 10 → 2 次，1,920 → 640 向量。两版 1,720,320 项 BF16 逐位匹配独立量化 W8 参考。SXM 为零。W2 需要实验版四字节输入。",
+    "detail": "净双空闲 46,670 → 27,177 拍，减少 41.77%。106 处保护窗前多余等待全部归零。W2 尾段双空闲 19,222 → 1,697 拍。纯等页增加 1,788 拍。",
+    "pipeline": "打开实测流水",
+    "segments": "实际 ICU 程序索引",
+    "step2": "验收记录与命令",
+    "step3": "逐块流水与性能归因",
+    "trace_scope": "第 0 层完整 FFN，BF16 [320,5376] 输入输出，无持久状态。实验版 NVX2 CModel 支持 FP32 外部输入。",
+    "idle": null,
+    "total_window": 336719,
+    "net_window": 229361
+  },
+  "meta": {
+    "id": {
+      "series": "H3 · NVX2 实验",
+      "previous": "minimax_h3/H3-OMNI-FFN"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-sum-20261223/compare.html",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 a37dd99bd359efe89a4d48b39d8d4c7d80882dd90443a1b863dd73301fb27091",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-sum-20261223/device/actual/task0/runtime_icu_programs/index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/vxm-sum-20261223/device/device-audit.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-vxm-sum-ffn_s320.md"
+    }
+  }
+}

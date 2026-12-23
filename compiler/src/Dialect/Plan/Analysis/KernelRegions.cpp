@@ -499,7 +499,11 @@ KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::Decode
   }
   // Preserve the BF16 SiLU boundary while letting the product consume it
   // at the native multiplier input. A public or shared activation stays live.
-  if (model.throughput().native_vxm_activations)
+  if (model.throughput().native_vxm_activations
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+      || function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_columns")
+#endif
+      )
     for (auto silu : function.front().getOps<kernel::VectorAluOp>()) {
       if (silu.getKind()!="silu" || !silu.getResult().hasOneUse() ||
           !silu.getLhs().getType().getElementType().isBF16() ||
@@ -918,7 +922,7 @@ mlir::DictionaryAttr linearProjectionConfig(kernel::MatmulOp op,int64_t tile,boo
         if (op->hasAttr("ftlpu.triton_overlap_weights")) flags.set("overlap_weights",b.getBoolAttr(true));
     }
     if (isa<Float8E4M3FNType>(op.getRhs().getType().getElementType()) || op->hasAttr("rhs_block_scales"))
-        for (const char *key:{"rhs_scale_west","rhs_block_scales","graph_live_output_columns","graph_pair_order_reversed","acc_reduction"})
+        for (const char *key:{"rhs_scale_west","rhs_block_scales","rhs_scale_split","rhs_second_scales","graph_live_output_columns","graph_pair_order_reversed","acc_reduction"})
             if (auto value=op->getAttr(key)) flags.set(key,value);
     if (replicated || op->hasAttr("ftlpu.replicated_narrow_pair")) flags.set("replicated_result",b.getBoolAttr(true));
     if (op->hasAttr("ftlpu.replicated_narrow_pair"))
@@ -1402,7 +1406,9 @@ static ArrayAttr ordinaryVectorChains(Function f, const target::LPUTargetModel &
             schedule::vectorIssueColumns(stages,true).size()!=stages.size()) return {};
     }
     for (auto op:original)
-        if (!weightedProduct && !nativeSilu && !llvm::StringSwitch<bool>(op.getKind())
+        if (!weightedProduct && !nativeSilu &&
+            !(f->hasAttrOfType<UnitAttr>("ftlpu.column_swiglu") && op.getKind()=="silu") &&
+            !llvm::StringSwitch<bool>(op.getKind())
                 .Case("add",true).Case("subtract",true).Case("multiply",true).Case("negate",true)
                 .Case("max",true).Case("min",true).Case("exp",true).Case("log",true)
                 .Case("reciprocal",true).Case("rsqrt",true).Case("bypass",true).Case("cast",true)
