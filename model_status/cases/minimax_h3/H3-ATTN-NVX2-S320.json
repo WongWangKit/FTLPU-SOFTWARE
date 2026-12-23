@@ -1,0 +1,64 @@
+{
+  "sheet": "H3",
+  "order": 10062,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-23",
+    "blocker": "仅验证单 Key 块，未验 RTL。",
+    "next_action": "优先融合 Q/K 归一化及旋转，验证逐头流水。另验跨 Key 块语义。",
+    "reviewer": "",
+    "software": "codex/vxm-columns-20261221，237379b + 本地增量，实跑编译器 3c00f476974f",
+    "cmodel": "ab87f22 + 本地增量，runner be29c926796f",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/candidate/actual/task0/runtime_icu_programs",
+    "command": "python -B compiler/tests/h3_flash_attention_evidence.py results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/baseline results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/candidate",
+    "mac": "7.16843% / 7.42182%"
+  },
+  "data": {
+    "id": "H3-ATTN-NVX2-S320",
+    "model": "MiniMax H3",
+    "scope": "DiT 第 0 层联合 Attention 至 O 投影",
+    "shape": "S320，文本 32 + 音频 32 + 视频 256，56 头 × 128，输入和输出 [320,5376]",
+    "target": "LPU-MAX FIFO · NVX2 II=1 实验 · 4 MXM · 16 VXM",
+    "precision": "W8A16，BF16 Q/K/V/P，FP32 归约和 O 输出",
+    "result": "与同输入 NVX1 逐位一致",
+    "error": 0,
+    "cosine": null,
+    "cycles": 1729897,
+    "mxm": "7.59537% / 7.86385%",
+    "vxm": "1.43185% / 1.48246%",
+    "timing": "含外存 / 净 1,729,897 / 1,670,836 拍，MAC 7.16843% / 7.42182%。首装 14,884，纯等页 44,177，诊断回读另计 41,760。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "392 帧 NVX2，发起间隔 1 拍，MXM 与 VXM 有效算术重合 0 拍。",
+    "todo": "优先融合 Q/K 归一化及旋转，验证逐头流水。另验跨 Key 块语义。",
+    "review": "实跑后补宽端口租约，原镜像已重新加载检查。旧参考另有 251053 项超限。",
+    "detail": "NVX1 基线 2,347,663 / 2,282,333 拍。1,720,320 项同时与原生参考一致。",
+    "pipeline": "实测流水",
+    "segments": "实际列指令",
+    "step2": "双窗证据",
+    "step3": "基线流水",
+    "trace_scope": "CModel 单任务，无持久状态。单个 Key 块，分数和概率保留在片上。",
+    "idle": null,
+    "total_window": 1729897,
+    "net_window": 1670836
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/summary.json"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/candidate/pipeline.html"
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/candidate/actual/task0/runtime_icu_programs/vxm_columns.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/candidate/audit.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/flash_nvx2_s320/joint/baseline/pipeline.html"
+    }
+  }
+}

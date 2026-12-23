@@ -139,8 +139,35 @@ static GraphFeatures selectGraphFeatures(Planner &planner, mlir::ModuleOp module
       planner.stripedBiasedAttention ||
       (planner.residentHeadRotary && planner.residentProjectionWidth>0),
       "invalid shared stripe gains");
+  if(function->hasAttr("ftlpu.experimental_vxm_qk")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk") ||
+       !planner.residentHeadRotary || !planner.residentProjectionWidth ||
+       planner.target.streams().streams_per_direction!=32 ||
+       !function.getOps<fc::kernel::FlashAttentionOp>().empty())
+      throw std::runtime_error("NVX2 Q/K requires standalone projected rotary heads");
+    for(auto op:function.getOps<fc::kernel::MultiAxisRopeOp>())
+      if(op.getInput().getType().getDimSize(0)!=planner.target.memory().bytes_per_word)
+        throw std::runtime_error("NVX2 Q/K requires complete token words");
+    planner.columnQK=true;
+#else
+    throw std::runtime_error("NVX2 Q/K requires the experimental column target");
+#endif
+  }
+  saved.verify("ftlpu.plan.column_qk",planner.columnQK,"NVX2 Q/K plan mismatch");
+  if(function->hasAttr("ftlpu.experimental_vxm_flash")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_flash") ||
+       !planner.residentHeadRotary || planner.target.streams().streams_per_direction!=32)
+      throw std::runtime_error("NVX2 FlashAttention requires resident rotary attention");
+    planner.columnFlash=true;
+#else
+    throw std::runtime_error("NVX2 FlashAttention requires the experimental column target");
+#endif
+  }
+  saved.verify("ftlpu.plan.column_flash",planner.columnFlash,"NVX2 FlashAttention plan mismatch");
   planner.pairSoftmaxRows=saved.select("ftlpu.plan.paired_softmax_rows",
-      planner.residentHeadRotary && planner.residentProjectionWidth>0 &&
+      planner.residentHeadRotary && planner.residentProjectionWidth>0 && !planner.columnFlash &&
       planner.target.memory().bytes_per_word%2==0,
       "invalid paired softmax rows");
   planner.tileWideBias=saved.select("ftlpu.plan.tiled_projection_bias",

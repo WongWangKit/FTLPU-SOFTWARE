@@ -1,0 +1,64 @@
+{
+  "sheet": "H3",
+  "order": 10063,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-23",
+    "blocker": "仅独立 Q/K，未验 RTL。",
+    "next_action": "仅静态编译，独立 Q/K 每头 7→4 条，212522→180246 拍，MXM 34.71%，VXM 4.13%，有效 MAC 33.41%。另测同源 QKV 228061→218909 拍，MXM 42.87%，VXM 3.40%，有效 MAC 41.26%。Q/K 末写早于 V 末算，但未完全隐藏且未达 80%。实测列仍为原版本。优先重做分页启动及转置重叠。",
+    "reviewer": "",
+    "software": "codex/vxm-columns-20261221，9a30b39 + 本地增量，实跑编译器 4e0feb22dd92",
+    "cmodel": "ab87f22 + 本地增量，runner 6a3c68443948",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/candidate/actual/task0/runtime_icu_programs",
+    "command": "python -B compiler/tests/h3_flash_attention_evidence.py results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/baseline results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/candidate",
+    "mac": "18.49426% / 20.12427%"
+  },
+  "data": {
+    "id": "H3-QK-NVX2-S320",
+    "model": "MiniMax H3",
+    "scope": "DiT 第 0 层 Q/K 投影、逐头 RMSNorm 和多轴 RoPE",
+    "shape": "S320，隐藏状态 [320,5376]，位置 [320,3]，Q、K 各 [320,56,128]",
+    "target": "LPU-MAX FIFO · NVX2 II=1 实验 · 4 MXM · 16 VXM",
+    "precision": "W8A16，FP32 归约、Newton 修正，BF16 投影及旋转舍入",
+    "result": "Q/K 与同输入 NVX1 及原生参考逐位一致",
+    "error": 0,
+    "cosine": null,
+    "cycles": 325567,
+    "mxm": "19.21571% / 20.90930%",
+    "vxm": "2.28770% / 2.48933%",
+    "timing": "含外存 / 净 325,567 / 299,197 拍，MAC 18.49426% / 20.12427%。首装 14,084，纯等页 12,286，诊断回读另计 75,440。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "2016→784 条 VXM 指令。有效 MXM 与 VXM 同拍 0→7320，Q 2125、K 5195。",
+    "todo": "仅静态编译，独立 Q/K 每头 7→4 条，212522→180246 拍，MXM 34.71%，VXM 4.13%，有效 MAC 33.41%。另测同源 QKV 228061→218909 拍，MXM 42.87%，VXM 3.40%，有效 MAC 41.26%。Q/K 末写早于 V 末算，但未完全隐藏且未达 80%。实测列仍为原版本。优先重做分页启动及转置重叠。",
+    "review": "仅覆盖两组投影与后处理，关闭实验策略后镜像复现。尚未达到 MXM 80%。",
+    "detail": "NVX1 基线 1,181,729 / 1,144,440 拍，MXM 5.29394% / 5.46643%，VXM 0.95724% / 0.98843%，MAC 5.09518% / 5.26119%。输出共 4,587,520 项。",
+    "pipeline": "实测流水",
+    "segments": "实际列指令",
+    "step2": "逐头发令",
+    "step3": "基线流水",
+    "trace_scope": "CModel，36 页，无 V、Attention、O 或持久状态。",
+    "idle": null,
+    "total_window": 325567,
+    "net_window": 299197
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/summary.json"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/candidate/pipeline.html"
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/candidate/actual/task0/runtime_icu_programs/vxm_columns.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/candidate/heads.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320/baseline/pipeline.html"
+    }
+  }
+}

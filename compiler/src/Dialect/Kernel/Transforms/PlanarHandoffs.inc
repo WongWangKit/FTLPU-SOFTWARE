@@ -54,7 +54,15 @@ bool acceptsPackedVectorPort(const Node &n,I i) const {
       llvm::all_of(n.inputSlots[i],[](const auto &slot){return llvm::isa<fc::kernel::VectorAluOp>(slot.op);});
 }
 
+bool oppositeProductArms(const Node &n,I i,I j) const {
+  // The first two operands stream from East, the remaining operands
+  // from West. The emitter requires every input to be mirrored.
+  return planner.fuseColumnProducts && (n.inputs.size()==4 || n.inputs.size()==3) && i>=0 && i<I(n.inputs.size()) && j>=0 && j<I(n.inputs.size()) &&
+      n.function && n.function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_products") &&
+      (i<2)!=(j<2);
+}
 bool separatePlanarPorts(const Node &n,I i,I j) const {
+  if(oppositeProductArms(n,i,j))return false;
   const auto captured=n.function->getAttrOfType<mlir::ArrayAttr>("ftlpu.vector_capture_arguments");
   return fc::plan::readsConcurrently(captured,i,j);
 }

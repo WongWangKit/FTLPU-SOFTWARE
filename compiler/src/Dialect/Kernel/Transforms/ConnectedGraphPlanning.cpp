@@ -94,10 +94,25 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     throw std::runtime_error("aligned W8 streams require split returns and two parameter banks");
   if (function->hasAttr("ftlpu.experimental_vxm_split_results") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results") ||
-       !function->hasAttr("ftlpu.experimental_vxm_pair_w1") ||
+       (!function->hasAttr("ftlpu.experimental_vxm_pair_w1") && !planner.columnQK) ||
        target->throughput().mxms_per_hemisphere!=2 || target->memory().banks_per_slice!=2 ||
        target->throughput().mxm_result_streams!=4))
-    throw std::runtime_error("independent MXM returns require paired W1, two banks and four-byte result ports");
+    throw std::runtime_error("independent MXM returns require paired W1 or NVX2 Q/K, two banks and four-byte result ports");
+  if(planner.columnQK)
+    planner.splitMxmResults=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results");
+  if (function->hasAttr("ftlpu.experimental_vxm_qk_products")) {
+    if(!planner.columnQK || !planner.splitMxmResults ||
+       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk_products"))
+      throw std::runtime_error("column product fusion requires split NVX2 Q/K");
+    planner.fuseColumnProducts=true;
+    planner.exposeValueProjection=function.getNumResults()==3;
+  }
+  if(function->hasAttr("ftlpu.experimental_vxm_qkv_overlap")) {
+    if(!planner.exposeValueProjection ||
+       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qkv_overlap"))
+      throw std::runtime_error("QKV overlap requires a projected V result");
+    planner.streamValueProjection=true;
+  }
   if (function->hasAttr("ftlpu.experimental_vxm_pair_overlap") &&
       (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap") ||
        !function->hasAttr("ftlpu.experimental_vxm_pair_w1")))
@@ -150,6 +165,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_ii1",mlir::UnitAttr::get(&context));
   if(planner.alignPackedWeights)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_aligned_weights",mlir::UnitAttr::get(&context));
+  if(planner.streamValueProjection)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qkv_overlap",mlir::UnitAttr::get(&context));
+  if(planner.fuseColumnProducts)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qk_products",mlir::UnitAttr::get(&context));
   if(planner.splitMxmResults)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_split_results",mlir::UnitAttr::get(&context));
   if(planner.columnInputOverlap)
@@ -162,6 +181,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_columns",mlir::UnitAttr::get(&context));
   if(planner.tileWideBias)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.tiled_projection_bias",mlir::UnitAttr::get(&context));
+  if(planner.columnQK)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_qk",mlir::UnitAttr::get(&context));
+  if(planner.columnFlash)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_flash",mlir::UnitAttr::get(&context));
   if(planner.pairSoftmaxRows)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_softmax_rows",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)
@@ -262,6 +285,10 @@ mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedGraph(
                       "incompatible VXM column throughput");
   savedChoices.verify("ftlpu.plan.vxm_aligned_weights",planner.alignPackedWeights,
                       "incompatible saved W8 scale boundary");
+  savedChoices.verify("ftlpu.plan.vxm_qkv_overlap",planner.streamValueProjection,
+                      "incompatible saved QKV overlap policy");
+  savedChoices.verify("ftlpu.plan.vxm_qk_products",planner.fuseColumnProducts,
+                      "incompatible saved Q/K product policy");
   savedChoices.verify("ftlpu.plan.vxm_split_results",planner.splitMxmResults,
                       "incompatible saved MXM result policy");
   savedChoices.verify("ftlpu.plan.vxm_pair_overlap",planner.columnInputOverlap,

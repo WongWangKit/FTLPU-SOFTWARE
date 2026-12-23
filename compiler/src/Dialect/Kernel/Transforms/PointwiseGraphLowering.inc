@@ -1,8 +1,9 @@
-enum class ChainRhs { Immediate, Original };
+enum class ChainRhs { Immediate, Original, Current, Intermediate };
 struct PointwiseStep {
   std::string kind;
   float value = 0.f;
   ChainRhs rhs = ChainRhs::Immediate;
+  size_t producer = 0;
 };
 Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::string &kind,
                       bool immediate,float value,const std::string &dtype,bool reduce,
@@ -84,6 +85,8 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
   fn->setAttr("ftlpu.vector_bf16_spill",builder.getBoolAttr(true));
   fn->setAttr("ftlpu.vector_independent_ports",builder.getBoolAttr(true));
   fn->setAttr("ftlpu.tight_serial_schedule",builder.getUnitAttr());
+  if(llvm::any_of(tail,[](const auto &step){return step.rhs==ChainRhs::Current || step.rhs==ChainRhs::Intermediate;}))
+    fn->setAttr("ftlpu.column_rows",builder.getUnitAttr());
   module->push_back(fn);builder.setInsertionPointToStart(fn.addEntryBlock());
   mlir::OperationState op(loc,fc::kernel::VectorAluOp::getOperationName());
   auto intermediate=result;if(!tail.empty())intermediate.dtype="f32";
@@ -96,10 +99,14 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
     op.addAttribute("reduction_kind",builder.getStringAttr("add"));
   }
   mlir::Value current=builder.create(op)->getResult(0);
+  std::vector<mlir::Value> produced{current};
   for(size_t i=0;i<tail.size();++i) {
     mlir::OperationState next(loc,fc::kernel::VectorAluOp::getOperationName());
     const auto &step=tail[i];
-    next.addOperands({current,step.rhs==ChainRhs::Original ? fn.getArgument(swapInputs?1:0) : current});
+    mlir::Value rhs=current;
+    if(step.rhs==ChainRhs::Original)rhs=fn.getArgument(swapInputs?1:0);
+    if(step.rhs==ChainRhs::Intermediate)rhs=produced.at(step.producer);
+    next.addOperands({current,rhs});
     next.addTypes(type(&context,i+1==tail.size()?result:intermediate));
     next.addAttribute("kind",builder.getStringAttr(step.kind));
     next.addAttribute("use_immediate",builder.getBoolAttr(step.rhs==ChainRhs::Immediate));
@@ -107,6 +114,7 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
     next.addAttribute("reduce",builder.getBoolAttr(false));
     next.addAttribute("ftlpu.vector_require_fp32",builder.getUnitAttr());
     current=builder.create(next)->getResult(0);
+    produced.push_back(current);
   }
   builder.create<mlir::func::ReturnOp>(loc,current);
   std::string source;llvm::raw_string_ostream os(source);module->print(os);

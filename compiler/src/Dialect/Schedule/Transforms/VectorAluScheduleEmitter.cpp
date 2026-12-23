@@ -226,6 +226,12 @@ llvm::SmallVector<int64_t> chainColumns(llvm::ArrayRef<kernel::VectorAluOp> ops,
     };
     auto head = ops.front();
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (packed && head->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows")) {
+        llvm::SmallVector<int64_t> cols;
+        for (auto stage:ops)
+            cols.push_back(columnFor(stage,cols.empty()?0:cols.back()+1));
+        return cols;
+    }
     if (packed && ops.size()==2 && head->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_swiglu")) {
         auto tail=ops.back();
         if (head.getKind()=="silu" && head.getUseImmediate() && head.getLhs()==head.getRhs() &&
@@ -398,6 +404,29 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, kernel::VectorAluOp op,
     const bool narrowProduct = chain.size()==2 && op.getKind()=="cast" && tail.getKind()=="multiply" &&
         tail.getLhs()==op.getResult() && !tail.getUseImmediate() && !tail.getReduce() &&
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.resident_narrow_product");
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows")) {
+        if(!packed || packedColumns!=1) return op.emitError("NVX2 row geometry");
+        bool products=op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
+        if(products) {
+            for(auto stage:chain.drop_front()) {
+                for(auto [port,v]:llvm::enumerate(stage->getOperands())) {
+                    if(!llvm::isa<mlir::BlockArgument>(v))continue;
+                    auto plan=stage->getAttrOfType<mlir::DictionaryAttr>(
+                        port?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+                    if(!plan)return stage.emitError("missing column input placement");
+                    bindInput(v,llvm::cast<mlir::RankedTensorType>(v.getType()),storageOf(plan));
+                }
+            }
+        }
+        if(mlir::failed(emitColumnRows(r,chain,target,lhsStorage,rhsStorage,outStorage)))
+            return mlir::failure();
+        auto result=bind({},outType,0,"output",outStorage);
+        r.replaceOp(tail,result.getValue());
+        for(int64_t i=int64_t(chain.size())-2;i>=0;--i) r.eraseOp(chain[i]);
+        return mlir::success();
+    }
+#endif
     if (op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_swiglu")) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
         if (!packed || packedColumns!=1 || chain.size()!=2 ||

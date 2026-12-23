@@ -1911,7 +1911,8 @@
         // Only the terminal, unconsumed BF16 result may use diagnostic
         // row pieces. The allocator reserves both banks before choosing rows.
         bool pairedDrain=false;
-        if (oi==0 && finals.size()==1 && node.outputs[oi].dtype=="bf16" &&
+        if (oi==0 && (finals.size()==1 || (planner.columnQK && planner.splitMxmResults &&
+            (last.at(key)<I(planner.nodes.size()) || planner.exposeValueProjection))) && node.outputs[oi].dtype=="bf16" &&
             (node.residentWaveHead>=0 || ((planner.packActivationScales || planner.splitMxmResults) && residentPageRoute(node)) ||
              (ni+1==I(planner.nodes.size()) && finals.front().shape==node.outputs[oi].shape)) &&
             text(node.out[oi],"kind")=="fp16_hemisphere_pair_planar") {
@@ -1996,7 +1997,8 @@
         // A direct FP32 word view keeps the producer's queues. Reserve the
         // consumer's simultaneous ports (including already bound C2C inputs)
         // before choosing the result home, just as for a joined tensor.
-        if (node.outputs[oi].dtype=="f32" && competingReadPorts.count(key))
+        if ((node.outputs[oi].dtype=="f32" && competingReadPorts.count(key)) ||
+            (planner.columnQK && planner.splitMxmResults && competingReadPorts.count(key)))
           busy=sharedReadExclusions(key,std::move(busy));
         mlir::DictionaryAttr dest;
         if (partition && partitionOutputHomes.count(partitionKey)) {

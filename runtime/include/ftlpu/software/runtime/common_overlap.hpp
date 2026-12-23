@@ -70,20 +70,21 @@ public:
                 };
                 for (const auto& image : program.native_compute_images) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-                    // Reserve complete operand widths for asynchronous traffic.
-                    // A terminal frame strictly beyond the last certified stop
-                    // cannot overlap any page. Its MEM issues remain in the calendar.
+                    // Keep every byte of each BF16/FP32 column stream unavailable
+                    // for asynchronous weight traffic. This is in addition
+                    // to the actual MEM/SXM issues and the MXM reservations.
                     if (image.kind == NativeComputeImage::Kind::Vxm && !mixed_floors_.empty()) {
                         const auto decoded = decode_vxm_program_image(image.words);
                         for (const auto& run : decoded.first.runs) {
+                            // Only uses before the final stop need C2C reservations.
                             if (!run.command.columns || run.start > mixed_floors_.rbegin()->first)
                                 continue;
                             for (const auto& c : run.command.columns->columns) {
                                 if (!c.active) continue;
                                 for (const auto* arg : {&c.lhs, &c.rhs})
                                     if (arg->source == VxmColumnSource::Stream)
-                                        reserve(2 * arg->index, arg->format == rtl::Format::Fp32 ? 4 : 2);
-                                if (c.emit) reserve(2 * c.output_pair, c.output == rtl::Format::Fp32 ? 4 : 2);
+                                        reserve(2 * arg->index, 2 * vxm_column_pairs(arg->format));
+                                if (c.emit) reserve(2 * c.output_pair, 2 * vxm_column_pairs(c.output));
                             }
                         }
                     }

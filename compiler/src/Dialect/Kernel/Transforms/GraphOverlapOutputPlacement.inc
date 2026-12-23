@@ -34,6 +34,17 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     }
     return resources.allocate(trial);
   };
+  // The external gain is read once per head, including while the next
+  // projection is streaming its activation and scales. Prefer an unused
+  // queue group, with all original candidates available on failure.
+  if(planner.columnQK && weightPingPong && index==-2 && prototype &&
+     text(prototype,"kind")=="fp32_quad_planar" &&
+     text(prototype,"hemisphere")=="both") {
+    std::set<I> busy(weightSlotSlices.begin(),weightSlotSlices.end());
+    for(const auto &[id,home]:live)if(id.first==-2)
+      for(I slice:slices(home))busy.insert(slice);
+    if(auto home=tryRoutes(busy,{},true))return home;
+  }
   // When a later binary reader can keep the three output bands in place,
   // sharing any of their queues with its LHS forces a complete reassembly.
   const auto sharedReaderLhs=[&](const Node &n) -> mlir::DictionaryAttr {
@@ -226,6 +237,11 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
             for (I slice:slices(word))projectionQueues.emplace(slice,field(word,"bank"));
           }
         } else reserve(p);
+      }
+      if(planner.columnQK) {
+        // The page also reads a scale table. It may be packed into the
+        // unused rows of a different activation or gamma allocation.
+        for(const auto &[id,home]:live)if(id.first==-2)reserve(home);
       }
       for(auto p:page.out) {
         reserve(p);

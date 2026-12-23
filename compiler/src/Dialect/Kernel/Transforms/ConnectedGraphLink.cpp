@@ -60,6 +60,7 @@ static void applyGraphOrder(Planner &planner,std::vector<Tensor> &finals,const V
 }
 #include "SymbolicTileOrder.inc"
 #include "ColumnPipeline.inc"
+#include "RotaryColumnPipeline.inc"
 
 
 bool packedActivationConsumer(fc::kernel::MatmulOp projection) {
@@ -418,7 +419,8 @@ public:
       orderSplitRowPrefix(p,finals);
       orderTerminalPageSums(p,finals);
       orderColumnPipeline(p,finals);
-      verifyColumnWindows(p);
+      orderRotaryColumns(p,finals);
+      verifyColumnWindows(p); verifyRotaryColumns(p);
       if (p.kernelHandoffPlan) saveTileOrder(p,*p.kernelHandoffPlan,finals);
       indexTileReaders();
       planPlanarHandoffs();
@@ -449,7 +451,7 @@ public:
       for (const auto &out:n.outputs)
         physicalRowQuantum=std::gcd(physicalRowQuantum,I(out.shape[0]));
     restoreTileOrder(p,finals,suppliedPlan);
-    verifyColumnWindows(p);
+    verifyColumnWindows(p); verifyRotaryColumns(p);
     // Check the private conversion while it still contains the Kernel
     // operation. The scheduled function no longer owns that operation.
     for (I i=1;i<I(p.nodes.size());++i)

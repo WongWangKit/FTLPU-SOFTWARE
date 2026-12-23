@@ -208,6 +208,21 @@ struct GraphPatternMatcher {
     }
     // The single-head path accepts external Q/K/V and may expose both
     // rotations. For projected heads, verify the entire path to the output.
+    // A standalone Q/K pair may also expose the matching, unmodified V
+    // projection. Only the row view is accepted, using the identical input.
+    auto *ret=fn.front().getTerminator();
+    if(fn->hasAttr("ftlpu.experimental_vxm_qk_products") && ret->getNumOperands()==3) {
+      auto *q=ret->getOperand(0).getDefiningOp();
+      auto *k=ret->getOperand(1).getDefiningOp();
+      auto rows=ret->getOperand(2).getDefiningOp<fc::kernel::ReshapeOp>();
+      if(!projected || !rows || hidden.size()!=2 || q==k || !hidden.count(q) ||
+         !hidden.count(k) || hidden.at(q)!=hidden.at(k) ||
+         ret->getOperand(0).getType()!=ret->getOperand(1).getType())return false;
+      auto ty=llvm::cast<mlir::RankedTensorType>(ret->getOperand(0).getType());
+      if(ty.getDimSize(0)!=word || ret->getOperand(2).getType()!=mlir::RankedTensorType::get(
+          {word*ty.getDimSize(1),ty.getDimSize(2)},ty.getElementType()) ||
+          projection(rows,word,projected)!=hidden.at(q))return false;
+    }
     bool joint=false;
     for(auto flash:fn.getOps<fc::kernel::FlashAttentionOp>()) {
       auto precision=flash->getAttrOfType<mlir::StringAttr>("operand_precision");

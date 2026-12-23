@@ -257,7 +257,8 @@
         // stripe, preserving the original row stride and cropped tail.
         const I bankRows=field(p,"bank_tile_rows");
         const bool bankPair=bankRows && paired && value.dtype=="bf16" &&
-            planner.nodes[ref.node].residentWaveHead>=0 && part.shape.size()==2 &&
+            (planner.nodes[ref.node].residentWaveHead>=0 || (planner.exposeValueProjection && i==2 &&
+             residentPageRoute(planner.nodes[ref.node]))) && part.shape.size()==2 &&
             part.shape[0]==bankRows && part.shape[1]==4*s.target.memory().bytes_per_word &&
             field(p,"instruction_count")==2*bankRows;
           direct=(!p.get("dense_attention_role") || !llvm::StringRef(text(p,"dense_attention_role")).starts_with("flash_")) && part.dtype==value.dtype && part.shape.size()==2 &&

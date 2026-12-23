@@ -298,6 +298,9 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
   const I hemisphereWords=mem.slices_per_hemisphere*mem.banks_per_slice*
                           std::min(mem.words_per_bank,mem.sram_depth_rows);
   const bool replayScores=keys*8>hemisphereWords;
+  if(columnFlash && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
+                     keys!=word || chunk!=word || replayScores))
+    throw std::runtime_error("NVX2 FlashAttention needs a single full key-major tile");
   mlir::NamedAttrList attrs(policies);
   attrs.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
   if (replayScores && target.icu_memory().common_barrier_encoding_version==1 &&
@@ -316,6 +319,27 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
         continue;
       }
       result.push_back(streamedScoreSoftmax(tile,scores,first,live,chunk,scale,bf16ProbabilityWords));
+      continue;
+    }
+    if(columnFlash) {
+      const auto mark=[&](Tensor value) {
+        nodes.back().function->setAttr("ftlpu.column_rows",mlir::UnitAttr::get(&context));
+        return value;
+      };
+      auto score=keyMajorTiles->at(0);
+      if(scale!=1.f) score=mark(planarImmediate(tile+".scale",score,"multiply",scale));
+      auto high=mark(flashTimeOp(tile+".max",score,"multiply","f32",nullptr,1.f,"max"));
+      // Preserve the FP16 LUT's underflow behaviour and the exact FP32 square.
+      auto exp=mark(pointwiseChain(tile+".exp",score,high,"subtract",false,0.f,"f32",false,
+          {{"multiply",.5f},{"exp",0.f},{"multiply",0.f,ChainRhs::Current}}));
+      auto total=mark(planarAlu(tile+".sum",exp,exp,"multiply",true,1.f,"f32",true));
+      auto seed=mark(planarImmediate(tile+".reciprocal",total,"reciprocal",0.f));
+      auto inv=mark(pointwiseChain(tile+".inverse",seed,total,"multiply",false,0.f,"f32",false,
+          {{"multiply",-1.f},{"add",2.f},{"multiply",0.f,ChainRhs::Original}}));
+      auto p=mark(planarAlu(tile+".prob",exp,inv,"multiply",false,0.f,"bf16"));
+      auto packed=paddedWordTranspose(tile+".token_major",p,true);
+      bf16ProbabilityWords->push_back(packed);
+      result.push_back(packed);
       continue;
     }
     std::vector<Tensor> blocks, maxima, exponentials, sums, columns;

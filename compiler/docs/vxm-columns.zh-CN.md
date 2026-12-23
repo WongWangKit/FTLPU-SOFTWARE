@@ -124,3 +124,64 @@ CPU 参考使用单线程 PyTorch。checkpoint.bf16 用 BF16 的线性层、SiLU
 这一步只选择候选。物理调度仍检查实际绑定、存储寿命、MEM、VXM、SR 及动态权重预取。第二次调用可在第一次的镜像回写期间开始。按调用首拍对应实际 NVX2 命令，并独立检查两路输入、算术和镜像传输。共享窗口不保证与 MXM Compute 有效同拍，需单列流水交集。
 
 沿用已保存的 Plan 顺序与窗口归属。只接受紧接锚点的第一块和满足相同本侧条件的连续第二块，跨页重挂必须拒绝。用上节 S320 两个入口测试，另可用 h3_vxm_column_overlap.py 在相同量化域内比较新旧排程。
+
+## 单块 Attention 与 NVX2 行流水
+
+在实验配置 `FTLPU_EXPERIMENTAL_VXM_COLUMNS=ON` 下，给联合 Attention 的 Kernel 入口添加 UnitAttr `ftlpu.experimental_vxm_flash`。编译器只接受常驻旋转位置编码路径及单个完整的 key-major 查询与键块。测试形状为 MAX 的 S320、头宽 128。Plan 保存 `ftlpu.plan.column_flash`，缺失、伪造或类型错误均拒绝。未启用时沿用原策略。
+
+QK 和 PV 在 MXM 上执行。中间块留在片上，NVX2 按 Key 遍历，向量每个 lane 对应一个 Query。每头有五条 320 行指令和两条单行指令。依次是缩放、最大值、减最大值后乘半并取 Exp 再平方、求和、倒数、一次修正、乘逆和并舍入为 BF16。指数链将前一级结果同时接到乘法的两个输入。单拍 Add 和 Max 的右端自引用通过末行输出实现轴零归约。所有指令的发起间隔为一拍，完整发令、受限延迟和排空仍按硬件检查。FP32 使用四个 SR，BF16 使用两个。
+
+这是一块覆盖全部 Key 的实验。仍有片上的 FP32 分数、指数、BF16 概率和 FIFO 转置。没有引入跨块在线归一化，也没有在舍入前把概率乘进 V。多块支持需要独立审查归约次序及舍入误差。
+
+按原 Kernel、MAX 配置及相同的 W8A16 输入分别执行 `ftlpu-compile --input-stage kernel --input kernel.mlir --target-config <MAX> --icu-compression raw-macro --sxm-architecture fifo --mxm-execution ws --require-resolved-handoffs --emit-plan --output plan.mlir`。第二次保留相同的目标参数，用 `--input-plan plan.mlir --emit-device-tasks --verify-icu-issues --device-task-inputs inputs.txt --output tasks.json` 替换生成 Plan 的参数。使用配套实验版 `resident_stage_pair_runner --package model.ftlpum inputs.txt actual` 和 `ftlpu_icu_program_export`。记录清单格式见 `compiler/tests/h3_flash_attention_evidence.py`，以该脚本对照两次实跑。基线和候选须使用同一 runner、目标和物理输入，并独立对照原生参考。
+
+## Q/K 投影后的归一化与旋转
+
+在 MAX 实验构建的独立 Q/K Kernel 入口设置 UnitAttr `ftlpu.experimental_vxm_qk`，Plan 保存 `ftlpu.plan.column_qk`。入口包含隐藏状态、位置、两组 W8 矩阵和 FP32 增益，输出两份 BF16。已验证的完整字形状为 S320，56 头，头宽 128。没有 V、Attention 或持久状态。未标注的 Kernel 保留原路径。
+
+每头的七条 NVX2 命令执行增益乘法、平方和、单行归一化因子、缩放舍入、余弦乘法、正弦乘法及相加。平方和使用有序 FP32 加法反馈。归一化因子用列间转发复用方差与倒平方根初值，保留一次 Newton 修正的运算顺序。缩放结果以及旋转的两个乘积、最终加法各自按原位置舍入。旋转只处理前 96 维，剩余 32 维直通。
+
+编译器根据真实来源确定头的就绪顺序，推迟到下一条独立投影链的末个 K 页时才允许交叠。中间页保留 ACC 依赖和预取。跨字头需要的聚合先完成。已绑定存储和时序仍检查 MEM 队列、SR 租约、动态权重和排空。按实际算术发令求交，不把窗口长度当作收益。
+
+在软件仓库根目录，令 `$q` 指向 `results/minimax_h3_fl2va_lpu_max/qk_nvx2_s320`，令 `$cc` 和 `$target` 分别指向实验编译器和 MAX 配置。使用空的新输出目录，每次运行的实际命令与 SHA256 在两份 `audit.json` 中。
+
+```powershell
+python -B compiler/tests/h3_qk_columns_test.py "$q/baseline/kernel.mlir" tmp/qk-check --compiler $cc --target $target
+python -B compiler/tests/h3_qk_columns_test.py "$q/baseline/kernel.mlir" tmp/qk-reference --reference-only
+python -B compiler/tests/h3_flash_attention_evidence.py "$q/baseline" "$q/candidate"
+```
+
+第一项复编两版并验证四种非法 Plan。第二项需 PyTorch 和原始逻辑输入，使用原生顺序参考。第三项逐条核对两份实跑 ICU 与流水，检查两组输出、每头七步、发起间隔和逐页重叠。重新执行时要使用同一个实验 runner，在各自目录按 `--package model.ftlpum inputs.txt actual` 独立执行并导出已链接镜像。
+
+### Q/K 独立回写与跨 K 页排程（仅编译）
+
+在 MAX 的 NVX2 Q/K 入口额外指定 UnitAttr `ftlpu.experimental_vxm_split_results`。同侧 MXM 共读激活，分别经 SR44/45、40/41 回写两个 bank。三字尾页保留四字物理权重和原 scale，只启用三颗 MXM。每条 ACC 链按原序推进，只有前一个已完成列带的独立归一化和 RoPE 可以插入后续 K 页。优先让可直接读的头先行，给权重尺度和旋转表选择互不冲突的队列。行列指令的首采样按实际输入路径和完整 ICU refill 计算，沿用原有时序验证。无此标记时保留旧选择。
+
+下面只比较编译后的排程。使用上述同一未标记 Kernel、MAX 配置和实验工具链，令 $export 指向 ftlpu_icu_program_export。输出目录须为空且尚未创建。
+
+```powershell
+python -B compiler/tests/h3_qk_columns_test.py "$q/baseline/kernel.mlir" tmp/qk-split --compiler $cc --target $target --split-results
+& $export tmp/qk-split/candidate/task0.ftlpu tmp/qk-split/candidate/icu
+python -B compiler/tests/h3_qk_static_trace.py tmp/qk-split/candidate tmp/qk-split/candidate/icu tmp/qk-split/trace.json
+```
+
+同图去掉 --split-results 另跑一次可得到 NVX2 原排程。静态分母为 [0,max_cycle+1)，VXM 按 16 列非旁路操作发令计。不能将静态数据替换进实跑双窗口，不含主机装载、运行时额外等待、最终排空和回读。尚待运行时数值验证。
+
+### Q/K 乘积融合与可选 V 投影
+
+实验 MAX，S320，W8A16。输入为 FP32 位置 [320,3]、BF16 隐层 [320,5376]、两套 i8 [5376,7168] 权重与分块尺度、两份 FP32 [128] 增益。Q/K 分别返回 BF16 [320,56,128]。可选的 V 读取同源第三套权重和尺度，导出原始 BF16 行视图 [17920,128]。无跨调用状态，也不包含注意力打分、softmax、PV 或输出投影。
+
+在上述双返回策略上增加 UnitAttr `ftlpu.experimental_vxm_qk_products`。每头运行有序平方和、归一化系数、缩放、旋转四条 II=1 程序。缩放先做 FP32 增益乘法，再乘系数，结果舍入到 BF16。旋转前 96 维，东侧读原序与余弦，西侧读交换后的两组 48 行与带符号正弦。两个乘积分别舍入到 BF16 后相加并再舍入，尾 32 维沿用缩放结果。只对已证明来自双侧的独立端口分开检查。
+
+给三输出图加 `ftlpu.experimental_vxm_qkv_overlap`，已有列带的头可进入后续完整 ACC 链的物理窗口。完整词的转置依然占用 SXM。V 的输出由双侧按银行交替导出，末 128 列只读东侧。保存的 Plan 必须匹配发起时的选择。以下命令中 $joint 指向原始 H3 S320 联合图的 kernel.mlir，仅提取 V 投影、转换和行视图。直接运行编译器时设置以上属性就能启用相应路径。
+
+```powershell
+python -B compiler/tests/h3_qk_columns_test.py "$q/baseline/kernel.mlir" tmp/qk-products --compiler $cc --target $target --split-results --fuse-products
+python -B compiler/tests/h3_qk_columns_test.py "$q/baseline/kernel.mlir" tmp/qkv --compiler $cc --target $target --split-results --fuse-products --project-v $joint
+foreach ($d in "tmp/qk-products/candidate","tmp/qkv/baseline","tmp/qkv/candidate") {
+  & $export "$d/task0.ftlpu" "$d/icu"
+  python -B compiler/tests/h3_qk_static_trace.py $d "$d/icu" "$d/trace.json"
+}
+```
+
+静态分析从原始程序展开 Compute 和非旁路列操作，核对旋转的读址、系数舍入点和导出地址，末写取最后一条输出 MEM 发令的排他末界。Q/K 为 180246 拍，四颗 MXM 34.71%。相同 QKV 图从 228061 降至 218909 拍，MXM 41.15% 提至 42.87%，K 末写 182962 早于最终 Compute 末界 218807。仍有 16087 拍 VXM 有效算术未被 MXM 计算覆盖。54 页各有 99 拍保护和 341 拍首算等待，当前分页下限 121680 拍，超过 80% 对应的 117300 拍。没有运行 CModel，数值及运行期双窗口均未验收。

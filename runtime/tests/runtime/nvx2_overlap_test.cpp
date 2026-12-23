@@ -109,6 +109,30 @@ void test_epochs()
     }
 }
 
+void test_fp32_lease()
+{
+    auto p = candidate(false);
+    auto& image = p.native_compute_images.back();
+    auto [program, tokens] = decode_vxm_program_image(image.words);
+    for (auto& run : program.runs) {
+        auto& cols = run.command.columns->columns;
+        cols[2].lhs = {VxmColumnSource::Stream, 0, rtl::Format::Fp32};
+        cols[4].output = rtl::Format::Fp32;
+        cols[4].output_pair = 4;
+    }
+    image.words = encode_vxm_program_image(program, tokens);
+    const CommonOverlapCalendar calendar(p);
+    const std::array<std::size_t, 1> q{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
+    const auto early = calendar.select(stop, 0, q);
+    require(early.launch < stop, "FP32 column stream serialized unrelated ports");
+    calendar.validate(early.launch, stop, q, early.streams);
+    for (std::uint16_t s : {0, 1, 2, 3, 8, 9, 10, 11}) {
+        const std::array<std::uint16_t, 1> forged{s};
+        rejects([&] { calendar.validate(early.launch, stop, q, forged); },
+                "early DMA was granted an FP32 byte plane");
+    }
+}
+
 void test_tail()
 {
     const auto p = candidate(false);
@@ -203,6 +227,7 @@ void test_mem_lease()
 
 int main() try {
     test_epochs();
+    test_fp32_lease();
     test_tail();
     test_terminal_ports();
     test_mem_lease();
