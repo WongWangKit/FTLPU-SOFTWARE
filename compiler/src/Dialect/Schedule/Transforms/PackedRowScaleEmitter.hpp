@@ -3,7 +3,7 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
     mlir::func::FuncOp function,const target::LPUTargetModel &target) {
   auto words=function->getAttrOfType<mlir::ArrayAttr>("native_packed_update_lhs");
   auto rhs=function->getAttrOfType<mlir::ArrayAttr>("native_packed_update_rhs");
-  auto ops=function.getOps<kernel::VectorAluOp>();
+  auto ops=function.getOps<stream::VxmOp>();
   auto op=*ops.begin();
   const auto type=op.getResult().getType();
   const bool fp32Result=type.getElementType().isF32();
@@ -37,16 +37,14 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
   }
   r.setInsertionPoint(op);
   auto module=function->getParentOfType<mlir::ModuleOp>();
-  auto mode=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vxm_output_each");
-  const bool stream=mode && mode.getValue();
   const bool scale=op.getKind()=="multiply";
-  const int64_t latency=stream?5+int64_t(scale):8+int64_t(scale);
-  const int64_t ii=stream?latency+1:1;
+  const int64_t latency=5+int64_t(scale);
+  const int64_t ii=latency+1;
   auto scratch=function->getAttrOfType<mlir::DictionaryAttr>("native_packed_rne_scratch");
-  if (bool(scratch)!=(stream && !fp32Result && module->hasAttr("ftlpu.vxm_rne_boundaries")))
+  if (bool(scratch)!=(!fp32Result))
     return function.emitError("resident packed RNE workspace disagrees with plan");
-  const int64_t start=stream?target.streams().system_register_columns+target.throughput().tile_rows+2:96;
-  if(stream) {
+  const int64_t start=target.streams().system_register_columns+target.throughput().tile_rows+2;
+  {
     auto rne=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_bf16_rne_spill");
     if(count<1 || count>1023 || (!scale && op.getKind()!="add") ||
        (!fp32Result && (!rne || rne.getValue())) ||
@@ -85,26 +83,14 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
         const int64_t slice=llvm::cast<mlir::IntegerAttr>(ids[byte]).getInt();
         const auto route=*target.transport_latency(target::StreamEndpoint::Mem,
             target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
-        const auto skew=stream?byte/2:0;
+        const auto skew=byte/2;
         direct_domain_detail::emitMemDomain(r,op.getLoc(),target,start+first*ii+skew-route,
             side*target.memory().slices_per_hemisphere+slice,"read",address-field(home,"base_row")+field(port,"base_row"),
-            32+side*16+4*c+(stream?operand*2+byte%2:operand*4+byte),n,ii,stride,1,1,0,1,1,0,-1,field(port,"bank"));
+            32+side*16+4*c+operand*2+byte%2,n,ii,stride,1,1,0,1,1,0,-1,field(port,"bank"));
       }
       first+=n;
     }
     }
-  }
-  mlir::Value current=op.getLhs();
-  if(!stream) for(int col=0;col<8;++col) {
-    auto v=ffn_detail::create_vxm(r,op.getLoc(),current,current,type,start-1,col,
-        col?llvm::StringRef("bypass"):op.getKind(),col?"previous":"stream_f32",0,0.f,
-        col?"immediate":"stream_f32",col?0:4,0.f,col==7 && !fp32Result?"bf16":"fp32",col==7?6:-1,
-        count,1,"east","west",-1,false,false,true,false,8);
-    if(!col) {
-      v->setAttr("lhs_stream_source",r.getStringAttr("local"));
-      v->setAttr("rhs_stream_source",r.getStringAttr("local"));
-    }
-    current=v.getResult();
   }
   auto ids=out.getAs<mlir::ArrayAttr>("slices");
   if(!ids || int64_t(ids.size())!=bytes)
@@ -159,13 +145,13 @@ mlir::LogicalResult emitNativePackedUpdate(mlir::IRRewriter &r,
     const int64_t slice=llvm::cast<mlir::IntegerAttr>(dest.getAs<mlir::ArrayAttr>("slices")[byte]).getInt();
     const auto route=*target.transport_latency(target::StreamEndpoint::VxmResult,
         target::StreamEndpoint::Mem,target::StreamDirection::East,slice);
-    const int64_t at=resultAt+route+(stream?(fp32Result?byte/2:!scratch):-1);
+    const int64_t at=resultAt+route+(fp32Result?byte/2:0);
     const int64_t phaseWords=count/chains;
     for(int phase=0;phase<chains;++phase)
       direct_domain_detail::emitMemDomain(r,op.getLoc(),target,at+phase*phaseWords*resultII,
           side*target.memory().slices_per_hemisphere+slice,"write",
           field(dest,"base_row")+((c+chains-phase)%chains)*phaseWords,
-          (1-side)*8+2*c+(stream?byte%2:6+byte),phaseWords,resultII,1,1,1,0,1,1,0,-1,field(dest,"bank"));
+          (1-side)*8+2*c+byte%2,phaseWords,resultII,1,1,1,0,1,1,0,-1,field(dest,"bank"));
     end=std::max(end,at+(count-1)*resultII+4);
   }
   mlir::OperationState timeline(op.getLoc(),TimelineOp::getOperationName());

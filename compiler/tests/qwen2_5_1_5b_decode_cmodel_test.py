@@ -165,7 +165,7 @@ def main() -> None:
         require(command_text, 'ftlpu.command_lowering = "direct"', command)
         require(command_text, "ftlpu.command.macro", command)
         require(command_text, "ftlpu.command.weight_page", command)
-        require(command_text, "ftlpu.command.vxm", command)
+        require(command_text, "ftlpu.command.native_vxm_program", command)
         if args.compile_only:
             print(f"Qwen2.5-1.5B WS decode compiled: {binary}", flush=True)
             return
@@ -407,7 +407,7 @@ def main() -> None:
     require(command_text, 'opcode = "is_load_activation"', command)
     require(command_text, 'opcode = "is_stream_compute"', command)
     require(command_text, 'is_mode = "is-block"', command)
-    require(command_text, "ftlpu.command.vxm", command)
+    require(command_text, "ftlpu.command.native_vxm_program", command)
     require(command_text, "ftlpu.command.weight_page", command)
 
     ffn_bank_b = (args.weight_bank + 1) % 2

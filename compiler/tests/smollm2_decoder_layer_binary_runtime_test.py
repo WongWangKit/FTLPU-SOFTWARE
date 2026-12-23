@@ -65,7 +65,7 @@ def main() -> None:
         "ftlpu.command.binding",
         "ftlpu.command.mem",
         "ftlpu.command.mxm",
-        "ftlpu.command.vxm",
+        "ftlpu.command.native_vxm_program",
         "ftlpu.command.sxm",
     ):
         if operation not in text:

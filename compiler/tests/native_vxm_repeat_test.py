@@ -39,7 +39,7 @@ def check(build, target, folder, kind):
     model.op('answer', 'vector_alu', ['x', 'x'], ref.shape, attrs, 'bf16' if convert else 'f32')
     model.write(['answer'], vxm_output_each=True, vxm_rne_boundaries=convert)
     env = {k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+    env['FTLPU_FILE_RUNNER_MODEL_SESSION'] = '1'  # The runner uses its compiled SXM architecture.
     compile_cmd = [build/'compiler/ftlpu-compile.exe', '--input', folder/'kernel.mlir',
                    '--input-stage', 'kernel', '--target-config', target,
                    '--require-resolved-handoffs', '--icu-compression', 'raw-macro']

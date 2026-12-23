@@ -15,11 +15,11 @@ mlir::LogicalResult lowerMatmulSchedules(mlir::IRRewriter& rewriter,
     mlir::func::FuncOp function, const target::LPUTargetModel& target,
     ResourceScheduler& scheduler, StreamFabricScheduler& streamScheduler)
 {
-    llvm::SmallVector<stream::MatmulOp> matmuls;
-    function.walk([&](stream::MatmulOp op) { matmuls.push_back(op); });
+    llvm::SmallVector<stream::MxmOp> matmuls;
+    function.walk([&](stream::MxmOp op) { matmuls.push_back(op); });
     using namespace detail;
 
-        for (stream::MatmulOp matmul : matmuls) {
+        for (stream::MxmOp matmul : matmuls) {
             auto activation_route = matmul.getLhs().getDefiningOp<stream::RouteOp>();
             auto weight_route = matmul.getRhs().getDefiningOp<stream::RouteOp>();
             if (!activation_route || !weight_route

@@ -262,7 +262,7 @@ LogicalResult DepthwiseConv1DTaskOp::verify()
         return failure();
     if (getScratchAllocations().size() != 3)
         return emitOpError(
-            "requires one replicated causal-pad buffer and two result buffers");
+            "requires three FP32 NVX1 work buffers");
     return success();
 }
 

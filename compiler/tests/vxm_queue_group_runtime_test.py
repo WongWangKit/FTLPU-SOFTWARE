@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
-"""The second physical ALU group preserves vector and recurrent arithmetic."""
+"""The native VXM program preserves vector and recurrent arithmetic."""
 import argparse
 from pathlib import Path
-import re
 import sys
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from qwen3_5_compiled_layer import CompiledStages,VectorGraph,bf16
 from qwen3_5_reference import Qwen35DeltaConfig
 
-class SecondGroup(CompiledStages):
-    def run(self,name,source,inputs,outputs):
-        source=re.sub(r'(@stage\([^{}]+?\)\s*->\s*(?:\([^{}]+\)|tensor<[^>]+>))\s*\{',
-            r'\1 attributes {ftlpu.vxm_queue_base = 8 : i64} {',source,count=1,flags=re.S)
-        return super().run(name,source,inputs,outputs)
-
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('compile','runner','output-dir'):p.add_argument('--'+name,type=Path,required=True)
-    a=p.parse_args();s=SecondGroup(a.compile.resolve(),a.runner.resolve(),a.output_dir)
+    a=p.parse_args();s=CompiledStages(a.compile.resolve(),a.runner.resolve(),a.output_dir)
     rng=np.random.default_rng(3610)
     x=bf16(rng.normal(0,.2,(3,64)).astype(np.float32))
-    g=VectorGraph(s,'norm_group8',[(x,'bf16'),(np.ones((1,64),np.float32),'f32')])
+    g=VectorGraph(s,'norm_native',[(x,'bf16'),(np.ones((1,64),np.float32),'f32')])
     y=g.finish(g.norm(0,1,1e-6))
     ref=bf16(x/np.sqrt(np.mean(x*x,axis=1,keepdims=True)+1e-6))
     np.testing.assert_allclose(y,ref,atol=.025,rtol=.02)

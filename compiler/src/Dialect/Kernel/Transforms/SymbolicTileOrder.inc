@@ -1,7 +1,7 @@
 // Each partition provides half the query rows to each hemisphere. A
 // footprint larger than both banks of one slice pair puts pressure on
 // the queues normally used to overlap the score and context drains.
-static bool spreadQueryIngress(const Planner &p) {
+static bool spreadQueryIngress(const PhysicalGraph &p) {
   const auto &mem=p.target.memory();
   I words=0;
   for(const auto &n:p.nodes)if(n.partitionQueryIngress && !n.inputs.empty()) {
@@ -114,14 +114,7 @@ static bool residentPageRoute(Node &node) {
   auto tasks=node.function.getOps<fc::tensor::ProjectionTaskOp>();
   if(llvm::hasSingleElement(tasks))
     return (*tasks.begin()).getConfig().contains("resident_activation_overlap");
-  // The tensor task has been consumed when physical regions are placed.
-  // Check the actual invocation-wide route in the resulting Schedule.
-  auto native=node.function.getOps<fc::schedule::NativeW8TileOp>();
-  return !native.empty() && llvm::all_of(native,[](auto tile) {
-    return tile.getActivationStream()==30 &&
-        (tile.getResultStream()==44 || (tile.getUnitId()%2==1 && tile.getResultStream()==46)) &&
-        (tile.getWeightStream()==24 || tile.getWeightStream()==26);
-  });
+  return hasResidentNativeRoute(node);
 }
 
 static bool independentResidentMember(Node &n,I anchor) {
@@ -607,7 +600,7 @@ static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
 
 // Split-row VXM tiles may share the closing page of a reduction, never
 // an intermediate ACC value. Check the saved order as well as new plans.
-static bool rowWindowMember(Planner &p,Node &n) {
+static bool rowWindowMember(PhysicalGraph &p,Node &n) {
   const I anchor=n.activationWindow;
   if(anchor<0)return true;
   auto enabled=p.policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
@@ -640,7 +633,7 @@ static bool rowWindowMember(Planner &p,Node &n) {
 // Stripe both columns at the same row boundary. Plan reserves separate
 // symmetric input and result queues for the second pair of VXM chains.
 // Every lane still sees the same operands and stage order.
-static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
+static V residentRowChainPlanes(PhysicalGraph &p,Node &n,bool allowFour=true) {
   const I word=p.target.memory().bytes_per_word;
   if(!n.function || n.pairedColumnReader<0 || n.outputs.size()!=1 ||
      n.inputs.empty() || n.inputs.size()>2 || !rowWindowMember(p,n) ||
@@ -692,7 +685,7 @@ static V residentRowChainPlanes(Planner &p,Node &n,bool allowFour=true) {
 // A third unary frame may use the two previous halves in four
 // independent row chains. Its only source must be the preceding frame,
 // never the projection whose weight and result routes are reserved.
-static bool splitUnaryTail(Planner &p,I anchor) {
+static bool splitUnaryTail(PhysicalGraph &p,I anchor) {
   if(anchor<1 || anchor+3>=I(p.nodes.size()))return false;
   auto &source=p.nodes[anchor+2], &tail=p.nodes[anchor+3];
   if(source.inputs.size()!=1 || source.outputs.size()!=1 ||
@@ -919,8 +912,8 @@ static void verifySplitRowWindows(Planner &p,bool replay) {
 // A final page sum has a dedicated FP32 to BF16 conversion. Preserve
 // every independent row head through this private, same-shape read. The
 // reduction itself, all intermediate groups and the RNE remain separate.
-static bool convertsPairedPageSum(Node &src, Node &dst, I producer) {
-  if (!src.projectionPageSum || src.pairedPageSum || src.replicateColumns ||
+static bool convertsPairedPageSum(Node &src, Node &dst, I producer, bool allowBias=false) {
+  if ((!src.projectionPageSum && !(allowBias && src.pairedBiasSum)) || src.pairedPageSum || src.replicateColumns ||
       src.outputs.size()!=1 || src.outputs.front().dtype!="f32" ||
       src.pairedColumnReader<0 || dst.pairedColumnReader!=(src.pairedColumnReader^1) ||
       !dst.function || dst.projectionPageSum || dst.pairedPageSum ||
@@ -988,7 +981,7 @@ static bool streamQuarterPairs(const Node &src,const Node &dst,
 }
 // The following reader is outside the window. The physical calendar
 // still closes the page and publishes the full producer before that read.
-static bool closesSplitWindow(Planner &p,I index) {
+static bool closesSplitWindow(PhysicalGraph &p,I index) {
   if(index<0 || index+1>=I(p.nodes.size()))return false;
   auto &n=p.nodes[index];
   return splitPrefixSlot(n) && n.activationWindow==index-3 &&
@@ -1020,7 +1013,7 @@ static bool sharedRowChainReader(Planner &p,I next,I last) {
 
 // Use the same logical word proof when selecting a chain and when
 // resolving the paired projection's physical input.
-static fc::plan::PageSumRegion checkedPageSumRegion(Planner &planner,const Tensor &operand,
+static fc::plan::PageSumRegion checkedPageSumRegion(PhysicalGraph &planner,const Tensor &operand,
                                                  I word,I pairIndex,bool opposite) {
   if(opposite && (pairIndex || operand.shape!=V{word,2*word}))
     throw GraphPairedSumRetry("opposite local sum requires exactly one word pair");

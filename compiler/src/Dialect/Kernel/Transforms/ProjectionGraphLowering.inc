@@ -77,7 +77,15 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
       m>0 && m<=word && n>0 && n<=word && k>0 && k<=word) {
     auto lhs=join(sliceColumns(input,0,word,true),name+".lhs",true);
     auto rhs=join(sliceColumns(deltaTranspose(weight),0,word,true),name+".rhs",true);
-    return wideProduct(name,{lhs},{rhs},output.dtype);
+    auto product=wideProduct(name,{lhs},{rhs},output.dtype);
+    // The result port writes a whole word even for a short N. Expose
+    // the physical stride to lane-preserving consumers, never to the ABI.
+    if (output.dtype=="f32" && n<word && m%2==0 && m>=target.throughput().tile_rows) {
+      product=this->output(nodes.size()-1,0,{m,word},output.dtype);
+      nodes.back().outputs.front()=product;
+      return sliceColumns(product,0,n);
+    }
+    return product;
   }
   if(input.dtype!="bf16" || weight.dtype!="bf16" || k%32 || n<1 || (n!=1 && n%32) || m<1)
     throw std::runtime_error("native BF16 projection requires positive M, K32, and scalar or N32 output");
@@ -259,8 +267,19 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       || (fp8 && (m % tile || n % (2 * tile))))
     throw std::runtime_error("shared projection requires supported aligned dimensions");
   const auto paging = fc::target::GraphWeightPaging::resolve(target, policies);
-  const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
   const ftlpu::compiler::matmul::Shape dims{m, k, n, tile};
+  // NMX2's scale port consumes one parameter per weight tile. A
+  // per-tensor W8 scale broadcasts unchanged to all reduction tiles.
+  if (input.dtype=="bf16" && weight.dtype=="i8" && !attributes.get("rhs_block_scales") &&
+      !attributes.get("rhs_scale_west") && n%tile==0) {
+    if (auto scalar=attributes.getAs<mlir::FloatAttr>("rhs_scale")) {
+      mlir::NamedAttrList native(attributes);
+      native.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,
+          std::vector<float>(dims.tile_count(),scalar.getValue().convertToFloat())));
+      attributes=native.getDictionary(&context);
+    }
+  }
+  const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
   if (blockScales && blockScales.size() != dims.tile_count())
     throw std::runtime_error("projection block scale shape mismatch");
   namespace mm = ftlpu::compiler::matmul;
@@ -435,7 +454,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // The second mirrored FP32 head reads byte streams 16..23.
       // Short rows need the native single-column FP32 add, not
       // the separate compact paired-page program.
-      const bool bilateral=!shortBiasedAttention && pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
+      const bool bilateral=!narrowFinalPageSum && !shortBiasedAttention && pageSumPlacement!=PageSumPlacement::Independent && allowPageFirst && pairColumns && tile==target.memory().bytes_per_word &&
           target.memory().hemispheres==2 && target.streams().streams_per_direction>=24 && width>=pair;
       const I paired=bilateral ? ((width+pair-1)/pair)*pair : 0;
       const I storedWidth=jointTail ? pair : bilateral ? paired : width;
@@ -444,7 +463,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
       Tensor bandOutput=output;
       bandOutput.shape={m,storedWidth};
-      // An eight-stage VXM drains into the opposite MEM hemisphere. Pack
+      // An NVX1 add drains into the opposite MEM hemisphere. Pack
       // each W8 page (and its scales) in the incoming sum's physical order.
       // Select the first order so the final sum has the ordinary output ABI.
       bool reversed=!keepAcc && ((k+groupK-1)/groupK-1)%2!=0;

@@ -263,7 +263,7 @@ Tensor planarProductSum(const std::string &name,const Tensor &left,const Tensor 
 // conversion on the FP32 result, never on the inputs to the arithmetic.
 Tensor planarBinaryResult(const std::string &name,const Tensor &a,const Tensor &b,
                           const std::string &kind,const std::string &dtype) {
-  if(dtype=="bf16" && policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries"))
+  if(dtype=="bf16")
     return planarImmediate(name,planarAlu(name+".fp32",a,b,kind),"multiply",1.f,dtype);
   return planarAlu(name,a,b,kind,false,0.f,dtype);
 }

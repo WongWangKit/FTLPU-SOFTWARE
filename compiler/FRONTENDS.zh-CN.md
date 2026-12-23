@@ -15,41 +15,105 @@ ctest --test-dir $b -C Release --output-on-failure -R '^(kernel_frontend_test|ke
 python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir $b --case H3-JOINT-QK-MAX --case Q4-QK-MAX --case DS-QK-MAX
 ```
 
-## torch.export 导入
+## 统一 PyTorch 导入
 
-在 Python 路径中加入 `compiler/tools`，用带 PyTorch 和 NumPy 的环境调用。传入原始 `ExportedProgram` 和按图签名占位符名称绑定的输入，输出目录必须为空。省略 `graph_compiler` 时返回 graph.json 路径，指定时额外调用图工具并返回 Kernel MLIR 路径。参数、缓冲区和提升的张量按图签名绑定。导入器不执行 FX 算子。
+### 入口与扩展规则
 
-```python
-from ftlpu_frontend.aten import import_exported_program
+`tools/export_hf.py` 只负责 CLI 参数和调用 `export_model`。所有正式 PyTorch 导出使用同一个
+[`import_exported_program`](tools/ftlpu_frontend/importer.py)。直接调用它可以省去捕获和打包。
+FX 记录节点的生产者和消费者，ATen 提供节点的算子语义，两者在同一张图上处理。
 
-kernel = import_exported_program(
-    exported_program, inputs, output_directory,
-    graph_compiler="build-kernel-only/compiler/ftlpu-graph-compile.exe",
-)
+| 输入 | 形成 ExportedProgram 的方式 | 后续动作 |
+|---|---|---|
+| HF 配置、`nn.Module` | 准备模块和输入，调用 `torch.export.export` | 导入一次 |
+| 已捕获的 `ExportedProgram` | 复用现有对象 | 导入一次 |
+| 可信 `.pt2` | `torch.export.load` 恢复 | 导入一次 |
+| 仅捕获、仅校验 Bundle | 保存归档或检查已有文件 | 不生成新 Kernel |
+
+新增支持时按以下边界修改，避免为同一模型再维护独立转换器。
+
+1. **算子**在 [ops.py](tools/ftlpu_frontend/ops.py) 用 `@register` 注册 ATen overload。注册表拒绝重复处理器。
+2. **组合语义**放入 [patterns](tools/ftlpu_frontend/patterns/)，检查外部读者、共享值和舍入边界。局部未命中时继续按原图逐节点转换。
+3. **模型边界**仅在权重变换或外部 ABI 有差异时，由同一导入器匹配后调用 [adapters](tools/ftlpu_frontend/adapters/)。共用 `KernelBuilder`、绑定和 C++ 校验。未支持的算子直接报告节点和原因，禁止换用另一套导入器重试。
+4. **手工用例**保留显式构造的逻辑图和 Kernel MLIR。前者通过 `ftlpu-graph-compile --emit-kernel` 进入 Kernel IR。PyTorch 导入失败时不得切换到这两个入口。
+
+### 公共 lowering
+
+```text
+Kernel IR → Plan IR → Tensor IR → Stream IR → Schedule IR → Command IR → .ftlpu
 ```
 
-* 仅支持正整数静态形状、稠密 BF16 或 FP32 张量，不接受状态更新。输入必须匹配导出时的类型与形状。
-* 二维 `aten.mm`、`aten.matmul` 和 `aten.linear` 使用 BF16 操作数，K 必须是 32 的倍数。Linear 权重的 NK → KN 转置保留为 Kernel 操作。计算采用 FP32 累加，BF16 Linear 有偏置时先加已绑定的 BF16 偏置再舍入。两侧 BF16 在乘法前显式扩展到 FP32 时保留 FP32 结果。不能把 BF16 乘法之后的转换当成累加器输出。
-* 在 LPU-MAX 上，两个外部绑定的矩阵在 M、K、N 均不超过 320 时可复用宽字 BF16 乘法。C++ 根据目标字宽、MXM 行数和 SR 数量选择该路径。原 32 行分块路径要求 N 为 1 或 32 的倍数。更大形状受原有布局和调度支持范围限制。没有为此引入新的硬件能力。
-* 支持静态 view、reshape、unsqueeze、transpose、permute、二维矩阵转置和二维 FP32 最后一维 Softmax。SDPA 仅接受 BF16 [B,H,T,D]、32 对齐的头宽、默认缩放、零 dropout、无显式 mask。需显式传 `attention_precision="bf16_qkp"` 才采用视频图的 BF16 Q/K/P/V 与 FP32 打分、Softmax 和累加语义。因果模式从位置 0 开始。
-* 无匹配的 ATen 节点报出节点名和重载名。后续 Plan、容量、端口和编译约束由目标后端检查。能生成 MLIR 不代表所有目标上都能执行。
+Plan 决定分块和数据交接，Tensor 分配物理存储和端口，Stream 记录绑定后的 SSA 数据流、视图和路由。
+Schedule 分配周期并校验资源约束，Command 生成设备命令。固定设备 ABI 也走这条链路。
+Triton/TTIR 参与候选选择，未命中时继续应用公共 Kernel lowering。
+从保存的中间 IR 继续编译时复用同一组后续 pass。连接图的独立 Stream 重放无需原始模型或参数目录，
+其输入镜像应按模型数据保管。详见[阶段入口和重放命令](docs/compiler_architecture.zh-CN.md#ftlpu-stream-ir)。
 
-### 重放验证
+修改导入入口时运行 [frontend_unified_test.py](tests/frontend_unified_test.py)，检查四种输入的公共调用次数、
+CLI 与 API 输出的 Kernel、绑定及权重摘要，以及缺少算子规则时的失败行为。修改固定 ABI 时运行
+[device_schedule_replay_test.py](tests/device_schedule_replay_test.py)，比较直接编译与逐阶段重放的程序字节。
 
-下列命令在有 PyTorch 的环境中运行。首次验证可以省略可选的 `--qwen-weights`，该参数需要本机 Qwen3.5 第 0 层 safetensors 文件。省略 `--target-config`、`--video` 和 `--qwen-weights` 时仅测试导入与诊断。省略 `--out` 时使用临时目录。
+### 使用方法
 
-```powershell
-$py = 'D:/Apps/anaconda3/envs/ccc/python.exe'
-$target = '../FTLPU-CMODEL/config/ftlpu-max.json'
-$b = 'build-kernel-only'
-& $py -B compiler/tests/aten_import_test.py --build-dir $b --target-config $target --out results/kernel_frontend/aten --qwen-weights tmp/models/Qwen3.5-0.8B-layer0/model.safetensors --video
-& $py -B compiler/tests/wide_bf16_attention_tail_test.py --build $b --target $target --out results/kernel_frontend/video
-```
+HF 配置、`nn.Module`、`ExportedProgram` 和可信 PT2 归档共用一套导入器。捕获图中静态张量的签名、算子和数据流决定转换结果。正式导出必须通过 C++ 的 `ftlpu-verify-kernel`。通过 `--backend-tool`、环境变量 `FTLPU_OPT` 或 PATH 指定 `ftlpu_opt`。WSL 可指定挂载目录中的 Windows 可执行文件。使用新目录保存每次导出。
 
-ATen 测试为进入设备验证的图生成独立的 `graph.json`、`kernel.mlir`、raw-macro 镜像、实际运行流水和 ICU 导出。参考结果从模型输入和权重独立计算。NMX2 的超单元点积只舍入一次，按目标的 `lanes_per_tile` 分组。投影使用 `projection_reference_order`，视频测试按实际 ICU 格式选择 NMX2 与 NVX1 的 `native_context` 或旧版 H3 `context`。视频测试的精度定义包含 BF16 概率，不能据此推断与任意 PyTorch SDPA 实现逐位相同。
+~~~powershell
+$env:FTLPU_OPT = 'build-kernel-only/compiler/ftlpu_opt.exe'
+python -B tools/export_hf.py --config local.json --output tmp/hf
+python -B tools/export_hf.py --input-pt2 tmp/hf/capture.pt2 --output tmp/replay
+python -B tools/export_hf.py --validate-bundle tmp/replay
+~~~
 
-## Hugging Face 离线验证
+仅做 HF 捕获时使用 `--capture-only`。可加 `--verify-numerics` 对照原模块、捕获图和已保存的 PT2。该对照不执行 Kernel，不覆盖量化误差、后端编译或设备执行。源模型、归档和自定义包装器必须来自可信来源。
 
-`tools/export_hf.py --config tools/configs/smollm2_export.json --output 目录 --verify-numerics` 保存 PyTorch 的 `capture.pt2`、图签名和输入输出参考。需要安装 `tools/requirements.frontend.txt` 中的依赖并准备模型。此入口的清单版本为 2。`tools/export_hf_program.py` 生成的版本 1 也保留支持，详见[归档说明](../tools/README.frontend.md)。对可信的本地归档可用 `tools/run_saved_hf_bundle.py --bundle 目录` 复核参考。该步骤仅检查 PyTorch 捕获与序列化，不代表已在设备执行。
+将 `compiler/tools` 加入 Python 路径后，可直接使用以下接口。
 
-对支持的静态子图可加 `--backend-tool build-kernel-only/compiler/ftlpu_opt.exe`，从同目录调用图编译器，生成 Kernel，再交给指定的管线，默认输出 Plan。SDPA 还须指定 `--attention-precision bf16_qkp`。尚不支持的整模型会明确报出失败节点。Qwen、SmolLM2 等已有 Kernel 样例也可直接从 `compiler/examples` 读取。
+~~~python
+from ftlpu_frontend import export_model, import_exported_program
+
+manifest = export_model(model.eval(), "tmp/example", example_inputs=(x,))
+kernel = import_exported_program(ep)
+kernel.write("tmp/kernel")
+bound = kernel.bind("tmp/kernel", {"x": x})
+~~~
+
+- `model.kernel.mlir` 是不绑定样例的正式计算图。`bindings.json` 记录有序参数、来源、变换及输出类型。`weights/` 仅存放参数、缓冲区及常量。原始用户输入按图签名占位符名称提供。用 `bind` 生成带 `ftlpu.logical_inputs` 的独立 `bound.kernel.mlir`，供需要输入文件的编译器使用。跨 WSL 调用 Windows 后端时，传入 `tool` 指向该可执行文件。HF 或 Module 导出可通过 `--backend-pipeline ftlpu-kernel-to-plan` 额外检查 Plan。
+- 使用 `state={"history": 1}` 关联显式状态输入和第 1 号输出，编号从 0 起。要求类型和形状匹配，调用方负责跨步传递。隐式原地更新、动态维度和未识别的算子均报错。尚未覆盖完整 KV Cache 生命周期。
+- 通用导入支持静态 BF16、FP32 张量，Linear、MM、共享矩阵权重的 MatMul、高维展平与恢复、同形状 Add/Mul、SiLU、变形、置换、二维 FP32 末轴 Softmax、RMSNorm 和受限 SDPA。目标支持范围由后端另行检查。BF16 到 FP32 的精确扩展可在矩阵乘前消去，要求 K 对齐 32，保留 FP32 输出。
+- 带偏置的 BF16 Linear 将 FP32 点积与 BF16 偏置相加，最后舍入到 BF16。显式 BF16 MatMul 再 Add 保留中间舍入。SDPA 要求显式选择 `--attention-precision bf16_qkp`，输入为 BF16 [B,H,T,D]，头宽对齐 32，默认缩放、无显式掩码、零 dropout。因果位置起点为 0。
+- 识别闭合的 FP32 RMSNorm 分解式和 SiLU 乘法子图。共享中间值有外部读者时保留其依赖。GLM4 单层和 Qwen3-Next MoE 具有专用的边界变换，按完整数据流自动识别。GLM4 使用原有逐矩阵 W8 转换及部分 RoPE 重排，MoE 使用 BF16。完整 GLM4 Prefill 在当前未注册的 `ftlpu.kernel.embedding` 处失败，不发布 Kernel。
+- 新归档统一写 Bundle v2，旧版归档仍可校验和回放。模型专用手工逻辑图继续走原有 `ftlpu-graph-compile`。TTIR 候选选择、物理布局、分页与排程仍由后续编译阶段决定。
+
+### 回归
+
+~~~sh
+export FTLPU_OPT=build/compiler/ftlpu_opt
+python -B -m pytest -q -p no:cacheprovider compiler/tests/frontend_*test.py
+python -B compiler/tests/frontend_archive_test.py --backend-tool "$FTLPU_OPT"
+python -B compiler/tests/aten_import_test.py --build-dir build
+python -B compiler/tests/aten_import_test.py --build-dir build-max --target-config ../FTLPU-CMODEL/config/ftlpu-max.json --out tmp/aten-max --video
+~~~
+
+MAX 回放使用与目标匹配的 FIFO 构建。另可传 `--qwen-weights` 指定 Qwen3.5 第 0 层 safetensors。每个设备用例保留绑定实例、程序、实际流水、ICU 导出及独立参考。模型语义、参数重命名及负向测试见[静态图回归](../docs/pytorch_export_ir_probe.zh-CN.md)。
+
+### Qwen3-Next FX 小图设备复现
+
+使用上面的 FX 环境和历史归档导入。设备阶段使用与目标配置匹配的 Release 构建。下例为 Windows PowerShell，假设工作区已有本地样例和结果中的 LPU32 FIFO 配置。若 Python 在 WSL 运行，第一行在对应环境的仓库根目录执行。
+
+~~~powershell
+python -B compiler/tests/export_ir_kernel_probe.py moe out/export-ir-validation-20261118/confirmed/moe tmp/fx-recheck/moe
+$b = 'out/af937'
+$r = 'tmp/fx-recheck/moe'
+$cfg = 'results/qwen_kernel_nmx2/fx-moe-t5-e11-k3/fifo.json'
+& "$b/compiler/ftlpu-compile.exe" --input "$r/model.kernel.mlir" --input-stage kernel --target-config $cfg --icu-compression raw-macro --triton-kernels compiler/tests/Inputs/triton_moe_reuse.json --output "$r/moe.ftlpu"
+& "$b/runtime/ftlpu_icu_program_export.exe" "$r/moe.ftlpu" "$r/icu"
+foreach ($i in 0..2) {
+    $case = "$r/case$i"
+    New-Item -ItemType Directory -Path $case | Out-Null
+    python -B -c "from pathlib import Path; Path('$case/hidden.bf16').write_bytes(Path('$r/operands$i.bf16').read_bytes()[:5*32*2])"
+    & "$b/runtime/ftlpu-moe-run.exe" "$r/moe.ftlpu" "$r/operands$i.bf16" $case --session "$case/hidden.bf16" --trace-mode full
+    python -B -c "import sys; from pathlib import Path; sys.path.insert(0,'compiler/tests'); from qwen3_next_moe_lowering_test import compare; compare(Path('$r/reference$i.npz'),Path('$case'),task_rows=4)"
+}
+~~~
+
+原生基线使用独立输出目录，省略 `--triton-kernels` 及其参数，将比较器设置为 `task_rows=2`。固定输入为原始顺序、反转 token 顺序和取负。不要在同一路径覆盖对照结果。

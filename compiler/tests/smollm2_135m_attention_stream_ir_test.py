@@ -17,7 +17,7 @@ def run(tool: Path, input_path: Path, output_path: Path, pipeline: str, target_c
             str(output_path),
             "--pipeline",
             pipeline,
-            *(["--target-config", str(target_config), "--weight-bank", "1"] if target_config else []),
+            *(["--target-config", str(target_config), "--weight-bank", "1", "--icu-compression", "raw-macro"] if target_config else []),
         ],
         check=True,
     )
@@ -35,69 +35,16 @@ def main() -> None:
     run(args.tool, args.input, args.output, "ftlpu-kernel-to-stream", args.target_config)
     text = args.output.read_text(encoding="utf-8")
 
-    expected_counts = {
-        "ftlpu.stream.projection_task": 4,
-        "ftlpu.stream.rope_task": 2,
-        "ftlpu.stream.batch_matmul_task": 2,
-        "ftlpu.stream.softmax_task": 1,
-        "ftlpu.stream.transpose_task": 2,
-    }
-    for operation, expected in expected_counts.items():
-        actual = text.count(operation)
-        if actual != expected:
-            raise AssertionError(
-                f"expected {expected} {operation} operations, got {actual}"
-            )
-    if text.count("memory_plan =") != 1:
-        raise AssertionError("the shared physical memory plan must have one owner")
-    if text.count('role = "') != 24:
-        raise AssertionError("attention routes must be partitioned without duplication")
-
-    forbidden = (
-        "ftlpu.stream.attention",
-        "ftlpu.tensor.attention",
-        "ftlpu.kernel.attention",
-        ".dot_general", ".broadcast_in_dim", ".reduce_window",
-    )
-    present = [operation for operation in forbidden if operation in text]
-    if present:
-        raise AssertionError(f"operations remained after Stream lowering: {present}")
-
-    for kind in (
-        "query",
-        "key",
-        "value",
-        "output",
-        "qk",
-        "pv",
-        "probability",
-    ):
-        if f'kind = "{kind}"' not in text:
-            raise AssertionError(f"primitive attention graph is missing kind {kind}")
-
-    graph_pattern = re.compile(
-        r"(%\w+) = ftlpu\.stream\.projection_task %arg0, %arg1.*?"
-        r"(%\w+) = ftlpu\.stream\.projection_task %arg0, %arg2.*?"
-        r"(%\w+) = ftlpu\.stream\.projection_task %arg0, %arg3.*?"
-        r"(%\w+) = ftlpu\.stream\.rope_task \1.*?"
-        r"(%\w+) = ftlpu\.stream\.rope_task \2.*?"
-        r"(%\w+) = ftlpu\.stream\.batch_matmul_task \4, \5.*?"
-        r"(%\w+) = ftlpu\.stream\.softmax_task \6.*?"
-        r"(%\w+) = ftlpu\.stream\.transpose_task \7.*?"
-        r"(%\w+) = ftlpu\.stream\.transpose_task \3.*?"
-        r"(%\w+) = ftlpu\.stream\.batch_matmul_task \8, \9.*?"
-        r"(%\w+) = ftlpu\.stream\.projection_task \10, %arg4",
-        re.DOTALL,
-    )
-    if not graph_pattern.search(text):
-        raise AssertionError("attention Stream tasks are not connected by the expected SSA DAG")
-
-    roundtrip = args.output.with_suffix(".roundtrip.mlir")
-    run(args.tool, args.output, roundtrip, "ftlpu-verify-kernel")
-    roundtrip_text = roundtrip.read_text(encoding="utf-8")
-    for operation, expected in expected_counts.items():
-        if roundtrip_text.count(operation) != expected:
-            raise AssertionError(f"{operation} did not survive parse/print roundtrip")
+    assert 'implementation = "resident_attention"' in text
+    assert text.count("ftlpu.stream.region") == 1
+    assert text.count('role = "matmul"') == 4
+    assert text.count("mxm_streams =") == 4
+    assert "weights = array<i64: 1, 2, 3, 4>" in text
+    assert "heads = 9 : i64" in text and "kv_heads = 3 : i64" in text
+    assert "dim = 64 : i64" in text
+    assert not re.search(r'ftlpu\.(kernel|tensor|schedule|command)\.', text)
+    run(args.tool, args.output, args.output.with_suffix(".verified.mlir"),
+        "ftlpu-verify-stream", args.target_config)
 
 
 if __name__ == "__main__":

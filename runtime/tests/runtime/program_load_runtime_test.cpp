@@ -5,6 +5,7 @@
 #include "ftlpu/system/c2c_dma_system.hpp"
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
+#include "ftlpu/software/runtime/native_issue_window.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include <cmath>
@@ -215,26 +216,36 @@ void pending_write_resubmit() {
 
 void barr_transport_roundtrip() {
     rt::BinaryBinding binding;binding.index=0;binding.access=rt::BindingAccess::Input;
-    binding.element_type=rt::BindingElementType::I8;binding.layout=rt::BindingLayout::W8A16AttentionWeightStriped;
-    binding.shape={32,128};binding.byte_size=4096;
+    // Cover both the attention stripe and the wide two-column-group layout.
+    // Use a complete reduction block and all eight load slices on each side.
+    constexpr std::size_t width=hw::kMxmRows;
+    constexpr bool wide=width>64;
+    constexpr std::size_t columns=(wide?2:4)*width;
+    binding.element_type=rt::BindingElementType::I8;
+    binding.layout=wide?rt::BindingLayout::W8A16MxmWeightStriped:
+                        rt::BindingLayout::W8A16AttentionWeightStriped;
+    binding.shape={width,columns};binding.byte_size=width*columns;
     static_assert(hw::kMemSliceColumns>=8);
     for(std::size_t slice=hw::kMemSliceColumns-8; slice<hw::kMemSliceColumns; ++slice)
         binding.slices.push_back(slice);
     binding.hemisphere_mask=3;binding.bank=1;binding.paged_weight=true;binding.page_count=1;
-    binding.page_rows=8;binding.instruction_count=8;binding.address_stride=1;
+    binding.page_rows=columns/16;binding.instruction_count=binding.page_rows;binding.address_stride=1;
     binding.page_granularity=1;binding.page_role_group_count=1;binding.page_items_per_slice_group=1;
     binding.page_bank_count=2;binding.page_storage_slices=binding.slices;binding.role="weight";binding.name="test.weight";
-    std::vector<std::uint8_t> values(4096);for(std::size_t i=0;i<values.size();++i)values[i]=static_cast<std::uint8_t>(i*13+19);
+    std::vector<std::uint8_t> values(binding.byte_size);for(std::size_t i=0;i<values.size();++i)values[i]=static_cast<std::uint8_t>(i*13+19);
     const auto packed=rt::pack_weight_binding_page(binding,0,values,rt::ExecutableHardwareConfig{});
     auto direct=std::make_unique<C2cDmaSystem>();auto system=std::make_unique<C2cDmaSystem>();
-    rt::BinaryProgram program;program.common_barrier_protocol=true;program.max_cycle=256;program.bindings={binding};
-    program.weight_page_uses={{0,0,1,128,256,true}};program.timelines={{"c2c.window.binding:0.page:0",32,128}};
+    rt::BinaryProgram program;program.common_barrier_protocol=true;program.bindings={binding};
+    const auto ready=32+std::max<std::uint64_t>(96,rt::common_compute_drain_guard(program.hardware));
+    program.max_cycle=ready+128;
+    program.weight_page_uses={{0,0,1,ready,program.max_cycle,true}};
+    program.timelines={{"c2c.window.binding:0.page:0",32,ready}};
     rt::C2cWeightPage page;page.bank=1;
     for(const auto& segment:packed.segments)page.segments.push_back({static_cast<Hemisphere>(segment.hemisphere),segment.slice,1,
         segment.base_row,0,0x10000+segment.byte_offset,segment.vector_count});
     rt::C2cWeightPager pager(*system);pager.begin_schedule(program);
     const std::array<std::size_t,1> instances{0};
-    pager.schedule(program,page,32,48,128,0x10000,0x30000,32,instances);pager.finalize_schedule(program);
+    pager.schedule(program,page,32,48,ready,0x10000,0x30000,32,instances);pager.finalize_schedule(program);
     const auto stage=[&](C2cDmaSystem& device) {
         for(std::size_t offset=0;offset<packed.data.size();offset+=hw::kPhysicalVectorBytes) {
             C2cVector vector{};for(std::size_t b=0;b<hw::kPhysicalVectorBytes;++b)

@@ -332,6 +332,60 @@ def create_manifest(root: Path, config: dict, capture: dict, source: dict,
     return manifest
 
 
+def fx_kernel_index(root: Path) -> dict:
+    """Index the derived Kernel ABI separately from the original capture signature."""
+    bindings = "kernel/bindings.json"
+    kernel = "kernel/model.kernel.mlir"
+    data = json.loads(_file(root, bindings).read_text(encoding="utf-8"))
+    if data["format"] != "ftlpu.export-kernel.v1":
+        raise ValueError("unsupported FX kernel binding format")
+    files = {name: _sha256(_file(root, name)) for name in (bindings, kernel)}
+    for i, spec in enumerate(data["operands"]):
+        if spec["index"] != i:
+            raise ValueError("invalid FX operand order")
+        if i == 0:
+            if "file" in spec or spec["sources"][0]["kind"] != "USER_INPUT":
+                raise ValueError("expected runtime activation or token IDs")
+            continue
+        name = "kernel/" + spec["file"]
+        if name in files or spec["file"] != spec["role"] + ".bin":
+            raise ValueError("invalid FX weight file")
+        path = _file(root, name)
+        if path.stat().st_size != spec["bytes"] or _sha256(path) != spec["sha256"]:
+            raise ValueError(f"FX weight differs from binding: {name}")
+        files[name] = spec["sha256"]
+    return {"boundary": data["boundary"], "mlir": kernel, "bindings": bindings,
+            "artifact_sha256": files}
+
+
+def kernel_index(root: Path) -> dict:
+    """Validate the logical ABI and all immutable parameters, independently of runtime inputs."""
+    data = json.loads(_file(root, "bindings.json").read_text(encoding="utf-8"))
+    if data["format"] != "ftlpu.export-kernel.v2":
+        raise ValueError("unexpected Kernel ABI")
+    files = {name: _sha256(_file(root, name)) for name in ("model.kernel.mlir", "bindings.json")}
+    sig = ir_signature((root / "model.kernel.mlir").read_text(encoding="utf-8"))
+    if (sig["inputs"] != [_ir_tensor(r["type"]) for r in data["operands"]]
+            or sig["outputs"] != [_ir_tensor(r["kernel_type"]) for r in data["outputs"]]):
+        raise ValueError("Kernel signature differs from logical bindings")
+    for i, row in enumerate(data["operands"]):
+        if row["index"] != i or row["kind"] != row["sources"][0]["kind"]:
+            raise ValueError("invalid Kernel argument order or source")
+        if row["kind"] == "USER_INPUT":
+            if "file" in row:
+                raise ValueError("runtime input must not be a weight")
+            continue
+        name = row["file"]
+        if name != "weights/" + row["role"] + ".bin" or name in files:
+            raise ValueError("invalid Kernel weight file")
+        path = _file(root, name)
+        files[name] = _sha256(path)
+        if files[name] != row["sha256"] or path.stat().st_size != row["bytes"]:
+            raise ValueError(f"Kernel weight differs from binding: {name}")
+    return dict(boundary=data["boundary"], mlir="model.kernel.mlir", bindings="bindings.json",
+                artifact_sha256=files)
+
+
 def validate_bundle(root: Path) -> dict:
     root = Path(root)
     manifest = json.loads(_file(root, "manifest.json").read_text(encoding="utf-8"))
@@ -340,6 +394,10 @@ def validate_bundle(root: Path) -> dict:
     capture = json.loads(_file(root, manifest["capture_signature"]).read_text(encoding="utf-8"))
     _file(root, manifest["capture_graph"])
     actual = _bundle_index(manifest["schema_version"])(root, capture, manifest["configuration"]["inputs"])
+    if "kernel" in manifest:
+        actual["kernel"] = kernel_index(root)
+    if "fx_kernel" in manifest:
+        actual["fx_kernel"] = fx_kernel_index(root)
     for key, value in actual.items():
         if manifest[key] != value:
             raise ValueError(f"manifest {key} differs from native artifacts and capture signature")
@@ -382,6 +440,10 @@ def _sha256(path: Path) -> str:
 
 def _sealed_files(manifest: dict, verification: dict) -> set[str]:
     paths = {"manifest.json", "configuration.json", manifest["capture_signature"], manifest["capture_graph"]}
+    if "kernel" in manifest:
+        paths.update(manifest["kernel"]["artifact_sha256"])
+    if "fx_kernel" in manifest:
+        paths.update(manifest["fx_kernel"]["artifact_sha256"])
     if manifest["schema_version"] == 1:
         paths.update(item["file"] for item in manifest["tensors"] + manifest["constants"])
     for function in manifest["functions"]:

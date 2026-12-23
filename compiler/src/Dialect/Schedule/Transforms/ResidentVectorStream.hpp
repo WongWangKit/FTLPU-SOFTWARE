@@ -1,7 +1,7 @@
 // One mirrored planar word per iteration. Resident control is shared by
 // both chains. Only the last iteration retires the configuration.
 mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
-    llvm::ArrayRef<kernel::VectorAluOp> chain, const target::LPUTargetModel& target,
+    llvm::ArrayRef<stream::VxmOp> chain, const target::LPUTargetModel& target,
     Storage lhs, Storage rhs, Storage out, int64_t columns, bool squareSum)
 {
     auto op=chain.front(), tail=chain.back();
@@ -19,7 +19,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         out.tokenPartition || tail->hasAttr("ftlpu.vector_result_tile_transpose") ||
         (!fullL && !x.getElementType().isBF16()) ||
         (binary && !fullR && !y.getElementType().isBF16()) ||
-        (!narrow && !z.getElementType().isF32()) || rows<1 || rows>1023 ||
+        (!narrow && !z.getElementType().isF32()) || rows<1 || rows>native::maxResidentRows ||
         z.getDimSize(0)!=(reduce?1:rows) || z.getDimSize(1)!=x.getDimSize(1) ||
         (op.getReduce() && !reduce))
         return op.emitError("resident VXM needs mirrored BF16/FP32 planar operands and a supported row domain");
@@ -55,7 +55,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             tail.getImmediate().isPosZero());
     }();
     if (!inlineBasic && (chain.size()>2 || (chain.size()==2 && !squareSum &&
-        (tail.getLhs()!=op.getResult() || (tail.getKind()!="exp" && tail.getKind()!="reciprocal") ||
+        (tail.getLhs()!=op.getResult() || (!native::lutSuffix(tail.getKind())) ||
          !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32()))))
         return op.emitError("unsupported resident VXM chain");
     VxmCommand command;
@@ -64,7 +64,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     // Only a pure conversion may round at ingress. Scaling still consumes
     // FP32 operands and retains its original FP32 spill policy.
     const bool convert=fullL && narrow && !binary && !reduce && chain.size()==1 &&
-        (kind=="cast" || (kind=="multiply" && op.getImmediate().convertToFloat()==1.f)) &&
+        native::pureConversion(kind,op.getImmediate().convertToFloat()) &&
         op->getParentOfType<mlir::ModuleOp>()->hasAttr("ftlpu.vxm_rne_boundaries");
     cfg.global.compute=convert?rtl::Format::Bf16:rtl::Format::Fp32;
     cfg.global.lhs=fullL?rtl::Format::Fp32:rtl::Format::Bf16;
@@ -72,12 +72,13 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     cfg.global.lhs_bits=fullL;
     cfg.global.rhs_bits=fullR;
     const bool rsqrt=tail.getKind()=="rsqrt";
-    const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt;
+    const bool logarithm=tail.getKind()=="log";
+    const bool reciprocal=tail.getKind()=="reciprocal" || rsqrt || logarithm;
     const bool exponential=tail.getKind()=="exp";
     // Q3 and Q7 each have a direct two-stage path through the preceding
     // even head. Keep the LUT and the output port, move the input to
     // that head, and avoid two pass-through stages on every repeat.
-    const bool shortReciprocal=reciprocal && !rsqrt && chain.size()==1 &&
+    const bool shortReciprocal=reciprocal && !logarithm && !rsqrt && chain.size()==1 &&
         fullL && !binary && !narrow && !reduce &&
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.row_chain_scratch");
     cfg.global.chain=((reciprocal && !shortReciprocal) || squareSum ||
@@ -106,10 +107,10 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         else if (kind=="multiply") head=3;
         else if (kind=="negate" && !binary) head=static_cast<unsigned>(rtl::VxmOperation::Negate);
         else if (kind=="max") head=5;
-        else if (kind!="cast" && kind!="exp" && kind!="reciprocal" && kind!="rsqrt")
+        else if (kind!="cast" && !native::lutSuffix(kind) && kind!="rsqrt")
             return op.emitError("unsupported resident VXM operation: ")<<kind;
         if (exponential) cfg.words[1]=6;
-        if (reciprocal) cfg.words[3]=rsqrt?7:6;
+        if (reciprocal) cfg.words[3]=logarithm?0x26:rsqrt?7:6;
     }
     int64_t extraMultiplies=0;
     if(inlineBasic) {

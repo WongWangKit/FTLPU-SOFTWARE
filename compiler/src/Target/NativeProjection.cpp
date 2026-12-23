@@ -1,3 +1,5 @@
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/device_task.hpp"
+#include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Native/matmul_plan.hpp"
@@ -62,26 +64,36 @@ native::ProjectionTask decodeStage(DictionaryAttr cfg, native::ResidentMxmPorts 
         number(cfg,"k_tiles_per_page"),p.n,false,false,flag(cfg,"split_k"),flag(cfg,"keep_acc"),packing};
     return {p,plan,unit};
 }
-native::ProjectionTask decode(tensor::MatmulTaskOp op) {
-    auto cfg=op.getConfig();
-    auto result=decodeStage(cfg,streams(cfg),U(number(cfg,"unit")));
+native::ProjectionTask decode(device::TaskView op) {
+    if(!op || op.getImplementation()!="resident_mxm" || op.getInputPorts().size()!=2 ||
+       op.getRoutes().size()!=1 || op.getNumOperands()!=2)
+        throw std::invalid_argument("invalid resident MXM Stream region");
+    auto cfg=op->getAttrOfType<DictionaryAttr>("config");
+    if(!cfg || !llvm::isa<DictionaryAttr>(op.getRoutes()[0]))
+        throw std::invalid_argument("invalid resident MXM route");
+    auto result=decodeStage(cfg,streams(cast<DictionaryAttr>(op.getRoutes()[0])),U(number(cfg,"unit")));
     auto &p=result.spec;
-    p.activation=placement(op.getLhsAllocations());
-    p.weight=placement(op.getRhsAllocations());
-    p.result=placement(op.getResultAllocations());
+    p.activation=placement(cast<ArrayAttr>(op.getInputPorts()[0]));
+    p.weight=placement(cast<ArrayAttr>(op.getInputPorts()[1]));
+    p.result=placement(op.getOutputPorts());
     if (p.int8_weight) p.scale=placement(cfg.getAs<ArrayAttr>("scale"));
     return result;
 }
 
 rt::BinaryProgram emitResidentProgram(func::FuncOp f,rt::OperatorMap *map) {
-    using Task=tensor::MatmulTaskOp;
+    using Task=device::TaskView;
     auto result=cast<func::ReturnOp>(f.front().getTerminator()).getOperand(0).getDefiningOp<Task>();
     auto output=decode(result);
-    if (auto product=result.getLhs().getDefiningOp<tensor::ElementwiseTaskOp>()) {
-        auto cfg=product.getConfig();
-        const bool lhs=bool(product.getLhs().getDefiningOp<tensor::SwishTaskOp>());
-        auto swish=product->getOperand(lhs?0:1).getDefiningOp<tensor::SwishTaskOp>();
-        auto gate=decode(swish.getInput().getDefiningOp<Task>());
+    if (auto product=result.getOperand(0).getDefiningOp<Task>()) {
+        if(product.getImplementation()!="resident_product" || product.getNumOperands()!=2)
+            throw std::invalid_argument("invalid resident product");
+        auto cfg=product->getAttrOfType<DictionaryAttr>("config");
+        auto first=product.getOperand(0).getDefiningOp<Task>();
+        const bool lhs=first && first.getImplementation()=="resident_silu";
+        auto swish=product->getOperand(lhs?0:1).getDefiningOp<Task>();
+        if(!swish || swish.getImplementation()!="resident_silu" || swish.getNumOperands()!=1)
+            throw std::invalid_argument("invalid resident activation");
+        auto gate=decode(swish.getOperand(0).getDefiningOp<Task>());
         auto up=decode(product->getOperand(lhs?1:0).getDefiningOp<Task>());
         native::SwiGLUPorts ports{gate.spec.result,up.spec.result,output.spec.activation,
             placement(cfg.getAs<ArrayAttr>("product")),placement(cfg.getAs<ArrayAttr>("cast_zero")),
@@ -95,11 +107,14 @@ rt::BinaryProgram emitResidentProgram(func::FuncOp f,rt::OperatorMap *map) {
 
 #include "NativeAttentionPlan.inc"
 
-std::optional<rt::BinaryProgram> emit_bound_matmuls(ModuleOp module,rt::OperatorMap *map) {
+std::optional<rt::BinaryProgram> instantiate_resident_tasks(ModuleOp module,rt::OperatorMap *map) {
     auto functions=module.getOps<func::FuncOp>();
     if (!llvm::hasSingleElement(functions)) return {};
     auto f=*functions.begin();
-    auto attention=f->getAttrOfType<ArrayAttr>("ftlpu.bound_nmx2_attention");
+    if(!f->hasAttr("ftlpu.device_schedule") && !f->hasAttr("ftlpu.device_commands"))return {};
+    auto root=dyn_cast<device::TaskView>(f.front().front());
+    if(!root)throw std::invalid_argument("missing native Stream region");
+    auto attention=root.getImplementation()=="resident_attention" ? root.getRoutes() : ArrayAttr{};
     if (!attention && !f->hasAttr("ftlpu.bound_resident_matmuls")) return {};
     auto model=LPUTargetModel::from_operation(f);
     if (failed(model)) throw std::invalid_argument("invalid NMX2 target");

@@ -116,7 +116,9 @@ DictionaryAttr projectionRegion(func::FuncOp f, kernel::MatmulOp root,
     return record;
 }
 
-rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::OperatorMap *map) {
+} // namespace
+
+DictionaryAttr attentionStreamBindings(func::FuncOp f) {
     auto group=attentionGroup(f);
     if (!group) throw std::invalid_argument("attention graph changed after planning");
     auto &a=group->attention;
@@ -159,6 +161,68 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
     }
     SmallVector<kernel::MatmulOp> ops{a.query,a.key,a.value,a.output};
     if (group->ffn) ops.append({group->ffn->gate,group->ffn->up,group->ffn->output});
+    Builder b(f.getContext());
+    NamedAttrList config;
+    SmallVector<int64_t> weights;
+    for(auto op:ops)weights.push_back(arg(op.getRhs()));
+    config.set("weights",b.getDenseI64ArrayAttr(weights));
+    config.set("bias",b.getDenseI32ArrayAttr(p.bias));
+    config.set("input",b.getI64IntegerAttr(p.input));
+    config.set("heads",b.getI64IntegerAttr(p.heads));
+    config.set("kv_heads",b.getI64IntegerAttr(p.kv_heads));
+    config.set("dim",b.getI64IntegerAttr(p.dim));
+    config.set("capacity",b.getI64IntegerAttr(p.capacity));
+    config.set("past",b.getI64IntegerAttr(p.past));
+    config.set("query_group",b.getI64IntegerAttr(p.query_group));
+    config.set("key_group",b.getI64IntegerAttr(p.key_group));
+    config.set("theta",b.getF32FloatAttr(p.theta));
+    config.set("factor",b.getF32FloatAttr(p.factor));
+    config.set("score_scale",b.getF32FloatAttr(p.score_scale));
+    config.set("pre_gamma",b.getI64IntegerAttr(p.pre.gamma));
+    config.set("pre_epsilon",b.getF32FloatAttr(p.pre.epsilon));
+    config.set("query_gamma",b.getI64IntegerAttr(p.query.gamma));
+    config.set("query_epsilon",b.getF32FloatAttr(p.query.epsilon));
+    config.set("key_gamma",b.getI64IntegerAttr(p.key.gamma));
+    config.set("key_epsilon",b.getF32FloatAttr(p.key.epsilon));
+    config.set("post_gamma",b.getI64IntegerAttr(p.post.gamma));
+    config.set("post_epsilon",b.getF32FloatAttr(p.post.epsilon));
+    return config.getDictionary(f.getContext());
+}
+namespace {
+rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::OperatorMap *map) {
+    auto region=cast<device::TaskView>(f.front().front());
+    auto config=region->getAttrOfType<DictionaryAttr>("config");
+    auto ports=cast<DictionaryAttr>(region.getInputPorts()[0]);
+    auto weights=ports.getAs<DenseI64ArrayAttr>("weights");
+    auto bias=ports.getAs<DenseI32ArrayAttr>("bias");
+    if(!weights || !bias || bias.size()!=3 || region.getNumOperands()!=f.getNumArguments() ||
+       !llvm::equal(region.getOperands(),f.getArguments()))
+        throw std::invalid_argument("invalid resident attention ports");
+    native::AttentionProgram p{};
+    llvm::copy(bias.asArrayRef(),p.bias);
+    p.input=ports.getAs<IntegerAttr>("input").getInt();
+    p.heads=config.getAs<IntegerAttr>("heads").getInt();
+    p.kv_heads=config.getAs<IntegerAttr>("kv_heads").getInt();
+    p.dim=config.getAs<IntegerAttr>("dim").getInt();
+    p.capacity=config.getAs<IntegerAttr>("capacity").getInt();
+    p.past=config.getAs<IntegerAttr>("past").getInt();
+    p.query_group=config.getAs<IntegerAttr>("query_group").getInt();
+    p.key_group=config.getAs<IntegerAttr>("key_group").getInt();
+    p.theta=config.getAs<FloatAttr>("theta").getValue().convertToFloat();
+    p.factor=config.getAs<FloatAttr>("factor").getValue().convertToFloat();
+    p.score_scale=config.getAs<FloatAttr>("score_scale").getValue().convertToFloat();
+    p.pre.gamma=ports.getAs<IntegerAttr>("pre_gamma").getInt();
+    p.pre.epsilon=config.getAs<FloatAttr>("pre_epsilon").getValue().convertToFloat();
+    p.query.gamma=ports.getAs<IntegerAttr>("query_gamma").getInt();
+    p.query.epsilon=config.getAs<FloatAttr>("query_epsilon").getValue().convertToFloat();
+    p.key.gamma=ports.getAs<IntegerAttr>("key_gamma").getInt();
+    p.key.epsilon=config.getAs<FloatAttr>("key_epsilon").getValue().convertToFloat();
+    p.post.gamma=ports.getAs<IntegerAttr>("post_gamma").getInt();
+    p.post.epsilon=config.getAs<FloatAttr>("post_epsilon").getValue().convertToFloat();
+    auto module=f->getParentOfType<ModuleOp>();
+    if(p.capacity!=cacheOption(module,"ftlpu.kv_cache_capacity") ||
+       p.past!=cacheOption(module,"ftlpu.decode_past_len"))
+        throw std::invalid_argument("resident Stream KV cache policy mismatch");
     unsigned weightBank=U(f->getAttrOfType<IntegerAttr>("ftlpu.nmx2_weight_bank").getInt());
     for (auto item:plans) {
         auto record=cast<DictionaryAttr>(item);
@@ -172,9 +236,13 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
             const auto index=p.projections.size();
             auto task=decodeStage(cast<DictionaryAttr>(s),streams(record),U(mm::resident_units.unit(1)));
             task.spec.weight.bank=weightBank;
-            p.projections.push_back({arg(ops[index].getRhs()),task});
+            if(index>=weights.size() || weights[index]<0 || weights[index]>=f.getNumArguments())
+                throw std::invalid_argument("invalid attention weight port");
+            p.projections.push_back({U(weights[index]),task});
         }
     }
+    if(weights.size()!=p.projections.size() || (weights.size()!=4 && weights.size()!=7))
+        throw std::invalid_argument("incomplete resident attention projections");
     auto result=native::emit_attention(p,map);
     for (unsigned i=0;i<f.getNumArguments();++i)
         if (llvm::count_if(result.bindings,[i](auto &b){return b.access==rt::BindingAccess::Input && b.index==i;})!=1)

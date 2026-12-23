@@ -70,13 +70,9 @@ def main():
     a = p.parse_args()
     a.output_dir.mkdir(parents=True, exist_ok=True)
     template = a.input.read_text()
-    for tokens, queue in ((2, 0), (2, 8), (32, 0)):
+    for tokens in (2, 32):
         source = template.replace('32x64', f'{tokens}x64').replace('32x2x', f'{tokens}x2x')
-        signature = f'-> (tensor<{tokens}x64xbf16>, tensor<64x32xf32>) {{'
-        assert source.count(signature) == 1
-        source = source.replace(signature, signature[:-1] +
-                                f'attributes {{ftlpu.vxm_queue_base = {queue} : i64}} {{')
-        path = a.output_dir / f'delta_seq{tokens}_q{queue}.kernel.mlir'
+        path = a.output_dir / f'delta_seq{tokens}.kernel.mlir'
         binary = path.with_suffix('.ftlpu')
         path.write_text(source)
         subprocess.run([str(a.compile), '--input', str(path), '--input-stage', 'kernel',

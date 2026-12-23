@@ -43,9 +43,9 @@ def main() -> None:
                    args.output_dir / "delta.stream.mlir",
                    "ftlpu-kernel-to-stream")
     for required in (
-        "ftlpu.stream.gated_delta_rule_task",
-        "input_stream_bases",
-        "output_stream_bases",
+        "ftlpu.stream.sequence",
+        "ftlpu.stream.step",
+        "ports = array<i64: 32, 34",
         'kind = "fp32_quad_planar"',
     ):
         if required not in stream:
@@ -58,13 +58,17 @@ def main() -> None:
                      "ftlpu-kernel-to-schedule")
     for required in (
         "ftlpu.schedule.mem_transfer",
-        "ftlpu.schedule.vxm",
-        'opcode = "multiply"',
-        'opcode = "add"',
+        "ftlpu.schedule.native_vxm_frames",
+        "local_words = array<i32: 3, 25,",
+        "local_words = array<i32: 1, 0,",
+        "global_word = 353 ",
         'name = "gated_delta_rule"',
     ):
         if required not in schedule:
             raise AssertionError(f"Schedule IR is missing {required!r}")
+    frames = [line for line in schedule.splitlines() if "ftlpu.schedule.native_vxm_frames " in line]
+    assert "ftlpu.schedule.vxm " not in schedule
+    assert sum("accumulate," in line for line in frames) == 2 * sum("global_word = 353 " in line for line in frames)
     if "gated_delta_rule_task" in schedule:
         raise AssertionError("gated delta-rule task survived schedule lowering")
 
@@ -73,7 +77,7 @@ def main() -> None:
                     "ftlpu-kernel-to-commands")
     for required in (
         "ftlpu.command.macro",
-        "ftlpu.command.vxm",
+        "ftlpu.command.native_vxm_program",
         'name = "gated_delta_rule"',
     ):
         if required not in command:

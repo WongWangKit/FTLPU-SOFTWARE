@@ -600,7 +600,26 @@ try {
     const auto vxmPath = outputDirectory / "vxm_program.csv";
     std::vector<ftlpu::MxmProgramImage> mxmImages;
     std::optional<std::pair<ftlpu::VxmProgram, std::uint32_t>> vxmImage;
+    // Export the linked stores themselves alongside the decoded run tables.
+    // Consumers must be able to verify which arithmetic actually executed.
+    std::ofstream stores(outputDirectory / "native_images.csv", std::ios::trunc);
+    stores.exceptions(std::ios::badbit | std::ios::failbit);
+    stores << "format,unit,words,bytes,file,runs_file\n";
+    std::size_t nativeWords = 0;
     for (const auto& native : program.native_compute_images) {
+        const bool mxm = native.kind == ftlpu::software::runtime::NativeComputeImage::Kind::Mxm;
+        const std::string format = mxm ? "NMX2" : "NVX1";
+        const auto file = format + "_" + std::to_string(native.unit) + ".bin";
+        std::ofstream image(outputDirectory / file, std::ios::binary | std::ios::trunc);
+        image.exceptions(std::ios::badbit | std::ios::failbit);
+        for (auto word : native.words)
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                image.put(static_cast<char>((word >> shift) & 255));
+        image.close();
+        nativeWords += native.words.size();
+        stores << format << ',' << native.unit << ',' << native.words.size() << ','
+               << native.words.size() * 4 << ',' << file << ','
+               << (mxm ? "native_mxm_runs.csv" : "vxm_program.csv") << '\n';
         if (native.kind == ftlpu::software::runtime::NativeComputeImage::Kind::Mxm)
             mxmImages.push_back(ftlpu::decode_mxm_program_image(native.words));
         else
@@ -909,6 +928,8 @@ try {
         << ",\n  \"overlap_analysis_fallback\": " << overlapBudgetFallback
         << ",\n  \"compute_imem_segment_export\": " << exportComputeSegments
         << ",\n  \"compute_imem_segment_count\": " << computeSegments.size()
+        << ",\n  \"native_image_count\": " << program.native_compute_images.size()
+        << ",\n  \"native_image_words_32\": " << nativeWords
         << ",\n  \"weight_page_uses\": " << program.weight_page_uses.size() << "\n}\n";
     std::ofstream readme(outputDirectory / "README.txt", std::ios::trunc);
     readme << "Source: " << input.string() << '\n'

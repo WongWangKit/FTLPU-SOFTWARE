@@ -620,8 +620,8 @@ def main():
             gate_code=gate_code.split('name = "state_decay_factor.operand"',1)[0]
         if args.with_gt:
             gate_code=gate_code.split('name = "g_prefix_sum.operand"',1)[0]
-        repeats=[int(re.search(r'repeat_count = (\d+)',line).group(1))
-                 for line in gate_code.splitlines() if 'ftlpu.schedule.vxm ' in line]
+        repeats=[int(re.search(r'resident_count = (\d+)',line).group(1))
+                 for line in gate_code.splitlines() if 'ftlpu.schedule.native_vxm_frames ' in line]
         assert repeats and set(repeats)=={16}, 'Every gate chain must process distinct 16-token halves'
         summary['gate_token_partition']=dict(tokens_per_hemisphere=16, projection_direct=True,
             native_outputs=all(p['kind'].startswith('token_partition') for p in gates['direct_output_layouts']),
@@ -648,8 +648,8 @@ def main():
         gamma_code = schedule.split('name = "chunk_gamma.operand"', 1)[1]
         if args.with_r:
             gamma_code = gamma_code.split('name = "chunk_causal_decay.operand"', 1)[0]
-        gamma_repeats = [int(re.search(r'repeat_count = (\d+)', line).group(1))
-                         for line in gamma_code.splitlines() if 'ftlpu.schedule.vxm ' in line]
+        gamma_repeats = [int(re.search(r'resident_count = (\d+)', line).group(1))
+                         for line in gamma_code.splitlines() if 'ftlpu.schedule.native_vxm_frames ' in line]
         assert gamma_repeats and set(gamma_repeats) == {16}, 'Gamma must split distinct token halves'
         gamma_events = [r for r in rows if r['resource'] == 'VXM.C1' and r['detail'].startswith('exp_lut')]
         event = next(r for r in gamma_events if int(r['start'])>=scan_end)

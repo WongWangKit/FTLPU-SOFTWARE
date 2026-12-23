@@ -34,7 +34,7 @@ std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input, std::i
                                                      PlanPassOptions options);
 std::unique_ptr<mlir::Pass> create_kernel_to_plan_pass(std::string output = {});
 std::unique_ptr<mlir::Pass> create_plan_to_tensor_pass(std::string input = {}, std::int64_t weight_bank = -1);
-std::unique_ptr<mlir::Pass> create_schedule_bound_tensor_pass();
+
 void register_plan_passes();
 std::unique_ptr<mlir::Pass> create_lower_tensor_to_stream_pass();
 std::unique_ptr<mlir::Pass> create_lower_stream_to_schedule_pass(

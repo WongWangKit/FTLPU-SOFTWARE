@@ -52,17 +52,19 @@ ICU NOP，并能序列化为 `.ftlpu` 二进制队列格式。
 
 ## 编译器方向
 
-HF 导入和支持的静态 ATen 图共用 Kernel IR 构图逻辑。
-Triton Kernel 经 TTIR 导入候选，未命中时使用同一 Kernel IR 的公共 lowering。
-模型、权重和参考结果的导入与设备编译分开。仅保存了 `.pt2` 的图仍需对应的 Kernel 语义。
+PyTorch 模型统一由 [export_model](compiler/tools/ftlpu_frontend/pipeline.py) 接收。
+HF 配置和 `nn.Module` 经 `torch.export.export` 捕获，可信 `.pt2` 经加载恢复，
+已有 `ExportedProgram` 直接交给同一个 [FX 导入器](compiler/tools/ftlpu_frontend/importer.py)。
 
 ```text
-torch.export (FX/ATen) / graph.json / Kernel MLIR
-  -> ftlpu.kernel -> Plan -> Tensor -> Stream -> Schedule -> Command
-  -> .ftlpu
+ExportedProgram (FX 数据流 + ATen 算子)
+  → import_exported_program → Kernel IR
+  → Plan → Tensor → Stream → Schedule → Command → .ftlpu
 ```
 
-模型导入器生成逻辑图，C++ 编译器负责布局、存储分配、排程和 ICU 指令。参见[前端用法和支持范围](compiler/FRONTENDS.zh-CN.md)。
+新增算子、子图或模型适配按[统一导入与扩展规则](compiler/FRONTENDS.zh-CN.md#统一-pytorch-导入)接入。
+手写逻辑图和直接构造的 Kernel 测试在 Kernel IR 汇合。Triton 经 TTIR 提供候选，未命中时使用公共 lowering。
+固定设备 ABI 也经过 Stream、Schedule 和 Command。C++ 负责物理布局、分页、排程与指令生成。
 
 硬件 3D Loop 已删除，禁止重新引入其 CLI、指令包或编码器。
 编译器保留多维分块、仿射地址分析、权重分页和 Macro 调度。

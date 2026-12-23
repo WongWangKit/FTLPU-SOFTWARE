@@ -65,10 +65,9 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
   }
   mlir::NamedAttrList attr(policies);
   attr.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
-  // A multiword head may need compute iMEM reloads even with all inputs
-  // resident. Select the drain-aware link protocol independently of C2C paging.
-  if ((dk>word || dv>word || kt>word || qt>word) &&
-      target.icu_memory().common_barrier_encoding_version==1 &&
+  // Even a single key word has independent SXM and NVX1 stores.
+  // A MEM-only QCTL image cannot represent their synchronization.
+  if (target.icu_memory().common_barrier_encoding_version==1 &&
       target.icu_memory().common_barrier_capacity>0)
     attr.set("ftlpu.common_barrier_protocol",mlir::BoolAttr::get(&context,true));
   policies=attr.getDictionary(&context);

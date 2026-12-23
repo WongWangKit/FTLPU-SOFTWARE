@@ -151,8 +151,8 @@ def main():
         report.update(recurrence_nrmse=rec_errors,gate_input_copies=len(copies))
     if a.token_halves and not a.with_recurrence and not a.with_prefix:
         schedule=(out/'decoder_layer.schedule.mlir').read_text()
-        repeats=[int(re.search(r'repeat_count = (\d+)', line).group(1))
-                 for line in schedule.splitlines() if 'ftlpu.schedule.vxm ' in line]
+        repeats=[int(re.search(r'resident_count = (\d+)', line).group(1))
+                 for line in schedule.splitlines() if 'ftlpu.schedule.native_vxm_frames ' in line]
         assert repeats and set(repeats)=={16}, repeats
         outputs=[line for line in schedule.splitlines() if 'access = "output"' in line and 'placement =' in line]
         assert len(outputs)==2 and all('token_partition' in line for line in outputs)

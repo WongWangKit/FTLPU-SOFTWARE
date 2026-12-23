@@ -30,8 +30,6 @@ bool acceptsPlanarRead(const Node &node, I operand) const {
       node.inputs[operand].shape.size()==2 && node.inputs[operand].shape[0]==64;
 }
 
-using ReadPlan=fc::analysis::PlanarReadPlan;
-
 // Prove the relative word sequence without a physical MEM placement.
 std::optional<ReadPlan> planarReadForRefs(const Tensor &value,I lanes,I capacity,
     const std::optional<ReadPlan> &sourceView,std::string &reason,

@@ -10,7 +10,7 @@ import sys
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-CLI = REPO / "tools" / "export_hf_program.py"
+CLI = REPO / "tools" / "export_hf.py"
 sys.path.insert(0, str(REPO / "compiler" / "tools"))
 from ftlpu_frontend.config import effective_config
 
@@ -39,7 +39,7 @@ def run_cli(*arguments):
                           cwd=REPO, capture_output=True, text=True, timeout=180)
 
 
-@pytest.mark.parametrize("script", ["export_hf_program.py", "export_smollm2_program.py", "export_hf.py", "export_smollm2.py"])
+@pytest.mark.parametrize("script", ["export_hf.py"])
 def test_help_does_not_import_optional_export_dependencies(script):
     # Even on an PyTorch host, prove help does not import torch/Transformers.
     code = """
@@ -98,9 +98,9 @@ def test_archive_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
     # The caller supplies a CPU-capable PyTorch environment; remain offline.
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
-    result = run_cli("--config", config, "--output", bundle, "--verify-numerics")
+    result = run_cli("--config", config, "--output", bundle, "--verify-numerics", "--capture-only")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (bundle / "functions" / "forward.pt2").is_file()
+    assert (bundle / "capture.pt2").is_file()
     report = json.loads((bundle / "report.json").read_text())
     assert report["status"] == "passed" and report["numerical_verification"]["status"] == "passed"
     assert (bundle / "bundle_checksums.json").is_file()
@@ -110,26 +110,50 @@ def test_archive_cli_exports_local_checkpoint_from_json(tmp_path, monkeypatch):
     assert result.returncode != 0 and "overwrite non-empty" in result.stderr
 
 
+def test_fx_metadata_guards_are_checked(tmp_path):
+    torch = pytest.importorskip("torch")
+    from ftlpu_frontend import import_exported_program
+    from ftlpu_frontend.importer import check_coverage
+    from ftlpu_frontend.patterns.matcher import checked_metadata_assert
+
+    layer = torch.nn.Linear(32, 32, dtype=torch.bfloat16)
+    x = torch.ones(1, 32, dtype=torch.bfloat16)
+    ep = torch.export.export(layer, (x,))
+    result = next(n for n in ep.graph.nodes if n.op == "output")
+    value, = result.args[0]
+    with ep.graph.inserting_before(result):
+        guard = ep.graph.call_function(torch.ops.aten._assert_tensor_metadata.default,
+                                       (value,), {"dtype": torch.bfloat16})
+    assert checked_metadata_assert(guard)
+    assert import_exported_program(ep).write(tmp_path / "good").is_file()
+    guard.kwargs = {"dtype": torch.float32}
+    with pytest.raises(ValueError, match="unverified tensor metadata"):
+        import_exported_program(ep).write(tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    with pytest.raises(ValueError, match="unverified tensor metadata"):
+        check_coverage(ep, set(ep.graph.nodes) - {guard})
+
+
 def test_linear_kernel_and_reference_round_trip(tmp_path):
     torch = pytest.importorskip("torch")
-    from ftlpu_frontend.bundle import capture_signature, ir_signature
-    from ftlpu_frontend.torch_export import save_program, load_saved_program
+    from ftlpu_frontend.bundle import ir_signature
+    from ftlpu_frontend import export_model
+    from ftlpu_frontend.capture import load_saved_program
 
     model = torch.nn.Sequential(torch.nn.Linear(32, 64), torch.nn.SiLU()).eval()
     x = torch.randn(2, 32)
-    exported = torch.export.export(model, (x,), strict=False)
-    save_program(exported, tmp_path, capture_signature(exported, model))
-    source = (tmp_path / "functions" / "forward.mlir").read_text(encoding="utf-8")
+    manifest = export_model(model, tmp_path, example_inputs=(x,))
+    source = (tmp_path / "model.kernel.mlir").read_text(encoding="utf-8")
     assert ir_signature(source)["name"] == "forward"
     for op in ("transpose", "matmul", "bias_add", "swish"):
         assert f"ftlpu.kernel.{op}" in source
-    torch.testing.assert_close(load_saved_program(tmp_path)(x), model(x))
+    torch.testing.assert_close(load_saved_program(tmp_path, manifest)(x), model(x))
 
 
 def test_batched_gated_projection_and_archive_only(tmp_path):
     torch = pytest.importorskip("torch")
-    from ftlpu_frontend.bundle import capture_signature
-    from ftlpu_frontend.torch_export import save_program, load_saved_program
+    from ftlpu_frontend import export_model
+    from ftlpu_frontend.capture import load_saved_program
 
     class Gate(torch.nn.Module):
         def __init__(self):
@@ -145,17 +169,18 @@ def test_batched_gated_projection_and_archive_only(tmp_path):
         root = tmp_path / name
         root.mkdir()
         model.eval()
-        ep = torch.export.export(model, (x,), strict=False)
-        save_program(ep, root, capture_signature(ep, model))
-        torch.testing.assert_close(load_saved_program(root)(x), model(x))
-        functions = root / "functions"
-        source = functions / "forward.mlir"
-        meta = json.loads((functions / "forward.meta").read_text())
-        assert meta["kernel"] == source.exists() == (name == "gate")
+        if name == "unsupported":
+            with pytest.raises(ValueError, match="aten.tanh"):
+                export_model(model, tmp_path / "failure", example_inputs=(x,))
+            assert not (tmp_path / "failure/manifest.json").exists()
+        manifest = export_model(model, root, example_inputs=(x,), capture_only=name == "unsupported")
+        torch.testing.assert_close(load_saved_program(root, manifest)(x), model(x))
+        source = root / "model.kernel.mlir"
+        assert ("kernel" in manifest) == source.exists() == (name == "gate")
         if source.exists():
             ir = source.read_text()
             assert ir.count("ftlpu.kernel.matmul") == 2
             assert ir.count("ftlpu.kernel.bias_add") == 1
             assert ir.count("ftlpu.kernel.reshape") == 4
-            assert 'kind = "multiply"' in ir and "tensor<2x3x16xf32>" in ir
-            assert (root / "data" / "gate.weight").is_file()
+            assert 'kind="multiply"' in ir and "tensor<2x3x16xf32>" in ir
+            assert (root / "weights/arg0.bin").is_file()

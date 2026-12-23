@@ -35,7 +35,7 @@ def main() -> None:
         "binding": "ftlpu.command.binding",
         "MEM": "ftlpu.command.mem",
         "MXM": "ftlpu.command.mxm",
-        "VXM": "ftlpu.command.vxm",
+        "VXM": "ftlpu.command.native_vxm_program",
         "SXM": "ftlpu.command.sxm",
     }
     missing = [name for name, op in required_ops.items() if op not in command_text]

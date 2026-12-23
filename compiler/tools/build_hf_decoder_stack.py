@@ -37,7 +37,6 @@ def compile_executables(
         executable_dir = output_dir / "executables" / f"variant{index}"
         executable_dir.mkdir(parents=True, exist_ok=True)
         stream_ir = executable_dir / "decoder_layer.stream.mlir"
-        schedule_ir = executable_dir / "decoder_layer.schedule.mlir"
         binary = executable_dir / "decoder_layer.ftlpu"
         if reuse_executables and binary.is_file():
             print(
@@ -66,29 +65,18 @@ def compile_executables(
                 str(opt),
                 "--input", str(kernel),
                 "--output", str(stream_ir),
-                "--pipeline", "ftlpu-kernel-to-stream",
+                "--pipeline", "ftlpu-kernel-to-stream", "--icu-compression", "raw-macro",
             ] + common,
         )
         run_phase(
-            f"lower executable variant {index} to closed-form Schedule IR",
-            [
-                str(opt),
-                "--input", str(stream_ir),
-                "--output", str(schedule_ir),
-                "--pipeline", "ftlpu-stream-to-schedule",
-            ] + common,
-        )
-        run_phase(
-            f"compile executable variant {index}",
+            f"compile executable variant {index} from physical Stream IR",
             [
                 str(compiler),
-                "--input", str(schedule_ir),
+                "--input", str(stream_ir),
                 "--output", str(binary),
-                "--input-stage", "schedule",
-                "--target-config", str(target_config),
-                "--mxm-execution", mxm_execution,
-                "--projection-rope-overlap", projection_rope_overlap,
-            ] + weight_bank_args,
+                "--input-stage", "stream",
+                "--icu-compression", "raw-macro",
+            ] + common,
         )
         executables.append(binary)
     return executables

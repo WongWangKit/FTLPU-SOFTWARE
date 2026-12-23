@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Native/vxm_capabilities.hpp"
 #include "ftlpu/compiler/Analysis/csa2_graph.hpp"
 #include "ftlpu/compiler/Analysis/native_gdn_workspace.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
@@ -573,6 +574,17 @@ KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::Decode
     if(!isPointwise(producer)) continue;
     I from=groupOf.lookup(producer.getOperation()),to=groupOf.lookup(&operation);
     if(from==to || groups[to].size()!=1) continue;
+    // An imported unary suffix may share an NVX1 frame only in a
+    // supported secondary slot. Keep general arithmetic, especially a
+    // narrowing result, in its own region before allocating planar words.
+    const bool lutSuffix = native::lutSuffix(unary.getKind()) && native::basicVxm(producer.getKind());
+    const bool positiveZero = producer.getKind()=="multiply" && !producer.getUseImmediate() &&
+        unary.getKind()=="add" && unary.getImmediate().isPosZero() &&
+        producer.getLhs().getType().getElementType().isF32() &&
+        producer.getRhs().getType().getElementType().isF32();
+    if (groups[from].size()!=1 || (!lutSuffix && !positiveZero) ||
+        !producer.getResult().getType().getElementType().isF32() ||
+        !unary.getResult().getType().getElementType().isF32()) continue;
     if(!llvm::all_of(groups[from],[&](mlir::Operation *op) {
         return isPointwise(llvm::dyn_cast<kernel::VectorAluOp>(op));
       })) continue;
@@ -965,13 +977,13 @@ static ArrayAttr depthwiseResources(Function f) {
                 b.getNamedAttr("hemisphere",b.getStringAttr(side)),b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),
                 b.getNamedAttr("words",b.getI64IntegerAttr(rows))}));
         };
-        add("input_allocations","fp16_pair_planar",bf16?"west":"east",2,words);
-        add("weight_allocations","fp16_depthwise_kernel4","west",8,weightWords);
-        add("result_allocations",distributed?"fp16_mxm_distributed_16":"fp16_pair_planar","west",
-            distributed?16:2,distributed?words/8:words);
-        add("padded","bf16_causal_padded","west",8,paddedWords);
-        add("conv_result","fp16_pair_planar",bf16?"east":"west",2,words);
-        add("silu_result","fp16_pair_planar","west",2,words);
+        if (distributed || !bf16)
+            throw std::runtime_error("NVX1 Conv1D requires planar BF16");
+        add("input_allocations","fp16_pair_planar","both",2,words);
+        add("weight_allocations","fp16_depthwise_kernel4","both",8,weightWords);
+        add("result_allocations","fp16_pair_planar","both",2,words);
+        for (auto key:{"sum","product","temporary"})
+            add(key,"fp32_quad_planar","both",4,words);
         tables.push_back(ports.getDictionary(b.getContext()));
     }
     return tables.empty()?ArrayAttr{}:b.getArrayAttr(tables);
@@ -1126,9 +1138,6 @@ static ArrayAttr deltaRuleResources(Function f, const target::LPUTargetModel &mo
         NamedAttrList choice,ports;
         auto q=op.getQuery().getType(), state=op.getInitialState().getType();
         const int64_t tokens=q.getDimSize(0), heads=op.getHeads(), kd=op.getKeyDim(), vd=op.getValueDim();
-        if (auto queue=f->getAttrOfType<IntegerAttr>("ftlpu.vxm_queue_base");
-            queue && queue.getInt()!=0 && queue.getInt()!=8)
-            throw std::runtime_error("GDN requires a VXM hemisphere queue base of 0 or 8");
         const bool native=op->hasAttr("native_chunkwise_bf16");
         const bool reload=!native && tokens==1 && flag("ftlpu.vector_bf16_spill");
         const bool partition=!native && heads%2==0 && flag("ftlpu.gdn_partition_heads");
@@ -1706,7 +1715,7 @@ static DictionaryAttr singleVectorPorts(Function f,const target::LPUTargetModel 
     if (auto ports=triangularVectorPorts(op,model)) return ports;
     const auto kind=op.getKind();
     if (kind!="add" && kind!="subtract" && kind!="multiply" && kind!="negate" &&
-        kind!="max" && kind!="min" && kind!="exp" && kind!="log" && kind!="reciprocal" &&
+        kind!="cast" && kind!="max" && kind!="min" && kind!="exp" && kind!="log" && kind!="reciprocal" &&
         kind!="rsqrt" && kind!="bypass" && kind!="reduce_sum" && kind!="cumsum_rows") return {};
     Builder b(f.getContext());
     const bool packed=vectorOperandLayout(f).getValue()=="channel_words";

@@ -1,6 +1,8 @@
 #pragma once
 
-#include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_task_graph.hpp"
+#include "mlir/IR/BuiltinTypes.h"
+
+#include "mlir/IR/BuiltinAttributes.h"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -39,7 +41,7 @@ enum class AttentionProjectionKind : std::uint8_t {
 
 class AttentionMemoryLayout {
 public:
-    AttentionMemoryLayout(const AttentionTaskGraph& graph,
+    AttentionMemoryLayout(mlir::DictionaryAttr config, mlir::DictionaryAttr plan,
         const target::LPUTargetModel& target, bool gatedContext = false);
 
     int64_t weightAddress(AttentionProjectionKind projection,

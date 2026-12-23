@@ -19,6 +19,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Builders.h"
 
+#include "ftlpu/compiler/Dialect/Plan/Analysis/moe_config.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -222,6 +223,117 @@ int measuredRank(const Projection &projection, llvm::StringRef role, uint64_t ab
     return 0;
 }
 
+llvm::json::Value read_triton_json(llvm::StringRef path, llvm::StringRef description)
+{
+    const auto file = llvm::MemoryBuffer::getFile(path);
+    if (!file)
+        throw std::runtime_error(("cannot read " + description + ": " + path).str());
+    auto json = llvm::json::parse((*file)->getBuffer());
+    if (!json)
+        throw std::runtime_error(("invalid " + description + ": " +
+                                  llvm::toString(json.takeError())).str());
+    return std::move(*json);
+}
+
+void select_moe_profile(
+    llvm::StringRef path, std::uint64_t target_abi,
+    ftlpu::compiler::native::MoeTileConfig& config)
+{
+    const auto json = read_triton_json(path, "Triton tuning table");
+    const auto* root = json.getAsObject();
+    if (!root || root->getString("format") != "ftlpu.triton-tuning.v1" ||
+        root->getInteger("schedule_revision") != 1)
+        throw std::runtime_error("invalid Triton tuning table for dynamic MoE");
+    const auto* profiles = root->getArray("moe_profiles");
+    if (!profiles) {
+        if (root->get("moe_profiles"))
+            throw std::runtime_error("invalid Triton MoE profile list");
+        llvm::errs() << "Triton MoE: no measured profiles, using native expert\n";
+        return;
+    }
+    bool matched = false;
+    const auto context = "lpu32/nmx2/bf16/h" + std::to_string(config.hidden_width)
+        + "/f" + std::to_string(config.expert_width) + "/rows4/softmax/sigmoid";
+    for (const auto& entry : *profiles) {
+        const auto* profile = entry.getAsObject();
+        if (!profile)
+            throw std::runtime_error("invalid Triton MoE profile");
+        if (profile->getString("context") != llvm::StringRef(context))
+            continue;
+        const auto* shape = profile->getArray("shape");
+        const auto baseline = profile->getInteger("baseline_cycles");
+        const auto cycles = profile->getInteger("cycles");
+        const auto direct = profile->getBoolean("gate_direct");
+        const auto reuse = profile->getBoolean("reuse_gate_weight");
+        const auto abi_text = profile->getString("target_abi");
+        std::uint64_t measured_abi = 0;
+        if (!shape || shape->size() != 3 || !baseline || !cycles ||
+            *cycles <= 0 || *cycles >= *baseline || !direct || !reuse ||
+            (!*direct && !*reuse) || !abi_text || abi_text->getAsInteger(0, measured_abi))
+            throw std::runtime_error("invalid measured Triton MoE configuration");
+        if (measured_abi != target_abi || (*shape)[0].getAsInteger() != config.tokens ||
+            (*shape)[1].getAsInteger() != config.experts ||
+            (*shape)[2].getAsInteger() != config.k)
+            continue;
+        if (matched)
+            throw std::runtime_error("duplicate measured Triton MoE shape");
+        matched = true;
+        config.gate_direct = *direct;
+        config.gate_weight_reuse = *reuse;
+        llvm::errs() << "Triton MoE profile selected (" << *baseline << " -> "
+                     << *cycles << " measured cycles)\n";
+    }
+    if (!matched)
+        llvm::errs() << "Triton MoE: no matching measured shape, using native expert\n";
+}
+
+// Select before Kernel -> Plan so direct compilation and saved plans
+// use the same RCU dispatch width, MEM domains and NMX2 task repeats.
+void select_moe_template(ftlpu::compiler::kernel::MoeOp moe, const TritonKernelOptions& options,
+                         std::uint64_t target_abi)
+{
+    auto config = ftlpu::compiler::plan::moeConfig(moe);
+    const auto h = config.hidden_width, intermediate = config.expert_width;
+
+    if (!options.manifest.empty()) {
+        const auto json = read_triton_json(options.manifest, "Triton expert manifest");
+        const auto* root = json.getAsObject();
+        const auto* kernels = root ? root->getArray("kernels") : nullptr;
+        const auto* expert = kernels && kernels->size() == 1 ? kernels->front().getAsObject() : nullptr;
+        const auto* rows = expert ? expert->getArray("valid_rows") : nullptr;
+        const auto* bindings = expert ? expert->getArray("bindings") : nullptr;
+        if (!expert || root->getString("format") != "ftlpu.triton-kernels.v1"
+            || expert->getString("kind") != "bf16_moe_gate_up_swiglu"
+            || expert->getInteger("h") != h || expert->getInteger("f") != intermediate
+            || !rows || (rows->size() != 2 && rows->size() != 4)
+            || !bindings || bindings->size() != 4 || (*bindings)[0].getAsString() != "activation"
+            || (*bindings)[1].getAsString() != "gate_weight" || (*bindings)[2].getAsString() != "up_weight"
+            || (*bindings)[3].getAsString() != "swiglu" || !expert->getBoolean("gate_direct")
+            || !expert->getBoolean("reuse_gate_weight") || options.block_n || !options.loop_order.empty())
+            throw std::runtime_error("expected a BF16 Gate/Up expert matching H, F and verified row masks");
+        for (auto [i,row] : llvm::enumerate(*rows))
+            if (row.getAsInteger() != static_cast<int64_t>(i+1))
+                throw std::runtime_error("Triton expert requires consecutive masks from one row");
+        if (const auto* flag = expert->get("retime_gate_reuse"); flag && !flag->getAsBoolean())
+            throw std::runtime_error("expected boolean retime_gate_reuse");
+        if (options.tuning_table.empty()) {
+            config.gate_direct = *expert->getBoolean("gate_direct");
+            config.gate_weight_reuse = *expert->getBoolean("reuse_gate_weight");
+            config.retime_gate_reuse = expert->getBoolean("retime_gate_reuse").value_or(false);
+        } else {
+            select_moe_profile(options.tuning_table, target_abi, config);
+        }
+        if (config.gate_direct || config.retime_gate_reuse)
+            throw std::runtime_error("NMX2 does not support legacy direct Gate or task retiming");
+        if (config.gate_weight_reuse && (rows->size()!=4 || !*expert->getBoolean("reuse_gate_weight")))
+            throw std::runtime_error("NMX2 expert reuse requires TTIR for Rows=1..4");
+        const auto taskRows = config.gate_weight_reuse ? 4u : 2u;
+        moe->setAttr("ftlpu.triton_expert_rows", mlir::Builder(moe.getContext()).getI64IntegerAttr(taskRows));
+        llvm::errs() << "Triton BF16 expert NMX2 task_rows=" << taskRows
+                     << " reuse_gate_weight=" << config.gate_weight_reuse << '\n';
+    }
+}
+
 class SelectTritonKernels final : public mlir::PassWrapper<
     SelectTritonKernels, mlir::OperationPass<mlir::ModuleOp>> {
 public:
@@ -233,6 +345,21 @@ public:
     void runOnOperation() override
     {
         auto module = getOperation();
+        kernel::MoeOp expert;
+        module.walk([&](kernel::MoeOp op) { expert = op; });
+        if (expert) {
+            auto model = target::LPUTargetModel::from_operation(expert);
+            if (mlir::failed(model)) return signalPassFailure();
+            try {
+                module.walk([&](kernel::MoeOp op) {
+                    select_moe_template(op, options, model->abi_fingerprint());
+                });
+            } catch (const std::exception& e) {
+                expert.emitError(e.what());
+                return signalPassFailure();
+            }
+            return;
+        }
         std::optional<TuningTable> table;
         bool measuredTarget = false;
         if (!options.tuning_table.empty()) {

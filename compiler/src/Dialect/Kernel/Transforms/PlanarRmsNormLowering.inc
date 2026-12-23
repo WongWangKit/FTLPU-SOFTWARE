@@ -3,7 +3,6 @@
 // agree on the physical row width before the view flattens their heads.
 // A short bidirectional block has BF16 boundaries on both the biased
 // projections and head norms. Keep the resident FP32 head-norm path separate.
-bool shortBiasedAttention=false;
 bool canUseShortBiasedAttention(mlir::func::FuncOp fn) {
   const I word=target.memory().bytes_per_word;
   if(word<=32 || word!=target.throughput().mxm_rows ||
@@ -95,8 +94,7 @@ bool canUseShortBiasedAttention(mlir::func::FuncOp fn) {
   return attention==1 && rotations==2 && norms==4 && projections==6 && biases==6 && adds==2 && gates==1;
 }
 
-bool residentHeadRotary=false;
-I residentProjectionWidth=0;
+
 bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
   const I word=target.memory().bytes_per_word;
   // Honour the same function-over-module port preference as region extraction.
@@ -174,7 +172,8 @@ bool canUseResidentHeadRotary(mlir::func::FuncOp fn) {
     if(joint || !precision || precision.getValue()!="bf16_qkp" ||
        flash.getCausal() || flash.getQueryPosition()!=0 ||
        !type.getElementType().isBF16() || type.getRank()!=4 ||
-       type.getDimSize(0)!=1 || type.getDimSize(1)!=word ||
+       type.getDimSize(0)!=1 || type.getDimSize(1)<=0 ||
+       (projected && type.getDimSize(1)!=word) ||
        type.getDimSize(2)<=0 || type.getDimSize(3)<=0 || type.getDimSize(3)>=word ||
        flash.getKey().getType()!=type || flash.getValue().getType()!=type ||
        flash->getResult(0).getType()!=type)return false;

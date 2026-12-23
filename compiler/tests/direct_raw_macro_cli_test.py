@@ -16,7 +16,7 @@ import subprocess
 
 
 MACRO_RESOURCES = {"mem", "mxm_load", "mxm_compute", "mxm_dequant", "sxm_permute"}
-NATIVE_RESOURCES = {"vxm"}
+
 
 
 def run(command: list[str | Path], *, failure: str | None = None) -> str:
@@ -102,16 +102,13 @@ def write_schedule(path: Path) -> None:
       wave_count = 2 : i64, wave_interval = 20 : i64,
       group_count = 2 : i64, group_interval = 200 : i64
     }
-    %0 = ftlpu.schedule.vxm %arg0, %arg0 {
-      cycle = 600 : i64, queue = 0 : i64, chain_depth = 2 : i64,
-      opcode = "multiply", lhs_kind = "stream_bf16", lhs_index = 0 : i64,
-      lhs_immediate = 0.0 : f32, rhs_kind = "immediate", rhs_index = 0 : i64,
-      rhs_immediate = 0.5 : f32, cast_target = "bf16",
-      output_stream = -1 : i64, repeat_count = 2 : i64,
-      repeat_interval = 4 : i64, wave_count = 2 : i64,
-      wave_interval = 20 : i64,
-      input_hemisphere = "east", output_hemisphere = "east"
-    } : (tensor<1xbf16>, tensor<1xbf16>) -> tensor<1xbf16>
+    ftlpu.schedule.native_vxm_frames {
+      active_mask = 3 : i64, cycle = 600 : i64, frame_interval = 20 : i64, frames = 2 : i64,
+      global_word = 609 : i64, immediate_mask = 1 : i64,
+      immediate_bits = array<i32: 1056964608, 0, 0, 0, 0, 0, 0, 0>,
+      local_words = array<i32: 33, 0, 0, 0, 0, 0, 0, 0>, output_each,
+      resident_count = 2 : i64, resident_interval = 4 : i64
+    }
     ftlpu.schedule.sxm {
       cycle = 700 : i64, hemisphere = 0 : i64, opcode = "permute",
       source_streams = [STREAMS],
@@ -149,9 +146,9 @@ def check_binary(args: argparse.Namespace, binary: Path, baseline: Path,
         if macro and resource in MACRO_RESOURCES:
             if macros == 0 or coarse != 0:
                 raise AssertionError(f"compute queue did not use Macro: {line}")
-        elif resource in NATIVE_RESOURCES and (macros != 0 or int(fields["instruction"]) == 0):
-            raise AssertionError(f"native FU queue changed encoding: {line}")
-    if require_all_resources and not (MACRO_RESOURCES | NATIVE_RESOURCES) <= resources:
+    if require_all_resources and b"NVX1" not in binary.read_bytes():
+        raise AssertionError("missing native vector image")
+    if require_all_resources and not MACRO_RESOURCES <= resources:
         raise AssertionError(f"fixture did not cover every queue kind: {resources}")
     if "mem" not in resources or not any(item.startswith("mxm_") for item in resources):
         raise AssertionError(f"fixture did not cover MEM and MXM: {resources}")
@@ -262,7 +259,7 @@ def main() -> None:
             opt.extend(["--icu-compression", mode])
         run(opt)
         text = command.read_text(encoding="utf-8")
-        for operation in ("macro", "vxm"):
+        for operation in ("macro", "native_vxm_program"):
             if f"ftlpu.command.{operation}" not in text:
                 raise AssertionError(f"direct lowering lost {operation}")
         if mode and 'ftlpu.icu_compression = "raw-macro"' not in text:

@@ -1,0 +1,209 @@
+"""Static ATen rules shared by every capture source."""
+import math
+
+import torch
+
+from .kernel import tensor_type
+
+
+aten = torch.ops.aten
+RULES = {}
+
+
+def register(*targets):
+    def install(fn):
+        for target in targets:
+            if target in RULES:
+                raise ValueError(f"duplicate ATen handler for {target}")
+            RULES[target] = fn
+        return fn
+    return install
+
+
+def spec_of(value):
+    if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
+        raise ValueError("expected a dense tensor")
+    if not value.ndim or any(type(d) is not int or d <= 0 for d in value.shape):
+        raise ValueError("expected positive static tensor dimensions")
+    dtype = {torch.bfloat16: "bf16", torch.float32: "f32"}.get(value.dtype)
+    if dtype is None:
+        raise ValueError(f"expected BF16 or FP32, got {value.dtype}")
+    return dict(shape=list(value.shape), dtype=dtype)
+
+
+class Operators:
+    def __init__(self, builder, attention_precision):
+        self.builder = builder
+        self.values = {}
+        self.attention_precision = attention_precision
+
+    def op(self, name, op, args, attrs, shape, dtype):
+        result = f"v{len(self.builder.lines)}"
+        self.builder.emit(result, op, [a["ssa"] for a in args], tensor_type(shape, dtype), attrs)
+        self.builder.origins[result] = name
+        return dict(ssa=result, shape=list(shape), dtype=dtype)
+
+    def lower(self, node, spec):
+        fn = RULES.get(node.target)
+        if fn is None:
+            raise ValueError("unsupported ATen operator")
+        if node.kwargs and node.target != aten.scaled_dot_product_attention.default:
+            if node.target != aten.add.Tensor or node.kwargs != {"alpha": 1}:
+                raise ValueError(f"unsupported keyword arguments {node.kwargs}")
+        return fn(self, node, spec)
+
+    def is_dot_widening(self, node, spec):
+        """Only fold an exact BF16 -> FP32 widening consumed exclusively by dots."""
+        if node.target == aten.to.dtype:
+            if node.args[1:] != (torch.float32,) or node.kwargs:
+                return False
+        elif node.target == aten._to_copy.default:
+            if len(node.args) != 1 or node.kwargs != {"dtype": torch.float32}:
+                return False
+        else:
+            return False
+        source = self.values[node.args[0]]
+        return (source["dtype"] == "bf16" and spec == dict(shape=source["shape"], dtype="f32")
+                and bool(node.users) and all(u.target in (aten.mm.default, aten.matmul.default)
+                                            for u in node.users))
+
+    def reshape(self, name, a, shape):
+        return self.op(name, "reshape", [a], "", shape, a["dtype"])
+
+    def attention(self, name, q, k, v, dtype, *, causal=False, query_position=0):
+        shape = q["shape"]
+        attrs = (f'scale={shape[-1]**-.5:.9e}:f32,causal={str(causal).lower()},'
+                 f'query_position={query_position}:i64,operand_precision="bf16_qkp"')
+        return self.op(name, "flash_attention", [q, k, v], attrs, [*shape[:-1], v["shape"][-1]], dtype)
+
+    def permute(self, name, x, order):
+        if sorted(order) != list(range(len(x["shape"]))):
+            raise ValueError("invalid transpose permutation")
+        attrs = "permutation=array<i64: " + ", ".join(map(str, order)) + ">"
+        return self.op(name, "transpose", [x], attrs, [x["shape"][i] for i in order], x["dtype"])
+
+    @register(aten.linear.default, aten.mm.default, aten.matmul.default)
+    def projection(self, node, spec):
+        x, w = (self.values[arg] for arg in node.args[:2])
+        name = node.name
+        if len(x["shape"]) < 2 or len(w["shape"]) != 2 or w["dtype"] != x["dtype"]:
+            raise ValueError("expected input rank >= 2 and matching matrix weight")
+        bias = None
+        if node.target == aten.linear.default:
+            w = self.permute(name + ".weight", w, [1, 0])
+            if len(node.args) == 3 and node.args[2] is not None:
+                bias = self.values[node.args[2]]
+        leading, k = x["shape"][:-1], x["shape"][-1]
+        m = math.prod(leading)
+        inner, n = w["shape"]
+        if inner != k:
+            raise ValueError("incompatible matrix dimensions")
+        bf16 = x["dtype"] == "bf16"
+        if bf16 and spec["dtype"] == "f32" and k % 32:
+            raise ValueError("BF16 projection requires K divisible by 32")
+        if len(leading) > 1:
+            x = self.reshape(name + ".flatten", x, [m, k])
+        attrs = f'm={m}:i64,k={k}:i64,n={n}:i64,unit="MXM",rhs_scale=1.0:f32'
+        if bf16 and k % 32 == 0:
+            attrs += ',mxm_precision="bf16"'
+        # Fused Linear rounds after bias. A separate mm and add keep the mm result type.
+        dtype = spec["dtype"]
+        result = self.op(name, "matmul", [x, w], attrs, [m, n], "f32" if bias else dtype)
+        if bias:
+            if bias["shape"] != [n] or bias["dtype"] != x["dtype"]:
+                raise ValueError("Linear bias must be a matching vector of length N")
+            result = self.op(name + ".bias", "bias_add", [result, bias], "", [m, n], dtype)
+        if len(leading) > 1:
+            result = self.reshape(name + ".restore", result, [*leading, n])
+        return result
+
+    @register(aten.scaled_dot_product_attention.default)
+    def sdpa(self, node, spec):
+        args = node.args
+        opts = dict(zip(("attn_mask", "dropout_p", "is_causal"), args[3:]))
+        opts.update(node.kwargs)
+        if len(args) > 6 or opts.keys() - {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}:
+            raise ValueError("unsupported SDPA options")
+        if self.attention_precision != "bf16_qkp":
+            raise ValueError("SDPA requires explicit attention_precision='bf16_qkp' (BF16 probabilities)")
+        if opts.get("attn_mask") is not None or opts.get("dropout_p", 0) != 0 or opts.get("scale") is not None:
+            raise ValueError("SDPA supports no mask, zero dropout and default scale only")
+        q, k, v = (self.values[a] for a in args[:3])
+        if any(len(x["shape"]) != 4 or x["dtype"] != "bf16" or x["shape"][-1] % 32 for x in (q, k, v)):
+            raise ValueError("SDPA requires BF16 [B,H,T,D] with D divisible by 32")
+        if (len({x["shape"][0] for x in (q, k, v)}) != 1 or k["shape"][:3] != v["shape"][:3]
+                or q["shape"][3] != k["shape"][3] or q["shape"][1] % k["shape"][1]
+                or (q["shape"][1] != k["shape"][1] and not opts.get("enable_gqa", False))):
+            raise ValueError("SDPA batch, head or width mismatch; broadcasting is unsupported")
+        order = [0, 2, 1, 3]
+        operands = [self.permute(node.name+"."+key, x, order) for key, x in zip("qkv", (q, k, v))]
+        result = self.attention(node.name, *operands, "bf16", causal=opts.get("is_causal", False))
+        return self.permute(node.name+".output", result, order)
+
+    @register(aten.t.default, aten.numpy_T.default, aten.transpose.int, aten.permute.default,
+              aten.view.default, aten.reshape.default, aten.unsqueeze.default)
+    def shape_op(self, node, spec):
+        name, args, op = node.name, node.args, node.target
+        x = self.values[args[0]]
+        rank = len(x["shape"])
+        if op in (aten.t.default, aten.numpy_T.default) and rank == 2:
+            return self.permute(name, x, [1, 0])
+        if op == aten.transpose.int:
+            order = list(range(rank))
+            a, b = args[1:3]
+            order[a], order[b] = order[b], order[a]
+            return self.permute(name, x, order)
+        if op == aten.permute.default:
+            return self.permute(name, x, [i % rank for i in args[1]])
+        if op in (aten.view.default, aten.reshape.default, aten.unsqueeze.default):
+            if math.prod(spec["shape"]) != math.prod(x["shape"]):
+                raise ValueError("reshape changes the element count")
+            return self.reshape(name, x, spec["shape"])
+        raise ValueError("unsupported transpose rank")
+
+    @register(aten.softmax.int)
+    def softmax(self, node, spec):
+        x = self.values[node.args[0]]
+        if (len(x["shape"]) != 2 or node.args[1] not in (-1, 1)
+                or x["dtype"] != "f32" or spec["dtype"] != "f32"):
+            raise ValueError("Softmax requires rank-2 FP32 and the last axis")
+        return self.op(node.name, "softmax", [x], "axis=-1:i64,scale=1.0:f32,causal=false", **spec)
+
+    @register(aten.silu.default)
+    def silu(self, node, spec):
+        return self.op(node.name, "swish", [self.values[node.args[0]]], "", **spec)
+
+    @register(aten.mul.Tensor, aten.add.Tensor)
+    def elementwise(self, node, spec):
+        x, rhs = (self.values[arg] for arg in node.args)
+        add = node.target == aten.add.Tensor
+        if add and len(x["shape"]) == 2 and rhs["shape"] == x["shape"][-1:] and x["dtype"] == rhs["dtype"]:
+            return self.op(node.name, "bias_add", [x, rhs], "", **spec)
+        if x["shape"] != rhs["shape"] or x["dtype"] != rhs["dtype"]:
+            raise ValueError("elementwise requires matching shape and dtype")
+        kind = "add" if add else "multiply"
+        return self.op(node.name, "elementwise", [x, rhs], f'kind="{kind}"', **spec)
+
+    @register(aten.rms_norm.default)
+    def rms_norm(self, node, spec):
+        if len(node.args) < 3 or node.args[2] is None:
+            raise ValueError("RMSNorm needs an explicit scale")
+        x = self.values[node.args[0]]
+        if list(node.args[1]) != x["shape"][-1:]:
+            raise ValueError("RMSNorm expects the final dimension")
+        eps = node.args[3] if len(node.args) > 3 else None
+        return self.norm(node.name, x, self.values[node.args[2]], eps, spec)
+
+    def norm(self, name, x, weight, eps, spec):
+        if eps is None:
+            eps = torch.finfo(torch.float32).eps
+        if not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0:
+            raise ValueError("expected positive finite RMSNorm epsilon")
+        if len(x["shape"]) < 2 or weight["shape"] != x["shape"][-1:]:
+            raise ValueError("RMSNorm needs a vector matching the final dimension")
+        rows = [math.prod(x["shape"][:-1]), x["shape"][-1]]
+        if rows != x["shape"]:
+            x = self.reshape(name + ".flatten", x, rows)
+        result = self.op(name, "rms_norm", [x, weight], f"axis=-1:i64,epsilon={eps:.9e}:f32",
+                         rows, spec["dtype"])
+        return self.reshape(name + ".restore", result, spec["shape"]) if rows != spec["shape"] else result

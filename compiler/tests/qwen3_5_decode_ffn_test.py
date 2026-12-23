@@ -132,7 +132,8 @@ def main():
                     match = re.search(r'\b' + name + r' = (\d+)', line)
                     return int(match[1]) if match else default
                 swish_first = min(integer(line, 'cycle') for line in lines
-                    if 'ftlpu.schedule.vxm ' in line and 'opcode = "negate"' in line)
+                    if 'ftlpu.schedule.native_vxm_frames ' in line and
+                    (int(re.search(r'local_words = array<i32: (\d+)', line)[1]) & 31) == 4)
                 down_start = next(integer(line, 'start') for line in lines
                     if 'name = "ffn.ffn.down.vector"' in line)
                 up_last = max(integer(line, 'cycle') + sum(

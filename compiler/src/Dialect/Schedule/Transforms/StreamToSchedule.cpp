@@ -1,13 +1,13 @@
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/device_schedule.hpp"
 // Keep this translation unit rebuilt with target topology ABI changes.
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/resource_scheduler.hpp"
-#include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
-#include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp"
-#include "ftlpu/compiler/Dialect/Schedule/Analysis/ffn_schedule_planner.hpp"
-#include "ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp"
-#include "ftlpu/compiler/Dialect/Schedule/Transforms/ffn_schedule_emitter.hpp"
+#include "ftlpu/compiler/Dialect/Stream/IR/stream_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/stream_schedule_emitters.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "CommonBarrierSchedule.hpp"
+#include "ftlpu/compiler/Dialect/Stream/Transforms/physical_graph.hpp"
+#include "SequenceEmitter.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 
@@ -24,6 +24,7 @@
 #include <set>
 
 namespace ftlpu::compiler {
+#include "ConnectedStreamSchedule.inc"
 namespace {
 
 bool isScheduleOperation(mlir::Operation& operation)
@@ -99,6 +100,8 @@ void sequentializeScheduleStages(mlir::func::FuncOp function,
         int64_t first = std::numeric_limits<int64_t>::max();
         int64_t end = 0;
         for (mlir::Operation* operation : stage) {
+            if (auto frames=llvm::dyn_cast<schedule::NativeVxmFramesOp>(operation))
+                end=std::max<int64_t>(end,frames.getCycle()+frames.getFrames()*frames.getFrameInterval());
             if (auto cycle =
                     operation->getAttrOfType<mlir::IntegerAttr>("cycle")) {
                 first = std::min(first, cycle.getInt());
@@ -234,7 +237,18 @@ public:
     void runOnOperation() final
     {
         mlir::func::FuncOp function = getOperation();
-        if (function->hasAttr("ftlpu.connected_graph_schedule")) return;
+        if (mlir::failed(verifyStreamGraph(function))) {
+            signalPassFailure();
+            return;
+        }
+        if (function->hasAttr("ftlpu.stream_device")) {
+            if(mlir::failed(device::schedule(function)))signalPassFailure();
+            return;
+        }
+        if (function->hasAttr("ftlpu.stream_graph")) {
+            if(mlir::failed(scheduleStreamGraph(function)))signalPassFailure();
+            return;
+        }
         if (!function.getBody().hasOneBlock()) {
             function.emitError("cycle scheduling currently requires a single-block function");
             signalPassFailure();
@@ -264,37 +278,15 @@ public:
                          << llvm::format("%.3f", totalSeconds) << " s)\n";
             lastStage = now;
         };
-        auto primitive_ffns =
-            schedule::collectPrimitiveFfnSchedulePlans(function);
-        if (mlir::failed(primitive_ffns)) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("primitive-ffn-plan");
-        int64_t ffnIndex = 0;
-        for (schedule::PrimitiveFfnSchedulePlan& ffn : *primitive_ffns) {
-            rewriter.setInsertionPoint(ffn.add);
-            auto result = schedule::lowerFfnSchedule(
-                rewriter, ffn, ffn_strategy_, target);
-            if (mlir::failed(result)) {
-                ffn.add.emitError(
-                    "failed to schedule a primitive W8A16 FFN graph");
+        for (auto &op : llvm::make_early_inc_range(function.front())) {
+            try {
+                if(auto sequence=llvm::dyn_cast<stream::SequenceOp>(op))
+                    schedule::SequenceEmitter(rewriter,&op,target).emit(sequence);
+            } catch(const std::exception &error) {
+                op.emitOpError(error.what());
                 signalPassFailure();
                 return;
             }
-            rewriter.replaceOp(ffn.add, *result);
-            rewriter.eraseOp(ffn.down1);
-            rewriter.eraseOp(ffn.down0);
-            rewriter.eraseOp(ffn.hidden1_route);
-            rewriter.eraseOp(ffn.hidden0_route);
-            rewriter.eraseOp(ffn.multiply);
-            rewriter.eraseOp(ffn.swish);
-            rewriter.eraseOp(ffn.up);
-            rewriter.eraseOp(ffn.gate);
-            if (stage_timing_)
-                reportStage("primitive-ffn-lower-"
-                    + std::to_string(ffnIndex));
-            ++ffnIndex;
         }
         if (mlir::failed(schedule::lowerLinearProjectionSchedules(
                 rewriter, function, target))) {
@@ -302,80 +294,16 @@ public:
             return;
         }
         reportStage("linear-projection");
-        if (mlir::failed(
-                schedule::lowerAttentionSchedules(
-                    rewriter, function, target, attention_strategy_,
-                    projection_rope_overlap_enabled_))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("attention");
-        llvm::SmallVector<kernel::AttentionCoreOp> attentionCores;
-        function.walk([&](kernel::AttentionCoreOp core) {
-            attentionCores.push_back(core);
-        });
-        int64_t attentionCoreIndex = 0;
-        for (auto core : attentionCores) {
-            schedule::AttentionTaskGraph graph;
-            graph.core = core;
-            if (!graph.getMemoryPlan()) {
-                core.emitError("attention core requires storage bound by Plan -> Tensor");
-                signalPassFailure();
-                return;
-            }
-            auto stages = schedule::planAttentionStages(
-                {graph.getSeqLen(), graph.getHidden(), graph.getQueryHeads(),
-                    graph.getKvHeads(), graph.getHeadDim(), graph.getKvSeqLen()}, target);
-            schedule::AttentionScheduleEmitter emitter(rewriter, graph, target,
-                std::move(stages), AttentionScheduleStrategy::Tail, false);
-            auto result = emitter.emitCore(attentionCoreIndex++);
-            if (mlir::failed(result)) {
-                signalPassFailure();
-                return;
-            }
-            rewriter.replaceOp(core, *result);
-        }
-        if (!attentionCores.empty()) reportStage("dense-attention-core");
-        if (mlir::failed(
-                schedule::lowerRmsNormSchedules(rewriter, function, target))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("rmsnorm");
-        if (mlir::failed(schedule::lowerL2NormSchedules(rewriter, function, target))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("l2norm");
-        if (mlir::failed(schedule::lowerDepthwiseConv1DSchedules(
-                rewriter, function, target))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("depthwise-conv1d");
-        if (mlir::failed(schedule::lowerGatedDeltaRuleSchedules(
-                rewriter, function, target))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("gated-delta-rule");
         if (mlir::failed(schedule::lowerVectorAluSchedules(rewriter, function, target))) {
             signalPassFailure();
             return;
         }
-        if (mlir::failed(schedule::lowerElementwiseSchedules(
-                rewriter, function, target))) {
-            signalPassFailure();
-            return;
-        }
-        reportStage("elementwise");
+        reportStage("native-vector");
         schedule::ResourceScheduler scheduler;
         schedule::StreamFabricScheduler streamScheduler(
             target.streams().system_register_columns,
             target.streams().streams_per_direction);
-        if (mlir::failed(schedule::lowerSwigluSchedules(
-                rewriter, function, target, scheduler, streamScheduler))
-            || mlir::failed(schedule::lowerMatmulSchedules(
+        if (mlir::failed(schedule::lowerMatmulSchedules(
                 rewriter, function, target, scheduler, streamScheduler))) {
             signalPassFailure();
             return;

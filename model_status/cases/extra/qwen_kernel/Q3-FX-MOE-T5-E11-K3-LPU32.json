@@ -1,0 +1,65 @@
+{
+  "sheet": "Qwen Kernel IR",
+  "order": 10000,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-23",
+    "blocker": "",
+    "next_action": "按当前模型范围复核。跨页、长序列与完整模型另验。",
+    "reviewer": "",
+    "software": "b00a1ee + dirty (codex/cmodel-c5ba286-base)",
+    "cmodel": "09374a5 clean snapshot / LPU32 FIFO",
+    "evidence": "results/qwen_kernel_nmx2/fx-moe-t5-e11-k3/summary.json",
+    "icu": "results/qwen_kernel_nmx2/fx-moe-t5-e11-k3/triton/moe.ftlpu",
+    "command": "python -B compiler/tests/export_ir_kernel_probe.py moe out/export-ir-validation-20261118/confirmed/moe tmp/fx-recheck/moe (设备复现见 compiler/FRONTENDS.zh-CN.md)。本机 Stream 复测用 pwsh -File tmp/stream-physical-b00a1ee/test.ps1，重放用 python tmp/stream-physical-b00a1ee/stream.py moe。本轮独立重放用 python tmp/standalone-stream-b00a1ee/stream.py moe，设备复测用 pwsh -File tmp/standalone-stream-b00a1ee/test.ps1",
+    "mac": "0.05429% / 0.05435%"
+  },
+  "data": {
+    "id": "Q3-FX-MOE-T5-E11-K3-LPU32",
+    "model": "Qwen3-Next",
+    "scope": "FX 导入单个 MoE 模块，含共享专家及路由",
+    "shape": "B1 T5 E11 K3 H32 F32 共享1",
+    "target": "LPU32 FIFO 09374a5",
+    "precision": "BF16 激活和权重",
+    "result": "已导入 FX 并通过三组小图设备数值，原输入四行候选待复核",
+    "error": 0.005718233063817024,
+    "cosine": null,
+    "cycles": 56990,
+    "mxm": "0.05703% / 0.05709%",
+    "vxm": "0.03509% / 0.03513%",
+    "timing": "含外存 56990 拍，净调用 56927 拍，空闲等页 0 拍，调用外 63 拍，诊断回读另计 111 拍。",
+    "container_kib": 16.42578125,
+    "host_ops": null,
+    "progress": "原输入任务 13 → 11，MXM 权重装载 26 → 22，C2C 均 62720 B，含外存周期 56954 → 56990。",
+    "todo": "其他形状与真实模型需单独验证。",
+    "review": "本机 FX 小图实测。NVX1 后端迁移后复跑 Triton 四行候选，三组输入的程序、流水和数值记录均与原基线逐字节一致。完整模型另验。",
+    "detail": "每组 Top-3 共 15/15 命中，含共享 20 行。原生与 Triton 的路由、SwiGLU 和输出逐位相同。原输入最大绝对误差 1.9073486328125e-6。 Stream 重放镜像及复测流水与原 Triton 结果一致。",
+    "pipeline": "runtime.pipeline.csv",
+    "segments": null,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "首输入装载到输出就绪。含外存 / 净窗口。2 个 MXM、16 个 VXM 槽，路由加专家投影 63360 MAC。",
+    "idle": null,
+    "total_window": 56990,
+    "net_window": 56927
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/qwen_kernel_nmx2/fx-moe-t5-e11-k3/triton/case0/pipeline.html"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "相对 L2 低于 2.5%，最大误差低于参考峰值的 3%。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "ICU 导出目录 results/qwen_kernel_nmx2/fx-moe-t5-e11-k3/triton/icu。三组输入的两种候选均在 summary.json 中。2026-12-23 复核同一份 FX Kernel IR 的 Triton 候选，三个 case 的含外存拍数依次为 56990、57044、52160。核对项为 moe.ftlpu 及各 case 的 pipeline.csv 和 verification.json。本轮未重跑原生候选。 Stream IR 重构复测使用相同的三组输入。Kernel 直编及独立 Stream 重放的程序与已登记的 Triton 镜像逐字节相同，三组实际流水和 verification.json 也逐字节相同。case0 有效 MAC 利用率为 0.05429% / 0.05435%（含外存 / 净）。本轮未重测无 Triton 清单的候选。 独立 Stream 及设备 Schedule 重构后复测 Triton 四行候选，重放程序、三组实测流水和 verification.json 均与登记基线逐字节一致。复测摘要及前后窗口见 tmp/standalone-stream-b00a1ee/REPORT.md，未更改现有基线。",
+        "Codex"
+      ]
+    }
+  }
+}

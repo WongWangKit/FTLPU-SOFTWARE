@@ -1,6 +1,5 @@
 """Construct a complete decoder graph; execution has no host intermediate math."""
 from pathlib import Path
-import re
 import subprocess
 import numpy as np
 from qwen3_5_compiled_layer import VectorGraph, CompiledStages, bf16
@@ -18,9 +17,6 @@ class ResidentGraph:
 
     def run(self,name,source,inputs,outputs,parallel_group=None):
         node=len(self.nodes)
-        if ('ftlpu.kernel.vector_alu' in source or 'ftlpu.kernel.gated_delta_rule' in source) and node%2:
-            source=re.sub(r'(@stage\([^{}]+?\)\s*->\s*(?:\([^{}]+\)|tensor<[^>]+>))\s*\{',
-                r'\1 attributes {ftlpu.vxm_queue_base = 8 : i64} {',source,count=1,flags=re.S)
         prefix=self.directory/f'{node:03d}_{name}'
         kernel=prefix.with_suffix('.kernel.mlir'); schedule=prefix.with_suffix('.schedule.mlir')
         config_stamp=prefix.with_suffix('.target-config.txt')

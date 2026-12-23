@@ -114,30 +114,6 @@ def MxmDequantOp : FTLPU_Command_Op<"mxm_dequant",
   let hasVerifier = 1;
 }
 
-def VxmOp : FTLPU_Command_Op<"vxm", [MemoryEffects<[MemWrite]>]> {
-    let summary = "Sequential VXM configuration with a contiguous FU repeat count";
-    let arguments = (ins I64Attr:$cycle, I64Attr:$queue, StrAttr:$opcode,
-        OptionalAttr<I64Attr>:$chain_depth,
-        StrAttr:$lhs_kind, I64Attr:$lhs_index, F32Attr:$lhs_immediate,
-      OptionalAttr<StrAttr>:$lhs_stream_source,
-      OptionalAttr<BoolAttr>:$lhs_stream_tap,
-      StrAttr:$rhs_kind, I64Attr:$rhs_index, F32Attr:$rhs_immediate,
-      OptionalAttr<StrAttr>:$rhs_stream_source,
-      OptionalAttr<BoolAttr>:$rhs_stream_tap,
-      StrAttr:$cast_target, I64Attr:$output_stream,
-      I64Attr:$repeat_count, I64Attr:$repeat_interval,
-      StrAttr:$input_hemisphere, StrAttr:$output_hemisphere,
-      OptionalAttr<I64Attr>:$scale_binding,
-      OptionalAttr<BoolAttr>:$accumulator_reset,
-      OptionalAttr<BoolAttr>:$accumulator_write,
-      OptionalAttr<BoolAttr>:$accumulator_emit,
-      OptionalAttr<BoolAttr>:$accumulator_reset_first,
-      OptionalAttr<BoolAttr>:$accumulator_emit_last,
-      OptionalAttr<BoolAttr>:$local_scalar_write);
-  let assemblyFormat = "attr-dict";
-  let hasVerifier = 1;
-}
-
 def SxmOp : FTLPU_Command_Op<"sxm", [MemoryEffects<[MemWrite]>]> {
   let summary = "Variable-payload command for one ICU SXM queue";
   let arguments = (ins I64Attr:$cycle, I64Attr:$hemisphere, StrAttr:$opcode,

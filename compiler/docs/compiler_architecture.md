@@ -1,6 +1,6 @@
 # FTLPU Compiler Architecture
 
-Compilation starts with Kernel IR. Native projections and FFNs emit NMX2/NVX1 directly after Tensor allocation. See the [frontend guide](../../tools/README.frontend.md). Block8 measurements below are historical.
+Ordinary graphs and fixed device programs follow Kernel → Plan → Tensor → Stream → Schedule → Command. MEM/SXM use raw macros. MXM and VXM use NMX2 and NVX1. Earlier experiments below are historical records.
 
 [English](compiler_architecture.md) | [简体中文](compiler_architecture.zh-CN.md)
 
@@ -22,7 +22,7 @@ Kernel generators / supported torch.export graphs
 
 ![FTLPU IR and pass pipeline](images/ftlpu-pass-pipeline.svg)
 
-Nodes labeled “Pass” are the actual MLIR pass arguments returned by `getArgument()`. Files such as `AttentionToTensor.cpp`, `FfnToStream.cpp`, and the Schedule emitter modules are operation-specific lowerers called inside Pass 2, Pass 3, or Pass 4; they are not separately scheduled MLIR passes. Schedule compression and verification retain Schedule IR and transform or validate it in place. `ftlpu-translate` is a serializer from Command IR to `.ftlpu`, not a pass.
+Use the stage entry points below for single operators and graphs. The former operator-specific Stream tasks in historical diagrams have been removed.
 
 | Requested stop point | `ftlpu-opt --pipeline` | Ordered pass expansion |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ The implemented `ftlpu.tensor.matmul` and `ftlpu.tensor.swiglu` operations use t
 
 Matmul placement also carries CModel-facing row geometry. The generic standalone matmul path uses `mxm_weight_striped` across MEM slices 0 through 15, `vector` activation placement beginning at slice 32, and four `int32_byte_planar` result slices 40 through 43. These values describe the generic matmul allocator, not the current W8A16 SmolLM2 decoder profile below. Each placement records its slice list, base SRAM row, instruction count, and signed address stride. The generic CModel matmul convention uses a 16-row stride; weight Read commands walk the rows in reverse order. FFN is represented as a primitive physical task graph: two `ftlpu.tensor.matmul_task` projections, `ftlpu.tensor.swish_task`, `ftlpu.tensor.elementwise_task`, and one down-projection matmul task. Each matmul carries allocation lists for its operands and result. An empty result list means that the value remains transient in an MXM accumulator or stream. The elementwise result owns two allocations so the hidden tensor can be materialized independently in the west and east hemispheres; the down projection consumes both allocations. Addresses, placements, byte sizes, and quantization parameters are therefore attached to the primitive operation that uses them instead of being hidden in a compound `ftlpu.tensor.ffn`.
 
-Attention is also a primitive Tensor SSA graph. Query, key, value, and output projections are `projection_task` operations; RoPE, QK/PV batch matmul, softmax, and probability/value transpose are separate task operations. The physical memory plan is partitioned into disjoint task-local dictionaries, so each of its 22 named buffers has exactly one owner. Tensor-to-Stream validates the complete producer graph and reconstructs a read-only aggregate view when allocating routes. The obsolete compound `ftlpu.tensor.attention` operation has been removed.
+Tensor records physical attention placements. Plan selects the partitions and tile sizes, Stream connects ports and Schedule assigns cycles.
 
 #### Address-planning boundary
 
@@ -132,7 +132,9 @@ For ordinary values, output storage is allocated before current operands expire,
 
 The compiler therefore owns layout legality, slice selection, row span, signed address stride, operator scratch, and relocation metadata. Runtime may move a relocatable resident binding to a different common `base_row` on the same ABI/hemisphere/slices, but it may not silently change layout or slice topology. The package-wide algorithm is documented in [Address planning and relocation](../../runtime/docs/model_package.md#address-planning-and-relocation).
 
-#### Current SmolLM2-135M decoder-layer profile
+#### Historical SmolLM2-135M decoder-layer profile
+
+The following addresses and layouts describe historical artifacts. Use current plans and runtime traces for placement and acceptance.
 
 The complete decoder-layer test uses a hand-authored Kernel IR function with sequence length 128, hidden size 576, 9 query heads, 3 KV heads, head dimension 64, and an FFN hidden size of 1536. Its current computation graph is:
 
@@ -218,45 +220,32 @@ Prefill and token decode should be separate shape-specialized compilations: pref
 
 ### FTLPU Stream IR
 
-The stream IR maps MEM-resident tensor tiles onto LPU streams:
+`ftlpu-kernel-to-stream` and `ftlpu-tensor-to-stream` stop before cycle assignment. Run `ftlpu-verify-stream` for structural checks. Continue ordinary graphs through `ftlpu-stream-to-schedule` or replay with `ftlpu-compile --input-stage stream`. The Tensor-to-Schedule entry point composes the same passes.
 
-- every stream has a source and sink, such as `MEM:A -> MXM0:lhs`;
-- every stream records a direction-local contiguous stream range and stream register id;
-- every stream records start address, byte count, and endpoint functional unit;
-- MXM/VXM post-processing streams are explicit instead of implied by kernels.
-- streams are long logical vectors when the instruction naturally traverses the south-to-north tile chain; the compiler should not expand those 20 physical tiles into separate IR ops.
+| Operations | Physical contract |
+|---|---|
+| `stream.region`, `stream.write` | Ports, scratch and output views refer to Tensor allocations. SSA and routes record producers, element runs, residency and transfers. |
+| `stream.route`, `stream.mxm` | Explicit endpoints, direction, SR and latency, or a bound W8A16 projection. Projection ports list the two activation bases, drain and weight ingress. |
+| `stream.vxm` | Placed vector operations and chains preserve precision boundaries, reduction order and ports. |
+| `stream.sequence`, `stream.step` | Ordered vector effects including loop-carried state. Views contain row offset, stride, first plane and plane count. |
 
-This layer is conceptually similar to IREE Stream, but it is FTLPU-owned and should model the real LPU data movement directly.
+`ConnectedTensorGraph.inc` exports placements and bound input images. `TensorToStream.cpp` builds SSA edges and physical routes. The connected Stream file carries the input bytes, so treat it as model data. Copy it alone into a fresh directory and use the same target. `SchedulePhysicalGraph.cpp` reads versioned bindings, checks source runs and reconstructs input files in the output directory. `ScheduleStreamRegions.inc` schedules transfers and overlap. No Kernel, Plan or source parameter file is read during this step.
 
-The implemented `ftlpu.stream.route` operation records a direction-local contiguous `[stream_base, stream_base + stream_count)` range, a physical MEM-boundary `register_id`, source/destination endpoints, explicit source/destination functional-unit ids, MEM address, byte count, and fixed transport latency. MEM endpoints use unit id `-1`; MXM endpoints identify MXM0 or MXM1. `ftlpu.stream.matmul` also records the selected MXM unit and weight-buffer id. Each `ftlpu.tensor.matmul` becomes two eastbound MEM-to-MXM routes, one `ftlpu.stream.matmul`, and one westbound MXM-to-MEM route. The MXM weight route owns 16 streams during IW load, activation compute consumes one stream, and each int32 result owns four consecutive byte streams.
+Resident matrix, FFN, attention, CSA2 and dynamic MoE programs follow the same Stream → Schedule → Command passes. Select resident I/O with `--icu-compression raw-macro` at export and keep the target and weight policy fixed. `DeviceSchedule.cpp` builds the per-launch calendar, verifies the target templates and checks the calendar again at encoding. Expert selection remains dynamic. The packed FP4 ABI is recognized but compilation fails until native MXM quantization is supported.
 
-SSA operation order is used internally by the stream allocator to permit safe stream-range reuse, but no logical lifetime stage is emitted in Stream IR. Exact issue and arrival cycles are assigned by Stream-to-Schedule.
-
-FFN is also primitive in public Stream IR. Gate and up are separate `ftlpu.stream.matmul_task` operations fed by one shared activation route and independent dequantized weight routes. `swish_task` and an `elementwise_task` with `kind = "multiply"` expose the VXM dataflow and the two west/east hidden allocations. Two hidden MEM-to-MXM routes then feed separate down matmul tasks. A final `elementwise_task` with `kind = "add_quant"` merges their partials and owns the result allocation. Each matmul task explicitly records its MXM unit, weight buffer, and result stream range. The current Stream-to-Schedule implementation composes this graph into its established scheduling descriptor internally; the compound operation is not emitted by the Kernel-to-Stream pipeline.
-
-Attention is likewise an SSA-connected primitive graph: query/key/value `projection_task` operations feed two `rope_task` operations, then a QK `batch_matmul_task`, `softmax_task`, probability/value `transpose_task` operations, a PV `batch_matmul_task`, and the output `projection_task`. Routes are partitioned onto the task that owns each transfer instead of being copied as one global array onto every projection. The output projection owns the shared physical memory plan, and the Schedule analysis collects and validates the complete graph before assigning exact cycles. The obsolete compound `ftlpu.stream.attention` operation is not part of public Stream IR.
-
-#### Tensor-to-Stream implementation layout
-
-`TensorToStream.cpp` is now only a pass driver: it collects validated task graphs, owns the shared stream allocator, dispatches lowerers, and rejects any unhandled Tensor task. Operation-specific materialization lives in `AttentionToStream.cpp`, `FfnToStream.cpp`, `MatmulToStream.cpp`, and `SwigluToStream.cpp`.
-
-Tensor and Stream Attention use the same templated graph view and topology matcher. Their layer-specific wrappers only aggregate physical memory plans or routes. Attention route lifetimes are produced by `StreamRoutePlan`; the materializer allocates those planned routes and emits MLIR without embedding a second lifetime table.
-
-Physical Attention slice sets and SRAM rows are selected through `LPUTargetModel` layout-policy methods. Lowering code no longer carries literal slice lists or row addresses, and weight geometry uses the configured lane and MXM parameters.
-
-### Schedule planning and emission
-
-Stream-to-Schedule is split into a target-independent planning side and an MLIR emission side. `SchedulePlan` is the common task DAG. Each task has a stable id and name, functional kind, model stage, earliest cycle, duration, resource windows, and producer dependencies with fixed transport latency. The plan validates duplicate names, invalid edges, and dependency cycles before `ResourceScheduler` assigns exact cycles.
-
-Attention owns separate Projection, RoPE, Softmax, PV, and OutputProjection stage planners and emitters. The planner constructs projection work, QK/PV waves, and the five-stage DAG without an `IRRewriter`. The stage emitters consume that immutable plan and only create Schedule IR. RoPE remains fused with each completed Q/K projection block, even though its planner and emitter are separate modules. Attention physical memory layout is an Analysis object. The Softmax planner reserves its VXM and MEM windows and returns the exact cycle of every wave and hemisphere; the Softmax emitter no longer owns a resource scheduler.
-
-FFN uses reusable WeightLoad, Projection, Swish, and DownProjection schedule builders. Gate/Up and Down share one weight dequantization and MXM-load emitter. The six-cycle Swish ALU sequence is an independently testable emitter, while `FfnSwishPlanner` schedules its VXM/MEM windows around weight dequantization and temporary-memory traffic. The FFN MLIR emitter consumes those planned cycles and does not invoke `ResourceScheduler`. `FfnProjectionTimeline` and `FfnDownProjectionTimeline` additionally describe every reduction block, ping-pong weight buffer, M-tile compute cycle, and activation-stream segment used while prefetching the next weight tile. These timelines are derived from `LPUTargetModel`; changing tile, lane, MXM, hemisphere, or stream counts does not require editing the emitter. The obsolete compound `ftlpu.stream.ffn` and `ftlpu.stream.attention` operations have been removed; public Stream IR contains only primitive task and route operations.
+```sh
+ftlpu_opt --input layer.stream.mlir --pipeline ftlpu-stream-to-schedule --target-config target.json --icu-compression raw-macro --output layer.schedule.mlir
+ftlpu_opt --input layer.schedule.mlir --pipeline ftlpu-schedule-to-commands --target-config target.json --icu-compression raw-macro --output layer.command.mlir
+ftlpu-compile --input layer.command.mlir --input-stage command --target-config target.json --icu-compression raw-macro --output layer.ftlpu
+```
 
 ### LPU Target Model
 
 `LPUTargetModel` is the single compiler-side source for MEM geometry, 32 compute streams per direction, the 64 packed selectors, the separate C2C lane count and bytes-per-lane throughput, MEM-boundary register columns, the additional SXM-to-MXM column, MXM dimensions and throughput, supported endpoint routes, register mapping, and transport latency. A latency means producer issue to consumer visibility, including the CModel tick phase; lowering passes must query the model instead of embedding compensating cycles.
 
-#### Automatic MXM execution strategy
+#### Historical MXM strategies and current constraints
+
+The early strategy flags below describe past experiments. Consult the CLI help for supported options. MXM uses NMX2 and VXM uses NVX1.
 
 `MxmExecutionStrategyPlanner` selects an execution strategy from tensor types, matrix dimensions, result-placement requirements, and `LPUTargetModel` capabilities. For a legal BF16-activation/INT8-weight projection, it atomically selects `Int8DequantBF16` weight input and `Block8` compute. The schedule then uses eight raw INT8 weight streams, local MXM dequantization, sixteen distributed BF16 activation streams, and four eight-row compute issues for each 32-row output block. If any capability, type, alignment, stream-width, or accumulator-placement requirement is not met, the planner selects the complete legacy VXM-dequant/Direct16/Vector strategy; it never creates an unsupported hybrid.
 
@@ -266,7 +255,7 @@ The relevant target parameters are `mxm_int8_load_streams_per_cycle`, `mxm_block
 
 The generic W8A16 linear-projection path, FFN, and Attention projections consume this strategy. Attention maps Q/K/V and O projection to local INT8 dequant plus Block8 compute, while activation-by-activation QK and PV remain on Vector compute. Two 32-column projection halves use separate weight buffers and alternate four-cycle Block8 issues. Wavefront IW replaces a weight column only after the preceding compute has consumed it, so dequant/load overlaps compute without corrupting an in-flight tile. The final partial uses the MXM accumulator's BF16 `stream + clear` path. Q/K write the 16 westbound MXM result streams to the MEM staging FIFO, from which RoPE drains at one token per cycle while the next MXM projection runs; its VXM results use east streams 20..23 to avoid the concurrent MXM producer streams. Query RoPE writes directly into the hemisphere of the shared KV head, eliminating the former post-projection VXM pass. Kernel IR Q/K projection bias adds are folded into the VXM RoPE product FMAs, after the MXM result has been rounded to BF16. A bias-free V projection can still write directly to distributed16 placement; when V bias is present, its BF16 MXM result instead flows through a VXM add/bypass chain and the VXM output is written to distributed16 MEM. PV context is converted once to a reusable distributed16 O-projection input, and the O result remains distributed16 for residual/RMSNorm consumers. O projection runs both hemispheres concurrently, ping-pongs the singleton output group across duplicated weight buffers, overlaps pair prefetch with result writeback, and writes each Block8 result directly to its source-local shard. On the SmolLM2-135M seq_len=128 Attention baseline, the complete schedule drops from 127,907 to 38,215 cycles (70.12%) while the CModel numerical baseline passes for Q/K/V+RoPE, causal softmax, PV, and O projection. A 32x64x64 projection completes with exact BF16 agreement in 136 scheduled cycles versus 195 for the legacy strategy. A real SmolLM2-135M 4096-column LM-head shard completes in 44,544 scheduled cycles versus 83,136, a 46.42% reduction, with exact CModel agreement.
 
-RMSNorm always uses the VXM-feedback Tensor/Stream/Schedule lowering. Its Schedule emitter coordinates distributed MEM reads, SXM permutations, VXM reduction and feedback, the final FP32-to-FP16 cast, east/west writes, and the optional VXM-to-MXM layout restoration. The obsolete MXM-reduction lowering and command-line strategy option have been removed.
+Public RMSNorm is decomposed according to shape and precision. Tensor binds inputs, weights and scratch. Stream records reduction, vector dataflow and precision boundaries. A fixed program emits normalization inside its enclosing device region. New implementations prefer planar layouts.
 
 The target is configurable during architecture exploration:
 
@@ -285,7 +274,7 @@ Structural ISA and timing fields, including stream count, tile geometry, matrix 
 The schedule IR is the low-level scheduled target:
 
 - explicit cycle numbers;
-- explicit MEM/MXM/VXM queues;
+- MEM/SXM queues and native NMX2 and NVX1 programs
 - explicit NOP and repeat opportunities;
 - stage-level operations first, such as `mem_read_weight`, `mem_read_activation`, `mxm_load`, `mxm_compute`, and `mem_write`; queue command expansion belongs in the Command lowering layer.
 
@@ -299,7 +288,9 @@ For the 160x320x640x320 FFN fixture, shared activation startup follows the CMode
 
 ### FTLPU Command IR
 
-Command IR is the stable compiler/runtime boundary. The `ftlpu-schedule-to-command` pass removes the Schedule SSA graph and emits `ftlpu.command.binding`, `ftlpu.command.mem`, `ftlpu.command.mxm`, `ftlpu.command.vxm`, and `ftlpu.command.sxm` operations. Bindings describe input/output index, shape, element type, byte size, and physical placement. Results are represented by bindings plus their physical MEM write commands instead of an SSA tensor return value.
+Command IR connects the compiler to the runtime. The `ftlpu-schedule-to-command` pass emits native programs as `ftlpu.command.native_mxm_program` (NMX2) and `ftlpu.command.native_vxm_program` (NVX1). The `ftlpu.command.binding` operations describe inputs and outputs.
+
+Plan selects native vector execution from the operations and target. Replay checks output mode and BF16 rounding boundaries. Each `ftlpu.schedule.native_vxm_frames` operation describes a sequence of frames. Each outer frame consumes one NVX1 command. A resident repeat stays inside that command, and task cuts must respect the entire repeat interval. Fused Linear adds bias to the FP32 accumulator before an explicit BF16 round to nearest, ties to even.
 
 A functional command maps to an ICU queue instruction plus optional single-instruction Repeat or Repeat2D control. Multi-instruction affine patterns are represented by self-contained coarse ICU descriptors in macro mode instead of history-replaying control commands. A 320x320 GEMM produces 16 weight MEM commands, one activation MEM command, four result MEM commands, one IW command, and one Compute command. VXM commands carry ALU opcode, typed stream/ALU/immediate operands, cast target, output stream, and repeat metadata. Command operations are explicitly side-effecting so MLIR canonicalization cannot remove hardware work. Binary emission groups the flat command stream by queue and derives queue-local NOP counts from absolute cycles without reconstructing scheduling decisions.
 

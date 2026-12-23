@@ -114,13 +114,14 @@ def test_conversion_failure_keeps_capture_and_original_error(tmp_path, monkeypat
     monkeypatch.setattr(hf, "prepare_entry", lambda model, config: (model, (torch.ones(1, 2),)))
     monkeypatch.setattr(hf, "checkpoint_metadata", lambda model, config: {"status": "unknown"})
 
-    def fail(exported, output):
+    def fail(exported, **options):
         raise RuntimeError("original conversion error")
 
+    monkeypatch.setattr("ftlpu_frontend.importer.import_exported_program", fail)
     with pytest.raises(RuntimeError, match="original conversion error"):
-        export_model({"entry": "test:factory", "exporter": "failure_fixture",
+        export_model({"entry": "test:factory",
                       "inputs": [{"name": "x", "shape": [1, 2], "dtype": "float32", "fill": 1}]},
-                     tmp_path, exporter=fail)
+                     tmp_path)
     assert (tmp_path / "capture_signature.json").is_file()
     assert (tmp_path / "capture_graph.txt").is_file()
     assert not (tmp_path / "manifest.json").exists()
@@ -138,8 +139,8 @@ def test_hf_archive_bundle_and_serialized_numerical_verification(tmp_path, monke
                              "inputs": [
                                  {"name": "input_ids", "shape": [1, 4], "dtype": "int64", "fill": 1},
                                  {"name": "attention_mask", "shape": [1, 4], "dtype": "int64", "fill": 1}]},
-                            tmp_path / "bundle", verify_numerics=True)
-    assert manifest["schema_version"] == 1 and manifest["tensors"]
+                            tmp_path / "bundle", capture_only=True, verify_numerics=True)
+    assert manifest["schema_version"] == 2 and manifest["tensors"]
     assert json.loads((tmp_path / "bundle" / "report.json").read_text())["status"] == "passed"
     from ftlpu_frontend import hf
     from tools.run_saved_hf_bundle import run_saved_bundle

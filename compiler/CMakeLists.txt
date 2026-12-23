@@ -76,7 +76,11 @@ file(GLOB FTLPU_NATIVE_HEADERS CONFIGURE_DEPENDS
 # A selector-only change must not recompile the graph scheduler and
 # MatMul planner. Only the CLI consumes the CSA2 program interface here.
 list(FILTER FTLPU_NATIVE_HEADERS EXCLUDE REGEX "/(csa2_program|radix_select_program|resident_vector_program|moe_tile_program)[.]hpp$")
+set_property(SOURCE src/Dialect/Schedule/Transforms/DeviceSchedule.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS FTLPU_HAS_CSA2_RADIX=$<BOOL:${FTLPU_HAS_CSA2_RADIX}>)
 add_library(ftlpu_compiler
+    src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+    src/Dialect/Schedule/Transforms/DeviceSchedule.cpp
     src/Analysis/MemoryResourcePlanner.cpp
     src/Dialect/Kernel/IR/KernelDialect.cpp
     src/Dialect/Kernel/Analysis/AttentionGraph.cpp
@@ -108,27 +112,17 @@ add_library(ftlpu_compiler
     src/Dialect/Stream/IR/StreamDialect.cpp
     src/Dialect/Stream/Analysis/StreamAllocator.cpp
     src/Dialect/Stream/Analysis/StreamRoutePlan.cpp
-    src/Dialect/Stream/Transforms/AttentionToStream.cpp
-      src/Dialect/Stream/Transforms/DepthwiseConv1DToStream.cpp
-      src/Dialect/Stream/Transforms/GatedDeltaRuleToStream.cpp
-    src/Dialect/Stream/Transforms/FfnToStream.cpp
-    src/Dialect/Stream/Transforms/ElementwiseToStream.cpp
     src/Dialect/Stream/Transforms/MatmulToStream.cpp
-    src/Dialect/Stream/Transforms/L2NormToStream.cpp
-    src/Dialect/Stream/Transforms/RmsNormToStream.cpp
-    src/Dialect/Stream/Transforms/SwigluToStream.cpp
     src/Dialect/Stream/Transforms/TensorToStream.cpp
     src/Dialect/Schedule/IR/ScheduleDialect.cpp
     src/Dialect/Schedule/Analysis/AttentionWorkPlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionProjectionPlanner.cpp
-    src/Dialect/Schedule/Analysis/AttentionSoftmaxPlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionProjectionStagePlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionRopeStagePlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionSoftmaxStagePlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionPvStagePlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionOutputProjectionStagePlanner.cpp
     src/Dialect/Schedule/Analysis/AttentionStagePlan.cpp
-    src/Dialect/Schedule/Analysis/FfnSchedulePlanner.cpp
     src/Dialect/Schedule/Analysis/FfnScheduleBuilders.cpp
     src/Dialect/Schedule/Analysis/FfnWeightLoadScheduleBuilder.cpp
     src/Dialect/Schedule/Analysis/FfnProjectionScheduleBuilder.cpp
@@ -143,37 +137,17 @@ add_library(ftlpu_compiler
     src/Dialect/Schedule/Analysis/StreamFabricScheduler.cpp
     src/Dialect/Schedule/Analysis/ScheduleGraph.cpp
     src/Dialect/Schedule/Analysis/SchedulePlan.cpp
-    src/Dialect/Schedule/Analysis/AttentionTaskGraph.cpp
     src/Dialect/Schedule/Analysis/AttentionMemoryLayout.cpp
     src/Dialect/Schedule/Analysis/PagedWeightResidency.cpp
     src/Dialect/Schedule/Transforms/AttentionEmitterUtils.cpp
     src/Dialect/Schedule/Transforms/SxmWavefrontEmitterUtils.cpp
-    src/Dialect/Schedule/Transforms/AttentionOutputProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionPvEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionRopeEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionScheduleEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionSoftmaxEmitter.cpp
     src/Dialect/Schedule/Transforms/AssignWeightBank.cpp
-    src/Dialect/Schedule/Transforms/FfnDownProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnScheduleEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnEmitterUtils.cpp
-    src/Dialect/Schedule/Transforms/FfnProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnStageEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnSwishEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnSwishStageEmitter.cpp
-    src/Dialect/Schedule/Transforms/FfnWeightLoadEmitter.cpp
-    src/Dialect/Schedule/Transforms/ElementwiseScheduleEmitter.cpp
-      src/Dialect/Schedule/Transforms/DepthwiseConv1DScheduleEmitter.cpp
-      src/Dialect/Schedule/Transforms/GatedDeltaRuleScheduleEmitter.cpp
       src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
       src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
     src/Dialect/Schedule/Transforms/MatmulScheduleEmitter.cpp
-      src/Dialect/Schedule/Transforms/RmsNormScheduleEmitter.cpp
       src/Dialect/Schedule/Transforms/ScheduleCompression.cpp
       src/Dialect/Schedule/Transforms/ScheduleEmitterUtils.cpp
     src/Dialect/Schedule/Transforms/StreamToSchedule.cpp
-    src/Dialect/Schedule/Transforms/SwigluScheduleEmitter.cpp
     src/Dialect/Schedule/Transforms/VerifySchedule.cpp
     src/Dialect/Command/IR/CommandDialect.cpp
     src/Dialect/Command/Transforms/MacroCommandMaterializer.cpp
@@ -215,7 +189,7 @@ set(FTLPU_TARGET_MODEL_CONSUMER_SOURCES
     tests/physical_memory_allocator_test.cpp)
 set_source_files_properties(${FTLPU_TARGET_MODEL_CONSUMER_SOURCES}
     PROPERTIES OBJECT_DEPENDS
-        "${FTLPU_GENERATED_HARDWARE_CONFIG};${FTLPU_CMODEL_DIR}/include/ftlpu/core/hardware_params.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Target/lpu_target_model.hpp;${CMAKE_SOURCE_DIR}/runtime/include/ftlpu/software/runtime/target_abi.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Analysis/attention_task_graph_view.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Schedule/Transforms/attention_schedule_emitter.hpp")
+        "${FTLPU_GENERATED_HARDWARE_CONFIG};${FTLPU_CMODEL_DIR}/include/ftlpu/core/hardware_params.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Target/lpu_target_model.hpp;${CMAKE_SOURCE_DIR}/runtime/include/ftlpu/software/runtime/target_abi.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Analysis/attention_task_graph_view.hpp;${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Schedule/Analysis/attention_memory_layout.hpp")
 # Append after setting OBJECT_DEPENDS for the full library. Reversing
 # this order silently drops the native codegen edges with localized MSVC.
 set_property(SOURCE
@@ -241,14 +215,7 @@ set_property(SOURCE src/Dialect/Plan/Analysis/MoeMatmulPlan.cpp tools/ftlpu_comp
 
 set(FTLPU_ATTENTION_EMITTER_CONSUMER_SOURCES
     src/Dialect/Schedule/Transforms/AttentionEmitterUtils.cpp
-    src/Dialect/Schedule/Transforms/AttentionProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionOutputProjectionEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionPvEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionRopeEmitter.cpp
-    src/Dialect/Schedule/Transforms/AttentionSoftmaxEmitter.cpp
-    src/Dialect/Schedule/Transforms/ElementwiseScheduleEmitter.cpp
-    src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
-    src/Dialect/Schedule/Transforms/RmsNormScheduleEmitter.cpp)
+    src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp)
 set_property(SOURCE ${FTLPU_ATTENTION_EMITTER_CONSUMER_SOURCES}
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/AttentionEmitterUtils.hpp")
@@ -271,6 +238,24 @@ set_property(SOURCE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Tensor/Transforms/ConnectedTensorGraph.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Tensor/Transforms/BindPhysicalInputs.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScheduleStreamRegions.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ConnectedStreamSchedule.inc")
+set_property(SOURCE src/Dialect/Stream/Transforms/TensorToStream.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Stream/Transforms/DeviceRegions.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Stream/Transforms/SequenceBuilder.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Stream/Transforms/TensorToStreamLowering.hpp")
+set_property(SOURCE src/Dialect/Schedule/Transforms/StreamToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SequenceEmitter.hpp")
+set_property(SOURCE src/Target/NativeProjection.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Target/NativeAttentionPlan.inc")
+set_property(SOURCE src/Dialect/Kernel/Transforms/SelectTritonKernels.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Dialect/Plan/Analysis/moe_config.hpp")
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/BlockFp8ActivationLowering.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryGraphLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/MhcGraphLowering.inc")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
@@ -285,20 +270,24 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/IndexerGraphLowering.inc")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashTileLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryPlanarSchedule.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryTilePipeline.inc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashTileLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/RotaryPlanarSchedule.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/RotaryTilePipeline.inc")
 set_property(SOURCE src/Dialect/Tensor/Transforms/KernelToTensor.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Tensor/Transforms/AttentionCoreBinding.inc")
-set_property(SOURCE src/Dialect/Schedule/Transforms/AttentionScheduleEmitter.cpp
-    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/FlashTileScheduleEmitter.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionSolveOverlap.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionTransport.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SiluMultiplyEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScaledMatvecEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerSolveEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/UnitLowerMxmEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/WeightedGramEmitter.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/HeadWeightedProductEmitter.hpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ResidentVectorStream.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/NativeHeadMatmul.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PackedRowScaleEmitter.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ResidentActivationEmitter.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/VectorFusionEmitter.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScaledMatvecEmitter.hpp")
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarAccessPlanning.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/NativeVectorGraph.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarFeatureRows.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/PlanarHandoffs.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/NormalizationTilePlan.inc"
@@ -307,6 +296,13 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/SymbolicGraphHandoffs.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarAccessEmitter.hpp")
+set_property(SOURCE src/Dialect/Schedule/Transforms/StreamToSchedule.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/SequenceEmitter.hpp")
+set_property(SOURCE src/Dialect/Schedule/Transforms/StreamToSchedule.cpp
+    src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
+    src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
+    src/Dialect/Plan/Analysis/KernelRegions.cpp
+    APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/ftlpu/compiler/Native/vxm_capabilities.hpp")
 file(GLOB_RECURSE FTLPU_CMODEL_COMPILER_HEADERS CONFIGURE_DEPENDS
     "${FTLPU_CMODEL_DIR}/include/ftlpu/*.hpp")
 set(FTLPU_CMODEL_COMPILER_CONSUMER_SOURCES
@@ -371,16 +367,34 @@ if(Python3_Interpreter_FOUND)
     if(FTLPU_TORCH_MISSING EQUAL 0)
         add_test(NAME frontend_archive_test
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_archive_test.py)
+        set_tests_properties(frontend_archive_test PROPERTIES ENVIRONMENT "FTLPU_OPT=$<TARGET_FILE:ftlpu_opt>")
         add_test(NAME aten_import_test
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/aten_import_test.py
                 --build-dir ${CMAKE_BINARY_DIR})
     endif()
     if(FTLPU_HAS_NMX2_PROJECTION)
+        if(FTLPU_HAS_CSA2_RADIX)
+            add_test(NAME device_schedule_replay_test COMMAND
+                ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/device_schedule_replay_test.py
+                --target-config ${FTLPU_HARDWARE_CONFIG} --opt $<TARGET_FILE:ftlpu_opt>
+                --compile $<TARGET_FILE:ftlpu_compile> --csa2)
+        endif()
         add_test(NAME native_projection_device_test COMMAND
             ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_projection_device_test.py
             --target-config ${FTLPU_HARDWARE_CONFIG} --opt $<TARGET_FILE:ftlpu_opt>
             --compile $<TARGET_FILE:ftlpu_compile> --runner $<TARGET_FILE:compiled_stage_file_runner>)
     endif()
+    add_test(NAME nvx1_lowering_test COMMAND
+        ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/nvx1_lowering_test.py
+        --compile $<TARGET_FILE:ftlpu_compile> --opt $<TARGET_FILE:ftlpu_opt>
+        --target-config ${FTLPU_HARDWARE_CONFIG})
+    add_test(NAME nvx1_stream_tasks_test COMMAND
+        ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/nvx1_stream_tasks_test.py
+        --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
+    add_test(NAME nvx1_operator_coverage_test COMMAND
+        ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/nvx1_operator_coverage_test.py
+        --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
+    set_tests_properties(nvx1_operator_coverage_test PROPERTIES TIMEOUT 900)
     add_test(NAME scalar_broadcast_plan_test COMMAND
         ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_broadcast_plan_test.py
         --opt $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG})
@@ -424,11 +438,6 @@ add_test(NAME attention_projection_planner_test COMMAND $<TARGET_FILE:attention_
 add_executable(attention_stage_plan_test tests/attention_stage_plan_test.cpp)
 target_link_libraries(attention_stage_plan_test PRIVATE ftlpu_compiler)
 add_test(NAME attention_stage_plan_test COMMAND $<TARGET_FILE:attention_stage_plan_test>)
-add_executable(attention_rope_emitter_test tests/attention_rope_emitter_test.cpp)
-target_include_directories(attention_rope_emitter_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms)
-target_link_libraries(attention_rope_emitter_test PRIVATE ftlpu_compiler)
-add_test(NAME attention_rope_emitter_test COMMAND $<TARGET_FILE:attention_rope_emitter_test>)
 add_executable(triton_rope_coeff_reuse_test tests/triton_rope_coeff_reuse_test.cpp)
 target_link_libraries(triton_rope_coeff_reuse_test PRIVATE ftlpu_cmodel_static)
 add_test(NAME triton_rope_coeff_reuse_test COMMAND $<TARGET_FILE:triton_rope_coeff_reuse_test>)
@@ -468,9 +477,6 @@ target_link_libraries(ffn_schedule_builders_test PRIVATE ftlpu_compiler)
 add_test(NAME ffn_schedule_builders_test COMMAND $<TARGET_FILE:ffn_schedule_builders_test>)
 add_test(NAME ffn_projection_affine_test
     COMMAND $<TARGET_FILE:ffn_schedule_builders_test> --affine-only)
-add_executable(elementwise_vxm_sr_direction_test tests/elementwise_vxm_sr_direction_test.cpp)
-target_link_libraries(elementwise_vxm_sr_direction_test PRIVATE ftlpu_compiler)
-add_test(NAME elementwise_vxm_sr_direction_test COMMAND $<TARGET_FILE:elementwise_vxm_sr_direction_test>)
 add_executable(vxm_sequential_command_test tests/vxm_sequential_command_test.cpp)
 target_link_libraries(vxm_sequential_command_test PRIVATE ftlpu_compiler)
 add_test(NAME vxm_sequential_command_test COMMAND $<TARGET_FILE:vxm_sequential_command_test>)
@@ -484,11 +490,6 @@ add_executable(mxm_execution_strategy_test
 target_link_libraries(mxm_execution_strategy_test PRIVATE ftlpu_compiler)
 add_test(NAME mxm_execution_strategy_test
     COMMAND $<TARGET_FILE:mxm_execution_strategy_test>)
-add_executable(ffn_swish_emitter_test tests/ffn_swish_emitter_test.cpp)
-target_include_directories(ffn_swish_emitter_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms)
-target_link_libraries(ffn_swish_emitter_test PRIVATE ftlpu_compiler)
-add_test(NAME ffn_swish_emitter_test COMMAND $<TARGET_FILE:ffn_swish_emitter_test>)
 add_executable(physical_memory_allocator_test tests/physical_memory_allocator_test.cpp)
 add_executable(planar_access_test tests/planar_access_test.cpp)
 target_include_directories(planar_access_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -591,8 +592,10 @@ if(Python3_Interpreter_FOUND)
                 --basetemp ${CMAKE_CURRENT_BINARY_DIR}/hf_frontend_protocol_tmp
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_bundle_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_archive_bundle_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_unified_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_entry_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_weights_test.py)
+        set_tests_properties(hf_frontend_protocol_test PROPERTIES ENVIRONMENT "FTLPU_OPT=$<TARGET_FILE:ftlpu_opt>")
     endif()
     add_test(NAME macro_domain_lowering_test
         COMMAND ${Python3_EXECUTABLE} -B
@@ -1299,7 +1302,7 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME resident_layout_bridge_runtime_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/resident_layout_bridge_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
+            --target-config ${FTLPU_HARDWARE_CONFIG}
             --compile $<TARGET_FILE:ftlpu_compile>
             --runner $<TARGET_FILE:compiled_stage_file_runner>
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/resident_layout_bridge)
@@ -1583,3 +1586,29 @@ if(Python3_Interpreter_FOUND)
             --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/command_cmodel_compat_binary_test.kernel.mlir
             --output ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/ftlpu_command_cmodel_compat/command_cmodel_compat.ftlpu)
 endif()
+
+set_property(SOURCE src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScheduleStreamTransfers.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalRegionSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/GraphRegionPlacement.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/GraphPrivateStreamAllocation.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/DenseAttentionTransport.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarFifoTranspose.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/VideoGatherSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ProjectionNativeAddresses.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/RotaryPlanarSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ProjectionBiasSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PairedProjectionSum.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PlanarRmsNormSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/WideBf16ProductSchedule.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/RotaryTilePipeline.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalStreamGraph.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ScheduleStreamRegions.inc"
+)
+
+set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalStreamContext.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PhysicalStreamFields.inc"
+)
