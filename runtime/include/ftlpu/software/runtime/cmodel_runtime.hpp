@@ -171,6 +171,10 @@ private:
         std::vector<std::pair<std::size_t, std::size_t>> mem_issue_targets{};
         std::optional<std::size_t> writes_issued_cycle{};
         bool launched{false}, committed{false};
+        // The DMA queue may fill its finite receive FIFO independently.
+        // RX and the MEM descriptors still require the checked SR lease.
+        std::uint32_t dma_cycle{0};
+        bool rx_launched{false};
     };
     std::vector<CommonTransportPage> common_transports_{};
     bool step_physical(TspSliceSystem::LogSinks sinks);

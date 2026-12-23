@@ -865,6 +865,35 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // the next load uses an alternate buffer or unit.
                             if (successor == mm::Prefetch::PairedEgress)
                                 cursor += m; // different unit, no same-ACC dependency
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+                            // At steady state each buffer is reused every two
+                            // K steps. The first shifted write reaches the
+                            // array after dequantization. The last activation
+                            // of the old panel must already have left it at
+                            // that edge. The two streams have identical skew.
+                            else if (successor == mm::Prefetch::NextK && pingPong &&
+                                     activationWindow && !fp8Blocks && !scaleSplit &&
+                                     m == tile && !(m%2) && reductionBlocks>1 &&
+                                     rtl::Config::accumulator_banks==2 &&
+                                     rtl::Config::read_to_write%2 &&
+                                     target.throughput().mxm_weight_buffers==2 &&
+                                     chain && !(paired && !dualDrain && startsReduction && !endsReduction &&
+                                        chain.getAs<mlir::IntegerAttr>("total_k").getInt()<2*k) &&
+                                     !op.getConfig().contains("resident_k_chain") &&
+                                     (!paired || (broadcast &&
+                                        (dualDrain || !endsReduction || kb+2<reductionBlocks)))) {
+                                const int64_t reuse=compute-cursor+m+1-
+                                    WS::loadOffset-rtl::Config::dequant_stages;
+                                // Keep successive row-zero reads on the same
+                                // bank phase. A pending write is on the other
+                                // bank (odd read-to-write distance).
+                                auto step=std::max({period,(reuse+1)/2,
+                                    int64_t(rtl::Config::read_to_write+1),tile});
+                                step+=step%2;
+                                cursor+=std::min(step,WS::prefetchPeriod(
+                                    tile,m,period,compute-cursor,false));
+                            }
+#endif
                             else
                                 cursor += WS::prefetchPeriod(tile, m, period, compute - cursor,
                                     fp8Blocks && !paired && successor != mm::Prefetch::NextUnit);

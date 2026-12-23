@@ -47,6 +47,59 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     auto h=cache.find({r.node,r.output});
     return h!=cache.end()?h->second:mlir::DictionaryAttr{};
   };
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // The first quarter remains in the producer's main allocation.
+  // Preserve independent queues through the final BF16 write as well.
+  if(planner.independentHalfScales && planner.pipelinedColumns &&
+     index>=3 && output==0 && pairedSumRounds.count(index) &&
+     projectedLeft.count(index-3) && !consumersByValue.count(key)) {
+    QueueSet reads;
+    for(I add=index-3;add<index;++add) {
+      const auto &sum=planner.nodes[add];
+      if(!sum.projectionPageSum)break;
+      for(const auto &arg:sum.inputs)if(!arg.external())
+        for(auto src:arg.refs.producers()) {
+          if(src.first>=index-3)continue;
+          auto found=cache.find(src);
+          if(found!=cache.end() && found->second)
+            for(I slice:slices(found->second))
+              reads.insert({slice,field(found->second,"bank")});
+        }
+    }
+    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+  }
+  // Primary FP32 words (including the short last column) can be consumed
+  // in one frame with earlier page sums. Prefer queues distinct from all
+  // already placed leaves of that sum, even across a chain of adds.
+  if(planner.independentHalfScales && planner.pipelinedColumns &&
+     output==0 && index>=0 && prototype &&
+     text(prototype,"kind")=="fp32_hemisphere_pair_planar" &&
+     consumersByValue.count(key)) {
+    QueueSet reads;
+    for(I user:consumersByValue.at(key)) {
+      while(user>index && user<I(planner.nodes.size())) {
+        const auto &sum=planner.nodes[user];
+        if(!sum.projectionPageSum || sum.inputs.size()!=2)break;
+        for(const auto &arg:sum.inputs)if(!arg.external())
+          for(auto src:arg.refs.producers()) {
+            if(src.first<0 || src.first>=index)continue;
+            auto found=cache.find(src);
+            if(found==cache.end() || !found->second)continue;
+            for(auto slice:slices(found->second))
+              reads.insert({slice,field(found->second,"bank")});
+          }
+        if(sum.inputs.front().external() || sum.inputs.front().refs.empty())break;
+        auto prev=sum.inputs.front().refs.front().node;
+        if(prev<0 || prev>=user)break;
+        user=prev;
+      }
+    }
+    if(!reads.empty()) {
+      std::set<I> weights(weightSlotSlices.begin(),weightSlotSlices.end());
+      if(auto home=tryRoutes(weights,reads,true))return home;
+    }
+  }
+#endif
   // A partial sum can outlive several later reductions. Sharing a
   // slice and bank with the next weight page blocks its receive queue
   // even when the rows are disjoint. Prefer a non-weight slice, and
@@ -161,6 +214,26 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
       }
     }
   }
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // A fused terminal conversion consumes the projected quarters directly.
+  // Keep its result off every input queue in the same quarter, including
+  // operands whose logical add has already released its input. Otherwise
+  // a write waits for the entire read macro and its refill.
+  if(planner.pipelinedColumns && planner.independentHalfScales &&
+     index>=3 && pairedSumRounds.count(index) && terminalBands.count(index) &&
+     output<=-501 && output>=-505 && (-501-output)%2==0) {
+    const auto quarter=size_t((-501-output)/2);
+    QueueSet reads;
+    for(I add=index-3;add<index;++add)
+      for(const auto *table:{&projectedLeft,&projectedRight}) {
+        auto it=table->find(add);
+        if(it==table->end() || it->second.size()<=quarter)continue;
+        auto input=it->second[quarter];
+        for(I slice:slices(input))reads.insert({slice,field(input,"bank")});
+      }
+    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+  }
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO
   // A later add can run on the same columns as the first add. Prefer
   // independent queues for corresponding quarters of all four operands.

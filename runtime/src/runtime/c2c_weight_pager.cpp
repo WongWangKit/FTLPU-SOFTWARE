@@ -295,6 +295,17 @@ make_common_drain_validator(const BinaryProgram& program)
     // Compute queues stay immutable while schedule_common appends transport
     // controls. Decode once; retain the exact affine intersection test for
     // every candidate domain rather than weakening the drained-stop proof.
+    if (frozen_page_program(program)) {
+        // HOLD preserves every computation register, including partial
+        // Macro and NMX2 runs. The calendar (mandatory even at E == C)
+        // checks the exact MEM queues and SRs used by the live transport.
+        if (!program.transport_overlap_protocol)
+            throw std::logic_error("frozen paging requires checked transport overlap");
+        return [](std::size_t stop, std::size_t ingressBegin) {
+            if (stop <= ingressBegin || stop - ingressBegin != 1)
+                throw std::logic_error("invalid frozen page ingress edge");
+        };
+    }
     return [guard, entries = std::move(entries)](std::size_t stop, std::size_t ingressBegin) {
         if (stop < ingressBegin || stop - ingressBegin < guard)
             throw std::logic_error("unsafe common stop: exclusive compiler ingress window is shorter than the drain guard");
@@ -619,6 +630,9 @@ void C2cWeightPager::begin_schedule(BinaryProgram& program,
         try {
             overlap_calendar_ = std::make_shared<CommonOverlapCalendar>(program, overlap_analysis_budget);
         } catch (const LogicalIssueAnalysisLimit&) {
+            // A frozen fabric may retain in-flight values on a serial
+            // cut. A missing proof cannot fall back to a drained stop.
+            if (frozen_page_program(program)) throw;
             // Overlap is an optional optimization. A finite proof budget can
             // be exhausted by a valid long scan; retain its compiler-declared
             // drained common stops and synchronize real MEM commits there.

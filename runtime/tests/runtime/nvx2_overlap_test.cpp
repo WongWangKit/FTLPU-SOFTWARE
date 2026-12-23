@@ -199,6 +199,82 @@ void test_mem_lease()
     }
 }
 
+void test_frozen_leases()
+{
+    auto p = candidate(false);
+    p.transport_overlap_protocol = true;
+    p.timelines[0] = {"c2c.window.binding:0.page:0", 0, 1};
+    p.timelines[1].start_cycle = stop - 1;
+    p.weight_page_uses[0].ready_cycle = 8;
+    // A running NMX2 descriptor and an unrelated MEM train straddle C.
+    auto mxm = decode_mxm_program_image(p.native_compute_images.front().words);
+    mxm.program.runs.front().start = stop - 1;
+    mxm.program.runs.front().count = 4;
+    p.native_compute_images.front().words = encode_mxm_program_image(mxm);
+#ifndef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    require(!frozen_page_program(p) && !native_page_overlap_supported(p),
+            "the default target accepted a HOLD-only program");
+#else
+    require(frozen_page_program(p) && native_page_overlap_supported(p),
+            "the first one-edge window or straddling MXM run was rejected");
+    auto malformed = p;
+    --malformed.timelines[1].start_cycle;
+    require(!frozen_page_program(malformed) && !native_page_overlap_supported(malformed),
+            "partially shortened windows enabled HOLD");
+    malformed = p;
+    malformed.transport_overlap_protocol = false;
+    rejects([&] { (void)CommonOverlapCalendar(malformed); },
+            "frozen cut accepted without a lease");
+    malformed = p;
+    malformed.native_compute_images.back() = ftlpu::test::vector_image({240});
+    require(!frozen_page_program(malformed), "NVX1-only task enabled HOLD");
+    malformed = p;
+    malformed.native_compute_images.back() = candidate(false, stop - 1).native_compute_images.back();
+    require(!native_page_overlap_supported(malformed), "NVX2 crossed a frozen cut");
+
+    const auto add = [&](unsigned slice, unsigned cycle, bool delay3) {
+        const auto q = InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
+        const auto bits = isa::encode_mem_instruction(
+            MemInstruction::Read(4, StreamId::West(29)).with_delay3(delay3));
+        QueueCommand read;
+        read.command = static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
+        read.instruction_kind = InstructionKind::Mem;
+        read.word_count = 2;
+        read.words[0] = static_cast<std::uint32_t>(bits);
+        read.words[1] = static_cast<std::uint32_t>(bits >> 32);
+        QueueProgram queue{QueueKind::Mem, q, {encode_macro_schedule_command(read,
+            IcuMacroSchedule{cycle, 1, 1, 0, 3, 8, 1, IcuInductionTarget::MemAddress})}};
+        queue.requires_raw_macro = true;
+        p.queues.push_back(queue);
+        return std::array<std::size_t,1>{q};
+    };
+    const auto crossing = add(1, stop - 8, false);
+    const auto delayed = add(2, 1100, true);
+    const std::array<std::size_t,1> other{InstructionControlUnit::mem_queue(Hemisphere::East, 1, 1)};
+    const CommonOverlapCalendar calendar(p);
+    const auto firstLease = calendar.select(1, 0, other);
+    require(firstLease.launch == 0, "first page cannot launch on edge zero");
+    const auto lease = calendar.select(stop, 0, other);
+    require(lease.launch == 2, "unrelated bank did not retain its overlap");
+    calendar.validate(lease.launch, stop, other, lease.streams);
+    rejects([&] { (void)calendar.select(stop, 0, crossing); },
+            "reused an occupied bank at a frozen cut");
+    rejects([&] { calendar.validate(stop, stop, crossing, lease.streams); },
+            "a serial transfer ignored an in-flight MEM access");
+    for (const std::uint16_t stream : {29, 30}) {
+        const std::array<std::uint16_t,1> busy{stream};
+        rejects([&] { calendar.validate(stop, stop, other, busy); },
+                "frozen transfer stole a pending MEM or native SR");
+    }
+    const auto ready = 1100 + 2 * 8 + 3 * (p.hardware.tile_rows - 1) + 1;
+    const auto late = calendar.select(stop, 0, delayed);
+    require(late.launch == ready, "lost delay3 or final repeated read");
+    calendar.validate(ready, stop, delayed, late.streams);
+    rejects([&] { calendar.validate(ready - 1, stop, delayed, late.streams); },
+            "delay3 final superlane was still reading");
+#endif
+}
+
 } // namespace
 
 int main() try {
@@ -206,6 +282,7 @@ int main() try {
     test_tail();
     test_terminal_ports();
     test_mem_lease();
+    test_frozen_leases();
     std::cout << "NVX2 mixed overlap proof passed\n";
     return 0;
 } catch (const std::exception& e) {

@@ -286,6 +286,85 @@ void fuseTerminalPageSums() {
   I end=now;
   for(auto [port,t]:freeAt)end=std::max<I>(end,t-refill+sl-1);
   if(end>=s.cursor)return;
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+  // Run already materialized reductions during the final, input-only
+  // MXM sweep. The first reverse result occupies the same SRs as the
+  // vector inputs and is an absolute end to this opportunity. Keep the
+  // complete frame, MEM tails, and all superlanes inside the free region.
+  auto overlapPrefix=[&] {
+    I cut=0;
+    const I flight=physicalStreamFlight();
+    for(auto &op:s.function.front())
+      if(auto tl=llvm::dyn_cast<fc::schedule::TimelineOp>(op))
+        if(tl.getName().starts_with("c2c.window.binding:"))
+          cut=std::max(cut,integer(&op,"end"));
+    if(!cut || cut+2*flight>=begin)return;
+    I limit=begin,launch=cut+flight+1;
+    std::vector<Op> concurrent;
+    for(auto &op:s.function.front()) {
+      if(!op.hasAttr("cycle") || cycle(&op)>=begin)continue;
+      if(auto m=llvm::dyn_cast<fc::schedule::MemTransferOp>(op)) {
+        if(integer(&op,"group_count")!=1 || integer(&op,"wave_count")!=1)return;
+        I release=cycle(&op)+(m.getRepeatCount()-1)*I(m.getRepeatInterval())+1+
+            (op.hasAttr("delay3")?3:1)*(sl-1)+refill;
+        if(release<=cut)continue;
+        if(!read(&op)) {
+          if(cycle(&op)<cut)return;
+          limit=std::min(limit,cycle(&op)-flight);
+        } else if(stream(&op)>=s.target.streams().streams_per_direction)return;
+        concurrent.push_back(&op);
+      } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+        if(cycle(&op)+integer(&op,"frame_interval")+flight>cut)return;
+      } else if(llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+        auto name=op.getAttrOfType<mlir::StringAttr>("backend");
+        if(!name)return;
+        if(name.getValue()=="acc_out") {
+          I first=cycle(&op)+integer(&op,"compute_offset")+
+              fc::target::NativeProjectionTiming::resultOffset();
+          if(first+integer(&op,"tokens")+flight>cut)
+            limit=std::min(limit,first-flight);
+        }
+      } else return;
+    }
+    I split=begin;
+    for(auto &f:program) {
+      I t=launch+f.launch-begin;
+      if(t+f.interval>limit)break;
+      bool ok=true;
+      for(const auto &r:f.transfers) {
+        auto src=r.original;
+        I first=t+r.at;
+        if(first+count+sl-1>limit){ok=false;break;}
+        for(auto peer:concurrent) {
+          if(port(peer)==port(src)) {
+            I time=cycle(peer),span=(integer(peer,"repeat_count")-1)*integer(peer,"repeat_interval")+1;
+            if((time+span+refill>first && time<first+count+refill) ||
+               ((!read(peer) || !read(src)) &&
+                addr(peer)<addr(src)+r.offset+count &&
+                addr(src)+r.offset<=addr(peer)+(integer(peer,"repeat_count")-1)*integer(peer,"address_stride")))
+              ok=false;
+          }
+          if(integer(peer,"hemisphere")==integer(src,"hemisphere") && stream(peer)==r.sr &&
+             cycle(peer)<first+count+flight &&
+             cycle(peer)+(integer(peer,"repeat_count")-1)*integer(peer,"repeat_interval")+1+flight>first)
+            ok=false;
+        }
+      }
+      if(!ok)break;
+      split=f.launch+f.interval;
+    }
+    if(split==begin || split>=now)return;
+    const I saving=split-begin;
+    auto move=[&](I x){return x<split?launch+x-begin:x-saving;};
+    for(auto &f:program)f.launch=move(f.launch);
+    for(auto &[owner,range]:windows) {
+      range.first=move(range.first);
+      range.second=move(range.second-1)+1;
+    }
+    end-=saving;
+  };
+  overlapPrefix();
+#endif
   for(auto &f:program) {
     fc::schedule::emitResidentDomain(s.b,s.loc,f.cmd,1,f.interval,f.launch);
     for(auto &t:f.transfers) {

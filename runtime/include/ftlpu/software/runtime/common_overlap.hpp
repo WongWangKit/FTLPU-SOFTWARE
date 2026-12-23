@@ -18,7 +18,8 @@ namespace ftlpu::software::runtime {
 // analysis only: the executable retains its real finite Macro frontend, and
 // DMA/RX/MEM synchronization is never removed from the executable image.
 // A lease reserves a whole MEM issue port and a whole ordinary SR route in
-// [E,C), including all tiles and passive bridges. At C computation is drained;
+// [E,C), including all tiles and passive bridges. At C computation is drained
+// or, for explicit one-edge HOLD programs, frozen with the lease still valid;
 // a late transport keeps its lease in HOLD until its last SRAM commit and
 // transport tail have drained. No assumed DDR latency enters this proof.
 class CommonOverlapCalendar {
@@ -36,6 +37,9 @@ public:
     {
         const auto& h = program.hardware;
         guard_ = drain_guard(h);
+        frozen_ = frozen_page_program(program);
+        if (frozen_ && (!tile_rows_ || !program.transport_overlap_protocol))
+            throw std::invalid_argument("frozen page requires an explicit MEM/SR lease");
         if (!streams_ || streams_ != hw::kWestStreams || !lanes_ || lanes_ > streams_)
             throw std::invalid_argument("unsupported overlap SR geometry");
         // An MXM-only producer can also attach a final page fence after
@@ -51,7 +55,12 @@ public:
             });
             if (mxm_only && program.max_cycle - 1 > last + guard_)
                 terminal_stop_ = program.max_cycle - 1;
-            if (auto stops = drained_mxm_page_stops(program)) mxm_stops_ = std::move(*stops);
+            if (frozen_) {
+                mixed_floors_ = mixed_page_floors(program);
+                if (mixed_floors_.empty())
+                    throw std::invalid_argument("invalid frozen page rendezvous");
+                if (!program.barriers.empty()) validate_mixed_bindings(program);
+            } else if (auto stops = drained_mxm_page_stops(program)) mxm_stops_ = std::move(*stops);
             else if (!native_prefix_covers_pages(program)) {
                 mixed_floors_ = mixed_page_floors(program);
                 if (!program.barriers.empty()) validate_mixed_bindings(program);
@@ -120,6 +129,8 @@ public:
             for (const auto& run : *runs) {
                 all_issues_.add(run.first, run.last, run.stride);
                 mem_issues_[q.index].add(run.first, run.last, run.stride);
+                if (frozen_ && run.delay3)
+                    long_mem_issues_[q.index].add(run.first, run.last, run.stride);
                 if (run.stream >= 2 * streams_)
                     throw std::invalid_argument("overlap proof packed SR is invalid");
                 if (run.stream >= streams_)
@@ -165,6 +176,8 @@ public:
                     mark(m.map_stream % streams_,1);
                 }
                 mem_issues_[q.index].push_back(issue.cycle);
+                if (frozen_ && m.delay3)
+                    long_mem_issues_[q.index].push_back(issue.cycle);
                 packed(m.stream);
                 break;
             }
@@ -172,6 +185,8 @@ public:
                 (void)decode_vxm_topk_command(c);
                 throw std::invalid_argument("cannot prove transport overlap across a TOPK reduction");
             case InstructionKind::Sxm: {
+                if (frozen_ && issue.cycle < mixed_floors_.rbegin()->first)
+                    throw std::invalid_argument("unproved SXM tail before a frozen page");
                 const auto op = decode_sxm_command(c);
                 for (auto id : op.src_streams) packed(id.stream);
                 for (auto id : op.dst_streams) packed(id.stream);
@@ -183,6 +198,7 @@ public:
         all_issues_.normalize();
         for (auto& v:stream_issues_) v.normalize();
         for (auto& [q,v]:mem_issues_) v.normalize();
+        for (auto& [q,v]:long_mem_issues_) v.normalize();
     }
 
     // The linker and loader must see the same actual cuts, including
@@ -224,8 +240,7 @@ public:
     {
         check_native_stop(stop);
         if (!mixed_floors_.empty()) earliest = std::max(earliest, mixed_floors_.at(stop));
-        for (const auto q:queues) if (const auto it=mem_issues_.find(q);it!=mem_issues_.end())
-            earliest=std::max(earliest,release(it->second,stop,tile_rows_));
+        for (const auto q:queues) earliest=std::max(earliest,port_release(q,stop));
         std::vector<std::uint64_t> available(streams_);
         for (std::size_t s=0;s<streams_;++s)
             available[s]=std::max({earliest,release(stream_issues_[s],stop,guard_),
@@ -233,7 +248,7 @@ public:
         // All decoded native ports stay reserved up to the checked stop.
         // Never erase real stream or MEM reservations for a serial lease.
         for (const auto s : mixed_native_streams_)
-            available[s] = std::max<std::uint64_t>(available[s], stop);
+            available[s] = std::max<std::uint64_t>(available[s], std::uint64_t(stop) + frozen_);
         const auto e=*std::min_element(available.begin(),available.end());
         if (e>stop) throw std::invalid_argument("no proved MEM/SR overlap lease before safe stop");
         Selection selected{static_cast<std::uint32_t>(e),{}};
@@ -247,22 +262,23 @@ public:
                   std::span<const std::uint16_t> streams) const
     {
         check_native_stop(stop);
-        if (std::max(release(all_issues_,stop,guard_),crossing_release(all_spans_,stop,guard_))>stop)
+        if (!frozen_ && std::max(release(all_issues_,stop,guard_),crossing_release(all_spans_,stop,guard_))>stop)
             throw std::invalid_argument("unsafe overlap stop: computation has no full drain window");
         if (!mixed_floors_.empty() && launch < mixed_floors_.at(stop))
             throw std::invalid_argument("transport crossed an uncertified mixed interval");
         if (launch>stop || streams.empty() || streams.size()>lanes_)
             throw std::invalid_argument("invalid overlap lease domain");
-        for (const auto q:queues) if (const auto it=mem_issues_.find(q);it!=mem_issues_.end())
-            if (release(it->second,stop,tile_rows_)>launch)
+        for (const auto q:queues)
+            if (port_release(q,stop)>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation MEM port");
         for (const auto s:streams)
-            if (s>=streams_ || (launch < stop && mixed_native_streams_.contains(s)) ||
+            if (s>=streams_ || ((frozen_ || launch < stop) && mixed_native_streams_.contains(s)) ||
                     std::max(release(stream_issues_[s],stop,guard_),
                     crossing_release(stream_spans_[s],stop,guard_))>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
     }
 private:
+    bool frozen_{false};
     MixedPageFloors mixed_floors_;
     std::set<std::size_t> mixed_native_streams_;
     std::set<std::uint64_t> mxm_stops_;
@@ -333,5 +349,17 @@ private:
     std::vector<Span> all_spans_;
     std::vector<std::vector<Span>> stream_spans_;
     std::map<std::size_t,IssueCycles> mem_issues_;
+    std::map<std::size_t,IssueCycles> long_mem_issues_;
+
+    // A queued delay3 read reaches SL(t) at issue+3*t. The new transport
+    // cannot claim any part of the queue until the last SL has executed.
+    std::uint64_t port_release(std::size_t q, std::uint32_t stop) const {
+        std::uint64_t edge = 0;
+        if (const auto it=mem_issues_.find(q); it!=mem_issues_.end())
+            edge = release(it->second,stop,tile_rows_);
+        if (const auto it=long_mem_issues_.find(q); it!=long_mem_issues_.end())
+            edge = std::max(edge,release(it->second,stop,1+3*(tile_rows_-1)));
+        return edge;
+    }
 };
 } // namespace ftlpu::software::runtime

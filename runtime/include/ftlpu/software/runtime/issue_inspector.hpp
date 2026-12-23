@@ -50,6 +50,7 @@ struct MemIssueRun {
     std::size_t stream;
     std::optional<std::size_t> map_stream;
     std::uint32_t stride{1}; // Exact spacing between first and last issue.
+    bool delay3{false}; // Per-superlane crossing is three edges instead of one.
 };
 
 // Exact occupancy for queues made solely of absolute-cycle MEM macros.

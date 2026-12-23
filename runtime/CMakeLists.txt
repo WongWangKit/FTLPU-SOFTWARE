@@ -14,6 +14,9 @@ target_include_directories(gdn_vector32_solve_test PRIVATE
 add_test(NAME gdn_vector32_solve_test COMMAND gdn_vector32_solve_test
     "${CMAKE_CURRENT_BINARY_DIR}/gdn_vector32_solve_results")
 
+if(FTLPU_EXPERIMENTAL_PAGE_HOLD)
+    add_compile_definitions(FTLPU_EXPERIMENTAL_PAGE_HOLD=1)
+endif()
 add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"

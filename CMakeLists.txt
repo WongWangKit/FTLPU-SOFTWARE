@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.20)
 
 project(FTLPU_SOFTWARE LANGUAGES CXX)
 
+option(FTLPU_EXPERIMENTAL_PAGE_HOLD
+    "Clock-enable compute independently during a synchronized weight transfer" OFF)
+if(FTLPU_EXPERIMENTAL_PAGE_HOLD AND NOT (FTLPU_EXPERIMENTAL_VXM_COLUMNS AND FTLPU_EXPERIMENTAL_VXM_FP32_IO))
+    message(FATAL_ERROR "Page hold requires the NVX2 FP32 experiment")
+endif()
+
 option(FTLPU_EXPERIMENTAL_VXM_COLUMNS "Build the explicit column VXM extension" OFF)
 if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
     add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_COLUMNS=1)

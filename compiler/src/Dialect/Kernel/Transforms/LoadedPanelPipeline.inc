@@ -106,6 +106,19 @@ void pipelineLoadedPanels() {
          integer(op,"frames")!=1 || !q.vectors.empty())return;
       column=op;
     }
+    const I originalHead=head;
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    // Issue the first fresh parameter while the retained panel is
+    // completing its dequantization. The alternate buffer is free.
+    if (!output && !column && rtl::Config::accumulator_banks==2 &&
+        rtl::Config::read_to_write%2 && !(rows%2)) {
+      const I reuse=lead+1+rows+1-WS::loadOffset-rtl::Config::dequant_stages;
+      const I step=std::max<I>(rows,2*((reuse+3)/4));
+      I firstCompute=head+lead+1;
+      for(auto [u,t]:first)firstCompute=std::min(firstCompute,compute(t));
+      if(firstCompute>head+step)head=firstCompute-step;
+    }
+#endif
     // The page window already drains the full fabric. Pack up to its
     // leading edge using the exact last retained issue, including the
     // backend, rather than adding a second refill/flight before the guard.
@@ -182,7 +195,7 @@ void pipelineLoadedPanels() {
       if(integer(op,"group_count")!=1 || integer(op,"wave_count")!=1)return;
       const I id=m.getPackedStream();
       if(id==sr || id==sr+1) {
-        if(m.getOpcode()!="read" || at(op)+WS::hop(m.getSlice())<head+lead)return;
+        if(m.getOpcode()!="read" || at(op)+WS::hop(m.getSlice())<originalHead+lead)return;
       }
       if(outputs.count({m.getHemisphere(),id}) || suffixStreams.count(id) ||
          (column && m.getOpcode()!="read"))return;

@@ -1,5 +1,12 @@
 find_package(Python3 COMPONENTS Interpreter)
 
+if(FTLPU_EXPERIMENTAL_PAGE_HOLD)
+    set_property(SOURCE src/Dialect/Kernel/Transforms/ConnectedGraphLink.cpp
+        src/Target/CommandBinary.cpp
+        src/Dialect/Schedule/Transforms/LinearProjectionScheduleEmitter.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS FTLPU_EXPERIMENTAL_PAGE_HOLD=1)
+endif()
+
 option(FTLPU_EXPERIMENTAL_VXM_FP32_IO
     "Enable fused projection sums on NVX2 with four-byte external SR inputs" OFF)
 if(FTLPU_EXPERIMENTAL_VXM_FP32_IO)

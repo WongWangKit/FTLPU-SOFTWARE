@@ -53,6 +53,7 @@ OP = dict(Add=1, Subtract=2, Multiply=3, Negate=4, Max=5, Exp=6, Reciprocal=6)
 
 class Capture:
     def __init__(self, live):
+        self.schedule = live / "decoder_layer.schedule.mlir"
         self.audit = json.loads((live / "device-audit.json").read_bytes())
         self.actual = live / "actual"
         archive = live / "runtime-evidence.zip"
@@ -356,11 +357,52 @@ def memory(capture, frames):
 
 
 
+def concurrent_projection(capture, first):
+    """Enumerate opposite-direction traffic at a sum/MXM overlap.
+
+    Only linked compiler macros with the expected physical direction
+    qualify. Each must also be present in the raw ICU and executed trace.
+    """
+    schedule = getattr(capture, "schedule", None)
+    if not schedule or not schedule.is_file():
+        return set()
+    bound = max(int(r["start"]) + int(r["count"]) for r in
+                csv_rows(capture.read(ICU + "native_mxm_runs.csv"))
+                if r["stream"] == "compute")
+    expected = set()
+    if bound <= first:
+        return expected
+    with schedule.open() as src:
+        for line in src:
+            if "ftlpu.schedule.mem_transfer" not in line:
+                continue
+            x = {k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", line)}
+            t = x["cycle"]
+            if t < first:
+                continue
+            sr = x["packed_stream"]
+            op = "Read" if 'opcode = "read"' in line else "Write"
+            if (op == "Read") != (sr < 32):
+                continue
+            check(x["group_count"] == x["wave_count"] == 1 and
+                  ((op == "Read" and 24 <= sr < 32 and t < bound) or
+                   ('opcode = "write"' in line and 40 <= sr < 48 and t < bound)),
+                  "unrecognized concurrent projection")
+            n = x["repeat_count"]
+            key = ("EW"[x["hemisphere"]], op, x["slice"], x["bank"],
+                   "EW"[sr // 32] + str(sr % 32), t, x["address"],
+                   n, x["repeat_interval"], x["address_stride"] if n > 1 else 0)
+            check(key not in expected, "duplicate projection macro")
+            expected.add(key)
+    return expected
+
+
 def reduction_memory(capture, frames):
     """Check the complete tail at the linked MEM queues, including the short column."""
     if not frames:
         return {}
     first = min(f["start"] for f in frames.values())
+    projection = concurrent_projection(capture, first)
     demand, expected, outputs = {}, {}, set()
     for pc, f in frames.items():
         def add(side, op, sr, offset):
@@ -387,6 +429,19 @@ def reduction_memory(capture, frames):
             op = {"MEM_READ_MACRO":"Read","MEM_WRITE_MACRO":"Write"}[row["opcode"]]
             fields = detail(row["details"])
             start, end, n = (int(row[k]) for k in ("start_cycle","end_cycle","expanded_fu_issues"))
+            step = int(row["cycle_stride0"])
+            sr = fields["stream"]
+            if (op == "Read") == sr.startswith("E"):
+                macro = (side, op, sl, bank, sr, start, int(fields["address_base"]),
+                         n, step, int(fields["induction_stride0"]) if n > 1 else 0)
+                key = side, op, sl, bank, sr, int(fields["command_ordinal"])
+                check(macro in projection and key not in expected and
+                      n == int(row["count0"]) and step > 0 and
+                      end == start + (n-1)*step and fields["induction_target"] == "1",
+                      f"unmatched projection macro {macro}")
+                projection.remove(macro)
+                expected[key] = np.arange(start, end+1, step)
+                continue
             check(end-start+1==n and int(row["count0"])==n and int(row["cycle_stride0"])==1
                   and fields["induction_target"]=="1" and fields["induction_stride0"]=="1",
                   "non-contiguous sum train")
@@ -405,6 +460,7 @@ def reduction_memory(capture, frames):
                     a = (side,sl,bank,r)
                     check(a not in outputs, "output alias")
                     outputs.add(a)
+    check(not projection, "missing concurrent MXM traffic in ICU")
     for spans in by_port.values():
         spans.sort()
     for (*port, tick), n in sorted(demand.items()):
