@@ -3,6 +3,7 @@
 Only logical tensors and independent references are constructed in Python.
 The incoming residual and pre mix are explicitly synthetic boundary fixtures.
 """
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -188,7 +189,7 @@ def main():
         str(out/'program.ftlpu'),str(out/'inputs.txt'),str(out/'actual'),str(out/'runtime.pipeline.csv')]
     record['verification_only']=a.verify_only
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     try:
         record['status']='checking_program' if a.reuse_program else 'compiling'
         (out/'summary.json').write_text(json.dumps(record,indent=2)+'\n')

@@ -117,7 +117,7 @@ def main():
     program = folder / "after.ftlpu"
     run(args.compiler.resolve(), "--input-stage", "kernel", "--input", kernel, "--input-plan", plan,
         "--output", program, *flags)
-    env = dict(os.environ, FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="wide")
+    env = dict(os.environ, FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo")
     with (folder / "runner.log").open("w") as log:
         run(args.runner.resolve(), program, folder / "inputs.txt", folder / "actual",
             folder / "runtime.pipeline.csv", env=env, stdout=log, stderr=subprocess.STDOUT)

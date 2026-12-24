@@ -20,31 +20,89 @@ def checked_file(path, since=0):
     return path
 
 
+def device_bindings(out, digest):
+    """Hash the ordered payloads the stage runner will actually read."""
+    listing = checked_file(out / "inputs.txt")
+    paths = listing.read_text(encoding="utf8").splitlines()
+    require(paths and all(paths), "missing device inputs")
+    return dict(manifest=digest(listing), files=[digest(checked_file(out / name)) for name in paths])
+
+
 def trace(path, since=0):
     checked_file(path, since)
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        row = next(csv.DictReader(stream), None)
-    require(row and row.get("resource") and str(row.get("start", "")).isdigit()
-            and str(row.get("end", "")).isdigit() and int(row["end"]) > int(row["start"]),
-            f"missing runtime events: {path}")
+        rows = csv.DictReader(stream, strict=True)
+        count = 0
+        for row in rows:
+            start, end = row.get("start") or "", row.get("end") or ""
+            if not ((row.get("resource") or "").strip() and start.isdecimal() and
+                    end.isdecimal() and int(start) < int(end) and None not in row and None not in row.values()):
+                raise MissingEvidence(f"invalid runtime event: {path}:{rows.line_num}")
+            for dim in ("inner", "outer"):
+                if dim + "_count" in row:
+                    size = row[dim + "_count"]
+                    interval = row.get(dim + "_interval", "")
+                    require(size.isdecimal() and int(size) > 0 and interval.isdecimal(),
+                            f"invalid repetition: {path}:{rows.line_num}")
+            count += 1
+        require(count, f"missing runtime events: {path}")
 
 
-def icu(index, since=0):
+def icu(index, since=0, *, target=None):
     checked_file(index, since)
     active = 0
     with index.open(encoding="utf-8-sig", newline="") as stream:
-        for row in csv.DictReader(stream):
+        seen = set()
+        for row in csv.DictReader(stream, strict=True):
+            require(row.get("active", "1") in ("0", "false", "1", "true"), f"invalid active flag: {index}")
             if row.get("active", "1") in ("0", "false"):
                 continue
             name = row.get("file", "")
             require(name and Path(name).name == name and name.endswith(".csv"), f"invalid ICU index: {index}")
+            require(name not in seen, f"duplicate active ICU program: {name}")
+            seen.add(name)
             program = checked_file(index.parent/name, since)
             with program.open(encoding="utf-8-sig", newline="") as op:
-                instruction = next(csv.DictReader(line for line in op if not line.startswith("#")), None)
-                require(instruction and instruction.get("opcode"), f"no ICU instruction: {program}")
+                if target is not None:
+                    require(op.readline().strip() == f"# target={target}", f"wrong ICU target: {program}")
+                instructions = csv.DictReader((line for line in op if not line.startswith("#")), strict=True)
+                count = 0
+                for instruction in instructions:
+                    if not (instruction.get("opcode") or "").strip() or None in instruction or None in instruction.values():
+                        raise MissingEvidence(f"invalid ICU instruction: {program}:{instructions.line_num}")
+                    if "start_cycle" in instruction or "end_cycle" in instruction:
+                        start, end = instruction.get("start_cycle", ""), instruction.get("end_cycle", "")
+                        require(start.isdecimal() and end.isdecimal() and int(start) <= int(end),
+                                f"invalid ICU cycles: {program}:{instructions.line_num}")
+                    count += 1
+                require(count, f"no ICU instruction: {program}")
+                if "coarse_instructions" in row:
+                    require(str(count) == row["coarse_instructions"], f"wrong instruction count: {program}")
             active += 1
     require(active, f"no active ICU program: {index}")
     return active
+
+
+def check_device(stats):
+    host = stats.get("host_operations")
+    require(type(host) in (str, int) and str(host) == "0", "missing or nonzero host_operations")
+
+
+def check_comparisons(metrics, required, *, error, limit, cosine, inclusive=False):
+    """Use caller-owned limits, never those supplied by a result file."""
+    validate_numbers(metrics)
+    require(isinstance(metrics, dict) and required <= metrics.keys(), "missing required output or state")
+    for name, row in metrics.items():
+        require(isinstance(row, dict), f"invalid comparison: {name}")
+        err, cos = row.get(error), row.get("cosine")
+        require(type(err) in (int, float) and type(cos) in (int, float)
+                and err >= 0 and cos <= 1.000001 and
+                ((err <= limit and cos >= cosine) if inclusive else (err < limit and cos > cosine)),
+                f"out of tolerance or missing comparison: {name} {error}={err} cosine={cos}")
+
+
+def check_pre_moe(metrics):
+    check_comparisons(metrics, {"moe_input", "kv_state"}, error="relative_l2", limit=.01, cosine=.9999)
 
 
 def measured(obj):

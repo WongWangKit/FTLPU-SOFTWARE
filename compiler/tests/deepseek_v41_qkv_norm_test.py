@@ -1,4 +1,5 @@
 """Isolated layer-0 Q/KV RMSNorm checks. Projection outputs are test inputs."""
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -112,7 +113,7 @@ def main():
         listing = dest/'inputs.txt'
         listing.write_text(f'{dest/"activation.bin"}\n{dest/"gamma.bin"}\n', encoding='utf-8')
         env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
-        env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+        env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config))
         trace = dest/'runtime.pipeline.csv'
         run([exe('runtime','compiled_stage_file_runner'),program,listing,dest/'actual',trace],dest/'execution.log',env)
         run([exe('runtime','ftlpu_icu_program_export'),dest/'actual.runtime.ftlpu',dest/'runtime_icu_programs',

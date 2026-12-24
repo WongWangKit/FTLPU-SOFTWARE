@@ -57,7 +57,7 @@ def main() -> None:
     ])
     run_phase("schedule-to-command", [
         str(args.opt), "--input", str(schedule_ir), "--output",
-        str(command_ir), "--pipeline", "ftlpu-verified-schedule-to-commands",
+        str(command_ir), "--pipeline", "ftlpu-schedule-to-commands",
         "--target-config", str(args.target_config),
     ])
     text = command_ir.read_text(encoding="utf-8")

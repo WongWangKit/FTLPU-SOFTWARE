@@ -71,7 +71,7 @@ def main():
     validate_head_norm_bindings((out/'layer.schedule.mlir').read_text(),
         c['num_attention_heads']+c['num_key_value_heads'])
     subprocess.run([str(a.compile.resolve()),'--input',str(out/'layer.schedule.mlir'),
-        '--input-stage','verified-schedule','--output',str(out/'layer.ftlpu'),
+        '--input-stage','schedule','--output',str(out/'layer.ftlpu'),
         '--target-config',str(a.target_config.resolve())],check=True)
     (out/'direct.ftlpu').write_bytes(direct)
     assert direct==(out/'layer.ftlpu').read_bytes(), \

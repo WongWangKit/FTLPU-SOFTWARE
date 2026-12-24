@@ -3,6 +3,7 @@
 Python supplies logical tensors and independent references only. The returned
 normalized tensor is a diagnostic checkpoint, not a host input to projection.
 """
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -302,7 +303,7 @@ def main():
         record['mhc']['incoming_pre_sha256']=digest(out/'mhc_incoming_pre.bin')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),
                FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     try:
         if a.reference_only:

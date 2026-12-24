@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from qwen3_5_logical_graph import LogicalGraph
-from qwen3_5_compiled_layer import bf16
+from import_hf_decoder_layer import bf16
 from qwen3_5_decode_gdn_attention_test import run
 from projection_solve_overlap_test import relative_error, trace_metrics, truncate
 

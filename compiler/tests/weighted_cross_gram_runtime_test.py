@@ -9,7 +9,7 @@ import numpy as np
 from weighted_gram_runtime_test import scaled_weighted_gram_source, weighted_cross_gram_source, read_head_groups
 from causal_exp_difference_runtime_test import causal_exp_source, read_transposed
 from qwen3_5_logical_graph import LogicalGraph
-from qwen3_5_compiled_layer import bf16
+from import_hf_decoder_layer import bf16
 from qwen3_5_decode_gdn_attention_test import run
 from qwen3_5_qkv_conv_prefill_test import compare
 

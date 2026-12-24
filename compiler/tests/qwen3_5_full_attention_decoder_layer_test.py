@@ -112,7 +112,7 @@ def main():
     p.add_argument('--graph-compile',type=Path,help=argparse.SUPPRESS)
     p.add_argument('--layer',type=int,default=3)
     p.add_argument('--seq-len',type=int,default=32)
-    p.add_argument('--sxm-architecture',choices=('fifo','wide'),default='fifo')
+    p.add_argument('--sxm-architecture',choices=('fifo',), default='fifo')
     p.add_argument('--compile-only',action='store_true')
     p.add_argument('--validate-only',action='store_true')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -138,7 +138,7 @@ def main():
         if a.sxm_architecture in ('fifo','wide'):
             validate_head_norm_bindings((out/'decoder_layer.schedule.mlir').read_text(),
                 config['num_attention_heads']+config['num_key_value_heads'])
-        subprocess.run([str(a.compile.resolve()),'--input',str(out/'decoder_layer.schedule.mlir'),'--input-stage','verified-schedule',
+        subprocess.run([str(a.compile.resolve()),'--input',str(out/'decoder_layer.schedule.mlir'),'--input-stage','schedule',
             '--output',str(binary),'--target-config',str(a.target_config.resolve()),
             '--sxm-architecture',a.sxm_architecture],check=True)
         if a.compile_only: return

@@ -1,9 +1,6 @@
-"""Recognize a Hugging Face MoE boundary before expert loops are decomposed."""
+"""Shared routing policy for the Kernel MoE ABI."""
 
 from dataclasses import dataclass
-from pathlib import Path
-
-import torch
 
 
 @dataclass(frozen=True)
@@ -19,24 +16,6 @@ class RoutingPolicy:
     shared_expert: str = "none"
 
 
-@dataclass(frozen=True)
-class MoeKernel:
-    policy: RoutingPolicy
-    operands: tuple[torch.Tensor, ...]
-
-    def write(self, path: Path):
-        from .kernel import KernelBuilder, tensor_type
-        builder = KernelBuilder(None)
-        names = []
-        for i, value in enumerate(self.operands):
-            if value.dtype not in (torch.bfloat16, torch.float32):
-                raise ValueError(f"unsupported MoE operand dtype: {value.dtype}")
-            ty = tensor_type(value.shape, "bf16" if value.dtype == torch.bfloat16 else "f32")
-            names.append(builder.declare(f"arg{i}", ty))
-        builder.emit("result", "moe", names, builder.types[names[0]], routing_attributes(self.policy))
-        path.write_text(builder.render("moe", ["result"]), encoding="utf-8")
-
-
 def routing_attributes(policy):
     normalize = str(policy.normalize).lower()
     choice_bias = str(policy.choice_bias).lower()
@@ -47,48 +26,3 @@ def routing_attributes(policy):
         f'normalize = {normalize}, routed_scale = {policy.routed_scale:.8e} : f32, '
         f'shared_expert = "{policy.shared_expert}"'
     )
-
-
-def recognize_moe(module, hidden: torch.Tensor) -> MoeKernel:
-    """Match an unmodified HF module and collect the tensors in Kernel ABI order."""
-    from transformers.activations import ACT2FN
-    from transformers.models.qwen3_next.modeling_qwen3_next import (
-        Qwen3NextExperts,
-        Qwen3NextMLP,
-        Qwen3NextSparseMoeBlock,
-        Qwen3NextTopKRouter,
-    )
-
-    if type(module) is not Qwen3NextSparseMoeBlock:
-        raise ValueError(f"unsupported HF MoE boundary: {type(module).__qualname__}")
-    if module.training or hidden.ndim != 3 or not hidden.is_contiguous():
-        raise ValueError("MoE export requires eval mode and contiguous [B,S,H] hidden states")
-    silu = type(ACT2FN["silu"])
-    if (type(module.gate) is not Qwen3NextTopKRouter
-            or type(module.experts) is not Qwen3NextExperts
-            or type(module.shared_expert) is not Qwen3NextMLP
-            or type(module.shared_expert_gate) is not torch.nn.Linear
-            or module.shared_expert_gate.bias is not None
-            or type(module.experts.act_fn) is not silu
-            or type(module.shared_expert.act_fn) is not silu):
-        raise ValueError("unsupported Qwen3-Next router, expert or shared branch")
-    gate = module.gate
-    shared = module.shared_expert
-    policy = RoutingPolicy(k=gate.top_k, score_function="softmax",
-                           normalize=gate.norm_topk_prob, shared_expert="sigmoid")
-    operands = (
-        hidden.flatten(0, 1), gate.weight, module.experts.gate_up_proj,
-        module.experts.down_proj, torch.cat((shared.gate_proj.weight, shared.up_proj.weight)),
-        shared.down_proj.weight, module.shared_expert_gate.weight,
-    )
-    return MoeKernel(policy, tuple(value.detach().contiguous() for value in operands))
-
-
-def write_qwen3_next_operands(kernel: MoeKernel, path: Path):
-    """Write little-endian BF16 tensors in the same order as Kernel arguments."""
-    if any(value.device.type != "cpu" or value.dtype != torch.bfloat16
-           for value in kernel.operands):
-        raise ValueError("Qwen3-Next tile operands must be CPU BF16 tensors")
-    with path.open("wb") as stream:
-        for value in kernel.operands:
-            stream.write(value.view(torch.int16).numpy().astype("<i2", copy=False).tobytes())

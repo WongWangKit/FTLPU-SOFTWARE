@@ -1,4 +1,5 @@
 """Execute independent 32-wide BF16 activation groups with the LPU compiler and runner."""
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -125,7 +126,7 @@ def main():
              '--output', program, '--target-config', args.target_config.resolve(),
              '--icu-compression', 'raw-macro'], dest/'compile.log')
     environment = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
-    environment.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+    environment.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config))
     manifest = json.loads((package/'reference'/'summary.json').read_text())
     reports = []
     for name, x, expected, provenance in expected_cases(package/'reference', manifest, args.output):

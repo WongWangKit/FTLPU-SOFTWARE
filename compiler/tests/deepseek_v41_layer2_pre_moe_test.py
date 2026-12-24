@@ -6,6 +6,7 @@ Eight groups of eight heads feed grouped O_A, followed by O_B, attention
 mHC post, FFN mHC and FFN input normalization. Each input group fits a
 single planar binding for both the S32 prefill and T1 decode fixtures.
 """
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -331,7 +332,7 @@ def main():
                                    str(out / 'actual'), str(out / 'runtime.pipeline.csv')]
     record['verification_only'] = a.verify_only
     env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),
                FTLPU_GRAPH_PROGRESS='1', FTLPU_SESSION_PROGRESS='1')
     try:
         sig = {str(q.resolve()): digest(q) for q in (

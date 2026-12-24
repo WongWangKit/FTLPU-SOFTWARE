@@ -1,4 +1,5 @@
 """One real expert invocation with the routed token and weight from CModel."""
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -139,7 +140,7 @@ def main():
     target = (RESULTS/(prefix+'_pre_moe_prefill')/'target_config.json' if args.layer else
               RESULTS/'deepseek_v41_flash_layer0_attention_mhc_prefill/target_config.json')
     env = {k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(target),FTLPU_SESSION_PROGRESS='1')
     try:
         if not args.verify_execution:
             record['status']='compiling'

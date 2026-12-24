@@ -4909,6 +4909,7 @@ static void runImportedGraph(const fs::path &input,const fs::path &output,const 
     pm.addNestedPass<mlir::func::FuncOp>(fc::create_plan_to_tensor_pass(savedPlan.string(),-1));
     pm.addNestedPass<mlir::func::FuncOp>(fc::create_lower_tensor_to_stream_pass());
     pm.addNestedPass<mlir::func::FuncOp>(fc::create_lower_stream_to_schedule_pass());
+    pm.addNestedPass<mlir::func::FuncOp>(fc::create_verify_schedule_pass());
   }
   if (mlir::failed(pm.run(*module))) throw std::runtime_error("imported Kernel graph failed Plan lowering");
   if (planOnly) return;

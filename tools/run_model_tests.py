@@ -343,7 +343,7 @@ def commands(a, model, out, work):
         command = python + [str(ROOT/'compiler/tests/qwen3_5_resident_decoder_layer_test.py'),
             '--opt', opt, '--compile', compiler, '--runner', str(executable(a.build_dir,a.config,'stage')),
             '--target-config', str(a.target_config), '--output-dir', str(out),
-            '--sxm-architecture', getattr(a, 'sxm_architecture', 'wide')]
+            '--sxm-architecture', getattr(a, 'sxm_architecture', 'fifo')]
         if needs_checkpoint(model, a.suite): command += ['--package', str(package)]
         if a.suite == 'compile': command += ['--compile-only']
         elif not a.no_pipeline: command += ['--pipeline-csv', str(trace)]
@@ -355,9 +355,9 @@ def commands(a, model, out, work):
                 '--opt',opt,'--compile',compiler,'--runtime-test',str(executable(a.build_dir,a.config,'decode')),
                 '--icu-export',str(executable(a.build_dir,a.config,'export')), '--input',str(source),
                 '--target-config',str(a.target_config),'--output-dir',str(out),
-                '--sxm-architecture',getattr(a,'sxm_architecture','wide')]))
+                '--sxm-architecture',getattr(a,'sxm_architecture','fifo')]))
         else:
-            sxm = ['--sxm-architecture',getattr(a,'sxm_architecture','wide')] if model.startswith('qwen2') else []
+            sxm = ['--sxm-architecture',getattr(a,'sxm_architecture','fifo')] if model.startswith('qwen2') else []
             phases.append(('compile', [compiler, '--input',str(source),
                 '--output',str(out/'decoder_layer.ftlpu'),'--target-config',str(a.target_config),
                 '--weight-bank','1','--kv-cache-capacity','256',
@@ -498,7 +498,7 @@ def run_case(a, model):
     temp.mkdir(parents=True,exist_ok=True)
     env = clean_environment(temp)
     if model == 'qwen2_5_1_5b':
-        env['FTLPU_QWEN_SXM_ARCHITECTURE'] = getattr(a, 'sxm_architecture', 'wide')
+        env['FTLPU_QWEN_SXM_ARCHITECTURE'] = getattr(a, 'sxm_architecture', 'fifo')
         env['FTLPU_QWEN_KV_DUMP_DIR'] = str(out/'kv')
     official = needs_checkpoint(model,a.suite)
     report = dict(model=model,suite=a.suite,status='running',scope=case_scope(model,a.suite),
@@ -507,7 +507,7 @@ def run_case(a, model):
         runtime_attempted=False,runtime_executed=False,numeric_passed=False,started_at=datetime.now(timezone.utc).isoformat(),
         target_config=str(a.target_config),target_sha256=digest(a.target_config),phases=[],artifacts={},results=str(out),
         output_contract=output_contract(model, a.suite),
-        sxm_architecture=getattr(a, 'sxm_architecture', 'wide') if model in ('qwen2_5_1_5b','qwen3_5_0_8b') else None,
+        sxm_architecture=getattr(a, 'sxm_architecture', 'fifo') if model in ('qwen2_5_1_5b','qwen3_5_0_8b') else None,
         entry_sha256=digest(Path(__file__)),
         output_contract_helper_sha256=digest(Path(__file__).resolve().parents[1]/'compiler/tools/model_test_outputs.py'))
     report['checks'] = dict(numeric='pending', state='pending', pipeline='pending',
@@ -646,7 +646,7 @@ def main(argv=None):
     parser.add_argument('--build-dir',type=Path,default=default_build())
     parser.add_argument('--config',default='Release')
     parser.add_argument('--target-config',type=Path)
-    parser.add_argument('--sxm-architecture',choices=('wide','local'),default='wide',
+    parser.add_argument('--sxm-architecture',choices=('fifo',), default='fifo',
                         help='Match Qwen2.5/Qwen3.5 compiler layout and CModel SXM mode')
     parser.add_argument('--projection-rope-overlap', choices=('off', 'on'), default='off',
                         help='Qwen prefill/compile scheduling; fixed-port chain VXM baseline uses off')

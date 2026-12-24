@@ -949,7 +949,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(chain_vxm_gates_fp32_softplus_runtime_test
         chain_vxm_gates_chunkwise_prefix_runtime_test
         chain_vxm_gates_paired_recurrence_runtime_test PROPERTIES
-        ENVIRONMENT "FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=wide;FTLPU_FILE_RUNNER_MODEL_SESSION=1")
+        ENVIRONMENT "FTLPU_FILE_RUNNER_MODEL_SESSION=1")
     add_test(NAME projection_conv_chunk_views_seq64_runtime_test
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/projection_conv_direct_view_runtime_test.py
@@ -1265,6 +1265,7 @@ if(Python3_Interpreter_FOUND)
             --opt $<TARGET_FILE:ftlpu_opt> --compiler $<TARGET_FILE:ftlpu_compile>
             --runner $<TARGET_FILE:compiled_stage_file_runner>
             --input ${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/gated_delta_rule.kernel.mlir
+            --target-config ${FTLPU_HARDWARE_CONFIG} --export-icu $<TARGET_FILE:ftlpu_icu_program_export>
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/gdn_replay)
         add_test(NAME gated_delta_rule_binary_runtime_test
           COMMAND ${Python3_EXECUTABLE}
@@ -1313,12 +1314,6 @@ if(Python3_Interpreter_FOUND)
             --target-config ${CMAKE_CURRENT_SOURCE_DIR}/../../FTLPU-CMODEL/config/ftlpu-lpu32.json
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/gated_delta_chunkwise_reference
             --tokens 64 --head-dim 128 --reference-only)
-        add_test(NAME qwen3_5_compiled_decoder_layer_test
-          COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen3_5_compiled_decoder_layer_test.py
-            --compile $<TARGET_FILE:ftlpu_compile>
-            --runner $<TARGET_FILE:compiled_stage_file_runner>
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/qwen3_5_compiled_decoder_layer)
         add_test(NAME resident_layout_bridge_runtime_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/resident_layout_bridge_runtime_test.py
@@ -1333,13 +1328,6 @@ if(Python3_Interpreter_FOUND)
             --compile $<TARGET_FILE:ftlpu_compile>
             --runner $<TARGET_FILE:compiled_stage_file_runner>
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/resident_sr_copy)
-        add_test(NAME depthwise_conv_mirrored_runtime_test
-          COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/depthwise_conv_mirrored_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --compile $<TARGET_FILE:ftlpu_compile>
-            --runner $<TARGET_FILE:compiled_stage_file_runner>
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/depthwise_conv_mirrored)
         add_test(NAME chain_vxm_native_norm_runtime_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/l2norm_runtime_test.py
@@ -1370,22 +1358,6 @@ if(Python3_Interpreter_FOUND)
             --runner $<TARGET_FILE:compiled_stage_file_runner>
             --target-config ${FTLPU_HARDWARE_CONFIG}
             --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/vector_token_parallel)
-        add_test(NAME shared_rmsnorm_resident_runtime_test
-          COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_rmsnorm_resident_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --compile $<TARGET_FILE:ftlpu_compile>
-            --runner $<TARGET_FILE:compiled_stage_file_runner>
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/shared_rmsnorm_resident)
-        add_test(NAME shared_rmsnorm_partitioned_resident_runtime_test
-          COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_rmsnorm_resident_runtime_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
-            --compile $<TARGET_FILE:ftlpu_compile>
-            --runner $<TARGET_FILE:compiled_stage_file_runner>
-            --target-config ${CMAKE_SOURCE_DIR}/../FTLPU-CMODEL/config/ftlpu-lpu32.json
-            --direct-initial-input
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/shared_rmsnorm_partitioned_resident)
         add_test(NAME qwen3_5_resident_decoder_layer_test
           COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen3_5_resident_decoder_layer_test.py
@@ -1507,20 +1479,6 @@ if(Python3_Interpreter_FOUND)
               --case ${flash_case})
           set_tests_properties(flash_attention_${flash_case}_test PROPERTIES TIMEOUT 1200)
         endforeach()
-        foreach(native_vector_test packed_vector_graph_runtime_test vxm_queue_group_runtime_test vector_memory_plan_runtime_test)
-          add_test(NAME ${native_vector_test}
-            COMMAND ${Python3_EXECUTABLE}
-              ${CMAKE_CURRENT_SOURCE_DIR}/tests/${native_vector_test}.py
-              --compile $<TARGET_FILE:ftlpu_compile>
-              --runner $<TARGET_FILE:compiled_stage_file_runner>
-              --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/${native_vector_test})
-        endforeach()
-        add_test(NAME vector_alu_binary_runtime_test
-          COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/vector_alu_binary_runtime_test.py
-            --compile $<TARGET_FILE:ftlpu_compile>
-            --runner $<TARGET_FILE:compiled_stage_file_runner>
-            --output-dir ${CMAKE_CURRENT_BINARY_DIR}/ftlpu_lower/vector_alu_binary_runtime)
     add_test(
         NAME kernel_matmul_320_to_ftlpu_tensor_mlir_test
         COMMAND

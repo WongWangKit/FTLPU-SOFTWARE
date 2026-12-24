@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import sys
 import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import model_evidence as proof
 from deepseek_v41_swa_test import Model
 from deepseek_v41_mhc_test import reference as mixes_reference, collapse, expand, metric
 from deepseek_v41_layer_swa import build_swa, check_decode_outputs, load_cache
@@ -42,7 +44,7 @@ def check_structure(out, graph):
                   projections=roles, overlap_groups=len(groups), nodes=len(graph['nodes']),
                   native_output_archive_copies=graph['native_output_archive_copies'])
     (out / 'structure.json').write_text(json.dumps(result, indent=2) + '\n')
-    assert result['passed'], result
+    proof.require(result['passed'], result)
 
 
 def main():
@@ -51,7 +53,6 @@ def main():
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument('--prepare-only', action='store_true')
     p.add_argument('--reuse-program', action='store_true')
-    p.add_argument('--verify-only', action='store_true')
     p.add_argument('--decode-batch32-from', type=Path,
                    help='Continue a verified L0 prefill or B32 decode cache with one token per request')
     p.add_argument('--compiler', type=Path, help='Override the compiler executable')
@@ -64,21 +65,25 @@ def main():
         position, prior = load_cache(seed_dir, LAYER)
     out = a.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    assert not a.verify_only or a.reuse_program
+    proof.require(not any(out.glob('actual.*')) and not (out / 'runtime.pipeline.csv').exists(),
+                  'use a fresh directory, or reuse a compile-only directory')
+    target = json.loads(a.target_config.read_text(encoding='utf-8-sig'))
+    arch = target['sxm']['transpose_architecture']
+    proof.require(arch == 'fifo', 'L0 regression requires FIFO')
     config = json.loads(a.model_config.read_text())['text_config']
-    assert config['compress_ratios'][LAYER] == 0 and LAYER not in config['engram_layer_ids']
+    proof.require(config['compress_ratios'][LAYER] == 0 and LAYER not in config['engram_layer_ids'], 'expected uncompressed attention without Engram')
     t, d = 32, 5120
     eps = config['rms_norm_eps']
-    assert config['hidden_size'] == d
+    proof.require(config['hidden_size'] == d, 'unexpected hidden size')
     digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
     meta = json.loads((a.weights / 'provenance.json').read_text())
-    assert meta['revision'] == REVISION and meta['layer'] == LAYER
-    assert meta['config_sha256'] == digest(a.model_config)
+    proof.require(meta['revision'] == REVISION and meta['layer'] == LAYER, 'wrong checkpoint revision or layer')
+    proof.require(meta['config_sha256'] == digest(a.model_config), 'wrong checkpoint config')
 
     def load(role):
         e = meta['tensors'][role]
         path = a.weights / e['file']
-        assert digest(path) == e['sha256']
+        proof.require(digest(path) == e['sha256'], 'weight checksum mismatch')
         if e['dtype'] == 'BF16':
             return read_bf16(path, e['shape'])
         return np.fromfile(path, '<f4' if e['dtype'] == 'F32' else 'u1').reshape(e['shape'])
@@ -208,9 +213,8 @@ def main():
     record['execution_command'] = [str(exe('runtime', 'compiled_stage_file_runner')),
                                    str(out / 'program.ftlpu'), str(out / 'inputs.txt'),
                                    str(out / 'actual'), str(out / 'runtime.pipeline.csv')]
-    record['verification_only'] = a.verify_only
     env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=arch,
                FTLPU_GRAPH_PROGRESS='1', FTLPU_SESSION_PROGRESS='1')
     try:
         record['status']='checking_program' if a.reuse_program else 'compiling'
@@ -223,28 +227,32 @@ def main():
         manifest = out / 'compile_manifest.json'
         if a.reuse_program:
             prepared = json.loads(manifest.read_text())
-            assert prepared['signatures'] == sig
-            assert prepared['program'] == digest(out / 'program.ftlpu')
+            proof.require(prepared['signatures'] == sig, 'stale compilation inputs')
+            for name in ('program.ftlpu', 'graph_plan.json', 'decoder_layer.schedule.mlir'):
+                proof.require(prepared['files'][name] == digest(out / name), f'stale artifact: {name}')
+            proof.require(prepared['bindings'] == proof.device_bindings(out, digest), 'stale device bindings')
         else:
             run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel',
                  '--target-config', a.target_config.resolve(), '--icu-compression', 'raw-macro',
-                 '--mxm-execution', 'ws', '--output', out / 'program.ftlpu'],
+                 '--mxm-execution', 'ws', '--verify-icu-issues', '--require-resolved-handoffs',
+                 '--output', out / 'program.ftlpu'],
                 out / 'compile.log', env)
             manifest.write_text(json.dumps(
-                dict(signatures=sig, program=digest(out / 'program.ftlpu')), indent=2))
+                dict(signatures=sig, bindings=proof.device_bindings(out, digest), files={name: digest(out / name)
+                     for name in ('program.ftlpu', 'graph_plan.json', 'decoder_layer.schedule.mlir')}),
+                indent=2))
         graph = json.loads((out / 'graph_plan.json').read_text())
         check_structure(out, graph)
         layouts = json.dumps(graph) + (out / 'decoder_layer.schedule.mlir').read_text()
-        assert 'distributed16' not in layouts and 'distributed_16' not in layouts
+        proof.require('distributed16' not in layouts and 'distributed_16' not in layouts, 'expected planar layout')
         record['status'] = 'compiled_only'
         if a.prepare_only:
             return
         record['status'] = 'running'
         (out / 'summary.json').write_text(json.dumps(record, indent=2))
-        if not a.verify_only:
-            run([exe('runtime', 'compiled_stage_file_runner'), out / 'program.ftlpu',
-                 out / 'inputs.txt', out / 'actual', out / 'runtime.pipeline.csv'],
-                out / 'execution.log', env)
+        run(record['execution_command'], out / 'execution.log', env)
+        proof.trace(out / 'runtime.pipeline.csv')
+        proof.checked_file(out / 'actual.runtime.ftlpu')
         errors = {}
         actuals = {}
         for i, name in enumerate(names):
@@ -259,8 +267,7 @@ def main():
         if decode:
             check_decode_outputs(actuals, gold, position, record)
         record['metrics'] = errors
-        assert all(m['finite'] and m['relative_l2'] < .01 and m['cosine'] > .9999
-                   for m in errors.values()), errors
+        proof.check_pre_moe(errors)
         local = {}
         for name, source, role, groups in [('q_a', 'attention_rmsnorm', 'attn_wq_a', 1),
                                           ('kv_raw', 'attention_rmsnorm', 'attn_wkv', 1),
@@ -273,17 +280,18 @@ def main():
                          project_bf16_activation(actuals[source], values[role],
                                                  values[role + '_scale']))
             local[name] = metric(actuals[name], reference)
-            assert np.array_equal(actuals[name].view('u4'), reference.view('u4')), (name, local[name])
+            proof.require(np.array_equal(actuals[name].view('u4'), reference.view('u4')), (name, local[name]))
         post_reference = expand(actuals['o_b'], x, actuals['attn_post'], actuals['attn_comb'])
         local['attention_post'] = metric(actuals['attention_residual'], post_reference)
-        assert local['attention_post']['relative_l2'] < .01
-        assert local['attention_post']['cosine'] > .9999
+        proof.require(local['attention_post']['relative_l2'] < .01, 'attention residual L2 mismatch')
+        proof.require(local['attention_post']['cosine'] > .9999, 'attention residual cosine mismatch')
         record['local_metrics'] = local
         run([exe('runtime', 'ftlpu_icu_program_export'), out / 'actual.runtime.ftlpu',
              out / 'runtime_icu_programs', '--pre-execution-dir', out / 'actual.pre_execution',
              '--compute-imem-segments'], out / 'export.log', env)
         stats = dict(re.findall(r'(\w+)=(\d+)', (out / 'execution.log').read_text().splitlines()[-1]))
-        assert stats['host_operations'] == '0'
+        proof.check_device(stats)
+        proof.icu(out / 'runtime_icu_programs/index.csv', target=target['target']['name'])
         record.update(status='passed', runtime=stats, timing=trace_times(out / 'runtime.pipeline.csv'))
     except Exception as error:
         record.update(status='failed', error=str(error))

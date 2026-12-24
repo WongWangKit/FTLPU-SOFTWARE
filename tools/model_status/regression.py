@@ -191,7 +191,7 @@ def setup(item, build, target, checkpoint, layer3, out):
         script = (HERE if "probe" in item else TESTS)/item["script"]
         cmd = prefix + [script, "--build-dir", build]
         needs = [script]
-        tools = ("compile","stage","export")
+        tools = ("compile","stage","export") + (("opt",) if "probe" in item else ())
         issues += runner.check_runtime_target(args, [], required_tools=tools)
         for key in tools:
             part, name = runner.TOOL_NAMES[key]
@@ -200,7 +200,7 @@ def setup(item, build, target, checkpoint, layer3, out):
             if required.is_file() and required != runner.executable(build, "Release", key):
                 issues.append(f"专项脚本与硬件校验路径不同，请使用独立构建目录 {required}")
         if "probe" in item:
-            needs.append(TESTS/"native_projection_device_test.py")
+            needs.extend([ROOT/"compiler/tools/ftlpu_frontend/importer.py", ROOT/"tools/run_fx_device.py"])
             cmd += ["--target-config",target,"--out",out,"--shape",*item["probe"]]
         elif ident == "R04":
             needs += [layer3/f for f in ("config.json", "provenance.json", "model.safetensors")]
@@ -246,6 +246,25 @@ def verify_special(ident, out):
             names = {"engram","entry","norm","qkv","global","indexer","core","tail"}
             proof.require(names == set(d["icu"]), "L14 分段证据不完整")
             stages = [out/n for n in sorted(names)]
+    if ident == "R04":
+        rows = {m["output"]: m for m in metrics}
+        proof.require(len(rows) == len(metrics), "duplicate result")
+        proof.check_comparisons(rows, required, error="nrmse", limit=.05, cosine=.999, inclusive=True)
+        proof.check_device(d.get("execution_stats", {}))
+    elif ident in ("R05", "DS-P-L0-MAX"):
+        proof.check_pre_moe(metrics)
+        proof.check_device(d.get("runtime", {}))
+    elif ident == "R06":
+        proof.check_comparisons(metrics, {"moe_input"}, error="relative_l2", limit=.01, cosine=.9999)
+        requests = d.get("request_moe_input", [])
+        proof.require(len(requests) == 32, "missing per-request comparisons")
+        proof.check_comparisons(dict(enumerate(requests)), set(range(32)),
+                                error="relative_l2", limit=.01, cosine=.9999)
+        for stage in stages:
+            proof.check_device(read(stage/"summary.json").get("runtime", {}))
+        proof.require(not (d.get("engram") or {}).get("host_hash"), "host hash: partial execution only")
+    else:
+        raise ValueError(f"unknown model contract: {ident}")
     proof.trace(out/"runtime.pipeline.csv")
     for stage in stages:
         proof.trace(stage/"runtime.pipeline.csv")
@@ -254,6 +273,28 @@ def verify_special(ident, out):
     return dict(status="passed", checks=dict(numeric="passed", state="passed",
                 pipeline="passed", icu="passed", performance="not_evaluated"),
                 metrics=metrics, results=str(out))
+
+
+def verify_probe(out, build, target, shape):
+    """Recheck the actual execution files independently of the probe's pass flag."""
+    execution = read(out/"execution.json")
+    proof.require(execution["source"] == "torch.export" and execution["target"] == runner.digest(target),
+                  "unexpected capture or target")
+    for key in ("opt", "compile", "stage", "export"):
+        tool = runner.executable(build, "Release", key)
+        proof.require(execution["tools"][key] == runner.digest(tool), f"changed executable: {tool}")
+    for f in ("capture.pt2", "capture_signature.json", "bindings.json", "model.kernel.mlir",
+              "program.ftlpu", "actual.runtime.ftlpu", "runtime.pipeline.csv", "actual.0.bin"):
+        proof.require(runner.digest(proof.checked_file(out/f)) == execution["artifacts"][f],
+                      f"changed execution evidence: {f}")
+    for i, name in enumerate(("x.bin", "w.bin")):
+        proof.require(runner.digest(out/name) == execution["inputs"][i] == runner.digest(out/f"runtime_arg{i}.bin"),
+                      f"changed input: {name}")
+    m, k, n = shape
+    proof.require((out/"actual.0.bin").stat().st_size == m*n*4 and (out/"x.bin").stat().st_size == m*k*2
+                  and (out/"w.bin").stat().st_size == n*k*2, "wrong QK tensor size")
+    proof.trace(out/"runtime.pipeline.csv")
+    proof.icu(out/"runtime_icu_programs/index.csv", target=read(target)["target"]["name"])
 
 
 def run_one(item, folder, command, target):
@@ -284,9 +325,8 @@ def run_one(item, folder, command, target):
         m, k, n = item["probe"]
         proof.require(d["shape"]==[m,k,n] and d["exact_fp32"]==m*n and d["host_operations"]==0
                       and d["target_hash"]==runner.digest(target), "点积结果范围不符")
-        proof.trace(out/"runtime.pipeline.csv")
-        proof.checked_file(out/"actual.runtime.ftlpu")
-        proof.icu(out/"runtime_icu_programs/index.csv")
+        build = Path(command[command.index("--build-dir") + 1])
+        verify_probe(out, build, target, item["probe"])
         return dict(status="passed",checks=dict(numeric="passed",state="not_required",
                     pipeline="passed",icu="passed",performance="not_evaluated"),metrics=d,results=str(out))
     return verify_special(item["id"], work/"data")

@@ -164,7 +164,8 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
 
 def export_model(model, output, *, example_inputs=None, verify_numerics=False,
                  rtol=1e-4, atol=1e-5, backend_tool=None, backend_pipeline="ftlpu-verify-kernel",
-                 attention_precision=None, capture_only=False, state=None, input_provenance=None):
+                 attention_precision=None, capture_only=False, state=None, input_provenance=None,
+                 materialize_inputs=False):
     """Export an HF configuration, nn.Module, ExportedProgram or trusted PT2 path."""
     output = Path(output)
     require_empty_output(output)
@@ -312,6 +313,13 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
             program = load_saved_program(output, manifest)
             report.value["numerical_verification"] = {"status": "passed", **_compare(
                 wrapped, exported, inputs, program, rtol, atol, output, config["verification"])}
+    if materialize_inputs:
+        with report.stage("input_binding"):
+            if inputs is None or module is None or backend_pipeline != "ftlpu-verify-kernel":
+                raise ValueError("materialize_inputs requires an example invocation and Kernel export")
+            names = [s["name"] for s in capture["inputs"] if s["kind"] == "USER_INPUT"]
+            files = module.materialize_inputs(output, dict(zip(names, inputs, strict=True)))
+            (output / "inputs.txt").write_text("".join(f"{p}\n" for p in files), encoding="utf-8")
     if backend_pipeline != "ftlpu-verify-kernel":
         from .kernel import tool_path
         with report.stage("backend") as stage:

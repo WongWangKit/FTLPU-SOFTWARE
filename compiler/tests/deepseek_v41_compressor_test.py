@@ -3,6 +3,7 @@
 No Python layout, paging, schedule or device arithmetic is injected. Batch one;
 outputs are pre-RoPE latents plus an explicit FP32 pending pair member.
 """
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -93,7 +94,7 @@ def main():
         external_memory=json.loads(config)['external_memory'],outputs=exported,command=[sys.executable,*sys.argv],
         pending_from=str(a.pending_from.resolve()) if a.pending_from else None)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     try:
         run([exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--target-config',a.target_config,

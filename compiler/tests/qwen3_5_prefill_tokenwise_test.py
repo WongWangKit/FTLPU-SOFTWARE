@@ -3,6 +3,7 @@
 Python provides a single semantic recurrence, immutable inputs, and independent
 references. No host recurrence output is supplied to the executable.
 """
+from device_target import sxm_architecture
 import argparse
 import csv
 import json
@@ -14,7 +15,8 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from qwen3_5_compiled_layer import bf16, load_imported_layer
+from import_hf_decoder_layer import bf16
+from qwen3_5_weights import load_imported_layer
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_reference import causal_depthwise_conv1d
 from qwen3_5_qkv_conv_prefill_test import compare
@@ -145,7 +147,7 @@ def main():
              '--output', binary, '--target-config', a.target_config.resolve(), '--icu-compression', 'raw-macro',
              '--mxm-execution', 'ws'], out/'compile.log')
         if a.compile_only: return
-        os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+        os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),
                           FTLPU_SESSION_PROGRESS='1')
         run([exe('runtime','compiled_stage_file_runner'), binary, out/'inputs.txt', out/'actual',
              out/'runtime.pipeline.csv'], out/'execution.log')

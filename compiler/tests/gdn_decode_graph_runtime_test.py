@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from qwen3_5_logical_graph import LogicalGraph
-from qwen3_5_compiled_layer import VectorGraph
+from kernel_test_fixture import VectorGraph
 from qwen3_5_decode_gdn_test import fixture, reload_reference
 
 

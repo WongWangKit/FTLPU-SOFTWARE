@@ -4,7 +4,7 @@ import hashlib
 import json
 import numpy as np
 from import_hf_decoder_layer import SafeTensorStore
-from qwen3_5_compiled_layer import bf16
+from import_hf_decoder_layer import bf16
 from qwen3_5_logical_graph import LogicalGraph
 
 

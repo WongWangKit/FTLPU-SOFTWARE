@@ -3,6 +3,7 @@
 Only checkpoint import, semantic equations and independent oracles are Python.
 All physical layout, paging and scheduling use the shared C++ compiler.
 """
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -13,6 +14,8 @@ import sys
 
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import model_evidence as proof
 from qwen3_5_full_attention import load, quantize, dense_layer_source, dense_layer_inputs, reference, bf16
 from qwen3_5_full_attention_decoder_layer_test import metrics
 from deepseek_v41_qkv_norm_test import run, trace_times
@@ -55,6 +58,8 @@ def main():
     p.add_argument('--compile-only',action='store_true')
     p.add_argument('--reuse-compiled',action='store_true',help='Reuse only a hash-verified prepared program')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
+    proof.require(not any(out.glob('actual.*')) and not (out/'runtime.pipeline.csv').exists(),
+                  'use a fresh directory, or reuse a compile-only directory')
     x,gold,weights,quantized,config,provenance=prepare(out,a.model_dir,a.layer,a.seq_len)
     sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
     record=dict(status='prepared',model='Qwen/Qwen3.5-0.8B',layer=a.layer,layer_type='full_attention',
@@ -73,24 +78,31 @@ def main():
         [('compiler','ftlpu-compile'),('runtime','compiled_stage_file_runner')]}
     record['build_dir']=str(a.build_dir.resolve())
     signatures={name:record[name] for name in ('target_sha256','kernel_sha256','executable_sha256')}
+    signatures['logical_inputs'] = {p.name:sha(p) for p in out.glob('logical_input*.bin')}
+    signatures['exporter'] = sha(exe('runtime','ftlpu_icu_program_export'))
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     try:
         record['status']='compiling';save()
         if a.reuse_compiled:
             prepared=json.loads((out/'prepared.json').read_text())
-            assert prepared['signatures']==signatures and prepared['program_sha256']==sha(out/'program.ftlpu')
+            proof.require(prepared['signatures']==signatures and prepared['program_sha256']==sha(out/'program.ftlpu')
+                          and prepared['bindings']==proof.device_bindings(out, sha), 'stale program or inputs')
         else:
             run([exe('compiler','ftlpu-compile'),'--input',out/'kernel.mlir','--input-stage','kernel',
                 '--target-config',a.target_config.resolve(),'--icu-compression','raw-macro','--mxm-execution','ws',
                 '--ffn-schedule','fused','--output',out/'program.ftlpu'],out/'compile.log',env)
-            (out/'prepared.json').write_text(json.dumps(dict(signatures=signatures,program_sha256=sha(out/'program.ftlpu')),indent=2))
-        assert 'fp16_mxm_distributed_16' not in (out/'decoder_layer.schedule.mlir').read_text()
+            (out/'prepared.json').write_text(json.dumps(dict(signatures=signatures, bindings=proof.device_bindings(out, sha),
+                program_sha256=sha(out/'program.ftlpu')),indent=2))
+        proof.require('fp16_mxm_distributed_16' not in (out/'decoder_layer.schedule.mlir').read_text(),
+                      'expected planar schedule')
         record.update(status='compiled',ordinary_planar_only=True);save()
         if a.compile_only:return
         run([exe('runtime','compiled_stage_file_runner'),out/'program.ftlpu',out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log',env)
         run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs',
             '--pre-execution-dir',out/'actual.pre_execution','--compute-imem-segments'],out/'export.log',env)
+        proof.trace(out/'runtime.pipeline.csv')
+        proof.icu(out/'runtime_icu_programs/index.csv', target=json.loads(a.target_config.read_bytes())['target']['name'])
         comparisons=[]
         for i,expected in enumerate(gold):
             actual=(np.fromfile(out/f'actual.{i}.bin','<u2').astype('u4')<<16).view('f4').reshape(expected.shape)
@@ -99,9 +111,12 @@ def main():
             if i==0:record['original_bf16_checkpoint_comparison']=metrics(actual,reference(x,weights,config))
         log=(out/'execution.log').read_text()
         stats={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',[l for l in log.splitlines() if l.startswith('cycles=')][-1])}
-        assert stats['host_operations']==0 and stats['outputs']==3
+        proof.check_device(stats)
+        proof.require(stats['outputs'] == 3, 'expected hidden and two KV outputs')
         record.update(execution_stats=stats,timing=trace_times(out/'runtime.pipeline.csv'),program_sha256=sha(out/'program.ftlpu'))
-        assert all(e['nrmse']<=.05 and e['cosine']>=.999 for e in comparisons),comparisons
+        proof.check_comparisons({e['output']:e for e in comparisons},
+                                {'hidden','key_cache','value_cache'}, error='nrmse',
+                                limit=.05, cosine=.999, inclusive=True)
         record['status']='passed'
     except Exception as e:record.update(status='failed',error=str(e));raise
     finally:save()

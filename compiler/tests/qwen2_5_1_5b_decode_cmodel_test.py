@@ -64,7 +64,7 @@ def main() -> None:
     parser.add_argument("--icu-export", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--target-config", type=Path, required=True)
-    parser.add_argument("--sxm-architecture", choices=("wide", "local"), default="wide")
+    parser.add_argument("--sxm-architecture", choices=('fifo',), default='fifo')
     parser.add_argument(
         "--output-dir",
         type=Path,

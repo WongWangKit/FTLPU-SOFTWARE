@@ -84,13 +84,18 @@ class KernelBuilder:
         return name
 
     def emit(self, name, op, inputs, result, attrs=""):
-        if name in self.types:
-            raise ValueError(f"duplicate SSA definition {name}")
-        self.types[name] = result
+        self.emit_results([name], op, inputs, [result], attrs)
+        return name
+
+    def emit_results(self, names, op, inputs, results, attrs=""):
+        if not names or len(set(names)) != len(names) or any(n in self.types for n in names):
+            raise ValueError(f"invalid SSA definitions {names}")
         operands = ", ".join("%" + s for s in inputs)
         sig = ", ".join(self.types[s] for s in inputs)
-        self.lines.append(f' %{name} = "ftlpu.kernel.{op}"({operands}) {{{attrs}}} : ({sig}) -> {result}')
-        return name
+        lhs = ", ".join("%" + n for n in names)
+        ty = results[0] if len(results) == 1 else "(" + ", ".join(results) + ")"
+        self.types.update(zip(names, results, strict=True))
+        self.lines.append(f' {lhs} = "ftlpu.kernel.{op}"({operands}) {{{attrs}}} : ({sig}) -> {ty}')
 
     def render(self, name, results, files=None, directory=None):
         types = [self.types[result] for result in results]
@@ -163,8 +168,8 @@ class KernelModule:
         write_json(root / "bindings.json", self.abi)
         return mlir
 
-    def bind(self, root, inputs, *, tool=None):
-        """Materialize a separate invocation for the file-based compiler."""
+    def materialize_inputs(self, root, inputs, *, tool=None):
+        """Validate bindings and return files in logical argument order."""
         root = Path(root)
         rows = self.abi["operands"]
         users = [r["sources"][0] for r in rows if r["kind"] == "USER_INPUT"]
@@ -189,6 +194,12 @@ class KernelModule:
                 path = root / f'runtime_arg{row["index"]}.bin'
                 path.write_bytes(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
             files.append(tool_path(path, tool))
+        return files
+
+    def bind(self, root, inputs, *, tool=None):
+        """Materialize a separate invocation for the file-based compiler."""
+        root = Path(root)
+        files = self.materialize_inputs(root, inputs, tool=tool)
         path = root / "bound.kernel.mlir"
         path.write_text(self.builder.render(self.name, self.results, files, tool_path(root, tool)),
                         encoding="utf-8")

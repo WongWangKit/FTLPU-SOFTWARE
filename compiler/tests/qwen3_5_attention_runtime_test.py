@@ -10,7 +10,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from qwen3_5_compiled_layer import load_imported_layer
+from qwen3_5_weights import load_imported_layer
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_reference import gated_deltanet,zero_centered_rms_norm,Qwen35DeltaState
 from qwen3_5_qkv_conv_prefill_test import compare

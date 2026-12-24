@@ -44,7 +44,7 @@ def main() -> None:
          str(args.target_config.resolve()), '--weight-bank', '1'],
         output / 'compile-schedule.log')
     run([str(args.compile.resolve()), '--input', str(schedule), '--input-stage',
-         'verified-schedule', '--output', str(binary), '--target-config',
+         'schedule', '--output', str(binary), '--target-config',
          str(args.target_config.resolve())], output / 'compile-binary.log')
 
     logical_x = np.linspace(-1, 1, 1536, dtype=np.float32)

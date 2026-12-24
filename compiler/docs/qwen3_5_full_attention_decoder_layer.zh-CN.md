@@ -28,7 +28,7 @@ Q 和 attention gate 在量化后按 head 拆分，保留共同的 scale。
 Python 导入 checkpoint、生成单层 Kernel IR 和独立参考。C++ 在 Plan 阶段描述
 投影分块、RMSNorm 和输出门的输入访问方式。Tensor 阶段确定布局与物理分配，
 Stream 通过 SSA、元素区间和绑定输入镜像描述数据流。导出后可以从新目录
-独立运行 `ftlpu-stream-to-schedule`，再以 `--input-stage verified-schedule`
+独立运行 `ftlpu-stream-to-schedule`，再以 `--input-stage schedule`
 编译。对 Q/K 归一化的绑定检查使用该次生成的 Schedule。
 
 `native_dense_gated_decoder_layer_runtime_test` 覆盖合成 S32，H256，I384，

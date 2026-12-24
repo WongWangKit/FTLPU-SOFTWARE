@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from qwen3_5_compiled_layer import load_imported_layer
+from qwen3_5_weights import load_imported_layer
 from import_hf_decoder_layer import quantize_linear
 
 

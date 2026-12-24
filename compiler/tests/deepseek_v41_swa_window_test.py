@@ -3,6 +3,7 @@
 This does not claim continuous projection/mHC execution. Python supplies
 operator inputs/reference; C++ performs window selection, lowering and execution.
 """
+from device_target import sxm_architecture
 import argparse,hashlib,json,os,re,sys
 from pathlib import Path
 import numpy as np
@@ -39,7 +40,7 @@ y=m.op('swa','dense_attention',['q','kv','kv'],(1,t,a.heads,512),
     'attention_sinks=array<f32:'+','.join(f'{v:.9e}' for v in sinks)+'>')
 m.write([m.reshape('output',y,(t,a.heads*512))])
 env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
 exe=lambda area,name:a.build_dir.resolve()/area/(name+'.exe')
 s=dict(status='preparing',scope='standalone SWA core, real-weight reference-derived inputs; not full attention/mHC',
        sequence=t,heads=a.heads,window=128,limits=dict(relative_l2=.01,cosine=.9999),command=[sys.executable,*sys.argv])

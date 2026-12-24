@@ -5,13 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 import numpy as np
-from native_projection_device_test import module
+import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from lpu32_trace_utilization import measure_model_compute
+from run_fx_device import Scores, run_device
 
 
 REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
@@ -76,42 +76,15 @@ def projection_metrics(out, target, shape):
     return usage
 
 
-def verify_execution(out, export, info, expected, execute, target):
-    m, k, n = info["shape"]
-    log = (out/"execution.log").read_text(errors="replace").split()
-    stats = dict(word.split("=", 1) for word in log if "=" in word)
-    if stats.get("host_operations") != "0" or "sxm_architecture=fifo" not in log:
-        raise RuntimeError("Missing FIFO or unexpected host execution")
-    blocks = json.loads((out/"projection.ftlpu.resource_plan.json").read_bytes())["native_blocks"]
-    if int(stats["execution_epochs"]) != (blocks or 1) or int(stats["weight_page_prefetches"]) != blocks:
-        raise RuntimeError("Incomplete projection launches or weight uploads")
+def verify_execution(out, info, expected, target):
+    m, _, n = info["shape"]
+    blocks = json.loads((out/"execution.json").read_bytes())["native_blocks"]
     info.update(host_operations=0, sxm_architecture="fifo", weight_pages=blocks)
     info["stage"] = "compare"
     actual = np.fromfile(out/"actual.0.bin", dtype="<f4").reshape(m,n)
     info.update(max_abs=float(np.max(np.abs(actual-expected))),
                 mismatches=int(np.count_nonzero(actual!=expected)))
     np.testing.assert_array_equal(actual,expected)
-    # Each launch has its own queue image. Ingress is session-wide.
-    root = out/"runtime_icu_programs"
-    rows = []
-    for i in range(blocks or 1):
-        folder = root/f"block_{i}" if blocks else root
-        cmd = [export,out/"actual.runtime.ftlpu",folder,"--compute-imem-segments"]
-        if blocks:
-            cmd += ["--native-block", str(i)]
-        if not i:
-            cmd += ["--pre-execution-dir",out/"actual.pre_execution"]
-        execute(f"export_{i}" if blocks else "export", cmd)
-        if blocks:
-            with (folder/"index.csv").open(newline="", encoding="utf-8-sig") as src:
-                for row in csv.DictReader(src):
-                    row["file"] = f"{folder.name}/{row['file']}"
-                    rows.append(dict(block=i, **row))
-    if blocks:
-        with (root/"index.csv").open("w",newline="",encoding="utf8") as dst:
-            writer = csv.DictWriter(dst,fieldnames=rows[0].keys())
-            writer.writeheader()
-            writer.writerows(rows)
     info["stage"] = "metrics"
     info["compute_utilization"] = projection_metrics(out, target, info["shape"])
     (out/"fu_utilization.json").write_text(json.dumps(info["compute_utilization"], indent=2)+"\n",
@@ -132,11 +105,11 @@ def main():
     if target.get("sxm", {}).get("transpose_architecture") != "fifo":
         p.error("FIFO target required")
     out = a.output_dir.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    if out.exists():
+        raise FileExistsError(out)
     ext = ".exe" if os.name == "nt" else ""
     tools = [a.build_dir.resolve()/(s+ext) for s in
-             ("compiler/ftlpu-compile", "runtime/compiled_stage_file_runner", "runtime/ftlpu_icu_program_export")]
-    compile_tool, runner, export = tools
+             ("compiler/ftlpu_opt", "compiler/ftlpu-compile", "runtime/compiled_stage_file_runner", "runtime/ftlpu_icu_program_export")]
     key, shard_id, m, k, channels = PROJECTIONS[a.projection]
     weight = f"model.language_model.layers.{key}.weight"
     n = (a.outputs or 256) if a.projection == "hc-up" else channels
@@ -154,34 +127,21 @@ def main():
     expected = values[:,left].T - values[:,right].T
     if not np.isfinite(expected).all():
         raise ValueError("Non-finite projection reference")
-    x.tofile(out/"x.bin")
-    w.tofile(out/"w.bin")
-    expected.tofile(out/"expected.bin")
-    (out/"inputs.txt").write_text(f"{out/'x.bin'}\n{out/'w.bin'}\n", encoding="utf8")
-    (out/"projection.mlir").write_text(module(m,k,n,"transpose","f32"), encoding="utf8")
     info = dict(status="failed", command=[sys.executable,*sys.argv], revision=REVISION,
                 projection=a.projection, weight=weight, shard_sha256=SHA256[shard_id], shape=[m,k,n], raw_macro=True,
                 scope=f"{key}, output channels [0,{n}), synthetic sparse inputs. No gates or state.",
                 target_sha256=digest(a.target_config), tools={t.name:digest(t) for t in tools})
-    env = {k:v for k,v in os.environ.items() if not k.startswith("FTLPU_")}
-    env["FTLPU_FILE_RUNNER_MODEL_SESSION"] = "1"
-
-    def execute(stage, cmd):
-        info["stage"] = stage
-        with (out/(stage+".log")).open("wb") as log:
-            subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, check=True)
-
     try:
-        binary = out/"projection.ftlpu"
-        execute("compile", [compile_tool,"--input",out/"projection.mlir","--input-stage","kernel",
-                            "--output",binary,"--target-config",a.target_config,"--verify-icu-issues",
-                            "--icu-compression","raw-macro"])
-        if b"NMX2" not in binary.read_bytes():
+        info["stage"] = "device"
+        inputs = tuple(torch.from_numpy(t.copy()).view(torch.bfloat16) for t in (x, w))
+        run_device(Scores(), inputs, build=a.build_dir, target=a.target_config, out=out)
+        expected.tofile(out/"expected.bin")
+        if b"NMX2" not in (out/"program.ftlpu").read_bytes():
             raise RuntimeError("Missing native MXM program")
-        execute("execution", [runner,binary,out/"inputs.txt",out/"actual",out/"runtime.pipeline.csv"])
-        verify_execution(out, export, info, expected, execute, target)
+        verify_execution(out, info, expected, target)
     finally:
-        (out/"summary.json").write_text(json.dumps(info,indent=2)+"\n", encoding="utf8")
+        if out.is_dir():
+            (out/"summary.json").write_text(json.dumps(info,indent=2)+"\n", encoding="utf8")
 
 
 if __name__ == "__main__":

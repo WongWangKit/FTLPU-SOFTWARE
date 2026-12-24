@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from qwen3_5_compiled_layer import bf16,load_imported_layer
+from import_hf_decoder_layer import bf16
+from qwen3_5_weights import load_imported_layer
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_reference import Qwen35DeltaConfig,linear_decoder_layer
 from qwen3_5_gated_deltanet_reference_test import random_weights
@@ -224,7 +225,7 @@ def main():
     p.add_argument('--output-dir',type=Path,required=True)
     p.add_argument('--target-config',type=Path,help='Shared build/compiler hardware target')
     p.add_argument('--pipeline-csv',type=Path,help='Record the actual CModel runtime issue trace')
-    p.add_argument('--sxm-architecture',choices=('wide','local'),default='wide')
+    p.add_argument('--sxm-architecture',choices=('fifo',), default='fifo')
     p.add_argument('--package',type=Path,help='Use an imported checkpoint package instead of synthetic mini weights')
     p.add_argument('--compile-only',action='store_true',help='Emit and check the ICU image without executing it')
     p.add_argument('--validate-only',action='store_true',help='Validate outputs of a completed continuous run')

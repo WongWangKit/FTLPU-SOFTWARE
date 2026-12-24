@@ -171,6 +171,64 @@ class Regression(unittest.TestCase):
             with self.assertRaisesRegex(reg.proof.MissingEvidence,"KV"):
                 reg.verify_special(ident,self.data)
 
+    def test_special_does_not_trust_passed_or_self_reported_limits(self):
+        icu = self.data / "runtime_icu_programs"
+        icu.mkdir(exist_ok=True)
+        (icu / "index.csv").write_text("active,file\n1,queue.csv\n")
+        (icu / "queue.csv").write_text("opcode\nMEM_READ_MACRO\n")
+        (self.data / "actual.runtime.ftlpu").write_bytes(b"validator fixture")
+        for ident in ("R05", "DS-P-L0-MAX"):
+            for issue in ("control", "moe_input", "kv_state", "host"):
+                with self.subTest(case=ident, issue=issue):
+                    metrics = {name: dict(relative_l2=0., cosine=1.)
+                               for name in ("moe_input", "kv_state")}
+                    if issue in metrics:
+                        metrics[issue].update(relative_l2=10., cosine=-1.)
+                    result = dict(status="passed", raw_macro=True, layer=0, sequence=32,
+                                  metrics=metrics, limits=dict(relative_l2=20., cosine=-2.),
+                                  runtime=dict(host_operations=int(issue=="host")))
+                    (self.data/"summary.json").write_text(json.dumps(result))
+                    if issue == "control":
+                        self.assertEqual(reg.verify_special(ident, self.data)["status"], "passed")
+                    else:
+                        with self.assertRaisesRegex(reg.proof.MissingEvidence,
+                                                    "host_operations" if issue=="host" else issue):
+                            reg.verify_special(ident, self.data)
+
+    def test_invalid_late_events_and_instructions(self):
+        self.trace.write_text("resource,start,end\nMXM.0,1,8\nMXM.0,10,2\n")
+        with self.assertRaisesRegex(reg.proof.MissingEvidence, "invalid runtime event"):
+            reg.proof.trace(self.trace)
+        index = self.data / "index.csv"
+        index.write_text("active,file\n1,queue.csv\n")
+        (self.data / "queue.csv").write_text('opcode\nMEM_READ_MACRO\n""\n')
+        with self.assertRaisesRegex(reg.proof.MissingEvidence, "invalid ICU instruction"):
+            reg.proof.icu(index)
+
+    def test_binding_identity_includes_content_and_order(self):
+        (self.data/"x").write_bytes(b"input")
+        (self.data/"s").write_bytes(b"state")
+        manifest = self.data/"inputs.txt"
+        manifest.write_text("x\ns\n")
+        expected = reg.proof.device_bindings(self.data, reg.runner.digest)
+        manifest.write_text("s\nx\n")
+        self.assertNotEqual(expected, reg.proof.device_bindings(self.data, reg.runner.digest))
+        manifest.write_text("x\ns\n")
+        (self.data/"s").write_bytes(b"stale")
+        self.assertNotEqual(expected, reg.proof.device_bindings(self.data, reg.runner.digest))
+
+    def test_icu_target_and_count(self):
+        index = self.data / "index.csv"
+        index.write_text("active,file,coarse_instructions\n1,queue.csv,1\n")
+        program = self.data / "queue.csv"
+        program.write_text("# target=fifo\nopcode\nMEM_READ_MACRO\n")
+        self.assertEqual(reg.proof.icu(index, target="fifo"), 1)
+        with self.assertRaisesRegex(reg.proof.MissingEvidence, "wrong ICU target"):
+            reg.proof.icu(index, target="other")
+        program.write_text("# target=fifo\nopcode\nMEM_READ_MACRO\nMEM_WRITE_MACRO\n")
+        with self.assertRaisesRegex(reg.proof.MissingEvidence, "wrong instruction count"):
+            reg.proof.icu(index, target="fifo")
+
     def test_conflict_blocks_execution(self):
         self.repo["software"]["conflicts"]=1
         self.assertTrue(reg.blockers(self.repo))

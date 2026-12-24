@@ -60,6 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("opt", "compiler", "runner", "input", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--target-config", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--decode-bf16-reload", action="store_true")
@@ -140,9 +141,13 @@ def main():
         run([args.export_icu, out / "actual.runtime.ftlpu", out / "icu_program", "--pre-execution-dir",
              out / "actual.pre_execution", "--compute-imem-segments"])
     times = trace_times(trace)
-    usage = measure_trace(out, times["cold_cycles_through_compute"], cold_duration=True)
+    target = json.loads(args.target_config.read_bytes())
+    side = target["throughput"]["mxms_per_hemisphere"]
+    slots = target["vxm"]["alus"]
+    usage = measure_trace(out, times["cold_cycles_through_compute"], cold_duration=True,
+                          mxms_per_hemisphere=side, vxm_slots=slots)
     result = dict(tokens=t, heads=h, key_dim=k, value_dim=v, input_dtype="fp16" if args.fp16 else "bf16",
-                  state_dtype="fp32", strategy=policy, mxm_count=2, vxm_slots=8, max_abs_error=err, raw_sha256=hashlib.sha256(program.read_bytes()).hexdigest(),
+                  state_dtype="fp32", strategy=policy, mxm_count=side*2, vxm_slots=slots, max_abs_error=err, raw_sha256=hashlib.sha256(program.read_bytes()).hexdigest(),
                   timing=times, gross=usage["input_to_output_ready"], net=usage["compute_window"])
     (out / "result.json").write_text(json.dumps(result, indent=2))
 

@@ -3,6 +3,7 @@
 Python builds equations/views and independent references only. The production
 C++ graph compiler owns layouts, tiling, paging and raw-macro scheduling.
 """
+from device_target import sxm_architecture
 import argparse
 import csv
 import json
@@ -14,7 +15,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from qwen3_5_logical_graph import LogicalGraph
-from qwen3_5_compiled_layer import load_imported_layer, bf16
+from qwen3_5_weights import load_imported_layer
+from import_hf_decoder_layer import bf16
 from qwen3_5_reference import causal_depthwise_conv1d
 from qwen3_5_decode_gdn_attention_test import run
 from qwen3_5_qkv_conv_prefill_test import compare
@@ -149,7 +151,7 @@ def main():
         run([a.compiler_executable.resolve() if a.compiler_executable else exe('compiler','ftlpu-compile'),'--input',kernel,'--input-stage','kernel','--output',binary,'--target-config',a.target_config.resolve(),'--icu-compression','raw-macro','--mxm-execution','ws'],out/'compile.log')
         if a.compile_only:return
     if not a.validate_only:
-        os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_SESSION_PROGRESS='1')
+        os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_SESSION_PROGRESS='1')
         run([exe('runtime','compiled_stage_file_runner'),out/'frontend.ftlpu',out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log')
     manifest=json.loads((out/'outputs.json').read_text());actual={}
     for i,item in enumerate(manifest):

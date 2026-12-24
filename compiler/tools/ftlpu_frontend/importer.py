@@ -21,6 +21,9 @@ def check_coverage(ep, live):
 
 def _model_region(ep, builder, users, outputs):
     """Preserve contracts with a transformed external ABI only for exact whole-graph matches."""
+    if len(users) == 6 and len(outputs) == 2:
+        from .patterns.recurrence import gated_delta_region
+        return gated_delta_region(builder, users, outputs, lambda live: check_coverage(ep, live))
     if len(users) != 1 or len(outputs) != 1:
         return None
     x, output = users[0], outputs[0]

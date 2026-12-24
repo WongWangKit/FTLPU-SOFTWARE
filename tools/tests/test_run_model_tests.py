@@ -67,7 +67,7 @@ class EntryPointTests(unittest.TestCase):
         # The numerical harness validates K/V state as well as the layer output.
         command = plan[0][1]
         self.assertEqual(command[command.index('--kv-cache-capacity') + 1], '256')
-        self.assertEqual(command[command.index('--sxm-architecture') + 1], 'wide')
+        self.assertEqual(command[command.index('--sxm-architecture') + 1], 'fifo')
         self.assertEqual(plan[-1][1][0],str(entry.executable(self.args.build_dir,'Release','decode')))
         self.assertEqual(plan[-1][1][-1],str(self.root/'out/fixture'))
         self.assertFalse(any('pipeline_test.py' in arg for _, cmd in plan for arg in cmd))

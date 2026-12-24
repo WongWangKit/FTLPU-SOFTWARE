@@ -1,4 +1,5 @@
 """Independent Engram compute test; Python supplies logical tensors/reference only."""
+from device_target import sxm_architecture
 import argparse
 import hashlib
 import json
@@ -148,7 +149,7 @@ def main():
     np.save(out/'expected.npy',gold);np.save(out/'gate.expected.npy',gg)
     if projection is not None:np.save(out/'projection.expected.npy',projection)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     exe=lambda folder,name:a.build_dir.resolve()/folder/(name+'.exe')
     try:
         manifest=out/'compile_manifest.json'

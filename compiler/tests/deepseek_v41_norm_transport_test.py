@@ -1,4 +1,5 @@
 """RMSNorm distributed16 output to token-lane QDQ, directly and through partial RoPE."""
+from device_target import sxm_architecture
 import argparse
 import json
 import os
@@ -31,7 +32,7 @@ def main():
     expected=[gold_norm,gold_rope,dequant_act(*act_quant(gold_norm)),dequant_act(*act_quant(gold_rope))]
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),
                FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     record=dict(status='running',scope=__doc__,raw_macro=True,command=[sys.executable,*sys.argv],
                 limits=dict(relative_l2=.01,local_qdq_bit_mismatches=0))

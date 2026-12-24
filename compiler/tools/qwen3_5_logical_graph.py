@@ -2,7 +2,8 @@
 import json
 from pathlib import Path
 import numpy as np
-from qwen3_5_compiled_layer import VectorGraph, bf16
+from kernel_test_fixture import VectorGraph
+from import_hf_decoder_layer import bf16
 from tensor_geometry import Value
 from common_kernel_graph import l2_norm_source, rms_norm_source, tensor_type
 

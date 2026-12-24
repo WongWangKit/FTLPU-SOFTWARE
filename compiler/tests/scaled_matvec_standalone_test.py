@@ -15,7 +15,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from qwen3_5_compiled_layer import bf16
+from import_hf_decoder_layer import bf16
 from qwen3_5_qkv_conv_prefill_test import compare
 
 

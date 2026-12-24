@@ -1,4 +1,5 @@
 """Real output-weight slices exercise grouped projection and independent K32 QDQ."""
+from device_target import sxm_architecture
 import argparse
 import json
 import os
@@ -34,7 +35,7 @@ def main():
     gold=np.concatenate([project(*act_quant(x[:,g*64:(g+1)*64]),w[g*64:(g+1)*64],s[g*2:(g+1)*2]) for g in range(2)],axis=1)
     expected=[gold,dequant_act(*act_quant(cache_x))]
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     record=dict(status='running',scope='two grouped output-projection weight slices and wide K32 QDQ',raw_macro=True,
         command=[sys.executable,*sys.argv],bf16_mismatch_limit=0)

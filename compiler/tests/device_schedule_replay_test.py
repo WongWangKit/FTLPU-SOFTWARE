@@ -48,6 +48,14 @@ def check(args, folder, name, kernel, *flags):
     text = schedule.read_text(encoding='utf8')
     assert 'ftlpu.stream.region' not in text and 'ftlpu.schedule.device_task' in text
     assert 'ftlpu.launch_calendar' in text and 'macro_domains' in text
+    if name == 'ffn':
+        for exe, flag, alias, diagnostic in (
+                (args.compile, '--input-stage', 'verified-schedule', 'unknown input stage'),
+                (args.opt, '--pipeline', 'ftlpu-verified-schedule-to-commands', 'unknown MLIR pipeline')):
+            result = subprocess.run([exe, flag, alias, '--input', schedule, '--output', command, *common],
+                                    capture_output=True, text=True)
+            if not result.returncode or diagnostic not in result.stderr or command.exists():
+                raise AssertionError(f"removed bypass {alias} was not rejected: {result.stderr}")
     lower(schedule, 'schedule-to-commands', command)
     assert 'ftlpu.command.device_task' in command.read_text(encoding='utf8')
     for stage, path in [('stream', stream), ('schedule', schedule), ('command', command)]:

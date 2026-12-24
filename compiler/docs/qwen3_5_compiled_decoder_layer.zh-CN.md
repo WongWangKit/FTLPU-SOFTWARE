@@ -1,3 +1,6 @@
+> 历史实验记录。下列逐段执行脚本、命令和 CTest 已退役，结果只供追溯。
+> 当前模型导入使用 `ftlpu_frontend.export_model`，短回归见 [统一回归说明](../../tools/model_status/REGRESSION.md)。
+
 # Qwen3.5 dense DeltaNet decoder 层验证
 
 ## 当前整层入口：单函数 Kernel IR 与共享子图识别

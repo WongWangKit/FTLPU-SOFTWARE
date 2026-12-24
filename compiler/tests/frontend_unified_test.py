@@ -185,3 +185,25 @@ def test_reject_disconnected_computation():
         extra.meta["val"] = x.meta["val"]
     with pytest.raises(ValueError, match="unconsumed operation"):
         import_exported_program(ep)
+
+
+@pytest.mark.parametrize("tokens", [1, 32])
+def test_delta_recurrence_state_and_precision(tokens):
+    from fx_gated_delta_rule_test import Recurrence
+
+    inputs = tuple([torch.ones(tokens, 64, dtype=torch.bfloat16) for _ in range(3)] +
+                   [torch.ones(tokens, 2) for _ in range(2)] + [torch.randn(64, 32)])
+    ep = torch.export.export(Recurrence(), inputs, strict=False)
+    module = import_exported_program(ep, state={"state": 1})
+    assert module.source.count("ftlpu.kernel.gated_delta_rule") == 1
+    assert module.abi["outputs"][1]["state_input"] == 5
+    with pytest.raises(ValueError, match="invalid state edge"):
+        import_exported_program(ep, state={"state": 0})
+
+    class RoundedCarry(Recurrence):
+        def forward(self, *args):
+            output, carry = super().forward(*args)
+            return output, carry.bfloat16().float()
+
+    with pytest.raises(ValueError, match="unsupported ATen operator"):
+        import_exported_program(torch.export.export(RoundedCarry(), inputs, strict=False))

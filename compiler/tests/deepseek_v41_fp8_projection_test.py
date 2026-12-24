@@ -1,4 +1,5 @@
 """Checkpoint Wkv through the shared linear projection lowering and FP8 IW."""
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -143,7 +144,7 @@ def main():
     ext = '.exe' if os.name == 'nt' else ''
     exe = lambda area, name: build / area / (name + ext)
     env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config),
                FTLPU_GRAPH_PROGRESS='1', FTLPU_SESSION_PROGRESS='1')
     try:
         def prepared_digests():

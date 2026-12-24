@@ -1,4 +1,5 @@
 """Layer-0 Wkv K32 projection with original FP8 weight bytes on the WS port."""
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -69,7 +70,7 @@ def main():
     ext = '.exe' if os.name == 'nt' else ''
     build = args.build_dir.resolve()
     env = {k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1', FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config))
     run([build/'compiler'/('ftlpu-compile'+ext), '--input',out/'kernel.mlir','--input-stage','kernel',
          '--target-config',args.target_config.resolve(),'--icu-compression','raw-macro','--mxm-execution','ws',
          '--output',out/'program.ftlpu'],out/'compile.log',env)

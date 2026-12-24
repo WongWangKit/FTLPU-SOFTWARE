@@ -1,4 +1,5 @@
 """Text router scoring from real pre-MoE outputs, checked against the official equation."""
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -70,7 +71,7 @@ if args.target_config:
     assert hashlib.sha256(target.read_bytes()).hexdigest() in {
         digest for path,digest in signatures.items() if Path(path).name=='target_config.json'}
 env = {k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide')
+env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(target))
 def execute(stage):
     compiler = Path(os.environ.get('ROUTER_TEST_COMPILER', build/'compiler/ftlpu-compile.exe'))
     run([compiler,'--input',stage/'kernel.mlir','--input-stage','kernel',

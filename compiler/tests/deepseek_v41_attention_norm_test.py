@@ -2,6 +2,7 @@
 
 This does not execute mHC or projection. C++ owns layout, ingress and scheduling.
 """
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -51,7 +52,7 @@ def main():
         input_npy=str(args.input_npy.resolve()),input_sha256=digest(args.input_npy),
         gamma_sha256=manifest['tensors']['attn_norm']['sha256'],command=[sys.executable,*sys.argv])
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config),
                FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:args.build_dir.resolve()/area/(name+ext)
     try:

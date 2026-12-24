@@ -1,16 +1,16 @@
 """H3 layer-0 pre-mask QK^T, one head, from accepted text or video QKV."""
 import argparse
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 
 import numpy as np
+import torch
 
 from minimax_h3_text_encoder_layer_test import (
     ROOT, REVISION, compare, file_hash, read_bf16, read_qkv, recorded_metrics, save_summary)
-from native_projection_device_test import module
+sys.path.insert(0, str(ROOT / "tools"))
+from run_fx_device import Scores, run_device
 from lpu32_trace_utilization import measure_model_compute
 
 
@@ -89,36 +89,16 @@ def run(args, report):
     m, depth = q.shape
     if depth > width:
         raise ValueError("this reference checks one physical reduction panel")
-    inputs = []
-    for name, data in (("q", q), ("k", k)):
-        path = out / (name + ".bf16")
-        (data.view("<u4") >> 16).astype("<u2").tofile(path)
-        inputs.append(str(path))
-    (out / "inputs.txt").write_text("\n".join(inputs) + "\n", encoding="utf-8")
-    (out / "kernel.mlir").write_text(module(m, depth, len(k), "transpose", "f32"), encoding="utf-8")
+    inputs = tuple(torch.from_numpy(data.copy()).bfloat16() for data in (q, k))
+    if not all(np.array_equal(t.float().numpy(), data) for t, data in zip(inputs, (q, k))):
+        raise ValueError("expected exact BF16 Q and K")
     ref = native_dot_reference(q, k, lanes)
     report.update(shape=list(ref.shape), logical_macs=m*depth*len(k),
                   input_shapes=[list(q.shape), list(k.shape)], phase="compiling")
-    save_summary(out, report)
-    env = {key: val for key, val in os.environ.items() if not key.startswith("FTLPU_")}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo")
-
-    def invoke(area, name, *argv):
-        exe = args.build.resolve() / area / (name + (".exe" if os.name == "nt" else ""))
-        path = out / (name + ".log")
-        with path.open("wb") as log:
-            child = subprocess.run([exe, *argv], cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT)
-        if child.returncode:
-            raise RuntimeError(name + ": " + path.read_bytes()[-900:].decode(errors="replace"))
-
-    invoke("compiler", "ftlpu-compile", "--input", "kernel.mlir", "--input-stage", "kernel",
-           "--target-config", args.target.resolve(), "--icu-compression", "raw-macro",
-           "--verify-icu-issues", "--output", "test.ftlpu")
-    if b"NMX2" not in (out / "test.ftlpu").read_bytes():
-        raise ValueError("missing native MXM image")
-    report.update(phase="executing", executable_sha256=file_hash(out / "test.ftlpu"))
-    save_summary(out, report)
-    invoke("runtime", "compiled_stage_file_runner", "test.ftlpu", "inputs.txt", "actual", "runtime.pipeline.csv")
+    run_device(Scores(), inputs, build=args.build, target=args.target, out=out)
+    if b"NMX2" not in (out / "program.ftlpu").read_bytes():
+        raise ValueError("missing native MXM program")
+    report.update(phase="checking", executable_sha256=file_hash(out / "program.ftlpu"))
     actual = np.fromfile(out / "actual.0.bin", "<f4").reshape(ref.shape)
     def metrics(expected):
         return compare(actual.ravel(), expected.ravel(), report["rtol"], report["atol"])
@@ -126,8 +106,6 @@ def run(args, report):
                   bit_differences=int(np.count_nonzero(actual.view("u4") != ref.view("u4"))),
                   output_sha256=file_hash(out / "actual.0.bin"), phase="runtime artifacts")
     save_summary(out, report)
-    invoke("runtime", "ftlpu_icu_program_export", "actual.runtime.ftlpu", "runtime_icu_programs",
-           "--pre-execution-dir", "actual.pre_execution", "--compute-imem-segments")
     report["runtime"] = recorded_metrics(args.target, out, f"H3 QK head {args.head}, {m} x {len(k)}")
     report["compute_utilization"] = measure_model_compute(
         out, report["runtime"]["output_ready_cycle"], target["throughput"]["mxms_per_hemisphere"],
@@ -155,7 +133,8 @@ if __name__ == "__main__":
         cli.error("invalid head or query offset")
     if not 0 <= args.head < 64 or not 1 <= args.tokens <= 320 or args.out.resolve() == args.source.resolve():
         cli.error("select a valid text head, prefix and separate output directory")
-    args.out.mkdir(parents=True, exist_ok=True)
+    if args.out.exists():
+        raise FileExistsError(args.out)
     report = dict(status="running", phase="inputs", revision=REVISION, tokens=args.tokens,
                   scope="Q @ K.T before scale, causal mask and softmax; BF16 operands, FP32 result",
                   head=args.head, kv_head=args.head//8, target_sha256=file_hash(args.target),
@@ -167,4 +146,5 @@ if __name__ == "__main__":
         report.update(status="failed", error=str(exc))
         raise
     finally:
-        save_summary(args.out, report)
+        if args.out.is_dir():
+            save_summary(args.out, report)

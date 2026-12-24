@@ -20,7 +20,7 @@
 #if FTLPU_HAS_NMX2_PROJECTION
 #include "ftlpu/compiler/Target/native_projection.hpp"
 #endif
-#include "ftlpu/compiler/Transforms/passes.hpp"
+#include "SchedulePipeline.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
@@ -67,7 +67,6 @@ enum class InputStage {
     Kernel,
     Stream,
     Schedule,
-    VerifiedSchedule,
     Command,
 };
 
@@ -111,7 +110,6 @@ InputStage parse_input_stage(const std::string& value)
     if (value == "kernel") return InputStage::Kernel;
     if (value == "stream") return InputStage::Stream;
     if (value == "schedule") return InputStage::Schedule;
-    if (value == "verified-schedule") return InputStage::VerifiedSchedule;
     if (value == "command") return InputStage::Command;
     throw std::runtime_error("unknown input stage: " + value);
 }
@@ -247,7 +245,7 @@ Args parse_args(int argc, char** argv)
     if (args.input.empty() || args.output.empty())
         throw std::runtime_error(
             "usage: ftlpu-compile --input in.mlir --output program.ftlpu "
-            "[--input-stage kernel|stream|schedule|verified-schedule|command] "
+            "[--input-stage kernel|stream|schedule|command] "
             "[--logical-inputs logical-tensor-files.txt (kernel input)] "
             "[--emit-plan (write symbolic Plan IR before physical allocation)] "
             "[--emit-device-tasks (output a manifest of images at planned drains)] "
@@ -619,23 +617,10 @@ try {
     }
     if (args.input_stage == InputStage::Kernel
         || args.input_stage == InputStage::Stream)
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_stream_to_schedule_pass(
-                args.ffn_schedule, args.attention_schedule,
-                args.pass_timing,
-                projectionRopeOverlapEnabled));
-    if (args.weight_bank >= 0
-        && args.input_stage != InputStage::Command)
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_assign_weight_bank_pass(
-                args.weight_bank));
-    // Direct lowering consumes the loop domains emitted by each operator.
-    // Schedule compression is a legacy compatibility path for pre-existing
-    // Command IR and must not participate in hardware command generation.
-    if (args.input_stage != InputStage::VerifiedSchedule
-        && args.input_stage != InputStage::Command)
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_verify_schedule_pass());
+        ftlpu::compiler::scheduleStream(passes, args.ffn_schedule, args.attention_schedule,
+                                        args.pass_timing, projectionRopeOverlapEnabled);
+    if (args.input_stage != InputStage::Command)
+        ftlpu::compiler::finishSchedule(passes, args.weight_bank, false, !args.emitDeviceTasks);
     if (args.emitDeviceTasks) {
         if (args.input_stage==InputStage::Command)
             throw std::invalid_argument("device-task emission requires a physical Schedule");
@@ -644,9 +629,6 @@ try {
         writeDeviceTaskImages(loweringModule,args.output,args.verify_icu_issues,args.deviceTaskInputs);
         return ftlpu::software::runtime::BinaryProgram{};
     }
-    if (args.input_stage != InputStage::Command)
-        passes.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_schedule_to_command_pass());
     if (args.pass_timing) llvm::errs() << "compile: running lowering and verification passes\n";
     if (mlir::failed(passes.run(loweringModule)))
         throw std::runtime_error("compiler lowering or schedule verification failed");

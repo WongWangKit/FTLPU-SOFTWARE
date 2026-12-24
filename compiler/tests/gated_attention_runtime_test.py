@@ -48,7 +48,7 @@ def main():
     expected.astype('<f4').tofile(out/'expected.f32.bin')
     subprocess.run([str(a.graph_compile.resolve()),'--input',str(logical),'--output',str(out/'schedule.mlir'),
         '--inputs-dir',str(out),'--target-config',str(a.target_config.resolve())],check=True)
-    subprocess.run([str(a.compile.resolve()),'--input',str(out/'schedule.mlir'),'--input-stage','verified-schedule',
+    subprocess.run([str(a.compile.resolve()),'--input',str(out/'schedule.mlir'),'--input-stage','schedule',
         '--output',str(out/'attention.ftlpu'),'--target-config',str(a.target_config.resolve())],check=True)
     subprocess.run([str(a.runner.resolve()),str(out/'attention.ftlpu'),str(out/'inputs.txt'),str(out/'actual'),str(out/'runtime.pipeline.csv')],check=True)
     actual=(np.fromfile(out/'actual.0.bin','<u2').astype(np.uint32)<<16).view(np.float32).reshape(x.shape)

@@ -13,14 +13,11 @@ def prepare(config, weights, hidden_file, output):
     import torch
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
     from export_hf_moe import load_hidden, load_moe_layer
-    from ftlpu_frontend.moe import recognize_moe, write_qwen3_next_operands
+    from export_hf_moe import export_moe
 
     module = load_moe_layer(config, weights)
     hidden = load_hidden(hidden_file, module.gate.hidden_dim)
-    kernel = recognize_moe(module, hidden)
-    output.mkdir(parents=True, exist_ok=True)
-    kernel.write(output / "moe.kernel.mlir")
-    write_qwen3_next_operands(kernel, output / "operands.bf16")
+    export_moe(module, hidden, output)
 
     with torch.inference_mode():
         flat = hidden.flatten(0, 1)

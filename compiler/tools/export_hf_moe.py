@@ -2,6 +2,8 @@
 """Export a standalone real HF MoE submodule to the FTLPU Kernel dialect."""
 
 import argparse
+import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +12,7 @@ from safetensors.torch import load_file
 from transformers import AutoConfig
 from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextSparseMoeBlock
 
-from ftlpu_frontend.moe import recognize_moe, write_qwen3_next_operands
+from ftlpu_frontend import export_model
 
 
 def load_moe_layer(config_path: Path, weights: Path):
@@ -31,6 +33,20 @@ def load_hidden(path: Path, width: int):
     return torch.from_numpy(words.view(np.int16)).view(torch.bfloat16).reshape(1, -1, width)
 
 
+def export_moe(module, hidden, output):
+    """Keep the standalone operand format, but obtain its order from FX bindings."""
+    export_model(module, output, example_inputs=(hidden,), materialize_inputs=True)
+    abi = json.loads((output / "bindings.json").read_bytes())
+    if abi["boundary"] != "qwen3_next_moe":
+        raise ValueError("expected a verified Qwen3-Next MoE boundary")
+    files = (output / "inputs.txt").read_text(encoding="utf8").splitlines()
+    shutil.copyfile(output / "model.kernel.mlir", output / "moe.kernel.mlir")
+    with (output / "operands.bf16").open("xb") as dest:
+        for file in files:
+            with Path(file).open("rb") as src:
+                shutil.copyfileobj(src, dest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="local HF config directory")
@@ -41,10 +57,7 @@ def main():
     args = parser.parse_args()
     module = load_moe_layer(args.config, args.weights)
     hidden = load_hidden(args.hidden, module.gate.hidden_dim)
-    kernel = recognize_moe(module, hidden)
-    args.output.mkdir(parents=True, exist_ok=True)
-    kernel.write(args.output / "moe.kernel.mlir")
-    write_qwen3_next_operands(kernel, args.output / "operands.bf16")
+    export_moe(module, hidden, args.output)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,15 @@
 """Small BF16 QK transpose products. No softmax, selection, cache or model weights."""
 import argparse
-import os
 from pathlib import Path
-import subprocess
 import sys
-from types import SimpleNamespace
+
+import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT/"compiler/tests"))
 sys.path.insert(0, str(ROOT/"tools"))
-from native_projection_device_test import run_case
 import model_evidence as proof
 import run_model_tests as runner
+from run_fx_device import Scores, run_device
 
 
 def main():
@@ -23,26 +21,16 @@ def main():
     args = cli.parse_args()
     m, k, n = args.shape
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    tools = SimpleNamespace(target_config=args.target_config,
-                            compile=runner.executable(args.build_dir,"Release","compile"),
-                            runner=runner.executable(args.build_dir,"Release","stage"))
-    # run_case constructs the exact CPU reference and verifies direct CModel output.
-    run_case(tools, out, m, k, n, "transpose", "f32")
-    env = {k:v for k,v in os.environ.items() if not k.startswith("FTLPU_")}
-    env["FTLPU_FILE_RUNNER_MODEL_SESSION"]="1"
-    replay = subprocess.run([tools.runner, out/"projection.ftlpu", out/"inputs.txt",
-                             out/"actual", out/"runtime.pipeline.csv"], env=env,
-                            check=True, text=True, stdout=subprocess.PIPE)
-    print(replay.stdout, flush=True)
-    proof.require("sxm_architecture=fifo" in replay.stdout.split(), "回放未确认 FIFO 架构")
-    proof.require("host_operations=0" in replay.stdout.split(), "回放包含主机运算或缺统计")
-    expected = (out/f"transpose-direct-{k}-{n}-None.0.bin").read_bytes()
-    proof.require(len(expected) == m*n*4 and (out/"actual.0.bin").read_bytes() == expected,
-                  "回放结果与已核验的直接执行不同")
-    subprocess.run([runner.executable(args.build_dir,"Release","export"), out/"actual.runtime.ftlpu",
-                    out/"runtime_icu_programs", "--compute-imem-segments",
-                    "--pre-execution-dir", out/"actual.pre_execution"], check=True)
+    # Exact integers preserve the independent reference and historical input bytes.
+    i, j, c = torch.arange(m)[:, None], torch.arange(k), torch.arange(n)
+    query = ((i * 7 + j * 3 + j // 9) % 11 - 5).bfloat16()
+    j = j[:, None]
+    key = ((j * 5 + c * 7 + j // 5 + c // 3) % 13 - 6).t().contiguous().bfloat16()
+    actual, = run_device(Scores(), (query, key), build=args.build_dir, target=args.target_config, out=out)
+    expected = (query.int() @ key.int().t()).float().numpy().tobytes()
+    proof.require(actual.read_bytes() == expected, "device QK result differs from exact integer reference")
+    for name, source in zip(("x.bin","w.bin"), (out/"inputs.txt").read_text(encoding="utf8").splitlines(), strict=True):
+        (out/name).write_bytes(Path(source).read_bytes())
     runner.write_json(out/"summary.json", dict(shape=args.shape, exact_fp32=m*n, host_operations=0,
                                               target_hash=runner.digest(args.target_config)))
 

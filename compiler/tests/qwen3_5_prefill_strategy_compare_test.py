@@ -4,6 +4,7 @@ Only equations, test input serialization and independent references live here.
 C++ owns all layouts, transfers, ICU generation and scheduling. This first
 comparison intentionally supports only a single seq32 chunk with zero State.
 """
+from device_target import sxm_architecture
 import argparse
 import csv
 import hashlib
@@ -18,7 +19,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from qwen3_5_logical_graph import LogicalGraph
-from qwen3_5_compiled_layer import bf16
+from import_hf_decoder_layer import bf16
 from qwen3_5_decode_gdn_attention_test import run
 from causal_exp_difference_runtime_test import causal_exp_source
 from weighted_gram_runtime_test import scaled_weighted_gram_source, weighted_cross_gram_source
@@ -251,7 +252,7 @@ def main():
         if not a.validate_only:
             (out/'summary.json').write_text(json.dumps(dict(status='running',strategy=strategy)))
             assert contract['runner_sha256']==digest(exe('runtime','compiled_stage_file_runner')), 'Runner changed; recompile comparison'
-            os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_SESSION_PROGRESS='1')
+            os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_SESSION_PROGRESS='1')
             run([exe('runtime','compiled_stage_file_runner'),binary,out/'inputs.txt',out/'actual',out/'runtime.pipeline.csv'],out/'execution.log')
             run([exe('runtime','ftlpu_icu_program_export'),out/'actual.runtime.ftlpu',out/'runtime_icu_programs','--pre-execution-dir',out/'actual.pre_execution'],out/'export.log')
         validate(out,fixture,manifest,strategy)

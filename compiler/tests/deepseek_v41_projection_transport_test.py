@@ -1,4 +1,5 @@
 """Native MXM hemisphere-interleaved results feeding VXM reduction and token-lane QDQ."""
+from device_target import sxm_architecture
 import argparse
 import json
 import os
@@ -29,7 +30,7 @@ def main():
     quantized=m.op('requantized','block_fp8_qdq',[y],(32,128))
     m.write([y,reduced,quantized])
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1',FTLPU_SESSION_PROGRESS='1')
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     record=dict(status='running',scope='projection-to-reduction and projection-to-QDQ transport primitive; fixture activation already QDQ',raw_macro=True,command=[sys.executable,*sys.argv])
     try:

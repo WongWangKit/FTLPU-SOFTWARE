@@ -1,4 +1,5 @@
 """Native shared attention core: D512 latent KV and an observable per-head sink."""
+from device_target import sxm_architecture
 import argparse
 import json
 import os
@@ -89,7 +90,7 @@ def main():
       }}
     }}''')
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config),FTLPU_GRAPH_PROGRESS='1')
     ext='.exe' if os.name=='nt' else ''
     exe=lambda area,name:args.build_dir.resolve()/area/(name+ext)
     result=dict(status='running',scope='SWA core only; Q/KV are fixtures, no projections',

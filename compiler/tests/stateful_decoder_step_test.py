@@ -15,7 +15,8 @@ from activation_batch_matmul_test import compile_graph,run
 from deepseek_v41_qkv_norm_test import trace_times
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_qkv_conv_prefill_test import compare
-from qwen3_5_compiled_layer import load_imported_layer,bf16
+from qwen3_5_weights import load_imported_layer
+from import_hf_decoder_layer import bf16
 from qwen3_5_reference import Qwen35DeltaState,linear_decoder_layer
 from qwen3_5_full_attention import load as load_full,quantize
 from glm4_prefill_fixture import load_inputs

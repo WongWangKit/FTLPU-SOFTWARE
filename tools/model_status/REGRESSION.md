@@ -37,7 +37,19 @@ python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir bui
 python -B tools/model_status/status.py build
 ```
 
-QK 单算子使用合成 BF16 输入、FP32 输出，核验直接执行和 ModelSession 的逐字节一致性、零主机算子、实际流水与 ICU 文件。性能由输入载入、设备调用、最终回读边界及拓扑自动计算。Qwen4 和 DS 采用 513 个候选，分别使用 4 和 32 个查询向量。H3 使用 S8 单头。仅覆盖缩放前点积，不能推断已完成打分聚合、Top512、稀疏 KV 或联合注意力。
+QK 单算子使用合成 BF16 输入、FP32 输出，从 PyTorch 模块经公共导入、编译和 ModelSession 执行，将实际结果与独立的精确整数点积逐字节比较。按目标、工具、输入及运行产物摘要校验，并检查零主机算子、实际流水与 ICU 指令。性能由输入载入、设备调用、最终回读边界及拓扑自动计算。Qwen4 和 DS 采用 513 个候选，分别使用 4 和 32 个查询向量。H3 使用 S8 单头。仅覆盖缩放前点积，不能推断已完成打分聚合、Top512、稀疏 KV 或联合注意力。
+
+### 短回归边界
+
+公共静态算子测试通过 tools/run_fx_device.py 调用 export_model，使用 materialize_inputs=True 按绑定顺序落盘。执行器加载程序和绑定，调用 ModelSession 并导出实际 ICU。请为每次运行选择新的空路径。QK、小型 HC 投影和单头 QK 共享此实现。真实权重投影仍须另外准备经过校验的分片或合法上游 QKV。
+
+下列命令测试 LPU32 上给定 Q、K、V、衰减、更新门和非零初态的两头递推。S32 与 S1 均以 BF16 输出、FP32 状态验收。第二次调用读入上次设备状态文件。该测试不含投影、卷积或卷积状态，不计入 Qwen4 完整 GDN 通过数。
+
+    python -B compiler/tests/fx_gated_delta_rule_test.py --build <LPU32构建目录> --target <FIFO目标JSON> --out tmp/recurrence-smoke
+
+构建目录与目标文件应替换为本机配对的配置。上述命令和五个 QK 用例依赖可用的 PyTorch 环境。只接受精确匹配的静态递推图，改变循环内舍入或状态类型必须重新验证。
+
+### 保留的专项入口
 
 DS 的 R05 与 DS-P-L0-MAX 验证 Prefill 到 MoE 输入。R06 复用 L14 的逻辑参考输入，只允许转置架构区别于旧夹具，实际编译与执行显式传入 FIFO 目标并单独保存结果。对应 MAX 用例需独立夹具。R07 仍需 H3 完整 DiT 块执行入口。其余已有专项脚本或历史结果若没有统一证据检查器，仍标待接入。硬件 L0 和公共算子 L1 使用同一命令加 `--case L0 --case L1`，按配置独立显示。修改公共 lowering 后两配置都要复测。
 

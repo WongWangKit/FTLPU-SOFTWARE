@@ -13,7 +13,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from qwen3_5_compiled_layer import bf16, load_imported_layer
+from import_hf_decoder_layer import bf16
+from qwen3_5_weights import load_imported_layer
 from qwen3_5_logical_graph import LogicalGraph
 from qwen3_5_reference import causal_depthwise_conv1d
 

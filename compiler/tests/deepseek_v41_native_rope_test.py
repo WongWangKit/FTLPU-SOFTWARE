@@ -1,4 +1,5 @@
 """Standalone interleaved RoPE through the same C++ lowering as connected SWA."""
+from device_target import sxm_architecture
 import argparse
 import json
 import os
@@ -87,7 +88,7 @@ def main():
     expected=reference(x,1);inverse=reference(expected,-1)
     ext='.exe' if os.name=='nt' else '';exe=lambda area,name:a.build_dir.resolve()/area/(name+ext)
     env={k:v for k,v in os.environ.items() if not k.startswith('FTLPU_')}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE='wide',FTLPU_GRAPH_PROGRESS='1')
+    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION='1',FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(a.target_config),FTLPU_GRAPH_PROGRESS='1')
     record=dict(status='running',relative_l2_limit=.001,scope='forward and inverse partial RoPE',
                 synthetic=a.synthetic,shape=list(x.shape),rotary_dim=a.rotary_dim,rotary_offset=a.rotary_offset,
                 position_offset=a.position_offset,rope_tile_overlap=a.rope_tile_overlap,half_split=a.half_split,theta=a.theta)

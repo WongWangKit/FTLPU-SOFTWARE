@@ -6,16 +6,16 @@ import subprocess
 import sys
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from resident_schedule import Schedule,attr,parse_attr,CompiledType
+from sr_copy_fixture import Schedule,attr,parse_attr,CompiledType
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('opt','compile','runner','output-dir'):p.add_argument('--'+name,type=Path,required=True)
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
-    probe=out/'probe.schedule.mlir'
+    probe=out/'probe.kernel.mlir'
     subprocess.run([str(a.opt.resolve()),'--input',str(Path(__file__).parent/'Inputs/command_bf16_binary_test.kernel.mlir'),
-                    '--pipeline','ftlpu-kernel-to-schedule','--output',str(probe)],check=True)
+                    '--pipeline','ftlpu-verify-kernel','--output',str(probe)],check=True)
     header=probe.read_text().splitlines()[0]
     target=parse_attr(header[header.index('ftlpu.target = ')+15:-3])
     rng=np.random.default_rng(35516)
@@ -39,7 +39,7 @@ def main():
         if 'ftlpu.schedule.native_vxm_frames' in source:raise AssertionError('raw SR route emitted a VXM instruction')
         prefix=out/name;ir=prefix.with_suffix('.schedule.mlir');ir.write_text(source,encoding='utf-8')
         binary=prefix.with_suffix('.ftlpu')
-        subprocess.run([str(a.compile.resolve()),'--input',str(ir),'--input-stage','verified-schedule','--output',str(binary)],check=True)
+        subprocess.run([str(a.compile.resolve()),'--input',str(ir),'--input-stage','schedule','--output',str(binary)],check=True)
         # Include all bit patterns, including NaNs: no decode/re-encode is allowed.
         data=rng.integers(0,256,shape[0]*shape[1]*planes,dtype=np.uint8).tobytes()
         path=prefix.with_suffix('.input.bin');path.write_bytes(data)

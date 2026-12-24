@@ -15,7 +15,8 @@ import numpy as np
 
 from activation_batch_matmul_test import LogicalGraph, compile_graph, run
 from projection_solve_overlap_test import trace_metrics
-from qwen3_5_compiled_layer import bf16, load_imported_layer
+from import_hf_decoder_layer import bf16
+from qwen3_5_weights import load_imported_layer
 from qwen3_5_decode_gdn_attention_test import initial_state
 from qwen3_5_qkv_conv_prefill_test import compare
 from qwen3_5_reference import causal_depthwise_conv1d

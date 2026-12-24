@@ -10,7 +10,7 @@
 #include "ftlpu/compiler/Target/icu_compression.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
-#include "ftlpu/compiler/Transforms/passes.hpp"
+#include "SchedulePipeline.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -194,7 +194,6 @@ Args parse_args(int argc, char** argv)
                                  "ftlpu-stream-to-compressed-schedule|"
                                  "ftlpu-stream-to-schedule|"
                                  "ftlpu-kernel-to-commands|ftlpu-schedule-to-commands|"
-                                 "ftlpu-verified-schedule-to-commands|"
                                  "ftlpu-compress-schedule|ftlpu-verify-schedule|ftlpu-verify-plan|ftlpu-kernel-to-plan|ftlpu-plan-to-tensor|ftlpu-tensor-to-stream|ftlpu-verify-stream|ftlpu-tensor-to-schedule] "
                                  "[--kernel-input source.mlir] [--logical-input-list parameters.txt (Plan -> Tensor, one path per argument)] "
                                  "[--ffn-schedule tail|fused] "
@@ -380,8 +379,7 @@ try {
         args.ffn_schedule == ftlpu::compiler::FfnScheduleStrategy::Fused ? "fused" : "tail"));
     const bool producesCommands =
         args.pipeline == "ftlpu-kernel-to-commands"
-        || args.pipeline == "ftlpu-schedule-to-commands"
-        || args.pipeline == "ftlpu-verified-schedule-to-commands";
+        || args.pipeline == "ftlpu-schedule-to-commands";
     const bool producesDirectSchedule =
         args.pipeline == "ftlpu-kernel-to-schedule"
         || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
@@ -442,9 +440,11 @@ try {
             auto function=*funcs.begin();
             if (function->hasAttr("ftlpu.bound_tensor_graph") || function->hasAttr("ftlpu.bound_native_tensor")) {
                 pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_tensor_to_stream_pass());
-                if (args.pipeline=="ftlpu-tensor-to-schedule")
-                    pm.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_stream_to_schedule_pass(
-                    args.ffn_schedule,args.attention_schedule,args.pass_timing,projectionRopeOverlapEnabled));
+                if (args.pipeline=="ftlpu-tensor-to-schedule") {
+                    ftlpu::compiler::scheduleStream(pm, args.ffn_schedule, args.attention_schedule,
+                                                    args.pass_timing, projectionRopeOverlapEnabled);
+                    ftlpu::compiler::finishSchedule(pm, args.weight_bank, false, false);
+                }
             } else throw std::runtime_error("scheduling requires a bound Tensor from Plan -> Tensor");
         }
         if (mlir::failed(pm.run(*module))) return 1;
@@ -475,7 +475,6 @@ try {
         && args.pipeline != "ftlpu-stream-to-schedule"
         && args.pipeline != "ftlpu-kernel-to-commands"
         && args.pipeline != "ftlpu-schedule-to-commands"
-        && args.pipeline != "ftlpu-verified-schedule-to-commands"
         && args.pipeline != "ftlpu-compress-schedule"
         && args.pipeline != "ftlpu-verify-schedule") {
         throw std::runtime_error("unknown MLIR pipeline: " + args.pipeline);
@@ -496,42 +495,13 @@ try {
         || args.pipeline == "ftlpu-stream-to-compressed-schedule"
         || args.pipeline == "ftlpu-stream-to-schedule"
         || args.pipeline == "ftlpu-kernel-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_stream_to_schedule_pass(
-                args.ffn_schedule, args.attention_schedule,
-                args.pass_timing,
-                projectionRopeOverlapEnabled));
-    if (args.weight_bank >= 0
-        && (args.pipeline == "ftlpu-kernel-to-schedule"
-            || args.pipeline == "ftlpu-kernel-to-commands"
-            || args.pipeline == "ftlpu-stream-to-uncompressed-schedule"
-            || args.pipeline == "ftlpu-stream-to-compressed-schedule"
-            || args.pipeline == "ftlpu-stream-to-schedule"
-            || args.pipeline == "ftlpu-schedule-to-commands"
-            || args.pipeline == "ftlpu-verified-schedule-to-commands"))
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_assign_weight_bank_pass(
-                args.weight_bank));
-    if (!producesCommands && !producesDirectSchedule
-        && (args.pipeline == "ftlpu-stream-to-compressed-schedule"
-            || args.pipeline == "ftlpu-compress-schedule"))
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_compress_schedule_pass());
-    if (args.pipeline == "ftlpu-kernel-to-schedule"
-        || args.pipeline == "ftlpu-kernel-to-commands"
-        || args.pipeline == "ftlpu-schedule-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_verify_schedule_pass());
-    if (args.pipeline == "ftlpu-verify-schedule")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_verify_schedule_pass());
-    if (args.pipeline == "ftlpu-kernel-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_schedule_to_command_pass());
-    if (args.pipeline == "ftlpu-schedule-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(ftlpu::compiler::create_lower_schedule_to_command_pass());
-    if (args.pipeline == "ftlpu-verified-schedule-to-commands")
-        pass_manager.addNestedPass<mlir::func::FuncOp>(
-            ftlpu::compiler::create_lower_schedule_to_command_pass());
+        ftlpu::compiler::scheduleStream(pass_manager, args.ffn_schedule, args.attention_schedule,
+                                        args.pass_timing, projectionRopeOverlapEnabled);
+    const bool compress = args.pipeline == "ftlpu-stream-to-compressed-schedule" ||
+                          args.pipeline == "ftlpu-compress-schedule";
+    if (producesDirectSchedule || producesCommands || compress || args.pipeline == "ftlpu-verify-schedule")
+        ftlpu::compiler::finishSchedule(pass_manager,
+            args.pipeline == "ftlpu-verify-schedule" ? -1 : args.weight_bank, compress, producesCommands);
     if (mlir::failed(pass_manager.run(*module))) return 1;
     if (deferVerificationUntilCompressed
         && mlir::failed(mlir::verify(*module)))
