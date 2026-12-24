@@ -2052,9 +2052,32 @@ Tensor pairedRowView(const Tensor &value) {
         if (auto axis=operation->getAttrOfType<mlir::StringAttr>("planned_residual_lane_axis");
             axis && axis.getValue()=="channel")
           return {lowerSingleTokenHc(name,arguments,true)};
+        // For short sequences on wide words, keep the channels on lanes
+        // when the coefficients are constants and each head has whole words.
+        // Every token is independent, including the final short tile.
+        const bool expansion=llvm::isa<fc::kernel::HcPostOp>(operation);
+        const auto &residual=arguments[expansion?1:0];
+        const I word=target.memory().bytes_per_word, hidden=residual.shape.back();
+        if((expansion || llvm::isa<fc::kernel::HcPreOp>(operation)) &&
+           word>32 && live<32 && hidden%word==0 && hidden/word<=target.memory().words_per_bank &&
+           arguments.back().external() && (!expansion || arguments[2].external())) {
+          std::vector<Tensor> rows;
+          for(I token=0;token<live;++token) {
+            std::vector<Tensor> parts;
+            for(const auto &arg:arguments) {
+              auto shape=arg.shape;shape.front()=1;
+              const I width=arg.size()/live;
+              parts.push_back(view(arg,range(width,token*width),shape));
+            }
+            auto result=lowerSingleTokenHc(name+".t"+std::to_string(token),parts,expansion);
+            result.shape={1,result.size()};
+            rows.push_back(result);
+          }
+          auto result=concat(rows);
+          result.shape=outputs.front().shape;
+          return {result};
+        }
         if(live==1 && llvm::isa<fc::kernel::HcPreOp>(operation)) {
-          const auto hidden=arguments[0].shape.back();
-          const auto word=target.memory().bytes_per_word;
           if(hidden%word==0 && hidden/word<=target.memory().words_per_bank)
             return {lowerSingleTokenHc(name,arguments,false)};
         }
@@ -2072,11 +2095,11 @@ Tensor pairedRowView(const Tensor &value) {
         std::vector<Tensor> result;
         if(auto op=llvm::dyn_cast<fc::kernel::HcMixesOp>(operation))
           result=lowerHcMixes(name,arguments,op.getIterations(),op.getEpsilon().convertToFloat(),op.getNormEpsilon().convertToFloat());
-        else if(llvm::isa<fc::kernel::HcPreOp>(operation))result={lowerHcPre(name,arguments[0],arguments[1])};
+        else if(llvm::isa<fc::kernel::HcPreOp>(operation))result={lowerHcPre(name,arguments[0],arguments[1],live)};
         else {
           auto tile=operation->getAttrOfType<mlir::IntegerAttr>("planned_residual_channel_tile");
           if (!tile) throw std::runtime_error("mHC Post requires the saved residual channel tile");
-          result={lowerHcPost(name,arguments,tile.getInt())};
+          result={lowerHcPost(name,arguments,tile.getInt(),live)};
         }
         if(live!=padded)for(auto &value:result) {
           auto shape=value.shape;shape[0]=live;
@@ -2890,13 +2913,21 @@ Tensor pairedRowView(const Tensor &value) {
         const I word=target.memory().bytes_per_word;
         const I depth=target.memory().words_per_bank;
         const I k=delta.getKeyDim(),v=delta.getValueDim();
-        // Fixed ports keep full FP32 state. Never silently choose the
-        // old BF16 reload or a chunk algorithm with a different order.
-        if(word==32 && v%word==0 && k%word==0 && heads*k*(v/word)<=depth &&
-           input[0].shape[0]*heads*k<=depth && k<=fc::native::maxResidentRows &&
-           8*heads*(v/word)*input[0].shape[0]<=target.icu_memory().vxm_imem_depth &&
-           !policies.get("ftlpu.vector_bf16_spill"))
+        const I columns=(v+word-1)/word, tokens=input[0].shape[0];
+        const auto spill=policies.getAs<mlir::BoolAttr>("ftlpu.vector_bf16_spill");
+        // Let Plan bind the recurrence's scalar and packed ports together.
+        // The explicit decode reload contract must survive region selection.
+        if((heads==1 || v%word==0) && heads*k*columns<=depth &&
+           tokens*heads*k<=depth && k<=fc::native::maxResidentRows &&
+           8*heads*columns*tokens<=target.icu_memory().vxm_imem_depth)
           return add(name,source,input,outputs);
+        // A partial V word must never alias the next head. Partition
+        // independent heads into ordinary one-head fixed-port regions.
+        if(heads>1 && v%word && k*columns<=depth && tokens*k<=depth &&
+           k<=fc::native::maxResidentRows && 8*columns*tokens<=target.icu_memory().vxm_imem_depth)
+          return splitDeltaHeads(name,input,heads,k,v);
+        if(tokens==1 && spill && spill.getValue())
+          throw std::runtime_error("GDN BF16 reload requires a resident fixed-port scan");
         return nativeDeltaScan(name,input,heads,k,v);
       }
       if(strategy && strategy.getValue()=="tokenwise")
@@ -3940,7 +3971,9 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
           "invalid short biased attention plan");
   if (planner.residentHeadRotary || gatedProjection || planner.shortVideoIngress || planner.videoEgress || planner.shortBiasedAttention) {
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
-    if(gatedProjection || planner.shortVideoIngress || planner.videoEgress || planner.shortBiasedAttention) policies.set("ftlpu.native_output_pieces",streamVxm);
+    if(gatedProjection || planner.shortVideoIngress || planner.videoEgress || planner.shortBiasedAttention ||
+       !function.getOps<fc::kernel::HcPostOp>().empty() || !function.getOps<fc::kernel::HcPreOp>().empty())
+      policies.set("ftlpu.native_output_pieces",streamVxm);
     policies.set("ftlpu.sxm_wide",streamVxm);
     policies.set("ftlpu.vector_fp32_ingress",streamVxm);
     policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
@@ -4578,7 +4611,14 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     done.insert(group);
   };
   std::vector<Tensor> finals;
-  for (auto value : function.front().getTerminator()->getOperands()) {materialize(value); finals.push_back(values.find(value)->second);}
+  for(auto value:function.front().getTerminator()->getOperands())materialize(value);
+  for (auto value : function.front().getTerminator()->getOperands()) {
+    const auto &tensor=values.find(value)->second;
+    auto *owner=value.getDefiningOp();
+    if(owner && llvm::isa<fc::kernel::HcPreOp,fc::kernel::HcPostOp,fc::kernel::HcMixesOp>(owner))
+      finals.push_back(planner.publicTokenRows("export"+std::to_string(finals.size()),tensor));
+    else finals.push_back(tensor);
+  }
   if(independent && !planner.usedIndependentScales)
     throw std::runtime_error("unsupported independent W8 projection geometry");
   for (auto [i, result] : llvm::enumerate(finals)) {

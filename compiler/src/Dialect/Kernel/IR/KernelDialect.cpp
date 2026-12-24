@@ -75,6 +75,17 @@ LogicalResult MatmulOp::verify()
     if (!std::isfinite(getRhsScale().convertToDouble())
         || getRhsScale().convertToDouble() <= 0.0)
         return emitOpError("requires a finite positive rhs_scale");
+    if (getOperation()->hasAttr("rhs_block_size")) {
+        auto block=getOperation()->getAttrOfType<IntegerAttr>("rhs_block_size");
+        auto scales=getOperation()->getAttrOfType<DenseF32ArrayAttr>("rhs_block_scales");
+        if (!block || block.getInt()<=0 || !scales || !rhs_type.getElementType().isInteger(8) ||
+            getRhsScale().convertToDouble()!=1. || getN()<=0 || getK()<=0)
+            return emitOpError("requires static W8 blocks, a scale table and unit rhs_scale");
+        const int64_t side=block.getInt(), rows=1+(getN()-1)/side, cols=1+(getK()-1)/side;
+        if (scales.size()/rows!=cols || scales.size()%rows ||
+            llvm::any_of(scales.asArrayRef(),[](float x){return !std::isfinite(x) || x<=0.f;}))
+            return emitOpError("invalid [N blocks,K blocks] scale grid");
+    }
     return success();
 }
 

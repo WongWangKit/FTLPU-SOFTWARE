@@ -2935,8 +2935,19 @@ void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &progr
     const BinaryBinding &binding =
         find_binding(program, BindingAccess::Output, output.binding_index);
     std::optional<std::vector<std::uint8_t>> hostData;
-    if (validate_fp16 || output.download_to_host)
+    if (auto request = ddr_outputs_.find(output.value); request != ddr_outputs_.end()) {
+      // Publish a fresh snapshot only after all DMA stores have completed.
+      // A diagnostic host download must reuse the same transfer.
+      auto snapshot = std::make_shared<StoredDdrBinding>();
+      snapshot->binding = binding;
+      snapshot->hardware = program.hardware;
+      snapshot->system = c2c_system_;
+      hostData = download_binding_through_c2c(binding, program.hardware, nullptr,
+                                              snapshot.get());
+      request->second = std::move(snapshot);
+    } else if (validate_fp16 || output.download_to_host) {
       hostData = download_binding_through_c2c(binding, program.hardware);
+    }
     if (validate_fp16 && is_16bit_float(binding.element_type)) {
       const auto &data = *hostData;
       for (std::size_t element = 0;

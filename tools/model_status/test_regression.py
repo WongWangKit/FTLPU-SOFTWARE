@@ -74,6 +74,9 @@ class Regression(unittest.TestCase):
         plan=reg.catalog(cases)
         self.assertIn("R07",{r["id"] for r in plan["core"]})
         self.assertIn("gap",plan["core"][-1])
+        l14 = next(r for r in plan["core"] if r["id"] == "R06")
+        self.assertIn("gap", l14)
+        self.assertNotIn("script", l14)
         with self.assertRaisesRegex(reg.proof.MissingEvidence,"引用丢失"):
             reg.catalog([c for c in cases if c["key"]!="extra/qwen4/Q4-QK-32"])
 
@@ -177,8 +180,14 @@ class Regression(unittest.TestCase):
         (icu / "index.csv").write_text("active,file\n1,queue.csv\n")
         (icu / "queue.csv").write_text("opcode\nMEM_READ_MACRO\n")
         (self.data / "actual.runtime.ftlpu").write_bytes(b"validator fixture")
+        frontend = self.data/"frontend"
+        frontend.mkdir()
+        for name in ("capture.pt2", "capture_signature.json", "model.kernel.mlir"):
+            (frontend/name).write_bytes(b"validator fixture")
         for ident in ("R05", "DS-P-L0-MAX"):
-            for issue in ("control", "moe_input", "kv_state", "host"):
+            for issue in ("control", "moe_input", "kv_state", "host", "capture"):
+                count = 17 if issue == "capture" else 18
+                (frontend/"bindings.json").write_text(json.dumps(dict(boundary="forward", outputs=[{}]*count)))
                 with self.subTest(case=ident, issue=issue):
                     metrics = {name: dict(relative_l2=0., cosine=1.)
                                for name in ("moe_input", "kv_state")}
@@ -192,7 +201,7 @@ class Regression(unittest.TestCase):
                         self.assertEqual(reg.verify_special(ident, self.data)["status"], "passed")
                     else:
                         with self.assertRaisesRegex(reg.proof.MissingEvidence,
-                                                    "host_operations" if issue=="host" else issue):
+                                                    {"host":"host_operations", "capture":"18 captured"}.get(issue, issue)):
                             reg.verify_special(ident, self.data)
 
     def test_invalid_late_events_and_instructions(self):

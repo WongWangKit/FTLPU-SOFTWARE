@@ -56,15 +56,27 @@ public:
     }
     void recurrent(tensor::GatedDeltaRuleTaskOp task) {
         const auto config=task.getConfig();
+        const auto conversion=config.getAs<mlir::StringAttr>("ingress_conversion").getValue();
+        const bool truncate=conversion=="fp32_upper16_truncate";
         if(config.getAs<mlir::StringAttr>("lowering").getValue()!="direct_recurrent_scan" ||
-           config.getAs<mlir::StringAttr>("ingress_conversion").getValue()!="none" ||
+           (conversion!="none" && !truncate) ||
+           config.getAs<mlir::BoolAttr>("mxm_retrieval").getValue() ||
+           config.getAs<mlir::BoolAttr>("prefetch_next_state").getValue() ||
            !task.getQuery().getType().getElementType().isBF16() ||
            config.getAs<mlir::BoolAttr>("partition_heads").getValue())
             throw std::runtime_error("NVX1 recurrent scan needs mirrored BF16 vectors and FP32 state");
         const int64_t h=task.getHeads(),k=task.getKeyDim(),v=task.getValueDim();
         const int64_t word=target.memory().bytes_per_word;
         const int64_t tokens=task.getQuery().getType().getDimSize(0);
-        if(v%word)throw std::runtime_error("NVX1 recurrent V requires complete planar words");
+        if((h>1 && v%word) || (truncate && tokens!=1))
+            throw std::runtime_error("NVX1 requires isolated head words and single-token BF16 reloads");
+        const auto columns=(v+word-1)/word;
+        // A reload reads the high byte pair of an FP32 home. It is a
+        // view, not an RNE conversion. The state write remains FP32.
+        const auto read=[&](Port p) {
+            if(truncate && p.bytes()==4) {p.plane=2;p.width=2;}
+            return p;
+        };
         auto q=port(task.getQueryAllocations()),key=port(task.getKeyAllocations());
         auto value=port(task.getValueAllocations()),d=port(task.getDecayAllocations());
         auto beta=port(task.getBetaAllocations()),state=port(task.getStateAllocations());
@@ -74,17 +86,17 @@ public:
         // State [H*K,V] is column-major in MEM words. Keep all K terms
         // ordered inside a single FP32 feedback sequence for each V word.
         for(int64_t t=0;t<tokens;++t)for(int64_t head=0;head<h;++head)
-            for(int64_t c=0;c<v/word;++c) {
+            for(int64_t c=0;c<columns;++c) {
                 const auto gate=t*h+head;
-                const auto i=(c*h+head)*k, j=(head*(v/word)+c)*tokens+t;
+                const auto i=(c*h+head)*k, j=(head*columns+c)*tokens+t;
                 auto l=key.at(gate*k),y=next.at(i);
-                frame(3,(t?next:state).at(i),d.at(gate,0),scaled,k);
-                frame(3,l,scaled,sum,k,true);
-                frame(2,value.at(j),sum,delta,1);
-                frame(3,delta,beta.at(gate),sum,1);
-                frame(3,l,sum.at(0,0),outer,k);
-                frame(1,scaled,outer,y,k);
-                frame(3,q.at(gate*k),y,delta,k,true);
+                frame(3,read((t?next:state).at(i)),read(d.at(gate,0)),scaled,k);
+                frame(3,l,read(scaled),sum,k,true);
+                frame(2,value.at(j),read(sum),delta,1);
+                frame(3,read(delta),read(beta.at(gate)),sum,1);
+                frame(3,l,read(sum.at(0,0)),outer,k);
+                frame(1,read(scaled),read(outer),y,k);
+                frame(3,q.at(gate*k),read(y),delta,k,true);
                 frame(0,delta,{},out.at(j),1);
             }
         finish({q,key,value,d,beta,state},{out,next});

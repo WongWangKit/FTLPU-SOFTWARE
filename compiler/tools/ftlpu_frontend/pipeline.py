@@ -299,7 +299,7 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
             for spec in func["arguments"] + func["outputs"]})
         manifest["numerics"]["export_tensor_dtypes"] = sorted({
             DTYPES.get(dtype, dtype) for dtype in re.findall(
-                r"tensor<(?:[0-9]+x)*([a-z][a-z0-9]*)>",
+                r"tensor<(?:[0-9]+x)*([a-z][a-zA-Z0-9]*)>",
                 kernel.read_text(encoding="utf-8"))
         }) if module is not None else manifest["numerics"]["export_signature_dtypes"]
         write_json(output / "manifest.json", manifest)

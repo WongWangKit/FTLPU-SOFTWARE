@@ -1,18 +1,35 @@
 """Run the official H3 FL2VA DiT FFN from its modulated BF16 input boundary."""
 import argparse
+import csv
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from minimax_h3_attention_input_test import export_projection_plan, file_hash, record_h3_utilization, verify_connected_replay
-from minimax_h3_packed_swiglu import hardware_swiglu, packed_swiglu
-from wan_pre_ffn_test import Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_projection
-from wan_qkv_numeric_report import projection_k_page_width
-from wan_qkv_runtime_test import recorded_metrics
-from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "compiler/tools"), str(ROOT / "tools")]
+from import_hf_decoder_layer import SafeTensorFile
+from native_vector_reference import native_silu
+from wan_qkv_numeric_report import compare, ordered_projection, projection_k_page_width
+from ftlpu_frontend.quantized import BlockLinear, dequantized_nk, quantize_blocks
+from model_evidence import runtime_metrics
+from run_model_tests import digest as file_hash
+from run_fx_device import run_device
+from lpu32_trace_utilization import measure_model_compute
+
+
+class PackedFFN(torch.nn.Module):
+    def __init__(self, up_gate, down):
+        super().__init__()
+        self.up_gate = up_gate
+        self.down = down
+
+    def forward(self, x):
+        up, gate = self.up_gate(x).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
 
 
 class Projection:
@@ -28,22 +45,17 @@ class Projection:
     def stripes(self):
         for start in range(0, len(self.bits), self.tile):
             weight = (self.bits[start:start+self.tile].astype("<u4") << 16).view("<f4")
-            codes, scales = quantize(weight, self.tile)
+            codes, scales = quantize_blocks(weight, self.tile)
             yield start, weight, codes, scales
 
-    def append(self, graph, name, x):
+    def module(self):
         n, k = self.bits.shape
         codes = np.empty((k, n), dtype=np.int8)
         scales = []
         for start, _, stripe, scale in self.stripes():
             codes[:, start:start+stripe.shape[1]] = stripe
             scales.append(scale)
-        rhs = graph.constant(name + ".weight", codes, "i8")
-        rows = x["shape"][0]
-        attrs = f'm={rows}:i64,k={k}:i64,n={n}:i64,unit="MXM",' + scale_attributes(np.concatenate(scales))
-        acc = graph.op(name, "matmul", [x, rhs], attrs, [rows, n], "f32")
-        return graph.op(name + ".bf16", "vector_alu", [acc, acc],
-                        'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false', [rows, n], "bf16")
+        return BlockLinear(torch.from_numpy(codes.T), torch.from_numpy(np.concatenate(scales)), self.tile)
 
     def reference(self, inputs, page, native_lanes=None):
         hw, w8, fp = inputs
@@ -86,9 +98,9 @@ def run(args):
                   revision=prov["revision"], checkpoint_sha256=prov["subset_sha256"], target_sha256=file_hash(args.target),
                   input=str(args.input) if args.input else "seeded BF16 boundary", seed=None if args.input else args.seed,
                   shape=shape, inner=inner, persistent_state=[], weight_scale_block=tile,
-                  compiler_entry="connected Kernel and saved Plan", rtol=.008, atol=.00002, limit_relative_l2=.001)
+                  compiler_entry="torch.export / connected Kernel / ModelSession", rtol=.008, atol=.00002, limit_relative_l2=.001)
     def save():
-        destination = out/("rescore.json" if args.score_existing else "summary.json")
+        destination = out/"summary.json"
         path = destination.with_suffix(".tmp")
         path.write_text(json.dumps(report, indent=2))
         path.replace(destination)
@@ -98,53 +110,53 @@ def run(args):
         prefix = "transformer_blocks.0.ff."
         first = Projection(store, prefix+"net.0.proj.weight", (2*inner, width), tile)
         last = Projection(store, prefix+"net.2.weight", (width, inner), tile)
-        graph = Graph(out, verify_existing=args.score_existing)
-        boundary = graph.constant("ffn.input", bf16_bits(x.numpy()), "bf16")
-        report["input_sha256"] = file_hash(out/"ffn.input.bf16")
-        packed = first.append(graph, "ffn.w1", boundary)
-        y = last.append(graph, "ffn.w2", packed_swiglu(graph, packed))
-        graph.save([y])
-        plan_path = args.input_plan or out/"plan.mlir"
-        if args.score_existing:
-            report["compiler_entry"] = "rescored recorded device execution"
-        elif args.graph_entry:
-            report["compiler_entry"] = "logical graph to Schedule"
-        elif args.input_plan:
-            report["plan"] = dict(file=str(plan_path.resolve()), sha256=file_hash(plan_path))
-        else:
-            report["plan"] = export_projection_plan(args.build, args.target, out, 1, True, select_feasible=True)
-        save()
-        title = f"H3 DiT FFN S{args.tokens}"
-        if args.score_existing:
-            runtime = recorded_metrics(args.target, out, title)
-        else:
-            runtime = execute_graph(args.build, args.target, out, title, progress=True,
-                                    connected=not args.graph_entry,
-                                    input_plan=None if args.graph_entry else plan_path)
-            verify_connected_replay(out, report.get("plan"))
-        report["runtime"] = runtime
-        report["compute_utilization"] = record_h3_utilization(out, target, runtime, graph.nodes)
-        plan = json.loads((out/"graph_plan.json").read_bytes())
-        actual_bits = np.fromfile(out/"actual.0.bin", "<u2")
+        model = PackedFFN(first.module(), last.module())
+        stage = out / "device"
+        outputs = run_device(model, (x.bfloat16(),), build=args.build, target=args.target,
+                             out=stage, connected=True)
+        user, = (row for row in json.loads((stage/"bindings.json").read_bytes())["operands"]
+                 if row["kind"] == "USER_INPUT")
+        logical = (stage/"logical_inputs.txt").read_text(encoding="utf8").splitlines()
+        captured = Path(logical[user["index"]])
+        if captured.read_bytes() != x.bfloat16().view(torch.uint8).numpy().tobytes():
+            raise ValueError("captured FFN input does not match the reference")
+        report["input_sha256"] = file_hash(captured)
+        formats = set()
+        for manifest in (stage/"runtime_icu_programs").rglob("native_images.csv"):
+            with manifest.open(encoding="utf-8-sig", newline="") as stream:
+                formats.update(row["format"] for row in csv.DictReader(stream) if int(row["words"]) > 0)
+        if not {"NMX2", "NVX1"} <= formats:
+            raise ValueError("missing native FFN execution images")
+        report["plan"] = dict(file=str(stage/"plan.mlir"), sha256=file_hash(stage/"plan.mlir"))
+        report["runtime"] = runtime_metrics(stage)
+        report["compute_utilization"] = measure_model_compute(
+            stage, report["runtime"]["output_ready_cycle"], target["throughput"]["mxms_per_hemisphere"],
+            tile * tile, {"up_gate": args.tokens*width*2*inner, "down": args.tokens*inner*width},
+            vxm_slots=target["vxm"]["alus"])
+        plan = json.loads((stage/"graph_plan.json").read_bytes())
+        projections = list(dict.fromkeys(n["name"].split(".")[0] for n in plan["nodes"]
+                                         if ".page" in n["name"]))
+        if len(projections) != 2:
+            raise ValueError("expected two projection page families for reduction-order validation")
+        actual_bits = np.fromfile(outputs[0], "<u2")
         actual = (actual_bits.astype("<u4") << 16).view("<f4")
         if actual.size != x.numel() or not np.isfinite(actual).all():
             raise ValueError("invalid device FFN output")
         def projection_reference(projection, values, name):
-            resident = any(item.get("node") == name and item.get("partial_sum_home") == "mxm_accumulator"
-                           for item in plan.get("strategy_selections", []))
-            lanes = target["topology"]["lanes_per_tile"] if resident else None
+            lanes = target["topology"]["lanes_per_tile"]
             return projection.reference(values, projection_k_page_width(plan, name), lanes)
         inputs = []
-        for i, packed in enumerate(projection_reference(first, [x,x,x], "ffn.w1")):
+        for i, packed in enumerate(projection_reference(first, [x,x,x], projections[0])):
             up, gate = packed.chunk(2,dim=1)
             if i == 0:
-                inputs.append(hardware_swiglu(up, gate))
+                silu = torch.from_numpy(native_silu(gate.numpy())).bfloat16().float()
+                inputs.append((silu * up).bfloat16().float())
             elif i == 1:
                 inputs.append((F.silu(gate).bfloat16().float() * up).bfloat16().float())
             else:
                 inputs.append(F.silu(gate)*up)
         for name, ref in zip(("hardware_order_w8","pytorch_w8","checkpoint_fp32"),
-                             projection_reference(last, inputs, "ffn.w2")):
+                             projection_reference(last, inputs, projections[1])):
             if not torch.isfinite(ref).all():
                 raise ValueError("non-finite reference " + name)
             report[name] = compare(actual, ref.numpy().ravel(), report["rtol"], report["atol"])
@@ -174,11 +186,6 @@ if __name__ == "__main__":
     cli.add_argument("--target", type=Path, default=ROOT.parent/"FTLPU-CMODEL/config/ftlpu-max.json")
     cli.add_argument("--build", type=Path, default=ROOT/"build-max")
     cli.add_argument("--out", type=Path, required=True)
-    mode = cli.add_mutually_exclusive_group()
-    mode.add_argument("--input-plan", type=Path, help="replay a previously selected public Plan for this graph")
-    mode.add_argument("--graph-entry", action="store_true", help="compare the existing graph-to-Schedule entry")
-    mode.add_argument("--score-existing", action="store_true",
-                      help="verify the saved graph and every input before rescoring an actual device run")
     args = cli.parse_args()
     if args.tokens < 1:
         cli.error("--tokens must be positive")

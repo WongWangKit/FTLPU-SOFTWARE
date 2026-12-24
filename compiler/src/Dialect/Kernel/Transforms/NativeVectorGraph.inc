@@ -46,6 +46,43 @@ Tensor planarImmediateSum(const std::string &name,const Tensor &x) {
   return planarAlu(name,x,x,"multiply",true,1.f,"f32",true);
 }
 
+std::vector<Tensor> splitDeltaHeads(const std::string &name,const std::vector<Tensor> &x,
+                                    I heads,I k,I v) {
+  std::vector<Tensor> rows,states;
+  const I tokens=x[0].shape[0];
+  mlir::OpBuilder b(&context);
+  const auto loc=b.getUnknownLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> module=mlir::ModuleOp::create(loc);
+  auto tensor=[&](I m,I n,mlir::Type t){return mlir::RankedTensorType::get({m,n},t);};
+  auto q=tensor(tokens,k,b.getBF16Type()), value=tensor(tokens,v,b.getBF16Type());
+  auto gate=tensor(tokens,1,b.getF32Type()), state=tensor(k,v,b.getF32Type());
+  b.setInsertionPointToStart(module->getBody());
+  auto fn=b.create<mlir::func::FuncOp>(loc,"stage",b.getFunctionType(
+      {q,q,value,gate,gate,state},{value,state}));
+  b.setInsertionPointToStart(fn.addEntryBlock());
+  mlir::OperationState op(loc,fc::kernel::GatedDeltaRuleOp::getOperationName());
+  op.addTypes({value,state});
+  op.addOperands(fn.getArguments());
+  op.addAttribute("heads",b.getI64IntegerAttr(1));
+  op.addAttribute("key_dim",b.getI64IntegerAttr(k));
+  op.addAttribute("value_dim",b.getI64IntegerAttr(v));
+  auto *scan=b.create(op);
+  b.create<mlir::func::ReturnOp>(loc,scan->getResults());
+  std::string source;
+  llvm::raw_string_ostream stream(source);
+  module->print(stream);
+  stream.flush();
+  for(I head=0;head<heads;++head) {
+    auto get=[&](I i,I width){return sliceColumns(x[i],head*width,width);};
+    auto a=get(2,v),s=sliceRows(x[5],head*k,k);
+    Tensor y,next;y.shape=a.shape;y.dtype=a.dtype;next.shape=s.shape;next.dtype=s.dtype;
+    auto result=add(name+".head"+std::to_string(head),source,
+        {get(0,k),get(1,k),a,get(3,1),get(4,1),s},{y,next});
+    rows.push_back(result[0]);states.push_back(result[1]);
+  }
+  return {concat(rows,1),concat(states)};
+}
+
 std::vector<Tensor> nativeDeltaScan(const std::string &name,const std::vector<Tensor> &x,
                                     I heads,I k,I v) {
   const I tokens=x[0].shape[0],word=target.memory().bytes_per_word;

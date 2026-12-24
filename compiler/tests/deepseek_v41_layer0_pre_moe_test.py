@@ -15,9 +15,14 @@ import sys
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import model_evidence as proof
-from deepseek_v41_swa_test import Model
+import torch
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from ftlpu_frontend import export_model
+from deepseek_v41_pre_moe_module import PreMoE
+from deepseek_v41_swa_core_test import reference as swa_reference
+from deepseek_v41_qkv_reference import rope
 from deepseek_v41_mhc_test import reference as mixes_reference, collapse, expand, metric
-from deepseek_v41_layer_swa import build_swa, check_decode_outputs, load_cache
+from deepseek_v41_layer_swa import check_decode_outputs, load_cache
 from deepseek_v41_qkv_norm_test import run, trace_times
 from deepseek_v41_qkv_reference import REVISION, project_bf16_activation, project_grouped_bf16_activation
 from import_hf_decoder_layer import bf16, read_bf16
@@ -28,10 +33,27 @@ LAYER = 0
 def check_structure(out, graph):
     expected = {'q_a': (5120, 1280), 'kv_raw': (5120, 512),
                 'q_b': (1280, 32768), 'o_a': (4096, 8192), 'o_b': (8192, 5120)}
+    # Check each logical projection independently. Two different weights
+    # can have the same K. A concatenated column count cannot identify them.
+    families = {}
+    for node in graph['nodes']:
+        for page in node.get('native_projections', []):
+            if page.get('weight_dtype') != 'f8E4M3FN':
+                continue
+            region, _, suffix = node['name'].partition('.')
+            group = re.match(r'group(\d+)\.', suffix)
+            index = int(group[1]) if group else 0
+            families.setdefault(region, {}).setdefault(index, []).append(page)
+    proof.require(len(families) == len(expected), 'unexpected FP8 projection count')
     roles = {}
     for name, (k, n) in expected.items():
-        tasks = [p for node in graph['nodes'] if node['name'].startswith(name + '.')
-                 for p in node.get('native_projections', [])]
+        count = 8 if name == 'o_a' else 1
+        matches = [region for region, groups in families.items()
+                   if set(groups) == set(range(count)) and all(
+                       sum(row['n'] for row in rows) == n//count and all(row['k'] == k for row in rows)
+                       for rows in groups.values())]
+        proof.require(len(matches) == 1, f'invalid FP8 page domain for {name}')
+        tasks = [row for rows in families.pop(matches[0]).values() for row in rows]
         valid = bool(tasks) and sum(p['n'] for p in tasks) == n and all(
             p['kind'] == 'linear' and p['m'] == 32 and p['k'] == k and p['n'] % 64 == 0
             and p['rhs_scale_block_count'] == p['n'] // 32 * (k // 32) for p in tasks)
@@ -88,7 +110,6 @@ def main():
             return read_bf16(path, e['shape'])
         return np.fromfile(path, '<f4' if e['dtype'] == 'F32' else 'u1').reshape(e['shape'])
 
-    model = Model(out, quantize_activation=False)
     gold = {}
     values = {}
 
@@ -96,9 +117,6 @@ def main():
         if role in values:
             return values[role]
         value = load(role)
-        dtype = meta['tensors'][role]['dtype']
-        model.input(role, value, {'BF16': 'bf16', 'F32': 'f32',
-                                  'F8_E4M3': 'f8E4M3FN', 'F8_E8M0': 'f8E8M0FNU'}[dtype])
         values[role] = value
         return value
 
@@ -106,91 +124,104 @@ def main():
     x = bf16(np.zeros((t, 4, d), dtype='f4'))
     x[:, 0, :] = bf16(rng.normal(0, .3, (t, d)).astype('f4'))
     incoming = bf16(np.tile(np.array([1., 0., 0., 0.], dtype='f4'), (t, 1)))
-    model.input('residual_in', x)
-    model.input('incoming_pre', incoming)
 
-    def multiple(names, shapes, dtypes, opcode, operands, attrs):
-        for n, s, dt in zip(names, shapes, dtypes):
-            model.types[n] = model.ty(s, dt)
-        model.ops.append(','.join('%' + n for n in names) + ' = "ftlpu.kernel.' + opcode +
-                         '"(' + ','.join('%' + n for n in operands) + ') {' + attrs +
-                         '} : (' + ','.join(model.types[n] for n in operands) + ') -> (' +
-                         ','.join(model.types[n] for n in names) + ')')
-
-    def mixes(branch, source, reference):
+    def mixes(branch, reference):
         roles = ['hc_' + branch + '_' + r for r in ('fn', 'scale', 'base')]
         params = [parameter(r) for r in roles]
         names = [branch + '_' + r for r in ('pre', 'post', 'comb', 'mix_projection')]
-        multiple(names, [(t, 4), (t, 4), (t, 4, 4), (t, 24)], ['bf16'] * 4, 'hc_mixes',
-                 [source] + roles,
-                 'iterations=20:i64,epsilon=1.0e-6:f32,norm_epsilon=1.0e-20:f32,'
-                 'ftlpu.logical_name="' + branch + '_hc_mixes"')
         refs = mixes_reference(reference, *params)
         gold.update(zip(names, refs))
-        return names, refs
+        return refs
 
-    an, ar = mixes('attn', 'residual_in', x)
-    model.op('attention_input', 'hc_pre', ['residual_in', 'incoming_pre'], (t, d), generic=True)
+    ar = mixes('attn', x)
 
-    def normalize(name, source, reference, role):
+    def normalize(name, reference, role):
         gamma = parameter(role)
-        model.op(name, 'rms_norm', [source, role], reference.shape,
-                 f'axis=1:i64,epsilon={eps:.9e}:f32')
         v = reference.astype('f8')
         g = bf16((v / np.sqrt(np.mean(v * v, axis=-1, keepdims=True) + eps) * gamma).astype('f4'))
         gold[name] = g
         return g
 
-    norm = normalize('attention_rmsnorm', 'attention_input', collapse(x, incoming), 'attn_norm')
+    norm = normalize('attention_rmsnorm', collapse(x, incoming), 'attn_norm')
 
-    def project(name, source, reference, role, groups=1):
+    def project(name, reference, role, groups=1):
         w, s = parameter(role), parameter(role + '_scale')
-        model.projection(name, source, role, role + '_scale', t, w.shape[0], groups=groups)
         g = (project_grouped_bf16_activation(reference, w, s, groups) if groups > 1
              else project_bf16_activation(reference, w, s))
         gold[name] = g
         return g
 
-    qa = project('q_a', 'attention_rmsnorm', norm, 'attn_wq_a')
-    kv = project('kv_raw', 'attention_rmsnorm', norm, 'attn_wkv')
-    qn = normalize('q_norm', 'q_a', qa, 'attn_q_norm')
-    kn = normalize('kv_norm', 'kv_raw', kv, 'attn_kv_norm')
-    qb = project('q_b', 'q_norm', qn, 'attn_wq_b')
-    flat, iref, kref = build_swa(model, qb, kn, parameter, gold, prior, position)
-    oa = project('o_a', flat, iref, 'attn_wo_a', 8)
-    ob = project('o_b', 'o_a', oa, 'attn_wo_b')
-    model.op('attention_residual', 'hc_post', ['o_b', 'residual_in', an[1], an[2]],
-             (t, 4, d), generic=True)
+    qa = project('q_a', norm, 'attn_wq_a')
+    kv = project('kv_raw', norm, 'attn_wkv')
+    qn = normalize('q_norm', qa, 'attn_q_norm')
+    kn = normalize('kv_norm', kv, 'attn_kv_norm')
+    qb = project('q_b', qn, 'attn_wq_b')
+
+    def rotate(data, inverse=False):
+        if not decode:
+            return rope(data, 64, 10000., inverse=inverse)
+        return np.concatenate([rope(row[None], 64, 10000., inverse=inverse, position=position)
+                               for row in data])
+
+    qref = rotate(qb.reshape(t, 64, 512))
+    kref = rotate(kn.reshape(t, 1, 512)).reshape(t, 512)
+    sinks = parameter('attn_attn_sink')
+    if decode:
+        cache = np.zeros((min(position+1, 128), t, 512), 'f4')
+        cache[:len(prior)] = prior
+        cache_input = cache.reshape(-1, 512).copy()
+        cache[position % 128] = kref
+        gold['updated_cache'] = cache.reshape(-1, 512)
+        cref = np.stack([swa_reference(qref[i:i+1], cache[:, i], sinks, causal=False)[0]
+                         for i in range(t)])
+    else:
+        cref = swa_reference(qref, kref, sinks, window=128)
+    iref = rotate(cref, inverse=True).reshape(t, 32768)
+    gold['context_flat'] = iref
+    oa = project('o_a', iref, 'attn_wo_a', 8)
+    ob = project('o_b', oa, 'attn_wo_b')
     residual = expand(ob, x, ar[1], ar[2])
     gold['attention_residual'] = residual
 
-    fn, fr = mixes('ffn', 'attention_residual', residual)
-    model.op('ffn_input', 'hc_pre', ['attention_residual', an[0]], (t, d), generic=True)
-    normalize('moe_input', 'ffn_input', collapse(residual, ar[0]), 'ffn_norm')
-    model.reshape('kv_state', 'kv_rope', (t, 512))
+    mixes('ffn', residual)
+    normalize('moe_input', collapse(residual, ar[0]), 'ffn_norm')
     gold['kv_state'] = kref
 
     names = ['moe_input', 'attention_residual', 'ffn_pre', 'ffn_post', 'ffn_comb', 'kv_state',
              'attn_pre', 'attn_post', 'attn_comb']
     names += ['attention_rmsnorm', 'q_a', 'kv_raw', 'q_norm', 'kv_norm', 'q_b',
               'context_flat', 'o_a', 'o_b']
-    column_outputs = set(names[:9])
     if decode:
         names.append('updated_cache')
-    outputs = []
     for name in names:
         np.save(out / (name + '.expected.npy'), gold[name])
-        if name not in column_outputs:
-            outputs.append(name)
-            continue
-        width = int(np.prod(gold[name].shape[1:]))
-        columns = model.op(name + '_flat', 'reshape', [name], (t, width))
-        outputs.append(model.op(name + '_columns', 'transpose', [columns], (width, t),
-                                'permutation=array<i64:1,0>', generic=True))
-    model.write(outputs, rope_tile_overlap=True)
-    kernel = out / 'kernel.mlir'
-    kernel.write_text(kernel.read_text().replace(
-        'module attributes {', 'module attributes {ftlpu.native_output_pieces=true,', 1))
+    frontend = out / 'frontend'
+    kernel = frontend / 'model.kernel.mlir'
+    listing = frontend / 'inputs.txt'
+    if not a.reuse_program:
+        def weight(role):
+            tensor = torch.from_numpy(values[role])
+            kind = meta['tensors'][role]['dtype']
+            if kind == 'BF16':
+                return tensor.bfloat16()
+            if kind == 'F32':
+                return tensor.float()
+            return tensor.view({'F8_E4M3': torch.float8_e4m3fn, 'F8_E8M0': torch.float8_e8m0fnu}[kind])
+
+        model = PreMoE({key: weight(key) for key in values}, eps, position=position)
+        inputs = (x, incoming, cache_input) if decode else (x, incoming)
+        export_model(model.eval(), frontend,
+                     example_inputs=tuple(torch.from_numpy(v).bfloat16() for v in inputs),
+                     backend_tool=a.build_dir.resolve() / 'compiler' / 'ftlpu_opt.exe',
+                     state={'cache': len(names)-1} if decode else None, materialize_inputs=True)
+    # Guard the caller-provided inputs as well as the compiled artifact.
+    user_inputs = (x, incoming, cache_input) if decode else (x, incoming)
+    files = listing.read_text(encoding='utf8').splitlines()
+    abi = json.loads((frontend/'bindings.json').read_bytes())
+    user_files = [Path(files[row['index']]) for row in abi['operands'] if row['kind'] == 'USER_INPUT']
+    for file, value in zip(user_files, user_inputs, strict=True):
+        proof.require(file.read_bytes() == torch.from_numpy(value).bfloat16().view(torch.uint8).numpy().tobytes(),
+                      'captured input differs from reference boundary')
 
     record = dict(status='preparing',
                   scope='Layer0 initial one-hot, attention/mHC and FFN mHC/input norm; '
@@ -223,7 +254,8 @@ def main():
             kernel, a.target_config, exe('compiler', 'ftlpu-compile'),
             exe('runtime', 'compiled_stage_file_runner'),
             exe('runtime', 'ftlpu_icu_program_export'), a.weights / 'provenance.json')}
-        sig.update({str(Path(q).resolve()): digest(q) for q in model.files})
+        sig.update({str(Path(q).resolve()): digest(q) for q in
+                    [*files, listing, frontend/'bindings.json', frontend/'capture.pt2', a.model_config]})
         manifest = out / 'compile_manifest.json'
         if a.reuse_program:
             prepared = json.loads(manifest.read_text())
@@ -232,7 +264,7 @@ def main():
                 proof.require(prepared['files'][name] == digest(out / name), f'stale artifact: {name}')
             proof.require(prepared['bindings'] == proof.device_bindings(out, digest), 'stale device bindings')
         else:
-            run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel',
+            run([exe('compiler', 'ftlpu-compile'), '--input', kernel, '--input-stage', 'kernel', '--logical-inputs', listing,
                  '--target-config', a.target_config.resolve(), '--icu-compression', 'raw-macro',
                  '--mxm-execution', 'ws', '--verify-icu-issues', '--require-resolved-handoffs',
                  '--output', out / 'program.ftlpu'],
@@ -257,11 +289,7 @@ def main():
         actuals = {}
         for i, name in enumerate(names):
             shape = gold[name].shape
-            width = int(np.prod(shape[1:]))
-            if name not in column_outputs:
-                actual = read_bf16(out / f'actual.{i}.bin', shape)
-            else:
-                actual = read_bf16(out / f'actual.{i}.bin', (width, t)).T.reshape(shape)
+            actual = read_bf16(out / f'actual.{i}.bin', shape)
             errors[name] = metric(actual, gold[name])
             actuals[name] = actual
         if decode:

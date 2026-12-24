@@ -150,7 +150,11 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
     std::vector<Tensor> xBlocks,normParts;
     for(I stream=0;stream<h;++stream)for(I first=0;first<d;first+=block) {
       const I width=std::min(block,d-first),idx=xBlocks.size();
-      auto x=mhcTokenBlock(prefix+".input"+std::to_string(idx),input,token,stream*d+first,width);
+      auto tag=prefix+".input"+std::to_string(idx);
+      // Reuse a preceding expansion's feature-major words. Mixes always
+      // reduces one T32 group, even when a wider residual packs several.
+      auto x=mhcFeaturesPerWord()==1 ? mhcResidualBlock(tag,input,token,stream*d+first,width,tokens)
+                                     : mhcTokenBlock(tag,input,token,stream*d+first,width);
       xBlocks.push_back(x);
       normParts.push_back(planarProductSum(prefix+".square_sum"+std::to_string(idx),x,x));
     }
@@ -226,6 +230,47 @@ Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &ar
   out.shape=post?residual.shape:V{1,hidden};
   return out;
 }
+// A public tensor is token-major, while a feature-major NVX1 reduction
+// writes one word per feature. Keep all internal users on the original
+// words. Only materialize the transpose for the public return binding.
+Tensor publicTokenRows(const std::string &tag,const Tensor &value) {
+  const I word=target.memory().bytes_per_word;
+  if(word!=32 || value.external() || value.dtype!="bf16" || value.shape.size()<2 ||
+     value.refs.empty())return value;
+  const auto tokens=value.shape.front(),features=value.size()/tokens;
+  // Prove whole token words before introducing any FIFO nodes. A single
+  // token in channel-major storage does not need another transpose.
+  for(I t=0;t<tokens;t+=word)for(I c=0;c<features;++c) {
+    auto a=value.refs[t*features+c];
+    if(a.node<0 || a.index%word)return value;
+    const auto &src=nodes.at(a.node).outputs.at(a.output);
+    if(src.shape.size()!=2 || src.shape[1]!=word || src.dtype!=value.dtype)return value;
+    for(I j=1;j<std::min<I>(word,tokens-t);++j) {
+      auto b=value.refs[(t+j)*features+c];
+      if(b.node!=a.node || b.output!=a.output || b.index!=a.index+j)return value;
+    }
+  }
+  std::vector<Tensor> groups;
+  for(I t=0;t<tokens;t+=word) {
+    std::vector<Tensor> columns;
+    for(I c=0;c<features;c+=word) {
+      std::vector<Tensor> rows;
+      for(I j=c;j<std::min<I>(features,c+word);++j) {
+        auto a=value.refs[t*features+j];
+        rows.push_back(sliceRows(nodes.at(a.node).outputs.at(a.output),a.index/word,1));
+      }
+      auto transposed=planarGatherTranspose(tag+".t"+std::to_string(t)+".c"+std::to_string(c),
+                                           concat(rows),word,false);
+      auto live=sliceRows(transposed,0,std::min<I>(word,tokens-t));
+      columns.push_back(sliceColumns(live,0,rows.size()));
+    }
+    groups.push_back(concat(columns,1));
+  }
+  auto result=concat(groups);
+  result.shape=value.shape;
+  return result;
+}
+
 bool residentMhc() const {
   return policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries") &&
          target.memory().bytes_per_word>=32 && target.memory().bytes_per_word%32==0;
@@ -236,8 +281,28 @@ bool residentMhc() const {
 I mhcFeaturesPerWord() const {
   return residentMhc() ? target.memory().bytes_per_word/32 : 1;
 }
-Tensor mhcResidualBlock(const std::string &name,Tensor input,I token,I column,I width) {
+// The final inactive token lanes are repeated by the next mHC consumer.
+// They cannot be observed, and are not part of the logical SSA result.
+Tensor mhcResidualBlock(const std::string &name,Tensor input,I token,I column,I width,I live) {
   const I group=mhcFeaturesPerWord();
+  // A collapse followed by expansion may already be in exactly this
+  // feature-major word order. Prove the source of each observable lane.
+  if (!input.external() && !input.refs.empty()) {
+    const I stride=input.size()/input.shape[0];
+    const auto first=input.refs[token*stride+column];
+    const auto &source=nodes.at(first.node).outputs.at(first.output);
+    if(source.shape==V{(width+group-1)/group,group*32} && source.dtype==input.dtype) {
+      bool identity=true;
+      for(I f=0;f<width && identity;++f)for(I t=0;t<32 && token+t<live;++t) {
+        const auto ref=input.refs[(token+t)*stride+column+f];
+        if(ref.node!=first.node || ref.output!=first.output || ref.index!=32*f+t) {
+          identity=false;
+          break;
+        }
+      }
+      if(identity)return source;
+    }
+  }
   if(group==1)return mhcTokenBlock(name,input,token,column,width);
   const I rows=(width+group-1)/group,columns=input.size()/input.shape[0];
   V order;
@@ -272,7 +337,7 @@ Tensor residentMhcTerm(const std::string &name,const Tensor &x,const Tensor &coe
   return final ? planarImmediate(name+".output",sum,"multiply",1.f,"bf16") : sum;
 }
 
-Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre) {
+Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre,I live) {
   const I tokens=input.shape[0],h=input.shape[1],d=input.shape[2];
   const I block=mhcBlock(d);
   std::vector<Tensor> tiles;
@@ -282,7 +347,7 @@ Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre)
       const I width=std::min(block,d-first);const auto prefix=name+".t"+std::to_string(token)+".d"+std::to_string(first);
       Tensor sum;
       for(I stream=0;stream<h;++stream) {
-        auto x=mhcResidualBlock(prefix+".input"+std::to_string(stream),input,token,stream*d+first,width);
+        auto x=mhcResidualBlock(prefix+".input"+std::to_string(stream),input,token,stream*d+first,width,live);
         auto c=mhcCoefficient(pre,token,stream,h);
         if (residentMhc()) {
           sum=residentMhcTerm(prefix+".term"+std::to_string(stream),x,c,stream ? &sum : nullptr,stream+1==h);
@@ -297,7 +362,7 @@ Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre)
   }
   return concat(tiles);
 }
-Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I block) {
+Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I block,I live) {
   const auto &residual=inputs[1];const I tokens=residual.shape[0],h=residual.shape[1],d=residual.shape[2];
   if (residentMhc()) block=mhcBlock(block);
   std::vector<Tensor> tiles;
@@ -312,7 +377,7 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I b
         const auto prefix=name+".t"+std::to_string(token)+".h"+std::to_string(output)+".d"+std::to_string(first);
         Tensor sum;
         for(I stream=0;stream<h;++stream) {
-          auto x=mhcResidualBlock(prefix+".residual"+std::to_string(stream),residual,token,stream*d+first,width);
+          auto x=mhcResidualBlock(prefix+".residual"+std::to_string(stream),residual,token,stream*d+first,width,live);
           auto c=mhcCoefficient(inputs[3],token,stream*h+output,h*h);
           if (residentMhc()) {
             sum=residentMhcTerm(prefix+".term"+std::to_string(stream),x,c,stream ? &sum : nullptr,false);
@@ -321,7 +386,7 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I b
           sum=stream?mhcScaleAdd(prefix+".weighted_add"+std::to_string(stream),x,c,sum):
               planarAlu(prefix+".residual_mul0",x,c,"multiply");
         }
-        if(output==0)sublayer=mhcResidualBlock(prefix+".sublayer",inputs[0],token,first,width);
+        if(output==0)sublayer=mhcResidualBlock(prefix+".sublayer",inputs[0],token,first,width,live);
         auto coefficient=mhcCoefficient(inputs[2],token,output,h);
         auto result=residentMhc() ? residentMhcTerm(prefix+".result",sublayer,coefficient,&sum,true)
                                   : mhcScaleAdd(prefix+".result",sublayer,coefficient,sum,"bf16");

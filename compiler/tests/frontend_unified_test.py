@@ -207,3 +207,94 @@ def test_delta_recurrence_state_and_precision(tokens):
 
     with pytest.raises(ValueError, match="unsupported ATen operator"):
         import_exported_program(torch.export.export(RoundedCarry(), inputs, strict=False))
+
+
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_recurrent_region_between_producers_and_consumers(tokens):
+    from fx_gated_delta_rule_test import Recurrence
+
+    class Block(Recurrence):
+        def forward(self, state, beta, q, k, v, decay):
+            y, next_state = super().forward(q, k, v, decay * .875, beta * .75, state)
+            return next_state, y * .5, y
+
+    args = (torch.randn(64, 32), torch.rand(tokens, 2),
+            *(torch.randn(tokens, 64).bfloat16() for _ in range(3)), torch.rand(tokens, 2))
+    kernel = import_exported_program(torch.export.export(Block(), args, strict=False), state={"state": 0})
+    assert kernel.source.count("ftlpu.kernel.gated_delta_rule") == 1
+    assert kernel.source.count("ftlpu.kernel.vector_alu") == 3
+    assert kernel.abi["outputs"][0]["state_input"] == 0
+
+
+@pytest.mark.parametrize("n,k", [(319, 321), (320, 320), (321, 319), (321, 321)])
+def test_w8_grid_and_tail(tmp_path, n, k):
+    from ftlpu_frontend.quantized import BlockLinear
+    model = BlockLinear.from_bf16(torch.randn(n, k).bfloat16(), 320)
+    x = torch.randn(2, k).bfloat16()
+    ep = torch.export.export(model, (x,), strict=False)
+    kernel = import_exported_program(ep)
+    assert kernel.source.count("rhs_block_size=320") == 1
+    row = next(r for r in kernel.abi["operands"] if r.get("block_size"))
+    assert row["scale_grid"] == [(n+319)//320, (k+319)//320]
+    assert kernel.builder.bindings.data[row["file"]] == model.codes.T.contiguous().numpy().tobytes()
+    archive = tmp_path / "weight.pt2"
+    torch.export.save(ep, archive)
+    saved = import_exported_program(torch.export.load(archive))
+    assert saved.source == kernel.source
+    assert saved.abi["operands"] == kernel.abi["operands"]
+
+
+@pytest.mark.parametrize("bad", [0., -1., float("nan"), float("inf")])
+def test_invalid_block_scale(bad):
+    from ftlpu_frontend.quantized import BlockLinear
+    model = BlockLinear(torch.ones(64, 32, dtype=torch.int8), torch.tensor([[1.], [bad]]), 32)
+    ep = torch.export.export(model, (torch.ones(2, 32).bfloat16(),), strict=False)
+    with pytest.raises(ValueError, match="block scales must be"):
+        import_exported_program(ep)
+
+
+@pytest.mark.parametrize("position", [0, 3])
+def test_pre_moe_rounding_and_state(position):
+    from deepseek_v41_pre_moe_module import PreMoE, synthetic_parameters
+    model = PreMoE(synthetic_parameters(), 1e-5, position=position, groups=2, iterations=2)
+    inputs = (torch.randn(4, 4, 64).bfloat16(), torch.randn(4, 4).bfloat16())
+    if position:
+        inputs += (torch.randn(16, 128).bfloat16(),)
+    ep = torch.export.export(model, inputs, strict=False)
+    kernel = import_exported_program(ep, state={"cache": 18} if position else None)
+    for op, count in (("hc_mixes", 2), ("hc_pre", 2), ("hc_post", 1), ("rope", 3),
+                      ("dense_attention", 1), ("block_fp8_projection", 5)):
+        assert kernel.source.count("ftlpu.kernel." + op) == count
+    assert "groups=2:i64" in kernel.source
+    assert kernel.source.count("quantize_activation=false") == 5
+    if position:
+        assert "ftlpu.kernel.update_rows" in kernel.source and "state_input" in kernel.abi["outputs"][18]
+    else:
+        assert "sliding_window=128" in kernel.source
+
+
+def test_decode_rejects_unfilled_kv_rows():
+    from deepseek_v41_pre_moe_module import PreMoE, synthetic_parameters
+    model = PreMoE(synthetic_parameters(), 1e-5, position=3, groups=2, iterations=2)
+    with pytest.raises(ValueError, match="live KV window"):
+        model(torch.randn(4, 4, 64).bfloat16(), torch.randn(4, 4).bfloat16(),
+              torch.randn(20, 128).bfloat16())
+
+
+def test_state_replay_checks_both_abi_directions(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    from run_fx_device import _states
+    from model_evidence import MissingEvidence
+
+    shape = [64, 32]
+    dtype = "torch.float32"
+    tensor = "tensor<64x32xf32>"
+    abi = dict(operands=[dict(index=0, transform="identity", state_output=0, type=tensor,
+                             sources=[dict(name="carry", shape=shape, dtype=dtype)])],
+               outputs=[dict(state_input=0, kernel_type=tensor, export_shape=shape, export_dtype=dtype)])
+    assert _states(abi) == {"carry": (0, 0, tensor)}
+    for field, bad in (("state_input", 2), ("export_dtype", "torch.bfloat16"), ("export_shape", [32, 64])):
+        with monkeypatch.context() as change:
+            change.setitem(abi["outputs"][0], field, bad)
+            with pytest.raises(MissingEvidence):
+                _states(abi)

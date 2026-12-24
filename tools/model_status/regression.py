@@ -107,7 +107,8 @@ def catalog(cases=None):
             elif code == "DS-P-L0":
                 row["script"] = "deepseek_v41_layer0_pre_moe_test.py"
             elif ident == "R06":
-                row["script"] = "deepseek_v41_decoder_batch_test.py"
+                row["gap"] = ("L14 的压缩 KV、索引与 Engram 尚无统一 FX 入口。"
+                              "旧分段构图只保留为诊断，不能计为正式回归。")
             else:
                 row["gap"] = ("现有解码入口依赖 LPU32 专用夹具，需独立 MAX 夹具。" if code=="DS-D-L14" else
                               "缺少符合该范围的统一回归入口，已有分段结果保留在档案。")
@@ -166,8 +167,7 @@ def setup(item, build, target, checkpoint, layer3, out):
     if "gap" in item:
         return [], [item["gap"]], target
     if ident == "R06":
-        if not compatible_l14(CONFIG14,target):
-            return [], ["L14 需要 FIFO，除转置架构外其余配置必须与参考夹具一致"], target
+        return [], ["L14 缺少包含 Engram 和压缩 KV 的统一 FX 捕获"], target
     if item.get("profile") and hardware(target) != item["profile"]:
         return [], ["构建与用例硬件不符"], target
     entry = item.get("entry")
@@ -191,7 +191,7 @@ def setup(item, build, target, checkpoint, layer3, out):
         script = (HERE if "probe" in item else TESTS)/item["script"]
         cmd = prefix + [script, "--build-dir", build]
         needs = [script]
-        tools = ("compile","stage","export") + (("opt",) if "probe" in item else ())
+        tools = ("compile","stage","export") + (("opt",) if "probe" in item or ident in ("R05", "DS-P-L0-MAX") else ())
         issues += runner.check_runtime_target(args, [], required_tools=tools)
         for key in tools:
             part, name = runner.TOOL_NAMES[key]
@@ -210,11 +210,6 @@ def setup(item, build, target, checkpoint, layer3, out):
             needs += [WEIGHTS0/"provenance.json", CONFIG_DS]
             cmd += ["--target-config", target, "--weights", WEIGHTS0, "--model-config", CONFIG_DS,
                     "--output-dir", out]
-        elif ident == "R06":
-            needs += [CONFIG14, CONFIG_DS, build/"runtime"/("ftlpu_engram_hash.exe" if os.name=="nt" else "ftlpu_engram_hash"),
-                      L14/"weights", L14/"engram_lookup", L14/"engram_weights", L14/"connected/qkv"]
-            cmd += ["--layer", "14", "--step", "1", "--results", RESULTS, "--run-root", out,
-                    "--hash-runtime", build/"runtime", "--target-config",target]
         else:
             raise ValueError(f"缺少适配器 {ident}")
         issues.extend(f"缺少 {p}" for p in needs if not p.exists())
@@ -254,6 +249,12 @@ def verify_special(ident, out):
     elif ident in ("R05", "DS-P-L0-MAX"):
         proof.check_pre_moe(metrics)
         proof.check_device(d.get("runtime", {}))
+        frontend = out / "frontend"
+        for name in ("capture.pt2", "capture_signature.json", "model.kernel.mlir", "bindings.json"):
+            proof.checked_file(frontend / name)
+        abi = read(frontend / "bindings.json")
+        proof.require(abi.get("boundary") == "forward" and len(abi["outputs"]) == 18,
+                      "L0 prefill must return all 18 captured outputs")
     elif ident == "R06":
         proof.check_comparisons(metrics, {"moe_input"}, error="relative_l2", limit=.01, cosine=.9999)
         requests = d.get("request_moe_input", [])

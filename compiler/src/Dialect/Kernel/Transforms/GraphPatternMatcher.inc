@@ -297,9 +297,11 @@ struct GraphPatternMatcher {
       if(!llvm::isa<fc::kernel::HcMixesOp,fc::kernel::HcPreOp,fc::kernel::HcPostOp>(op))
         return false;
       const auto shape=llvm::cast<mlir::RankedTensorType>(op.getOperand(0).getType()).getShape();
-      if(shape.empty() || shape[0]<=0 || shape[0]%32)return false;
+      // Pre and post pad their independent token lanes to a full group.
+      // Mixes has a separate projection and reduction contract.
+      if(shape.empty() || shape[0]<=0)return false;
       if(llvm::isa<fc::kernel::HcMixesOp>(op) &&
-         (!planner.supportsResidentColumns(32) || shape.size()!=3 || shape[1]*shape[2]%64))
+         (shape[0]%32 || !planner.supportsResidentColumns(32) || shape.size()!=3 || shape[1]*shape[2]%64))
         return false;
       found=true;
     }

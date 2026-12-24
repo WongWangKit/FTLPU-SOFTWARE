@@ -1163,17 +1163,21 @@ static ArrayAttr deltaRuleResources(Function f, const target::LPUTargetModel &mo
                 b.getNamedAttr("word_planes",b.getI64IntegerAttr(planes)),b.getNamedAttr("words",b.getI64IntegerAttr(words))}));
         };
         if (!native) {
-            if (model.memory().bytes_per_word!=32 || kd%32 || vd%32 || tokens<=0 ||
-                !state.getElementType().isF32() || (reload && !q.getElementType().isBF16()))
-                throw std::runtime_error("fixed-port GDN requires 32 lanes, aligned K/V, FP32 state and BF16 or FP16 Q/K/V");
+            const int64_t word=model.memory().bytes_per_word;
+            // K uses scalar broadcasts. Only V occupies packed words; the
+            // last partial word must not contain lanes from another head.
+            if (word<=0 || (heads>1 && vd%word) || tokens<=0 ||
+                !state.getElementType().isF32() || !q.getElementType().isBF16())
+                throw std::runtime_error("fixed-port GDN requires BF16 vectors, FP32 state and independently addressable V heads");
+            const int64_t columns=(vd+word-1)/word;
             auto add=[&](StringRef role,StringRef kind,int64_t planes,int64_t words) {
                 port(role,kind,"both",planes,words);
             };
             const int64_t localHeads=partition?heads/2:heads;
-            const int64_t vectorWords=localHeads*(vd/32),stateWords=vectorWords*kd;
+            const int64_t vectorWords=localHeads*columns,stateWords=vectorWords*kd;
             add("query","fp16_scalar_broadcast_planar",2,q.getNumElements());
             add("key","fp16_scalar_broadcast_planar",2,q.getNumElements());
-            add("value","fp16_pair_planar",2,tokens*heads*(vd/32));
+            add("value","fp16_pair_planar",2,tokens*heads*columns);
             add("decay","fp32_scalar_broadcast_planar",4,tokens*heads);
             add("beta","fp32_scalar_broadcast_planar",4,tokens*heads);
             for (StringRef role:{"initial_state","final_state"})

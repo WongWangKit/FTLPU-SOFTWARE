@@ -20,6 +20,9 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
     const bool fp8 = llvm::isa<mlir::Float8E4M3FNType>(rhsType.getElementType());
     const bool fp32Partial = resultType.getElementType().isF32();
     const auto blockScales = op->getAttrOfType<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+    if (auto side=op->getAttrOfType<mlir::IntegerAttr>("rhs_block_size");
+        side && (side.getInt()!=tile || op.getN()%tile || op.getK()%tile))
+        return op.emitOpError("logical W8 block grids and tails require connected projection planning");
     if (fp8 && (!lhsType.getElementType().isBF16() || tile != 32
         || (!resultType.getElementType().isBF16() && !fp32Partial)
         || op.getK() % tile || op.getM() != tile || op.getN() % (2 * tile)))

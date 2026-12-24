@@ -362,9 +362,10 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
   if(resident.external()) {resident.shape={tokens,heads*width};resident=join(resident,name+".input",native);resident.shape=input.shape;}
   auto each=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
   auto rne=policies.getAs<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
-  if(native && each && each.getValue() && rne && rne.getValue() && positionStride==0 &&
+  if(native && each && each.getValue() && rne && rne.getValue() &&
      target.memory().bytes_per_word==32 && target.throughput().mxm_rows==32) {
-    // One position for all rows: x[d] cos + x[d xor 1] signed_sin.
+    // x[d] cos + x[d xor 1] signed_sin. Decode shares the same phase
+    // across rows. Prefill binds the coefficient for each token lane.
     // Consecutive lane pairs become complete MEM words after the transpose.
     // A view exchanges adjacent words, without an ALU lane shuffle.
     // For equal positions the row and head axes commute with RoPE.
@@ -372,7 +373,7 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
     // each capture, keeping the entire FIFO frame on its producer side.
     // The involution below only reindexes SSA references, including the
     // unrotated channels. No tensor transpose is emitted for this view.
-    const bool localHeads=heads%32==0 && !resident.refs.empty() &&
+    const bool localHeads=positionStride==0 && heads%32==0 && !resident.refs.empty() &&
         llvm::all_of(resident.refs.producers(),[&](Key key) {
           if (key.first<0 || !nodes[key.first].module) return false;
           const auto attr=nodes[key.first].function->getAttrOfType<mlir::BoolAttr>("ftlpu.vector_packed_update");
@@ -406,8 +407,9 @@ Tensor lowerInterleavedRotary(const std::string &name, const Tensor &input,
         V order;
         std::vector<float> c,s;
         for(I d=0;d<count*rotaryDim;++d) {
-          const float angle=float(position)*frequency((d%rotaryDim)/2);
+          const float freq=frequency((d%rotaryDim)/2);
           for(I lane=0;lane<32;++lane) {
+            const float angle=float(position+(t+lane)*positionStride)*freq;
             order.push_back((d^1)*32+lane);
             c.push_back(std::cos(angle));
             s.push_back(((d%2?1.f:-1.f)*(inverse?-1.f:1.f))*std::sin(angle));

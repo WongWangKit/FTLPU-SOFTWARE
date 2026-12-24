@@ -1,10 +1,16 @@
 """One static ExportedProgram importer for live graphs and trusted PT2 archives."""
+from itertools import chain
+
 import torch
 
 from .bundle import capture_signature
-from .kernel import Bindings, KernelBuilder, KernelModule
+from .kernel import Bindings, KernelBuilder, KernelModule, tensor_type
 from .ops import Operators, spec_of
+from .patterns.attention import attention_regions
 from .patterns.local import regions
+from .patterns.mixing import mixing_regions
+from .patterns.projection import block_projections
+from .patterns.recurrence import recurrent_regions
 from .patterns.matcher import checked_metadata_assert, match
 from .patterns.transformer import glm_pattern, moe_pattern
 
@@ -21,9 +27,6 @@ def check_coverage(ep, live):
 
 def _model_region(ep, builder, users, outputs):
     """Preserve contracts with a transformed external ABI only for exact whole-graph matches."""
-    if len(users) == 6 and len(outputs) == 2:
-        from .patterns.recurrence import gated_delta_region
-        return gated_delta_region(builder, users, outputs, lambda live: check_coverage(ep, live))
     if len(users) != 1 or len(outputs) != 1:
         return None
     x, output = users[0], outputs[0]
@@ -81,10 +84,82 @@ class ImportContext(Operators):
         self.builder.arg(name, node, **spec, transform="identity", value=data)
         self.values[node] = dict(**spec, ssa=name)
 
+    def block_linear(self, node, c, spec):
+        from .quantized import scale_attributes
+
+        b = self.builder
+        def read(key):
+            source = c[key]
+            kind = b.bindings.placeholders[source].kind.name
+            if kind not in ("PARAMETER", "BUFFER", "CONSTANT_TENSOR"):
+                raise ValueError("block weights and scales must be static")
+            val = source.meta["val"]
+            return b.bindings.tensor(self.program, source, kind, val.dtype, val.shape)
+
+        codes, scales = read("codes"), read("scales")
+        x, block = self.values[c["x"]], c["block"]
+        n, k = codes.shape
+        if len(x["shape"]) != 2 or x["dtype"] != "bf16" or x["shape"][1] != k*c["groups"]:
+            raise ValueError("block projection needs BF16 X[M,K]")
+        m = x["shape"][0]
+        s = scales.float()
+        if not (torch.isfinite(s) & (s.bfloat16() > 0) & torch.isfinite(s.bfloat16())).all():
+            raise ValueError("block scales must be finite and positive after BF16 conversion")
+        def bind(key, data, dtype, transform):
+            name = b.arg(f"arg{len(b.args)}", c[key], list(data.shape), dtype, transform, data)
+            return dict(ssa=name, shape=list(data.shape), dtype=dtype)
+        if codes.dtype == torch.int8 and scales.dtype == torch.float32 and c["groups"] == 1:
+            w = bind("codes", codes.T, "i8", "transpose [N,K] to [K,N]")
+            b.bindings.operands[-1].update(scale_source=b.bindings.placeholders[c["scales"]].target,
+                                           block_size=block, scale_grid=list(s.shape))
+            attrs = (f'm={m}:i64,k={k}:i64,n={n}:i64,unit="MXM",rhs_block_size={block}:i64,'
+                     + scale_attributes(s.cpu().numpy()))
+            acc = self.op(node.name, "matmul", [x, w], attrs, [m, n], "f32")
+            return self.op(node.name, "vector_alu", [acc, acc],
+                           'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false', **spec)
+        if (codes.dtype == torch.float8_e4m3fn and scales.dtype == torch.float8_e8m0fnu
+                and block == 32 and n % 32 == k % 32 == 0):
+            if not torch.isfinite(codes.float()).all():
+                raise ValueError("nonfinite E4M3FN weights")
+            w = bind("codes", codes, "f8E4M3FN", "identity")
+            grid = bind("scales", scales, "f8E8M0FNU", "identity")
+            return self.op(node.name, "block_fp8_projection", [x, w, grid],
+                           f'quantize_activation=false,groups={c["groups"]}:i64', **spec)
+        raise ValueError("expected INT8/F32 or aligned E4M3FN/UE8M0 K32 block weights")
+
     def convert(self, node, spec, region):
         if region is not None:
             kind, c, members = region
             self.patterns.append(dict(kind=kind, root=node.name, nodes=len(members)))
+            if kind == "rope":
+                _, h, d = spec["shape"]
+                attrs = (f'heads={h}:i64,head_dim={d}:i64,theta={c["theta"]:.9e}:f32,'
+                         f'rotary_dim={c["width"]}:i64,rotary_offset={d-c["width"]}:i64,'
+                         f'interleaved=true,inverse={str(c["inverse"]).lower()},'
+                         f'position_offset={c["position"]}:i64,position_stride={c["stride"]}:i64')
+                return self.op(node.name, kind, [self.values[c["x"]]], attrs, **spec)
+            if kind == "dense_attention":
+                _, _, h, d = spec["shape"]
+                src = c["sinks"]
+                binding = self.builder.bindings
+                source = binding.placeholders[src]
+                if source.kind.name == "USER_INPUT":
+                    raise ValueError("attention sinks must be constant")
+                sinks = binding.tensor(self.program, src, source.kind.name, torch.float32, (h,))
+                if not torch.isfinite(sinks).all():
+                    raise ValueError("nonfinite attention sinks")
+                q, k = self.values[c["q"]], self.values[c["k"]]
+                values = ", ".join(f"{s:.9e}" for s in sinks.tolist())
+                attrs = (f'scale={d**-.5:.9e}:f32,causal={str("window" in c).lower()},'
+                         f'query_position=0:i64,attention_sinks=array<f32: {values}>')
+                if "window" in c:
+                    attrs += f',sliding_window={c["window"]}:i64'
+                return self.op(node.name, kind, [q, k, k], attrs, **spec)
+            if kind == "block_linear":
+                return self.block_linear(node, c, spec)
+            if kind in ("hc_pre", "hc_post"):
+                keys = ("x", "pre") if kind == "hc_pre" else ("y", "x", "post", "comb")
+                return self.op(node.name, kind, [self.values[c[k]] for k in keys], "", **spec)
             if kind == "rms_norm":
                 return self.norm(node.name, self.values[c["x"]], self.values[c["weight"]],
                                  c["epsilon"], spec)
@@ -93,6 +168,17 @@ class ImportContext(Operators):
             self.values[silu] = self.lower(silu, spec_of(silu.meta["val"]))
         return self.lower(node, spec)
 
+    def emit_region(self, exits, inputs, members, kind, attrs):
+        names = [f"v{len(self.builder.lines)}_{i}" for i in range(len(exits))]
+        specs = [spec_of(n.meta["val"]) for n in exits]
+        self.builder.emit_results(names, kind, [self.values[x]["ssa"] for x in inputs],
+                                  [tensor_type(**s) for s in specs], attrs)
+        for node, name, spec in zip(exits, names, specs):
+            self.values[node] = dict(ssa=name, **spec)
+            self.builder.origins[name] = node.name
+        self.patterns.append(dict(kind=kind, roots=[n.name for n in exits],
+                                  nodes=len(members)))
+
     def lower_graph(self, outputs):
         nodes = list(self.program.graph.nodes)
         live = set(outputs)
@@ -100,7 +186,19 @@ class ImportContext(Operators):
             if node in live:
                 live.update(node.all_input_nodes)
         check_coverage(self.program, live)
-        roots, internal = regions(nodes)
+        multi, internal = {}, set()
+        projections = dict(chain(block_projections(nodes), attention_regions(nodes)))
+        for root, (_, _, members) in projections.items():
+            internal.update(members - {root})
+        for region in chain(recurrent_regions(nodes), mixing_regions(nodes)):
+            exits, _, members, _, _ = region
+            if members.intersection(internal | multi.keys()):
+                raise ValueError("overlapping multi-output regions")
+            multi.update(dict.fromkeys(exits, region))
+            internal.update(members.difference(exits))
+        roots, local = regions([n for n in nodes if n not in internal and n not in multi])
+        roots.update(projections)
+        internal.update(local)
         for node in nodes:
             if node in internal or node.op == "output":
                 continue
@@ -111,6 +209,12 @@ class ImportContext(Operators):
                 if node.op != "call_function":
                     raise ValueError(f"unsupported FX node {node.op}")
                 if checked_metadata_assert(node):
+                    continue
+                if self.split_node(node):
+                    continue
+                if node in multi:
+                    if node not in self.values:
+                        self.emit_region(*multi[node])
                     continue
                 spec = spec_of(node.meta.get("val"))
                 if self.is_dot_widening(node, spec):

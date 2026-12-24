@@ -1,8 +1,7 @@
 """Exact FP32 gated delta recurrence with a BF16 output and an FP32 carry."""
 import torch
 
-from .matcher import Var, match, op
-from ..kernel import tensor_type
+from .matcher import Var, checked_metadata_assert, match, op
 
 
 def recurrence(tokens, heads, k, v):
@@ -30,31 +29,44 @@ def recurrence(tokens, heads, k, v):
     return op("to.dtype", flat, torch.bfloat16), op("reshape.default", carry, [heads * k, v])
 
 
-def gated_delta_region(builder, users, outputs, check_coverage):
-    # Check both returns and shared state producers before emitting anything.
-    values = [node.meta["val"] for node in users]
-    if any(x.ndim != 2 for x in values):
-        return None
-    t, heads = values[3].shape
-    if t not in (1, 32) or values[0].shape[1] % heads or values[2].shape[1] % heads:
-        return None
-    k, v = values[0].shape[1] // heads, values[2].shape[1] // heads
-    shapes = [(t, heads*k), (t, heads*k), (t, heads*v), (t, heads), (t, heads), (heads*k, v)]
-    if any(tuple(x.shape) != shape or x.dtype != (torch.bfloat16 if i < 3 else torch.float32)
-           for i, (x, shape) in enumerate(zip(values, shapes))):
-        return None
+def recurrent_regions(nodes):
+    """Anchor at the stacked readout and prove both exits of the same scan."""
+    aten = torch.ops.aten
     roles = ("query", "key", "value", "decay", "beta", "state")
-    try:
-        captures, matched = match(recurrence(t, heads, k, v), outputs)
-    except ValueError:
-        return None
-    if any(captures[name] is not user for name, user in zip(roles, users)):
-        return None
-    check_coverage(set(matched.values()))
-    args = [builder.arg(role, user, shape, "bf16" if i < 3 else "f32", "identity")
-            for i, (role, user, shape) in enumerate(zip(roles, users, shapes))]
-    results = ["activation", "next_state"]
-    attrs = f"heads={heads}:i64, key_dim={k}:i64, value_dim={v}:i64"
-    builder.emit_results(results, "gated_delta_rule", args,
-                         [tensor_type(shapes[2], "bf16"), tensor_type(shapes[5], "f32")], attrs)
-    return "gated_delta_rule", results, {"patterns": ["gated_delta_rule"]}
+    for y in nodes:
+        if y.target != aten.to.dtype or y.args[1:] != (torch.bfloat16,):
+            continue
+        flat = y.args[0]
+        if flat.target != aten.reshape.default or flat.args[0].target != aten.stack.default:
+            continue
+        stack = flat.args[0]
+        if stack.meta["val"].ndim != 3:
+            continue
+        t, h, v = stack.meta["val"].shape
+        last = stack.args[0][-1]
+        if last.target != aten.sum.dim_IntList or last.args[0].target != aten.mul.Tensor:
+            continue
+        carry = last.args[0].args[0]
+        if carry.target != aten.add.Tensor or carry.meta["val"].ndim != 3:
+            continue
+        k = carry.meta["val"].shape[1]
+        exits = [n for n in carry.users if n.target == aten.reshape.default]
+        if len(exits) != 1:
+            continue
+        state, = exits
+        try:
+            captures, matched = match(recurrence(t, h, k, v), (y, state))
+        except ValueError:
+            continue
+        inputs = tuple(captures[r] for r in roles)
+        shapes = [(t, h*k), (t, h*k), (t, h*v), (t, h), (t, h), (h*k, v)]
+        if any(not isinstance(n, torch.fx.Node) or tuple(n.meta["val"].shape) != s
+               or n.meta["val"].dtype != (torch.bfloat16 if i < 3 else torch.float32)
+               for i, (n, s) in enumerate(zip(inputs, shapes))):
+            continue
+        members = set(matched.values())
+        if any(not checked_metadata_assert(user)
+               for n in members - {y, state} for user in set(n.users) - members):
+            continue
+        attrs = f"heads={h}:i64, key_dim={k}:i64, value_dim={v}:i64"
+        yield (y, state), inputs, members, "gated_delta_rule", attrs

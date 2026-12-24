@@ -532,8 +532,9 @@ bool fixedNativeDrain(Key key) const {
             // plane pair as a terminal public page, one word per side.
             (n.outputs[index].shape[1]==2*s.target.memory().bytes_per_word &&
              ((!tileReaders.count(key) && publicTileSources.count(key)) ||
-              (planner.residentHeadRotary && planner.residentProjectionWidth &&
-               projection.getConfig().contains("rhs_block_scales") &&
+              // A full-width W8 page writes one complete BF16 word per
+              // hemisphere, independent of which pointwise op reads it.
+              (projection.getConfig().contains("rhs_block_scales") &&
                projection.getWeight().getType().getElementType().isInteger(8) &&
                projection.getResult().getType().getElementType().isBF16() &&
                n.outputs[index].dtype=="bf16" && side=="both" &&

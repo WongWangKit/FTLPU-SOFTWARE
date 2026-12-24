@@ -7,7 +7,7 @@ import sys
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from run_fx_device import run_device
+from run_fx_device import run_device, verify_state_handoff
 
 
 class Recurrence(torch.nn.Module):
@@ -33,6 +33,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "target", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--verify-ddr", action="store_true", help="also check runtime DMA handoff")
     args = parser.parse_args()
     torch.manual_seed(124)
     model = Recurrence()
@@ -51,6 +52,10 @@ def main():
         torch.testing.assert_close(output, expected, rtol=0, atol=2e-5)
         torch.testing.assert_close(state, reference, rtol=0, atol=1e-6)
         (out / "summary.json").write_text(json.dumps(dict(tokens=t, max_abs=errors)))
+
+    if args.verify_ddr:
+        verify_state_handoff(args.out / "t32", args.out / "t1", build=args.build,
+                             target=args.target, out=args.out / "ddr")
 
 
 if __name__ == "__main__":

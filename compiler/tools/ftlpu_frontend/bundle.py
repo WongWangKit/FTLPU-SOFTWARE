@@ -15,7 +15,8 @@ import numpy as np
 
 DTYPES = {"f32": "float32", "f16": "float16", "bf16": "bfloat16", "f64": "float64",
           "i1": "bool", "i8": "int8", "ui8": "uint8", "i16": "int16",
-          "i32": "int32", "i64": "int64"}
+          "i32": "int32", "i64": "int64",
+          "f8E4M3FN": "float8_e4m3fn", "f8E8M0FNU": "float8_e8m0fnu"}
 
 
 def write_json(path: Path, value) -> None:
@@ -109,7 +110,7 @@ def _split(text: str) -> list[str]:
 
 
 def _ir_tensor(text: str) -> dict:
-    match = re.match(r"tensor<([0-9]+x)*([a-z][a-z0-9]*)>", text)
+    match = re.match(r"tensor<([0-9]+x)*([a-z][a-zA-Z0-9]*)>", text)
     if not match or match[2] not in DTYPES:
         raise ValueError(f"unsupported IR signature type: {text}")
     fields = match[0][7:-1].split("x")

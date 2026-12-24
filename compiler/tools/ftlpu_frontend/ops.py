@@ -1,5 +1,6 @@
 """Static ATen rules shared by every capture source."""
 import math
+import operator
 
 import torch
 
@@ -82,6 +83,36 @@ class Operators:
         attrs = "permutation=array<i64: " + ", ".join(map(str, order)) + ">"
         return self.op(name, "transpose", [x], attrs, [x["shape"][i] for i in order], x["dtype"])
 
+    def split_node(self, node):
+        if node.target == operator.getitem:
+            src, idx = node.args
+            parts = self.values[src]
+            if not isinstance(parts, list) or type(idx) is not int or not -len(parts) <= idx < len(parts):
+                raise ValueError("expected a static split index")
+            self.values[node] = parts[idx]
+            return True
+        if node.target not in (aten.chunk.default, aten.split.Tensor, aten.split_with_sizes.default):
+            return False
+        x = self.values[node.args[0]]
+        dim = node.kwargs.get("dim", node.args[2] if len(node.args) > 2 else 0)
+        if len(x["shape"]) != 2 or dim not in (1, -1) or set(node.kwargs) - {"dim"}:
+            raise ValueError("expected a rank-2 channel split")
+        rows, width = x["shape"]
+        parts = node.meta["val"]
+        count = len(parts)
+        if not count or any(list(p.shape) != [rows, width//count] for p in parts) or width % count:
+            raise ValueError("channel split requires equal widths")
+        name, inner = node.name, width//count
+        planes = self.reshape(name, x, [rows, count, inner])
+        planes = self.permute(name, planes, [1, 0, 2])
+        planes = self.reshape(name, planes, [count, rows*inner])
+        results = []
+        for i in range(count):
+            row = self.op(name, "slice_rows", [planes], f"offset={i}:i64", [1, rows*inner], x["dtype"])
+            results.append(self.reshape(name, row, [rows, inner]))
+        self.values[node] = results
+        return True
+
     @register(aten.linear.default, aten.mm.default, aten.matmul.default)
     def projection(self, node, spec):
         x, w = (self.values[arg] for arg in node.args[:2])
@@ -161,6 +192,16 @@ class Operators:
             return self.reshape(name, x, spec["shape"])
         raise ValueError("unsupported transpose rank")
 
+    @register(aten.slice_scatter.default)
+    def update_rows(self, node, spec):
+        x, patch = (self.values[a] for a in node.args[:2])
+        dim, start, stop, step = [*node.args[2:], *(0, None, None, 1)[len(node.args)-2:]]
+        if (dim != 0 or step != 1 or len(x["shape"]) != 2 or type(start) is not int or
+                type(stop) is not int or not 0 <= start < stop <= x["shape"][0] or
+                patch["shape"] != [stop-start, x["shape"][1]] or patch["dtype"] != x["dtype"]):
+            raise ValueError("expected a contiguous in-bounds row update")
+        return self.op(node.name, "update_rows", [x, patch], f"offset={start}:i64", **spec)
+
     @register(aten.softmax.int)
     def softmax(self, node, spec):
         x = self.values[node.args[0]]
@@ -175,7 +216,15 @@ class Operators:
 
     @register(aten.mul.Tensor, aten.add.Tensor)
     def elementwise(self, node, spec):
-        x, rhs = (self.values[arg] for arg in node.args)
+        lhs, other = node.args
+        x = self.values[lhs]
+        if type(other) in (int, float):
+            if not math.isfinite(other) or spec["dtype"] != x["dtype"]:
+                raise ValueError("invalid scalar pointwise operand")
+            kind = "add" if node.target == aten.add.Tensor else "multiply"
+            attrs = f'kind="{kind}",use_immediate=true,immediate={other:.9e}:f32,reduce=false'
+            return self.op(node.name, "vector_alu", [x, x], attrs, **spec)
+        rhs = self.values[other]
         add = node.target == aten.add.Tensor
         if add and len(x["shape"]) == 2 and rhs["shape"] == x["shape"][-1:] and x["dtype"] == rhs["dtype"]:
             return self.op(node.name, "bias_add", [x, rhs], "", **spec)

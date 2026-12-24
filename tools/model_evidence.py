@@ -83,6 +83,31 @@ def icu(index, since=0, *, target=None):
     return active
 
 
+def runtime_metrics(directory):
+    counters = dict(re.findall(r"\b([a-z_]+)=(\d+)\b",
+                               (directory / "compiled_stage_file_runner.log").read_text()))
+    metrics = {key: int(counters[key]) for key in (
+        "cycles", "host_operations", "weight_page_runtime_wait_cycles",
+        "weight_page_prefetches", "weight_page_prefetch_bytes", "execution_epochs")}
+    for key in ("ddr_peak_bytes_per_second", "lpu_clock_hz", "imem_reload_cycles", "imem_reload_count"):
+        if key in counters:
+            metrics[key] = int(counters[key])
+    labels = {"C2C.HostInput": "input_cycles", "Session.Invocation": "invocation_cycles",
+              "C2C.HostOutput": "diagnostic_readback_cycles"}
+    with (directory / "runtime.pipeline.csv").open(newline="") as trace:
+        end = 0
+        for event in csv.DictReader(trace):
+            stop = int(event["end"])
+            end = max(end, stop)
+            label = labels.get(event["resource"])
+            if label:
+                metrics[label] = metrics.get(label, 0) + stop - int(event["start"])
+            if event["resource"] == "Session.Invocation":
+                metrics["output_ready_cycle"] = max(metrics.get("output_ready_cycle", 0), stop)
+    metrics["total_cycles_including_readback"] = end
+    return metrics
+
+
 def check_device(stats):
     host = stats.get("host_operations")
     require(type(host) in (str, int) and str(host) == "0", "missing or nonzero host_operations")

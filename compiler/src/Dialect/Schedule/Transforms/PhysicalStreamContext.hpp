@@ -1388,12 +1388,14 @@ public:
       copy(temporary, dest, offsets, offsets);
       return;
     }
-    if (planarTransport() && wide && wide.getValue() && onlyResidue < 0 && sourceGroups == 1 &&
+    const I lanesPerWord=target.memory().bytes_per_word;
+    const bool nativeFifo=lanesPerWord!=32 && lanesPerWord==ftlpu::sxm_fifo::width;
+    if ((planarTransport() || nativeFifo) && onlyResidue < 0 && sourceGroups == 1 &&
         issueSxm &&
         ((text(source, "kind") == "fp16_pair_planar" && slices(source).size() == 2) ||
          (text(source, "kind") == "fp32_quad_planar" && slices(source).size() == 4)) &&
         slices(source).size() == slices(dest).size()) {
-      // Capture an ordinary packed word for 32 cycles. Wide transpose emits
+      // Capture an ordinary packed word for a full FIFO tile. Wide transpose emits
       // its lanes as scalar rows; write only the lanes requested by the view.
       // Repeated lanes use another capture, so one MEM ICU never writes two
       // different addresses in the same cycle. No chip-size timing constant
@@ -1407,7 +1409,7 @@ public:
       std::map<I, std::map<I, V>> wordLanes;
       for (I i = 0; i < I(indices.size()); ++i) {
         const I column = indices[i] % shape[1];
-        const I address = (column / 32) * shape[0] + indices[i] / shape[1], lane = column % 32;
+        const I address = (column / lanesPerWord) * shape[0] + indices[i] / shape[1], lane = column % lanesPerWord;
         if (groupColumns) {
           wordLanes[address][lane].push_back(offsets[i]);
         } else {
@@ -1432,19 +1434,19 @@ public:
       const I side = hemi == "west";
       for (I plane = 0; plane < I(slices(source).size()); plane += 2)
         for (const auto &word : groups) {
-          const I capture = cursor + 32;
-          I end = capture + 64;
+          const I capture = cursor + lanesPerWord;
+          I end = capture + 2*lanesPerWord;
           emit("sxm", J{{"cycle", capture},
                         {"hemisphere", side},
                         {"opcode", "transpose"},
                         {"source_streams", array({16 + side * 2, 17 + side * 2})},
                         {"destination_streams", array({36 + side * 2, 37 + side * 2})},
-                        {"permute_map", array(range(32))},
+                        {"permute_map", array(range(lanesPerWord))},
                         {"weight_layout", "wide_matrix"},
                         {"repeat_count", 1},
-                        {"repeat_interval", 32},
+                        {"repeat_interval", lanesPerWord},
                         {"wave_count", 1},
-                        {"wave_interval", 32}});
+                        {"wave_interval", lanesPerWord}});
           V beats, rows;
           Domain writes;
           if (gatherScalarColumns)
@@ -1464,7 +1466,7 @@ public:
                 fc::target::StreamEndpoint::SxmResult, fc::target::StreamEndpoint::Mem,
                 fc::target::StreamDirection::West, slices(dest)[plane + byte]);
             mem(capture - rd, source, plane + byte, "read",
-                field(source, "base_row") + word.address, 16 + side * 2 + byte, {32, 1, 1});
+                field(source, "base_row") + word.address, 16 + side * 2 + byte, {lanesPerWord, 1, 1});
             if (compact)
               mem(capture + ftlpu::sxm_fifo::output_offset + wr + beats.front(), dest, plane + byte,
                   "write", field(dest, "base_row") + rows.front(), 36 + side * 2 + byte,
@@ -1474,7 +1476,7 @@ public:
                 mem(capture + ftlpu::sxm_fifo::output_offset + wr + lane, dest, plane + byte,
                     "write", field(dest, "base_row") + offset, 36 + side * 2 + byte, {1, 1, 1});
             end = std::max(end, capture + ftlpu::software::sxm_timing::wide_tile::output_offset +
-                                    wr + 32 + target.throughput().tile_rows);
+                                    wr + lanesPerWord + target.throughput().tile_rows);
           }
           cursor = end;
         }

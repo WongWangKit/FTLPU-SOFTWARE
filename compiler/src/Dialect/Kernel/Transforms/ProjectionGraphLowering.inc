@@ -162,6 +162,22 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
                        IndependentTail *tailPair = nullptr) {
   const I tile = target.throughput().mxm_rows;
   const I m = input.shape[0], k = input.shape[1], n = weight.shape[1];
+  // Translate the logical scale grid once, before padding K or slicing a page.
+  // Every physical tile must be covered by exactly one logical weight block.
+  if(auto block=attributes.getAs<mlir::IntegerAttr>("rhs_block_size")) {
+    const I side=block.getInt();
+    const auto scales=attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+    if(side<=0 || !scales || side%tile || scales.size()!=((n-1)/side+1)*((k-1)/side+1))
+      throw std::runtime_error("W8 block grid cannot be mapped to whole target MXM tiles");
+    llvm::SmallVector<float> grid;
+    for(I col=0;col<n;col+=tile)
+      for(I row=0;row<k;row+=tile)
+        grid.push_back(scales.asArrayRef()[(col/side)*((k-1)/side+1)+row/side]);
+    mlir::NamedAttrList physical(attributes);
+    physical.erase("rhs_block_size");
+    physical.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,grid));
+    attributes=physical.getDictionary(&context);
+  }
   if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
     return lowerNativeBf16Projection(name,input,weight,output);
   const bool fp8 = weight.dtype == "f8E4M3FN";
