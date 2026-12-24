@@ -14,11 +14,53 @@
 
 Python 只负责模型导入、权重、输入和参考结果；布局、分页、融合、排程和 ICU 指令由 C++ 编译器生成。CModel 只模拟硬件，不加入模型级计算。使用真实 raw-macro 指令执行，不能用 host 计算替代模型算子。
 
-### 编译链路约束
+### 3.1 统一 PyTorch 模型导入
 
-- 已废弃 StableHLO。模型导入使用 FTLPU Kernel IR，Triton Kernel 经 TTIR 导入候选。未命中时走公共 Kernel lowering，禁止重新引入 StableHLO 依赖、转换 pass 或 CLI。
-- 已删除硬件 3D Loop。保留编译期多维分块、仿射地址分析和分页。MEM/SXM 使用 raw Macro，MXM/VXM 使用 NMX2/NVX1 原生镜像。禁止恢复 3D Loop 包、编码器、专用命令行旁路和对应的正向测试。
-- 历史文档和旧性能记录只供追溯。修改前端或指令生成时，至少检查 `triton_native_device_test`、`macro_domain_lowering_test`、`native_compute_image_test`、`program_load_runtime_test`。
+- `tools/export_hf.py` 只封装 CLI。`compiler/tools/ftlpu_frontend/pipeline.py::export_model` 负责捕获、加载和打包。HF 模型与 `nn.Module` 通过 `torch.export.export` 捕获，可信 `.pt2` 通过 `torch.export.load` 恢复，已有 `ExportedProgram` 直接复用。
+- 每次从 PyTorch 生成 Kernel IR 都只调用一次 `importer.py::import_exported_program`。直接使用 Python API 也复用此实现。FX 表达生产者和消费者关系，ATen overload 定义同一张图上的节点语义。禁止按模型、输入格式或 CLI 另写图遍历和转换器。
+- 统一使用 `kernel.py` 的 `KernelBuilder`、公共绑定和 `ftlpu-verify-kernel`。显式声明权重、运行时输入、输出及跨调用状态（如 KV cache）。禁止用 Python 拼接或替换 MLIR 文本来绕过导入。
+- 保留显式手工测试入口。逻辑图经 `ftlpu-graph-compile --emit-kernel` 生成 Kernel IR，手写 Kernel IR 可直接测试后端。两者均不得接管导入失败的模型。仅捕获、校验已有包、手工构图和底层设备测试都不能作为 PyTorch 全链路通过的证据。
+
+### 3.2 统一算子注册与扩展
+
+先检查已有语义和支持范围，按缺口修改对应层。以下 Python 路径相对于 `compiler/tools/ftlpu_frontend/`。
+
+1. 单算子在 `ops.py` 用 `@register` 注册到具体 ATen overload。一个 overload 只允许一个处理器，重复注册必须报错。多个等价 overload 可共享实现。
+2. 组合语义在 `patterns/` 识别，检查形状、外部消费者、共享值、精度和舍入位置。模型特有的权重变换或外部 ABI 差异放在 `adapters/`，由公共导入器匹配调用。禁止复制公共算子或把整层计算藏进模型专用接口。
+3. 已有 Kernel 语义缺少形状、布局或目标支持时，扩展公共 C++ lowering。确需新语义时，在 `compiler/include/ftlpu/compiler/Dialect/Kernel/IR/KernelOps.td` 定义，并同步补齐校验、导入映射、下游实现及正反例。禁止在 Stream 层再注册一套同义算子。
+4. 保留显式精度边界。例如带 Bias 的 BF16 Linear 用 FP32 累加并加 Bias，最后一次按 RNE 舍入到 BF16。原图若为输出 BF16 的 MatMul 再 Add，必须保留中间舍入。
+
+### 3.3 统一公共 lowering 与 IR 职责
+
+公共单算子、连接图和固定设备 ABI 共用下列链路。`ftlpu_opt`、`ftlpu-compile` 和中间 IR 重放复用相同的后续 pass。禁止新增从 Graph、Kernel、模型脚本或固定 ABI 直接生成 Schedule、Command 或 ICU 程序的旁路。
+
+```text
+Kernel → Plan → Tensor → Stream → Schedule → 校验 → Command → 编码为 .ftlpu → runtime
+```
+
+| IR | 本层负责的决定与交付 |
+|---|---|
+| Kernel | 逻辑算子、形状、类型、数值语义、SSA 依赖和状态接口。保持与物理地址和周期无关。 |
+| Plan | 融合、分块、分页、逻辑顺序、生命周期和生产者到消费者的数据交接。每个消费端口都要有明确来源。 |
+| Tensor | 根据 Plan 绑定物理存储、布局、地址、工作区和端口，检查容量、冲突和生存期。 |
+| Stream | 保存已绑定的物理数据流，包括区域、SSA 源区间、视图、驻留、路由、队列租约及输入输出信息。表达依赖顺序，不指定绝对发令周期。 |
+| Schedule | 根据实际绑定和硬件时延确定传输、发令周期与屏障，校验 MEM、SR、FU、ICU 队列及页切换约束。 |
+| Command | 将已校验的 Schedule 转为设备命令和原生镜像，交给编码器。禁止在此重新规划或修补时序。 |
+
+- Graph lowering 在交付 Stream 前解决计算规划和物理绑定。连接图的 `ftlpu-stream-to-schedule` 必须能在独立进程中仅凭已绑定 Stream 和匹配的目标配置重放。禁止回读原模型、权重目录、Kernel 或 Plan，也禁止重新搜索图输出地址或依赖上次编译的内存对象。
+- 使用保存的 Plan 时核对 Kernel、目标和编译选项。重放已绑定 Tensor 或 Stream 时校验并沿用已有绑定。生成或修改 Schedule 后必须通过 `ftlpu-verify-schedule` 或同一校验实现，禁止靠声明输入已校验跳过检查。
+- MEM/SXM 使用 raw Macro，MXM 使用 NMX2，基线 VXM 使用 NVX1。实验性 NVX2 列程序仅在显式开启 `FTLPU_EXPERIMENTAL_VXM_COLUMNS`、选中对应策略且目标与 CModel 配套时使用，结果与基线分开登记。禁止恢复旧式 VXM 调度、StableHLO 依赖或转换链、硬件 3D Loop 包及编码器、专用 CLI 旁路和对应的正向测试。保留编译期多维分块、仿射地址分析和分页。
+
+### 3.4 防止静默回退
+
+- 允许在同一语义和精度下选择合法候选。前端模式未命中时按原图逐节点导入，Triton 经 TTIR 提供候选，未命中时走公共 Kernel lowering。新规划可按既定策略尝试其他合法放置。记录实际选中的路径和候选未采用的原因。
+- 遇到不支持的算子、无合法实现的形状或精度、未解析的数据交接、重放不匹配或校验失败时，停止该次编译并报告阶段、节点或端口、相关形状、精度、目标及原因。禁止捕获错误后换导入器、改目标、降精度、转 host 计算或复用旧产物报成功。
+- 修改入口、算子或 pass 时，在回归中同时证明预期路径被执行、非法输入被拒绝。交付时列出实际入口、关键 IR 或 pass 证据和未覆盖项。跳过的测试、历史文档和旧性能记录不能代替本版验收。
+- 前端检查 `hf_frontend_protocol_test` 中的 `frontend_unified_test.py`，覆盖四种输入的导入次数、CLI/API 一致性及缺失规则。固定 ABI 用 `device_schedule_replay_test` 比较直接编译和分阶段重放的程序字节。
+- 连接图用 `compiler/tests/connected_tensor_handoff_test.py` 分别覆盖保存的 Plan 和新规划（`--fresh-plan`）。传入 `--opt <ftlpu_opt 路径>` 才会执行独立 Stream 重放，核对其物理图和调度与从已绑定 Tensor 生成的结果一致。
+- 修改前端或指令生成时，至少检查 `triton_native_device_test`、`macro_domain_lowering_test`、`native_compute_image_test`、`program_load_runtime_test`。修改资源时序时加查 `ftlpu_physical_resource_calendar_test`。涉及模型的数值与性能仍按第 5～7 节实测。
+
+实现细节见[前端扩展规则](compiler/FRONTENDS.zh-CN.md)、[连接图调度](compiler/docs/connected_graph_schedule.zh-CN.md)、[绑定与重放](compiler/docs/bound_tensor_handoff.zh-CN.md)和[实验性列程序](compiler/docs/vxm-columns.zh-CN.md)。
 
 ## 4. 实现应适用于明确支持的形状范围
 
