@@ -467,7 +467,8 @@ KernelRegions readGroups(ModuleOp plan, Function f, bool connected) {
 } // namespace
 
 KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::DecoderGraph &graph,
-    const target::LPUTargetModel &model, llvm::function_ref<bool(kernel::AttentionGraph &)> canFuseAttention) {
+    const target::LPUTargetModel &model, bool columnStreams,
+    llvm::function_ref<bool(kernel::AttentionGraph &)> canFuseAttention) {
   using I=int64_t;
   KernelRegions groups;
   llvm::DenseMap<mlir::Operation*,I> groupOf;
@@ -499,11 +500,7 @@ KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::Decode
   }
   // Preserve the BF16 SiLU boundary while letting the product consume it
   // at the native multiplier input. A public or shared activation stays live.
-  if (model.throughput().native_vxm_activations
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-      || function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_columns")
-#endif
-      )
+  if (model.throughput().native_vxm_activations || columnStreams)
     for (auto silu : function.front().getOps<kernel::VectorAluOp>()) {
       if (silu.getKind()!="silu" || !silu.getResult().hasOneUse() ||
           !silu.getLhs().getType().getElementType().isBF16() ||

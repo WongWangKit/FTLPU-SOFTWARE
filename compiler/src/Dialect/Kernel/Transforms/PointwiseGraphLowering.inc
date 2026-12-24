@@ -188,6 +188,9 @@ Tensor planarImmediate(const std::string &name,const Tensor &a,const std::string
 bool columnStreams=false,columnPairW1=false;
 bool usedIndependentScales=false;
 bool alignPackedWeights=false, localColumnInputs=false;
+bool simpleSwiGlu=false;
+bool gateReturn=false;
+int gateFrames() const { return gateReturn ? 1 : columnGateFrames; }
 // A complete sibling pair is consumed on the hemisphere that owns both
 // words. The tail maps to two different hemispheres and is handled by
 // the ordinary joins. No inferred zeros or non-unit affine views.
@@ -248,8 +251,10 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
       auto active=columnStreams?lhs:planarImmediate(tile+".silu",lhs,"silu",0.f,"f32");
       auto irType=[&](const Tensor &t){std::string text;llvm::raw_string_ostream os(text);type(&context,t).print(os);return text;};
       const auto full=irType(active), narrow=irType(rhs);
-      const std::string contract=columnStreams?
+      std::string contract=columnStreams?
           (pipelinedColumns?"ftlpu.column_swiglu, ftlpu.pipelined_columns":"ftlpu.column_swiglu"):"ftlpu.resident_narrow_product";
+      if(columnStreams && simpleSwiGlu) contract+=", ftlpu.simple_swiglu";
+      if(columnStreams && gateReturn) contract+=", ftlpu.gate_return";
       const std::string activation=columnStreams?"silu":"cast";
       const auto source="module {func.func @product(%a:"+full+",%b:"+narrow+") -> "+narrow+
           " attributes {ftlpu.vector_bf16_spill=true, ftlpu.vector_independent_ports=true, ftlpu.tight_serial_schedule, "+contract+"} {"
@@ -260,9 +265,7 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
       auto product=add(tile+".product",source,{active,rhs},{result})[0];
       if(count<product.shape[1])alignedProductTails.insert(product.refs.front().node);
       cols.push_back(count==product.shape[1]?product:sliceColumns(product,0,count));
-      // Each of the two resident commands writes every row independently.
-      // The BF16 product is the cut point; the FP32 temporary stays local.
-      nodes.back().residentActivationTileCommands=columnStreams?1:2;
+      nodes.back().residentActivationTileCommands=columnStreams?gateFrames():2;
     }
     bands.push_back(concat(cols,1));
   }

@@ -65,6 +65,28 @@ def test_missing_aten_rule_cannot_fall_back_to_another_importer(tmp_path, monkey
     assert not (tmp_path / "manifest.json").exists()
 
 
+def test_program_binding_respects_nested_args_and_kwargs(tmp_path):
+    from ftlpu_frontend.bundle import capture_signature
+    from ftlpu_frontend.pipeline import _backend_inputs
+
+    class Mix(torch.nn.Module):
+        def forward(self, pair, *, offset):
+            return pair[0] * pair[1] + offset
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    program = torch.export.export(Mix(), ((x, x + 1),), {"offset": x + 2})
+    path = tmp_path / "nested.pt2"
+    torch.export.save(program, path)
+    replay = torch.export.load(path)
+    signature = capture_signature(replay)
+    bindings = _backend_inputs(replay, signature, None)
+    assert list(bindings) == [s["name"] for s in signature["inputs"]]
+    assert all(torch.equal(value, x + i) for i, value in enumerate(bindings.values()))
+    signature["inputs"][-1]["shape"] = [4, 3]
+    with pytest.raises(ValueError, match="shape/dtype mismatch"):
+        _backend_inputs(replay, signature, None)
+
+
 def test_linear_rounds_once_and_separate_add_keeps_rounding():
     class Separate(torch.nn.Module):
         def forward(self, x, w, bias):

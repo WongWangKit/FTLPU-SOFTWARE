@@ -148,12 +148,13 @@ Tensor projectionColumns(Tensor x, const ftlpu::compiler::matmul::ColumnOrder &o
   return view(x,indices,x.shape);
 }
 
-// Pair the last N word of two independent FP32 K groups. Their
-// reduction axes have the same length but distinct captured operands.
+// Pair the last N word of two independent FP32 K groups. The second
+// group may finish early on the last physical page.
 struct IndependentTail {
   Tensor activation, weights;
   std::vector<float> scales;
   std::optional<Tensor> result;
+  bool unequal=false;
 };
 Tensor lowerProjection(const std::string &name, const Tensor &input,
                        const Tensor &weight, const Tensor &output,
@@ -231,7 +232,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           if (resident) padded=sliceRows(source,ref.index/tile,live);
         }
         if (!resident && alignPackedWeights && alignedProductTails.count(ref.node) &&
-            writer.residentActivationTileCommands==1 &&
+            writer.residentActivationTileCommands==gateFrames() &&
             source.shape==V{live,tile} && source.dtype=="bf16" && !ref.index) {
           resident=true;
           for(I row=0;row<live;++row)for(I col=0;col<tail;++col) {
@@ -485,10 +486,17 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       usedIndependentScales=true;
     }
     const bool independent=tailPair && keepAcc && band==4*tile &&
-        n>band && n%band>0 && n%band<=tile && k%groupK==0 &&
-        k==2*groupK && m==tile && activationPages.empty() &&
-        blockScales && !narrowFinalPageSum && tailPair->activation.shape==input.shape &&
-        tailPair->weights.shape==V{k,2*tile} && I(tailPair->scales.size())==k/tile;
+        n>band && n%band>0 && n%band<=tile && m==tile && activationPages.empty() &&
+        blockScales && !narrowFinalPageSum &&
+        tailPair->weights.shape==V{2*groupK,2*tile} &&
+        I(tailPair->scales.size())==2*groupK/tile &&
+        (tailPair->unequal ?
+          (tailPair->activation.shape[0]==m && tailPair->activation.shape[1]>groupK &&
+           tailPair->activation.shape[1]<2*groupK &&
+           k==(tailPair->result ? tailPair->activation.shape[1] : 2*groupK)) :
+          (k==2*groupK && tailPair->activation.shape==input.shape));
+    if(tailPair && tailPair->unequal && !independent)
+      throw IndependentTailRetry("incompatible unequal projection tail partitions");
     // Keep full-precision page partials. Narrow only after all K groups
     // have been reduced and the caller has applied its bias.
     std::vector<Tensor> bands;
@@ -544,6 +552,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       // Only the first two equal groups are candidates. The page-local
       // reduction order, all later groups and the logical sum stay intact.
       std::optional<IndependentTail> next;
+      std::optional<IndependentTail> finalPair;
       bool pairedTailOnFirstSum=false;
       if(!tailPair && allowIndependentTails && !keepAcc && !paired &&
          blockScales && activationPages.empty() && m==tile && tile%64==0 &&
@@ -564,7 +573,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           // still proves the two owners and their actual ports.
           const bool split=source.pairedColumnReader>=0 && source.replicateColumns &&
               source.outputs.size()==1 && source.outputs.front().shape==V{tile/2,2*tile};
-          const bool whole=columnStreams && source.residentActivationTileCommands==1 &&
+          const bool whole=columnStreams && source.residentActivationTileCommands==gateFrames() &&
               source.function && source.function->hasAttr("ftlpu.column_swiglu") &&
               source.outputs.size()==1 && source.outputs.front().shape==V{tile,tile};
           matched=(split || whole) && source.outputs.front().dtype=="bf16";
@@ -589,6 +598,47 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           next->weights=view(compact,rows,{groupK,2*tile});
           auto scales=blockScales.asArrayRef().slice((c/tile)*(k/tile)+groupK/tile,groupK/tile);
           next->scales.assign(scales.begin(),scales.end());
+          // The last two reduction groups use the same N tail. Keep the
+          // logical K axes independent, including the shorter final group.
+          // Only the checkpoint page is rectangular. Its unused bytes refer
+          // to an explicit zero in the padded N word, never another scale
+          // group or an activation that is not yet available.
+          const I west=k-3*groupK;
+          if(allowUnequalTails && kernelHandoffPlan && groupedW8 &&
+             narrowFinalPageSum && n-c<tile && groupK%(2*tile)==0 &&
+             west>groupK/2 && west<groupK && west%tile==0) {
+            bool complete=true;
+            for(I col=2*groupK;complete && col<k;col+=tile) {
+              const auto first=input.refs[col];
+              if(first.node<0 || first.output || first.index) { complete=false;break; }
+              const auto &src=nodes.at(first.node);
+              complete=src.function && src.function->hasAttr("ftlpu.column_swiglu") &&
+                   src.residentActivationTileCommands==gateFrames() &&
+                   src.outputs.size()==1 && src.outputs.front().dtype=="bf16" &&
+                   src.outputs.front().shape==V{tile,tile};
+              for(I r=0;complete && r<m;++r)for(I l=0;l<tile;++l) {
+                const auto x=input.refs[r*k+col+l];
+                if(x.node!=first.node || x.output || x.index!=r*tile+l) {
+                  complete=false;break;
+                }
+              }
+            }
+            if(complete) {
+              auto &pairedLast=finalPair.emplace();
+              pairedLast.unequal=true;
+              pairedLast.activation=sliceColumns(input,3*groupK,west);
+              rows.clear();
+              for(I r=0;r<groupK;++r)for(I side=0;side<2;++side)
+                for(I l=0;l<tile;++l)
+                  rows.push_back(side && r>=west ? n-c :
+                      ((2+side)*groupK+r)*tile+l);
+              pairedLast.weights=view(compact,rows,{groupK,2*tile});
+              auto lastScales=blockScales.asArrayRef().slice(
+                  (c/tile)*(k/tile)+3*groupK/tile,west/tile);
+              pairedLast.scales.assign(lastScales.begin(),lastScales.end());
+              pairedLast.scales.resize(groupK/tile,1.f);
+            }
+          }
         }
       }
       I count=0;
@@ -684,7 +734,15 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         const auto beforePage=nodes.size();
         auto partial=lowerProjection(label,sliceColumns(input,first,count),
                                      pageWeight,bandOutput,pageAttrs.getDictionary(&context),
-                                     false,false,next && page<2?&*next:nullptr);
+                                     false,false,next && page<2?&*next:
+                                        finalPair && (page==2 || page==3)?&*finalPair:nullptr);
+        if(finalPair && page==3) {
+          if(!finalPair->result)
+            throw IndependentTailRetry("missing unequal projection output");
+          usedUnequalTails=true;
+          (*kernelHandoffPlan)->setAttr("ftlpu.plan.unequal_projection_tails",
+                                       mlir::UnitAttr::get(&context));
+        }
         if(reversePrefix) {
           if(partial.shape!=V{m,width} || partial.dtype!="f32")
             throw IndependentTailRetry("alternate word order requires an FP32 partial sum");
@@ -703,9 +761,12 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
              nodes.back().inputs[1].shape!=V{count,pair})
             throw IndependentTailRetry("independent tail requires a single physical page");
           auto &node=nodes.back();
-          // The logical Plan carries both operand views. Each native side
-          // consumes exactly count columns from its own half of this port.
-          node.inputs[0]=concat({node.inputs[0],sliceColumns(tailPair->activation,first,count)},1);
+          // Store only the live operand words. The weight page still
+          // determines the eastern K extent and the seam in this view.
+          const I west=std::min(count,tailPair->activation.shape[1]-first);
+          if(west<=0 || west%tile || (west<count && (!tailPair->unequal || first+count!=k)))
+            throw IndependentTailRetry("invalid independent activation extent");
+          node.inputs[0]=concat({node.inputs[0],sliceColumns(tailPair->activation,first,west)},1);
           node.independentActivationSides=true;
           if(kernelHandoffPlan)(*kernelHandoffPlan)->setAttr(
               "ftlpu.plan.independent_activation_sides",mlir::UnitAttr::get(&context));

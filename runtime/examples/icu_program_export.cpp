@@ -689,8 +689,15 @@ try {
                     if (!c.active) continue;
                     const char* opname = c.op == Op::Special0
                         ? (j % 4 == 1 ? "Exp" : "Reciprocal") : names[unsigned(c.op)];
+                    unsigned opcode = unsigned(c.op);
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+                    constexpr const char* functions[] = {"Exp","Reciprocal","Rsqrt","Log"};
+                    opcode = ftlpu::vxm_column_opcode(c);
+                    if (c.special_function != ftlpu::VxmColumn::implicit_function)
+                        opname = functions[c.special_function];
+#endif
                     cols << pc << ',' << pos << ',' << run.start << ',' << p.first_column
-                         << ',' << j << ',' << opname << ',' << unsigned(c.op)
+                         << ',' << j << ',' << opname << ',' << opcode
                          << ',' << c.issue << ',' << ftlpu::vxm_column_result(c)
                          << ',' << ftlpu::rtl::vxm_operation_cycles(c.op) << ',' << format(c.output)
                          << ',' << unsigned(c.emit) << ',' << c.output_pair << ','

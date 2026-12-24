@@ -59,25 +59,108 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     return h!=cache.end()?h->second:mlir::DictionaryAttr{};
   };
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
-  // The first quarter remains in the producer's main allocation.
+  // A terminal conversion can retire while a later projection reads its
+  // activations. Prefer keeping both the primary and the auxiliary BF16
+  // quarters off those input queues, even when their old rows have already
+  // been released at the nominal conversion node. The final schedule still
+  // checks every physical issue and old row before moving a packet.
+  const auto tryEarlyTerminal=[&](QueueSet busy)
+      -> std::optional<fc::analysis::MemoryResourceRegion> {
+    I lastProjection=-1;
+    for(I add=index-3;add<index;++add) {
+      const auto &sum=planner.nodes[add];
+      if(!sum.projectionPageSum)return {};
+      for(const auto &input:sum.inputs)if(!input.external())
+        for(auto source:input.refs.producers())
+          if(source.first<index-3)lastProjection=std::max(lastProjection,source.first);
+    }
+    if(lastProjection<0)return {};
+    // A single terminal descriptor has a single bank. A slice preference
+    // may never make an auxiliary quarter spill into the other bank.
+    if(request.candidates.empty() || request.candidates.front().banks.size()!=1)return {};
+    const I bank=output==0?request.candidates.front().banks.front():
+        field(cache.at({index,0}),"bank");
+    QueueSet otherBanks;
+    for(const auto &c:request.candidates)for(I id:c.slices)
+      for(I b:c.banks)if(b!=bank)otherBanks.emplace(id,b);
+    busy.insert(otherBanks.begin(),otherBanks.end());
+    auto fixed=busy;
+    std::map<std::pair<I,I>,I> afterActivation;
+    for(const auto &[src,users]:projectionWordReaders) {
+      if(llvm::none_of(users,[&](I user){return user>lastProjection && user<index;}))continue;
+      if(auto it=cache.find(src);it!=cache.end() && it->second && it->second.get("slices"))
+        for(I slice:slices(it->second)) {
+          const auto q=std::make_pair(slice,field(it->second,"bank"));
+          busy.insert(q);
+          afterActivation[q]=std::max(afterActivation[q],
+              field(it->second,"base_row")+field(it->second,"instruction_count"));
+        }
+    }
+    std::set<I> weights(weightSlotSlices.begin(),weightSlotSlices.end());
+    if(auto home=tryRoutes(weights,busy,true))return home;
+    // If there is no independent port left, prefer unused rows on a
+    // shared queue. The final issue calendar still has to serialize the
+    // load and store macros and account for propagation and refill.
+    if(!afterActivation.empty()) {
+      auto trial=request;
+      std::erase_if(trial.candidates,[&](const auto &c) {
+        for(I id:c.slices)for(I b:c.banks)
+          if(weights.count(id) || fixed.count({id,b}))return true;
+        return false;
+      });
+      for(auto &c:trial.candidates)for(I id:c.slices)for(I b:c.banks)
+        if(auto it=afterActivation.find({id,b});it!=afterActivation.end())
+          c.min_row=std::max(c.min_row,it->second);
+      if(!trial.candidates.empty())
+        if(auto home=resources.allocate(trial))return home;
+    }
+    if(output<0) {
+      if(auto home=tryRoutes(weights,fixed,true))return home;
+      if(auto home=tryRoutes({},fixed,true))return home;
+      return tryRoutes({},otherBanks,true);
+    }
+    return {};
+  };
+  // The logical quarter is independent of the physical receiving queue.
+  // Resolve each of the four inputs just as its projected reader does.
+  const auto terminalReadQueues=[&](I quarter) {
+    QueueSet reads;
+    for(I add=index-3;add<index;++add) {
+      const auto &sum=planner.nodes[add];
+      if(!sum.projectionPageSum || sum.in.size()!=2)return QueueSet{};
+      for(I arg=add==index-3?0:1;arg<2;++arg) {
+        auto input=sum.in[arg];
+        if(!input)return QueueSet{};
+        const I band=input.contains("rotate_read_bands") ? (quarter^2) : quarter;
+        if(band) {
+          const auto &table=arg?projectedRight:projectedLeft;
+          auto it=table.find(add);
+          if(it==table.end() || I(it->second.size())<band)return QueueSet{};
+          input=it->second[band-1];
+        }
+        for(I slice:slices(input))reads.emplace(slice,field(input,"bank"));
+      }
+    }
+    return reads;
+  };
   // Preserve independent queues through the final BF16 write as well.
   if(planner.independentHalfScales && planner.pipelinedColumns &&
      index>=3 && output==0 && pairedSumRounds.count(index) &&
      projectedLeft.count(index-3) && !consumersByValue.count(key)) {
-    QueueSet reads;
-    for(I add=index-3;add<index;++add) {
-      const auto &sum=planner.nodes[add];
-      if(!sum.projectionPageSum)break;
-      for(const auto &arg:sum.inputs)if(!arg.external())
-        for(auto src:arg.refs.producers()) {
-          if(src.first>=index-3)continue;
-          auto found=cache.find(src);
-          if(found!=cache.end() && found->second)
-            for(I slice:slices(found->second))
-              reads.insert({slice,field(found->second,"bank")});
+    auto reads=terminalReadQueues(0);
+    if(!reads.empty()) {
+      // A rotated second column reads its primary FP32 band in the
+      // third quarter. It is still live when the first BF16 band is
+      // written, even if the unfused add has already released it.
+      for(I add=index-3;add<index;++add)
+        for(I arg=add==index-3?0:1;arg<2;++arg) {
+          auto input=planner.nodes[add].in[arg];
+          if(input.contains("rotate_read_bands"))
+            for(I slice:slices(input))reads.emplace(slice,field(input,"bank"));
         }
+      if(auto home=tryEarlyTerminal(reads))return home;
+      if(auto home=tryRoutes({},reads,true))return home;
     }
-    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
   }
   // Primary FP32 words (including the short last column) can be consumed
   // in one frame with earlier page sums. Prefer queues distinct from all
@@ -233,16 +316,11 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
   if(planner.pipelinedColumns && planner.independentHalfScales &&
      index>=3 && pairedSumRounds.count(index) && terminalBands.count(index) &&
      output<=-501 && output>=-505 && (-501-output)%2==0) {
-    const auto quarter=size_t((-501-output)/2);
-    QueueSet reads;
-    for(I add=index-3;add<index;++add)
-      for(const auto *table:{&projectedLeft,&projectedRight}) {
-        auto it=table->find(add);
-        if(it==table->end() || it->second.size()<=quarter)continue;
-        auto input=it->second[quarter];
-        for(I slice:slices(input))reads.insert({slice,field(input,"bank")});
-      }
-    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+    auto reads=terminalReadQueues(1+(-501-output)/2);
+    if(!reads.empty()) {
+      if(auto home=tryEarlyTerminal(reads))return home;
+      if(auto home=tryRoutes({},reads,true))return home;
+    }
   }
 #endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO

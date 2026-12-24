@@ -86,11 +86,14 @@ bool readsProjectionWords(I n, I i) const {
       x.dtype!="bf16" || I(x.refs.size())!=x.size()) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(node.inputSlots[0][0].op);
   if (mlir::failed(policy)) return false;
+  const I sideK=node.independentActivationSides?node.inputs[1].shape[0]:x.shape[1];
   auto strategy=fc::target::plan_mxm_execution_strategy(
-      {word,node.inputs[1].shape[1],node.independentActivationSides ? x.shape[1]/2 : x.shape[1],
+      {word,node.inputs[1].shape[1],sideK,
        true,true,true,true},s.target,*policy);
   if(node.independentActivationSides &&
-     (x.shape[1]%(2*word) || node.inputs[1].shape!=V{x.shape[1]/2,2*word} ||
+     (sideK<=0 || sideK%word || x.shape[1]<=sideK || x.shape[1]>2*sideK ||
+      (x.shape[1]!=2*sideK && !planner.usedUnequalTails) ||
+      node.inputs[1].shape[1]!=2*word ||
       !op->getAttrOfType<mlir::DictionaryAttr>("config").get("acc_reduction"))) return false;
   if (mlir::failed(strategy) || !strategy->uses_local_dequant()) return false;
   for(I col=0; col<x.shape[1]; col+=word) {

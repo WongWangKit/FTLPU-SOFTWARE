@@ -88,6 +88,31 @@ public:
                             // Only uses before the final stop need C2C reservations.
                             if (!run.command.columns || run.start > mixed_floors_.rbegin()->first)
                                 continue;
+                            // A full-width FP32 frame uses every return lane.
+                            // On a HOLD timeline its decoded final result is a
+                            // fixed edge, so lease all lanes through that edge
+                            // plus the ordinary propagation guard. Other frames
+                            // and all MXM ports retain the whole-program lease.
+                            if (frozen_) {
+                                std::set<unsigned> fp32;
+                                for (const auto& c : run.command.columns->columns) {
+                                    if (!c.active) continue;
+                                    for (const auto* arg : {&c.lhs, &c.rhs}) {
+                                        if (arg->source != VxmColumnSource::Stream ||
+                                            arg->format != rtl::Format::Fp32) continue;
+                                        for (unsigned b = 0; b < 2 * vxm_column_pairs(arg->format); ++b)
+                                            fp32.insert(2 * arg->index + b);
+                                    }
+                                }
+                                if (fp32.size() == streams_ && *fp32.rbegin() < streams_) {
+                                    const auto& resident = run.command.resident;
+                                    const auto count = resident.count * (run.per_token ? decoded.second : 1u);
+                                    const auto last = std::uint64_t(run.start) +
+                                        vxm_column_last_result(*run.command.columns, count, resident.interval);
+                                    for (auto& issues : stream_issues_) issues.add(run.start, last);
+                                    continue;
+                                }
+                            }
                             for (const auto& c : run.command.columns->columns) {
                                 if (!c.active) continue;
                                 for (const auto* arg : {&c.lhs, &c.rhs})

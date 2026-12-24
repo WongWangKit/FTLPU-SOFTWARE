@@ -162,6 +162,11 @@ mlir::LogicalResult expand_kernel_vector_semantics(mlir::func::FuncOp function) 
 }
 
 mlir::LogicalResult prepare_native_kernel(mlir::func::FuncOp function) {
+    // Local expansion would erase the SiLU algorithm and the independent
+    // scale domains before the connected graph can validate their users.
+    for (auto &op : function.front())
+      if (op.hasAttr("ftlpu.silu_algorithm") || op.hasAttr("ftlpu.rhs_independent_halves"))
+        return op.emitError("explicit gated projection semantics require a connected Plan with logical input bindings");
     mlir::IRRewriter rewriter(function.getContext());
     for (auto qdq : llvm::make_early_inc_range(function.getOps<kernel::BlockFp8QdqOp>())) {
       auto shape=llvm::cast<mlir::RankedTensorType>(qdq.getInput().getType()).getShape();

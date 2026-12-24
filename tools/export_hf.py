@@ -24,11 +24,20 @@ def main():
     parser.add_argument("--atol", type=float, default=1e-5)
     parser.add_argument("--backend-tool", type=Path)
     parser.add_argument("--backend-pipeline", default="ftlpu-verify-kernel")
+    target = parser.add_argument_group("explicit backend settings")
+    target.add_argument("--target-config", type=Path)
+    target.add_argument("--sxm-architecture")
+    target.add_argument("--icu-compression")
+    target.add_argument("--mxm-execution")
     parser.add_argument("--attention-precision", choices=["bf16_qkp"])
     mode.add_argument("--input-pt2", type=Path, help="trusted torch.export archive")
     parser.add_argument("--capture-only", action="store_true", help="save an HF capture without Kernel import")
     args = parser.parse_args()
+    settings = {k: v for k, v in vars(args).items() if v is not None
+                and k in ("target_config", "sxm_architecture", "icu_compression", "mxm_execution")}
     if args.validate_bundle is not None:
+        if settings:
+            parser.error("bundle validation cannot apply backend settings")
         if args.output is not None:
             parser.error("--output is only valid with --config")
         validate_bundle(args.validate_bundle)
@@ -49,7 +58,8 @@ def main():
             parser.error("configuration must be a JSON object")
     export_model(source, args.output, capture_only=args.capture_only, verify_numerics=args.verify_numerics,
                  rtol=args.rtol, atol=args.atol, backend_tool=args.backend_tool,
-                 backend_pipeline=args.backend_pipeline, attention_precision=args.attention_precision)
+                 backend_pipeline=args.backend_pipeline, backend_options=settings,
+                 attention_precision=args.attention_precision)
 
 
 if __name__ == "__main__":

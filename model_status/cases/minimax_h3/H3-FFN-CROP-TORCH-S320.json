@@ -1,0 +1,77 @@
+{
+  "sheet": "H3",
+  "order": 14,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-24",
+    "blocker": "",
+    "next_action": "保留 320 行边界，扩展非整字末行的前端回归。",
+    "reviewer": "",
+    "software": "18902af + 本地统一前端改动（dirty），冻结 MAX 编译器 afbf4a8d4b20",
+    "cmodel": "d188800，MAX FIFO 配置 ab2cd9ebc585，复核目录 runner aecc44f5caf2",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-20261224/crop/device-audit.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-20261224/crop/actual/task0/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/frontend_h3_ffn_test.py --build-dir tmp/front-entry-1224/build --target-config ../FTLPU-CMODEL/config/ftlpu-max.json --weights D:/Downloads/FTLPU-model-cache/minimax_h3_fl2va/block0_ffn --input D:/ftlpu-test-archive/refactor72-20261219/veb-boundary/s320/x.bf16 --crop --out tmp/front-ffn-1224/crop2 --audit-existing",
+    "mac": "1.83206% / 2.13281%"
+  },
+  "data": {
+    "id": "H3-FFN-CROP-TORCH-S320",
+    "model": "MiniMax H3",
+    "scope": "PyTorch → MAX · DiT 第 0 层 FFN 裁剪",
+    "shape": "BF16 [320,320] → 1152 → 576 → BF16 [320,320]",
+    "target": "LPU-MAX · FIFO · 4 MXM · 16 VXM",
+    "precision": "官方 BF16 权重显式转 W8，320×320 分块，BF16 激活，FP32 累加",
+    "result": "原生参考 102,400 项逐位一致。另对 PyTorch W8 有 100 项位差。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 23580,
+    "mxm": "2.03562% / 2.36979%",
+    "vxm": "2.71416% / 3.15971%",
+    "timing": "含外存 / 净 23,580 / 20,255 拍。4 MXM 2.03562% / 2.36979%，16 VXM 2.71416% / 3.15971%，有效 MAC 1.83206% / 2.13281%。总窗 [0,23580)，调用 [2192,23580)，初装 2,192，扣除纯等页 1,133，诊断回读另计 6,920 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "模块与 PT2 入口一致。各阶段独立重放，7 份输入、程序和包逐字一致。",
+    "todo": "保留 320 行边界，扩展非整字末行的前端回归。",
+    "review": "仅独立 FFN，合成输入，无持久状态。默认连接图策略，手写 Kernel 及历史优化配置单列。原生位差为 0。PyTorch W8 相对 L2 7.8925344e-05。",
+    "detail": "2 页，22 个 NVX1 帧。输出 aedfbd2e0019，实际链接程序 23e1ae8bd472，包 d15060fdd646。",
+    "pipeline": "打开实测流水",
+    "segments": "实际 ICU 程序索引",
+    "step2": "数值和计时记录",
+    "step3": "前端验收与复现命令",
+    "trace_scope": "单任务 MAX FIFO CModel。首个输入装载至输出就绪，诊断读回单列。",
+    "idle": null,
+    "total_window": 23580,
+    "net_window": 20255
+  },
+  "meta": {
+    "id": {
+      "series": "H3 · MAX FIFO · PyTorch"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-20261224/crop/actual/pipeline.html",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 a5855bd7ab5b7a3b161bb1b5af8dfa214c8b8c67da40f651d199c2cb41d3f132",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-20261224/crop/actual/task0/runtime_icu_programs/index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-20261224/crop/device-audit.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-frontend-20261224.md"
+    }
+  }
+}

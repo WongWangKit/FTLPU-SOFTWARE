@@ -54,9 +54,21 @@ void compactResidentPageCuts() {
         if(at(tile)>=stop || integer(tile,"compute_offset")<lead)return;
         advance=std::min(advance,integer(tile,"compute_offset")-lead);
       }
-      if(advance>stop-integer(line,"start")+rows)return;
-      for(auto p:packets)if(at(p)<stop &&
-        at(p)+integer(p,"frame_interval")+physicalStreamFlight()>stop-advance)return;
+      // Bound each cut independently. A second sweep can finish inside
+      // the ideal compression interval. Preserve its full flight without
+      // discarding legal savings at this or any unrelated page.
+      I limit=stop-integer(line,"start")+rows;
+      for(auto p:packets)if(at(p)<stop)
+        limit=std::min(limit,stop-at(p)-integer(p,"frame_interval")-physicalStreamFlight());
+      if(limit<0)return;
+      if(advance>limit) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+        if(ftlpu::kVxmColumnMaxDelay==0 && planner.columnPipeline && !planner.columnQK)
+          advance=limit;
+        else
+#endif
+          return;
+      }
       total+=advance;
     }
     delta[stop]=total;

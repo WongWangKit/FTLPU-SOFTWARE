@@ -66,7 +66,7 @@ static void orderColumnPipeline(Planner &p,std::vector<Tensor> &results) {
        n.projectionVectorMember || n.projectionConvGroup>=0 || n.projectionSolvePeer>=0 ||
        (n.function && n.function->hasAttr("ftlpu.imem_drain_after")))return;
     if(n.function && n.function->hasAttr("ftlpu.column_swiglu")) {
-      if(n.residentActivationTileCommands!=1 || n.inputs.size()!=2 ||
+      if(n.residentActivationTileCommands!=p.gateFrames() || n.inputs.size()!=2 ||
          n.outputs.size()!=1 || n.outputs.front().shape.size()!=2 ||
          n.outputs.front().shape[0]!=word || n.outputs.front().shape[1]<=0 ||
          n.outputs.front().shape[1]>word)return;
@@ -182,7 +182,7 @@ static void verifyColumnWindows(Planner &p) {
        (anchor+1!=i && !(anchor+2==i && nodes[i-1].activationWindow==anchor &&
                           localColumnCandidate(p,i-1) && localColumnCandidate(p,i))) ||
        n.function->hasAttr("ftlpu.imem_drain_after") ||
-       n.residentActivationTileCommands!=1 || n.deviceTaskDrain || n.parallel>=0 ||
+       n.residentActivationTileCommands!=p.gateFrames() || n.deviceTaskDrain || n.parallel>=0 ||
        n.inputs.size()!=2 || n.outputs.size()!=1 || n.outputs.front().shape!=V{word,word})fail();
     auto check=[&](const Tensor &value) {
       for(auto k:value.refs.producers())if(k.first>=anchor)fail();

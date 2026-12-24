@@ -8,8 +8,16 @@
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
 #include "../../Schedule/Transforms/PhysicalStreamContext.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#include "ftlpu/vxm/column_program.hpp"
+#endif
 
 namespace {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+constexpr int columnGateFrames=ftlpu::kVxmColumnMaxDelay==0 ? 2 : 1;
+#else
+constexpr int columnGateFrames=1;
+#endif
 using fc::plan::depthwiseChannelTile;
 void PlacementSlot::set(mlir::DictionaryAttr physical) const {
     auto p = reflect(physical);
@@ -57,6 +65,8 @@ public:
   bool symbolicTilesOnly=false;
   bool useFifoPanels=false;
   bool allowIndependentTails=false;
+  bool allowUnequalTails=false;
+  bool usedUnequalTails=false;
   bool pairRemainderRows=false;
   bool usedRemainderRows=false;
   bool replayNativeRegions=false;
@@ -3096,6 +3106,7 @@ static void applyGraphOrder(Planner &planner,std::vector<Tensor> &finals,const V
 #include "SymbolicTileOrder.inc"
 #include "ColumnPipeline.inc"
 #include "RotaryColumnPipeline.inc"
+#include "GatedProjectionStrategy.inc"
 #include "GraphFeatureSelection.inc"
 
 class Linker final : public PhysicalContext {
@@ -3152,6 +3163,8 @@ public:
       throw std::runtime_error("saved remainder rows do not match the graph");
     if(p.allowIndependentTails!=llvm::any_of(p.nodes,[](const auto &n){return n.independentActivationSides;}))
       throw std::runtime_error("saved independent activation selection does not match the graph");
+    if(p.allowUnequalTails!=p.usedUnequalTails)
+      throw std::runtime_error("saved unequal projection tails do not match the graph");
     if(p.quarterFifoPanels!=llvm::any_of(p.nodes,[](const auto &n){
         return n.fifoPanelRows>0 && n.outputs.size()==5;}))
       throw std::runtime_error("saved FIFO panel partition does not match the graph");
@@ -3965,6 +3978,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   if(weightPageRowLimit>0)
     policies.set("ftlpu.weight_page_rows",mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),weightPageRowLimit));
   auto weightPolicy=fc::target::GraphWeightPaging::resolve(*target,policies.getDictionary(&context));
+  const bool directColumns=directColumnCandidate(function,planner,gatedProjection,weightPolicy.overlap,policies);
+  selectProjectionColumns(function,planner,directColumns);
   planner.mxmBufferOverlap=weightPolicy.overlap && target->throughput().mxm_weight_buffers>=2;
   bool hasWeightDemand=false;
   function.walk([&](fc::kernel::BlockFp8ProjectionOp) { hasWeightDemand = true; });
@@ -4025,32 +4040,6 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     }
     values[arg] = std::move(t);
   }
-  const bool independent=function->hasAttr("ftlpu.experimental_vxm_independent_scales");
-  if(independent && (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_independent_scales") ||
-                     !function->hasAttr("ftlpu.experimental_vxm_aligned_weights")))
-    throw std::runtime_error("independent scales require aligned W8 streams");
-  if (function->hasAttr("ftlpu.experimental_vxm_local_inputs") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs") ||
-       !function->hasAttr("ftlpu.experimental_vxm_aligned_weights") ||
-       !function->hasAttr("ftlpu.experimental_vxm_ii1")))
-    throw std::runtime_error("local column reads require aligned pipelined inputs");
-  if (function->hasAttr("ftlpu.experimental_vxm_ii1") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_ii1") ||
-       !function->hasAttr("ftlpu.experimental_vxm_columns")))
-    throw std::runtime_error("pipelined columns require NVX2");
-  if (function->hasAttr("ftlpu.experimental_vxm_aligned_weights") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_aligned_weights") ||
-       !function->hasAttr("ftlpu.experimental_vxm_split_results") ||
-       target->throughput().mxm_weight_buffers!=2))
-    throw std::runtime_error("aligned W8 streams require split returns and two parameter banks");
-  if (function->hasAttr("ftlpu.experimental_vxm_split_results") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results") ||
-       (!function->hasAttr("ftlpu.experimental_vxm_pair_w1") && !planner.columnQK) ||
-       target->throughput().mxms_per_hemisphere!=2 || target->memory().banks_per_slice!=2 ||
-       target->throughput().mxm_result_streams!=4))
-    throw std::runtime_error("independent MXM returns require paired W1 or NVX2 Q/K, two banks and four-byte result ports");
-  if(planner.columnQK)
-    planner.splitMxmResults=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results");
   if (function->hasAttr("ftlpu.experimental_vxm_qk_products")) {
     if(!planner.columnQK || !planner.splitMxmResults ||
        !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk_products"))
@@ -4064,50 +4053,33 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       throw std::runtime_error("QKV overlap requires a projected V result");
     planner.streamValueProjection=true;
   }
-  if (function->hasAttr("ftlpu.experimental_vxm_pair_overlap") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap") ||
-       !function->hasAttr("ftlpu.experimental_vxm_pair_w1")))
-    throw std::runtime_error("column input overlap requires paired W1 and unit attribute");
-  if (function->hasAttr("ftlpu.experimental_vxm_pair_w1") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_w1") ||
-       !function->hasAttr("ftlpu.experimental_vxm_pipeline")))
-    throw std::runtime_error("paired W1 requires an explicit VXM pipeline and unit attribute");
-  if (function->hasAttr("ftlpu.experimental_vxm_pipeline") &&
-      (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pipeline") ||
-       !function->hasAttr("ftlpu.experimental_vxm_columns")))
-    throw std::runtime_error("VXM pipeline requires an explicit column target and unit attribute");
-  if (function->hasAttr("ftlpu.experimental_vxm_columns")) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_columns") ||
-        target->streams().streams_per_direction!=32 || target->memory().hemispheres!=2 ||
-        target->throughput().tile_rows!=ftlpu::hw::kTileRows)
-      throw std::runtime_error("incompatible VXM column target");
-    planner.columnStreams=true;
-    planner.independentHalfScales=independent;
-    planner.localColumnInputs=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_local_inputs");
-    planner.pipelinedColumns=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_ii1");
-    planner.alignPackedWeights=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_aligned_weights");
-    planner.splitMxmResults=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_split_results");
-    planner.columnInputOverlap=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_overlap");
-    planner.columnPairW1=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pair_w1");
-    planner.columnPipeline=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_pipeline");
-#else
-    throw std::runtime_error("experimental VXM column target not enabled");
-#endif
-  }
   std::map<I, llvm::SmallVector<mlir::Operation*>> groups;
   llvm::DenseMap<mlir::Operation*, I> groupOf;
   if (suppliedPlan) groups=fc::plan::readConnectedRegions(suppliedPlan,function);
-  else groups=fc::plan::chooseConnectedRegions(function,graph,*target,
+  else groups=fc::plan::chooseConnectedRegions(function,graph,*target,planner.columnStreams,
       [&](auto &attention){return planner.planarAttentionEligible(attention);});
   for (const auto &[id,members] : groups)
     for (auto *member : members) groupOf[member]=id;
+  if (directColumns) {
+    for (auto gate:function.getOps<fc::kernel::VectorAluOp>()) {
+      if (!gate->hasAttr("ftlpu.silu_algorithm")) continue;
+      auto *product=*gate.getResult().getUsers().begin();
+      auto member=groupOf.find(gate.getOperation());
+      if (member==groupOf.end() || !groupOf.count(product) ||
+          groupOf.lookup(product)!=member->second || groups.at(member->second).size()!=2)
+        throw std::runtime_error("direct sigmoid requires a shared SiLU and product Plan region");
+    }
+  }
   std::map<mlir::Operation*,NormalizationHandoff> normHandoffs;
   std::map<mlir::Operation*,mlir::Operation*> handoffProducers;
   std::set<mlir::Operation*> handoffNorms;
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(planner.gateReturn)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_gate_return",mlir::UnitAttr::get(&context));
+  if(planner.simpleSwiGlu)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_simple_swiglu",mlir::UnitAttr::get(&context));
   if(planner.independentHalfScales)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_independent_scales",mlir::UnitAttr::get(&context));
   if(planner.localColumnInputs)
@@ -4164,6 +4136,15 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
        !suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.alternate_sum_pages"))
       throw std::runtime_error("invalid alternate sum page selection");
     planner.alternateSumPages=true;
+  }
+  const bool unevenEligible=planner.alternateSumPages && planner.columnPipeline &&
+      planner.columnStreams && planner.splitMxmResults && planner.independentHalfScales;
+  planner.allowUnequalTails=!suppliedPlan && unevenEligible;
+  if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.unequal_projection_tails")) {
+    if(!unevenEligible ||
+       !suppliedPlan->getAttrOfType<mlir::UnitAttr>("ftlpu.plan.unequal_projection_tails"))
+      throw std::runtime_error("invalid unequal projection tail selection");
+    planner.allowUnequalTails=true;
   }
   planner.quarterFifoPanels=!suppliedPlan;
   if(suppliedPlan && suppliedPlan->hasAttr("ftlpu.plan.fifo_quarters")) {
@@ -4237,6 +4218,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   }
   auto selectedPlan = suppliedPlan ? suppliedPlan : *planner.kernelHandoffPlan;
   const SavedGraphChoices savedChoices{selectedPlan};
+  savedChoices.verify("ftlpu.plan.vxm_gate_return",planner.gateReturn,
+                      "incompatible Gate return routing");
+  savedChoices.verify("ftlpu.plan.vxm_simple_swiglu",planner.simpleSwiGlu,
+                      "incompatible SwiGLU arithmetic");
   savedChoices.verify("ftlpu.plan.vxm_independent_scales",planner.independentHalfScales,
                       "incompatible independent W8 scales");
   savedChoices.verify("ftlpu.plan.vxm_local_inputs",planner.localColumnInputs,
@@ -4579,7 +4564,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   };
   std::vector<Tensor> finals;
   for (auto value : function.front().getTerminator()->getOperands()) {materialize(value); finals.push_back(values.find(value)->second);}
-  if(independent && !planner.usedIndependentScales)
+  if(planner.independentHalfScales && !planner.usedIndependentScales)
     throw std::runtime_error("unsupported independent W8 projection geometry");
   for (auto [i, result] : llvm::enumerate(finals)) {
     if (!function.getResultAttr(i,"ftlpu.attention_cache_prefix")) continue;

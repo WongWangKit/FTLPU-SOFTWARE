@@ -298,6 +298,9 @@ set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.c
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/FlashAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/ProjectionSolveOverlap.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionLowering.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Kernel/Transforms/DenseAttentionTransport.inc")
 set_property(SOURCE src/Dialect/Schedule/Transforms/VectorAluScheduleEmitter.cpp
     APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/VxmColumnEmitter.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/StrictColumnRmsNorm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/StrictColumnReciprocal.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/ResidentVectorStream.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/NativeHeadMatmul.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Dialect/Schedule/Transforms/PackedRowScaleEmitter.hpp"

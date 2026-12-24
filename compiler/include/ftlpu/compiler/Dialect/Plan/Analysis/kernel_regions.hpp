@@ -13,7 +13,8 @@ llvm::SmallVector<int64_t> vectorIssueColumns(llvm::ArrayRef<kernel::VectorAluOp
 namespace ftlpu::compiler::plan {
 using KernelRegions = std::map<int64_t, llvm::SmallVector<mlir::Operation *>>;
 KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::DecoderGraph &graph,
-    const target::LPUTargetModel &model, llvm::function_ref<bool(kernel::AttentionGraph &)> canFuseAttention);
+    const target::LPUTargetModel &model, bool columnStreams,
+    llvm::function_ref<bool(kernel::AttentionGraph &)> canFuseAttention);
 void saveConnectedRegions(mlir::ModuleOp plan, mlir::func::FuncOp kernel, const KernelRegions &groups,
                           const target::LPUTargetModel &model, int64_t slotRows);
 KernelRegions readConnectedRegions(mlir::ModuleOp plan, mlir::func::FuncOp kernel);

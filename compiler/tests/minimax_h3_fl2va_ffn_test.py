@@ -1,18 +1,24 @@
-"""Run the official H3 FL2VA DiT FFN from its modulated BF16 input boundary."""
+"""Rescore pre-frontend H3 FFN archives and provide independent CPU references.
+
+New compilations and executions belong to frontend_h3_ffn_test.py.
+Rescoring updates rescore.json, fu_utilization.json and, if stale, pipeline.html
+inside --out. It never invokes a compiler or device.
+"""
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from minimax_h3_attention_input_test import export_projection_plan, file_hash, record_h3_utilization, verify_connected_replay
-from minimax_h3_packed_swiglu import hardware_swiglu, packed_swiglu
-from wan_pre_ffn_test import Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_projection
+from minimax_h3_attention_input_test import file_hash, record_h3_utilization
+from minimax_h3_packed_swiglu import hardware_swiglu
+from wan_pre_ffn_test import ROOT, SafeTensorFile, bf16_bits, compare, ordered_projection
 from wan_qkv_numeric_report import projection_k_page_width
 from wan_qkv_runtime_test import recorded_metrics
-from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
+from wan_weight_quantization import dequantized_nk, quantize
 
 
 class Projection:
@@ -31,19 +37,22 @@ class Projection:
             codes, scales = quantize(weight, self.tile)
             yield start, weight, codes, scales
 
-    def append(self, graph, name, x):
+    def verify_recorded(self, node, path, tokens):
         n, k = self.bits.shape
-        codes = np.empty((k, n), dtype=np.int8)
+        kernel = node["kernel"]
+        dims = [int(re.search(fr"\b{key}=(\d+):i64", kernel)[1]) for key in "mkn"]
+        if ('"ftlpu.kernel.matmul"' not in kernel or dims != [tokens, k, n]
+                or path.stat().st_size != k*n or node["outputs"][0]["shape"] != [tokens, n]):
+            raise ValueError("unexpected archived projection " + node["name"])
+        saved = np.memmap(path, dtype="i1", mode="r", shape=(k, n))
         scales = []
         for start, _, stripe, scale in self.stripes():
-            codes[:, start:start+stripe.shape[1]] = stripe
-            scales.append(scale)
-        rhs = graph.constant(name + ".weight", codes, "i8")
-        rows = x["shape"][0]
-        attrs = f'm={rows}:i64,k={k}:i64,n={n}:i64,unit="MXM",' + scale_attributes(np.concatenate(scales))
-        acc = graph.op(name, "matmul", [x, rhs], attrs, [rows, n], "f32")
-        return graph.op(name + ".bf16", "vector_alu", [acc, acc],
-                        'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false', [rows, n], "bf16")
+            np.testing.assert_array_equal(saved[:, start:start+stripe.shape[1]], stripe)
+            scales.extend(scale.ravel())
+        attrs = re.search(r"rhs_block_scales=array<f32:\s*([^>]+)>", kernel)
+        if not attrs:
+            raise ValueError("missing archived block scales")
+        np.testing.assert_array_equal(np.fromstring(attrs[1], dtype="<f4", sep=","), scales)
 
     def reference(self, inputs, page, native_lanes=None):
         hw, w8, fp = inputs
@@ -58,9 +67,51 @@ class Projection:
         return [torch.cat(parts, dim=1) for parts in result]
 
 
-def run(args):
+def verify_archive(out, x, first, last):
+    """Read the original graph and compare every external constant with its source."""
+    archive = json.loads((out / "graph.json").read_bytes())
+    nodes = archive["nodes"]
+    constants = archive["constants"]
+    if (archive["format"] != "ftlpu.logical-kernel-graph.v1" or len(nodes) != 13 or
+            len(constants) != 3 or archive["outputs"] != [
+                dict(node=12, output=0, shape=list(x.shape), dtype="bf16")]):
+        raise ValueError("unexpected archived FFN signature")
+    for value, name in zip(constants, ("ffn.input.bf16", "ffn.w1.weight.i8", "ffn.w2.weight.i8")):
+        if Path(value["file"]).resolve() != out / name:
+            raise ValueError("unexpected archived constant " + name)
+    np.testing.assert_array_equal(np.fromfile(out / "ffn.input.bf16", "<u2"), bf16_bits(x.numpy()).ravel())
+    for idx, node in enumerate(nodes):
+        for inp in node["inputs"]:
+            if "constant" in inp:
+                value = constants[inp["constant"]]
+            elif 0 <= inp["node"] < idx and inp["output"] == 0:
+                value = nodes[inp["node"]]["outputs"][0]
+            else:
+                raise ValueError("invalid archived operand")
+            if any(inp[k] != value[k] for k in ("shape", "dtype")):
+                raise ValueError("archived operand changed")
+    for idx, layer, key, weight in ((0, first, "ffn.w1", 1), (11, last, "ffn.w2", 2)):
+        if nodes[idx]["name"] != key or nodes[idx]["inputs"][1].get("constant") != weight:
+            raise ValueError("wrong archived weight for " + key)
+        layer.verify_recorded(nodes[idx], out / (key + ".weight.i8"), x.shape[0])
+    if (nodes[0]["inputs"][0].get("constant") != 0 or
+            [tuple(v.get("node") for v in node["inputs"] if "node" in v) for node in nodes[1:]] !=
+            [(0, 0), (1,), (2,), (3,), (4,), (5,), (4,), (7,), (8, 8), (9, 6), (10,), (11, 11)]):
+        raise ValueError("archived FFN dataflow changed")
+    for node, marker in zip(nodes, ('"ftlpu.kernel.matmul"', 'kind="cast"', '"ftlpu.kernel.reshape"',
+                                  "permutation=array<i64: 1,0,2>", '"ftlpu.kernel.reshape"',
+                                  "offset=0:i64", '"ftlpu.kernel.reshape"', "offset=1:i64",
+                                  '"ftlpu.kernel.reshape"', 'kind="silu"', 'kind="multiply"',
+                                  '"ftlpu.kernel.matmul"', 'kind="cast"')):
+        if marker not in node["kernel"]:
+            raise ValueError("unexpected archived operation " + node["name"])
+    return nodes
+
+
+def rescore(args):
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    if not out.is_dir():
+        raise ValueError("expected an existing FFN archive")
     weights = args.weights
     prov = json.loads((weights/"provenance.json").read_bytes())
     cfg = json.loads((weights/"config.json").read_bytes())
@@ -86,44 +137,25 @@ def run(args):
                   revision=prov["revision"], checkpoint_sha256=prov["subset_sha256"], target_sha256=file_hash(args.target),
                   input=str(args.input) if args.input else "seeded BF16 boundary", seed=None if args.input else args.seed,
                   shape=shape, inner=inner, persistent_state=[], weight_scale_block=tile,
-                  compiler_entry="connected Kernel and saved Plan", rtol=.008, atol=.00002, limit_relative_l2=.001)
+                  compiler_entry="rescored recorded device execution", rtol=.008, atol=.00002, limit_relative_l2=.001)
     def save():
-        destination = out/("rescore.json" if args.score_existing else "summary.json")
+        destination = out / "rescore.json"
         path = destination.with_suffix(".tmp")
-        path.write_text(json.dumps(report, indent=2))
+        path.write_text(json.dumps(report, indent=2), encoding="utf8")
         path.replace(destination)
+
     save()
+
     try:
         store = SafeTensorFile(checkpoint)
         prefix = "transformer_blocks.0.ff."
         first = Projection(store, prefix+"net.0.proj.weight", (2*inner, width), tile)
         last = Projection(store, prefix+"net.2.weight", (width, inner), tile)
-        graph = Graph(out, verify_existing=args.score_existing)
-        boundary = graph.constant("ffn.input", bf16_bits(x.numpy()), "bf16")
-        report["input_sha256"] = file_hash(out/"ffn.input.bf16")
-        packed = first.append(graph, "ffn.w1", boundary)
-        y = last.append(graph, "ffn.w2", packed_swiglu(graph, packed))
-        graph.save([y])
-        plan_path = args.input_plan or out/"plan.mlir"
-        if args.score_existing:
-            report["compiler_entry"] = "rescored recorded device execution"
-        elif args.graph_entry:
-            report["compiler_entry"] = "logical graph to Schedule"
-        elif args.input_plan:
-            report["plan"] = dict(file=str(plan_path.resolve()), sha256=file_hash(plan_path))
-        else:
-            report["plan"] = export_projection_plan(args.build, args.target, out, 1, True, select_feasible=True)
-        save()
-        title = f"H3 DiT FFN S{args.tokens}"
-        if args.score_existing:
-            runtime = recorded_metrics(args.target, out, title)
-        else:
-            runtime = execute_graph(args.build, args.target, out, title, progress=True,
-                                    connected=not args.graph_entry,
-                                    input_plan=None if args.graph_entry else plan_path)
-            verify_connected_replay(out, report.get("plan"))
+        nodes = verify_archive(out, x, first, last)
+        report["input_sha256"] = file_hash(out / "ffn.input.bf16")
+        runtime = recorded_metrics(args.target, out, f"H3 DiT FFN S{args.tokens}")
         report["runtime"] = runtime
-        report["compute_utilization"] = record_h3_utilization(out, target, runtime, graph.nodes)
+        report["compute_utilization"] = record_h3_utilization(out, target, runtime, nodes)
         plan = json.loads((out/"graph_plan.json").read_bytes())
         actual_bits = np.fromfile(out/"actual.0.bin", "<u2")
         actual = (actual_bits.astype("<u4") << 16).view("<f4")
@@ -172,16 +204,12 @@ if __name__ == "__main__":
     cli.add_argument("--tokens", type=int, default=320)
     cli.add_argument("--seed", type=int, default=20261126)
     cli.add_argument("--target", type=Path, default=ROOT.parent/"FTLPU-CMODEL/config/ftlpu-max.json")
-    cli.add_argument("--build", type=Path, default=ROOT/"build-max")
-    cli.add_argument("--out", type=Path, required=True)
-    mode = cli.add_mutually_exclusive_group()
-    mode.add_argument("--input-plan", type=Path, help="replay a previously selected public Plan for this graph")
-    mode.add_argument("--graph-entry", action="store_true", help="compare the existing graph-to-Schedule entry")
-    mode.add_argument("--score-existing", action="store_true",
-                      help="verify the saved graph and every input before rescoring an actual device run")
+    cli.add_argument("--out", type=Path, required=True, help="existing archive to rescore")
+    cli.add_argument("--score-existing", action="store_true", required=True,
+                     help="verify archived inputs and evaluate the saved device output only")
     args = cli.parse_args()
     if args.tokens < 1:
         cli.error("--tokens must be positive")
     torch.set_num_threads(4)
     with torch.inference_mode():
-        run(args)
+        rescore(args)

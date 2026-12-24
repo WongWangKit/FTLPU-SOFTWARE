@@ -265,6 +265,14 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             return op.emitError("invalid split half RHS");
         const bool projectedLhs=function->hasAttr("ftlpu.projected_row_lhs");
         const bool projectedRhs=function->hasAttr("ftlpu.projected_row_rhs");
+        auto rotatedBands=[&](bool right) {
+            auto p=op->getAttrOfType<mlir::DictionaryAttr>(
+                right?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+            return p && p.getAs<mlir::UnitAttr>("rotate_read_bands");
+        };
+        const bool rotateLeft=rotatedBands(false),rotateRight=rotatedBands(true);
+        if((rotateLeft && !projectedLhs) || (rotateRight && !projectedRhs))
+            return op.emitError("rotated FP32 bands require a direct projection reader");
         if(projectedLhs && (!projectedRhs || previousInput || !lhs.access ||
            lhs.access->offset || lhs.access->rowStride!=1 || lhs.access->rowChunk!=rows ||
            lhs.access->columnStride))
@@ -431,16 +439,17 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
         for(int side=0;side<2;++side)for(int h=0;h<heads;++h) {
             const auto edge=start+arrival+(sharedLut?2*h+side:0);
             const auto port=32+side*16+2*(firstQ+qstride*h);
-            issue(h?scratch(h,0):home[side][0],side,true,edge,port,fullL?4:2,
-                  h?0:offset[side][0],bool(continuations));
+            const int leftHead=rotateLeft?(h^2):h, rightHead=rotateRight?(h^2):h;
+            issue(leftHead?scratch(leftHead,0):home[side][0],side,true,edge,port,fullL?4:2,
+                  leftHead?0:offset[side][0],bool(continuations));
             if(continuations) {
                 auto next=storageOf(llvm::cast<mlir::DictionaryAttr>(continuations[h]));
                 issue(next,side,true,edge+period*(count/2),port,4,0,true);
             }
             if(received)issue(receive(h),side,true,edge,port+2,4,0);
             else if(peer)issue(h?rhs:scratch(1,1),side,true,edge,port+2,4,h?count:0);
-            else if(binary)issue(h?scratch(h,1):home[side][1],side,true,edge,port+2,fullR?4:2,
-                            h?0:offset[side][1]);
+            else if(binary)issue(rightHead?scratch(rightHead,1):home[side][1],side,true,edge,port+2,fullR?4:2,
+                            rightHead?0:offset[side][1]);
             // Only swap the two physical destinations. Arithmetic, ALU ports,
             // input order and the half-word row on each side are unchanged.
             const int writeHead=seedWrite && (h==1 || h==2)?3-h:h;

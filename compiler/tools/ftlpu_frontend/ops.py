@@ -1,5 +1,6 @@
 """Static ATen rules shared by every capture source."""
 import math
+import operator
 
 import torch
 
@@ -81,6 +82,73 @@ class Operators:
             raise ValueError("invalid transpose permutation")
         attrs = "permutation=array<i64: " + ", ".join(map(str, order)) + ">"
         return self.op(name, "transpose", [x], attrs, [x["shape"][i] for i in order], x["dtype"])
+
+    @register(aten.chunk.default)
+    def chunk(self, node, specs):
+        source, count, *axis = node.args
+        x = self.values[source]
+        shape, dtype = x["shape"], x["dtype"]
+        dim = axis[0] if axis else 0
+        if type(count) is not int or count <= 0:
+            raise ValueError("chunk requires a positive static count")
+        if len(axis) > 1 or type(dim) is not int or not -len(shape) <= dim < len(shape):
+            raise ValueError("invalid static chunk dimension")
+        dim %= len(shape)
+        size = shape[dim]
+        step = (size + count - 1) // count
+        # PyTorch may produce fewer parts than requested, including a short final part.
+        parts = (size + step - 1) // step
+        if len(specs) != parts:
+            raise ValueError("chunk result count disagrees with exported metadata")
+        used = set()
+        for user in node.users:
+            if (user.op != "call_function" or user.target != operator.getitem or user.kwargs
+                    or len(user.args) != 2 or user.args[0] is not node or type(user.args[1]) is not int
+                    or not -parts <= user.args[1] < parts):
+                raise ValueError("chunk requires static, in-range getitem users")
+            if user.users:
+                used.add(user.args[1] % parts)
+
+        # Represent a part as contiguous matrix rows. Equal splits expose a
+        # single row per part, so a packed gate shares one logical transpose.
+        outer, inner = math.prod(shape[:dim]), math.prod(shape[dim + 1:])
+        block = step if dim and size % step == 0 else 1
+        rows, width = size // block, block * inner
+        matrix = x
+        if dim:
+            matrix = self.reshape(node.name, matrix, [outer, rows, width])
+            matrix = self.permute(node.name, matrix, [1, 0, 2])
+        if matrix["shape"] != [rows, outer * width]:
+            matrix = self.reshape(node.name, matrix, [rows, outer * width])
+        results = []
+        for i, spec in enumerate(specs):
+            start = i * step
+            extent = min(step, size - start)
+            output = [*shape[:dim], extent, *shape[dim+1:]]
+            if spec != dict(shape=output, dtype=dtype):
+                raise ValueError(f"invalid exported type for chunk result {i}")
+            if i not in used:
+                results.append(spec)
+                continue
+            height = extent // block
+            name = f"{node.name}.{i}"
+            value = self.op(name, "slice_rows", [matrix], f"offset={start // block}:i64",
+                            [height, outer * width], dtype)
+            if dim and height > 1:
+                value = self.reshape(name, value, [height, outer, width])
+                value = self.permute(name, value, [1, 0, 2])
+            if value["shape"] != output:
+                value = self.reshape(name, value, output)
+            results.append(value)
+        return tuple(results)
+
+    @register(operator.getitem)
+    def getitem(self, node, spec):
+        source, index = node.args
+        items = self.values[source]
+        if not isinstance(items, tuple) or type(index) is not int:
+            raise ValueError("expected static tuple indexing")
+        return items[index]
 
     @register(aten.linear.default, aten.mm.default, aten.matmul.default)
     def projection(self, node, spec):

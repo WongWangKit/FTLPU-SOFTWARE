@@ -86,9 +86,11 @@ bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tens
       op.getConfig().get("linear_tiling")) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());
   if (mlir::failed(policy)) return false;
-  const I sideK=node.independentActivationSides?k/2:k;
+  const I sideK=node.independentActivationSides?node.inputs[1].shape.at(0):k;
   if(node.independentActivationSides &&
-     (k%(2*tile) || node.inputs[1].shape!=V{sideK,2*tile} ||
+     (sideK<=0 || sideK%tile || k<=sideK || k>2*sideK ||
+      (k!=2*sideK && !planner.usedUnequalTails) ||
+      node.inputs[1].shape!=V{sideK,2*tile} ||
       !op.getConfig().get("acc_reduction")))return false;
   auto strategy=fc::target::plan_mxm_execution_strategy(
       {m,node.inputs[1].shape[1],sideK,true,true,true,true},s.target,*policy);
@@ -136,6 +138,8 @@ bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tens
   }
   mlir::NamedAttrList placement(node.in[0]);
   placement.set("projection_source_segments",s.b.getArrayAttr(words));
+  if(node.independentActivationSides && k<2*sideK)
+    placement.set("projection_west_blocks",s.b.getI64IntegerAttr((k-sideK)/tile));
   auto input=placement.getDictionary(&s.context);
   node.inputSlots[0][0].set(input);node.in[0]=input;node.stagedInputs[0]=true;
   node.accessPlans.push_back(J{{"operand",0},{"strategy","captured_fifo_words"},{"copied_vectors",0}});

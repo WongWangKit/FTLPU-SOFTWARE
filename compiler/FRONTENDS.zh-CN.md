@@ -66,6 +66,8 @@ python -B tools/export_hf.py --validate-bundle tmp/replay
 
 仅做 HF 捕获时使用 `--capture-only`。可加 `--verify-numerics` 对照原模块、捕获图和已保存的 PT2。该对照不执行 Kernel，不覆盖量化误差、后端编译或设备执行。源模型、归档和自定义包装器必须来自可信来源。
 
+通过 `--input-pt2` 或 `ExportedProgram` 额外请求后端流水时，导入器按捕获的输入树展开归档中的位置和关键字样例，逐项核对形状、类型和占位符顺序，再绑定到独立的 `bound.kernel.mlir`。只有可信归档才可使用。没有随归档保存样例时保留未绑定图，`report.json` 中的 backend 阶段标明 `input_binding=unbound`。这类图仅能验证未绑定入口，不能视为带真实参数的整图 Plan 已通过。只验证 Kernel 时仍保留无样例绑定的 `model.kernel.mlir`。
+
 将 `compiler/tools` 加入 Python 路径后，可直接使用以下接口。
 
 ~~~python
@@ -83,6 +85,36 @@ bound = kernel.bind("tmp/kernel", {"x": x})
 - 带偏置的 BF16 Linear 将 FP32 点积与 BF16 偏置相加，最后舍入到 BF16。显式 BF16 MatMul 再 Add 保留中间舍入。SDPA 要求显式选择 `--attention-precision bf16_qkp`，输入为 BF16 [B,H,T,D]，头宽对齐 32，默认缩放、无显式掩码、零 dropout。因果位置起点为 0。
 - 识别闭合的 FP32 RMSNorm 分解式和 SiLU 乘法子图。共享中间值有外部读者时保留其依赖。GLM4 单层和 Qwen3-Next MoE 具有专用的边界变换，按完整数据流自动识别。GLM4 使用原有逐矩阵 W8 转换及部分 RoPE 重排，MoE 使用 BF16。完整 GLM4 Prefill 在当前未注册的 `ftlpu.kernel.embedding` 处失败，不发布 Kernel。
 - 新归档统一写 Bundle v2，旧版归档仍可校验和回放。模型专用手工逻辑图继续走原有 `ftlpu-graph-compile`。TTIR 候选选择、物理布局、分页与排程仍由后续编译阶段决定。
+
+### 分块 W8 和门控子图
+
+显式使用 `ftlpu_frontend.block_linear.BlockLinear(codes, scales, block)` 可导出无偏置的 BF16 二维 Linear。传入 INT8 码值 [N,K] 和 FP32 尺度 [ceil(N/B),ceil(K/B)]。PyTorch 图保留尺度和反量化权重的两次 BF16 舍入。导入器验证完整计算链和独占读者，将冻结参数绑定成 [K,N] 权重和按 N 块优先的尺度属性。当前仅接受已有 32、320 两种块宽，所选目标还须通过 C++ 尺度网格校验。普通 BF16 Linear 不会自动量化。导入清单里的 `configuration.quantization` 只记录加载器执行的转换，模型自身的 W8 操作见 `numerics.captured_block_linear` 和 `bindings.json`。
+
+静态 `torch.chunk` 允许负轴、非等长末块以及实际分块数小于请求值。每个输出须经常量索引访问。闭合的 BF16 双分支门控保留 SiLU 与最终乘法的舍入边界。物理路由和是否融合由后端确定。默认按原始通道次序量化整张矩阵，再沿逻辑轴拆分。
+
+若模型明确采用 Up、Gate 分别量化及直接 Sigmoid，可这样表达。
+
+```python
+from torch import nn
+from ftlpu_frontend.block_linear import BlockLinear, direct_silu
+
+class GatedProjection(nn.Module):
+    def __init__(self, w1, w2, block):
+        super().__init__()
+        # w1 按 [Up, Gate] 排列，两个权重均为 [N,K]。
+        self.up_gate = BlockLinear.from_weight(w1, block, independent_halves=True)
+        self.down = BlockLinear.from_weight(w2, block)
+
+    def forward(self, x):
+        up, gate = self.up_gate(x).chunk(2, dim=-1)
+        return self.down(direct_silu(gate) * up)
+```
+
+已有独立量化权重可直接传给 `BlockLinear(codes, scales, block, independent_halves=True)`。要求 N 为偶数，两组尺度沿输出轴拼接，形状为 `[2*ceil((N/2)/B), ceil(K/B)]`。半宽未对齐时，尺度数量相同也可能对应不同权重码值。导入器将量化域和直接 Sigmoid 分别记录在 MatMul 和 SiLU 上。不要给普通 SiLU 或已有连续量化权重补这些标记。
+
+绑定输入后的公共 Planner 验证两个投影、分支顺序、FP32 乘法和 BF16 舍入，在具备列式 VXM、专用运算、FP32 输入输出和页保持能力的目标上检查投影端口、分块和分页。当前直接路径限一个完整 M 字，半宽须含至少两个且为偶数个整字，余列须为零或超过半字。还需通过实际分配与发令检查。未满足条件时编译失败，不自动替换量化或激活算法。普通分块 W8 和 SiLU 仍走各自原有路径。
+
+对照导出和直编时，把同一组设置传给两边。Python 的 `backend_options` 支持 `target_config`、`sxm_architecture`、`mxm_execution`、`icu_compression`，CLI 对应 `--target-config`、`--sxm-architecture`、`--mxm-execution`、`--icu-compression`。由 C++ 解释这些选项。只做捕获或 Kernel 校验时不要传入。独立调用示例见 [H3 FFN](tests/frontend_h3_ffn_test.py) 和 [单头注意力](tests/frontend_sdpa_replay_test.py)。
 
 ### 回归
 

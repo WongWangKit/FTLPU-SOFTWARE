@@ -1,8 +1,8 @@
-"""Requantize W1 halves from BF16 and audit a paired S320 Kernel without scheduling."""
+"""Compute CPU-only references for the two H3 S320 W1 quantization contracts."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
-import re
 
 import numpy as np
 import torch
@@ -48,7 +48,7 @@ def project(layer, inputs, page, native):
 @torch.inference_mode()
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    for name in ("weights", "kernel", "out"):
+    for name in ("weights", "input", "out"):
         cli.add_argument("--"+name, type=Path, required=True)
     args = cli.parse_args()
     torch.set_num_threads(1)
@@ -59,45 +59,33 @@ def main():
             file_hash(src) != prov["subset_sha256"] or
             prov["subset_sha256"] != "f4fee6e55c9168e95d2d3c55f42b9b763af22b0f9dbed93b2cac172afb067b85"):
         raise ValueError("unexpected H3 BF16 checkpoint")
-    kernel = args.kernel.read_text(encoding="utf8")
-    paths = re.findall(r"ftlpu.logical_inputs = (\[.*?\])", kernel)
-    if len(paths) != 1 or "ftlpu.experimental_vxm_" in kernel or "ftlpu.rhs_independent_halves" in kernel:
-        raise ValueError("expected the original unmarked Kernel")
-    input_file, old_file, w2_file = map(Path, json.loads(paths[0]))
-    scale_lists = list(re.finditer(r"rhs_block_scales = array<f32:\s*([^>]+)>", kernel))
-    if len(scale_lists) != 2:
-        raise ValueError("expected exactly two W8 projections")
+    input_file = args.input
+    if input_file.stat().st_size != 320 * 5376 * 2:
+        raise ValueError("expected the S320 BF16 input")
     store = SafeTensorFile(src)
     prefix = "transformer_blocks.0.ff."
     spec = (store, prefix+"net.0.proj.weight", (28672, 5376), 320)
     first, split = Projection(*spec), HalfProjection(*spec)
     last = Projection(store, prefix+"net.2.weight", (5376, 14336), 320)
-    for path, layer, scales in zip((old_file, w2_file), (first, last), scale_lists):
-        codes, expected = materialize(layer)
-        if (not np.array_equal(np.fromfile(path, dtype="i1"), codes.ravel()) or
-                not np.array_equal(expected, np.fromstring(scales[1], dtype="f4", sep=","))):
-            raise ValueError("source Q8 codes or scales differ from BF16 quantization")
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    dest = out/"ffn.w1.weight.i8"
+    # Hash KN bytes directly. A reference must not generate the frontend's
+    # weights or edit its IR, even when reproducing a historical baseline.
+    old, _ = materialize(first)
     codes, scales = materialize(split)
-    old = np.memmap(old_file, "i1", "r", shape=codes.shape)
     if len(scales) != 1530 or not np.array_equal(codes[:, :14080], old[:, :14080]):
         raise ValueError("misaligned independent stripes")
-    codes.tofile(dest)
-    start, end = scale_lists[0].span()
-    amended = "ftlpu.rhs_independent_halves, rhs_block_scales = array<f32: " + ", ".join(
-        f"{s:.9e}" for s in scales) + ">"
-    text = (kernel[:start] + amended + kernel[end:]).replace(json.dumps(str(old_file)), json.dumps(dest.as_posix()))
-    if dest.as_posix() not in text:
-        raise ValueError("unresolved independent weights")
-    (out/"kernel.mlir").write_text(text, encoding="utf8")
     audit = dict(revision=prov["revision"], subset=prov["subset_sha256"], input=file_hash(input_file),
-                 original=file_hash(old_file), independent=file_hash(dest), w2=file_hash(w2_file),
+                 original=hashlib.sha256(old).hexdigest(), independent=hashlib.sha256(codes).hexdigest(),
+                 w2=hashlib.sha256(materialize(last)[0]).hexdigest(),
+                 silu_algorithm={"native_order_w8": "direct_sigmoid", "original_w8": "stable"},
                  codes_changed=int(np.count_nonzero(old != codes)), reductions={"ffn.w1": None, "ffn.w2": 3840},
                  reference={}, rtol=.008, atol=.00002, limit_relative_l2=.001)
     x = torch.from_numpy((np.fromfile(input_file, "<u2").astype("<u4") << 16).view("<f4").reshape(320, 5376))
-    print("Kernel and W8 inputs ready", flush=True)
+    if not torch.isfinite(x).all():
+        raise ValueError("non-finite BF16 input")
+    del old, codes
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    print("CPU reference inputs verified", flush=True)
     # Diagnostic BF16 path using the same official weights and PyTorch BF16 operations.
     # Use the same 320-row output stripes as the original checkpoint baseline.
     def bf16_linear(layer, values):
@@ -116,7 +104,14 @@ def main():
     for label, source in (("checkpoint_fp32", first), ("native_order_w8", split), ("original_w8", first)):
         native = label != "checkpoint_fp32"
         up, gate = project(source, x, None, native).chunk(2, dim=1)
-        y = hardware_swiglu(up, gate, native=True) if native else F.silu(gate)*up
+        if label == "native_order_w8":
+            from native_vector_reference import native_exp, native_reciprocal
+            g = gate.numpy()
+            active = torch.from_numpy(g * native_reciprocal(np.float32(1) + native_exp(-g))
+                                      + np.float32(0)).bfloat16().float()
+            y = (up * active).bfloat16().float()
+        else:
+            y = hardware_swiglu(up, gate, native=True) if native else F.silu(gate)*up
         result = project(last, y, 3840, native).numpy().ravel()
         if not np.isfinite(result).all():
             raise ValueError(label)

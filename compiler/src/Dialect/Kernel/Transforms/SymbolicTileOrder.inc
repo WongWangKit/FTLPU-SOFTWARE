@@ -1749,6 +1749,7 @@ static void orderTerminalPageSums(Planner &p,std::vector<Tensor> &results) {
   V order;
   for(I i=0;i<first;++i)order.push_back(i);
   I waves=0;
+  V independentSuffix;
   for(I i=first;i<count;++i) {
     auto &n=p.nodes[i];
     if(!n.function || n.recurrent || n.deviceTaskDrain || n.drainedFifoTile ||
@@ -1762,9 +1763,15 @@ static void orderTerminalPageSums(Planner &p,std::vector<Tensor> &results) {
     auto reduction=(*tasks.begin()).getConfig().getAs<mlir::DictionaryAttr>("acc_reduction");
     if(!reduction)return;
     ++waves;
-    order.push_back(i);
+    // Both K groups in this last N word must have their activation
+    // words before either half starts. Leave the earlier reductions
+    // unblocked, and keep the complete shared ACC chain together.
+    if(p.usedUnequalTails && n.independentActivationSides)
+      independentSuffix.push_back(i);
+    else order.push_back(i);
   }
   if(!waves)return;
+  order.insert(order.end(),independentSuffix.begin(),independentSuffix.end());
   for(const auto &group:groups)order.insert(order.end(),group.begin(),group.end());
   if(I(order.size())!=count)return;
   V position(count,-1);

@@ -100,6 +100,10 @@ mlir::DictionaryAttr localRowSumView(I ni,I arg) {
   // stripe attribute denotes a striped ABI binding to CommandBinary.
   mlir::NamedAttrList unstriped(home);
   unstriped.erase("bank_tile_rows");
+  // The second simultaneous MXM return starts two quarters away from
+  // the first.  Keep logical heads and the column owner unchanged.
+  if(home.contains("parallel_band_drain") && region.column==2*s.target.memory().bytes_per_word)
+    unstriped.set("rotate_read_bands",s.b.getUnitAttr());
   return withPlanarRead(unstriped.getDictionary(&s.context),ReadPlan{region.rows,2,0,region.rows,1,0,0});
 }
 
@@ -235,6 +239,17 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
   }
   mlir::NamedAttrList result(dest);
   result.set("projection_row_bands",s.b.getArrayAttr(bands));
+  // planProjectionBands has proved that the two readers are the only
+  // consumers and that all four ranges have disjoint SRAM queues.
+  // The ordinary bank-striped BF16 drain is a separate layout.
+  if(planner.pipelinedColumns && planner.independentHalfScales &&
+     planner.splitMxmResults && config.contains("split_mxm_results") &&
+     config.contains("resident_product_overlap") &&
+     config.contains("resident_activation_overlap") &&
+     !config.contains("paired_planar_drain") && !config.contains("paired_activation_ports") &&
+     word/4>=ftlpu::hw::kIcuFetchLatencyCycles+ftlpu::hw::kIcuMacroAdmissionLookahead+
+                ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles)
+    result.set("parallel_band_drain",s.b.getUnitAttr());
   dest=result.getDictionary(&s.context);
   cache[key]=live[key]=dest;
 }

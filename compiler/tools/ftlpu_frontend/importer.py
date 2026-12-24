@@ -1,10 +1,13 @@
 """One static ExportedProgram importer for live graphs and trusted PT2 archives."""
+import operator
+
 import torch
 
 from .bundle import capture_signature
 from .kernel import Bindings, KernelBuilder, KernelModule
 from .ops import Operators, spec_of
 from .patterns.local import regions
+from .patterns import block_linear
 from .patterns.matcher import checked_metadata_assert, match
 from .patterns.transformer import glm_pattern, moe_pattern
 
@@ -89,6 +92,16 @@ class ImportContext(Operators):
                 return self.norm(node.name, self.values[c["x"]], self.values[c["weight"]],
                                  c["epsilon"], spec)
             # Preserve both rounding boundaries. Physical fusion belongs to Plan.
+            if kind == "packed_swiglu":
+                gate, up = self.values[c["gate"]], self.values[c["up"]]
+                attrs = 'kind="silu",use_immediate=true,immediate=0.0:f32,reduce=false'
+                if "silu_algorithm" in c:
+                    self.patterns[-1]["silu_algorithm"] = c["silu_algorithm"]
+                    attrs += f',ftlpu.silu_algorithm="{c["silu_algorithm"]}"'
+                active = self.op(c["activation"].name, "vector_alu", [gate, gate], attrs, **spec)
+                return self.op(node.name, "vector_alu", [active, up],
+                               'kind="multiply",use_immediate=false,immediate=0.0:f32,'
+                               'reduce=false,ftlpu.vector_require_fp32', **spec)
             silu, = members - {node}
             self.values[silu] = self.lower(silu, spec_of(silu.meta["val"]))
         return self.lower(node, spec)
@@ -99,8 +112,15 @@ class ImportContext(Operators):
         for node in reversed(nodes):
             if node in live:
                 live.update(node.all_input_nodes)
+        # Export may unpack every chunk even when only one result is used.
+        # Keep those pure projections in validation, but emit only live slices.
+        for node in nodes:
+            if node in live and node.target == torch.ops.aten.chunk.default:
+                live.update(u for u in node.users if u.target == operator.getitem and not u.users)
         check_coverage(self.program, live)
         roots, internal = regions(nodes)
+        projections, weights = block_linear.regions(nodes, self.builder.bindings)
+        internal.update(weights)
         for node in nodes:
             if node in internal or node.op == "output":
                 continue
@@ -112,7 +132,16 @@ class ImportContext(Operators):
                     raise ValueError(f"unsupported FX node {node.op}")
                 if checked_metadata_assert(node):
                     continue
+                if node.target == torch.ops.aten.chunk.default:
+                    items = node.meta.get("val")
+                    if not isinstance(items, (list, tuple)):
+                        raise ValueError("expected a sequence of chunk results")
+                    self.values[node] = self.lower(node, [spec_of(v) for v in items])
+                    continue
                 spec = spec_of(node.meta.get("val"))
+                if node in projections:
+                    self.values[node] = block_linear.emit(self, node, projections[node], spec)
+                    continue
                 if self.is_dot_widening(node, spec):
                     self.values[node] = self.values[node.args[0]]
                     continue
