@@ -108,10 +108,13 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
     export_programs(run, out, executed, blocks, config["target"]["name"])
     outputs = [proof.checked_file(out/f"actual.{i}.bin") for i in range(len(abi["outputs"]))]
     artifacts = [out/"capture.pt2", out/"capture_signature.json", source, out/"bindings.json", binary, executed, trace, *outputs]
+    if connected:
+        artifacts.append(out/"graph_plan.json")
     runner.write_json(out/"execution.json", dict(
         source="torch.export", native_blocks=blocks, weight_pages=pages, execution_epochs=epochs, target=runner.digest(target),
         tools={k:runner.digest(v) for k,v in tools.items()},
         inputs=[runner.digest(Path(f)) for f in files],
+        physical_inputs=[runner.digest(out/f) for f in listing.read_text(encoding="utf8").splitlines()],
         artifacts={p.name:runner.digest(p) for p in artifacts}))
     return outputs
 
@@ -135,6 +138,29 @@ def _states(abi):
         result[name] = (index, output, operand["type"])
     proof.require(result, "missing named state")
     return result
+
+
+def _physical_states(abi, graph, count):
+    """Map logical state arguments to whole physical DDR input bindings."""
+    states = _states(abi)
+    if graph is None:
+        proof.require(count == len(abi["operands"]), "expected direct ABI inputs")
+        return states
+    mapped = {}
+    for name, (logical, output, dtype) in states.items():
+        sources = [s for s in graph["input_sources"] if s["logical_argument"] == logical]
+        proof.require(len(sources) == 1, "state must have exactly one physical input")
+        source, = sources
+        operand = abi["operands"][logical]["sources"][0]
+        binding = source["binding_index"]
+        proof.require(type(binding) is int and 0 <= binding < count and source["source_contiguous"]
+                      and source["source_offset"] == 0 and source["shape"] == operand["shape"]
+                      and dtype == "tensor<" + "x".join([*map(str, source["shape"]), source["dtype"]]) + ">"
+                      and graph["external_output_indices"][output] == output,
+                      "state does not have an identity physical binding")
+        mapped[name] = binding, output, dtype
+    proof.require(len({v[0] for v in mapped.values()}) == len(mapped), "aliased state inputs")
+    return mapped
 
 
 def _ddr_words(path, direction, width):
@@ -168,11 +194,17 @@ def verify_state_handoff(first, second, *, build, target, out):
             proof.require(runner.digest(src/name) == digest, f"changed artifact {name}")
         abi = json.loads((src/"bindings.json").read_bytes())
         files = [(src/name).resolve() for name in (src/"inputs.txt").read_text(encoding="utf8").splitlines()]
-        proof.require([runner.digest(f) for f in files] == meta["inputs"] and len(files) == len(abi["operands"]),
-                      "expected unchanged direct ABI inputs")
+        physical = meta.get("physical_inputs", meta["inputs"])
+        proof.require([runner.digest(f) for f in files] == physical, "changed ABI inputs")
+        graph = None
+        if (src/"graph_plan.json").exists():
+            proof.require("graph_plan.json" in meta["artifacts"], "missing verified physical ABI")
+            graph = json.loads((src/"graph_plan.json").read_bytes())
+            logical = (src/"logical_inputs.txt").read_text(encoding="utf8").splitlines()
+            proof.require([runner.digest(src/f) for f in logical] == meta["inputs"], "changed logical inputs")
         directory.mkdir()
         stages.append(SimpleNamespace(src=src, dst=directory, files=files, meta=meta,
-                                      states=_states(abi), outputs=len(abi["outputs"])))
+                                      states=_physical_states(abi, graph, len(files)), outputs=len(abi["outputs"])))
     a, b = stages
     proof.require(a.states.keys() == b.states.keys(), "different state names")
     edges = {}
@@ -180,7 +212,7 @@ def verify_state_handoff(first, second, *, build, target, out):
         recv, _, required = b.states[name]
         proof.require(dtype == required and recv not in edges and send not in edges.values()
                       and 0 <= recv < len(b.files) and
-                      b.meta["inputs"][recv] == a.meta["artifacts"][f"actual.{send}.bin"],
+                      b.meta.get("physical_inputs", b.meta["inputs"])[recv] == a.meta["artifacts"][f"actual.{send}.bin"],
                       "state reference does not match preceding device output")
         edges[recv] = send
         b.files[recv] = f"@ddr:{send}:0"

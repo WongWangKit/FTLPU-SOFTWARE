@@ -234,6 +234,65 @@ class Operators:
             return self.reshape(name, x, spec["shape"])
         raise ValueError("unsupported transpose rank")
 
+    def indexed(self, name, operands, sources, indices, spec):
+        if any(x["dtype"] != spec["dtype"] for x in operands):
+            raise ValueError("indexed view requires matching dtypes")
+        attrs = ",".join(f"{key}=array<i64: {','.join(map(str, values))}>"
+                         for key, values in (("sources", sources), ("indices", indices)))
+        return self.op(name, "indexed_view", operands, attrs, **spec)
+
+    @register(aten.repeat_interleave.self_int)
+    def repeat_heads(self, node, spec):
+        x = self.values[node.args[0]]
+        repeats, dim = node.args[1:]
+        if (len(x["shape"]) != 3 or dim not in (1, -2)
+                or type(repeats) is not int or repeats < 1):
+            raise ValueError("expected static [tokens, heads, channels] head repetition")
+        tokens, heads, width = x["shape"]
+        indices = [i * width + c for i in range(tokens * heads)
+                   for _ in range(repeats) for c in range(width)]
+        return self.indexed(node.name, [x], [0] * len(indices), indices, spec)
+
+    @register(aten.cat.default)
+    def concat_rows(self, node, spec):
+        values = [self.values[v] for v in node.args[0]]
+        dim = node.args[1] if len(node.args) > 1 else 0
+        if len(spec["shape"]) != 2 or dim not in (0, -2):
+            raise ValueError("expected row concatenation of matrices")
+        sizes = [math.prod(x["shape"]) for x in values]
+        return self.indexed(node.name, values, (i for i, n in enumerate(sizes) for _ in range(n)),
+                            (j for n in sizes for j in range(n)), spec)
+
+    @register(aten.slice.Tensor)
+    def slice_rows(self, node, spec):
+        x = self.values[node.args[0]]
+        dim, start, stop, step = [*node.args[1:], *(0, None, None, 1)[len(node.args)-1:]]
+        if len(x["shape"]) != 2 or dim not in (0, -2) or step != 1:
+            raise ValueError("expected a contiguous matrix row slice")
+        first, _, _ = slice(start, stop).indices(x["shape"][0])
+        return self.op(node.name, "slice_rows", [x], f"offset={first}:i64", **spec)
+
+    @register(aten.conv1d.default)
+    def depthwise(self, node, spec):
+        # A valid depthwise convolution over [history, current] has the
+        # same live rows as causal convolution after its warm-up prefix.
+        x, w = (self.values[v] for v in node.args[:2])
+        bias, stride, padding, dilation, groups = [
+            *node.args[2:], *(None, [1], [0], [1], 1)[len(node.args)-2:]]
+        if (len(x["shape"]) != 3 or x["shape"][:2] != [1, groups]
+                or w["shape"][:2] != [groups, 1] or bias is not None
+                or stride != [1] or padding != [0] or dilation != [1]
+                or x["dtype"] != "bf16" or w["dtype"] != x["dtype"]):
+            raise ValueError("expected valid BF16 depthwise Conv1d with unit stride and dilation")
+        tokens, taps = x["shape"][2], w["shape"][2]
+        rows = self.permute(node.name, self.reshape(node.name, x, [groups, tokens]), [1, 0])
+        weight = self.reshape(node.name, w, [groups, taps])
+        attrs = f'activation="none",causal=true,kernel_size={taps}:i64'
+        y = self.op(node.name, "depthwise_conv1d", [rows, weight], attrs, rows["shape"], x["dtype"])
+        y = self.op(node.name, "slice_rows", [y], f"offset={taps-1}:i64",
+                    [tokens-taps+1, groups], x["dtype"])
+        return self.reshape(node.name, self.permute(node.name, y, [1, 0]), spec["shape"])
+
     @register(aten.slice_scatter.default)
     def update_rows(self, node, spec):
         x, patch = (self.values[a] for a in node.args[:2])

@@ -285,13 +285,16 @@ Tensor streamedScoreSoftmax(const std::string &tile,const Tensor &scores,I first
 
 Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, float scale,
                              std::vector<Tensor> *bf16ProbabilityWords=nullptr,
-                             const std::vector<Tensor> *keyMajorTiles=nullptr) {
+                             const std::vector<Tensor> *keyMajorTiles=nullptr,
+                             const float *sink=nullptr,Tensor *flashInverse=nullptr) {
   const I word=target.memory().bytes_per_word, queries=scores.shape[0], keys=scores.shape[1];
   const I chunk=std::min(word,target.memory().words_per_bank);
   const auto &mem=target.memory();
   const I hemisphereWords=mem.slices_per_hemisphere*mem.banks_per_slice*
                           std::min(mem.words_per_bank,mem.sram_depth_rows);
   const bool replayScores=keys*8>hemisphereWords;
+  if (flashInverse && (replayScores || columnFlash || queries>word || !bf16ProbabilityWords))
+    throw std::runtime_error("wide Flash needs one query word and resident row statistics");
   if(columnFlash && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
                      keys!=word || chunk!=word || replayScores))
     throw std::runtime_error("NVX2 FlashAttention needs a single full key-major tile");
@@ -346,6 +349,13 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       maxima.push_back(flashTimeOp(key+".max",b,"multiply","f32",nullptr,1.f,"max"));
     }
     auto maximum=mhcSum(tile+".max",maxima,"max");
+    if (sink) {
+      maximum=planarImmediate(tile+".sink_max",maximum,"max",*sink);
+      auto neg=planarImmediate(tile+".neg_max",maximum,"multiply",-1.f);
+      auto shift=planarImmediate(tile+".sink_shift",neg,"add",*sink);
+      auto half=planarAlu(tile+".sink_half",shift,shift,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
+      sums.push_back(planarAlu(tile+".sink_exp",half,half,"multiply"));
+    }
     for (I i=0; i<I(blocks.size()); ++i) {
       const auto key=tile+".block"+std::to_string(i);
       auto e=softmaxExponential(key+".half_exp",key+".exp",blocks[i],maximum);
@@ -353,9 +363,19 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       sums.push_back(planarAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true));
     }
     auto total=mhcSum(tile+".sum",sums);
-    auto inv=softmaxInverse(tile,total,keys);
+    auto inv=softmaxInverse(tile,total,keys+(sink?1:0));
+    if (flashInverse) *flashInverse=inv;
     for (I i=0; i<I(blocks.size()); ++i) {
       auto key=tile+".prob"+std::to_string(i);
+      if (flashInverse) {
+        // Match Flash's BF16 boundary before PV. The denominator stays
+        // FP32 until it normalizes the entire accumulated numerator.
+        auto rounded=planarImmediate(key,exponentials[i],"multiply",1.f,"bf16");
+        auto packed=paddedWordTranspose(key+".token_major",rounded,true);
+        bf16ProbabilityWords->push_back(packed);
+        columns.push_back(sliceColumns(packed,0,rounded.shape[0]));
+        continue;
+      }
       columns.push_back(finishSoftmaxPage(key,exponentials[i],inv,live,bf16ProbabilityWords));
     }
     result.push_back(concat(columns,1));

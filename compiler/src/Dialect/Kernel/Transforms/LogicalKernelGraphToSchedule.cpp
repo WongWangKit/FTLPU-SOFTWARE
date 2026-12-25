@@ -1872,8 +1872,10 @@ Tensor pairedRowView(const Tensor &value) {
         if (each && each.getValue() && rne && rne.getValue() && wide && wide.getValue() &&
             supportsPlanarRmsNorm() && target.memory().bytes_per_word==tile &&
             x.dtype=="bf16" && gain.dtype=="bf16" && gain.external() &&
-            tile==32 && x.shape[0]%tile==0 && x.shape[1]%tile==0 && outputs[0].dtype=="bf16")
-          return {lowerResidentRmsNorm(name,x,gain,op.getEpsilon().convertToFloat())};
+            tile==32 && x.shape[1]%tile==0 && outputs[0].dtype=="bf16") {
+          auto rows=x.shape[0]<tile ? publicTokenRows(name+".token_rows",x) : x;
+          return {lowerResidentRmsNorm(name,rows,gain,op.getEpsilon().convertToFloat())};
+        }
         if (x.dtype=="bf16" && gain.dtype=="f32" && gain.external() &&
             outputs[0].dtype=="bf16" && supportsPlanarRmsNorm())
           return {nativeNormRows(name,x,&gain,op.getEpsilon().convertToFloat(),1.f)};
@@ -2933,9 +2935,14 @@ Tensor pairedRowView(const Tensor &value) {
           return add(name,source,input,outputs);
         // A partial V word must never alias the next head. Partition
         // independent heads into ordinary one-head fixed-port regions.
-        if(heads>1 && v%word && k*columns<=depth && tokens*k<=depth &&
-           k<=fc::native::maxResidentRows && 8*columns*tokens<=target.icu_memory().vxm_imem_depth)
-          return splitDeltaHeads(name,input,heads,k,v);
+        if(k*columns<=depth && k<=fc::native::maxResidentRows) {
+          // Keep a complete K reduction. Partition independent heads first,
+          // then bound the time axis by the Q/K broadcast and image budgets.
+          I window=std::min<I>({tokens,depth/k,target.icu_memory().vxm_imem_depth/(8*columns)});
+          while (window>1 && tokens%window) --window;
+          if(window>0 && (heads>1 || window<tokens) && (window>1 || tokens==1))
+            return splitDeltaHeads(name,input,heads,k,v,window);
+        }
         if(tokens==1 && spill && spill.getValue())
           throw std::runtime_error("GDN BF16 reload requires a resident fixed-port scan");
         return nativeDeltaScan(name,input,heads,k,v);

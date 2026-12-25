@@ -458,10 +458,11 @@ bool rotaryTileOverlap() const {
 }
 
 I wideWaveCapacity() const {
-  // Direct BF16 uses a fixed raw weight port pair. Concurrent panels
-  // cannot reuse the same physical ports.
+  // Native panels use one fixed BF16 ingress pair per side. Local
+  // compute can overlap the next panel after its ingress lease ends.
   if (fc::target::NativeProjectionTiming::fits(s.target))
-    return 1;
+    return planner.mxmBufferOverlap && s.target.streams().streams_per_direction==32
+        ? std::min<I>(2,s.target.throughput().mxms_per_hemisphere) : 1;
   const auto &ports = s.target.streams();
   const I sides = s.target.memory().hemispheres, units = s.target.throughput().mxms_per_hemisphere;
   if (!planner.mxmBufferOverlap || sides != 2 ||

@@ -50,7 +50,8 @@ void planWideBf16Product(I ni) {
   std::vector<mlir::DictionaryAttr> busy;
   node.stagedInputs.assign(node.inputs.size(),false);
   I first=wideCandidateFirst(ni);
-  std::string hemisphere=(ni-first)%2?"west":"east";
+  const bool native=fc::target::NativeProjectionTiming::fits(s.target);
+  std::string hemisphere=!native && (ni-first)%2?"west":"east";
   if (hemisphere=="west" && llvm::any_of(node.inputs,[&](const Tensor &t){return wideWordReads(t,hemisphere).empty();})) {
     first=ni;
     hemisphere="east";

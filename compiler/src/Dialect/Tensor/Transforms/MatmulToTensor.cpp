@@ -23,12 +23,12 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
     if (auto side=op->getAttrOfType<mlir::IntegerAttr>("rhs_block_size");
         side && (side.getInt()!=tile || op.getN()%tile || op.getK()%tile))
         return op.emitOpError("logical W8 block grids and tails require connected projection planning");
-    if (fp8 && (!lhsType.getElementType().isBF16() || tile != 32
+    if (fp8 && (!lhsType.getElementType().isBF16() || tile % 32
         || (!resultType.getElementType().isBF16() && !fp32Partial)
-        || op.getK() % tile || op.getM() != tile || op.getN() % (2 * tile)))
-        return op.emitOpError("FP8 IW projection requires BF16 X[32,K], K32-aligned, and E4M3FN W[K,N], N64-aligned");
+        || op.getK() % tile || op.getM() > tile || op.getN() % (2 * tile)))
+        return op.emitOpError("FP8 IW projection requires BF16 X up to one row tile, K tile aligned and paired N tiles");
     if (op->hasAttr("rhs_block_scales") && ((!fp8 && !rhsType.getElementType().isInteger(8)) || !blockScales
-        || blockScales.size() != (op.getN() / tile) * (op.getK() / tile)
+        || blockScales.size() != (op.getN() / (fp8?32:tile)) * (op.getK() / (fp8?32:tile))
         || llvm::any_of(blockScales.asArrayRef(), [](float scale) {
             return !std::isfinite(scale) || scale <= 0.f;
         })))

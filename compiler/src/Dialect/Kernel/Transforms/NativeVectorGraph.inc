@@ -47,9 +47,10 @@ Tensor planarImmediateSum(const std::string &name,const Tensor &x) {
 }
 
 std::vector<Tensor> splitDeltaHeads(const std::string &name,const std::vector<Tensor> &x,
-                                    I heads,I k,I v) {
+                                    I heads,I k,I v,I tokens) {
   std::vector<Tensor> rows,states;
-  const I tokens=x[0].shape[0];
+  if (tokens<=0 || x[0].shape[0]%tokens)
+    throw std::runtime_error("invalid fixed-port scan window");
   mlir::OpBuilder b(&context);
   const auto loc=b.getUnknownLoc();
   mlir::OwningOpRef<mlir::ModuleOp> module=mlir::ModuleOp::create(loc);
@@ -73,12 +74,21 @@ std::vector<Tensor> splitDeltaHeads(const std::string &name,const std::vector<Te
   module->print(stream);
   stream.flush();
   for(I head=0;head<heads;++head) {
-    auto get=[&](I i,I width){return sliceColumns(x[i],head*width,width);};
-    auto a=get(2,v),s=sliceRows(x[5],head*k,k);
-    Tensor y,next;y.shape=a.shape;y.dtype=a.dtype;next.shape=s.shape;next.dtype=s.dtype;
-    auto result=add(name+".head"+std::to_string(head),source,
-        {get(0,k),get(1,k),a,get(3,1),get(4,1),s},{y,next});
-    rows.push_back(result[0]);states.push_back(result[1]);
+    auto stateIn=sliceRows(x[5],head*k,k);
+    std::vector<Tensor> windows;
+    for (I first=0;first<x[0].shape[0];first+=tokens) {
+      const auto get=[&](I i,I width) {
+        return sliceColumns(sliceRows(x[i],first,tokens),head*width,width);
+      };
+      auto a=get(2,v);
+      Tensor y,next;y.shape=a.shape;y.dtype=a.dtype;next.shape=stateIn.shape;next.dtype=stateIn.dtype;
+      auto tag=name+".head"+std::to_string(head);
+      if(tokens!=x[0].shape[0]) tag+=".t"+std::to_string(first);
+      auto result=add(tag,source,{get(0,k),get(1,k),a,get(3,1),get(4,1),stateIn},{y,next});
+      windows.push_back(result[0]);
+      stateIn=result[1];
+    }
+    rows.push_back(concat(windows));states.push_back(stateIn);
   }
   return {concat(rows,1),concat(states)};
 }

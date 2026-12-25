@@ -165,7 +165,10 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
                           secondScaleAt<=columns/2 || secondScaleAt>=columns ||
                           t.load_cycle-t.parameter_cycle!=1))
         throw std::invalid_argument("invalid native W8 dequant scale transition");
-    const auto extra = (secondScaleAt ? 2 : 0) + sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
+    const bool grouped = parameter && t.format==rtl::WeightFormat::Fp8E4M3Fn && columns>32;
+    if (grouped && (columns%32 || t.task || t.load_cycle-t.parameter_cycle!=1))
+        throw std::invalid_argument("invalid native FP8 scale cadence");
+    const auto extra = (grouped ? 2*(columns/32-1) : 0) + (secondScaleAt ? 2 : 0) + sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
     if (program.runs.size() + run_count(t.scale) + extra > kMxmProgramMaxRuns)
         throw std::invalid_argument("native MXM program capacity/stream");
     if (!t.load_cycle || !t.tokens || !t.interval ||
@@ -178,7 +181,7 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     const auto dequant = rtl::DequantInstruction{t.format, parameter && t.buffer}.encode();
     const auto compute = rtl::ComputeInstruction{t.activation_stream, t.buffer}.encode();
     const auto word = rtl::BackendInstruction{t.backend, t.accumulator_row, t.bf16_output}.encode(config);
-    if (parameter) append_parameter(program, t.parameter_cycle, rtl::WeightScaleMode::Bf16, t.buffer);
+    if (parameter && !grouped) append_parameter(program, t.parameter_cycle, rtl::WeightScaleMode::Bf16, t.buffer);
     const auto at = static_cast<std::uint32_t>(backend);
     const auto count = affine ? blocks : t.tokens;
     const auto period = affine ? step : t.interval;
@@ -188,7 +191,16 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     };
     auto& runs = program.runs;
     runs.push_back({MxmStream::Load, t.load_cycle, blocks, step, load, 0, false, t.task});
-    if (secondScaleAt) {
+    if (grouped) {
+        // One continuous shift. Load the inactive bank one beat before
+        // every group, including the transition between physical tiles.
+        for (unsigned j=0;j<columns/32;++j) {
+            const bool bank=(j&1) ^ ((columns/32)%2 && t.buffer);
+            append_parameter(program,t.parameter_cycle+j*32,rtl::WeightScaleMode::Bf16,bank);
+            runs.push_back({MxmStream::Dequant,t.load_cycle+j*32,32,1,
+                            rtl::DequantInstruction{t.format,bank}.encode()});
+        }
+    } else if (secondScaleAt) {
         // Load is continuous. Only the parameter bank changes at the
         // quantization boundary, in decreasing logical column order.
         append_parameter(program,t.parameter_cycle+columns/2,rtl::WeightScaleMode::Bf16,!t.buffer);

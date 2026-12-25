@@ -36,9 +36,9 @@ void emitWideBf16Product(I ni) {
   const bool wave=lane.slot || hasNext;
   if (!lane.slot) {wideWaveStart=s.cursor;wideWaveAccess.clear();}
   I begin=wave?wideWaveStart:s.cursor;
-  const I side=lane.slot%2, local=lane.slot/2, unit=side*s.target.throughput().mxms_per_hemisphere+local;
-  const I activation=native?8:wave?4*local:4, weight=wave?4*local+2:16;
-  const I result=native?16:wave?4*((wideWaveCapacity()+1)/2+lane.slot):24;
+  const I side=native?0:lane.slot%2, local=native?lane.slot:lane.slot/2, unit=side*s.target.throughput().mxms_per_hemisphere+local;
+  const I activation=native?8+2*local:wave?4*local:4, weight=wave?4*local+2:16;
+  const I result=native?16+4*local:wave?4*((wideWaveCapacity()+1)/2+lane.slot):24;
   auto dest=node.out.front();
   auto latency=[&](E from,E to,D dir,I slice){return s.target.transport_latency(from,to,dir,slice).value();};
   auto writeDelay=[&](I id) -> I {
@@ -89,12 +89,15 @@ void emitWideBf16Product(I ni) {
       std::vector<WideAccess> access;
       const auto reserveReads=[&](const WideWordReads &runs,E port,I at) {
         for (const auto &r:runs) for (I id:slices(r.home)) {
-          const I rd=at+r.beat-latency(E::Mem,port,D::East,id);
+          const I rd=at+r.beat-readDelay(port,id);
           access.emplace_back(WidePort{side,id},rd,rd+r.count);
         }
       };
       reserveReads(a,E::MxmActivation,compute);
       reserveReads(b,E::MxmWeight,load);
+      // Reserve both raw ingress wires together, independently of the
+      // backing SRAM slices. They can only feed one distinct weight panel.
+      if (native) access.emplace_back(WidePort{side,-1},load,load+fc::matmul::tile);
       for (I id:slices(dest)) {
         const I wr=compute+writeDelay(id);
         access.emplace_back(WidePort{0,id},wr,wr+rows);

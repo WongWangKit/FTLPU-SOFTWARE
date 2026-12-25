@@ -90,7 +90,19 @@ Tensor mhcSum(const std::string &name,const std::vector<Tensor> &parts,const std
   return sum;
 }
 void mhcDrain() { nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context)); }
-Tensor mhcCoefficient(const Tensor &table,I token,I field,I fields) {
+Tensor mhcCoefficient(const Tensor &table,I token,I field,I fields,I live) {
+  // The producer wrote the whole feature word. Reuse its inactive
+  // lanes only when all live coefficients are consecutive in that word.
+  if (mhcFeaturesPerWord()==1 && token+32>live && !table.external() && !table.refs.empty()) {
+    const auto base=table.refs[token*fields+field];
+    const auto &src=nodes.at(base.node).outputs.at(base.output);
+    bool aligned=src.shape.size()==2 && src.shape[1]==32 && base.index%32==0 && src.dtype==table.dtype;
+    for (I i=1;aligned && token+i<live;++i) {
+      auto r=table.refs[(token+i)*fields+field];
+      aligned=r.node==base.node && r.output==base.output && r.index==base.index+i;
+    }
+    if (aligned) return sliceRows(src,base.index/32,1);
+  }
   const I lanes=mhcFeaturesPerWord()*32;
   V order;for(I t=0;t<lanes;++t)order.push_back((token+t%32)*fields+field);
   return view(table,order,{1,lanes});
@@ -232,7 +244,7 @@ Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &ar
 }
 // A public tensor is token-major, while a feature-major NVX1 reduction
 // writes one word per feature. Keep all internal users on the original
-// words. Only materialize the transpose for the public return binding.
+// words until a consumer or public return requires token-major input.
 Tensor publicTokenRows(const std::string &tag,const Tensor &value) {
   const I word=target.memory().bytes_per_word;
   if(word!=32 || value.external() || value.dtype!="bf16" || value.shape.size()<2 ||
@@ -303,6 +315,17 @@ Tensor mhcResidualBlock(const std::string &name,Tensor input,I token,I column,I 
       if(identity)return source;
     }
   }
+  if(group==1 && token+32>live && !input.external() && input.dtype=="bf16" && width%32==0) {
+    // A short token-major projection needs a FIFO transpose, not a
+    // lane-changing MEM copy. The FIFO repeats the last captured row.
+    input.shape={input.shape[0],input.size()/input.shape[0]};
+    auto rows=sliceRows(input,token,live-token);
+    std::vector<Tensor> blocks;
+    for (I c=0;c<width;c+=32)
+      blocks.push_back(planarGatherTranspose(name+".c"+std::to_string(c),
+          sliceColumns(rows,column+c,32),32,true));
+    return concat(blocks);
+  }
   if(group==1)return mhcTokenBlock(name,input,token,column,width);
   const I rows=(width+group-1)/group,columns=input.size()/input.shape[0];
   V order;
@@ -348,7 +371,7 @@ Tensor lowerHcPre(const std::string &name,const Tensor &input,const Tensor &pre,
       Tensor sum;
       for(I stream=0;stream<h;++stream) {
         auto x=mhcResidualBlock(prefix+".input"+std::to_string(stream),input,token,stream*d+first,width,live);
-        auto c=mhcCoefficient(pre,token,stream,h);
+        auto c=mhcCoefficient(pre,token,stream,h,live);
         if (residentMhc()) {
           sum=residentMhcTerm(prefix+".term"+std::to_string(stream),x,c,stream ? &sum : nullptr,stream+1==h);
           continue;
@@ -378,7 +401,7 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I b
         Tensor sum;
         for(I stream=0;stream<h;++stream) {
           auto x=mhcResidualBlock(prefix+".residual"+std::to_string(stream),residual,token,stream*d+first,width,live);
-          auto c=mhcCoefficient(inputs[3],token,stream*h+output,h*h);
+          auto c=mhcCoefficient(inputs[3],token,stream*h+output,h*h,live);
           if (residentMhc()) {
             sum=residentMhcTerm(prefix+".term"+std::to_string(stream),x,c,stream ? &sum : nullptr,false);
             continue;
@@ -387,7 +410,7 @@ Tensor lowerHcPost(const std::string &name,const std::vector<Tensor> &inputs,I b
               planarAlu(prefix+".residual_mul0",x,c,"multiply");
         }
         if(output==0)sublayer=mhcResidualBlock(prefix+".sublayer",inputs[0],token,first,width,live);
-        auto coefficient=mhcCoefficient(inputs[2],token,output,h);
+        auto coefficient=mhcCoefficient(inputs[2],token,output,h,live);
         auto result=residentMhc() ? residentMhcTerm(prefix+".result",sublayer,coefficient,&sum,true)
                                   : mhcScaleAdd(prefix+".result",sublayer,coefficient,sum,"bf16");
         pieces[output].push_back(mhcResidualResult(result,width));mhcDrain();

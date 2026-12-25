@@ -124,11 +124,13 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const auto secondScales=op.getConfigAttr().getAs<mlir::DenseF32ArrayAttr>("rhs_second_scales");
     const auto scaleSplit=op.getConfigAttr().getAs<mlir::IntegerAttr>("rhs_scale_split");
     const auto blockScales = op.getConfigAttr().getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
+    const bool fp8Blocks = llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType());
+    const int64_t scaleWidth=fp8Blocks ? 32 : target.throughput().mxm_rows;
     if (op.getConfigAttr().get("rhs_block_scales") && (!blockScales
         || (!weightType.getElementType().isInteger(8) &&
-            (!llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType()) || m!=32))
+            (!fp8Blocks || m>target.throughput().mxm_rows || target.throughput().mxm_rows%32))
         || k % target.throughput().mxm_rows || n % (2*target.throughput().mxm_rows)
-        || blockScales.size() != (n/target.throughput().mxm_rows)*(k/target.throughput().mxm_rows)
+        || blockScales.size() != (n/scaleWidth)*(k/scaleWidth)
         || llvm::any_of(blockScales.asArrayRef(), [](float scale) {
             return !std::isfinite(scale) || scale <= 0.f;
         }))) {
@@ -635,7 +637,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         // Co-located MXMs can consume one broadcast activation. Time-share
         // the weight slices and the result slices, each with one physical port.
         const int64_t unitsPerSide = target.throughput().mxms_per_hemisphere;
-        const bool fp8Blocks = llvm::isa<mlir::Float8E4M3FNType>(weightType.getElementType());
+        const int64_t scaleWords=tile/scaleWidth;
         if (blockScales && (weightType.getElementType().isInteger(8) || fp8Blocks)) {
             const auto home=op.getConfigAttr().getAs<mlir::DictionaryAttr>("w8_scale_home");
             if (!home || slices(home).size()!=2 || replicated || tokenPartition ||
@@ -794,8 +796,9 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                 op->getPrevNode()->setAttr("delay3",rewriter.getBoolAttr(true));
                             };
                             for (int byte = 0; byte < 2; ++byte) {
-                                read(parameter,planes[byte],scaleBase+(g*2+side)*reductionBlocks+kb,
-                                    (activationWindow?28:productWindow?10:1)+byte,1,1,0,scaleBank);
+                                read(parameter,planes[byte],scaleBase+((g*2+side)*reductionBlocks+kb)*scaleWords,
+                                    (activationWindow?28:productWindow?10:1)+byte,scaleWords,
+                                    scaleWords>1?32:1,scaleWords>1?1:0,scaleBank);
                                 op->getPrevNode()->setAttr("graph_scale_home",rewriter.getUnitAttr());
                             }
                             const auto secondWord=g*2+side-n/(2*tile);
@@ -951,6 +954,8 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             const auto wsPhase=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_ws_phase");
             const bool yieldFinal=op.getConfigAttr().contains("yield_before_final_compute");
             const int64_t resultBytes=fp32Partial?4:2;
+            if (fp8Blocks && scaleWords>1)
+                return op.emitOpError("wide FP8 needs a native striped weight sweep");
             const auto resultStripe=resultPlacement.getAs<mlir::IntegerAttr>("bank_tile_rows");
             const bool splitResultBanks=resultStripe && resultStripe.getInt()!=0;
             // During a paired VXM sum its two reverse operand groups occupy

@@ -305,7 +305,7 @@ def test_decode_rejects_unfilled_kv_rows():
 
 def test_state_replay_checks_both_abi_directions(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "tools"))
-    from run_fx_device import _states
+    from run_fx_device import _physical_states, _states
     from model_evidence import MissingEvidence
 
     shape = [64, 32]
@@ -315,8 +315,37 @@ def test_state_replay_checks_both_abi_directions(monkeypatch):
                              sources=[dict(name="carry", shape=shape, dtype=dtype)])],
                outputs=[dict(state_input=0, kernel_type=tensor, export_shape=shape, export_dtype=dtype)])
     assert _states(abi) == {"carry": (0, 0, tensor)}
+    source = dict(binding_index=1, logical_argument=0, shape=shape, dtype="f32",
+                  source_offset=0, source_contiguous=True)
+    graph = dict(input_sources=[source], external_output_indices=[0])
+    assert _physical_states(abi, graph, 2) == {"carry": (1, 0, tensor)}
+    for field, bad in (("source_offset", 1), ("source_contiguous", False), ("dtype", "bf16"),
+                       ("binding_index", 2), ("shape", [32, 64])):
+        with monkeypatch.context() as change:
+            change.setitem(source, field, bad)
+            with pytest.raises(MissingEvidence):
+                _physical_states(abi, graph, 2)
+    with pytest.raises(MissingEvidence):
+        _physical_states(abi, dict(graph, input_sources=[source, source]), 2)
     for field, bad in (("state_input", 2), ("export_dtype", "torch.bfloat16"), ("export_shape", [32, 64])):
         with monkeypatch.context() as change:
             change.setitem(abi["outputs"][0], field, bad)
             with pytest.raises(MissingEvidence):
                 _states(abi)
+
+
+@pytest.mark.parametrize("tokens", [1, 32])
+def test_convolution_history_and_recurrent_state(tokens):
+    from fx_gated_delta_rule_test import Stateful
+
+    args = (torch.randn(tokens, 32).bfloat16(), torch.randn(3, 32).bfloat16(),
+            torch.randn(tokens, 64).bfloat16(), torch.rand(tokens, 2),
+            torch.rand(tokens, 2), torch.randn(64, 32))
+    model = Stateful()
+    program = torch.export.export(model, args, strict=False)
+    kernel = import_exported_program(program, state={"state": 1, "history": 2})
+    assert kernel.source.count("ftlpu.kernel.depthwise_conv1d") == 1
+    assert kernel.source.count("ftlpu.kernel.gated_delta_rule") == 1
+    assert kernel.abi["outputs"][1]["state_input"] != kernel.abi["outputs"][2]["state_input"]
+    with pytest.raises(ValueError, match="invalid state edge"):
+        import_exported_program(program, state={"state": 2, "history": 1})

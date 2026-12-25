@@ -243,7 +243,8 @@ Tensor lowerResidentRmsNorm(const std::string &name,const Tensor &x,
   const I hidden=x.shape[1];
   for(I r=0;r<x.shape[0];r+=tile) {
     const auto prefix=name+".rows"+std::to_string(r);
-    auto rows=sliceRows(x,r,tile);
+    const I live=std::min(tile,x.shape[0]-r);
+    auto rows=sliceRows(x,r,live);
     if(rows.external()) rows=join(rows,prefix+".ingress",true);
     std::vector<Tensor> inputs,blocks;
     std::optional<Tensor> sum;
@@ -283,7 +284,7 @@ Tensor lowerResidentRmsNorm(const std::string &name,const Tensor &x,
       blocks.push_back(concat(restored,1));
       first+=n;
     }
-    tiles.push_back(concat(blocks,1));
+    tiles.push_back(sliceRows(concat(blocks,1),0,live));
   }
   return concat(tiles);
 }

@@ -153,6 +153,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
   const I batch=q.shape[0], qt=q.shape[1], qh=q.shape[2], kd=q.shape[3];
   const I kt=k.shape[1], kh=k.shape[2], vd=v.shape[3], group=qh/kh;
   const I tile=target.throughput().mxm_rows;
+  if (tile>32) return lowerWideBf16Attention(name,q,k,v,out,scale,causal,position,true,sinks);
   if(tile!=32) throw std::runtime_error("flash attention currently requires a 32-lane MXM target");
   const I groups=batch*kh, queryRows=qt*group;
   // A shared cache tile serves as the activation for KQ and the weight

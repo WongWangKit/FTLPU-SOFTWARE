@@ -182,7 +182,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   if(auto precision=attributes.getAs<mlir::StringAttr>("mxm_precision");precision && precision.getValue()=="bf16")
     return lowerNativeBf16Projection(name,input,weight,output);
   const bool fp8 = weight.dtype == "f8E4M3FN";
-  if (!fp8 && weight.dtype == "i8" && input.dtype == "bf16" && k > 0 && k % tile) {
+  if (fp8 && (tile % 32 || k % 32 || n % 32 || (quantizeActivation && tile != 32)))
+    throw std::runtime_error("FP8 requires 32x32 scales and a compatible activation quantizer");
+  if ((fp8 || weight.dtype == "i8") && input.dtype == "bf16" && k > 0 && k % tile) {
     if (!weight.external()) throw std::runtime_error("K-tail projection requires immutable weights");
     const I paddedK = ((k + tile - 1) / tile) * tile;
     auto w = weight;
@@ -278,6 +280,20 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
         for (I c=0; c<paddedK; ++c) order.push_back(row*k + std::min(c,k-1));
       x = view(input,order,{m,paddedK});
     }
+    if (fp8) {
+      if (auto scales=attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales")) {
+        if (scales.size()!=(n/32)*(k/32)) throw std::runtime_error("invalid FP8 K tail scales");
+        llvm::SmallVector<float> padded;
+        for (I r=0;r<n/32;++r) {
+          auto row=scales.asArrayRef().slice(r*(k/32),k/32);
+          padded.append(row.begin(),row.end());
+          padded.append((paddedK-k)/32,1.f);
+        }
+        mlir::NamedAttrList cfg(attributes);
+        cfg.set("rhs_block_scales",mlir::DenseF32ArrayAttr::get(&context,padded));
+        attributes=cfg.getDictionary(&context);
+      }
+    }
     return lowerProjection(name,x,w,output,attributes,quantizeActivation,narrowFinalPageSum);
   }
   // Round the last M tile up with an address view. Scaling and accumulation
@@ -291,8 +307,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     auto result=output;result.shape[0]=paddedRows;
     return sliceRows(lowerProjection(name,padded,weight,result,attributes,quantizeActivation),0,m);
   }
-  if ((fp8 && tile != 32) || m <= 0 || n <= 0 || k <= 0 || k % tile
-      || (fp8 && (m % tile || n % (2 * tile))))
+  if (m <= 0 || n <= 0 || k <= 0 || k % tile
+      || (fp8 && tile==32 && (m % tile || n % (2 * tile))))
     throw std::runtime_error("shared projection requires supported aligned dimensions");
   const auto paging = fc::target::GraphWeightPaging::resolve(target, policies);
   const ftlpu::compiler::matmul::Shape dims{m, k, n, tile};
@@ -308,7 +324,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     }
   }
   const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
-  if (blockScales && blockScales.size() != dims.tile_count())
+  if (blockScales && blockScales.size() != (fp8 ? (n/32)*(k/32) : dims.tile_count()))
     throw std::runtime_error("projection block scale shape mismatch");
   namespace mm = ftlpu::compiler::matmul;
   const auto &throughput=target.throughput();
@@ -1000,7 +1016,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     config.erase("planned_page_widths");
     config.erase("planned_bandwidth_pages");
     if (attributes.get("ftlpu.fp8_scale_parameter"))
-      config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/tile));
+      config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/32));
     config.set("m", b.getI64IntegerAttr(rowCount));
     config.set("n", b.getI64IntegerAttr(width));
     config.set("k", b.getI64IntegerAttr(k));
@@ -1017,6 +1033,16 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       llvm::SmallVector<float> pageScales;
       for (I block = 0; block < width / tile; ++block) {
         const I original = (column + order.logical(block * tile)) / tile;
+        if (fp8) {
+          for (I row=original*tile/32;row<(original+1)*tile/32;++row) {
+            if (row>=n/32) pageScales.append(k/32,1.f);
+            else {
+              auto scales=blockScales.asArrayRef().slice(row*(k/32),k/32);
+              pageScales.append(scales.begin(),scales.end());
+            }
+          }
+          continue;
+        }
         if (original >= (n+tile-1)/tile) {
           pageScales.append(k/tile,1.f);
           continue;

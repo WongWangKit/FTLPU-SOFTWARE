@@ -28,10 +28,12 @@ void planPlanarRmsNorm(I ni) {
     const auto ref = x.refs.at(b * word);
     const auto &source = planner.nodes[ref.node].outputs.at(ref.output);
     auto home = cache.at({ref.node, ref.output});
-    if (text(home, "kind") != "fp16_pair_planar" || source.shape.size() != 2 ||
+    const bool paired=text(home,"kind")=="fp16_hemisphere_pair_planar";
+    if ((paired ? text(home,"hemisphere")!="both" : text(home,"kind")!="fp16_pair_planar") ||
+        source.shape.size()!=2 ||
         field(home, "address_stride") != 1)
       throw std::runtime_error(
-          "planar RMSNorm requires token-major contiguous planar words");
+          "planar RMSNorm requires token-major contiguous planar words at "+node.name);
     const I width=source.shape[1], sourceCol=ref.index%width;
     if ((width!=word || text(home,"hemisphere")=="both") &&
         (field(home,"bank_tile_rows") || home.get("planar_read") ||
@@ -43,9 +45,14 @@ void planPlanarRmsNorm(I ni) {
     // A mirrored planar producer has the same word on both sides. Bind
     // each channel block to one local read port. The physical layout is
     // [channel word][token row] even when the tensor's logical row is wider.
-    if (text(home,"hemisphere")=="both")
+    // Projection N words alternate between east and west. A sliced
+    // view must select the side from its source column, not the view.
+    if (paired)
+      home=s.change(home,J{{"kind","fp16_pair_planar"},
+                           {"hemisphere",(sourceCol/word)%2?"west":"east"}});
+    else if (text(home,"hemisphere")=="both")
       home=s.change(home,J{{"hemisphere",b%2?"west":"east"}});
-    const I firstRow=(sourceCol/word)*source.shape[0]+ref.index/width;
+    const I firstRow=(sourceCol/word/(paired?2:1))*source.shape[0]+ref.index/width;
     for (I row = 0; row < x.shape[0]; ++row)
       for (I c = 0; c < count; ++c) {
         const auto r = x.refs[row * cols + b * word + c];

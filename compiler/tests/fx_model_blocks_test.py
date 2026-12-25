@@ -1,5 +1,6 @@
 """Seeded connected PyTorch checks at short model boundaries, with device-only execution."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
@@ -8,15 +9,24 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"compiler/tools"), str(ROOT/"tools")]
-from ftlpu_frontend.composites import residual_collapse, residual_expand
+from ftlpu_frontend.composites import residual_collapse, residual_expand, shared_kv_attention
 from block_weight_quantization import dequantized_nk
 from ftlpu_frontend.block_linear import BlockLinear
 from native_vector_reference import native_silu
 from native_mxm_reference import ordered_native_gemm
 from deepseek_v41_pre_moe_module import PreMoE, synthetic_parameters
-from fx_gated_delta_rule_test import Recurrence
+from fx_gated_delta_rule_test import Recurrence, Stateful
 from frontend_h3_ffn_test import FeedForward
 from run_fx_device import run_device
+
+
+class SharedAttention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("sinks", torch.tensor([-.75, .25]))
+
+    def forward(self, q, kv):
+        return shared_kv_attention(q, kv, self.sinks, window=128)
 
 
 class ProducedGates(Recurrence):
@@ -41,12 +51,28 @@ def tensors(case, word, decode_batch=32):
     if case == "pre_moe":
         model = PreMoE(synthetic_parameters(), 1e-5, groups=2, iterations=2)
         return model, (bf(32, 4, 64), bf(32, 4)), None
+    if case == "dual_state":
+        t = 1
+        inputs = (bf(t, 32), bf(3, 32), bf(t, 64), torch.rand(t, 2),
+                  torch.rand(t, 2), torch.randn(64, 32)*.1)
+        return Stateful(), inputs, {"state": 1, "history": 2}
     if case == "gdn":
         x = (*(bf(1, 64) for _ in range(3)), torch.rand(1, 2), torch.rand(1, 2),
              torch.randn(64, 32)*.1)
         return ProducedGates(), x, {"state": 1}
     if case == "residual":
         return Residual(), (bf(4, 4, word), bf(4, 4), bf(4, 4), bf(4, 4, 4)), None
+    if case == "attention":
+        return SharedAttention(), (bf(1, 32, 2, 128), bf(1, 32, 1, 128)), None
+    if case == "aligned_fp8":
+        # Each row probes one K lane. Exercise all ten scale switches,
+        # the order within each parameter vector and both hemispheres.
+        codes = bf(640, 320).to(torch.float8_e4m3fn)
+        grid = torch.randint(-3, 4, (20, 10)).float().exp2()
+        inputs = torch.zeros(32, 320, dtype=torch.bfloat16)
+        rows = torch.arange(32)
+        inputs[rows, (rows % 10) * 32 + rows] = 1
+        return BlockLinear(codes, grid.to(torch.float8_e8m0fnu), 32), (inputs,), None
     if case == "fp8":
         codes = bf(64, 64).to(torch.float8_e4m3fn)
         scales = torch.tensor([[1., .5], [.25, 2.]]).to(torch.float8_e8m0fnu)
@@ -86,7 +112,7 @@ def main():
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--decode-batch", type=int, default=32)
     parser.add_argument("--case", action="append", required=True,
-                        choices=("gdn", "residual", "fp8", "w8", "w8_tail", "grid", "ffn", "pre_moe", "decode"))
+                        choices=("dual_state", "attention", "aligned_fp8", "gdn", "residual", "fp8", "w8", "w8_tail", "grid", "ffn", "pre_moe", "decode"))
     args = parser.parse_args()
     if args.decode_batch < 1:
         parser.error("--decode-batch must be positive")
@@ -109,7 +135,7 @@ def main():
                     raise ValueError("nonfinite tensor")
                 diff = (actual.float()-ref.float()).abs()
                 errors.append(dict(max_abs=diff.max().item(), nonzero=diff.count_nonzero().item()))
-                if case in ("pre_moe", "decode"):
+                if case in ("pre_moe", "decode", "attention"):
                     # Reuse the declared pre-MoE tolerances for approximate
                     # reductions and LUTs. Check every diagnostic exit too.
                     a, b = actual.float().flatten().double(), ref.float().flatten().double()
@@ -117,7 +143,7 @@ def main():
                                       cosine=torch.nn.functional.cosine_similarity(a, b, dim=0).item())
                 else:
                     torch.testing.assert_close(actual, ref, rtol=0, atol=1e-6 if ref.dtype == torch.float32 else 0)
-            if case in ("pre_moe", "decode"):
+            if case in ("pre_moe", "decode", "attention"):
                 if case == "decode":
                     cache = torch.frombuffer(bytearray(files[18].read_bytes()), dtype=torch.bfloat16).reshape_as(inputs[-1])
                     new_kv = torch.frombuffer(bytearray(files[5].read_bytes()), dtype=torch.bfloat16).reshape_as(expected[5])
@@ -126,7 +152,15 @@ def main():
                         raise ValueError("Decode KV rows must preserve history and use the device KV update")
                 (out/"comparison.json").write_text(json.dumps(errors, indent=2))
                 if any(not (e["relative_l2"] < .01 and e["cosine"] > .9999) for e in errors):
-                    raise ValueError("pre-MoE output or state differs from the PyTorch reference")
+                    raise ValueError("attention, pre-MoE output or state differs from the PyTorch reference")
+            if case == "attention" and word > 32 and config["throughput"]["mxms_per_hemisphere"] > 1:
+                with (out/"runtime.pipeline.csv").open(encoding="utf8") as trace:
+                    units = {row["resource"] for row in csv.DictReader(trace)
+                             if row["resource"].startswith("MXM.") and row["resource"].endswith(".Compute")
+                             and "evidence=observed" in row["detail"]}
+                if len(units) < 2:
+                    raise ValueError("expected observed multi-MXM attention execution")
+                errors[0]["active_mxms"] = sorted(units)
             if case == "ffn":
                 errors[0]["native_bit_mismatches"] = check_native_ffn(
                     model, inputs[0], files[0], word, config["topology"]["lanes_per_tile"])

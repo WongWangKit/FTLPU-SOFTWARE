@@ -424,9 +424,10 @@
       std::string name;
       std::vector<fc::tensor::ProjectionTaskOp> users;
       bool fuse;
+      I groups;
     };
     std::vector<ScaleRange> tables;
-    llvm::DenseMap<mlir::Attribute,size_t> tableIndex;
+    llvm::DenseMap<mlir::Attribute,size_t> tableIndex,wideTableIndex;
     I previousScaleNode=-1;
     for (auto &node : planner.nodes) if (node.module)
       for (auto op : node.function.getOps<fc::tensor::ProjectionTaskOp>()) {
@@ -447,21 +448,41 @@
             }
           previousScaleNode=&node-&planner.nodes.front();
         }
-        auto [pos,inserted]=tableIndex.try_emplace(scales,tables.size());
+        // A parameter row has one BF16 scale per K lane. Feed the shift
+        // loader in descending N, keeping the logical grid in the IR.
+        const I groups=element.isInteger(8)?1:s.target.throughput().mxm_rows/32;
+        auto key=scales;
+        if (groups>1) {
+          const I k=op.getWeight().getType().getDimSize(0)/32;
+          if (!k || k%groups || scales.size()%(k*groups))
+            throw std::runtime_error("invalid physical FP8 scale grid");
+          llvm::SmallVector<float> packed;
+          for (I n=0;n<scales.size()/k;n+=groups)
+            for (I col=0;col<k;col+=groups)
+              for (I row=n+groups;row>n;--row) {
+                auto part=scales.asArrayRef().slice((row-1)*k+col,groups);
+                packed.append(part.begin(),part.end());
+              }
+          scales=mlir::DenseF32ArrayAttr::get(scales.getContext(),packed);
+          for(I slice:scaleActivationSlices.lookup(key))
+            if(!llvm::is_contained(scaleActivationSlices[scales],slice))
+              scaleActivationSlices[scales].push_back(slice);
+        }
+        auto [pos,inserted]=(groups>1?wideTableIndex:tableIndex).try_emplace(scales,tables.size());
         // During a resident K handoff the next scale is read while the
         // previous page is still streaming activations. Allocate the table
         // against every active port, even across table packing boundaries.
         const bool fuse=element.isInteger(8) && op.getConfig().get("acc_reduction") &&
             (op.getConfig().contains("resident_k_chain") ||
              (planner.packActivationScales && op.getConfig().get("resident_activation_overlap")));
-        if(inserted)tables.push_back({scales,node.name+".w8_scales",{},fuse});
+        if(inserted)tables.push_back({scales,node.name+".w8_scales",{},fuse,groups});
         auto &range=tables[pos->second];
         range.fuse &= fuse;
         range.users.push_back(op);
       }
     for (size_t first=0;first<tables.size();) {
       const I word=s.target.memory().bytes_per_word;
-      I rows=tables[first].values.size();
+      I rows=tables[first].values.size()/tables[first].groups;
       size_t end=first+1;
       // Limit contiguous reservations so a group does not monopolize a
       // bank. Exclude the union of all concurrent activation read ports.
@@ -479,10 +500,13 @@
             for(I slice:item.second)if(!llvm::is_contained(ports,slice))ports.push_back(slice);
         for(I slice:scaleActivationSlices.lookup(tables[i].values))
           if(!llvm::is_contained(ports,slice))ports.push_back(slice);
+        const I groups=tables[i].groups;
+        if (word%groups) throw std::runtime_error("scale word width mismatch");
         for(float scale:tables[i].values.asArrayRef()) {
-          if(!std::isfinite(scale) || scale<=0)throw std::runtime_error("invalid W8 block scale");
+          if(!std::isfinite(scale) || scale<=0)throw std::runtime_error("invalid native block scale");
           const auto bits=ftlpu::Bf16::from_float(scale).bits();
-          for(I lane=0;lane<word;++lane)std::memcpy(table.data.data()+2*(row*word+lane),&bits,2);
+          for(I lane=0;lane<word/groups;++lane)
+            std::memcpy(table.data.data()+2*(row*(word/groups)+lane),&bits,2);
           ++row;
         }
       }
@@ -491,7 +515,7 @@
                       {},false,true,false,false,ports).p;
       row=0;
       for(size_t i=first;i<end;++i) {
-        const I count=tables[i].values.size();
+        const I count=tables[i].values.size()/tables[i].groups;
         auto view=count==rows ? home : s.change(home,J{{"base_row",field(home,"base_row")+row},
                                                        {"instruction_count",count}});
         for(auto op:tables[i].users) {

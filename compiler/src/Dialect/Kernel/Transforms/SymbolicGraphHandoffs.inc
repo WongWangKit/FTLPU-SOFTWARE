@@ -1303,12 +1303,17 @@ llvm::StringRef planarOperandContract(I n,I i) const {
   bool vector=llvm::all_of(node.inputSlots[i],[](const auto &slot) {
     return llvm::isa<fc::kernel::VectorAluOp>(slot.op);
   });
-  if (!projection && !vector) return {};
+  const bool conv=i==0 && llvm::isa<fc::kernel::DepthwiseConv1DOp,fc::tensor::DepthwiseConv1DTaskOp>(reader)
+                  && text(node.in[i],"kind")=="fp16_pair_planar";
+  if (!projection && !vector && !conv) return {};
   bool partitioned=false;
   for (auto key:v.refs.producers()) {
     if(key.first<0 || key.first>=n)return {};
     const auto &src=planner.nodes.at(key.first);
     if (src.gatheredFifo && src.mirroredJoin) continue;
+    if (conv && src.inputs.size()==1 && src.inputs.front().external() && src.outputs.size()==1 &&
+        src.outputs.front().dtype=="bf16" && src.outputs.front().shape.size()==2 &&
+        src.outputs.front().shape.back()%word==0) continue;
     if (!src.module || key.second>=I(src.out.size()) || !src.out[key.second])return {};
     auto [layout,side]=fixedDrainLayout(key);
     if(layout=="token_partition_planar" || layout=="token_partition_east_first_planar")

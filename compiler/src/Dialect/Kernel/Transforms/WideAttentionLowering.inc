@@ -37,10 +37,14 @@ Tensor wideProduct(const std::string &name,const std::vector<Tensor> &a,
 }
 
 Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v,
-                              const Tensor &out,float scale,bool causal,I position) {
+                              const Tensor &out,float scale,bool causal,I position,
+                              bool flash=false,mlir::DenseF32ArrayAttr sinks={},I window=0) {
   const I word=target.memory().bytes_per_word;
   const I batch=q.shape[0],qt=q.shape[1],heads=q.shape[2],dk=q.shape[3],
           kt=k.shape[1],kvHeads=k.shape[2],dv=v.shape[3];
+  if (flash && (q.dtype!="bf16" || k.dtype!="bf16" || v.dtype!="bf16" ||
+                (sinks && sinks.size()!=heads) || (window && !causal) || !(scale>0)))
+    throw std::runtime_error("wide Flash needs BF16 Q/K/V, positive scale and per-head sinks");
   // V features are read by both hemispheres when independent short heads
   // share a wave. The FIFO already supports tapping the one result stream.
   const bool mirrorValues=mxmBufferOverlap && heads>1 && kt<=word && qt<=word;
@@ -182,15 +186,17 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
   auto maskScores=[&](const std::string &label,Tensor score,I queryTile,I keyTile,bool keyMajor) {
     const I keyStart=keyTile*word, queryStart=queryTile*word;
     const I keys=score.shape[keyMajor?0:1], queries=score.shape[keyMajor?1:0];
-    if (!causal || keyStart+keys-1-queryStart<=position) return score;
+    if (!causal || (keyStart+keys-1-queryStart<=position &&
+                    (!window || position+queryStart+queries-1-keyStart<window))) return score;
     const I frontier=std::max(-queries,position+queryStart-keyStart);
     const auto key=std::make_tuple(frontier,queries,keys,keyMajor);
     auto &mask=causalMasks[key];
     if (mask.shape.empty()) {
       std::vector<float> values(queries*keys,0.f);
       for (I row=0;row<queries;++row)
-        for (I col=std::max<I>(0,frontier+row+1);col<keys;++col)
-          values[keyMajor?col*queries+row:row*keys+col]=-1.e30f;
+        for (I col=0;col<keys;++col)
+          if (col>frontier+row || (window && col<=frontier+row-window))
+            values[keyMajor?col*queries+row:row*keys+col]=-1.e30f;
       mask=join(deltaConstant(score.shape,values),label+".mask_words",true);
     }
     return planarAlu(label+".causal",score,mask,"add");
@@ -235,12 +241,13 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     const I residentHeads=std::max<I>(1,bankRows/((kt+qt)*featureWords));
     // Full query words cannot pack additional heads in VXM lanes. Their
     // QK and PV tiles can still issue in parallel on independent MXMs.
-    const bool fullWave=mirrorValues && qt==word && kt==word && directQ && directK;
+    const bool fullWave=mirrorValues && ((qt==word && kt==word && directQ && directK) ||
+                                           (flash && qt<=word && kt<=word));
     // A key-major QK result feeds each FP32 reduction without a packed
     // FP32 row join. Each head still sees every key in the sequence.
     const I headGroup=shortBiasedAttention?1:fullWave?std::min({heads,residentHeads,I(target.memory().hemispheres*
                                       target.throughput().mxms_per_hemisphere)}):
-        !causal && kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
+        !flash && !causal && kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
     for (I first=0;first<heads;first+=headGroup) {
       const I count=std::min(headGroup,heads-first);
       std::vector<Pages> valueByHead(count),keysByHead(count);
@@ -270,60 +277,92 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         const bool keyMajor=(count==1 || fullWave) && bankRows>=word &&
             kt*8<=target.memory().slices_per_hemisphere*target.memory().banks_per_slice*bankRows;
         std::vector<Tensor> keyMajorTiles;
+        // Stage the whole wave before any QK issue. A mask or a FIFO
+        // transpose between products breaks adjacent MXM allocation.
+        Pages queriesByHead(count);
         for (I h=first;h<first+count;++h) {
           const auto head=prefix+".h"+std::to_string(h);
-          const auto &keyWords=keysByHead[h-first];
           auto tile=head+".q"+std::to_string(t);
-          std::vector<Tensor> queryWords;
+          auto &queryWords=queriesByHead[h-first];
           if (directQ) queryWords.push_back(reductionRows(q,b,h,t*word));
           else for (I f=0; f<dk; f+=word) {
             auto part=headRows(queries[t],h*dk+f,std::min(word,dk-f),featureName(tile+".q",f,dk),true);
             queryWords.push_back(paddedWordTranspose(featureName(tile+".activation",f,dk),part,false));
           }
+        }
+        Pages products(count);
+        for (I h=first;h<first+count;++h) {
+          const auto &queryWords=queriesByHead[h-first];
+          const auto &keyWords=keysByHead[h-first];
+          auto tile=prefix+".h"+std::to_string(h)+".q"+std::to_string(t);
+          for (I j=0;j<I(keyWords.size());++j) {
+            auto label=tile+".qk"+std::to_string(j);
+            products[h-first].push_back(keyMajor ? wideProduct(label,keyWords[j],queryWords,"f32")
+                                                  : wideProduct(label,queryWords,keyWords[j],"f32"));
+          }
+        }
+        for (I h=first;h<first+count;++h) {
+          auto tile=prefix+".h"+std::to_string(h)+".q"+std::to_string(t);
           std::vector<Tensor> scores;
-          for (I j=0; j<I(keyWords.size()); ++j) {
+          for (I j=0; j<I(products[h-first].size()); ++j) {
             const auto label=tile+".qk"+std::to_string(j);
             if (keyMajor) {
-              auto result=maskScores(label,wideProduct(label,keyWords[j],queryWords,"f32"),t,j,true);
+              auto result=maskScores(label,products[h-first][j],t,j,true);
               keyMajorTiles.push_back(result);
               scores.push_back(deltaTranspose(result));
-            } else scores.push_back(maskScores(label,wideProduct(label,queryWords,keyWords[j],"f32"),t,j,false));
+            } else scores.push_back(maskScores(label,products[h-first][j],t,j,false));
           }
           groupScores.push_back(concat(scores,1));
         }
         const I queryRows=std::min(word,qt-t*word);
         const auto tag=prefix+".h"+std::to_string(first)+".q"+std::to_string(t)+".softmax";
-        std::vector<Tensor> packedProb;
+        std::vector<Tensor> packedProb, inverse(count);
+        auto normalize=[&](const std::string &label,const Tensor &scores,I i,
+                           const std::vector<Tensor> *pages) {
+          const float *sink=sinks ? &sinks.asArrayRef()[first+i] : nullptr;
+          lowerPlanarRowSoftmax(label,scores,scale,&packedProb,pages,sink,flash?&inverse[i]:nullptr);
+        };
         if (fullWave && count>1) {
           for (I i=0;i<count;++i) {
             const auto softmax=prefix+".h"+std::to_string(first+i)+".q"+std::to_string(t)+".softmax";
             std::vector<Tensor> keysForHead;
             if (keyMajor) keysForHead.push_back(keyMajorTiles.at(i));
-            lowerPlanarRowSoftmax(softmax,groupScores[i],scale,&packedProb,keyMajor?&keysForHead:nullptr);
+            normalize(softmax,groupScores[i],i,keyMajor?&keysForHead:nullptr);
           }
         } else {
           auto scores=concat(groupScores);
           if (count>1) scores=join(std::move(scores),tag+".rows",true);
-          lowerPlanarRowSoftmax(tag,scores,scale,&packedProb,keyMajor?&keyMajorTiles:nullptr);
+          normalize(tag,scores,0,keyMajor?&keyMajorTiles:nullptr);
         }
+        Pages contexts(count);
         for (I h=first;h<first+count;++h) {
           const auto tile=prefix+".h"+std::to_string(h)+".q"+std::to_string(t);
           const auto &valueWords=valueByHead[h-first];
           std::vector<Tensor> prob;
           if (fullWave && count>1) prob.push_back(packedProb.at(h-first));
           else for (const auto &p:packedProb) prob.push_back(sliceRows(p,(h-first)*queryRows,queryRows));
-          std::vector<Tensor> contextParts;
+          auto &contextParts=contexts[h-first];
           for (I f=0; f<dv; f+=word) {
             const auto product=featureName(tile+".pv",f,dv);
-            if (keyTiles==1 || dv<=word) {
+            if (flash || keyTiles==1 || dv<=word) {
               // The consumer stitches features from several heads. Emitting
               // V^T P^T gives it feature rows directly, with identical K order.
-              contextParts.push_back(wideProduct(product,valueWords[f/word],prob,out.dtype));
+              auto pv=wideProduct(product,valueWords[f/word],prob,flash?"f32":out.dtype);
+              contextParts.push_back(pv);
             } else {
               auto context=wideProduct(product,prob,valueWords[f/word],out.dtype);
               contextParts.push_back(transposeRectangle(featureName(tile+".context_features",f,dv),context,
                                                         0,context.shape[0],0,context.shape[1]));
             }
+          }
+        }
+        for (I h=first;h<first+count;++h) {
+          auto &contextParts=contexts[h-first];
+          if (flash) for (I f=0;f<dv;f+=word) {
+            auto tile=prefix+".h"+std::to_string(h)+".q"+std::to_string(t);
+            auto label=featureName(tile+".pv",f,dv)+".normalize";
+            auto &pv=contextParts[f/word];
+            pv=planarBinaryResult(label,pv,inverse[h-first],"multiply",out.dtype);
           }
           outputHeads[t].push_back(contextParts.size()==1?contextParts.front():concat(contextParts));
         }

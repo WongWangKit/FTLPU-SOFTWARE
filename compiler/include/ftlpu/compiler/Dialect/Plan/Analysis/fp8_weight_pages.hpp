@@ -52,13 +52,15 @@ inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
                                    int64_t k, int64_t slotRows) {
     const auto tile=model.throughput().mxm_rows;
     const int64_t stripes=model.attention_output_weight_slices().size();
-    if (tile!=32 || stripes<=0 || tile%stripes || k<=0 || k%tile) return 0;
-    // Each native WS tile occupies one run on each of the five streams.
-    // Keep a whole K reduction in a single executable image per MXM.
-    const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/fp8RunsPerItem(k/tile))
+    if (tile<=0 || tile%32 || stripes<=0 || tile%stripes || k<=0 || k%32) return 0;
+    // The shift loader stays continuous. Each additional 32-column
+    // group adds one Parameter and one Dequant run.
+    const int64_t blocks=1+(k-1)/tile;
+    const auto runs=fp8RunsPerItem(blocks)+2*(tile/32-1)*blocks;
+    const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/runs)
         * model.throughput().mxms_per_hemisphere;
     if (slotRows <= 0 || model.memory().banks_per_slice <= 0) return 0;
-    const compiler::matmul::WeightLayout item({1, k, tile, tile}, stripes);
+    const compiler::matmul::WeightLayout item({1, blocks*tile, tile, tile}, stripes);
     return item.panel_capacity(slotRows, imageItems);
 }
 

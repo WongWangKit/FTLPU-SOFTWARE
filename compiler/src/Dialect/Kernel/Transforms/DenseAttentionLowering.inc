@@ -42,6 +42,8 @@ Tensor lowerDenseAttention(const std::string &name, const Tensor &query,
     }
     auto result=concat(contexts);result.shape=output.shape;return result;
   }
+  if (tile>32)
+    return lowerWideBf16Attention(name,query,key,value,output,scale,causal,position,true,sinks,window);
   const bool partialWindowTile = tile == 32 && causal && window > 0 &&
       tokens > 1 && tokens % tile != 0;
   if(tile!=32 || (tokens!=1 && tokens%tile && !partialWindowTile) || position%tile ||
