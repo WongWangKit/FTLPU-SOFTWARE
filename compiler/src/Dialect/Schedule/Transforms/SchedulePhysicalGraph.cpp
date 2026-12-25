@@ -1,4 +1,7 @@
 #include "PhysicalStreamContext.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#include "ftlpu/vxm/program.hpp"
+#endif
 
 namespace {
 // Only Stream to Schedule lowering can instantiate this emitter. Neither

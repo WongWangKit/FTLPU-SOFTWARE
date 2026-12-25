@@ -1,6 +1,6 @@
 // This file is included inside the schedule emitter's private namespace.
-// Each operand has a fixed sampling edge. Extra fanout uses a finite delay
-// on its own input port. Hardware validation also checks LUT reservations.
+// Each operand has a fixed sampling edge. Targets without delay storage
+// must sample directly on arrival. Hardware validation checks LUTs as well.
 struct ColumnChain {
     using Input=ftlpu::VxmColumnInput;
     using Source=ftlpu::VxmColumnSource;
@@ -11,24 +11,37 @@ struct ColumnChain {
     unsigned spacing=1;
 
     bool pipelined;
+    bool sampleAtIssue=false;
     explicit ColumnChain(unsigned at,bool pipeline) : sample(at),pipelined(pipeline) {}
     Input external(unsigned index) const { return {Source::Stream,index,F::Bf16}; }
     Input constant(float f) const {
         return {Source::Immediate,0,F::Fp32,std::bit_cast<uint32_t>(f)};
     }
-    Input step(unsigned col,Op op,Input a,Input b={},F output=F::Fp32) {
+    Input step(unsigned col,Op op,Input a,Input b={},F output=F::Fp32,
+               unsigned function=4) {
         auto &c=plan.columns.at(col);
         if(c.active) throw std::invalid_argument("duplicate physical VXM column");
         c.active=true;
         c.op=op;
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+        if(op>=Op::Special0) {
+            c.special_function=function==ftlpu::VxmColumn::implicit_function
+                ? ftlpu::vxm_column_lut(col,op) : function;
+            c.op=Op::Special0;
+        }
+#else
+        (void)function;
+#endif
         c.output=output;
-        c.issue=sample+1;
+        // With no input delay, stagger the root reads at the same pitch
+        // as the chain, so every fan-in meets on its physical edge.
+        c.issue=sample+1+(sampleAtIssue ? col : 0);
         for(auto arg:{a,b}) if(arg.source==Source::Column) {
             auto &producer=plan.columns.at(arg.index);
             if(!producer.active)throw std::invalid_argument("missing VXM column producer");
             c.issue=std::max(c.issue,vxm_column_result(producer)+vxm_column_distance(arg.index,col));
         }
-        for(auto *arg:{&a,&b}) if(arg->source==Source::Stream) arg->delay=c.issue-1-sample;
+        for(auto *arg:{&a,&b}) if(!sampleAtIssue && arg->source==Source::Stream) arg->delay=c.issue-1-sample;
         c.lhs=a;
         c.rhs=b;
         spacing=std::max(spacing,pipelined ? ftlpu::vxm_column_initiation_interval(op) :
@@ -74,6 +87,174 @@ VxmCommand stableGateProduct(unsigned count,unsigned sample,bool pipeline,unsign
     return chain.finish(result,count);
 }
 
+// Sample Gate once for both roots. The 15-to-0 wire contributes fifteen
+// hops. Multiplying by -1 instead of negating adds exactly the missing
+// cycle to the two seven-cycle special-function retirement offsets.
+VxmCommand returnedGateProduct(unsigned count,unsigned sample,unsigned group) {
+    using O=ColumnChain::Op;
+    using F=ColumnChain::F;
+    ColumnChain chain(sample,true);
+    chain.plan.first_column=15;
+    auto gate=chain.external(group);
+    auto original=chain.step(15,O::Bypass,gate);
+    auto neg=chain.step(0,O::Multiply,gate,chain.constant(-1.f));
+    chain.sampleAtIssue=true;
+    auto exp=chain.step(1,O::Special0,neg);
+    auto denom=chain.step(2,O::Add,exp,chain.constant(1.f));
+    auto inv=chain.step(3,O::Special0,denom);
+    auto product=chain.step(4,O::Multiply,original,inv);
+    auto silu=chain.step(5,O::Add,product,chain.constant(0.f),F::Bf16);
+    auto out=chain.step(6,O::Multiply,silu,chain.external(group+1),F::Bf16);
+    return chain.finish(out,count);
+}
+
+// On a target with no operand delay, a forwarded word must be used on
+// arrival. Materialize t and r on real FP32 ports between two row sweeps.
+// Bypass distributes one sample. Multiplication by +1 aligns the other
+// branch with an actual multiplier stage, without extra SR residence.
+mlir::LogicalResult emitSingleHopGateProduct(mlir::IRRewriter &r,stream::VxmOp op,
+        const target::LPUTargetModel &target,Storage lhs,Storage rhs,Storage out,
+        unsigned groupIn,int64_t rows,int64_t sample,int64_t refill) {
+    using O=ColumnChain::Op;
+    using F=ColumnChain::F;
+    using S=ColumnChain::Source;
+    using E=target::StreamEndpoint;
+    using D=target::StreamDirection;
+    auto fn=op->getParentOfType<mlir::func::FuncOp>();
+    auto homes=fn->getAttrOfType<mlir::ArrayAttr>("ftlpu.column_gate_scratch");
+    const bool simple=fn->hasAttr("ftlpu.simple_swiglu");
+    if(!homes || homes.size()!=(simple?1u:2u) || !fn->hasAttr("ftlpu.pipelined_columns") ||
+       (simple && !fn->hasAttrOfType<mlir::UnitAttr>("ftlpu.simple_swiglu")))
+        return op.emitError("invalid single-hop SwiGLU scratch or column mode");
+    const int64_t slices=target.memory().slices_per_hemisphere;
+    const int64_t group=target.streams().mem_slices_per_register_group;
+    const int64_t sl=target.throughput().tile_rows;
+    const auto loc=op.getLoc();
+    // East and west products share SR 32..35, 48..51 and 52..55.
+    // Switching the seed side avoids the active MXM return buses.
+    const unsigned gate=groupIn, up=gate+1;
+    const unsigned seedPair=groupIn ? 0 : 8;
+    ColumnChain first(sample,true), next(sample,true);
+    next.sampleAtIssue=true;
+    ColumnChain::Input firstOut, secondOut;
+    unsigned carryOut[2]{}, carryIn[2]{}, gateColumn=0;
+    if(simple) {
+        // No delay storage or fan-out skew. Re-read the gate in the
+        // second sweep and retain the signed-zero fixup before rounding.
+        auto neg=first.step(0,O::Negate,first.external(gate));
+        auto exp=first.step(1,O::Special0,neg);
+        auto d=first.step(2,O::Add,exp,first.constant(1.f));
+        firstOut=first.step(3,O::Special0,d);
+        carryOut[0]=firstOut.index;
+        auto product=next.step(0,O::Multiply,next.external(gate),{S::Stream,10,F::Fp32});
+        auto silu=next.step(1,O::Add,product,next.constant(0.f),F::Bf16);
+        secondOut=next.step(2,O::Multiply,silu,next.external(up),F::Bf16);
+    } else {
+        auto x=first.step(0,O::Bypass,first.external(gate));
+        auto neg=first.step(1,O::Negate,x);
+        auto mag=first.step(2,O::Max,neg,x);
+        auto arg=first.step(3,O::Multiply,mag,first.constant(-0.5f));
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+        // No fixed EXP / reciprocal slots on this NVX2 profile. The
+        // consumer offsets below are derived from actual retirements.
+        constexpr unsigned expCol=4, reciprocalCol=7;
+#else
+        constexpr unsigned expCol=5, reciprocalCol=11;
+#endif
+        auto h=first.step(expCol,O::Special0,arg,{},F::Fp32,0);
+        auto t=first.step(expCol+1,O::Multiply,h,h);
+        auto d=first.step(expCol+2,O::Add,t,first.constant(1.f));
+        auto reciprocal=first.step(reciprocalCol,O::Special0,d,{},F::Fp32,1);
+        first.plan.columns[t.index].emit=true;
+        first.plan.columns[reciprocal.index].output_pair=groupIn ? 4 : 2;
+        auto one=next.constant(1.f);
+        auto u=next.step(0,O::Bypass,{S::Stream,10,F::Fp32});
+        auto y=next.step(1,O::Bypass,next.external(gate));
+        auto seed=next.step(2,O::Bypass,{S::Stream,seedPair,F::Fp32});
+        auto denom=next.step(3,O::Add,u,one);
+        auto xt=next.step(4,O::Multiply,y,u);
+        auto copyX=next.step(5,O::Multiply,y,one);
+        auto dr=next.step(6,O::Multiply,seed,denom);
+        auto copyR=next.step(7,O::Multiply,seed,one);
+        auto n=next.step(8,O::Max,xt,copyX);
+        auto error=next.step(9,O::Subtract,next.constant(2.f),dr);
+        auto inv=next.step(10,O::Multiply,error,copyR);
+        auto copyN=next.step(11,O::Multiply,n,one);
+        auto product=next.step(12,O::Multiply,copyN,inv);
+        auto silu=next.step(13,O::Add,product,next.constant(0.f),F::Bf16);
+        auto result=next.step(14,O::Multiply,silu,next.external(up),F::Bf16);
+        firstOut=reciprocal;
+        secondOut=result;
+        gateColumn=y.index;
+        carryOut[0]=t.index;
+        carryOut[1]=reciprocal.index;
+        carryIn[0]=u.index;
+        carryIn[1]=seed.index;
+    }
+    auto pass1=first.finish(firstOut,rows);
+    auto pass2=next.finish(secondOut,rows);
+    auto span=[&](const auto &cmd)->int64_t{
+        return vxm_column_last_result(*cmd.columns,rows,1)+sl+1;
+    };
+    auto read=[&](Storage in,int64_t pair,int64_t at) {
+        auto view=in.access.value_or(analysis::PlanarReadPlan{rows,1,0,rows,1,0,rows});
+        if(view.rowChunk<=0 || rows%view.rowChunk || view.rowStride!=1)
+            throw std::invalid_argument("unsupported single-hop input view");
+        for(int64_t b=0;b<2;++b) {
+            auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,in.slice+b).value();
+            direct_domain_detail::emitMemDomain(r,loc,target,at-hop,in.slice+b+(groupIn?slices:0),
+                "read",in.base+view.offset,32+2*pair+b,view.rowChunk,1,1,
+                rows/view.rowChunk,view.rowChunk,view.groupStride,1,1,0,-1,in.bank);
+        }
+    };
+    emitResidentDomain(r,loc,pass1,1,span(pass1));
+    read(lhs,gate,sample);
+    int64_t begin=span(pass1)+refill;
+    for(unsigned j=0;j<homes.size();++j) {
+        const bool east=j && groupIn;
+        auto home=llvm::dyn_cast<mlir::DictionaryAttr>(homes[j]);
+      if(!home || !home.getAs<mlir::StringAttr>("hemisphere") ||
+         !home.getAs<mlir::ArrayAttr>("slices") ||
+           home.getAs<mlir::ArrayAttr>("slices").size()!=4 ||
+           home.getAs<mlir::StringAttr>("hemisphere").getValue()!=(east?"east":"west"))
+            return op.emitError("invalid single-hop FP32 scratch");
+        auto where=storageOf(home);
+        const auto &producer=first.plan.columns[carryOut[j]];
+        for(int64_t b=0;b<4;++b) {
+            int64_t id=llvm::cast<mlir::IntegerAttr>(home.getAs<mlir::ArrayAttr>("slices")[b]).getInt();
+            auto wr=vxm_column_result(producer)+target.transport_latency(E::VxmResult,E::Mem,D::East,id).value();
+            auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,id).value();
+            auto rd=begin+next.plan.columns[carryIn[j]].issue-1-hop;
+            if(rd<wr+rows+sl-1+refill)return op.emitError("short single-hop scratch turnaround");
+            const auto physical=(east?0:slices)+id;
+            direct_domain_detail::emitMemDomain(r,loc,target,wr,physical,
+                "write",where.base,2*producer.output_pair+b,rows,1,1,1,1,0,1,1,0,-1,where.bank);
+            direct_domain_detail::emitMemDomain(r,loc,target,rd,physical,
+                "read",where.base,32+2*(j?seedPair:10)+b,rows,1,1,1,1,0,1,1,0,-1,where.bank);
+        }
+    }
+    emitResidentDomain(r,loc,pass2,1,span(pass2),begin);
+    read(lhs,gate,begin+next.plan.columns[gateColumn].issue-1);
+    read(rhs,up,begin+next.plan.columns[secondOut.index].issue-1);
+    int64_t ready=begin+span(pass2);
+    for(int64_t b=0;b<2;++b) {
+        const auto id=out.slice+b;
+        const int64_t wr=begin+vxm_column_result(next.plan.columns[secondOut.index])+
+            target.transport_latency(E::VxmResult,E::Mem,D::East,id).value();
+        direct_domain_detail::emitMemDomain(r,loc,target,wr,slices+id,
+            "write",out.base,b,rows,1,1,1,1,0,1,1,0,-1,out.bank);
+        ready=std::max(ready,wr+rows+sl+refill);
+    }
+    for(int64_t b=0;b<2;++b) {
+        auto id=out.slice+b;
+        direct_domain_detail::emitMemDomain(r,loc,target,ready,slices+id,
+            "read",out.base,52+b,rows,1,1,1,1,0,1,1,0,-1,out.bank);
+        direct_domain_detail::emitMemDomain(r,loc,target,ready+2*(id/group)+2,id,
+            "write",out.base,20+b,rows,1,1,1,1,0,1,1,0,-1,out.bank);
+    }
+    return mlir::success();
+}
+
 mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,stream::VxmOp op,
         const target::LPUTargetModel &target,Storage lhs,Storage rhs,Storage out) {
     const auto loc=op.getLoc();
@@ -95,8 +276,18 @@ mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,stream::VxmOp op,
        target.streams().streams_per_direction!=32 || sl!=hw::kTileRows)
         return op.emitError("VXM columns require a mirrored BF16 word per row");
     const unsigned inputGroup=local && lhs.west ? 8 : 0;
-    const auto command=stableGateProduct(rows,sample,
-        op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.pipelined_columns"),inputGroup);
+    auto fn=op->getParentOfType<mlir::func::FuncOp>();
+    const bool gateReturn=fn->hasAttr("ftlpu.gate_return");
+    if(gateReturn && (ftlpu::kVxmColumnMaxDelay!=0 ||
+                      !fn->hasAttrOfType<mlir::UnitAttr>("ftlpu.gate_return") ||
+                      !fn->hasAttrOfType<mlir::UnitAttr>("ftlpu.simple_swiglu") ||
+                      !fn->hasAttrOfType<mlir::UnitAttr>("ftlpu.pipelined_columns") ||
+                      fn->hasAttr("ftlpu.column_gate_scratch")))
+        return op.emitError("invalid single-hop Gate return contract");
+    if(ftlpu::kVxmColumnMaxDelay==0 && !gateReturn)
+        return emitSingleHopGateProduct(r,op,target,lhs,rhs,out,inputGroup,rows,sample,refill);
+    const auto command=gateReturn ? returnedGateProduct(rows,sample,inputGroup) :
+        stableGateProduct(rows,sample,fn->hasAttrOfType<mlir::UnitAttr>("ftlpu.pipelined_columns"),inputGroup);
     const int64_t ii=command.resident.interval;
     const int64_t result=vxm_column_last_result(*command.columns,1,ii);
     const int64_t drain=result+(rows-1)*ii+sl+1;
@@ -111,7 +302,8 @@ mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,stream::VxmOp op,
             if (access.rowChunk<=0 || rows%access.rowChunk || access.rowStride!=1)
                 return op.emitError("unsupported column input view");
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,in.slice+b).value();
-            direct_domain_detail::emitMemDomain(r,loc,target,sample-hop,in.slice+b+(inputGroup?slices:0),
+            const int64_t arrival=gateReturn && operand ? command.columns->columns[6].issue-1 : sample;
+            direct_domain_detail::emitMemDomain(r,loc,target,arrival-hop,in.slice+b+(inputGroup?slices:0),
                 "read",in.base+access.offset,32+2*(inputGroup+operand)+b,access.rowChunk,ii,access.rowStride,
                 rows/access.rowChunk,ii*access.rowChunk,access.groupStride,1,1,0,-1,in.bank);
         }
@@ -199,7 +391,11 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             types.push_back(llvm::cast<mlir::RankedTensorType>(v.getType()));
         }
     }
+    // A scalar reused after a LUT is read from the opposite physical
+    // replica. It has a separate queue and samples on its own issue edge.
+    bool mirrorNormInput=false;
     const auto streamPair=[&](unsigned port)->unsigned {
+        if(mirrorNormInput && port==1)return 8;
         return port<2 ? 2*port : 8+2*(port-2);
     };
     // As with resident streams, keep a complete macro refill before
@@ -221,6 +417,12 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         }
     }
     ColumnChain chain(arrival,true);
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+    // Each column is one physical hop away from its neighbour. In the
+    // two-product rotary chain the second BF16 pair must arrive one
+    // tick later for both rounded products to meet at the adder.
+    chain.sampleAtIssue=true;
+#endif
     const Input a{S::Stream,0,x.getElementType().isF32()?F::Fp32:F::Bf16};
     const Input b{S::Stream,2,y.getElementType().isF32()?F::Fp32:F::Bf16};
     llvm::DenseMap<mlir::Value,Input> available;
@@ -235,6 +437,8 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             auto other=chain.step(col++,Op::Multiply,c,d,F::Bf16);
             value=chain.step(col++,Op::Add,value,other,F::Bf16);
         } else value=chain.step(col++,Op::Multiply,value,c,F::Bf16);
+    #include "StrictColumnRmsNorm.inc"
+    #include "StrictColumnReciprocal.inc"
     } else for(auto step:ops) {
         if(step.getLhs()!=prior || (step!=last && (step.getReduce() ||
                 !step.getResult().getType().getElementType().isF32())) ||
@@ -242,15 +446,19 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             return step.emitError("invalid NVX2 row chain");
         auto kind=step.getKind();
         Op op;
+        unsigned function=4;
         if(kind=="multiply") op=Op::Multiply;
         else if(kind=="subtract") op=Op::Subtract;
         else if(kind=="add") op=Op::Add;
-        else if(kind=="rsqrt") {
-            while(col%4!=3) ++col;
-            op=Op::Special1;
-        } else if(kind=="exp" || kind=="reciprocal") {
-            while(col%4!=(kind=="exp"?1u:3u)) ++col;
+        else if(kind=="exp" || kind=="reciprocal" || kind=="rsqrt" || kind=="log") {
+            function=kind=="exp"?0u:kind=="reciprocal"?1u:kind=="rsqrt"?2u:3u;
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
             op=Op::Special0;
+#else
+            if(kind=="log")return step.emitError("unsupported NVX2 row operation");
+            while(col%4!=(function==0?1u:3u)) ++col;
+            op=function==2?Op::Special1:Op::Special0;
+#endif
         } else return step.emitError("unsupported NVX2 row operation");
         Input other{};
         if(ftlpu::vxm_column_binary(op)) {
@@ -261,9 +469,14 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             else if(auto it=available.find(step.getRhs());it!=available.end())other=it->second;
             else return step.emitError("unbound NVX2 operand");
         }
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+        // One mirrored output, or two reduction columns, still need space.
+        if(col >= (reduce ? 14u : 15u)) return step.emitError("NVX2 row column capacity");
+#else
         if(col>=14) return step.emitError("NVX2 row column capacity");
+#endif
         value=chain.step(col++,op,value,other,
-            step.getResult().getType().getElementType().isBF16()?F::Bf16:F::Fp32);
+            step.getResult().getType().getElementType().isBF16()?F::Bf16:F::Fp32,function);
         prior=step.getResult();
         available[prior]=value;
     }
@@ -291,6 +504,22 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     using D=target::StreamDirection;
     for(unsigned port=0;port<ports.size();++port) {
         const auto &in=ports[port];
+        int64_t sampleEdge=arrival;
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+        // The encoder already rejects two different issue times on the
+        // same physical input. Use those checked times for every plane.
+        bool used=false;
+        for(const auto &stage:cmd.columns->columns)if(stage.active)
+            for(const auto &input:{stage.lhs,stage.rhs})
+                if(input.source==S::Stream && input.index==streamPair(port)) {
+                    const int64_t edge=stage.issue-1;
+                    if(edge<arrival || (used && edge!=sampleEdge))
+                        return first.emitError("incompatible column sampling edge");
+                    used=true;
+                    sampleEdge=edge;
+                }
+        if(!used)return first.emitError("unused column input route");
+#endif
         const int64_t rows=types[port].getDimSize(0);
         auto view=in.access.value_or(analysis::PlanarReadPlan{rows,1,0,rows,1,0,rows});
         if(in.broadcastRowRepeat || view.rowChunk<=0 || rows%view.rowChunk || (rows>1 && view.rowStride!=1))
@@ -298,7 +527,9 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         for(int plane=0;plane<(types[port].getElementType().isF32()?4:2);++plane) {
             auto slice=in.slice+plane;
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,slice).value();
-            direct_domain_detail::emitMemDomain(r,first.getLoc(),target,arrival-hop,slice+(port>=2?slices:0),
+            const bool westInput=port>=2 || (mirrorNormInput && port==1);
+            direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,
+                slice+(westInput?slices:0),
                 "read",in.base+view.offset,32+2*streamPair(port)+plane,rows==1?count:view.rowChunk,
                 1,rows==1?0:1,rows/view.rowChunk,rows==view.rowChunk?1:view.rowChunk,
                 rows==view.rowChunk?0:view.groupStride,1,1,0,-1,in.bank);

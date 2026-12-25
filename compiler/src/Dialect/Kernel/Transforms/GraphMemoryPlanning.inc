@@ -2390,6 +2390,29 @@
         node.function->setAttr(product?"ftlpu.product_scratch":"ftlpu.sigmoid_scratch",
                                s.b.getArrayAttr(scratch));
       }
+      if(columnGateFrames==2 && node.function && node.function->hasAttr("ftlpu.column_swiglu") &&
+         !node.function->hasAttr("ftlpu.gate_return")) {
+        // Direct sigmoid carries only one FP32 word across the boundary.
+        const I words=node.function->hasAttr("ftlpu.simple_swiglu")?1:2;
+        // Use the opposite hemisphere for the seed so both products in
+        // one window can reuse the same three groups of input streams.
+        const bool westGate=text(node.in.at(0),"hemisphere")=="west";
+        auto ports=node.in;
+        ports.insert(ports.end(),node.out.begin(),node.out.end());
+        llvm::SmallVector<mlir::Attribute> scratch;
+        for(I j=0;j<words;++j) {
+          const Key key{ni,-810-j};
+          last[key]=ni;
+          Tensor tile;
+          tile.shape=node.outputs.at(0).shape;
+          tile.dtype="f32";
+          auto home=allocate(key,tile,j && westGate?"east":"west",1,{},ports);
+          ports.push_back(home);
+          node.workspaces.push_back(home);
+          scratch.push_back(home);
+        }
+        node.function->setAttr("ftlpu.column_gate_scratch",s.b.getArrayAttr(scratch));
+      }
       if (node.projectionPageSum) planNativePageSumReads(node);
       else planLocalPlanarReads(ni);
     }

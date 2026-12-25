@@ -9,12 +9,13 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"compiler/tools"), str(ROOT/"tools")]
 from ftlpu_frontend.composites import residual_collapse, residual_expand
-from ftlpu_frontend.quantized import BlockLinear, dequantized_nk
+from block_weight_quantization import dequantized_nk
+from ftlpu_frontend.block_linear import BlockLinear
 from native_vector_reference import native_silu
 from native_mxm_reference import ordered_native_gemm
 from deepseek_v41_pre_moe_module import PreMoE, synthetic_parameters
 from fx_gated_delta_rule_test import Recurrence
-from minimax_h3_fl2va_ffn_test import PackedFFN
+from frontend_h3_ffn_test import FeedForward
 from run_fx_device import run_device
 
 
@@ -51,14 +52,14 @@ def tensors(case, word, decode_batch=32):
         scales = torch.tensor([[1., .5], [.25, 2.]]).to(torch.float8_e8m0fnu)
         return BlockLinear(codes, scales, 32), (bf(8, 64),), None
     if case == "w8_tail":
-        return BlockLinear.from_bf16(bf(word-1, word+1), word), (bf(8, word+1),), None
+        return BlockLinear.from_weight(bf(word-1, word+1), word), (bf(8, word+1),), None
     if case == "w8":
-        return BlockLinear.from_bf16(bf(word, word), word), (bf(8, word),), None
+        return BlockLinear.from_weight(bf(word, word), word), (bf(8, word),), None
     if case == "grid":
-        return BlockLinear.from_bf16(bf(4*word, 2*word), 2*word), (bf(8, 2*word),), None
-    first = BlockLinear.from_bf16(bf(2*word, word)*.3, word)
-    down = BlockLinear.from_bf16(bf(word, word)*.3, word)
-    return PackedFFN(first, down), (bf(8, word),), None
+        return BlockLinear.from_weight(bf(4*word, 2*word), 2*word), (bf(8, 2*word),), None
+    first = BlockLinear.from_weight(bf(2*word, word)*.3, word)
+    down = BlockLinear.from_weight(bf(word, word)*.3, word)
+    return FeedForward(first, down), (bf(8, word),), None
 
 
 def check_native_ffn(model, x, output_file, word, lanes):

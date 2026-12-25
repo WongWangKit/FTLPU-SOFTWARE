@@ -1,9 +1,5 @@
-"""Legacy checkpoint readers share the public W8 weight conversion."""
-from ftlpu_frontend.quantized import dequantized_nk, quantize_blocks, scale_attributes
+"""Backward-compatible imports for the existing Wan and H3 fixtures."""
+from block_weight_quantization import dequantized_nk, quantize, scale_attributes
 from import_hf_decoder_layer import quantize_linear
 
-
-def quantize(weight, block):
-    if not block:
-        return quantize_linear(weight)
-    return quantize_blocks(weight, block)
+__all__ = ["dequantized_nk", "quantize", "quantize_linear", "scale_attributes"]

@@ -252,6 +252,28 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     }
     const int64_t reductionBlocks = k / tile;
     const int64_t outputGroups = n / (2 * tile);
+    // A paired partial may have a shorter final K page on the west.
+    // The address map lists precisely the consumed words. Padding is a
+    // property of the weight page, never a request to execute extra MACs.
+    int64_t westBlocks=reductionBlocks;
+    if (inputPlacement.contains("projection_west_blocks")) {
+        const auto blocks=inputPlacement.getAs<mlir::IntegerAttr>("projection_west_blocks");
+        const auto kind=weightPlacement.getAs<mlir::StringAttr>("kind");
+        const auto stripes=op.getConfigAttr().getAs<mlir::IntegerAttr>("resident_token_stripes");
+        const auto chain=op.getConfigAttr().getAs<mlir::DictionaryAttr>("acc_reduction");
+        if (!blocks || !blocks.getType().isSignlessInteger(64) ||
+            blocks.getInt()<=0 || blocks.getInt()>=reductionBlocks ||
+            !nativeInputs || nativeInputs.size()!=size_t(reductionBlocks+blocks.getInt()) ||
+            !fp32Partial || !blockScales || scaleSplit || secondScales ||
+            !weightType.getElementType().isInteger(8) || !inputType.getElementType().isBF16() ||
+            !kind || kind.getValue()!="w8a16_mxm_weight_striped" ||
+            !chain || n!=2*tile || m!=tile || k%tile ||
+            op.getConfigAttr().contains("paired_w8_stripes") ||
+            !target::NativeProjectionTiming::fits(target) || (stripes && stripes.getInt()!=1) ||
+            op.getConfigAttr().contains("yield_before_final_compute"))
+            return op.emitOpError("invalid asymmetric native W8 projection page");
+        westBlocks=blocks.getInt();
+    }
     const bool continuousMultiTile = localDequant && tile == 32 && tokenBlocks > 1
         && !replicated && !tokenPartition && target.supports_mxm_weight_activation_overlap()
         && target.throughput().mxm_weight_buffers == 2 && reductionBlocks % 2 == 0;
@@ -330,12 +352,13 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             : scaleFor(hemisphere);
     };
     const auto nativeWordsFor = [&](int64_t hemisphere) {
-        llvm::SmallVector<mlir::DictionaryAttr> words(reductionBlocks);
+        const int64_t blocks=hemisphere ? westBlocks : reductionBlocks;
+        llvm::SmallVector<mlir::DictionaryAttr> words(blocks);
         for(auto attr:nativeInputs) {
             auto p=llvm::cast<mlir::DictionaryAttr>(attr);
             if(p.getAs<mlir::IntegerAttr>("logical_side").getInt()!=hemisphere)continue;
             const auto block=p.getAs<mlir::IntegerAttr>("logical_block").getInt();
-            if(block<0 || block>=reductionBlocks || words[block] || slices(p).size()!=2 ||
+            if(block<0 || block>=blocks || words[block] || slices(p).size()!=2 ||
                 p.getAs<mlir::StringAttr>("hemisphere").getValue()!=(hemisphere?"west":"east") ||
                 p.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=m)
                 throw std::runtime_error("invalid native projection input word");
@@ -664,6 +687,9 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const bool startsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()==0;
                 const bool endsReduction=!chain || chain.getAs<mlir::IntegerAttr>("first_k").getInt()+k==
                     chain.getAs<mlir::IntegerAttr>("total_k").getInt();
+                if (westBlocks!=reductionBlocks && (startsReduction || !endsReduction ||
+                    liveTiles!=2 || (reverse && reverse.getValue())))
+                    return op.emitOpError("asymmetric W8 requires two independent final reductions");
                 if (chain && (outputGroups>unitsPerSide || groupsPerTile!=1 || (reverse && reverse.getValue())))
                     return op.emitOpError("ACC handoff requires a fixed output tile per MXM");
                 namespace mm = compiler::matmul;
@@ -686,6 +712,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 // Each side drains two consecutive column groups. A row band
                 // changes only the receiving MEM queue, never the producer.
                 const auto bands=resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands");
+                const bool parallelBands=resultPlacement.contains("parallel_band_drain");
+                if (parallelBands && (!resultPlacement.getAs<mlir::UnitAttr>("parallel_band_drain") ||
+                    !bands || dualDrain || !op.getConfigAttr().contains("split_mxm_results")))
+                    return op.emitOpError("parallel FP32 bands require independent result streams");
                 if (bands && (!paired || !endsReduction || !fp32Partial || resultSlices.size()!=4 ||
                         (resultStripe && resultStripe.getInt()) || m%4 || bands.size()!=3))
                     return op.emitOpError("invalid native row-band projection drain");
@@ -718,7 +748,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         // cycles. Align both Computes to the later Load; issue
                         // just one broadcast activation. Serialize result bursts
                         // only if they still share their MEM or SR ports.
-                        const bool broadcast = paired && (!last || dualDrain);
+                        const bool broadcast = paired && (!last || dualDrain || parallelBands);
                         const int64_t parameter = cursor + (broadcast ? g : 0);
                         const int64_t load = parameter + WS::loadOffset;
                         const int64_t compute = cursor + int64_t(broadcast) + WS::computeOffset(tile);
@@ -750,6 +780,10 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         const int64_t result = compute + WS::resultOffset();
                         for (int64_t side = 0; side < 2; ++side) {
                             if (2*g + (reverse && reverse.getValue() ? 1-side : side) >= liveTiles) continue;
+                            const int64_t sideBlocks=side ? westBlocks : reductionBlocks;
+                            if (kb>=sideBlocks) continue;
+                            const auto sideReduction=mm::Reduction{startsReduction,endsReduction}
+                                .part(kb,sideBlocks);
                             const auto unit = owners.unit(side,g);
                             const auto base = side * target.memory().slices_per_hemisphere;
                             const auto read = [&](int64_t at, int64_t slice, int64_t row, int64_t port,
@@ -805,9 +839,9 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             emitMatmulTile(rewriter, op.getLoc(), ports, parameter, load, compute, m,
                                 kb % target.throughput().mxm_weight_buffers,
                                 fp8Blocks ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
-                                reduction, accumulatorBase, !fp32Partial);
+                                sideReduction, accumulatorBase, !fp32Partial);
                             if (switchScale) op->getPrevNode()->setAttr("second_scale_at",scaleSplit);
-                            if (last) {
+                            if (sideReduction.last) {
                                 const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
                                 for (int64_t b = 0; b < int64_t(resultSlices.size()); ++b) {
                                     const auto slice = resultSlices[b];
@@ -815,12 +849,15 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                     if (bands) {
                                         const auto rows=m/4;
                                         for (int64_t h=0;h<4;++h) {
-                                            auto receiver=h?llvm::cast<mlir::DictionaryAttr>(bands[h-1]):resultPlacement;
+                                            // Stagger the two drains by half the ring. Each
+                                            // queue has one idle quarter between its writes.
+                                            const int64_t dest=parallelBands && g ? (h^2) : h;
+                                            auto receiver=dest?llvm::cast<mlir::DictionaryAttr>(bands[dest-1]):resultPlacement;
                                             const auto plane=slices(receiver)[b];
                                             const auto first=receiver.getAs<mlir::IntegerAttr>("base_row").getInt();
                                             const auto destBank=receiver.getAs<mlir::IntegerAttr>("bank").getInt();
                                             const auto at=result+h*rows+WS::writeOffset(plane);
-                                            emitMem(rewriter,op.getLoc(),at,base+plane,"write",first+g*(h?rows:m),
+                                            emitMem(rewriter,op.getLoc(),at,base+plane,"write",first+g*(dest?rows:m),
                                                 resultPort+b,rows,1,1,"sram",-1,destBank);
                                             ready=std::max(ready,at+rows);
                                         }
@@ -875,7 +912,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                         chain.getAs<mlir::IntegerAttr>("total_k").getInt()<2*k) &&
                                      !op.getConfigAttr().contains("resident_k_chain") &&
                                      (!paired || (broadcast &&
-                                        (dualDrain || !endsReduction || kb+2<reductionBlocks)))) {
+                                        (dualDrain || parallelBands || !endsReduction || kb+2<reductionBlocks)))) {
                                 const int64_t reuse=compute-cursor+m+1-
                                     WS::loadOffset-rtl::Config::dequant_stages;
                                 // Keep successive row-zero reads on the same

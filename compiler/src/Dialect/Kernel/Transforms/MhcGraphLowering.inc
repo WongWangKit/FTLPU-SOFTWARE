@@ -139,7 +139,7 @@ Tensor mhcProjection(const std::string &name,const Tensor &weight,
   return planarAlu(name+".normalize",sum,inverse,"multiply",false,0.f,"bf16");
 }
 std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tensor> &inputs,
-                                I iterations,float epsilon,float normEpsilon) {
+                                I iterations,float epsilon,float normEpsilon,I live) {
   const auto &input=inputs[0],&weight=inputs[1];
   const I tokens=input.shape[0],h=input.shape[1],d=input.shape[2],fields=h*(h+2);
   const I block=std::min<I>(d,std::min<I>(target.memory().words_per_bank,
@@ -153,7 +153,7 @@ std::vector<Tensor> lowerHcMixes(const std::string &name,const std::vector<Tenso
       auto tag=prefix+".input"+std::to_string(idx);
       // Reuse a preceding expansion's feature-major words. Mixes always
       // reduces one T32 group, even when a wider residual packs several.
-      auto x=mhcFeaturesPerWord()==1 ? mhcResidualBlock(tag,input,token,stream*d+first,width,tokens)
+      auto x=mhcFeaturesPerWord()==1 ? mhcResidualBlock(tag,input,token,stream*d+first,width,live)
                                      : mhcTokenBlock(tag,input,token,stream*d+first,width);
       xBlocks.push_back(x);
       normParts.push_back(planarProductSum(prefix+".square_sum"+std::to_string(idx),x,x));

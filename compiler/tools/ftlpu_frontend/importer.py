@@ -1,5 +1,6 @@
 """One static ExportedProgram importer for live graphs and trusted PT2 archives."""
 from itertools import chain
+import operator
 
 import torch
 
@@ -9,8 +10,8 @@ from .ops import Operators, spec_of
 from .patterns.attention import attention_regions
 from .patterns.local import regions
 from .patterns.mixing import mixing_regions
-from .patterns.projection import block_projections
 from .patterns.recurrence import recurrent_regions
+from .patterns import block_linear
 from .patterns.matcher import checked_metadata_assert, match
 from .patterns.transformer import glm_pattern, moe_pattern
 
@@ -84,49 +85,6 @@ class ImportContext(Operators):
         self.builder.arg(name, node, **spec, transform="identity", value=data)
         self.values[node] = dict(**spec, ssa=name)
 
-    def block_linear(self, node, c, spec):
-        from .quantized import scale_attributes
-
-        b = self.builder
-        def read(key):
-            source = c[key]
-            kind = b.bindings.placeholders[source].kind.name
-            if kind not in ("PARAMETER", "BUFFER", "CONSTANT_TENSOR"):
-                raise ValueError("block weights and scales must be static")
-            val = source.meta["val"]
-            return b.bindings.tensor(self.program, source, kind, val.dtype, val.shape)
-
-        codes, scales = read("codes"), read("scales")
-        x, block = self.values[c["x"]], c["block"]
-        n, k = codes.shape
-        if len(x["shape"]) != 2 or x["dtype"] != "bf16" or x["shape"][1] != k*c["groups"]:
-            raise ValueError("block projection needs BF16 X[M,K]")
-        m = x["shape"][0]
-        s = scales.float()
-        if not (torch.isfinite(s) & (s.bfloat16() > 0) & torch.isfinite(s.bfloat16())).all():
-            raise ValueError("block scales must be finite and positive after BF16 conversion")
-        def bind(key, data, dtype, transform):
-            name = b.arg(f"arg{len(b.args)}", c[key], list(data.shape), dtype, transform, data)
-            return dict(ssa=name, shape=list(data.shape), dtype=dtype)
-        if codes.dtype == torch.int8 and scales.dtype == torch.float32 and c["groups"] == 1:
-            w = bind("codes", codes.T, "i8", "transpose [N,K] to [K,N]")
-            b.bindings.operands[-1].update(scale_source=b.bindings.placeholders[c["scales"]].target,
-                                           block_size=block, scale_grid=list(s.shape))
-            attrs = (f'm={m}:i64,k={k}:i64,n={n}:i64,unit="MXM",rhs_block_size={block}:i64,'
-                     + scale_attributes(s.cpu().numpy()))
-            acc = self.op(node.name, "matmul", [x, w], attrs, [m, n], "f32")
-            return self.op(node.name, "vector_alu", [acc, acc],
-                           'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false', **spec)
-        if (codes.dtype == torch.float8_e4m3fn and scales.dtype == torch.float8_e8m0fnu
-                and block == 32 and n % 32 == k % 32 == 0):
-            if not torch.isfinite(codes.float()).all():
-                raise ValueError("nonfinite E4M3FN weights")
-            w = bind("codes", codes, "f8E4M3FN", "identity")
-            grid = bind("scales", scales, "f8E8M0FNU", "identity")
-            return self.op(node.name, "block_fp8_projection", [x, w, grid],
-                           f'quantize_activation=false,groups={c["groups"]}:i64', **spec)
-        raise ValueError("expected INT8/F32 or aligned E4M3FN/UE8M0 K32 block weights")
-
     def convert(self, node, spec, region):
         if region is not None:
             kind, c, members = region
@@ -155,8 +113,6 @@ class ImportContext(Operators):
                 if "window" in c:
                     attrs += f',sliding_window={c["window"]}:i64'
                 return self.op(node.name, kind, [q, k, k], attrs, **spec)
-            if kind == "block_linear":
-                return self.block_linear(node, c, spec)
             if kind in ("hc_pre", "hc_post"):
                 keys = ("x", "pre") if kind == "hc_pre" else ("y", "x", "post", "comb")
                 return self.op(node.name, kind, [self.values[c[k]] for k in keys], "", **spec)
@@ -164,6 +120,16 @@ class ImportContext(Operators):
                 return self.norm(node.name, self.values[c["x"]], self.values[c["weight"]],
                                  c["epsilon"], spec)
             # Preserve both rounding boundaries. Physical fusion belongs to Plan.
+            if kind == "packed_swiglu":
+                gate, up = self.values[c["gate"]], self.values[c["up"]]
+                attrs = 'kind="silu",use_immediate=true,immediate=0.0:f32,reduce=false'
+                if "silu_algorithm" in c:
+                    self.patterns[-1]["silu_algorithm"] = c["silu_algorithm"]
+                    attrs += f',ftlpu.silu_algorithm="{c["silu_algorithm"]}"'
+                active = self.op(c["activation"].name, "vector_alu", [gate, gate], attrs, **spec)
+                return self.op(node.name, "vector_alu", [active, up],
+                               'kind="multiply",use_immediate=false,immediate=0.0:f32,'
+                               'reduce=false,ftlpu.vector_require_fp32', **spec)
             silu, = members - {node}
             self.values[silu] = self.lower(silu, spec_of(silu.meta["val"]))
         return self.lower(node, spec)
@@ -185,10 +151,18 @@ class ImportContext(Operators):
         for node in reversed(nodes):
             if node in live:
                 live.update(node.all_input_nodes)
+        # Export may unpack every chunk even when only one result is used.
+        # Keep those pure projections in validation, but emit only live slices.
+        for node in nodes:
+            if node in live and node.target in (torch.ops.aten.chunk.default, torch.ops.aten.split.Tensor,
+                                             torch.ops.aten.split_with_sizes.default):
+                live.update(u for u in node.users if u.target == operator.getitem and not u.users)
         check_coverage(self.program, live)
         multi, internal = {}, set()
-        projections = dict(chain(block_projections(nodes), attention_regions(nodes)))
-        for root, (_, _, members) in projections.items():
+        projections, weights = block_linear.regions(nodes, self.builder.bindings)
+        internal.update(weights)
+        attention = dict(attention_regions(nodes))
+        for root, (_, _, members) in attention.items():
             internal.update(members - {root})
         for region in chain(recurrent_regions(nodes), mixing_regions(nodes)):
             exits, _, members, _, _ = region
@@ -197,7 +171,7 @@ class ImportContext(Operators):
             multi.update(dict.fromkeys(exits, region))
             internal.update(members.difference(exits))
         roots, local = regions([n for n in nodes if n not in internal and n not in multi])
-        roots.update(projections)
+        roots.update(attention)
         internal.update(local)
         for node in nodes:
             if node in internal or node.op == "output":
@@ -210,13 +184,21 @@ class ImportContext(Operators):
                     raise ValueError(f"unsupported FX node {node.op}")
                 if checked_metadata_assert(node):
                     continue
-                if self.split_node(node):
-                    continue
                 if node in multi:
                     if node not in self.values:
                         self.emit_region(*multi[node])
                     continue
+                if node.target in (torch.ops.aten.chunk.default, torch.ops.aten.split.Tensor,
+                                             torch.ops.aten.split_with_sizes.default):
+                    items = node.meta.get("val")
+                    if not isinstance(items, (list, tuple)):
+                        raise ValueError("expected a sequence of chunk results")
+                    self.values[node] = self.lower(node, [spec_of(v) for v in items])
+                    continue
                 spec = spec_of(node.meta.get("val"))
+                if node in projections:
+                    self.values[node] = block_linear.emit(self, node, projections[node], spec)
+                    continue
                 if self.is_dot_widening(node, spec):
                     self.values[node] = self.values[node.args[0]]
                     continue

@@ -34,6 +34,22 @@ set(FTLPU_CMODEL_DIR
     CACHE PATH
     "Path to the FTLPU-CMODEL repository")
 
+option(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL "NVX2 independent EXP/RCP/RSQRT/LOG on all 16 columns" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
+    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/column_lut.hpp")
+        message(FATAL_ERROR "All-column special functions require NVX2 and a matching CModel checkout")
+    endif()
+    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL=1)
+endif()
+
+option(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT "Separate NVX2 EXP and reciprocal banks for columns 8-15" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT)
+    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/column_lut.hpp")
+        message(FATAL_ERROR "Dual LUT requires NVX2 and a matching CModel checkout")
+    endif()
+    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT=1)
+endif()
+
 set(FTLPU_HARDWARE_CONFIG
     "${FTLPU_CMODEL_DIR}/config/ftlpu-lpu32.json"
     CACHE FILEPATH

@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/common_overlap.hpp"
+#include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 #include "ftlpu/icu/instruction.hpp"
 #include "native_program_fixture.hpp"
 
@@ -9,7 +10,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -44,12 +48,16 @@ VxmCommand columns()
     c.resident.interval = interval;
     c.resident.count = repeats;
     auto& p = c.columns.emplace();
-    // Both operand selectors use non-MXM westbound pairs. The second
-    // stream is delayed, and an internal hop precedes the final result.
+    // Both selectors use non-MXM westbound pairs. The second stream is
+    // sampled at the arrival of the internal operand on strict SR targets.
     p.columns[2] = {true, O::Negate, {S::Stream, 15, F::Bf16},
                     {}, F::Fp32, false, 17};
     p.columns[4] = {true, O::Multiply, {S::Column, 2},
                     {S::Stream, 12, F::Bf16, 0, 8}, F::Bf16, true, issue, 7};
+    if constexpr (kVxmColumnMaxDelay == 0) {
+        p.columns[2].issue = issue - 2 - (rtl::vxm_operation_cycles(O::Negate) - 1);
+        p.columns[4].rhs.delay = 0;
+    }
     return c;
 }
 
@@ -299,15 +307,132 @@ void test_frozen_leases()
 #endif
 }
 
+void test_full_width_frozen_lease()
+{
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    auto p = candidate(false);
+    p.transport_overlap_protocol = true;
+    p.timelines[0].start_cycle = first - 1;
+    p.timelines[1].start_cycle = stop - 1;
+    auto& image = p.native_compute_images.back();
+    auto [program, tokens] = decode_vxm_program_image(image.words);
+    auto& frame = program.runs.back().command;
+    auto& graph = frame.columns.emplace();
+    for (unsigned i = 0; i < 4; ++i)
+        graph.columns[i] = {true, rtl::VxmOperation::Add,
+            {VxmColumnSource::Stream, 4 * i, rtl::Format::Fp32},
+            {VxmColumnSource::Stream, 4 * i + 2, rtl::Format::Fp32},
+            rtl::Format::Bf16, true, issue, i};
+    image.words = encode_vxm_program_image(program, tokens);
+    const auto release = start + vxm_column_last_result(graph, rows * repeats, interval)
+                       + common_compute_drain_guard(p.hardware);
+    const CommonOverlapCalendar calendar(p);
+    const std::array<std::size_t, 1> port{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
+    auto prior = calendar.select(first, 0, port);
+    require(prior.launch == 0, "later full-width reduction blocked an earlier page");
+    auto lease = calendar.select(stop, 0, port);
+    require(lease.launch == release && !lease.streams.empty(), "wrong full-width NVX2 release");
+    calendar.validate(lease.launch, stop, port, lease.streams);
+    rejects([&] { calendar.validate(lease.launch - 1, stop, port, lease.streams); },
+            "full-width frame lost the final propagation guard");
+    const std::array<std::uint16_t, 1> reserved{30};
+    rejects([&] { calendar.validate(lease.launch, stop, port, reserved); },
+            "late full-width frame erased the independent narrow-frame reservation");
+#endif
+}
+
+// Probe an unlinked paged image without creating a chip, running a session,
+// reading the weights or estimating a DDR completion time. The queue set
+// comes from the same resolved regions as the runtime prefetch planner.
+void inspect_page_leases(const std::filesystem::path& path)
+{
+    const auto p = read_binary_program(path);
+    require(p.common_barrier_protocol && p.transport_overlap_protocol &&
+            !p.weight_page_uses.empty() && native_page_overlap_supported(p),
+            "expected a paged native task with a certified transport overlap protocol");
+    const auto plans = plan_weight_prefetches(p);
+    const auto floors = mixed_page_floors(p);
+    const CommonOverlapCalendar calendar(p);
+    std::set<std::size_t> seen;
+    std::cout << "plan,use,binding,page,bank,rows,queues,previous_release,mem_floor,"
+                 "epoch_floor,launch,stop,available,ready,release,lanes,streams\n";
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        const auto& plan = plans[i];
+        require(!plan.pre_execution && plan.runtime_prefetch && !plan.use_indices.empty(),
+                "expected in-program weight page uses");
+        std::set<std::size_t> destinations;
+        for (const auto& region : plan.regions) {
+            require(!region.wildcard_slice && region.hemisphere_mask &&
+                    !(region.hemisphere_mask & ~3u) && region.row_begin < region.row_end,
+                    "incomplete weight page region");
+            for (auto side : {Hemisphere::East, Hemisphere::West}) {
+                if (!(region.hemisphere_mask & (side == Hemisphere::East ? 1u : 2u))) continue;
+                destinations.insert(InstructionControlUnit::mem_queue(side, region.slice, region.bank));
+            }
+        }
+        const std::vector<std::size_t> queues(destinations.begin(), destinations.end());
+        require(!queues.empty(), "weight page has no destination");
+        std::uint64_t prior = 0;
+        for (std::size_t j = 0; j < i; ++j)
+            if (weight_prefetch_plans_overlap(plans[j], plan))
+                prior = std::max(prior, plans[j].release_cycle);
+        const auto earliest = std::max(plan.start_cycle, plan.earliest_mem_cycle);
+        require(earliest >= prior, "page would overwrite an old resident before release");
+        auto stop64 = plan.ready_cycle;
+        for (auto index : plan.use_indices) {
+            const auto* window = common_page_window(p, p.weight_page_uses.at(index));
+            require(window && window->start_cycle < window->end_cycle, "missing compiler ingress");
+            stop64 = std::min(stop64, window->end_cycle);
+        }
+        require(earliest <= stop64 && stop64 <= std::numeric_limits<std::uint32_t>::max(),
+                "late SRAM release or unencodable transport stop");
+        const auto cut = static_cast<std::uint32_t>(stop64);
+        const auto lease = calendar.select(cut, earliest, queues);
+        calendar.validate(lease.launch, cut, queues, lease.streams);
+        if (lease.launch > earliest)
+            rejects([&] { calendar.validate(lease.launch - 1, cut, queues, lease.streams); },
+                    "calendar accepted an earlier use of the selected ports");
+        for (auto index : plan.use_indices) {
+            require(seen.insert(index).second, "page use occurs in multiple transfers");
+            const auto& use = p.weight_page_uses.at(index);
+            const auto binding = std::ranges::find_if(p.bindings, [&](const auto& b) {
+                return b.access == BindingAccess::Input && b.paged_weight && b.index == use.binding_index;
+            });
+            require(binding != p.bindings.end(), "missing physical weight binding");
+            const auto home = resolve_weight_page_placement(*binding, use.page_index);
+            require(home.bank == use.bank && home.bank == plan.bank && home.row_count &&
+                    cut <= use.ready_cycle && use.ready_cycle <= use.release_cycle,
+                    "inconsistent weight page placement or lifetime");
+            std::cout << i << ',' << index << ',' << use.binding_index << ',' << use.page_index
+                      << ',' << use.bank << ',' << home.row_count << ',' << queues.size()
+                      << ',' << prior << ',' << earliest << ',' << (floors.empty() ? 0 : floors.at(cut))
+                      << ',' << lease.launch << ',' << cut << ',' << cut - lease.launch
+                      << ',' << use.ready_cycle << ',' << use.release_cycle << ',' << lease.streams.size() << ',';
+            for (std::size_t k = 0; k < lease.streams.size(); ++k)
+                std::cout << (k ? "|" : "") << lease.streams[k];
+            std::cout << '\n';
+        }
+    }
+    require(seen.size() == p.weight_page_uses.size(), "missing checked page use");
+    std::cerr << "Static leases verified for " << seen.size() << " uses across "
+              << plans.size() << " transfers\n";
+}
+
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2) {
+        inspect_page_leases(argv[1]);
+        return 0;
+    }
+    require(argc == 1, "usage: nvx2_overlap_test [task0.ftlpu]");
     test_epochs();
     test_fp32_lease();
     test_tail();
     test_terminal_ports();
     test_mem_lease();
     test_frozen_leases();
+    test_full_width_frozen_lease();
     std::cout << "NVX2 mixed overlap proof passed\n";
     return 0;
 } catch (const std::exception& e) {

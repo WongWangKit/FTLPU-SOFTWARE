@@ -684,6 +684,35 @@
     // Preserve deterministic ordering, including inherited layout preferences.
     for(const auto& entry:live)request.row_candidates.push_back(field(entry.second,"base_row")+
         field(entry.second,"instruction_count"));
+    // Keep short-lived column intermediates off the preferred bank of
+    // the long-lived projection and reduction outputs. Leave room for a
+    // sibling's output by packing temporary groups against the edges of
+    // the reserved weight region, never into the page itself.
+    if (key.first>=0 && key.first<I(planner.nodes.size()) &&
+        (key.second==-810 || key.second==-811) &&
+        planner.nodes[key.first].function &&
+        planner.nodes[key.first].function->hasAttr("ftlpu.column_swiglu")) {
+      std::set<I> busy(weightSlotSlices.begin(),weightSlotSlices.end());
+      // An overlapping MXM may still read its external activation or scale
+      // on the other bank of a shared physical slice.
+      for(const auto &[id,home]:live)if(id.first==-2)
+        for(I slice:slices(home))busy.insert(slice);
+      const I anchor=planner.nodes[key.first].activationWindow;
+      const bool paired=anchor>=0 && anchor+2<I(planner.nodes.size()) &&
+          planner.nodes[anchor+2].activationWindow==anchor;
+      auto rank=[&](Key h)->I {
+        if(!paired)return 0;
+        const I limit=s.target.memory().slices_per_hemisphere;
+        for(I b=0;b<planes;++b)if(busy.count(h.second+b))return limit+1;
+        I distance=limit;
+        for(I w:weightSlotSlices)
+          distance=std::min(distance,std::max(w-h.second-planes+1,h.second-w));
+        return distance;
+      };
+      std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b) {
+        return std::tuple{a.first,rank(a),a.second}<std::tuple{b.first,rank(b),b.second};
+      });
+    }
     for (auto [allocationBank,first] : homes) {
       if (key.second<=-760 && key.second>=-762 && usedProjectionBands) {
         if(allocationBank!=0 || planes!=4 || first%s.group)continue;

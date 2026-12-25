@@ -5,7 +5,7 @@ from torch.nn import functional as F
 from ftlpu_frontend.composites import (
     residual_mix, residual_collapse, residual_expand, rotary_tail, shared_kv_attention,
 )
-from ftlpu_frontend.quantized import BlockLinear
+from ftlpu_frontend.block_linear import BlockLinear
 
 
 class PreMoE(torch.nn.Module):

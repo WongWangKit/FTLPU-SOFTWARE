@@ -1,0 +1,77 @@
+{
+  "sheet": "H3",
+  "order": 7,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-24",
+    "blocker": "",
+    "next_action": "将新数值契约的模型精度与性能分开验收。保留连续量化回归。",
+    "reviewer": "",
+    "software": "18902af + 未提交的公共前端与 Planner，实跑 155c8f33a126，终版 b2a3afcac152 重放同包",
+    "cmodel": "d188800 + 本地 NVX2 实验配置，MAX FIFO ab2cd9ebc585，runner c88cd0fef612",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-nvx2-20261224/device-audit.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-nvx2-20261224/actual/task0/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/frontend_h3_ffn_test.py --build-dir tmp/front-plan-1224/build --runtime-dir tmp/ffn-strict/b-all/runtime --target-config ../FTLPU-CMODEL/config/ftlpu-max.json --weights D:/Downloads/FTLPU-model-cache/minimax_h3_fl2va/block0_ffn --input D:/Downloads/FTLPU-model-cache/minimax_h3_fl2va/ffn_s320_integrated/ffn.input.bf16 --reference tmp/front-plan-1224/ref/native_order_w8.f32 --independent-gate --out tmp/front-plan-1224/full --audit-existing",
+    "mac": "54.54325% / 93.54020%"
+  },
+  "data": {
+    "id": "H3-FFN-TORCH-NVX2-S320",
+    "model": "MiniMax H3",
+    "scope": "PyTorch → MAX 实验列程序 · DiT 第 0 层 FFN 全宽",
+    "shape": "BF16 [320,5376] → 28672 → 14336 → BF16 [320,5376]",
+    "target": "LPU-MAX · FIFO · NVX2 全列专用运算 · 4 MXM · 16 VXM",
+    "precision": "W1 独立双半 W8，W2 连续 W8，直接 Sigmoid，BF16 边界，FP32 累加",
+    "result": "原生参考 1,720,320 项逐位一致。相对 PyTorch W8 有 11,556 项位差。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 331175,
+    "mxm": "55.43897% / 95.07633%",
+    "vxm": "2.21031% / 3.79062%",
+    "timing": "含外存 / 净 331,175 / 193,108 拍。4 MXM 55.43897% / 95.07633%，16 VXM 2.21031% / 3.79062%，有效 MAC 54.54325% / 93.54020%。总窗 [0,331175)，调用 [13189,331175)，初装 13,189，扣除纯等页 124,878，诊断回读另计 15,440 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "PT2、公共 Planner 和各阶段独立重放同包。215 份输入、105 页、73 帧，旧入口同条件实测无性能差异。",
+    "todo": "将新数值契约的模型精度与性能分开验收。保留连续量化回归。",
+    "review": "仅合成输入的独立 FFN。原生 W8 零位差。相对 PyTorch W8 的 L2 为 0.00017987176，相对原模型 BF16 为 2.69528%。后者不满足 0.1% 门槛。",
+    "detail": "输出 f4808a18f705，链接镜像 f1cd873c2e27，包 9b5d72fc5275。",
+    "pipeline": "打开实测流水",
+    "segments": "实际 ICU 程序索引",
+    "step2": "数值和计时记录",
+    "step3": "前端验收与复现命令",
+    "trace_scope": "单任务 MAX FIFO CModel。首个输入装载至输出就绪，诊断读回单列。",
+    "idle": null,
+    "total_window": 331175,
+    "net_window": 193108
+  },
+  "meta": {
+    "id": {
+      "series": "H3 · MAX FIFO · PyTorch"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "error": {
+      "format": "0.0000%"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-nvx2-20261224/actual/pipeline.html",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 87da42476e62b9cfdf306fbb371c8af649708751fe0f8a59e5afea7b43fbb1b3",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-nvx2-20261224/actual/task0/runtime_icu_programs/index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_s320/frontend-nvx2-20261224/device-audit.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-frontend-nvx2-20261224.md"
+    }
+  }
+}

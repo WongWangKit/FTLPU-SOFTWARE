@@ -31,6 +31,11 @@ def check_archive(backend_tool=None):
         if backend_tool:
             assert "ftlpu.kernel.matmul" in (folder / "model.kernel.mlir").read_text()
             assert "ftlpu.plan" in (folder / "backend.mlir").read_text()
+            replay = Path(temp) / "replay"
+            export_model(folder / "capture.pt2", replay, backend_tool=backend_tool,
+                         backend_pipeline="ftlpu-kernel-to-plan")
+            assert (replay / "bound.kernel.mlir").is_file()
+            assert (replay / "backend.mlir").read_bytes() == (folder / "backend.mlir").read_bytes()
         print("torch.export archive replay passed")
 
 

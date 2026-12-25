@@ -86,11 +86,14 @@ bool readsProjectionWords(I n, I i) const {
       x.dtype!="bf16" || I(x.refs.size())!=x.size()) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(node.inputSlots[0][0].op);
   if (mlir::failed(policy)) return false;
+  const I sideK=node.independentActivationSides?node.inputs[1].shape[0]:x.shape[1];
   auto strategy=fc::target::plan_mxm_execution_strategy(
-      {word,node.inputs[1].shape[1],node.independentActivationSides ? x.shape[1]/2 : x.shape[1],
+      {word,node.inputs[1].shape[1],sideK,
        true,true,true,true},s.target,*policy);
   if(node.independentActivationSides &&
-     (x.shape[1]%(2*word) || node.inputs[1].shape!=V{x.shape[1]/2,2*word} ||
+     (sideK<=0 || sideK%word || x.shape[1]<=sideK || x.shape[1]>2*sideK ||
+      (x.shape[1]!=2*sideK && !planner.usedUnequalTails) ||
+      node.inputs[1].shape[1]!=2*word ||
       !op->getAttrOfType<mlir::DictionaryAttr>("config").get("acc_reduction"))) return false;
   if (mlir::failed(strategy) || !strategy->uses_local_dequant()) return false;
   for(I col=0; col<x.shape[1]; col+=word) {
@@ -642,6 +645,22 @@ bool needsMirroredAssembly(const Node &n) const {
         return true;
       }
     }
+  }
+  // Repeating the final live row is not an affine read. A mirrored
+  // activation assembled entirely from aligned producer words can use
+  // the ordinary word gather, including a single striped producer.
+  if (v.dtype=="bf16" && v.shape.size()==2 && v.shape[0]==lanes &&
+      v.shape[1]>0 && v.shape[1]%lanes==0 && !v.external() &&
+      v.refs.size()==v.size() && lanes>1) {
+    const I cols=v.shape[1], last=(lanes-1)*cols;
+    bool repeated=true;
+    for(I col=0;col<cols && repeated;++col) {
+      const auto a=v.refs[last+col],b=v.refs[last-cols+col];
+      repeated=a.node==b.node && a.output==b.output && a.index==b.index;
+    }
+    for(I at=0;at<v.size() && repeated;at+=lanes)
+      repeated=fc::plan::isAlignedChannelWord(v.refs,at,lanes);
+    if(repeated)return true;
   }
   // Crossing producers along the token axis breaks an SXM rotary word.
   // Materialize the joined rows once and retain their channel-word order.

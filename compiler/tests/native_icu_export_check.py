@@ -40,13 +40,59 @@ def _check_mxm_runs(raw, unit, runs):
         raise ValueError(f"NMX2 unit {unit}: unexpected trailing words")
 
 
+def _check_column_runs(raw, rows, runs, directory):
+    """Rebuild each variable-width NVX2 record from the two decoded CSVs."""
+    columns = {}
+    with (directory / "vxm_columns.csv").open(newline="") as f:
+        for col in csv.DictReader(f):
+            columns.setdefault(int(col["pc"]), []).append(col)
+    sources = {"None": 0, "Stream": 1, "Column": 2, "Immediate": 3}
+    formats = {"FP32": 0, "BF16": 1}
+    offset = 3
+    for pc, run in enumerate(runs):
+        active = columns.pop(pc, [])
+        if (not active or run["isa"] != "NVX2" or int(run["pc"]) != pc
+                or int(run["task_rows"]) != rows or int(run["word_offset"]) != offset):
+            raise ValueError(f"invalid NVX2 record at PC {pc}")
+        indices = [int(col["column"]) for col in active]
+        mask = int(run["active_mask"])
+        if indices != [i for i in range(16) if mask & (1 << i)] or mask >> 16:
+            raise ValueError(f"invalid NVX2 active columns at PC {pc}")
+        first = int(active[0]["first_column"])
+        packet = [int(run["accept_cycle"]), 2 | int(run["per_token"]), int(run["repeat"]),
+                  int(run["interval"]), first, mask]
+        for col in active:
+            if (int(col["word_offset"]) != offset + len(packet) or int(col["first_column"]) != first
+                    or any(col[k] != run[k] for k in ("accept_cycle", "repeat", "interval"))):
+                raise ValueError(f"inconsistent NVX2 column offset or timing at PC {pc}")
+            control = (int(col["op_code"]) | (formats[col["output_format"]] << 4)
+                       | (int(col["emit"]) << 5) | (int(col["output_pair"]) << 6)
+                       | (int(col["issue_offset"]) << 9))
+            wire, immediates = 0, []
+            for operand, shift in (("lhs_", 0), ("rhs_", 14)):
+                if int(col[operand + "delay"]):
+                    raise ValueError("unsupported NVX2 input delay")
+                source = col[operand + "source"]
+                wire |= (sources[source] | (int(col[operand + "index"]) << 2)
+                         | (formats[col[operand + "format"]] << 6)) << shift
+                if source == "Immediate":
+                    immediates.append(int(col[operand + "bits"]))
+            packet.extend([control, wire, *immediates])
+        if (int(run["word_count"]) != len(packet) or
+                struct.pack(f"<{len(packet)}I", *packet) != raw[4*offset:4*(offset + len(packet))]):
+            raise ValueError(f"NVX2 payload differs from linked image at PC {pc}")
+        offset += len(packet)
+    if columns or 4 * offset != len(raw):
+        raise ValueError("unconsumed NVX2 columns or image words")
+
+
 def check_native_exports(binary, directory, required, *, task=None):
     with (directory / "native_images.csv").open(newline="") as f:
         stores = list(csv.DictReader(f))
     meta = json.loads((directory / "program.json").read_bytes())
     assert len(stores) == meta["native_image_count"]
     assert sum(int(s["words"]) for s in stores) == meta["native_image_words_32"]
-    assert required <= {s["format"] for s in stores}, stores
+    payloads = set()
     source = binary.read_bytes()
     seen = set()
     mxm_counts = {}
@@ -57,7 +103,10 @@ def check_native_exports(binary, directory, required, *, task=None):
         assert (kind, unit) not in seen
         seen.add((kind, unit))
         raw = (directory / store["file"]).read_bytes()
-        assert raw[:4] == kind.encode("ascii")
+        # The runtime serializes both VXM encodings in the same store kind.
+        columns = kind == "NVX1" and raw[:4] == b"NVX2"
+        assert columns or raw[:4] == kind.encode("ascii")
+        payloads.add("NVX2" if columns else kind)
         size = int(store["words"])
         assert len(raw) == int(store["bytes"]) == 4 * size
         # The v43 record starts with kind, physical unit and payload word count.
@@ -79,11 +128,16 @@ def check_native_exports(binary, directory, required, *, task=None):
                 runs = list(csv.DictReader(f))
             rows, count = struct.unpack_from("<II", raw, 4)
             vxm_count += count
-            assert count == len(runs) and size == 3 + 25 * count
+            assert count == len(runs)
+            if columns:
+                _check_column_runs(raw, rows, runs, directory)
+                continue
+            assert size == 3 + 25 * count
             for i, run in enumerate(runs):
                 assert int(run["pc"]) == i and int(run["task_rows"]) == rows
                 fields = tuple(int(v) for k, v in run.items() if k not in {"pc", "task_rows"})
                 assert fields == struct.unpack_from("<25I", raw, 12 + 100 * i)
+    assert required <= payloads, payloads
     if any(mxm_files.values()):
         raise ValueError("NMX2 CSV contains a unit without a corresponding image")
     if task is not None and (mxm_counts != task["mxm_runs_by_unit"] or

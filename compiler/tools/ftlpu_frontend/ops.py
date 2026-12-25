@@ -83,35 +83,77 @@ class Operators:
         attrs = "permutation=array<i64: " + ", ".join(map(str, order)) + ">"
         return self.op(name, "transpose", [x], attrs, [x["shape"][i] for i in order], x["dtype"])
 
-    def split_node(self, node):
-        if node.target == operator.getitem:
-            src, idx = node.args
-            parts = self.values[src]
-            if not isinstance(parts, list) or type(idx) is not int or not -len(parts) <= idx < len(parts):
-                raise ValueError("expected a static split index")
-            self.values[node] = parts[idx]
-            return True
-        if node.target not in (aten.chunk.default, aten.split.Tensor, aten.split_with_sizes.default):
-            return False
-        x = self.values[node.args[0]]
-        dim = node.kwargs.get("dim", node.args[2] if len(node.args) > 2 else 0)
-        if len(x["shape"]) != 2 or dim not in (1, -1) or set(node.kwargs) - {"dim"}:
-            raise ValueError("expected a rank-2 channel split")
-        rows, width = x["shape"]
-        parts = node.meta["val"]
-        count = len(parts)
-        if not count or any(list(p.shape) != [rows, width//count] for p in parts) or width % count:
-            raise ValueError("channel split requires equal widths")
-        name, inner = node.name, width//count
-        planes = self.reshape(name, x, [rows, count, inner])
-        planes = self.permute(name, planes, [1, 0, 2])
-        planes = self.reshape(name, planes, [count, rows*inner])
+    @register(aten.chunk.default, aten.split.Tensor, aten.split_with_sizes.default)
+    def chunk(self, node, specs):
+        source, count, *axis = node.args
+        x = self.values[source]
+        shape, dtype = x["shape"], x["dtype"]
+        dim = axis[0] if axis else 0
+        if len(axis) > 1 or type(dim) is not int or not -len(shape) <= dim < len(shape):
+            raise ValueError("invalid static chunk dimension")
+        dim %= len(shape)
+        size = shape[dim]
+        if node.target == aten.split_with_sizes.default:
+            if not count or any(type(k) is not int or k <= 0 for k in count) or sum(count) != size:
+                raise ValueError("invalid split sizes")
+            extents = list(count)
+        else:
+            if type(count) is not int or count <= 0:
+                raise ValueError("chunk requires a positive static count")
+            step = count if node.target == aten.split.Tensor else (size + count - 1) // count
+            extents = [min(step, size-i) for i in range(0, size, step)]
+        # PyTorch may produce fewer parts than requested, including a short final part.
+        parts = len(extents)
+        if len(specs) != parts:
+            raise ValueError("chunk result count disagrees with exported metadata")
+        used = set()
+        for user in node.users:
+            if (user.op != "call_function" or user.target != operator.getitem or user.kwargs
+                    or len(user.args) != 2 or user.args[0] is not node or type(user.args[1]) is not int
+                    or not -parts <= user.args[1] < parts):
+                raise ValueError("chunk requires static, in-range getitem users")
+            if user.users:
+                used.add(user.args[1] % parts)
+
+        # Represent a part as contiguous matrix rows. Equal splits expose a
+        # single row per part, so a packed gate shares one logical transpose.
+        outer, inner = math.prod(shape[:dim]), math.prod(shape[dim + 1:])
+        block = extents[0] if dim and len(set(extents)) == 1 else 1
+        rows, width = size // block, block * inner
+        matrix = x
+        if dim:
+            matrix = self.reshape(node.name, matrix, [outer, rows, width])
+            matrix = self.permute(node.name, matrix, [1, 0, 2])
+        if matrix["shape"] != [rows, outer * width]:
+            matrix = self.reshape(node.name, matrix, [rows, outer * width])
         results = []
-        for i in range(count):
-            row = self.op(name, "slice_rows", [planes], f"offset={i}:i64", [1, rows*inner], x["dtype"])
-            results.append(self.reshape(name, row, [rows, inner]))
-        self.values[node] = results
-        return True
+        for i, spec in enumerate(specs):
+            start, extent = sum(extents[:i]), extents[i]
+            output = [*shape[:dim], extent, *shape[dim+1:]]
+            if spec != dict(shape=output, dtype=dtype):
+                raise ValueError(f"invalid exported type for chunk result {i}")
+            if i not in used:
+                results.append(spec)
+                continue
+            height = extent // block
+            name = f"{node.name}.{i}"
+            value = self.op(name, "slice_rows", [matrix], f"offset={start // block}:i64",
+                            [height, outer * width], dtype)
+            if dim and height > 1:
+                value = self.reshape(name, value, [height, outer, width])
+                value = self.permute(name, value, [1, 0, 2])
+            if value["shape"] != output:
+                value = self.reshape(name, value, output)
+            results.append(value)
+        return tuple(results)
+
+    @register(operator.getitem)
+    def getitem(self, node, spec):
+        source, index = node.args
+        items = self.values[source]
+        if not isinstance(items, tuple) or type(index) is not int:
+            raise ValueError("expected static tuple indexing")
+        return items[index]
 
     @register(aten.linear.default, aten.mm.default, aten.matmul.default)
     def projection(self, node, spec):

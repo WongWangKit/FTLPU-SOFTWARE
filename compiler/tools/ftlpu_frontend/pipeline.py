@@ -10,6 +10,7 @@ import subprocess
 import time
 import traceback
 from contextlib import contextmanager
+from collections.abc import Mapping
 from pathlib import Path
 
 from .bundle import DTYPES, capture_signature, create_manifest, seal_bundle, validate_bundle, write_json
@@ -162,10 +163,51 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
     return metrics
 
 
+def backend_arguments(tool, options):
+    """Forward explicit target settings to C++. Leave unspecified policy to the compiler."""
+    if options is None:
+        return []
+    if not isinstance(options, Mapping):
+        raise ValueError("backend options must be a mapping")
+    flags = []
+    for key, value in options.items():
+        if key == "target_config":
+            from .kernel import tool_path
+            path = Path(value)
+            if not path.is_file():
+                raise ValueError(f"missing backend target configuration: {path}")
+            value = tool_path(path, tool)
+        elif key not in ("sxm_architecture", "icu_compression", "mxm_execution"):
+            raise ValueError(f"unsupported backend option {key}")
+        if not isinstance(value, str) or not value or value.startswith("-"):
+            raise ValueError(f"invalid backend option {key}")
+        flags.extend(("--" + key.replace("_", "-"), value))
+    return flags
+
+
+def _backend_inputs(exported, capture, inputs):
+    """Bind flattened public tensors in the export signature's order, including kwargs."""
+    from .bundle import tensor_spec
+    samples = (inputs, {}) if inputs is not None else exported.example_inputs
+    users = [s for s in capture["inputs"] if s["kind"] == "USER_INPUT"]
+    if samples is None:
+        return None if users else {}
+    spec = exported.call_spec.in_spec
+    if spec is None:
+        raise ValueError("cannot bind example inputs without an exported input tree")
+    values = spec.flatten_up_to(samples)
+    bindings = {}
+    for user, value in zip(users, values, strict=True):
+        if tensor_spec(value) != {key: user[key] for key in ("shape", "dtype")}:
+            raise ValueError(f'{user["name"]}: example input shape/dtype mismatch')
+        bindings[user["name"]] = value
+    return bindings
+
+
 def export_model(model, output, *, example_inputs=None, verify_numerics=False,
                  rtol=1e-4, atol=1e-5, backend_tool=None, backend_pipeline="ftlpu-verify-kernel",
                  attention_precision=None, capture_only=False, state=None, input_provenance=None,
-                 materialize_inputs=False):
+                 materialize_inputs=False, backend_options=None):
     """Export an HF configuration, nn.Module, ExportedProgram or trusted PT2 path."""
     output = Path(output)
     require_empty_output(output)
@@ -178,6 +220,9 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
             raise ValueError("capture-only cannot select a Kernel precision, state or pipeline")
         if backend_pipeline != "ftlpu-verify-kernel" and not backend_tool:
             raise ValueError("an additional backend pipeline requires --backend-tool")
+        if backend_options and backend_pipeline == "ftlpu-verify-kernel":
+            raise ValueError("backend options require an explicit backend pipeline")
+        flags = backend_arguments(backend_tool, backend_options)
     with report.stage("loading"):
         import torch
         from .capture import load_archive
@@ -302,6 +347,12 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
                 r"tensor<(?:[0-9]+x)*([a-z][a-zA-Z0-9]*)>",
                 kernel.read_text(encoding="utf-8"))
         }) if module is not None else manifest["numerics"]["export_signature_dtypes"]
+        if module is not None:
+            # These are explicit operations in the captured model. The loader
+            # did not quantize the source checkpoint.
+            blocks = [p for p in module.abi.get("patterns", []) if p["kind"] == "block_linear"]
+            if blocks:
+                manifest["numerics"]["captured_block_linear"] = blocks
         write_json(output / "manifest.json", manifest)
         report.log(manifest=str((output / "manifest.json").resolve()),
                    functions=manifest.get("kernel", {}).get("mlir", manifest["capture_archive"]),
@@ -323,11 +374,14 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
     if backend_pipeline != "ftlpu-verify-kernel":
         from .kernel import tool_path
         with report.stage("backend") as stage:
-            if inputs is not None:
-                names = [s["name"] for s in capture["inputs"] if s["kind"] == "USER_INPUT"]
-                kernel = module.bind(output, dict(zip(names, inputs, strict=True)), tool=backend_tool)
+            bindings = _backend_inputs(exported, capture, inputs)
+            stage["input_binding"] = "unbound"
+            if bindings is not None:
+                stage["input_binding"] = "caller" if inputs is not None else "exported_program"
+                kernel = module.bind(output, bindings, tool=backend_tool)
             command = [str(backend_tool), "--input", tool_path(kernel, backend_tool),
-                       "--output", tool_path(output / "backend.mlir", backend_tool), "--pipeline", backend_pipeline]
+                       "--output", tool_path(output / "backend.mlir", backend_tool), "--pipeline", backend_pipeline,
+                       *flags]
             stage["command"] = command
             result = subprocess.run(command, capture_output=True)
             (output / "backend.stdout.txt").write_bytes(result.stdout)

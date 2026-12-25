@@ -65,6 +65,28 @@ def test_missing_aten_rule_cannot_fall_back_to_another_importer(tmp_path, monkey
     assert not (tmp_path / "manifest.json").exists()
 
 
+def test_program_binding_respects_nested_args_and_kwargs(tmp_path):
+    from ftlpu_frontend.bundle import capture_signature
+    from ftlpu_frontend.pipeline import _backend_inputs
+
+    class Mix(torch.nn.Module):
+        def forward(self, pair, *, offset):
+            return pair[0] * pair[1] + offset
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    program = torch.export.export(Mix(), ((x, x + 1),), {"offset": x + 2})
+    path = tmp_path / "nested.pt2"
+    torch.export.save(program, path)
+    replay = torch.export.load(path)
+    signature = capture_signature(replay)
+    bindings = _backend_inputs(replay, signature, None)
+    assert list(bindings) == [s["name"] for s in signature["inputs"]]
+    assert all(torch.equal(value, x + i) for i, value in enumerate(bindings.values()))
+    signature["inputs"][-1]["shape"] = [4, 3]
+    with pytest.raises(ValueError, match="shape/dtype mismatch"):
+        _backend_inputs(replay, signature, None)
+
+
 def test_linear_rounds_once_and_separate_add_keeps_rounding():
     class Separate(torch.nn.Module):
         def forward(self, x, w, bias):
@@ -228,14 +250,14 @@ def test_recurrent_region_between_producers_and_consumers(tokens):
 
 @pytest.mark.parametrize("n,k", [(319, 321), (320, 320), (321, 319), (321, 321)])
 def test_w8_grid_and_tail(tmp_path, n, k):
-    from ftlpu_frontend.quantized import BlockLinear
-    model = BlockLinear.from_bf16(torch.randn(n, k).bfloat16(), 320)
+    from ftlpu_frontend.block_linear import BlockLinear
+    model = BlockLinear.from_weight(torch.randn(n, k).bfloat16(), 320)
     x = torch.randn(2, k).bfloat16()
     ep = torch.export.export(model, (x,), strict=False)
     kernel = import_exported_program(ep)
     assert kernel.source.count("rhs_block_size=320") == 1
     row = next(r for r in kernel.abi["operands"] if r.get("block_size"))
-    assert row["scale_grid"] == [(n+319)//320, (k+319)//320]
+    assert row["scale_shape"] == [(n+319)//320, (k+319)//320]
     assert kernel.builder.bindings.data[row["file"]] == model.codes.T.contiguous().numpy().tobytes()
     archive = tmp_path / "weight.pt2"
     torch.export.save(ep, archive)
@@ -246,7 +268,7 @@ def test_w8_grid_and_tail(tmp_path, n, k):
 
 @pytest.mark.parametrize("bad", [0., -1., float("nan"), float("inf")])
 def test_invalid_block_scale(bad):
-    from ftlpu_frontend.quantized import BlockLinear
+    from ftlpu_frontend.block_linear import BlockLinear
     model = BlockLinear(torch.ones(64, 32, dtype=torch.int8), torch.tensor([[1.], [bad]]), 32)
     ep = torch.export.export(model, (torch.ones(2, 32).bfloat16(),), strict=False)
     with pytest.raises(ValueError, match="block scales must be"):

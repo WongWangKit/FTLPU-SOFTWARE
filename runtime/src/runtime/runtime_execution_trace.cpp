@@ -299,7 +299,13 @@ struct RuntimeExecutionTrace::InstructionDetails {
             for (unsigned i = 0; i < p2.columns.size(); ++i) {
                 const auto& col = p2.columns[i];
                 if (!col.active) continue;
-                out << " column" << i << '=' << ops[unsigned(col.op)] << ',' << col.issue
+                const char* name = ops[unsigned(col.op)];
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+                constexpr const char* special[] = {"Exp","Reciprocal","Rsqrt","Log"};
+                if (col.special_function != VxmColumn::implicit_function)
+                    name = special[col.special_function];
+#endif
+                out << " column" << i << '=' << name << ',' << col.issue
                     << ',' << vxm_column_result(col) << ',' << fmt[unsigned(col.output)];
                 if (col.emit) out << " emit_pair" << i << '=' << col.output_pair;
             }

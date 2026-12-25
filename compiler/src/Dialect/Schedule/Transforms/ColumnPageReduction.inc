@@ -1,3 +1,14 @@
+// Keep the exact emitted packets until the page cuts have been compacted.
+// A time range alone cannot distinguish an overlapped reduction from a
+// concurrent projection (or from the previous page's pending result).
+struct TerminalSumPacket {
+  I owner;
+  mlir::Operation *command;
+  std::vector<mlir::Operation *> transfers;
+};
+std::vector<TerminalSumPacket> terminalSumPackets;
+I terminalPageGuard=0;
+
 // Lower an entire terminal chain of split projection sums in one transaction.
 // Leave the original program intact unless both the column graph and every
 // physical port in the replacement can be proven from the linked schedule.
@@ -154,7 +165,7 @@ void fuseTerminalPageSums() {
 
   struct Transfer { Op original; I at,sr,offset; };
   struct Frame {
-    I launch,interval;
+    I launch,interval,owner;
     ftlpu::VxmCommand cmd;
     std::vector<Transfer> transfers;
   };
@@ -168,6 +179,7 @@ void fuseTerminalPageSums() {
     const I base=now;
     for(I h=0;h<4;++h) {
       Frame f{};
+      f.owner=i;
       ftlpu::VxmColumnProgram graph{};
       std::map<Port,I> used;
       // Each chain consumes four independent FP32 words. Queue reuse
@@ -191,6 +203,10 @@ void fuseTerminalPageSums() {
             for(auto [a,b]:outputs[port(p)])
               if(addr(p)+offset<b && a<addr(p)+offset+count)return;
           }
+          // A single-hop chain samples its first two inputs together.
+          // Later operands arrive on the next two physical add edges.
+          if constexpr(ftlpu::kVxmColumnMaxDelay==0)
+            if(arg>=2)sample=std::max(sample,samples[0]+arg-1);
           I pair=8*src+2*arg;
           operands[arg]={S::Stream,unsigned(pair),F::Fp32};
           samples[arg]=sample;
@@ -296,8 +312,10 @@ void fuseTerminalPageSums() {
     const I flight=physicalStreamFlight();
     for(auto &op:s.function.front())
       if(auto tl=llvm::dyn_cast<fc::schedule::TimelineOp>(op))
-        if(tl.getName().starts_with("c2c.window.binding:"))
+        if(tl.getName().starts_with("c2c.window.binding:")) {
+          terminalPageGuard=std::max(terminalPageGuard,integer(&op,"end")-integer(&op,"start"));
           cut=std::max(cut,integer(&op,"end"));
+        }
     if(!cut || cut+2*flight>=begin)return;
     I limit=begin,launch=cut+flight+1;
     std::vector<Op> concurrent;
@@ -367,8 +385,11 @@ void fuseTerminalPageSums() {
 #endif
   for(auto &f:program) {
     fc::schedule::emitResidentDomain(s.b,s.loc,f.cmd,1,f.interval,f.launch);
+    auto *command=&*std::prev(s.b.getInsertionPoint());
+    terminalSumPackets.push_back({f.owner,command,{}});
     for(auto &t:f.transfers) {
       auto p=s.b.clone(*t.original);
+      terminalSumPackets.back().transfers.push_back(p);
       s.set(p,"cycle",f.launch+t.at);
       s.set(p,"packed_stream",t.sr);
       s.set(p,"address",addr(t.original)+t.offset);
@@ -385,5 +406,198 @@ void fuseTerminalPageSums() {
     record["column_reduction_owner"]=owner;
   }
   s.cursor=end;
+#endif
+}
+
+// Run only after the elastic cut pass. In particular a retained Load can
+// move the last Drain into the next page. Admission uses the resulting
+// physical train, never the nominal range of either producer.
+void advanceTerminalPageSums() {
+#if defined(FTLPU_EXPERIMENTAL_VXM_FP32_IO) && defined(FTLPU_EXPERIMENTAL_PAGE_HOLD)
+  using Op=mlir::Operation*;
+  using Port=std::tuple<I,I,I>;
+  using Span=std::pair<I,I>;
+  using WS=fc::target::NativeProjectionTiming;
+  if(terminalSumPackets.empty() || !WS::fits(s.target))return;
+  const I sl=s.target.throughput().tile_rows, flight=physicalStreamFlight();
+  const I refill=physicalIcuRefill();
+  if(terminalPageGuard<flight+sl)return;
+  auto at=[](Op op){return integer(op,"cycle");};
+  auto queue=[](Op op){return Port{integer(op,"hemisphere"),integer(op,"bank"),integer(op,"slice")};};
+  auto read=[](Op op){return op->getAttrOfType<mlir::StringAttr>("opcode").getValue()=="read";};
+  auto length=[](Op op){return (integer(op,"repeat_count")-1)*integer(op,"repeat_interval")+1;};
+  auto rows=[](Op op){
+    I a=integer(op,"address"),b=a+(integer(op,"repeat_count")-1)*integer(op,"address_stride");
+    return Span{std::min(a,b),std::max(a,b)+1};
+  };
+  std::set<Op> ours;
+  std::set<I> destinations;
+  for(const auto &p:terminalSumPackets) {
+    if(!llvm::isa<fc::schedule::NativeVxmFramesOp>(p.command) ||
+       p.transfers.empty())return;
+    ours.insert(p.command);
+    for(Op m:p.transfers) {
+      ours.insert(m);
+      if(!read(m))destinations.insert(integer(m,"packed_stream"));
+    }
+  }
+  std::map<Port,std::vector<Op>> ports;
+  std::vector<Span> unavailable;
+  I floor=0,lastCompute=0,lastCut=0;
+  for(auto &op:s.function.front()) {
+    if(ours.count(&op))continue;
+    if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
+      if(line.getName().starts_with("c2c.window.binding:")) {
+        const I stop=integer(&op,"end");
+        if(stop-integer(&op,"start")!=1)return;
+        lastCut=std::max(lastCut,stop);
+        // A full-width return frame owns all RX lanes. Leave time for
+        // the entire frame and its global transport guard before HOLD.
+        unavailable.emplace_back(stop-terminalPageGuard,stop+flight+1);
+      } else if(line.getName().contains("drain."))return;
+      continue;
+    }
+    if(llvm::isa<fc::schedule::BindingOp>(op))continue;
+    if(!op.hasAttr("cycle"))return;
+    const I t=at(&op);
+    if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
+      floor=std::max(floor,t+integer(&op,"frame_interval")+flight);
+    } else if(llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+      auto backend=op.getAttrOfType<mlir::StringAttr>("backend");
+      if(!backend)return;
+      const I compute=t+integer(&op,"compute_offset"),tokens=integer(&op,"tokens");
+      lastCompute=std::max(lastCompute,compute+tokens);
+      if(backend.getValue()=="acc_out") {
+        const I first=compute+WS::resultOffset();
+        unavailable.emplace_back(first-flight,first+tokens+sl-1+flight);
+      }
+    } else if(llvm::isa<fc::schedule::MemTransferOp>(op)) {
+      if(integer(&op,"group_count")!=1 || integer(&op,"wave_count")!=1)return;
+      ports[queue(&op)].push_back(&op);
+      const I sr=integer(&op,"packed_stream");
+      if(!read(&op) || sr>=s.target.streams().streams_per_direction || destinations.count(sr))
+        unavailable.emplace_back(t-flight,t+length(&op)+(op.hasAttr("delay3")?3:1)*(sl-1)+flight);
+    } else return;
+  }
+  if(!lastCut || lastCompute<=lastCut || floor>=lastCompute)return;
+  // Every packet is a complete left-associated FP32 sum and BF16 cast.
+  // Independent rows may issue out of logical order, but each packet and
+  // its exact operand order stay intact. Keep the original post-projection
+  // anchor for packets that cannot be placed under the matrix sweep.
+  const size_t size=terminalSumPackets.size();
+  size_t serial=0;
+  auto launch=[&](size_t i){return at(terminalSumPackets[i].command);};
+  while(serial<size && launch(serial)<lastCompute)++serial;
+  if(serial==size)return;
+  llvm::sort(unavailable);
+  std::vector<Span> busy;
+  for(auto [lo,hi]:unavailable) {
+    if(hi<=floor)continue;
+    if(!busy.empty() && lo<=busy.back().second)busy.back().second=std::max(busy.back().second,hi);
+    else busy.emplace_back(lo,hi);
+  }
+  struct PacketWindow {
+    I ready=0,span=0;
+    std::vector<Span> conflicts;
+    std::set<size_t> predecessors;
+  };
+  std::vector<PacketWindow> available(size);
+  std::map<Port,std::vector<std::pair<size_t,Op>>> accesses;
+  for(size_t i=0;i<size;++i) {
+    const auto &packet=terminalSumPackets[i];
+    auto &[first,span,conflicts,predecessors]=available[i];
+    first=floor;
+    span=integer(packet.command,"frame_interval");
+    for(auto m:packet.transfers) {
+      const auto q=queue(m);
+      const auto [a,b]=rows(m);
+      const I offset=at(m)-launch(i),tail=offset+length(m);
+      if(offset<0)return;
+      span=std::max(span,tail+sl-1);
+      // A later output can reuse a row released by an earlier packet.
+      // Do not move its write across that packet's last physical read.
+      for(auto [j,peer]:accesses[q])if(j!=i && (!read(m) || !read(peer))) {
+        auto [lo,hi]=rows(peer);
+        if(a<hi && lo<b) {
+          if(!read(peer))return;
+          predecessors.insert(j);
+        }
+      }
+      accesses[q].emplace_back(i,m);
+      for(auto peer:ports[q]) {
+        I release=at(peer)+length(peer)+(peer->hasAttr("delay3")?3:1)*(sl-1);
+        if(release+std::max(flight,refill)<=floor)continue;
+        auto [lo,hi]=rows(peer);
+        // A pulled read must see its last writer. A pulled write must
+        // wait for every old user of its rows, even in later epochs.
+        if((!read(m) || !read(peer)) && a<hi && lo<b)
+          first=std::max(first,release+std::max(flight,refill)-offset);
+        conflicts.emplace_back(at(peer)-tail-refill+1,release+refill-offset);
+      }
+    }
+    for(auto [a,b]:busy)conflicts.emplace_back(a-span+1,b);
+    llvm::sort(conflicts);
+  }
+  V starts(size,-1);
+  std::map<Port,I> nextIssue;
+  I cursor=floor;
+  auto earliest=[&](size_t i) -> I {
+    const auto &w=available[i];
+    I first=std::max(cursor,w.ready);
+    for(auto j:w.predecessors) {
+      if(starts[j]<0)return s.cursor;
+      first=std::max(first,starts[j]+available[j].span+flight);
+    }
+    for(auto m:terminalSumPackets[i].transfers)
+      first=std::max(first,nextIssue[queue(m)]-(at(m)-launch(i)));
+    for(auto [a,b]:w.conflicts) {
+      if(first<a)break;
+      first=std::max(first,b);
+    }
+    return first;
+  };
+  auto place=[&](size_t i,I start) {
+    starts[i]=start;
+    for(auto m:terminalSumPackets[i].transfers) {
+      auto &free=nextIssue[queue(m)];
+      free=std::max(free,start+(at(m)-launch(i))+length(m)+refill);
+    }
+    cursor=start+integer(terminalSumPackets[i].command,"frame_interval");
+  };
+  for(;;) {
+    size_t pick=size;
+    I best=lastCompute;
+    for(size_t i=0;i<size;++i) {
+      if(starts[i]>=0 || !terminalBands.count(terminalSumPackets[i].owner+3))continue;
+      const I t=earliest(i);
+      if(t<best && t+available[i].span<=lastCompute) {best=t;pick=i;}
+    }
+    if(pick==size)break;
+    place(pick,best);
+  }
+  cursor=std::max(cursor,launch(serial));
+  for(size_t i=0;i<size;++i)if(starts[i]<0)place(i,earliest(i));
+  // Preserve the original final drain. The narrow tail stays in order.
+  if(starts.back()<lastCompute)return;
+  const I saving=launch(size-1)-starts.back();
+  if(saving<=0)return;
+  std::map<I,Span> ranges;
+  for(size_t i=0;i<size;++i) {
+    const auto &packet=terminalSumPackets[i];
+    const I shift=starts[i]-launch(i);
+    s.set(packet.command,"cycle",starts[i]);
+    for(auto m:packet.transfers)s.set(m,"cycle",at(m)+shift);
+    auto &range=ranges.try_emplace(packet.owner,starts[i],starts[i]).first->second;
+    range.first=std::min(range.first,starts[i]);
+    range.second=std::max(range.second,starts[i]+integer(packet.command,"frame_interval"));
+  }
+  s.cursor-=saving;
+  ranges.rbegin()->second.second=s.cursor;
+  for(auto &entry:nodeRanges)if(auto obj=entry.getAsObject())
+    if(auto id=obj->getInteger("column_reduction_owner")) {
+      auto p=ranges.at(*id);
+      (*obj)["nominal_start"]=p.first;
+      (*obj)["nominal_end"]=p.second;
+    }
 #endif
 }
