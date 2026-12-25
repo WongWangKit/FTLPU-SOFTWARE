@@ -242,7 +242,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             * target.throughput().lanes_per_tile
         + 3 + weightToIw + 1;
     const int64_t tokenBlocks = (m + tile - 1) / tile;
-    if(nativeInputs && (!localDequant || m!=tile || k%64 || solveOverlap || vectorOverlap)) {
+    if(nativeInputs && (!localDequant || m<=0 || m>tile || k%64 || solveOverlap || vectorOverlap)) {
         op.emitError("native projection addresses require independent full-M locally dequantized tiles");
         return mlir::failure();
     }

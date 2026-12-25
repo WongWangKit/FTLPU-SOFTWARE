@@ -259,6 +259,13 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         const auto head=prefix+".h"+std::to_string(h);
         auto &keyWords=keysByHead[h-first];keyWords.resize(keyTiles);
         auto &valueWords=valueByHead[h-first];valueWords.resize((dv+word-1)/word);
+        // Consecutive GQA readers have identical K/V features. Retain
+        // their shared FIFO result rather than transposing K for every head.
+        if (fullWave && h>first && (h-1)/(heads/kvHeads)==kv) {
+          keyWords=keysByHead[h-first-1];
+          valueWords=valueByHead[h-first-1];
+          continue;
+        }
         for (I t=0; t<keyTiles; ++t) {
           auto tile=head+".kv"+std::to_string(t);
           if (directK) keyWords[t].push_back(reductionRows(k,b,kv,t*word));

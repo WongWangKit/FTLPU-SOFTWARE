@@ -56,16 +56,20 @@ bool splitRowProjectionSource(Key key) const {
   const I word=s.target.memory().bytes_per_word;
   return !key.second && src.outputs.size()==1 && src.pairedColumnReader>=0 &&
       src.replicateColumns && word>0 && word%2==0 &&
-      src.outputs[0].dtype=="bf16" && src.outputs[0].shape==V{word/2,2*word} &&
+      src.outputs[0].dtype=="bf16" && src.outputs[0].shape.size()==2 &&
+      src.outputs[0].shape[0]>0 && src.outputs[0].shape[0]<=word/2 && src.outputs[0].shape[1]==2*word &&
       fixedNativeDrain(key) &&
       fixedDrainLayout(key)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"));
 }
 bool matchesProjectionWord(const Tensor &value,I col,bool split) const {
   const I word=s.target.memory().bytes_per_word;
   const auto first=value.refs[col];
-  for(I row=0;row<word;++row) for(I lane=0;lane<word;++lane) {
+  const I rows=value.shape[0],half=rows/2;
+  if (split && (!half || rows%2 ||
+      planner.nodes[first.node].outputs[first.output].shape!=V{half,2*word})) return false;
+  for(I row=0;row<rows;++row) for(I lane=0;lane<word;++lane) {
     const auto r=value.refs[row*value.shape[1]+col+lane];
-    const I index=split?(row%(word/2))*(2*word)+(row/(word/2))*word+lane:row*word+lane;
+    const I index=split?(row%half)*(2*word)+(row/half)*word+lane:row*word+lane;
     if(r.node!=first.node || r.output!=first.output || r.index!=index)return false;
   }
   return true;
@@ -82,13 +86,13 @@ bool readsProjectionWords(I n, I i) const {
       !op->getAttrOfType<mlir::DictionaryAttr>("config").get("rhs_block_scales") ||
       op->getAttrOfType<mlir::DictionaryAttr>("config").get("linear_tiling") ||
       node.inputs.size()<2 || node.inputs[1].dtype!="i8" || node.inputs[1].shape.size()!=2 ||
-      x.shape.size()!=2 || x.shape[0]!=word || x.shape[1]%word || x.shape[1]%64 ||
+      x.shape.size()!=2 || x.shape[0]<=0 || x.shape[0]>word || x.shape[1]%word || x.shape[1]%64 ||
       x.dtype!="bf16" || I(x.refs.size())!=x.size()) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(node.inputSlots[0][0].op);
   if (mlir::failed(policy)) return false;
   const I sideK=node.independentActivationSides?node.inputs[1].shape[0]:x.shape[1];
   auto strategy=fc::target::plan_mxm_execution_strategy(
-      {word,node.inputs[1].shape[1],sideK,
+      {x.shape[0],node.inputs[1].shape[1],sideK,
        true,true,true,true},s.target,*policy);
   if(node.independentActivationSides &&
      (sideK<=0 || sideK%word || x.shape[1]<=sideK || x.shape[1]>2*sideK ||
@@ -106,6 +110,7 @@ bool readsProjectionWords(I n, I i) const {
         producer.outputs.at(ref.output).dtype=="bf16";
     const Key key{ref.node,ref.output};
     const bool split=splitRowProjectionSource(key);
+    if(x.shape[0]!=word && !split)return false;
     if(!split && ((!tokenWordWriter(producer) && !mirroredFifo && !mirroredActivationWord(key)) ||
        producer.outputs.at(ref.output).shape!=V{word,word})) return false;
     if(!matchesProjectionWord(x,col,split))return false;
@@ -389,12 +394,34 @@ std::string projectionBiasDrain(Key key) const {
     throw std::runtime_error("invalid projection bias accumulator stripe");
   return ref.index/word%2 ? "west" : "east";
 }
+// Plan the same wave before physical allocation and on replay. Only
+// independent, full-word readers may participate in a native two-side wave.
+I nativeWideSlot(I ni) const {
+  const auto direct=[&](I index) {
+    const auto &n=planner.nodes[index];
+    return n.planarBf16Product && n.inputs.size()==2 &&
+           graphNativeReadPort(n,0)=="read_mxm_fifo_words" &&
+           graphNativeReadPort(n,1)=="read_mxm_fifo_words";
+  };
+  if (!direct(ni)) return 0;
+  I first=ni;
+  while (first && direct(first-1)) --first;
+  I begin=first;
+  for (I i=first+1;i<=ni;++i) {
+    if (i-begin>=wideWaveCapacity()) begin=i;
+    for (const auto &in:planner.nodes[i].inputs)
+      for (const auto &src:in.refs.producers()) if (src.first>=begin) begin=i;
+  }
+  return ni-begin;
+}
 std::pair<std::string,std::string> fixedDrainLayout(Key key) const {
   const auto &producer=planner.nodes.at(key.first);
   if (producer.projectionBias && planner.policies.get("ftlpu.vxm_rne_boundaries"))
     return {"fp16_pair_planar",projectionBiasDrain(key)};
   if (producer.planarBf16Product)
-    return {producer.outputs.at(key.second).dtype=="f32"?"fp32_quad_planar":"fp16_pair_planar","east"};
+    return {producer.outputs.at(key.second).dtype=="f32"?"fp32_quad_planar":"fp16_pair_planar",
+            fc::target::NativeProjectionTiming::fits(s.target) &&
+            nativeWideSlot(key.first)>=std::min<I>(2,s.target.throughput().mxms_per_hemisphere)?"west":"east"};
   if (retainsMxmAccumulator(key)) return {"mxm_accumulator","both"};
   if (packedResultSides.count(key.first)) return {"token_partition_planar","both"};
   if (shortPairedProduct(planner.nodes[key.first])) return {"token_partition_planar","both"};
@@ -579,7 +606,8 @@ bool needsMirroredAssembly(const Node &n) const {
   // Native activations and decomposed pointwise chains both need a copy
   // when a striped projection feeds their mirrored BF16 operand.
   if (v.dtype=="bf16" &&
-      v.shape.size()==2 && v.shape[1]>0 && v.shape[1]<=lanes && !v.refs.empty() &&
+      v.shape.size()==2 && v.shape[1]>0 && (v.shape[1]<=lanes ||
+       (v.shape[1]==2*lanes && fc::plan::selectsCompleteProducerWords(v.refs,lanes))) && !v.refs.empty() &&
       !n.outputs[0].refs.empty() && !v.external()) {
     const auto uses=tileReaders.find({n.outputs[0].refs.front().node,0});
     if (uses!=tileReaders.end() && llvm::any_of(uses->second,[&](auto use) {
@@ -1296,8 +1324,8 @@ llvm::StringRef planarOperandContract(I n,I i) const {
   if (!node.module || node.inputSlots[i].empty() || !node.in[i]) return {};
   const auto &v=node.inputs[i];
   const I word=s.target.memory().bytes_per_word;
-  if (v.external() || word!=32 || v.dtype!="bf16" || v.shape.size()!=2 ||
-      v.shape[1]%word || I(v.refs.size())!=v.size()) return {};
+  if (v.external() || v.dtype!="bf16" || v.shape.size()!=2 ||
+      I(v.refs.size())!=v.size()) return {};
   auto reader=node.inputSlots[i][0].op;
   bool projection=i==0 && llvm::isa<fc::tensor::ProjectionTaskOp,fc::kernel::MatmulOp>(reader);
   bool vector=llvm::all_of(node.inputSlots[i],[](const auto &slot) {
@@ -1306,6 +1334,23 @@ llvm::StringRef planarOperandContract(I n,I i) const {
   const bool conv=i==0 && llvm::isa<fc::kernel::DepthwiseConv1DOp,fc::tensor::DepthwiseConv1DTaskOp>(reader)
                   && text(node.in[i],"kind")=="fp16_pair_planar";
   if (!projection && !vector && !conv) return {};
+  if (!conv && (word!=32 || v.shape[1]%word)) return {};
+  if (conv && v.shape[1]%word) {
+    // A history concatenation can move the complete physical row
+    // including its padding. Never treat a column slice as a full row.
+    const I width=v.shape[1];
+    for (I j=0;j<v.size();j+=width) {
+      const auto r=v.refs[j];
+      if (r.node<0 || r.node>=n || r.index%width) return {};
+      const auto &src=planner.nodes.at(r.node);
+      if (!src.mirroredJoin || src.outputs.at(r.output).shape.back()!=width) return {};
+      for (I c=1;c<width;++c) {
+        const auto lane=v.refs[j+c];
+        if (lane.node!=r.node || lane.output!=r.output || lane.index!=r.index+c) return {};
+      }
+    }
+    return "gather_operand_planes";
+  }
   bool partitioned=false;
   for (auto key:v.refs.producers()) {
     if(key.first<0 || key.first>=n)return {};
@@ -1363,11 +1408,12 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
       llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op).getKind()=="silu";
   const bool product=(i==1 && node.function->hasAttr("ftlpu.resident_narrow_product")) ||
       node.function->hasAttr("ftlpu.column_swiglu");
-  if (allowFifoIdentity && (gate || product) && source.mirroredJoin &&
+  const bool wordPair=node.pairedColumnReader>=0 && shape[1]==2*s.target.memory().bytes_per_word;
+  if (allowFifoIdentity && (gate || product || wordPair) && source.mirroredJoin &&
       (source.gatheredFifo || needsMirroredAssembly(source)) &&
       wanted=="fp16_pair_planar" && text(node.in[i],"hemisphere")=="both" &&
       value.dtype=="bf16" && shape==value.shape && shape[1]>0 &&
-      shape[1]<=s.target.memory().bytes_per_word && r.index==0 &&
+      (wordPair || shape[1]<=s.target.memory().bytes_per_word) && r.index==0 &&
       value.refs.isWholeProducer(r,value.size()))
     return "read_serial_identity";
   const bool compatible=source.module ? fixedNativeDrain({r.node,r.output}) &&

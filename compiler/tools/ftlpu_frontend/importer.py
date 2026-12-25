@@ -116,11 +116,14 @@ class ImportContext(Operators):
             if kind in ("hc_pre", "hc_post"):
                 keys = ("x", "pre") if kind == "hc_pre" else ("y", "x", "post", "comb")
                 return self.op(node.name, kind, [self.values[c[k]] for k in keys], "", **spec)
+            if kind == "l2_norm":
+                attrs = f'axis=-1:i64,epsilon={c["epsilon"]:.9e}:f32,scale={c.get("scale", 1.):.9e}:f32'
+                return self.op(node.name, kind, [self.values[c["x"]]], attrs, **spec)
             if kind == "rms_norm":
                 return self.norm(node.name, self.values[c["x"]], self.values[c["weight"]],
                                  c["epsilon"], spec)
             # Preserve both rounding boundaries. Physical fusion belongs to Plan.
-            if kind == "packed_swiglu":
+            if kind in ("packed_swiglu", "swiglu") and "activation" in c:
                 gate, up = self.values[c["gate"]], self.values[c["up"]]
                 attrs = 'kind="silu",use_immediate=true,immediate=0.0:f32,reduce=false'
                 if "silu_algorithm" in c:

@@ -293,7 +293,7 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
   const I hemisphereWords=mem.slices_per_hemisphere*mem.banks_per_slice*
                           std::min(mem.words_per_bank,mem.sram_depth_rows);
   const bool replayScores=keys*8>hemisphereWords;
-  if (flashInverse && (replayScores || columnFlash || queries>word || !bf16ProbabilityWords))
+  if (flashInverse && (columnFlash || queries>word || !bf16ProbabilityWords || chunk!=word))
     throw std::runtime_error("wide Flash needs one query word and resident row statistics");
   if(columnFlash && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
                      keys!=word || chunk!=word || replayScores))
@@ -308,7 +308,7 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
   for (I first=0; first<queries; first+=word) {
     const I live=std::min(word,queries-first);
     const auto tile=name+".q"+std::to_string(first);
-    if (replayScores) {
+    if (replayScores && !flashInverse) {
       const I keyBlocks=(keys+chunk-1)/chunk;
       if (!bf16ProbabilityWords && live<=word/keyBlocks) {
         for (I r=first;r<first+live;++r)
@@ -340,12 +340,19 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       continue;
     }
     std::vector<Tensor> blocks, maxima, exponentials, sums, columns;
-    for (I k=0; k<keys; k+=chunk) {
-      auto key=tile+".k"+std::to_string(k);
+    // Keep only the FP32 row statistics live across the two Flash
+    // passes. Re-read masked logits in original page order. Both passes
+    // apply the same scale and the sink is reduced once per query.
+    const bool replayFlash=flashInverse && keys>chunk;
+    auto readScores=[&](I k,const std::string &key) {
       auto b=keyMajorTiles ? keyMajorTiles->at(k/chunk)
                            : transposeRectangle(key,scores,first,live,k,std::min(chunk,keys-k));
-      if (scale!=1.f) b=planarImmediate(key+".scale",b,"multiply",scale);
-      blocks.push_back(b);
+      return scale==1.f?b:planarImmediate(key+".scale",b,"multiply",scale);
+    };
+    for (I k=0; k<keys; k+=chunk) {
+      auto key=tile+".k"+std::to_string(k);
+      auto b=readScores(k,key);
+      if (!replayFlash) blocks.push_back(b);
       maxima.push_back(flashTimeOp(key+".max",b,"multiply","f32",nullptr,1.f,"max"));
     }
     auto maximum=mhcSum(tile+".max",maxima,"max");
@@ -356,27 +363,28 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       auto half=planarAlu(tile+".sink_half",shift,shift,"multiply",true,.5f,"f32",false,{{"exp",0.f}});
       sums.push_back(planarAlu(tile+".sink_exp",half,half,"multiply"));
     }
-    for (I i=0; i<I(blocks.size()); ++i) {
+    auto packFlash=[&](I i,const Tensor &e) {
+      const auto key=tile+".prob"+std::to_string(i);
+      auto rounded=planarImmediate(key,e,"multiply",1.f,"bf16");
+      auto packed=paddedWordTranspose(key+".token_major",rounded,true);
+      bf16ProbabilityWords->push_back(packed);
+      columns.push_back(sliceColumns(packed,0,rounded.shape[0]));
+    };
+    for (I i=0;i*chunk<keys;++i) {
       const auto key=tile+".block"+std::to_string(i);
-      auto e=softmaxExponential(key+".half_exp",key+".exp",blocks[i],maximum);
-      exponentials.push_back(e);
+      auto logits=replayFlash?readScores(i*chunk,key+".read"):blocks[i];
+      auto e=softmaxExponential(key+".half_exp",key+".exp",logits,maximum);
       sums.push_back(planarAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true));
+      if (replayFlash) packFlash(i,e);
+      else exponentials.push_back(e);
     }
     auto total=mhcSum(tile+".sum",sums);
     auto inv=softmaxInverse(tile,total,keys+(sink?1:0));
     if (flashInverse) *flashInverse=inv;
-    for (I i=0; i<I(blocks.size()); ++i) {
-      auto key=tile+".prob"+std::to_string(i);
-      if (flashInverse) {
-        // Match Flash's BF16 boundary before PV. The denominator stays
-        // FP32 until it normalizes the entire accumulated numerator.
-        auto rounded=planarImmediate(key,exponentials[i],"multiply",1.f,"bf16");
-        auto packed=paddedWordTranspose(key+".token_major",rounded,true);
-        bf16ProbabilityWords->push_back(packed);
-        columns.push_back(sliceColumns(packed,0,rounded.shape[0]));
-        continue;
-      }
-      columns.push_back(finishSoftmaxPage(key,exponentials[i],inv,live,bf16ProbabilityWords));
+    for (I i=0; i<I(exponentials.size()); ++i) {
+      if (flashInverse) packFlash(i,exponentials[i]);
+      else columns.push_back(finishSoftmaxPage(tile+".prob"+std::to_string(i),
+                                               exponentials[i],inv,live,bf16ProbabilityWords));
     }
     result.push_back(concat(columns,1));
   }

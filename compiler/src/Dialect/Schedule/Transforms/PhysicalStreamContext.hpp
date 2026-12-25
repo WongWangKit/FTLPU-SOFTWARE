@@ -1226,6 +1226,41 @@ public:
               bool issueSxm = true) {
     auto wide = function->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>(
         "ftlpu.sxm_wide");
+    // Repeat one packed BF16 row through the FIFO transpose. Each
+    // output word broadcasts a distinct input lane, so a partial word
+    // writes only its live columns. Both sides own identical inputs.
+    const I lanes=target.memory().bytes_per_word;
+    if (lanes>32 && issueSxm && onlyResidue<0 && sourceGroups==1 &&
+        shape.size()==2 && shape[1]>0 && shape[1]<=lanes &&
+        text(source,"kind")=="fp16_pair_planar" && text(source,"hemisphere")=="both" &&
+        text(dest,"kind")=="fp16_scalar_broadcast_planar" && text(dest,"hemisphere")=="both" &&
+        slices(source).size()==2 && slices(dest).size()==2 &&
+        I(indices.size())==shape[0]*shape[1] && indices==range(indices.size()) && offsets==indices) {
+      using E=fc::target::StreamEndpoint;
+      using D=fc::target::StreamDirection;
+      const I sl=target.throughput().tile_rows,streams=target.streams().streams_per_direction;
+      const I latency=ftlpu::sxm_fifo::first_output_cycle(lanes,sl);
+      for (I row=0;row<shape[0];++row) {
+        I capture=cursor;
+        for (I id:slices(source))
+          capture=std::max(capture,cursor+target.transport_latency(E::Mem,E::SxmInput,D::East,id).value());
+        for (I side=0;side<2;++side) {
+          const auto h=side?"west":"east";
+          auto from=change(source,J{{"hemisphere",h}}), to=change(dest,J{{"hemisphere",h}});
+          emit("sxm",J{{"cycle",capture},{"hemisphere",side},{"opcode","transpose"},
+              {"source_streams",array({16,17})},{"destination_streams",array({streams+4,streams+5})},
+              {"permute_map",array(V(lanes,0))},{"weight_layout","vector_columns"}});
+          for (I b=0;b<2;++b) {
+            const auto rd=capture-target.transport_latency(E::Mem,E::SxmInput,D::East,slices(from)[b]).value();
+            const auto wr=capture+latency+target.transport_latency(E::SxmResult,E::Mem,D::West,slices(to)[b]).value();
+            mem(rd,from,b,"read",field(from,"base_row")+row,16+b,{lanes,1,1},{0,0,0});
+            mem(wr,to,b,"write",field(to,"base_row")+row*shape[1],streams+4+b,{shape[1],1,1},{1,0,0});
+            cursor=std::max<I>(cursor,wr+lanes+sl);
+          }
+        }
+      }
+      return;
+    }
     bool pairedWords = wide && wide.getValue() && onlyResidue < 0 && sourceGroups == 1 &&
                        issueSxm && text(source, "kind") == "fp16_hemisphere_pair_planar" &&
                        slices(source).size() == 2 && slices(dest).size() == 2 &&
@@ -1259,7 +1294,7 @@ public:
       return;
     }
     bool wholeWords =
-        wide && wide.getValue() && onlyResidue < 0 && sourceGroups == 1 && issueSxm &&
+        lanes==32 && wide && wide.getValue() && onlyResidue < 0 && sourceGroups == 1 && issueSxm &&
         ((text(source, "kind") == "fp16_pair_planar" && slices(source).size() == 2) ||
          (text(source, "kind") == "fp32_quad_planar" && slices(source).size() == 4)) &&
         slices(source).size() == slices(dest).size() &&

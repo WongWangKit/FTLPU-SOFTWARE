@@ -17,8 +17,6 @@ inline bool canPlanUnboundProjection(mlir::func::FuncOp f) {
     for (auto &op:f.front()) {
         mlir::Value weight, scales;
         if (auto proj=llvm::dyn_cast<kernel::BlockFp8ProjectionOp>(op)) {
-            auto groups=op.getAttrOfType<mlir::IntegerAttr>("groups");
-            if (groups && groups.getInt()!=1) return false;
             weight=proj.getWeights(); scales=proj.getWeightScales();
         } else if (auto product=llvm::dyn_cast<kernel::BlockFp8MatmulOp>(op)) {
             auto q=product.getLhs().getDefiningOp<kernel::BlockFp8QuantizeOp>();
@@ -42,8 +40,8 @@ inline bool canPlanUnboundProjection(mlir::func::FuncOp f) {
 
 // A quantized native tile issues Parameter, Load, Dequant, Compute and
 // Backend. DeviceTaskImages counts these streams per physical MXM.
-inline constexpr int64_t fp8RunsPerItem(int64_t kTiles) {
-    return compiler::matmul::run_count(compiler::matmul::Scale::TileBf16) * kTiles;
+inline constexpr int64_t fp8RunsPerItem(int64_t kTiles, int64_t width) {
+    return compiler::matmul::fp8_run_count(width) * kTiles;
 }
 
 // One item supplies an N tile per hemisphere, across the full K reduction.
@@ -56,7 +54,7 @@ inline int64_t fp8PageItemCapacity(const target::LPUTargetModel &model,
     // The shift loader stays continuous. Each additional 32-column
     // group adds one Parameter and one Dequant run.
     const int64_t blocks=1+(k-1)/tile;
-    const auto runs=fp8RunsPerItem(blocks)+2*(tile/32-1)*blocks;
+    const auto runs=fp8RunsPerItem(blocks,tile);
     const int64_t imageItems=(ftlpu::kMxmProgramMaxRuns/runs)
         * model.throughput().mxms_per_hemisphere;
     if (slotRows <= 0 || model.memory().banks_per_slice <= 0) return 0;

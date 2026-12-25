@@ -1,6 +1,18 @@
 // Linker methods for the physical binding stage.
   // Whole-subgraph placement, analogous to the dense attention memory plan:
   // native operator tasks receive final storage before their ICU domains exist.
+  // NVX1 reads both operands in one beat. A different bank still
+  // shares the slice's reader, so exclude every bank of a peer slice.
+  void reserveScanReaders(I ni,I input,std::vector<mlir::DictionaryAttr> &busy) {
+    auto &node=planner.nodes[ni];
+    if (!node.recurrent || input>=5) return;
+    auto exclude=[&](mlir::DictionaryAttr home) {
+      for (I bank=0;bank<s.target.memory().banks_per_slice;++bank)
+        busy.push_back(s.change(home,J{{"bank",bank}}));
+    };
+    if (input==0 || input==3) exclude(recurrentStates.at(ni));
+    else for (auto home:node.workspaces) exclude(home);
+  }
   void reserveRecurrentStates() {
     for (I ni = 0; ni < I(planner.nodes.size()); ++ni) {
       auto &node = planner.nodes[ni];

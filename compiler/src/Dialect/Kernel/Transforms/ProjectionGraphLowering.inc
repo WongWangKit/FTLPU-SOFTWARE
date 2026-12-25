@@ -71,13 +71,40 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
   // Form the NK view and pad only the reduction axis, before ingress.
   // The result has exactly M rows and N live lanes, including short tails.
   const I word=target.memory().bytes_per_word;
-  if (input.external() && weight.external() && input.dtype=="bf16" && weight.dtype=="bf16" &&
+  if (weight.external() && input.dtype=="bf16" && weight.dtype=="bf16" &&
       (output.dtype=="f32" || output.dtype=="bf16") &&
       word>32 && word==target.throughput().mxm_rows && target.streams().streams_per_direction>=28 &&
-      m>0 && m<=word && n>0 && n<=word && k>0 && k<=word) {
-    auto lhs=join(sliceColumns(input,0,word,true),name+".lhs",true);
-    auto rhs=join(sliceColumns(deltaTranspose(weight),0,word,true),name+".rhs",true);
-    auto product=wideProduct(name,{lhs},{rhs},output.dtype);
+      m>0 && m<=word && n>0 && k>0) {
+    // Share the activation panels across output bands. Only the final
+    // reduction panel is zero-padded. The wide product keeps its FP32
+    // accumulator across every pair of K panels and drains once.
+    std::vector<Tensor> lhs,bands;
+    for (I first=0;first<k;first+=word) {
+      const auto part=k<=word?name:name+".k"+std::to_string(first);
+      if (input.external() || first+word<=k) {
+        lhs.push_back(join(sliceColumns(input,first,word,true),part+".lhs",true));
+      } else {
+        // A resident partial word has no host padding contract. Open the
+        // live channels through the FIFO, then append an explicit zero row
+        // on the reduction axis before returning to token-major order.
+        auto tail=sliceColumns(input,first,k-first);
+        auto features=planarGatherTranspose(part+".features",tail,word,true);
+        lhs.push_back(sliceRows(paddedWordTranspose(part+".lhs",features,true),0,m));
+      }
+    }
+    for (I col=0;col<n;col+=word) {
+      const I width=std::min(word,n-col);
+      const auto band=n<=word?name:name+".n"+std::to_string(col);
+      auto weights=deltaTranspose(n<=word?weight:sliceColumns(weight,col,width));
+      std::vector<Tensor> rhs;
+      for (I first=0;first<k;first+=word) {
+        const auto part=k<=word?band:band+".k"+std::to_string(first);
+        rhs.push_back(join(sliceColumns(weights,first,word,true),part+".rhs",true));
+      }
+      bands.push_back(wideProduct(band,lhs,rhs,output.dtype));
+    }
+    if (bands.size()>1) return concat(bands,1);
+    auto product=bands.front();
     // The result port writes a whole word even for a short N. Expose
     // the physical stride to lane-preserving consumers, never to the ABI.
     if (output.dtype=="f32" && n<word && m%2==0 && m>=target.throughput().tile_rows) {
@@ -336,6 +363,45 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       scaledWeights ? I(throughput.mxms_per_hemisphere) : I(1)};
   mm::Constraints limits;
   limits.packing=mm::Packing::Striped;
+  if (auto page=attributes.getAs<mlir::IntegerAttr>("planned_page_k")) {
+    const I step=page.getInt(),panel=tile*resources.sides;
+    if (!fp8 || !weight.external() || quantizeActivation || m>tile ||
+        step<=0 || step%tile || step>=k || !fc::plan::fp8PageItemCapacity(target,step,paging.rows))
+      throw std::runtime_error("invalid native FP8 K-page geometry");
+    // Each N band owns a fixed pair of accumulators until its final K
+    // tile. No intermediate FP32 value may be rounded or exported.
+    std::vector<Tensor> bands;
+    mlir::Builder b(&context);
+    for (I col=0;col<n;col+=panel) {
+      const I width=std::min(panel,n-col);
+      const auto chain=name+".columns"+std::to_string(col);
+      auto band=sliceColumns(weight,col,width);
+      for (I first=0;first<k;first+=step) {
+        const I count=std::min(step,k-first);
+        mlir::NamedAttrList cfg(attributes);
+        cfg.erase("planned_page_k");
+        cfg.set("acc_reduction",b.getDictionaryAttr({
+            b.getNamedAttr("chain",b.getStringAttr(chain)),
+            b.getNamedAttr("first_k",b.getI64IntegerAttr(first)),
+            b.getNamedAttr("total_k",b.getI64IntegerAttr(k))}));
+        if (blockScales) {
+          llvm::SmallVector<float> grid;
+          for (I row=col/32;row<(col+width)/32;++row) {
+            const auto span=blockScales.asArrayRef().slice(row*(k/32)+first/32,count/32);
+            grid.append(span.begin(),span.end());
+          }
+          cfg.set("rhs_block_scales",b.getDenseF32ArrayAttr(grid));
+        }
+        auto part=output;
+        part.shape[1]=width;
+        if (first+count<k) part.dtype="f32";
+        auto result=lowerProjection(chain+".kpage"+std::to_string(first),
+            sliceColumns(input,first,count),sliceRows(band,first,count),part,cfg.getDictionary(&context));
+        if (first+count==k) bands.push_back(result);
+      }
+    }
+    return concat(bands,1);
+  }
   if (fp8) {
     limits.max_panels=fc::plan::fp8PageItemCapacity(target,k,paging.rows);
     if (!limits.max_panels)
@@ -1016,7 +1082,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     config.erase("planned_page_widths");
     config.erase("planned_bandwidth_pages");
     if (attributes.get("ftlpu.fp8_scale_parameter"))
-      config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(column/32));
+      config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(
+          field(attributes,"ftlpu.fp8_scale_first_row",0)+column/32));
     config.set("m", b.getI64IntegerAttr(rowCount));
     config.set("n", b.getI64IntegerAttr(width));
     config.set("k", b.getI64IntegerAttr(k));
@@ -1067,7 +1134,11 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     nodes.back().bandwidthPlannedPage = bool(attributes.get("planned_bandwidth_pages"));
     if (pageFirst) nodes.back().projectionWeightGroup = weightGroups[page];
     // Existing INT8 projection barriers and overlap policy are unchanged.
-    if (fp8) nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());
+    if (fp8) {
+      auto acc=attributes.getAs<mlir::DictionaryAttr>("acc_reduction");
+      if (!acc || field(acc,"first_k")+k==field(acc,"total_k"))
+        nodes.back().function->setAttr("ftlpu.imem_drain_after", b.getUnitAttr());
+    }
     if (order.span) value=projectionColumns(std::move(value),order,true);
     rowOutputs[r].push_back(sliceColumns(value, 0, std::min(width, n - column)));
     if (page + 1 == pages) x = {};

@@ -65,7 +65,7 @@ def regions(nodes, bindings):
             if type(block) is not int or w.ndim != 2 or block <= 0:
                 raise ValueError(f"{node.name}: invalid block projection")
             if fp8:
-                if block != 32 or "padded_k" in c or w.shape[0] % (32*groups) or w.shape[1] % 32:
+                if block != 32 or "padded_k" in c or w.shape[0] % (64*groups) or w.shape[1] % 32:
                     raise ValueError(f"{node.name}: invalid grouped FP8 block projection")
             elif (w.dtype != torch.int8 or s.dtype != torch.float32 or groups != 1
                   or block not in (32, 64, 320) or ("padded_k" in c and block == 64)):

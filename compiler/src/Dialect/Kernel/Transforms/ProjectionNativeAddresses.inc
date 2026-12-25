@@ -81,7 +81,7 @@ void planNativePageSumReads(Node &node) {
 bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tensor &value) {
   auto &node=planner.nodes.at(ni);
   const I tile=s.target.throughput().mxm_rows, m=value.shape[0], k=value.shape[1];
-  if (m!=tile || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
+  if (m<=0 || m>tile || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
       value.refs.size()!=size_t(m*k) || node.inputs[1].dtype!="i8" ||
       op.getConfig().get("linear_tiling")) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());

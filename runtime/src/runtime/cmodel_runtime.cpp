@@ -1492,10 +1492,10 @@ void CModelRuntime::upload_binding_impl(
         if (rows == 0 || columns != 4)
             throw std::logic_error(
                 "depthwise kernel-4 input requires shape [channels, 4]");
-        const std::size_t channelBlocks = (rows + 31) / 32;
+        const std::size_t channelBlocks = 1 + (rows - 1) / hardware_.bytes_per_word;
         for (std::size_t channel = 0; channel < rows; ++channel) {
-            const std::size_t block = channel / 32;
-            const std::size_t lane = channel % 32;
+            const std::size_t block = channel / hardware_.bytes_per_word;
+            const std::size_t lane = channel % hardware_.bytes_per_word;
             for (std::size_t tap = 0; tap < 4; ++tap) {
                 const std::size_t address =
                     static_cast<std::size_t>(binding.base_row)

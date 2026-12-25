@@ -184,6 +184,7 @@
           if(node.projectionSolvePeer>=0)
             concurrentInputs=projectionSolveQueues(node.projectionSolvePeer);
           reserveReaderSources({ni,i},concurrentInputs);
+          reserveScanReaders(ni,i,concurrentInputs);
           bool directGramMask = false;
           for (const auto &slot : node.inputSlots[i]) {
             auto mask = llvm::dyn_cast<fc::kernel::VectorAluOp>(slot.op);

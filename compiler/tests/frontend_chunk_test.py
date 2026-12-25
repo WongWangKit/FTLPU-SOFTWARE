@@ -58,6 +58,19 @@ def test_packed_gate_archive_and_roles(tmp_path, gate_first):
         assert f"offset={index}:i64" in lines[part]
 
 
+def test_independent_bf16_gate_uses_the_same_rounding_contract():
+    class Independent(torch.nn.Module):
+        def forward(self, up, gate):
+            return up * torch.nn.functional.silu(gate)
+
+    inputs = tuple(torch.randn(8, 320).bfloat16() for _ in range(2))
+    kernel = import_exported_program(torch.export.export(Independent(), inputs))
+    assert kernel.abi["patterns"][0]["kind"] == "swiglu"
+    assert kernel.source.count("kernel.vector_alu") == 2
+    assert 'kind="silu"' in kernel.source and 'kind="multiply"' in kernel.source
+    assert kernel.source.count("ftlpu.vector_require_fp32") == 1
+
+
 def test_shared_chunk_or_fp32_keeps_ordinary_operators():
     for module, dtype in [(PackedGate(share=True), torch.bfloat16), (PackedGate(), torch.float32)]:
         x = torch.ones(2, 128, dtype=dtype)

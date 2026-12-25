@@ -51,7 +51,11 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--with-history", action="store_true", help="include a causal filter and a second state edge")
     parser.add_argument("--verify-ddr", action="store_true", help="also check runtime DMA handoff")
+    parser.add_argument("--prefill-tokens", type=int, default=32)
+    parser.add_argument("--decode-steps", type=int, default=1)
     args = parser.parse_args()
+    if args.prefill_tokens < 2 or args.decode_steps < 1:
+        parser.error("need at least two prefill tokens and one decode step")
     torch.manual_seed(124)
     model = Stateful() if args.with_history else Recurrence()
     state = reference = torch.randn(64, 32) * .07
@@ -59,8 +63,11 @@ def main():
     if args.with_history:
         history = reference_history = (torch.randn(3, 32)*.08).bfloat16()
         edges["history"] = 2
-    for t in (32, 1):
-        out = args.out / f"t{t}"
+    first = args.out / f"t{args.prefill_tokens}"
+    previous = None
+    for step in range(args.decode_steps + 1):
+        t = 1 if step else args.prefill_tokens
+        out = first if not step else args.out / ("t1" if step == 1 else f"decode{step}")
         qkv = tuple((torch.randn(t, 64) * .12).bfloat16() for _ in range(3))
         inputs = (*qkv, torch.rand(t, 2)*.39+.6, torch.rand(t, 2)*.7+.1)
         if args.with_history:
@@ -82,9 +89,10 @@ def main():
         torch.testing.assert_close(state, reference, rtol=0, atol=1e-6)
         (out / "summary.json").write_text(json.dumps(dict(tokens=t, max_abs=errors, states=sorted(edges))))
 
-    if args.verify_ddr:
-        verify_state_handoff(args.out / "t32", args.out / "t1", build=args.build,
-                             target=args.target, out=args.out / "ddr")
+        if args.verify_ddr and previous is not None:
+            verify_state_handoff(previous, out, build=args.build, target=args.target,
+                                 out=args.out / ("ddr" if step == 1 else f"ddr{step}"))
+        previous = out
 
 
 if __name__ == "__main__":

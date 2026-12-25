@@ -24,7 +24,7 @@ class BlockLinear(nn.Module):
         if type(groups) is not int or groups <= 0 or codes.shape[0] % groups:
             raise ValueError("invalid projection groups")
         if (not (fp8 or w8) or tuple(scales.shape) != grid or (w8 and groups != 1)
-                or (fp8 and (independent_halves or block != 32 or codes.shape[0] % (groups*32)
+                or (fp8 and (independent_halves or block != 32 or codes.shape[0] % (groups*64)
                              or codes.shape[1] % 32))):
             raise ValueError("invalid block weight or scale grid")
         self.groups = groups

@@ -36,8 +36,20 @@ void emitWideBf16Product(I ni) {
   const bool wave=lane.slot || hasNext;
   if (!lane.slot) {wideWaveStart=s.cursor;wideWaveAccess.clear();}
   I begin=wave?wideWaveStart:s.cursor;
-  const I side=native?0:lane.slot%2, local=native?lane.slot:lane.slot/2, unit=side*s.target.throughput().mxms_per_hemisphere+local;
-  const I activation=native?8+2*local:wave?4*local:4, weight=wave?4*local+2:16;
+  const I locals=std::min<I>(2,s.target.throughput().mxms_per_hemisphere);
+  const I side=native?lane.slot/locals:lane.slot%2;
+  const I local=native?lane.slot%locals:lane.slot/2;
+  const I unit=side*s.target.throughput().mxms_per_hemisphere+local;
+  if (native) {
+    const auto expected=side?"west":"east";
+    if (lane.slot<0 || lane.slot>=wideWaveCapacity() || text(node.out.front(),"hemisphere")!=expected)
+      throw std::runtime_error("invalid native MXM lane or drain side at "+node.name);
+    for (const auto &operand:operands) for (const auto &run:operand)
+      if (text(run.home,"hemisphere")!=expected)
+        throw std::runtime_error("native MXM operand side mismatch at "+node.name);
+  }
+  I activation=native?8+2*local:wave?4*local:4;
+  const I weight=wave?4*local+2:16;
   const I result=native?16+4*local:wave?4*((wideWaveCapacity()+1)/2+lane.slot):24;
   auto dest=node.out.front();
   auto latency=[&](E from,E to,D dir,I slice){return s.target.transport_latency(from,to,dir,slice).value();};
@@ -83,6 +95,29 @@ void emitWideBf16Product(I ni) {
     if (native && k) compute=std::max(compute,previousCompute+rows+I(RawConfig::read_to_write));
     if (shared(a,b)) compute=std::max(compute,load+fill+activationLead);
     if (k) compute=std::max(compute,previousCompute+std::max<I>(rows,s.target.throughput().mxm0_accumulator_latency));
+    // Native siblings share raw ingress but can sample the same
+    // activation pair. Load both panels first, then issue that READ once.
+    // Do not merge equal-shaped operands with different physical runs.
+    bool multicast=false;
+    const I sibling=ni+(local?-1:1);
+    if (native && locals==2 && blocks==1 && wave && wideProductLanes.count(sibling) &&
+        wideProductLanes.at(sibling).first==lane.first) {
+      const auto &other=wideProductReads.at(sibling);
+      const auto &peer=planner.nodes.at(sibling);
+      const auto peerPanel=nativePanelReads(other[1],peer.inputs[1].shape[0]);
+      multicast=peer.outputs.front().shape[0]==rows && a.size()==other[0].size() &&
+          !overlap(dest,peer.out.front()) && !shared(a,b) && !shared(a,peerPanel) &&
+          std::equal(a.begin(),a.end(),other[0].begin(),[](const auto &x,const auto &y) {
+            return x.home==y.home && x.address==y.address && x.beat==y.beat &&
+                   x.count==y.count && x.stride==y.stride;
+          });
+      if (multicast) {
+        const I start=wideWaveStart+std::max(weightLead,lead(peerPanel,E::MxmWeight));
+        load=start+local*fc::matmul::tile;
+        compute=std::max(start+I(fc::matmul::tile)+fill,wideWaveStart+activationLead);
+        activation=8;
+      }
+    }
     if (wave) {
       // Plan complete READ3D/WRITE3D bursts before issuing any domain.
       // Even different banks of one slice conservatively share its port.
@@ -93,14 +128,14 @@ void emitWideBf16Product(I ni) {
           access.emplace_back(WidePort{side,id},rd,rd+r.count);
         }
       };
-      reserveReads(a,E::MxmActivation,compute);
+      if (!multicast || !local) reserveReads(a,E::MxmActivation,compute);
       reserveReads(b,E::MxmWeight,load);
       // Reserve both raw ingress wires together, independently of the
       // backing SRAM slices. They can only feed one distinct weight panel.
       if (native) access.emplace_back(WidePort{side,-1},load,load+fc::matmul::tile);
       for (I id:slices(dest)) {
         const I wr=compute+writeDelay(id);
-        access.emplace_back(WidePort{0,id},wr,wr+rows);
+        access.emplace_back(WidePort{native?side:0,id},wr,wr+rows);
       }
       I delay=0, previous;
       do {
@@ -109,11 +144,13 @@ void emitWideBf16Product(I ni) {
           for (const auto &[used,start,end]:wideWaveAccess)
             if (port==used && lo+delay<end && start<hi+delay) delay=end-lo;
       } while (previous!=delay);
+      if (multicast && delay)
+        throw std::runtime_error("overlapping native multicast ports at "+node.name);
       load+=delay; compute+=delay; begin+=delay;
       for (const auto &[port,lo,hi]:access) wideWaveAccess.emplace_back(port,lo+delay,hi+delay);
     }
     read(b,E::MxmWeight,load,weight);
-    read(a,E::MxmActivation,compute,activation);
+    if (!multicast || !local) read(a,E::MxmActivation,compute,activation);
     auto issue=[&](bool iw) {
       const bool last=k+1==blocks;
       J op{{"cycle",iw?load:compute},{"unit_id",unit},{"opcode",iw?"iw":"compute"},
@@ -140,7 +177,7 @@ void emitWideBf16Product(I ni) {
   I end=begin;
   for (I byte=0; byte<I(slices(dest).size()); ++byte) {
     const I at=previousCompute+writeDelay(slices(dest)[byte]);
-    s.mem(at,dest,byte,"write",field(dest,"base_row"),(side?0:s.target.streams().streams_per_direction)+result+byte,
+    s.mem(at,dest,byte,"write",field(dest,"base_row"),(side && !native?0:s.target.streams().streams_per_direction)+result+byte,
           {rows,1,1},{1,0,0});
     end=std::max(end,at+rows+sl);
   }

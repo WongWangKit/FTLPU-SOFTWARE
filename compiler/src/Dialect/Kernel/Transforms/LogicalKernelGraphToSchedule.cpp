@@ -427,8 +427,17 @@ public:
       }
     }
     // Port geometry must be known before the allocator is entered.
-    if (symbolicTilesOnly)
-      throw std::runtime_error("Kernel -> Plan has no symbolic port interface for tile "+n.name);
+    if (symbolicTilesOnly) {
+      std::string operations;
+      for (auto &op:n.function.front().without_terminator()) {
+        if (!operations.empty()) operations+=", ";
+        operations+=op.getName().getStringRef().str();
+        if (auto kind=op.getAttrOfType<mlir::StringAttr>("kind"))
+          operations+="("+kind.getValue().str()+")";
+      }
+      throw std::runtime_error("Kernel -> Plan has no symbolic port interface for tile "+n.name+
+                               " ["+operations+"]");
+    }
     if (mlir::failed(fc::plan::allocateNativeFunction(n.function,regionPlan,attention || n.ffn ? 1 : -1)))
       throw std::runtime_error("native tensor lowering failed: " + n.name);
     if (std::getenv("FTLPU_GRAPH_PROGRESS")) llvm::errs()<<"graph: tensor planned "<<n.name<<"\n";
@@ -1592,7 +1601,10 @@ Tensor pairedRowView(const Tensor &value) {
                 word%2==0 && !target.throughput().native_vxm_activations;
             const bool completeWord=nativeGate && (part.shape[0]==word || extendRows) &&
                 word%2==0 && part.shape[1]<word && !target.throughput().native_vxm_activations;
-            auto x=alignActivationColumns(part,tile+".x",previous,completeWord,extendRows,nativeGate && useFifoPanels);
+            const bool packedRows=nativeGate && !part.external() && part.shape[1]==word &&
+                part.shape[0]>=4 && part.shape[0]%2==0 && part.shape[0]<word/4;
+            auto x=packedRows?join(pairedRowView(part),tile+".x",true):
+                alignActivationColumns(part,tile+".x",previous,completeWord,extendRows,nativeGate && useFifoPanels);
             const bool pairedSiLU=nativeGate && x.shape[0]>=4 && x.shape[0]%2==0;
             // x*sigmoid(2*u), u=sqrt(2/pi)*(x+0.044715*x^3).
             // Use exp(-abs(u)) squared to keep the LUT argument nonpositive.
@@ -1605,9 +1617,13 @@ Tensor pairedRowView(const Tensor &value) {
             }
             // A unary elementwise tile owns the same two row ranges throughout.
             // Let the two readers consume independent halves of the input.
-            const bool dual=pairedSiLU && x.shape.size()==2 && x.shape[1]==word;
+            // Establish the paired layout once, before both readers of x.
+            const bool dual=packedRows || (pairedSiLU && x.shape.size()==2 && x.shape[1]==word);
             const I dualStart=nodes.size();
-            if(dual)x=pairedRowView(x);
+            if(dual && !packedRows)x=pairedRowView(x);
+            if (nativeGate) strategySelections.push_back(J{{"node",tile},
+                {"selected",packedRows?"paired_gate_ingress":dual?"paired_gate_rows":"planar_gate"},
+                {"rows",part.shape[0]},{"columns",part.shape[1]}});
             Tensor half;
             if (op.getKind()=="silu") {
               half=pointwiseChain(tile+".exp",x,x,"negate",true,0.f,"f32",false,
@@ -1622,8 +1638,16 @@ Tensor pairedRowView(const Tensor &value) {
             // The internal RHS mux cannot select Previous. Start a new chain
             // with the LUT output so the multiplier can select Original.
             auto t=planarAlu(tile+".tail",half,half,"multiply");
-            auto denom=planarImmediate(tile+".denom",t,"add",1.f);
-            auto seed=planarImmediate(tile+".reciprocal",denom,"reciprocal");
+            // Short paired tiles can compute the same FP32 denominator
+            // in both frames. This keeps seed and denominator on the
+            // same reader without moving a complete planar FP32 tile.
+            auto denom=packedRows ?
+                pointwiseChain(tile+".denom",half,half,"multiply",false,0.f,"f32",false,{{"add",1.f}}) :
+                planarImmediate(tile+".denom",t,"add",1.f);
+            auto seed=packedRows ?
+                pointwiseChain(tile+".reciprocal",half,half,"multiply",false,0.f,"f32",false,
+                               {{"add",1.f},{"reciprocal"}}) :
+                planarImmediate(tile+".reciprocal",denom,"reciprocal");
             auto inverse=pointwiseChain(tile+".inverse",seed,denom,"multiply",false,0.f,"f32",false,
                 {{"negate"},{"add",2.f},{"multiply",0.f,ChainRhs::Original}});
             // For 0 <= t <= 1 this selects x on the positive branch and
@@ -1672,7 +1696,7 @@ Tensor pairedRowView(const Tensor &value) {
             // work. The physical scheduler separately fences dynamic C2C
             // queues and streams, aliased SRAM rows, and producer readiness.
             auto overlap=policies.getAs<mlir::BoolAttr>("ftlpu.projection_consumer_overlap");
-            if (mxmBufferOverlap && overlap && overlap.getValue() && !part.external() &&
+            if (mxmBufferOverlap && (overlap ? overlap.getValue() : packedRows) && !part.external() &&
                 part.dtype=="bf16" && word>32 && part.shape[0]<=word && op.getKind()=="silu")
               for (I i=firstNode;i<I(nodes.size());++i) nodes[i].residentComputeRegion=true;
             if(producer>=0 && nodes[producer].projectionBias &&
@@ -1769,7 +1793,7 @@ Tensor pairedRowView(const Tensor &value) {
             // cost more than the saved work for a short row tile. Reserve
             // this fast path for at least a half tile of independent rows.
             if(policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries") &&
-               target.memory().hemispheres==2 && target.streams().streams_per_direction>=32 && word>32 && count*2>=word && a.dtype=="bf16" && b.dtype=="bf16" &&
+               target.memory().hemispheres==2 && target.streams().streams_per_direction>=32 && word>32 && (count*2>=word || (n==word && count<word/4 && op.getKind()=="multiply")) && a.dtype=="bf16" && b.dtype=="bf16" &&
                a.shape==b.shape && outputs[0].dtype=="bf16" && count>=4 &&
                count%2==0 && !a.external() && !a.refs.empty() && a.refs.front().node>=0 &&
                nodes.at(a.refs.front().node).replicateColumns &&
@@ -1881,6 +1905,14 @@ Tensor pairedRowView(const Tensor &value) {
           return {nativeNormRows(name,x,&gain,op.getEpsilon().convertToFloat(),1.f)};
         if (x.dtype=="bf16" && (gain.dtype=="f32" || !aligned) && supportsPlanarRmsNorm())
           return {lowerPlanarRmsNorm(name,x,gain,op.getEpsilon().convertToFloat(),outputs[0].dtype)};
+      }
+      if (auto bias=llvm::dyn_cast<fc::kernel::BiasAddOp>(operation);
+          bias && bias.getResult().getType().getElementType().isF32()) {
+        if (mlir::failed(bias.verify())) throw std::runtime_error("invalid FP32 bias signature");
+        auto arg=[&](mlir::Value v) {return input.at(llvm::cast<mlir::BlockArgument>(v).getArgNumber());};
+        auto row=arg(bias.getBias());
+        row.shape={1,row.size()};
+        return {planarAlu(name,arg(bias.getInput()),row,"add")};
       }
       if(auto bias=llvm::dyn_cast<fc::kernel::BiasAddOp>(operation);
          bias && bias.getInput().getType().getElementType().isF32() &&
@@ -2168,32 +2200,30 @@ Tensor pairedRowView(const Tensor &value) {
         const I groups=integer(op,"groups",1);
         auto planned=op->getAttrOfType<mlir::IntegerAttr>("planned_page_columns");
         if (!planned) throw std::runtime_error("FP8 projection requires planned page geometry");
-        if(groups>1) {
-          const auto &x=input[arg(op.getInput())],&w=input[arg(op.getWeights())];
-          const I inWidth=x.shape[1]/groups,outWidth=w.shape[0]/groups;
-          std::vector<Tensor> results;
-          for(I group=0;group<groups;++group) {
-            auto output=outputs[0];output.shape[1]=outWidth;
-            const auto groupScales=llvm::ArrayRef<float>(decoded).slice(group*(outWidth/32)*(inWidth/32),(outWidth/32)*(inWidth/32));
-            const auto cfg=b.getDictionaryAttr({b.getNamedAttr("unit",b.getStringAttr("MXM")),
-                b.getNamedAttr("rhs_scale",b.getF32FloatAttr(1.f)),
-                b.getNamedAttr("planned_page_columns",planned),
-                b.getNamedAttr("rhs_block_scales",b.getDenseF32ArrayAttr(groupScales))});
-            results.push_back(lowerProjection(name+".group"+std::to_string(group),sliceColumns(x,group*inWidth,inWidth),
-                deltaTranspose(sliceRows(w,group*outWidth,outWidth)),output,cfg,quantizeActivation));
-          }
-          return {concat(results,1)};
+        const auto &x=input[arg(op.getInput())],&w=input[arg(op.getWeights())];
+        const I inWidth=x.shape[1]/groups,outWidth=w.shape[0]/groups;
+        std::vector<Tensor> results;
+        const auto perGroup=(outWidth/32)*(inWidth/32);
+        if (!scales.hasUnboundPayload() && I(decoded.size())!=groups*perGroup)
+          throw std::runtime_error("FP8 scale payload disagrees with the group grid");
+        for(I group=0;group<groups;++group) {
+          auto output=outputs[0];output.shape[1]=outWidth;
+          mlir::NamedAttrList config;
+          config.set("unit",b.getStringAttr("MXM"));
+          config.set("rhs_scale",b.getF32FloatAttr(1.f));
+          config.set("planned_page_columns",planned);
+          for (auto key:{"planned_bandwidth_pages","planned_page_widths","planned_page_k"})
+            if (auto attr=op->getAttr(key)) config.set(key,attr);
+          config.set("ftlpu.fp8_scale_parameter",b.getI64IntegerAttr(scales.constant));
+          config.set("ftlpu.fp8_scale_first_row",b.getI64IntegerAttr(group*(outWidth/32)));
+          if (!scales.hasUnboundPayload()) config.set("rhs_block_scales",b.getDenseF32ArrayAttr(
+              llvm::ArrayRef<float>(decoded).slice(group*perGroup,perGroup)));
+          const auto label=groups==1?name:name+".group"+std::to_string(group);
+          results.push_back(lowerProjection(label,groups==1?x:sliceColumns(x,group*inWidth,inWidth),
+              deltaTranspose(groups==1?w:sliceRows(w,group*outWidth,outWidth)),output,
+              config.getDictionary(&context),quantizeActivation));
         }
-        mlir::NamedAttrList config;
-        config.set("unit",b.getStringAttr("MXM"));
-        config.set("rhs_scale",b.getF32FloatAttr(1.f));
-        config.set("planned_page_columns",planned);
-        if (op->hasAttr("planned_bandwidth_pages")) config.set("planned_bandwidth_pages",b.getUnitAttr());
-        if (auto widths=op->getAttr("planned_page_widths")) config.set("planned_page_widths",widths);
-        config.set("ftlpu.fp8_scale_parameter",b.getI64IntegerAttr(scales.constant));
-        if (!scales.hasUnboundPayload()) config.set("rhs_block_scales",b.getDenseF32ArrayAttr(decoded));
-        return {lowerProjection(name, input[arg(op.getInput())],
-            deltaTranspose(input[arg(op.getWeights())]), outputs[0], config.getDictionary(&context), quantizeActivation)};
+        return {groups==1?results.front():concat(results,1)};
       }
     if(parsedFunction.front().getOperations().size()==2 && outputs.size()==1)
       if(auto op=llvm::dyn_cast<fc::kernel::DenseAttentionOp>(parsedFunction.front().front())) {
@@ -2720,8 +2750,10 @@ Tensor pairedRowView(const Tensor &value) {
     }
     if (source.find("ftlpu.kernel.depthwise_conv1d") != std::string::npos) {
       I width = input[0].shape[1];
-      if(target.memory().bytes_per_word==32 && input[0].dtype=="bf16" &&
-         input[0].shape[0]*((width+31)/32)<=target.memory().words_per_bank)
+      const I lanes=target.memory().bytes_per_word;
+      if(input[0].dtype=="bf16" &&
+         input[0].shape[0]*((width+lanes-1)/lanes)<=target.memory().words_per_bank &&
+         4*((width+lanes-1)/lanes)<=target.memory().words_per_bank)
         return add(name,source,input,outputs);
       // The native Conv lowering reserves both input and causal scratch in
       // the Activation arena before assigning their physical slice homes.
@@ -2925,6 +2957,11 @@ Tensor pairedRowView(const Tensor &value) {
         const I word=target.memory().bytes_per_word;
         const I depth=target.memory().words_per_bank;
         const I k=delta.getKeyDim(),v=delta.getValueDim();
+        if (word>32) {
+          mlir::NamedAttrList wide(policies);
+          wide.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
+          policies=wide.getDictionary(&context);
+        }
         const I columns=(v+word-1)/word, tokens=input[0].shape[0];
         const auto spill=policies.getAs<mlir::BoolAttr>("ftlpu.vector_bf16_spill");
         // Let Plan bind the recurrence's scalar and packed ports together.
@@ -2938,7 +2975,11 @@ Tensor pairedRowView(const Tensor &value) {
         if(k*columns<=depth && k<=fc::native::maxResidentRows) {
           // Keep a complete K reduction. Partition independent heads first,
           // then bound the time axis by the Q/K broadcast and image budgets.
-          I window=std::min<I>({tokens,depth/k,target.icu_memory().vxm_imem_depth/(8*columns)});
+          // Two scalar broadcasts share the working set with the
+          // value-column stripes of a multi-word state. Limit each
+          // window so those stripes do not exhaust the reader homes.
+          const I stagingRows=heads>1 && tokens>1 ? depth/std::max<I>(2,columns) : depth;
+          I window=std::min<I>({tokens,stagingRows/k,target.icu_memory().vxm_imem_depth/(8*columns)});
           while (window>1 && tokens%window) --window;
           if(window>0 && (heads>1 || window<tokens) && (window>1 || tokens==1))
             return splitDeltaHeads(name,input,heads,k,v,window);
@@ -4486,7 +4527,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
             begin=end;
           }
           src=concat(pieces,1);
-        } else src=planner.join(src,"external_indexed_view");
+        } else {
+          const bool partial=src.shape.size()==2 && src.shape[1]<target->memory().bytes_per_word;
+          src=planner.join(src,"external_indexed_view",partial);
+        }
       }
       t.refs.push_back(src.refs.at(viewOp.getIndices()[i]));
     }
@@ -4557,6 +4601,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
         }
         if (auto layout=fp8Pages.find(group); layout!=fp8Pages.end()) {
           clone->setAttr("planned_page_columns",layout->second.get("columns_per_page"));
+          if (auto size=layout->second.get("k_per_page")) clone->setAttr("planned_page_k",size);
           // Preserve the Plan decision on replay, including uniform-width
           // bandwidth plans. Capacity plans keep their original drain.
           if (layout->second.get("estimated_pages")) clone->setAttr("planned_bandwidth_pages",b.getUnitAttr());

@@ -2467,6 +2467,7 @@ void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress)
   memory_plan_ = SessionMemoryPlanner::plan(package);
   package_ = std::move(package);
   values_.clear();
+  recurrent_io_.clear();
   ddr_outputs_.clear();
   ddr_inputs_.clear();
   ddr_input_segments_.clear();
@@ -2576,6 +2577,19 @@ void ModelSession::retain_output_in_ddr(const std::string& name) {
     throw std::logic_error("invalid DDR retention request for " + name);
 }
 
+void ModelSession::bind_recurrent_io(const std::string& input, const std::string& output) {
+  const auto *src = find_value_metadata(output);
+  const auto *dst = find_value_metadata(input);
+  if (!loaded_ || !c2c_system_ || !src || !dst || !src->external_output ||
+      !dst->external_input || src->element_type != dst->element_type ||
+      src->shape != dst->shape || input == output || recurrent_io_.contains(input) ||
+      ddr_outputs_.contains(output) || table_inputs_.contains(input) ||
+      indexed_weights_.contains(input))
+    throw std::invalid_argument("invalid recurrent DDR edge " + output + " -> " + input);
+  retain_output_in_ddr(output);
+  recurrent_io_.emplace(input, output);
+}
+
 void ModelSession::trace_ddr_store_imem(std::ostream& out) {
   out << "batch_start\tbatch_end\tbinding\tqueue\tqueue_index\tpc\tqueue_issued"
          "\tsync_completed\tword_u32_low_first\n";
@@ -2624,6 +2638,10 @@ std::vector<std::uint8_t> ModelSession::read_state(const std::string &name) {
 void ModelSession::reset_states() {
   if (!loaded_)
     throw std::logic_error("no FTLPU model package is loaded");
+  for (const auto &[input, output] : recurrent_io_) {
+    ddr_inputs_.erase(input);
+    ddr_outputs_.at(output) = std::make_shared<StoredDdrBinding>();
+  }
   for (auto &[name, state] : state_backing_) {
     (void)name;
     std::fill(state.begin(), state.end(), 0);
@@ -3537,16 +3555,52 @@ void ModelSession::run(std::size_t drain_cycles) {
   completed_invocation_ = false;
   execution_trace_has_segment_ = false;
   execution_trace_cycle_cursor_ = 0;
-  run_embedding_lookups();
-  const bool report_progress = std::getenv("FTLPU_SESSION_PROGRESS") != nullptr;
-  for (std::size_t index = 0; index < package_.invocations.size(); ++index) {
-    if (report_progress)
-      std::clog << "FTLPU session invocation " << (index + 1) << '/'
-                << package_.invocations.size() << ": "
-                << package_.invocations[index].name << std::endl;
-    run_invocation(index, drain_cycles);
+  // A failed step must leave every retained state at the previous
+  // version, even when one of the DMA stores has already completed.
+  auto previous = ddr_outputs_;
+  ddr_input_segments_.clear();
+  try {
+    run_embedding_lookups();
+    const bool report_progress = std::getenv("FTLPU_SESSION_PROGRESS") != nullptr;
+    for (std::size_t index = 0; index < package_.invocations.size(); ++index) {
+      if (report_progress)
+        std::clog << "FTLPU session invocation " << (index + 1) << '/'
+                  << package_.invocations.size() << ": "
+                  << package_.invocations[index].name << std::endl;
+      run_invocation(index, drain_cycles);
+    }
+    run_host_lm_heads();
+    if (!recurrent_io_.empty()) {
+      auto next = ddr_inputs_;
+      for (const auto &[input, output] : recurrent_io_) {
+        auto snapshot = stored_output(output);
+        if (snapshot == previous.at(output))
+          throw std::logic_error("missing recurrent state update for " + output);
+        bool bound = false;
+        for (std::size_t i = 0; i < memory_plan_.invocations.size(); ++i) {
+          const auto &inv = package_.invocations.at(i);
+          const auto &program = package_.executables.at(inv.executable_index).program;
+          for (const auto &port : memory_plan_.invocations[i].inputs) {
+            if (port.value != input) continue;
+            // Host uploads use the original executable port, not a
+            // relocated on-chip binding from the residency planner.
+            const auto &dest = find_binding(program, BindingAccess::Input, port.binding_index);
+            if (port.transfer != SessionTransferKind::HostUpload || dest.paged_weight ||
+                dest.role == "prefetch.input")
+              throw std::invalid_argument("invalid recurrent input placement for " + input);
+            resolve_ddr_input(*snapshot, dest, program.hardware, 0);
+            bound = true;
+          }
+        }
+        if (!bound) throw std::invalid_argument("no consumer for recurrent input " + input);
+        next[input] = {std::move(snapshot), 0};
+      }
+      ddr_inputs_.swap(next);
+    }
+  } catch (...) {
+    ddr_outputs_.swap(previous);
+    throw;
   }
-  run_host_lm_heads();
 }
 
 const ModelPackage &ModelSession::package() const {

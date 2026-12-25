@@ -1376,6 +1376,11 @@
         if (tightFitConflict && (localSumRhs.count(ni) || pageSumReads.count({ni,idx,0}) || stripedProjectionPorts.count({ni,idx}) || stateFeedbackReads.count({ni,idx}) || repeatedProjectionRows.count({ni,idx}) ||
                                  convWindowReads.count({ni,idx}) || pairedProjectionReads.count({ni,idx})))
           throw GraphSramAllocationFailure("saved State read overlaps a simultaneous contraction port at "+node.name+" operand "+std::to_string(idx));
+        if (node.recurrent) {
+          reserveScanReaders(ni,idx,concurrentQueues);
+          for (auto queue:concurrentQueues)
+            if (overlap(p,queue)) tightFitConflict=true;
+        }
         if ((node.stagedInputs[idx] && !tightFitConflict) || (node.recurrent && idx == 5)) continue;
         if (auto paged=p.getAs<mlir::BoolAttr>("paged_weight"); paged && paged.getValue()) continue;
         bool alias = false;

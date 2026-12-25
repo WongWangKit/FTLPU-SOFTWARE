@@ -103,6 +103,10 @@ struct PanelTiming {
 enum class Scale { None, TileBf16, ResidentFp32 };
 
 constexpr unsigned run_count(Scale scale) { return 4 + (scale == Scale::TileBf16); }
+// One scale parameter and dequantization domain per group of 32 columns.
+constexpr unsigned fp8_run_count(unsigned width) {
+    return run_count(Scale::TileBf16) + 2 * (width / 32 - 1);
+}
 
 struct Launch {
     std::uint32_t parameter_cycle, load_cycle, compute_cycle, tokens;
@@ -168,7 +172,7 @@ inline PanelTiming append(MxmProgram& program, const Launch& t, Stripe stripe = 
     const bool grouped = parameter && t.format==rtl::WeightFormat::Fp8E4M3Fn && columns>32;
     if (grouped && (columns%32 || t.task || t.load_cycle-t.parameter_cycle!=1))
         throw std::invalid_argument("invalid native FP8 scale cadence");
-    const auto extra = (grouped ? 2*(columns/32-1) : 0) + (secondScaleAt ? 2 : 0) + sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
+    const auto extra = (grouped ? fp8_run_count(columns)-run_count(t.scale) : 0) + (secondScaleAt ? 2 : 0) + sweeps - 1 + (reduce ? std::min(2u, blocks - 1) : 0);
     if (program.runs.size() + run_count(t.scale) + extra > kMxmProgramMaxRuns)
         throw std::invalid_argument("native MXM program capacity/stream");
     if (!t.load_cycle || !t.tokens || !t.interval ||

@@ -449,7 +449,8 @@ bool preferMirroredTap(I ni) const {
   const auto users = consumersByValue.find({ni, 0});
   return users != consumersByValue.end() && llvm::any_of(users->second, [&](I id) {
            return id >= 0 && id < I(planner.nodes.size()) &&
-                  planner.nodes[id].residentActivationTileCommands;
+                  (planner.nodes[id].residentActivationTileCommands ||
+                   (planner.nodes[id].residentComputeRegion && planner.nodes[id].pairedColumnReader>=0));
          });
 }
 bool rotaryTileOverlap() const {
@@ -462,7 +463,8 @@ I wideWaveCapacity() const {
   // compute can overlap the next panel after its ingress lease ends.
   if (fc::target::NativeProjectionTiming::fits(s.target))
     return planner.mxmBufferOverlap && s.target.streams().streams_per_direction==32
-        ? std::min<I>(2,s.target.throughput().mxms_per_hemisphere) : 1;
+        ? std::min<I>(2,s.target.memory().hemispheres) *
+          std::min<I>(2,s.target.throughput().mxms_per_hemisphere) : 1;
   const auto &ports = s.target.streams();
   const I sides = s.target.memory().hemispheres, units = s.target.throughput().mxms_per_hemisphere;
   if (!planner.mxmBufferOverlap || sides != 2 ||

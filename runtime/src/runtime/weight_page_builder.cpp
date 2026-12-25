@@ -527,14 +527,14 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
         && binding.slices.size() == 8) {
         if (!rows || columns != 4)
             throw std::invalid_argument("kernel-4 binding requires [channels, 4]");
-        const auto blocks = (rows + 31) / 32;
+        const auto blocks = 1 + (rows - 1) / hardware.bytes_per_word;
         for (std::size_t channel = 0; channel < rows; ++channel)
             for (std::size_t tap = 0; tap < 4; ++tap)
                 for_each_hemisphere(binding, [&](std::uint16_t hemisphere) {
-                    const auto address = base + static_cast<std::uint32_t>(tap * blocks + channel / 32) * stride;
+                    const auto address = base + static_cast<std::uint32_t>(tap * blocks + channel / hardware.bytes_per_word) * stride;
                     for (std::size_t byte = 0; byte < 2; ++byte)
                         image.write(hemisphere, binding.slices[2 * tap + byte], address,
-                            static_cast<std::uint32_t>(channel % 32), data[(channel * 4 + tap) * 2 + byte]);
+                            static_cast<std::uint32_t>(channel % hardware.bytes_per_word), data[(channel * 4 + tap) * 2 + byte]);
                 });
         return image.finish();
     }

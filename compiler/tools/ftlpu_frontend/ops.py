@@ -253,6 +253,16 @@ class Operators:
                    for _ in range(repeats) for c in range(width)]
         return self.indexed(node.name, [x], [0] * len(indices), indices, spec)
 
+    @register(aten.expand.default)
+    def broadcast_rows(self, node, spec):
+        x = self.values[node.args[0]]
+        if (len(node.args) != 2 or len(spec["shape"]) != 2
+                or x["shape"] != [1, spec["shape"][1]]):
+            raise ValueError("expected a single row expanded along the first dimension")
+        rows, cols = spec["shape"]
+        return self.indexed(node.name, [x], (0 for _ in range(rows*cols)),
+                            (j for _ in range(rows) for j in range(cols)), spec)
+
     @register(aten.cat.default)
     def concat_rows(self, node, spec):
         values = [self.values[v] for v in node.args[0]]
@@ -310,6 +320,18 @@ class Operators:
                 or x["dtype"] != "f32" or spec["dtype"] != "f32"):
             raise ValueError("Softmax requires rank-2 FP32 and the last axis")
         return self.op(node.name, "softmax", [x], "axis=-1:i64,scale=1.0:f32,causal=false", **spec)
+
+    @register(aten.sigmoid.default, aten.softplus.default, aten.exp.default)
+    def unary_fp32(self, node, spec):
+        x = self.values[node.args[0]]
+        if len(spec["shape"]) != 2 or x["dtype"] != "f32" or spec["dtype"] != "f32":
+            raise ValueError("gate functions require FP32 matrices")
+        if len(node.args) != 1 or node.kwargs:
+            raise ValueError("expected default unary function parameters")
+        kind = {aten.sigmoid.default: "sigmoid", aten.softplus.default: "softplus",
+                aten.exp.default: "exp"}[node.target]
+        attrs = f'kind="{kind}",use_immediate=true,immediate=0.0:f32,reduce=false'
+        return self.op(node.name, "vector_alu", [x, x], attrs, **spec)
 
     @register(aten.silu.default)
     def silu(self, node, spec):

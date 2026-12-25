@@ -22,6 +22,7 @@ static void writeDeviceTaskImages(mlir::ModuleOp module,const std::filesystem::p
             // Match append_native_ws_tile: Load, Dequant, Compute, Backend,
             // plus Parameter for quantized weights. Budget each MXM separately.
             launches[scheduleField(op,"cycle")][scheduleField(op,"unit_id")]+=
+                fmt && fmt.getValue()=="fp8_e4m3fn" ? fc::matmul::fp8_run_count(fc::matmul::tile) :
                 fmt && fmt.getValue()=="raw_bf16" ? 4 : 5;
         }
         if (op->getName().getStringRef()=="ftlpu.schedule.timeline" && name &&

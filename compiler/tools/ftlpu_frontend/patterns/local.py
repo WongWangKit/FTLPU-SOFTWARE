@@ -1,4 +1,5 @@
 """Match closed, pure subgraphs. Their inputs may be shared with arbitrary consumers."""
+import math
 import operator
 
 import torch
@@ -50,6 +51,16 @@ def _packed_gate(root, captured, members):
             gate.meta["val"].dtype == up.meta["val"].dtype == torch.bfloat16)
 
 
+def _l2_rows():
+    # Match the FP32 sum and inverse square root before the only BF16
+    # rounding boundary. A mean or a norm clamped by max is different.
+    x = op("to.dtype", Var("x"), torch.float32)
+    norm = op("sum.dim_IntList", op("mul.Tensor", x, x), [-1], True)
+    inv = op("rsqrt.default", op("add.Tensor", norm, Var("epsilon")))
+    for value in (inv, op("mul.Tensor", inv, Var("scale"))):
+        yield "l2_norm", op("to.dtype", op("mul.Tensor", x, value), torch.bfloat16)
+
+
 def _hyper_connections():
     def wide(role):
         return op("to.dtype", Var(role), torch.float32)
@@ -70,7 +81,7 @@ def regions(nodes):
     """Match backwards before emitting anything. Never swallow a shared intermediate."""
     roots, internal = {}, set()
     patterns = {torch.ops.aten.mul.Tensor: list(_patterns()),
-                torch.ops.aten.to.dtype: list(_hyper_connections())}
+                torch.ops.aten.to.dtype: [*_l2_rows(), *_hyper_connections()]}
     for node in reversed(nodes):
         if node in internal:
             continue
@@ -85,6 +96,13 @@ def regions(nodes):
             if kind in ("hc_pre", "hc_post") and any(
                     v.meta["val"].dtype != torch.bfloat16 for v in captured.values()):
                 continue
+            if kind == "l2_norm":
+                x, eps, scale = captured["x"], captured["epsilon"], captured.get("scale", 1.)
+                if (not isinstance(x, torch.fx.Node) or x.meta["val"].ndim != 2
+                        or x.meta["val"].dtype != torch.bfloat16
+                        or any(type(v) not in (int, float) or not math.isfinite(v) for v in (eps, scale))
+                        or eps <= 0 or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
+                    continue
             if kind == "rms_norm":
                 # Collapsing several BF16 operations would drop intermediate rounding.
                 if any(n.meta["val"].dtype != torch.float32 for n in members):
@@ -94,7 +112,17 @@ def regions(nodes):
                     continue
             if kind in ("swiglu", "direct_swiglu"):
                 direct = kind == "direct_swiglu"
-                if _packed_gate(node, captured, members):
+                packed = _packed_gate(node, captured, members)
+                # Physical packing must not select the math. Two independent
+                # BF16 matrices have the same SiLU RNE and FP32 product as
+                # the packed case. Keep shared/irregular chunk views explicit.
+                pair = (captured["gate"], captured["up"])
+                y = node.meta["val"]
+                independent = (not direct and y.ndim == 2 and y.dtype == torch.bfloat16
+                               and all(isinstance(x, torch.fx.Node) and x.target != operator.getitem
+                                       and x.meta["val"].dtype == y.dtype and x.meta["val"].shape == y.shape
+                                       for x in pair))
+                if packed or independent:
                     activation, = (arg for arg in node.args if arg is not captured["up"])
                     inner = members - {node, activation}
                     if activation.meta["val"].dtype != torch.bfloat16 or any(
@@ -103,7 +131,7 @@ def regions(nodes):
                     captured["activation"] = activation
                     if direct:
                         captured["silu_algorithm"] = "direct_sigmoid"
-                    kind = "packed_swiglu"
+                    kind = "packed_swiglu" if packed else "swiglu"
                 elif direct:
                     continue
             roots[node] = (kind, captured, members)

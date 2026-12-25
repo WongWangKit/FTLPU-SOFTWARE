@@ -54,7 +54,7 @@ void requireKernelInput(Function f) {
         if (key=="ftlpu.delta_rule_geometry")
             throw std::runtime_error("generated GDN geometry on Kernel input: "+owner.str());
         if (key=="ftlpu.fp8_scale_parameter" || key=="ftlpu.fp8_scale_first_row" ||
-            key=="planned_page_columns" || key=="planned_page_widths")
+            key=="planned_page_columns" || key=="planned_page_widths" || key=="planned_page_k")
             throw std::runtime_error("generated FP8 page metadata on Kernel input: "+owner.str()+" "+key.str());
         if (key=="physical_ports" || key=="memory_plan" || key.ends_with("_allocations") ||
             key.ends_with("_placement") || plan::containsPhysicalPlacement(field))

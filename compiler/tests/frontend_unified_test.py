@@ -349,3 +349,22 @@ def test_convolution_history_and_recurrent_state(tokens):
     assert kernel.abi["outputs"][1]["state_input"] != kernel.abi["outputs"][2]["state_input"]
     with pytest.raises(ValueError, match="invalid state edge"):
         import_exported_program(program, state={"state": 2, "history": 1})
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_gated_block_preserves_state_edges_and_fp32_gates(tokens):
+    from fx_gdn_block import sample
+
+    model, inputs = sample(tokens, hidden=64, heads=1, dim=32)
+    ep = torch.export.export(model, inputs, strict=False)
+    kernel = import_exported_program(ep, state={"state": 1, "history": 2})
+    for op, count in (("depthwise_conv1d", 1), ("gated_delta_rule", 1),
+                      ("l2_norm", 2), ("rms_norm", 1)):
+        assert kernel.source.count("ftlpu.kernel." + op) == count
+    for op in ("sigmoid", "softplus", "exp"):
+        assert kernel.source.count(f'kind="{op}"') == 1
+    y, carry, history = kernel.abi["outputs"]
+    assert y["export_shape"] == [tokens, 64]
+    assert carry["export_shape"] == [64, 32] and carry["export_dtype"] == "torch.float32"
+    assert history["export_shape"] == [3, 128] and history["export_dtype"] == "torch.bfloat16"
+    assert carry["state_input"] != history["state_input"]

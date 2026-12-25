@@ -10,7 +10,19 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const int64_t rows=x.getDimSize(0);
     const auto kind=op.getKind();
     const bool reduce=squareSum || reduceAlongRows(op);
-    const bool square=squareSum || (chain.size()==1 && kind=="multiply" &&
+    // A single reader can square its operand in Q1, add an immediate
+    // in Q2 and optionally feed the Q3 reciprocal LUT without a spill.
+    auto secondStage=chain.size()>1?chain[1]:op;
+    const bool squareAdd=(chain.size()==2 || chain.size()==3) && !reduce &&
+        kind=="multiply" && !op.getUseImmediate() && op.getLhs()==op.getRhs() &&
+        x.getElementType().isF32() && z.getElementType().isF32() &&
+        op.getResult().getType().getElementType().isF32() &&
+        secondStage.getKind()=="add" && secondStage.getUseImmediate() &&
+        !secondStage.getReduce() && secondStage.getLhs()==op.getResult() &&
+        secondStage.getResult().getType().getElementType().isF32() &&
+        (chain.size()==2 || (tail.getKind()=="reciprocal" && tail.getUseImmediate() &&
+                             !tail.getReduce() && tail.getLhs()==secondStage.getResult()));
+    const bool square=squareSum || squareAdd || (chain.size()==1 && kind=="multiply" &&
         !op.getUseImmediate() && op.getLhs()==op.getRhs() && !reduce);
     const bool binary=!op.getUseImmediate() && kind!="cast" && !square;
     const bool fullL=x.getElementType().isF32(), fullR=binary && y.getElementType().isF32();
@@ -54,7 +66,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
             kind=="multiply" && tail.getKind()=="add" && tail.getUseImmediate() &&
             tail.getImmediate().isPosZero());
     }();
-    if (!inlineBasic && (chain.size()>2 || (chain.size()==2 && !squareSum &&
+    if (!squareAdd && !inlineBasic && (chain.size()>2 || (chain.size()==2 && !squareSum &&
         (tail.getLhs()!=op.getResult() || (!native::lutSuffix(tail.getKind())) ||
          !tail.getUseImmediate() || !op.getResult().getType().getElementType().isF32()))))
         return op.emitError("unsupported resident VXM chain");
@@ -81,7 +93,7 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     const bool shortReciprocal=reciprocal && !logarithm && !rsqrt && chain.size()==1 &&
         fullL && !binary && !narrow && !reduce &&
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.row_chain_scratch");
-    cfg.global.chain=((reciprocal && !shortReciprocal) || squareSum ||
+    cfg.global.chain=((reciprocal && !shortReciprocal) || squareSum || squareAdd ||
                       (inlineBasic && chain.size()>2))?1:0;
     const unsigned length=2u<<cfg.global.chain;
     std::fill_n(cfg.active.begin(),length,true);
@@ -132,6 +144,10 @@ mlir::LogicalResult emitResidentVectorStream(mlir::IRRewriter& r,
     if (!binary) command.immediate[0]=head?std::bit_cast<uint32_t>(op.getImmediate().convertToFloat()):0u;
     // Q0 forwards x and Q1 multiplies by Original. Only one MEM port reads x.
     if(square) { cfg.words[0]=32; cfg.words[1]=3; command.immediate[0]=0; }
+    if (squareAdd) {
+        cfg.words[2]=1|64;
+        command.immediate[2]=std::bit_cast<uint32_t>(secondStage.getImmediate().convertToFloat());
+    }
     resident.accumulate=reduce;
     resident.output_each=!reduce;
     resident.count=rows;

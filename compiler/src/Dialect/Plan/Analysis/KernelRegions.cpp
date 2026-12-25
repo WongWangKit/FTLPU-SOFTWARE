@@ -103,7 +103,7 @@ int64_t estimateProjectionPages(const target::LPUTargetModel &model,
         const int64_t bytes = items * mem.hemispheres * mxm.mxm_rows * k;
         const auto transfer = estimateProjectionTransferCycles(model, bytes);
         const int64_t slot = issued % 2;
-        const int64_t runs = taskAware ? items * fp8RunsPerItem(kTiles) : 0;
+        const int64_t runs = taskAware ? items * fp8RunsPerItem(kTiles,model.throughput().mxm_rows) : 0;
         const bool restart = taskAware && usedRuns + runs > int64_t(ftlpu::kMxmProgramMaxRuns);
         const bool taskStart = taskAware && (!usedRuns || restart);
         const auto launch = target::GraphWeightPaging::graph_launch_cycles;
@@ -166,7 +166,7 @@ int64_t estimateProjectionPages(const target::LPUTargetModel &model,
 static llvm::SmallVector<int64_t> imagePageWidths(const target::LPUTargetModel &model,
         int64_t n,int64_t k,int64_t item,int64_t maxColumns,Builder &builder) {
     const int64_t capacity=ftlpu::kMxmProgramMaxRuns /
-        fp8RunsPerItem(k/model.throughput().mxm_rows);
+        fp8RunsPerItem(k/model.throughput().mxm_rows,model.throughput().mxm_rows);
     const int64_t total=n/item;
     if (capacity<=0 || total<=capacity) return {};
     struct Path {
@@ -212,8 +212,24 @@ mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
     const int64_t groupCount=groups?groups.getInt():1;
     const int64_t n=w.getDimSize(0)/groupCount, k=w.getDimSize(1);
     const int64_t item=model.memory().hemispheres*model.throughput().mxm_rows;
-    const int64_t capacity=fp8PageItemCapacity(model,k,slotRows);
-    if (!capacity || item<=0) throw std::runtime_error("FP8 weight slot cannot hold a complete K reduction");
+    const auto tile=model.throughput().mxm_rows;
+    auto capacity=fp8PageItemCapacity(model,k,slotRows);
+    int64_t reduction=k;
+    if (!capacity && tile>32 && item>0) {
+        // A single native panel owns the same accumulator for every K page.
+        auto projection=llvm::dyn_cast<kernel::BlockFp8ProjectionOp>(op);
+        if (projection && !projection.getQuantizeActivation().value_or(true) &&
+            projection.getInput().getType().getDimSize(0)<=tile &&
+            target::NativeProjectionTiming::fits(model)) {
+            const int64_t stripes=model.attention_output_weight_slices().size();
+            if (stripes<=0 || tile%stripes)
+                throw std::runtime_error("invalid FP8 weight stripe geometry");
+            reduction=slotRows/(tile/stripes)*tile;
+            if (reduction>0 && reduction<k && fp8PageItemCapacity(model,reduction,slotRows))
+                capacity=1;
+        }
+    }
+    if (!capacity || item<=0) throw std::runtime_error("FP8 weight slot cannot hold a legal K reduction");
     const int64_t maxColumns=std::min(capacity,(n-1)/item+1)*item;
     int64_t columns=maxColumns;
     mlir::Builder b(op->getContext());
@@ -221,13 +237,14 @@ mlir::DictionaryAttr planFp8WeightPages(mlir::Operation *op,
     auto module=op->getParentOfType<mlir::ModuleOp>();
     auto policy=module->getAttrOfType<mlir::StringAttr>("ftlpu.projection_paging");
     auto input=mlir::cast<mlir::RankedTensorType>(op->getOperand(0).getType());
-    // Scope the first strategy to physical FP8/BF16 single-tile projections.
+    if (reduction!=k) attrs.set("k_per_page",b.getI64IntegerAttr(reduction));
+    // Estimate a full M tile only. Short inputs still use exact capacity planning.
     // Other traversals have different activation lifetimes or repeated reads.
     auto projection=llvm::dyn_cast<kernel::BlockFp8ProjectionOp>(op);
     if (projection && !projection.getQuantizeActivation().value_or(true) &&
         policy && (policy.getValue()=="bandwidth" || policy.getValue()=="bandwidth-local" ||
                    policy.getValue()=="bandwidth-uniform") && input.getRank()==2 &&
-        input.getDimSize(0)==model.throughput().mxm_rows && groupCount==1 &&
+        input.getDimSize(0)==model.throughput().mxm_rows && reduction==k &&
         input.getElementType().isBF16() && n%item==0 &&
         target::GraphWeightPaging::resolve(model,module->getAttrDictionary()).overlap) {
         llvm::SmallVector<mlir::Attribute> candidates, scores, timeline;
@@ -442,9 +459,15 @@ KernelRegions readGroups(ModuleOp plan, Function f, bool connected) {
             const int64_t width=page.getAs<IntegerAttr>("columns_per_page").getInt();
             const int64_t item=model->memory().hemispheres*model->throughput().mxm_rows;
             if (auto widths=page.getAs<DenseI64ArrayAttr>("page_widths"))
-                if (g!=1 || item<=0 || llvm::any_of(widths.asArrayRef(),[&](auto w){return w%item!=0;}))
-                    throw std::runtime_error("unaligned or grouped explicit FP8 weight pages");
-            if (!item || width%item || width/item>fp8PageItemCapacity(*model,weights.getDimSize(1),slotRows))
+                if (item<=0 || llvm::any_of(widths.asArrayRef(),[&](auto w){return w%item!=0;}))
+                    throw std::runtime_error("unaligned explicit FP8 weight pages");
+            const auto kPage=page.getAs<IntegerAttr>("k_per_page");
+            if (page.get("k_per_page")) {
+                auto expected=planFp8WeightPages(root,*model,slotRows);
+                if (!kPage || kPage!=expected.get("k_per_page") || width!=item || page.get("page_widths"))
+                    throw std::runtime_error("invalid FP8 accumulator page contract; regenerate the Plan");
+            }
+            if (!item || width%item || width/item>fp8PageItemCapacity(*model,kPage?kPage.getInt():weights.getDimSize(1),slotRows))
                 throw std::runtime_error("FP8 page exceeds the target weight slot; regenerate the Plan");
 
         }
@@ -927,14 +950,19 @@ mlir::DictionaryAttr linearProjectionConfig(kernel::MatmulOp op,int64_t tile,boo
     return flags.getDictionary(b.getContext());
 }
 
+static bool nativeProjectionTypes(kernel::MatmulOp op) {
+    auto lhs=op.getLhs().getType().getElementType(),rhs=op.getRhs().getType().getElementType();
+    auto out=op.getResult().getType().getElementType();
+    return (lhs.isBF16() || lhs.isF16()) && (rhs.isInteger(8) || isa<Float8E4M3FNType>(rhs)) &&
+           (out.isBF16() || out.isF16() || out.isF32());
+}
+
 static DictionaryAttr linearProjectionPorts(Function f,const target::LPUTargetModel &model) {
     const auto ops=f.getOps<kernel::MatmulOp>();
     if (f.front().getOperations().size()!=2 || !llvm::hasSingleElement(ops)) return {};
     auto op=*ops.begin();
-    auto lhs=op.getLhs().getType().getElementType(),rhs=op.getRhs().getType().getElementType();
+    if (!nativeProjectionTypes(op)) return {};
     auto out=op.getResult().getType().getElementType();
-    if (!(lhs.isBF16() || lhs.isF16()) || !(rhs.isInteger(8) || isa<Float8E4M3FNType>(rhs)) ||
-        !(out.isBF16() || out.isF16() || out.isF32())) return {};
     const int64_t tile=model.throughput().mxm_rows,m=op.getM(),n=op.getN(),k=op.getK();
     if (tile<8 || tile%8 || m<=0 || n<=0 || k<=0 || (m>tile && m%tile) || n%(2*tile) || k%tile)
         throw std::runtime_error("unaligned W8A16 projection port shape");
@@ -955,9 +983,9 @@ static DictionaryAttr linearProjectionPorts(Function f,const target::LPUTargetMo
     return ports.getDictionary(b.getContext());
 }
 
-// One superlane carries 32 neighbouring channels. Scratch is private to a
+// A word carries one target-width group of neighbouring channels. Scratch is private to a
 // tile, but its fan-out and the direction of each drain are part of the ABI.
-static ArrayAttr depthwiseResources(Function f) {
+static ArrayAttr depthwiseResources(Function f,const target::LPUTargetModel &model) {
     Builder b(f.getContext());
     SmallVector<Attribute> tables;
     auto legacy=f->getAttrOfType<BoolAttr>("ftlpu.depthwise_conv_distributed_output");
@@ -966,7 +994,7 @@ static ArrayAttr depthwiseResources(Function f) {
         const int64_t tokens=type.getDimSize(0),channels=type.getDimSize(1);
         const bool bf16=type.getElementType().isBF16(), distributed=legacy && legacy.getValue();
         if (tokens<=0 || channels<=0) throw std::runtime_error("expected static Conv1D tile");
-        const int64_t blocks=1+(channels-1)/32, taps=conv.getKernelSize();
+        const int64_t blocks=1+(channels-1)/model.memory().bytes_per_word, taps=conv.getKernelSize();
         int64_t words,paddedWords,weightWords;
         if (taps<=0 || llvm::MulOverflow(tokens,blocks,words) ||
             llvm::MulOverflow(taps,blocks,weightWords) ||
@@ -1061,8 +1089,7 @@ static ArrayAttr argumentPorts(BlockArgument arg, Function f, const target::LPUT
         add("delta_rule_port");
     if (!arg.use_empty() && llvm::all_of(arg.getUses(),[](OpOperand &u) {
             auto m=dyn_cast<kernel::MatmulOp>(u.getOwner());
-            return m && m.getLhs().getType().getElementType().isBF16() && m.getRhs().getType().getElementType().isInteger(8) &&
-                   (m.getResult().getType().getElementType().isBF16() || m.getResult().getType().getElementType().isF32());
+            return m && nativeProjectionTypes(m);
         })) add("w8a16_projection_port");
     if (!arg.use_empty() && llvm::all_of(arg.getUses(),[](OpOperand &u){
             return isa<kernel::VectorAluOp,kernel::ScaledMatvecOp>(u.getOwner());
@@ -1835,7 +1862,7 @@ OwningOpRef<ModuleOp> planNativeFunction(Function f, DictionaryAttr resident) {
     if (auto roles=fixedResourceNames(f)) (*plan)->setAttr("ftlpu.plan.fixed_port_roles",roles);
     if (!resident) if (auto ports=linearProjectionPorts(f,*model)) (*plan)->setAttr("ftlpu.plan.projection_ports",ports);
     if (auto roles=deltaRuleResources(f,*model)) (*plan)->setAttr("ftlpu.plan.delta_rule_resources",roles);
-    if (auto roles=depthwiseResources(f)) (*plan)->setAttr("ftlpu.plan.depthwise_resources",roles);
+    if (auto roles=depthwiseResources(f,*model)) (*plan)->setAttr("ftlpu.plan.depthwise_resources",roles);
     if (auto roles=rmsNormResources(f,*model)) (*plan)->setAttr("ftlpu.plan.rms_resources",roles);
     if (auto roles=l2Resources(f,*model)) (*plan)->setAttr("ftlpu.plan.l2_resources",roles);
     if (auto stages=ordinaryVectorChains(f,*model)) (*plan)->setAttr("ftlpu.plan.vector_chains",stages);
@@ -1915,7 +1942,7 @@ NativeBinding bindNativeFunction(ModuleOp plan, Function f, DictionaryAttr resid
         throw std::runtime_error("saved projection port geometry conflicts with Kernel");
     if (plan->getAttr("ftlpu.plan.delta_rule_resources")!=deltaRuleResources(f,*model))
         throw std::runtime_error("saved GDN strategy or port geometry conflicts with Kernel or target");
-    if (plan->getAttr("ftlpu.plan.depthwise_resources")!=depthwiseResources(f))
+    if (plan->getAttr("ftlpu.plan.depthwise_resources")!=depthwiseResources(f,*model))
         throw std::runtime_error("saved Conv1D port geometry conflicts with Kernel");
     if (plan->getAttr("ftlpu.plan.rms_resources")!=rmsNormResources(f,*model))
         throw std::runtime_error("saved RMSNorm strategy or ports conflict with Kernel or target");

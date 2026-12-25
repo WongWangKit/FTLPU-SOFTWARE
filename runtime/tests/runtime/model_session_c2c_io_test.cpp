@@ -109,6 +109,19 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     const auto elapsed = system->cycle() - beginCycle;
     if (session.stats().c2c_ingress_cycles + session.stats().c2c_egress_cycles > elapsed)
         throw std::runtime_error("C2C I/O accounting added absolute clocks instead of elapsed cycles");
+    session.bind_recurrent_io("input","output");
+    session.run();
+    std::vector<std::uint8_t> zero(input.size(),0);
+    session.set_input("input",zero);
+    for (int step=0;step<2;++step) {
+        session.run();
+        if (session.ddr_input_segments().empty() || session.value("output")!=input)
+            throw std::runtime_error("recurrent DMA did not preserve the previous step");
+    }
+    session.reset_states();
+    session.run();
+    if (!session.ddr_input_segments().empty() || session.value("output")!=zero)
+        throw std::runtime_error("recurrent reset retained a stale DDR version");
 }
 
 void test_mixed_bank_output_pieces()

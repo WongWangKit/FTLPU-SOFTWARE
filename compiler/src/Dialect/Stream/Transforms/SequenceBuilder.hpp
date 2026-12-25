@@ -103,9 +103,10 @@ public:
     }
     void convolution(tensor::DepthwiseConv1DTaskOp task) {
         const auto ty=task.getInput().getType();
-        if(target.memory().bytes_per_word!=32 || !ty.getElementType().isBF16())
-            throw std::runtime_error("kernel4 tap binding requires BF16 and a 32-lane word");
-        const auto rows=ty.getDimSize(0),blocks=(ty.getDimSize(1)+31)/32;
+        const int64_t word=target.memory().bytes_per_word;
+        if(word<=0 || !ty.getElementType().isBF16())
+            throw std::runtime_error("kernel4 tap binding requires BF16 and a valid word width");
+        const auto rows=ty.getDimSize(0),blocks=1+(ty.getDimSize(1)-1)/word;
         auto x=port(task.getInputAllocations()),w=port(task.getWeightAllocations());
         auto out=port(task.getResultAllocations());
         auto scratch=task.getScratchAllocations();

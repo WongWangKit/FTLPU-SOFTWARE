@@ -84,7 +84,18 @@ std::vector<Tensor> splitDeltaHeads(const std::string &name,const std::vector<Te
       Tensor y,next;y.shape=a.shape;y.dtype=a.dtype;next.shape=stateIn.shape;next.dtype=stateIn.dtype;
       auto tag=name+".head"+std::to_string(head);
       if(tokens!=x[0].shape[0]) tag+=".t"+std::to_string(first);
-      auto result=add(tag,source,{get(0,k),get(1,k),a,get(3,1),get(4,1),stateIn},{y,next});
+      auto q=get(0,k),key=get(1,k);
+      const I lanes=target.memory().bytes_per_word;
+      // A large external scan cannot pre-expand every Q and K scalar
+      // into a mirrored word. Broadcast each compact tile at first use.
+      if (lanes>32 && k<=lanes && x[0].shape[0]>1 && heads*k*x[0].shape[0]>target.memory().words_per_bank) {
+        if (q.external()) q=join(q,tag+".query",true);
+        if (key.external()) key=join(key,tag+".key",true);
+      }
+      auto result=add(tag,source,{q,key,a,get(3,1),get(4,1),stateIn},{y,next});
+      // A completed scan exposes both the output and the next FP32
+      // state in MEM. A device-task cut is safe only between scans.
+      nodes.back().function->setAttr("ftlpu.imem_drain_after",b.getUnitAttr());
       windows.push_back(result[0]);
       stateIn=result[1];
     }

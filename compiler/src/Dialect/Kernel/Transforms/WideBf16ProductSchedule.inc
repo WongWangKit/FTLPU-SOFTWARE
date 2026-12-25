@@ -1,4 +1,5 @@
 I wideCandidateFirst(I ni) const {
+  if (fc::target::NativeProjectionTiming::fits(s.target)) return ni-nativeWideSlot(ni);
   auto prev=wideProductLanes.find(ni-1);
   if (prev==wideProductLanes.end() || !prev->second.direct || planner.nodes[ni].inputs.size()!=2)
     return ni;
@@ -51,8 +52,12 @@ void planWideBf16Product(I ni) {
   node.stagedInputs.assign(node.inputs.size(),false);
   I first=wideCandidateFirst(ni);
   const bool native=fc::target::NativeProjectionTiming::fits(s.target);
-  std::string hemisphere=!native && (ni-first)%2?"west":"east";
-  if (hemisphere=="west" && llvm::any_of(node.inputs,[&](const Tensor &t){return wideWordReads(t,hemisphere).empty();})) {
+  const I locals=std::min<I>(2,s.target.throughput().mxms_per_hemisphere);
+  const bool west=native ? ni-first>=locals : (ni-first)%2;
+  std::string hemisphere=west?"west":"east";
+  if (west && (llvm::any_of(node.inputs,[&](const Tensor &t){return wideWordReads(t,hemisphere).empty();}) ||
+      graphNativeReadPorts.at({ni,0})!="read_mxm_fifo_words" ||
+      graphNativeReadPorts.at({ni,1})!="read_mxm_fifo_words")) {
     first=ni;
     hemisphere="east";
   }
@@ -77,6 +82,7 @@ void planWideBf16Product(I ni) {
   wideProductLanes.emplace(ni,WideProductLane{first,ni-first,direct});
   // Prefer independent write ports. Under SRAM pressure the timing pass
   // can serialize aliases using the actual slice intervals.
+  const auto drain=native?hemisphere:"east";
   auto waveBusy=busy;
   for (I peer=first;peer<ni;++peer) {
     waveBusy.push_back(planner.nodes[peer].out.front());
@@ -85,9 +91,9 @@ void planWideBf16Product(I ni) {
   }
   if (ni>first) {
     try {
-      node.out.push_back(allocate({ni,0},node.outputs[0],"east",1,{},waveBusy));
+      node.out.push_back(allocate({ni,0},node.outputs[0],drain,1,{},waveBusy));
       return;
     } catch (const GraphSramAllocationFailure &) {}
   }
-  node.out.push_back(allocate({ni,0},node.outputs[0],"east",1,{},busy));
+  node.out.push_back(allocate({ni,0},node.outputs[0],drain,1,{},busy));
 }

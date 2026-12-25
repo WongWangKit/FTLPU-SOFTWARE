@@ -43,7 +43,10 @@ class SequenceEmitter {
         }
         validate(a,n); if(b)validate(b,n); validate(out,reduce?1:n);
         if (b)for(int i=0;i<a.bytes();++i)for(int j=0;j<b.bytes();++j)
-            if(a.slice(i)==b.slice(j))throw std::runtime_error("NVX1 overlapping binary MEM readers");
+            if(a.slice(i)==b.slice(j))throw std::runtime_error(
+                "NVX1 overlapping binary MEM readers, opcode="+std::to_string(opcode)+
+                " slice="+std::to_string(a.slice(i))+" lhs_row="+std::to_string(a.field("base_row")+a.row)+
+                " rhs_row="+std::to_string(b.field("base_row")+b.row)+" count="+std::to_string(n));
         const bool narrow=out.bytes()==2;
         if(narrow && (opcode || b || reduce || lut))
             throw std::runtime_error("NVX1 BF16 write needs a pure conversion frame");

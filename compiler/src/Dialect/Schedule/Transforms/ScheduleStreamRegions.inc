@@ -399,7 +399,11 @@
       llvm::outs() << "plan " << ni << " " << node.name << "\n";
       s.transportPhase=node.name;
       s.transportReason="consumer_layout_conversion";
-      s.consumerMulticast=nativeRmsNorm;
+      auto multicast=planner.policies.getAs<mlir::BoolAttr>("ftlpu.passive_sr_multicast");
+      s.consumerMulticast=nativeRmsNorm ||
+          (node.pairedColumnReader>=0 && node.inputs.size()==2 &&
+           node.inputs.front().dtype=="bf16" && node.inputs.back().dtype=="bf16" &&
+           s.target.streams().streams_per_direction>=22 && (!multicast || multicast.getValue()));
       emitProjectionReplicas(ni);
       if(node.projectionSolvePeer>ni) {
         prepare(ni,prepared);
@@ -763,7 +767,7 @@
       const auto frames=node.function.getOps<fc::schedule::NativeVxmFramesOp>();
       const bool serialFrame=tightSerial && !tightNorm && weightPingPong &&
           relocated.empty() && !residentAttention &&
-          node.pairedColumnReader>=0 && graphRegion && graphRegion->node==ni &&
+          (node.pairedColumnReader>=0 || node.residentComputeRegion) && graphRegion && graphRegion->node==ni &&
           node.activationWindow<0 && activeActivationPage<0 &&
           !node.projectionConvReady && !node.projectionVectorMember &&
           !node.deviceTaskDrain && !node.opensActivationWindow &&

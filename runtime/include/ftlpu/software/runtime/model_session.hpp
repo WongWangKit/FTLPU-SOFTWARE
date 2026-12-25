@@ -105,6 +105,9 @@ public:
     std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
     void bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
                         std::uint64_t logical_byte_offset);
+    // Connect external state values between successive run() calls. All
+    // declared edges advance together after the last successful invocation.
+    void bind_recurrent_io(const std::string& input, const std::string& output);
     const auto& ddr_input_segments() const { return ddr_input_segments_; }
     void trace_ddr_store_imem(std::ostream& output);
     void load_file(const std::filesystem::path& path);
@@ -250,6 +253,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<StoredDdrBinding>> ddr_outputs_;
     std::unordered_map<std::string,
         std::pair<std::shared_ptr<const StoredDdrBinding>, std::uint64_t>> ddr_inputs_;
+    std::map<std::string,std::string> recurrent_io_;
     std::vector<std::pair<std::uint32_t,C2cWeightSegment>> ddr_input_segments_;
     std::size_t c2c_bytes_per_stream_per_cycle_{0};
     std::optional<std::uint32_t>
