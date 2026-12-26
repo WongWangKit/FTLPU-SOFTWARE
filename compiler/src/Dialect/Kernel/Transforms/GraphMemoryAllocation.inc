@@ -57,6 +57,29 @@
     bool knownAccesses=key.first>=0 && key.first<I(planner.nodes.size())
         && bool(planner.nodes[key.first].module);
     if(key.first>=0)accesses.push_back(accessStage(key.first));
+    // A depthwise coefficient table is uploaded before the graph and
+    // remains live through the final use. It occupies its eight read
+    // queues only while the consuming filters run. Include every use
+    // of this argument view, including repeated and parallel stages.
+    if (key.first==-2 && prototype && text(prototype,"kind")=="fp16_depthwise_kernel4" &&
+        planner.isArgument(t) && t.sourceContiguous) {
+      bool exact=true;
+      for (I i=0;i<I(planner.nodes.size());++i) {
+        const auto &reader=planner.nodes[i];
+        for (I j=0;j<I(reader.inputs.size());++j) {
+          const auto &arg=reader.inputs[j];
+          if (!arg.external() || arg.constant!=t.constant) continue;
+          if (!arg.sourceContiguous) {exact=false;break;}
+          if (arg.sourceOffset>=t.sourceOffset+t.size() || t.sourceOffset>=arg.sourceOffset+arg.size()) continue;
+          if (!reader.module || reader.projectionConvGroup>=0 || j>=I(reader.in.size()) ||
+              !reader.in[j] || text(reader.in[j],"kind")!="fp16_depthwise_kernel4" ||
+              arg.sourceOffset!=t.sourceOffset || arg.shape!=t.shape) {exact=false;break;}
+          accesses.push_back(accessStage(i));
+        }
+        if (!exact) break;
+      }
+      knownAccesses=exact && !accesses.empty() && dead<I(planner.nodes.size());
+    }
     const auto users=consumersByValue.find(key);
     if (key.first>=0 && users!=consumersByValue.end())
       for (I user:users->second) {
@@ -618,7 +641,7 @@
     // Operator-private queues are concurrent at production, not for the
     // entire residency of the retained result. Unknown/external requests
     // retain their conservative interval.
-    const auto producerAccess=knownAccesses?accessStage(key.first)
+    const auto producerAccess=knownAccesses && key.first>=0?accessStage(key.first)
         :fc::analysis::MemoryAccessInterval{born,dead+1};
     if (auto peers=directReadQueuePeers.find(key); peers!=directReadQueuePeers.end())
       for (Key peer:peers->second)

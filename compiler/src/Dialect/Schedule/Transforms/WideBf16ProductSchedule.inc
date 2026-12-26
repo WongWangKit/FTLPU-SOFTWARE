@@ -100,19 +100,25 @@ void emitWideBf16Product(I ni) {
     // Do not merge equal-shaped operands with different physical runs.
     bool multicast=false;
     const I sibling=ni+(local?-1:1);
-    if (native && locals==2 && blocks==1 && wave && wideProductLanes.count(sibling) &&
+    if (native && locals==2 && wave && wideProductLanes.count(sibling) &&
         wideProductLanes.at(sibling).first==lane.first) {
       const auto &other=wideProductReads.at(sibling);
       const auto &peer=planner.nodes.at(sibling);
-      const auto peerPanel=nativePanelReads(other[1],peer.inputs[1].shape[0]);
-      multicast=peer.outputs.front().shape[0]==rows && a.size()==other[0].size() &&
-          !overlap(dest,peer.out.front()) && !shared(a,b) && !shared(a,peerPanel) &&
-          std::equal(a.begin(),a.end(),other[0].begin(),[](const auto &x,const auto &y) {
+      const auto peerPanel=nativePanelReads(other[2*k+1],peer.inputs[2*k+1].shape[0]);
+      // Every page must agree before sharing a reduction. Both units
+      // then keep their FP32 accumulators and advance to each K panel
+      // together, even if the previous panel used a different MEM bank.
+      multicast=peer.outputs.front().shape[0]==rows && !overlap(dest,peer.out.front());
+      for (I i=0;i<2*blocks && multicast;i+=2) {
+        const auto &x=operands[i];
+        multicast=x.size()==other[i].size() && !shared(x,operands[i+1]) && !shared(x,other[i+1]) &&
+          std::equal(x.begin(),x.end(),other[i].begin(),[](const auto &x,const auto &y) {
             return x.home==y.home && x.address==y.address && x.beat==y.beat &&
                    x.count==y.count && x.stride==y.stride;
           });
+      }
       if (multicast) {
-        const I start=wideWaveStart+std::max(weightLead,lead(peerPanel,E::MxmWeight));
+        const I start=(k?previousCompute+rows:wideWaveStart)+std::max(weightLead,lead(peerPanel,E::MxmWeight));
         load=start+local*fc::matmul::tile;
         compute=std::max(start+I(fc::matmul::tile)+fill,wideWaveStart+activationLead);
         activation=8;
@@ -133,7 +139,7 @@ void emitWideBf16Product(I ni) {
       // Reserve both raw ingress wires together, independently of the
       // backing SRAM slices. They can only feed one distinct weight panel.
       if (native) access.emplace_back(WidePort{side,-1},load,load+fc::matmul::tile);
-      for (I id:slices(dest)) {
+      if (k+1==blocks) for (I id:slices(dest)) {
         const I wr=compute+writeDelay(id);
         access.emplace_back(WidePort{native?side:0,id},wr,wr+rows);
       }

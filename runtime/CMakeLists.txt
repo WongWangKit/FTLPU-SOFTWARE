@@ -423,6 +423,10 @@ target_link_libraries(model_session_c2c_io_test PRIVATE ftlpu_software)
 add_test(
     NAME model_session_c2c_io_test
     COMMAND $<TARGET_FILE:model_session_c2c_io_test>)
+add_test(NAME model_session_dual_state_test
+    COMMAND $<TARGET_FILE:model_session_c2c_io_test> --dual-state)
+set_tests_properties(model_session_dual_state_test PROPERTIES
+    ENVIRONMENT "FTLPU_SESSION_VALIDATE_FP16=1")
 add_test(NAME model_session_c2c_high_bandwidth_readback_test
     COMMAND $<TARGET_FILE:model_session_c2c_io_test> --high-bandwidth)
 

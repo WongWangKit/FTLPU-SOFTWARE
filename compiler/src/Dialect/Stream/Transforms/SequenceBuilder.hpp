@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/compiler/Dialect/Plan/Analysis/recurrent_scan.hpp"
 #include "ftlpu/compiler/Dialect/Stream/Analysis/vector_port.hpp"
 namespace ftlpu::compiler::stream_lowering {
 // The Tensor stage owns all addresses. Record row domains before any timing
@@ -83,20 +84,32 @@ public:
         auto out=port(task.getOutputAllocations()),next=port(task.getFinalStateAllocations());
         auto scratch=task.getScratchAllocations();
         auto scaled=port(scratch),outer=port(scratch,1),sum=port(scratch,2),delta=port(scratch,3);
-        // State [H*K,V] is column-major in MEM words. Keep all K terms
-        // ordered inside a single FP32 feedback sequence for each V word.
+        // The outer product is dead during both reductions. Its K-row
+        // workspace holds the FP32 partials without aliasing the carry.
+        const plan::RecurrentScanReduction reduction(k,v,truncate);
+        auto dot=[&](Port column,Port matrix,Port dest) {
+            if(!reduction.partials) {
+                frame(3,column,read(matrix),dest,k,true);
+                return;
+            }
+            for(int64_t i=0;i<reduction.partials;++i) {
+                const auto first=i*reduction.group;
+                frame(3,column.at(first),matrix.at(first),outer.at(i),reduction.group,true);
+            }
+            frame(3,outer,{},dest,reduction.partials,true,1.f);
+        };
         for(int64_t t=0;t<tokens;++t)for(int64_t head=0;head<h;++head)
             for(int64_t c=0;c<columns;++c) {
                 const auto gate=t*h+head;
                 const auto i=(c*h+head)*k, j=(head*columns+c)*tokens+t;
                 auto l=key.at(gate*k),y=next.at(i);
                 frame(3,read((t?next:state).at(i)),read(d.at(gate,0)),scaled,k);
-                frame(3,l,read(scaled),sum,k,true);
+                dot(l,scaled,sum);
                 frame(2,value.at(j),read(sum),delta,1);
                 frame(3,read(delta),read(beta.at(gate)),sum,1);
                 frame(3,l,read(sum.at(0,0)),outer,k);
                 frame(1,read(scaled),read(outer),y,k);
-                frame(3,q.at(gate*k),read(y),delta,k,true);
+                dot(q.at(gate*k),y,delta);
                 frame(0,delta,{},out.at(j),1);
             }
         finish({q,key,value,d,beta,state},{out,next});

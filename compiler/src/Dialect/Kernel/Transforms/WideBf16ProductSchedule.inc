@@ -77,7 +77,7 @@ void planWideBf16Product(I ni) {
     for (const auto &run:reads) if (!llvm::is_contained(busy,run.home)) busy.push_back(run.home);
     operands.push_back(std::move(reads));
   }
-  const bool direct=node.inputs.size()==2 && !llvm::is_contained(node.stagedInputs,true);
+  const bool direct=(native || node.inputs.size()==2) && !llvm::is_contained(node.stagedInputs,true);
   if (!direct) first=ni;
   wideProductLanes.emplace(ni,WideProductLane{first,ni-first,direct});
   // Prefer independent write ports. Under SRAM pressure the timing pass

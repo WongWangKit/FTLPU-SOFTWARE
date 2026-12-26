@@ -393,10 +393,12 @@
       std::vector<std::vector<Key>> inputs;
       while (I(inputs.size())<capacity && first+I(inputs.size())<count) {
         const auto &op=planner.nodes[first+inputs.size()];
-        if (!op.planarBf16Product || op.inputs.size()!=2) break;
+        if (!op.planarBf16Product || op.inputs.size()!=planner.nodes[first].inputs.size()) break;
         auto sources=op.inputs[0].refs.producers();
-        auto other=op.inputs[1].refs.producers();
-        sources.insert(sources.end(),other.begin(),other.end());
+        for (size_t i=1;i<op.inputs.size();++i) {
+          auto other=op.inputs[i].refs.producers();
+          sources.insert(sources.end(),other.begin(),other.end());
+        }
         if (llvm::any_of(sources,[&](Key k){return k.first>=first;})) break;
         inputs.push_back(std::move(sources));
       }

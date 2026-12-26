@@ -108,8 +108,9 @@ class ImportContext(Operators):
                     raise ValueError("nonfinite attention sinks")
                 q, k = self.values[c["q"]], self.values[c["k"]]
                 values = ", ".join(f"{s:.9e}" for s in sinks.tolist())
-                attrs = (f'scale={d**-.5:.9e}:f32,causal={str("window" in c).lower()},'
-                         f'query_position=0:i64,attention_sinks=array<f32: {values}>')
+                causal = "window" in c or "position" in c
+                attrs = (f'scale={d**-.5:.9e}:f32,causal={str(causal).lower()},'
+                         f'query_position={c.get("position", 0)}:i64,attention_sinks=array<f32: {values}>')
                 if "window" in c:
                     attrs += f',sliding_window={c["window"]}:i64'
                 return self.op(node.name, kind, [q, k, k], attrs, **spec)

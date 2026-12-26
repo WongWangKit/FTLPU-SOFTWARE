@@ -1,4 +1,6 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ddr_handoff.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -6,13 +8,18 @@
 #include <memory>
 
 using namespace ftlpu::software::runtime;
+using namespace ftlpu::software::runtime::test;
 namespace fs = std::filesystem;
 
-static int runPackage(const fs::path& executable,const fs::path& inputList,const fs::path& dir) {
+static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::path& executable,
+                       const fs::path& inputList,const fs::path& dir) {
+    const std::string_view architecture=ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered";
+    if (const auto* requested=std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
+        requested && *requested && architecture!=requested)
+        throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
+    std::cout<<"sxm_architecture="<<architecture<<'\n';
     auto package=read_model_package(executable);
     if (package.executables.empty()) throw std::invalid_argument("empty model package");
-    auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
-        ftlpu::SystemHardwareConfiguration{});
     const auto count=package.invocations.size();
     std::vector<std::string> paths;
     std::ifstream listing(inputList);
@@ -27,10 +34,22 @@ static int runPackage(const fs::path& executable,const fs::path& inputList,const
         if (ref==first.end()) throw std::logic_error("missing first-task external input");
         inputs.emplace(value.name,paths.at(ref->binding_index));
     }
-    ModelSession session(*chip);
     session.enable_execution_trace();
-    session.load(std::move(package));
+    session.load(std::move(package),handoff.next_address);
+    std::ofstream storeTrace;
+    if (!handoff.requested.empty()) {
+        storeTrace.open(dir/"actual.ddr_store_icu.tsv");
+        storeTrace.exceptions(std::ios::badbit|std::ios::failbit);
+        session.trace_ddr_store_imem(storeTrace);
+    }
+    for (const auto index : handoff.requested)
+        session.retain_output_in_ddr("output"+std::to_string(index));
     for (const auto& [name,path]:inputs) {
+        if (path.starts_with("@ddr:")) {
+            auto [output,offset]=parse_ddr_reference(path);
+            session.bind_ddr_input(name,handoff.stored.at(output),offset);
+            continue;
+        }
         std::ifstream file(path,std::ios::binary);
         if (!file) throw std::runtime_error("missing input "+path);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),{});
@@ -55,6 +74,9 @@ static int runPackage(const fs::path& executable,const fs::path& inputList,const
         if (stats.device_copies || stats.host_operations || (i+1<count && stats.host_downloads))
             throw std::runtime_error("unexpected data transfer or host operation");
     }
+    const auto& totals=session.stats();
+    std::cout<<"execution_epochs="<<totals.execution_epochs
+             <<" weight_page_prefetches="<<totals.weight_page_prefetches<<'\n';
     // This trace contains all invocations. Rewriting every previous event
     // after each image makes large resident runs quadratic in trace I/O.
     // On failure the catch above still publishes the partial trace.
@@ -64,6 +86,29 @@ static int runPackage(const fs::path& executable,const fs::path& inputList,const
         std::ofstream out(dir/(v.name+".bin"),std::ios::binary);
         out.exceptions(std::ios::badbit|std::ios::failbit);
         out.write(reinterpret_cast<const char*>(data.data()),data.size());
+    }
+    if (!handoff.requested.empty() || !handoff.stored.empty())
+        save_handoff(session,handoff,dir/"actual.ddr_handoff.tsv");
+}
+
+static int runPackages(int argc,char** argv) {
+    if (argc<5 || (argc-2)%3)
+        throw std::invalid_argument("--package expects one or more package, input list, directory triples");
+    HandoffContext handoff;
+    handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
+        ftlpu::SystemHardwareConfiguration{});
+    ModelSession session(*handoff.dma);
+    for (int i=2;i<argc;i+=3) {
+        handoff.requested.clear();
+        if (i+3<argc) {
+            std::ifstream next(argv[i+4]);
+            for (std::string line;std::getline(next,line);) {
+                if (!line.empty() && line.back()=='\r') line.pop_back();
+                if (line.starts_with("@ddr:")) handoff.requested.insert(parse_ddr_reference(line).first);
+            }
+            if (handoff.requested.empty()) throw std::invalid_argument("missing next package state references");
+        }
+        runPackage(session,handoff,argv[i],argv[i+1],argv[i+2]);
     }
     return 0;
 }
@@ -86,7 +131,7 @@ int main(int argc, char** argv) try {
         std::cout << "resident launch probe cycles=" << cycles << '\n';
         return 0;
     }
-    if (argc==5 && std::string_view(argv[1])=="--package") return runPackage(argv[2],argv[3],argv[4]);
+    if (argc>=2 && std::string_view(argv[1])=="--package") return runPackages(argc,argv);
     if (argc != 6) throw std::invalid_argument("expected producer consumer x y result-directory");
     ModelPackage package;
     package.model_name = "resident_pair";

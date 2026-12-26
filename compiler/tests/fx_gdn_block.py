@@ -1,8 +1,13 @@
 """Synthetic BF16 gated delta block for testing the public frontend and state edges."""
+import argparse
+import json
+from pathlib import Path
+
 import torch
 from torch.nn import functional as F
 
 from fx_gated_delta_rule_test import Recurrence
+from run_fx_device import run_device, verify_state_handoff
 
 
 class GatedDeltaBlock(Recurrence):
@@ -53,3 +58,47 @@ def sample(tokens, hidden=2048, heads=16, dim=128):
               (.1*torch.randn(3, 4*heads*dim)).bfloat16(),
               .01*torch.randn(2*heads*dim, dim))
     return model, inputs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("build", "target", "out"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--tokens", type=int, default=32)
+    parser.add_argument("--decode-steps", type=int, default=2)
+    parser.add_argument("--verify-ddr", action="store_true", help="also replay all packages in one ModelSession")
+    parser.add_argument("--small", action="store_true", help="use H64, QK1/V2, D32")
+    args = parser.parse_args()
+    if args.tokens < 1 or args.decode_steps < int(args.verify_ddr):
+        parser.error("invalid sequence length")
+    torch.manual_seed(123)
+    model, (x, history, state) = sample(args.tokens, *((64, 1, 32) if args.small else (2048, 16, 128)))
+    # Keep the reference state independent, including after a successful
+    # approximate comparison. Only the device state feeds the next call.
+    ref_history, ref_state = history, state
+    stages = []
+    for step in range(args.decode_steps + 1):
+        folder = args.out / ("prefill" if not step else f"decode{step}")
+        if step:
+            x = (.1*torch.randn(1, x.shape[1])).bfloat16()
+        with torch.no_grad():
+            y, ref_state, ref_history = model(x, ref_history, ref_state)
+        paths = run_device(model, (x, history, state), build=args.build, target=args.target,
+                           out=folder, state={"state": 1, "history": 2}, device_tasks=True)
+        stages.append(folder)
+        refs = (y, ref_state, ref_history)
+        actual = tuple(torch.frombuffer(bytearray(path.read_bytes()), dtype=ref.dtype).reshape(ref.shape)
+                       for path, ref in zip(paths, refs, strict=True))
+        errors = [float((a.float()-r.float()).abs().max()) for a, r in zip(actual, refs)]
+        print(folder, errors, flush=True)
+        for a, r, limit in zip(actual, refs, (2e-5, 1e-6, 0)):
+            torch.testing.assert_close(a, r, rtol=0, atol=limit)
+        _, state, history = actual
+        (folder/"summary.json").write_text(json.dumps(dict(tokens=len(x), max_abs=errors,
+            states=["state", "history"], transport="public ABI outputs"), indent=2))
+    if args.verify_ddr:
+        verify_state_handoff(*stages, build=args.build, target=args.target, out=args.out/"ddr")
+
+
+if __name__ == "__main__":
+    main()

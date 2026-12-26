@@ -18,6 +18,7 @@ Tensor nativeNormRows(const std::string &name,const Tensor &x,const Tensor *gain
       const I n=std::min(word,x.shape[1]-c);
       auto part=rows.external()?sliceColumns(join(sliceColumns(rows,c,word,true),tile+".input",true),0,n)
                                :sliceColumns(rows,c,n);
+      if (needsPlanarReblock(part)) part=reblockPlanarRows(tile+".align",part,false);
       auto block=planarGatherTranspose(tile+".features",part,word,true);
       blocks.push_back(block);
       auto partial=planarProductSum(tile+".square",block,block,true);
@@ -85,6 +86,7 @@ std::vector<Tensor> splitDeltaHeads(const std::string &name,const std::vector<Te
       auto tag=name+".head"+std::to_string(head);
       if(tokens!=x[0].shape[0]) tag+=".t"+std::to_string(first);
       auto q=get(0,k),key=get(1,k);
+      if (needsPlanarReblock(a)) a=reblockPlanarRows(tag+".value",a,false);
       const I lanes=target.memory().bytes_per_word;
       // A large external scan cannot pre-expand every Q and K scalar
       // into a mirrored word. Broadcast each compact tile at first use.
@@ -313,7 +315,10 @@ std::vector<Tensor> nativeVectorRegion(const std::string &name,mlir::func::FuncO
     auto &result=values[op.getResult()];
     if(fc::native::scan(kind) || fc::native::headProduct(kind))
       result=nativeHeadOperation(label,op,a,b);
-    else if(!op.getReduce() && !op.getUseImmediate()) {
+    else if(!op.getReduce() && op.getUseImmediate())
+      result=planarImmediate(label,a,kind.str(),op.getImmediate().convertToFloat(),
+                             op.getResult().getType().getElementType().isBF16()?"bf16":"f32");
+    else if(!op.getReduce()) {
       auto prior=op.getLhs().getDefiningOp<fc::kernel::VectorAluOp>();
       if(prior && prior.getKind()=="cross_gram" && b.dtype=="bf16") {
         const I heads=b.shape[0]/32;

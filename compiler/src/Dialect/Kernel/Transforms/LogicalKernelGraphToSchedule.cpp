@@ -5,6 +5,7 @@
 #include "ftlpu/compiler/Dialect/Kernel/IR/kernel_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Plan/IR/plan_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/normalization_handoff.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/recurrent_scan.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/decoder_graph.hpp"
 #include "ftlpu/compiler/Dialect/Tensor/IR/tensor_dialect.hpp"
 #include "../../Schedule/Transforms/PhysicalStreamContext.hpp"
@@ -675,6 +676,74 @@ public:
   // A feature slice can start inside a physical word (e.g. the second
   // half of a packed gated projection). Open aligned source words in the
   // FIFO, select whole feature rows, then pack them into destination lanes.
+  bool needsPlanarReblock(const Tensor &value) const {
+    const I word=target.memory().bytes_per_word;
+    if (value.external() || word<=32 || value.dtype!="bf16" || value.shape.size()!=2 ||
+        value.shape[1]>word || value.shape[0]>word || value.refs.empty()) return false;
+    const I width=value.shape[1];
+    for (I r=0;r<value.size();r+=width) {
+      const auto a=value.refs[r];
+      const auto &src=nodes.at(a.node).outputs.at(a.output);
+      if (src.shape.size()!=2 || src.dtype!=value.dtype) return false;
+      const auto col=a.index%src.shape[1];
+      if (col%word || col+width>src.shape[1]) return true;
+      for (I i=1;i<width;++i) {
+        auto b=value.refs[r+i];
+        if (b.node!=a.node || b.output!=a.output || b.index!=a.index+i) return true;
+      }
+    }
+    return false;
+  }
+  // Reblock a logical rectangle whose rows consist of one or more
+  // contiguous spans of planar words. A FIFO opens the source columns,
+  // another packs the selected features. Grouping by span geometry keeps
+  // different offsets (including straddled rows) out of the same capture.
+  Tensor reblockPlanarRows(const std::string &name,const Tensor &value,bool zeroTail) {
+    const I word=target.memory().bytes_per_word, width=value.shape[1], rows=value.shape[0];
+    if (value.external() || value.dtype!="bf16" || width>word || rows>word ||
+        !width || !rows || I(value.refs.size())!=value.size())
+      throw std::runtime_error("invalid planar reblock rectangle at "+name);
+    std::map<V,V> groups;
+    for (I row=0;row<rows;++row) {
+      V spans;
+      for (I c=0;c<width;) {
+        const Ref a=value.refs[row*width+c];
+        const auto &src=nodes.at(a.node).outputs.at(a.output);
+        if (src.shape.size()!=2 || src.dtype!=value.dtype || a.index<0 || a.index>=src.size())
+          throw std::runtime_error("invalid planar span source at "+name);
+        const I prefix=(a.index%src.shape[1])%word;
+        I end=std::min({word-prefix,width-c,src.shape[1]-a.index%src.shape[1]});
+        for (I j=1;j<end;++j) {
+          auto b=value.refs[row*width+c+j];
+          if (b.node!=a.node || b.output!=a.output || b.index!=a.index+j) {end=j;break;}
+        }
+        spans.insert(spans.end(),{c,prefix,end});
+        c+=end;
+      }
+      groups[spans].push_back(row);
+    }
+    std::vector<Tensor> result(rows);
+    for (const auto &[spans,order]:groups) {
+      const auto tag=name+".r"+std::to_string(order.front());
+      std::vector<Tensor> parts;
+      for (I j=0;j<I(spans.size());j+=3) {
+        const I c=spans[j],prefix=spans[j+1],length=spans[j+2];
+        Tensor page;page.shape={I(order.size()),prefix+length};page.dtype=value.dtype;
+        for (I row:order) {
+          const Ref a=value.refs[row*width+c];
+          page.refs.append(nodes.at(a.node).outputs.at(a.output).refs,a.index-prefix,prefix+length);
+        }
+        auto feature=planarGatherTranspose(tag+".open"+std::to_string(c),std::move(page),
+                                           I(order.size()),false);
+        parts.push_back(sliceRows(feature,prefix,length));
+      }
+      auto packed=zeroTail?paddedWordTranspose(tag+".pack",concat(parts),true):
+          planarGatherTranspose(tag+".pack",concat(parts),width,true);
+      for (I i=0;i<I(order.size());++i) result[order[i]]=sliceRows(packed,i,1);
+    }
+    return concat(result);
+  }
+
   using OpenActivationWords=std::map<V,Tensor>;
   Tensor alignActivationColumns(const Tensor &value,const std::string &name,
                                 OpenActivationWords &previous,bool completeFifoWord=false,bool completeTokenWord=false,bool panels=false) {
@@ -685,6 +754,10 @@ public:
     const auto first=value.refs.front();
     if (first.node<0) return join(value,name,true);
     const auto &shape=nodes.at(first.node).outputs.at(first.output).shape;
+    if (nodes.at(first.node).planarBf16Product && needsPlanarReblock(value)) {
+      auto packed=reblockPlanarRows(name,value,false);
+      return packed.refs.producers().size()==1 ? packed : join(packed,name,true);
+    }
     if (shape.size()!=2 || first.index%shape[1]%word==0)
       return join(value,name,true);
 
@@ -1457,6 +1530,18 @@ Tensor pairedRowView(const Tensor &value) {
     auto parsed = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
     if (!parsed) throw std::runtime_error("invalid kernel subgraph: " + name);
     auto parsedFunction = *parsed->getOps<mlir::func::FuncOp>().begin();
+    // Expand composite gates before partitioning into resident VXM
+    // regions. An arbitrary semantic DAG is not a single native frame.
+    if (target.memory().bytes_per_word>32 &&
+        llvm::all_of(parsedFunction.front(),[](mlir::Operation &op) {
+          return llvm::isa<fc::kernel::VectorAluOp,mlir::func::ReturnOp>(op);
+        }) && llvm::any_of(parsedFunction.getOps<fc::kernel::VectorAluOp>(),[](auto op) {
+          return op.getKind()=="softplus" || op.getKind()=="sigmoid";
+        })) {
+      if (mlir::failed(fc::expand_kernel_vector_semantics(parsedFunction)))
+        throw std::runtime_error("cannot expand composite vector region "+name);
+      return nativeVectorRegion(name,parsedFunction,input);
+    }
     if(llvm::all_of(parsedFunction.front(),[](mlir::Operation &op) {
          return llvm::isa<fc::kernel::VectorAluOp,mlir::func::ReturnOp>(op);
        }) && llvm::any_of(parsedFunction.getOps<fc::kernel::VectorAluOp>(),[&](auto op) {
@@ -1780,7 +1865,11 @@ Tensor pairedRowView(const Tensor &value) {
             left.dtype=="bf16" && right.dtype=="bf16" && outputs[0].dtype=="bf16" &&
             !left.external() && !left.refs.empty() && left.refs.front().node>=0 &&
             nodes.at(left.refs.front().node).pairedColumnReader>=0;
-        const I bandRows=(pairedBands || stripedBiasedAttention) ? std::min(depth,word) : depth;
+        // The resident repeat field is narrower than a MAX bank. Keep
+        // complete producer words together when splitting long row domains.
+        const I bandRows=(pairedBands || stripedBiasedAttention ||
+                          left.shape[0]>fc::native::maxResidentRows) ?
+            std::min({depth,word,I(fc::native::maxResidentRows)}) : depth;
         for (I r=0; r<left.shape[0]; r+=bandRows) {
           const I count=std::min(bandRows,left.shape[0]-r);
           std::vector<Tensor> cols;
@@ -2751,6 +2840,21 @@ Tensor pairedRowView(const Tensor &value) {
     if (source.find("ftlpu.kernel.depthwise_conv1d") != std::string::npos) {
       I width = input[0].shape[1];
       const I lanes=target.memory().bytes_per_word;
+      // Preserve the aligned channel boundaries of a multi-page
+      // projection and its causal history. A ragged final page must
+      // own a distinct word; a flat rows*width allocation cannot do so.
+      if (lanes>32 && width>lanes && input[0].dtype=="bf16" && !input[0].external() &&
+          input[1].external() && input[1].shape[0]==width && input[0].shape==outputs[0].shape &&
+          input[0].refs.producers().size()>1) {
+        std::vector<Tensor> filtered;
+        for (I c=0;c<width;c+=lanes) {
+          const I count=std::min(lanes,width-c);
+          auto dst=outputs[0];dst.shape[1]=count;
+          filtered.push_back(add(name+".channel"+std::to_string(c),source,
+              {sliceColumns(input[0],c,count),sliceRows(input[1],c,count)},{dst}).front());
+        }
+        return {concat(filtered,1)};
+      }
       if(input[0].dtype=="bf16" &&
          input[0].shape[0]*((width+lanes-1)/lanes)<=target.memory().words_per_bank &&
          4*((width+lanes-1)/lanes)<=target.memory().words_per_bank)
@@ -2964,11 +3068,13 @@ Tensor pairedRowView(const Tensor &value) {
         }
         const I columns=(v+word-1)/word, tokens=input[0].shape[0];
         const auto spill=policies.getAs<mlir::BoolAttr>("ftlpu.vector_bf16_spill");
+        const fc::plan::RecurrentScanReduction reduction(k,v,tokens==1 && spill && spill.getValue());
+        const I scanFrames=reduction.frames()*columns;
         // Let Plan bind the recurrence's scalar and packed ports together.
         // The explicit decode reload contract must survive region selection.
         if((heads==1 || v%word==0) && heads*k*columns<=depth &&
            tokens*heads*k<=depth && k<=fc::native::maxResidentRows &&
-           8*heads*columns*tokens<=target.icu_memory().vxm_imem_depth)
+           scanFrames*heads*tokens<=target.icu_memory().vxm_imem_depth)
           return add(name,source,input,outputs);
         // A partial V word must never alias the next head. Partition
         // independent heads into ordinary one-head fixed-port regions.
@@ -2979,7 +3085,7 @@ Tensor pairedRowView(const Tensor &value) {
           // value-column stripes of a multi-word state. Limit each
           // window so those stripes do not exhaust the reader homes.
           const I stagingRows=heads>1 && tokens>1 ? depth/std::max<I>(2,columns) : depth;
-          I window=std::min<I>({tokens,stagingRows/k,target.icu_memory().vxm_imem_depth/(8*columns)});
+          I window=std::min<I>({tokens,stagingRows/k,target.icu_memory().vxm_imem_depth/scanFrames});
           while (window>1 && tokens%window) --window;
           if(window>0 && (heads>1 || window<tokens) && (window>1 || tokens==1))
             return splitDeltaHeads(name,input,heads,k,v,window);
@@ -4528,7 +4634,11 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
           }
           src=concat(pieces,1);
         } else {
-          const bool partial=src.shape.size()==2 && src.shape[1]<target->memory().bytes_per_word;
+          const I word=target->memory().bytes_per_word;
+          // Keep a single logical state binding even for a ragged
+          // channel tail. The planar ingress pads each physical row.
+          const bool partial=src.shape.size()==2 && (src.shape[1]<word ||
+              (src.dtype=="bf16" && src.shape[1]%word));
           src=planner.join(src,"external_indexed_view",partial);
         }
       }

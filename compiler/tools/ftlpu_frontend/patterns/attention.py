@@ -29,18 +29,22 @@ def _rotary(t, h, d, r, device, inverse):
     return op("cat.default", [op("getitem", parts, 0), op("to.dtype", result, torch.bfloat16)], 2)
 
 
-def _attention(batch, t, h, d, device, causal):
+def _attention(batch, t, h, d, device, positioned, window):
     def operand(name):
         return op("to.dtype", op("transpose.int", Var(name), 1, 2), torch.float32)
 
     q, k = operand("q"), operand("k")
     scores = op("matmul.default", q, op("transpose.int", k, 2, 3))
     scores = op("mul.Tensor", scores, d**-.5)
-    if causal:
+    if positioned or window:
         row = op("unsqueeze.default", op("arange.default", t, device=device, pin_memory=False), 1)
+        if positioned:
+            row = op("add.Tensor", row, Var("position"))
         col = op("arange.default", Var("n"), device=device, pin_memory=False)
-        past = op("le.Tensor", col, op("sub.Tensor", row, Var("window")))
-        mask = op("__or__.Tensor", op("gt.Tensor", col, row), past)
+        mask = op("gt.Tensor", col, row)
+        if window:
+            past = op("le.Tensor", col, op("sub.Tensor", row, Var("window")))
+            mask = op("__or__.Tensor", mask, past)
         scores = op("masked_fill.Scalar", scores, mask, -torch.inf)
     sink = op("reshape.default", Var("sinks"), [1, h, 1, 1])
     sink = op("expand.default", sink, [batch, h, t, 1])
@@ -65,7 +69,8 @@ def attention_regions(nodes):
         elif n.target == aten.to.dtype and val.ndim == 4:
             batch, t, h, d = val.shape
             kind = "dense_attention"
-            choices = [(_attention(batch, t, h, d, val.device, causal), causal) for causal in (False, True)]
+            choices = [(_attention(batch, t, h, d, val.device, positioned, window), window)
+                       for positioned in (False, True) for window in (False, True)]
         else:
             continue
         for pattern, flag in choices:
@@ -84,7 +89,8 @@ def attention_regions(nodes):
                 k, sink = c["k"].meta["val"], c["sinks"]
                 if (k.shape != (batch, c["n"], 1, d) or k.dtype != torch.bfloat16
                         or c["q"].meta["val"].dtype != torch.bfloat16 or sink.op != "placeholder"
-                        or (flag and (type(c["window"]) is not int or c["window"] <= 0))):
+                        or (flag and (type(c["window"]) is not int or c["window"] <= 0))
+                        or type(c.get("position", 0)) is not int or not 0 <= c.get("position", 0) <= c["n"]-t):
                     continue
                 members.add(sink)
             if not any(not checked_metadata_assert(u) for m in members - {n} for u in set(m.users)-members):

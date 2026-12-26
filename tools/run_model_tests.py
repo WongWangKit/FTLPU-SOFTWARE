@@ -62,6 +62,7 @@ TOOL_NAMES = {'opt': ('compiler', 'ftlpu_opt'), 'compile': ('compiler', 'ftlpu-c
               'qwen2': ('runtime', 'compiled_qwen2_5_1_5b_decoder_layer_seq32_runtime_test'),
               'qwen3': ('runtime', 'compiled_qwen3_0_6b_decoder_layer_seq32_runtime_test'),
               'decode': ('runtime', 'compiled_qwen_real_decoder_layer_runtime_test'),
+              'package': ('runtime', 'resident_stage_pair_runner'),
               'stage': ('runtime', 'compiled_stage_file_runner')}
 BUILD_TARGETS = {key: name.replace('ftlpu-compile', 'ftlpu_compile')
                  for key, (_, name) in TOOL_NAMES.items()}

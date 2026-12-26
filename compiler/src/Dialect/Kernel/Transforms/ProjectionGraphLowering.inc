@@ -64,6 +64,9 @@ Tensor lowerBlockQuantizedActivation(const std::string &name,const Tensor &input
   // preparation can consume the token-lane views directly and skips this.
   return tokenLanes && materializeResult?join(result,name+".token_major"):result;
 }
+// A large immutable RHS is staged at the MXM port. Reserve just one
+// copy per panel, balanced across the available ingress hemispheres.
+std::set<I> eastPanelIngress;
 Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
     const Tensor &weight,const Tensor &output) {
   const I m=input.shape[0],k=input.shape[1],n=weight.shape[1];
@@ -81,7 +84,10 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
     std::vector<Tensor> lhs,bands;
     for (I first=0;first<k;first+=word) {
       const auto part=k<=word?name:name+".k"+std::to_string(first);
-      if (input.external() || first+word<=k) {
+      const auto panel=sliceColumns(input,first,std::min(word,k-first));
+      if (needsPlanarReblock(panel)) {
+        lhs.push_back(reblockPlanarRows(part+".lhs",panel,true));
+      } else if (input.external() || first+word<=k) {
         lhs.push_back(join(sliceColumns(input,first,word,true),part+".lhs",true));
       } else {
         // A resident partial word has no host padding contract. Open the
@@ -99,7 +105,10 @@ Tensor lowerNativeBf16Projection(const std::string &name,const Tensor &input,
       std::vector<Tensor> rhs;
       for (I first=0;first<k;first+=word) {
         const auto part=k<=word?band:band+".k"+std::to_string(first);
-        rhs.push_back(join(sliceColumns(weights,first,word,true),part+".rhs",true));
+        const bool compact=k>word && n>word &&
+            ((k+word-1)/word)*n>target.memory().words_per_bank;
+        if (compact && ((col/word+first/word)%2==0)) eastPanelIngress.insert(nodes.size());
+        rhs.push_back(join(sliceColumns(weights,first,word,true),part+".rhs",!compact));
       }
       bands.push_back(wideProduct(band,lhs,rhs,output.dtype));
     }

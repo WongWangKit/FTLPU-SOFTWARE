@@ -497,6 +497,42 @@ Tensor lowerRmsNormTiles(const std::string &name, const Tensor &x, const Tensor 
     } else throw std::runtime_error("planar RMSNorm requires BF16 or FP32 gamma");
     gainParameter=deltaConstant({1,padded},values);
   }
+  // Independently produced compact rows (e.g. scan windows) own one
+  // word per row, even when the logical row width is smaller. Preserve
+  // their grouping through the FIFO instead of interpreting a reshape as
+  // densely packed channels or constructing one normalization per row.
+  if (independentHeads && !x.external() && cols<word && rows>1 && resultType=="bf16" &&
+      I(x.refs.size())==x.size() && word>32 && x.refs.producers().size()>1) {
+    std::map<std::pair<I,I>,V> groups;
+    bool compact=true;
+    for (I row=0;row<rows && compact;++row) {
+      const auto base=x.refs[row*cols];
+      if (base.node<0 || base.index%cols) {compact=false;break;}
+      const auto &src=nodes.at(base.node).outputs.at(base.output);
+      if (src.shape.size()!=2 || src.shape[1]!=cols || src.dtype!="bf16") {compact=false;break;}
+      for (I c=1;c<cols;++c) {
+        auto ref=x.refs[row*cols+c];
+        if (ref.node!=base.node || ref.output!=base.output || ref.index!=base.index+c) {
+          compact=false;break;
+        }
+      }
+      groups[{base.node,base.output}].push_back(row);
+    }
+    if (compact) {
+      V order;
+      for (const auto &group:groups) order.insert(order.end(),group.second.begin(),group.second.end());
+      std::vector<Tensor> normalized(rows);
+      for (I start=0;start<rows;start+=word) {
+        const I live=std::min(rows-start,word);
+        const auto tag=name+".window"+std::to_string(start);
+        Tensor batch;batch.shape={live,cols};batch.dtype=x.dtype;
+        for (I i=0;i<live;++i) batch.refs.append(x.refs,order[start+i]*cols,cols);
+        auto restored=residentRowNorm(tag,batch,sliceColumns(gainParameter,0,cols),epsilon);
+        for (I i=0;i<live;++i) normalized[order[start+i]]=sliceRows(restored,i,1);
+      }
+      return concat(normalized);
+    }
+  }
   auto gain=join(gainParameter,name+".gain",true);
   bool completed=false;
   const auto unpacked = unpackNormRows(name,x,independentHeads,gain,epsilon,resultType,completed);

@@ -181,7 +181,10 @@ void planGatheredFifo(I ni) {
           concurrent.push_back(cache.at({prefix.node,prefix.output}));
       }
     }
-    if(planner.fuseColumnProducts && node.mirroredJoin && competingReadPorts.count({ni,i}))
+    // A mirrored capture may have a later affine reader even when no
+    // column product is fused. Reserve its simultaneous operand queues
+    // here, before the FIFO output address becomes part of the stream.
+    if (node.mirroredJoin && competingReadPorts.count({ni,i}))
       concurrent=sharedReadExclusions({ni,i},std::move(concurrent));
     try {
       node.out.push_back(allocate({ni,i},node.outputs[i],node.mirroredJoin?"both":"east",1,{},concurrent));

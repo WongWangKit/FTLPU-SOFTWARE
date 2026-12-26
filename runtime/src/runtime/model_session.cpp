@@ -2578,16 +2578,37 @@ void ModelSession::retain_output_in_ddr(const std::string& name) {
 }
 
 void ModelSession::bind_recurrent_io(const std::string& input, const std::string& output) {
+  bind_recurrent_io(std::span<const std::string>(&input, 1), output);
+}
+
+void ModelSession::bind_recurrent_io(std::span<const std::string> inputs, const std::string& output) {
   const auto *src = find_value_metadata(output);
-  const auto *dst = find_value_metadata(input);
-  if (!loaded_ || !c2c_system_ || !src || !dst || !src->external_output ||
-      !dst->external_input || src->element_type != dst->element_type ||
-      src->shape != dst->shape || input == output || recurrent_io_.contains(input) ||
-      ddr_outputs_.contains(output) || table_inputs_.contains(input) ||
-      indexed_weights_.contains(input))
-    throw std::invalid_argument("invalid recurrent DDR edge " + output + " -> " + input);
+  if (!loaded_ || !c2c_system_ || !src || !src->external_output || inputs.empty() ||
+      ddr_outputs_.contains(output) || (inputs.size() > 1 && src->shape.empty()))
+    throw std::invalid_argument("invalid recurrent DDR output " + output);
+  const auto bytes = element_size(src->element_type);
+  const auto elements = element_count(src->shape);
+  if (!elements || elements > std::numeric_limits<std::uint64_t>::max() / bytes)
+    throw std::invalid_argument("invalid recurrent DDR extent " + output);
+  std::map<std::string,RecurrentSource> edges;
+  std::uint64_t cursor = 0;
+  for (const auto &input : inputs) {
+    const auto *dst = find_value_metadata(input);
+    if (!dst || !dst->external_input || src->element_type != dst->element_type ||
+        src->shape.size() != dst->shape.size() || input == output ||
+        (!src->shape.empty() && !std::equal(src->shape.begin()+1, src->shape.end(), dst->shape.begin()+1)) ||
+        recurrent_io_.contains(input) || table_inputs_.contains(input) || indexed_weights_.contains(input) ||
+        !edges.emplace(input, RecurrentSource{output, cursor * bytes}).second)
+      throw std::invalid_argument("invalid recurrent DDR edge " + output + " -> " + input);
+    const auto size = element_count(dst->shape);
+    if (!size || size > elements - cursor)
+      throw std::invalid_argument("invalid recurrent segment extent " + input);
+    cursor += size;
+  }
+  if (cursor != elements)
+    throw std::invalid_argument("incomplete recurrent DDR output " + output);
   retain_output_in_ddr(output);
-  recurrent_io_.emplace(input, output);
+  recurrent_io_.merge(edges);
 }
 
 void ModelSession::trace_ddr_store_imem(std::ostream& out) {
@@ -2638,9 +2659,10 @@ std::vector<std::uint8_t> ModelSession::read_state(const std::string &name) {
 void ModelSession::reset_states() {
   if (!loaded_)
     throw std::logic_error("no FTLPU model package is loaded");
-  for (const auto &[input, output] : recurrent_io_) {
+  for (const auto &[input, source] : recurrent_io_) {
     ddr_inputs_.erase(input);
-    ddr_outputs_.at(output) = std::make_shared<StoredDdrBinding>();
+    if (!source.byte_offset)
+      ddr_outputs_.at(source.output) = std::make_shared<StoredDdrBinding>();
   }
   for (auto &[name, state] : state_backing_) {
     (void)name;
@@ -3572,7 +3594,8 @@ void ModelSession::run(std::size_t drain_cycles) {
     run_host_lm_heads();
     if (!recurrent_io_.empty()) {
       auto next = ddr_inputs_;
-      for (const auto &[input, output] : recurrent_io_) {
+      for (const auto &[input, source] : recurrent_io_) {
+        const auto &[output, offset] = source;
         auto snapshot = stored_output(output);
         if (snapshot == previous.at(output))
           throw std::logic_error("missing recurrent state update for " + output);
@@ -3588,12 +3611,12 @@ void ModelSession::run(std::size_t drain_cycles) {
             if (port.transfer != SessionTransferKind::HostUpload || dest.paged_weight ||
                 dest.role == "prefetch.input")
               throw std::invalid_argument("invalid recurrent input placement for " + input);
-            resolve_ddr_input(*snapshot, dest, program.hardware, 0);
+            resolve_ddr_input(*snapshot, dest, program.hardware, offset);
             bound = true;
           }
         }
         if (!bound) throw std::invalid_argument("no consumer for recurrent input " + input);
-        next[input] = {std::move(snapshot), 0};
+        next[input] = {std::move(snapshot), offset};
       }
       ddr_inputs_.swap(next);
     }

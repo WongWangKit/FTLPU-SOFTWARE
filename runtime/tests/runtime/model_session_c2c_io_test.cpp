@@ -124,6 +124,125 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
         throw std::runtime_error("recurrent reset retained a stale DDR version");
 }
 
+// A segmented FP32 recurrent state and a BF16 history share one
+// transaction. Reverse the state halves to make stale versions visible.
+void test_segmented_recurrent_io()
+{
+    const std::uint64_t w = hw::kPhysicalVectorBytes;
+    auto left = make_binding(BindingAccess::Input);
+    left.name = "left";
+    left.layout = BindingLayout::Fp32QuadPlanar;
+    left.element_type = BindingElementType::F32;
+    left.shape = {1,w};
+    left.slices = {0,1,2,3};
+    left.byte_size = 4*w;
+    left.instruction_count = 1;
+    left.hemisphere_mask = 1;
+    auto right = left;
+    right.name = "right";
+    right.index = 1;
+    right.base_row++;
+    auto history = left;
+    history.index = 2;
+    history.name = "history";
+    history.layout = BindingLayout::Fp16PairPlanar;
+    history.element_type = BindingElementType::BF16;
+    history.byte_size = 2*w;
+    history.slices = {4,5};
+    auto output = [](BinaryBinding b, unsigned index, const char* name) {
+        b.index = index;
+        b.access = BindingAccess::Output;
+        b.role = "result";
+        b.name = name;
+        return b;
+    };
+    auto state = output(left,0,"state");
+    state.shape = {2,w};
+    state.byte_size *= 2;
+    state.instruction_count = 2;
+    state.pieces = {output(right,0,"second"),output(left,0,"first")};
+    auto saved = output(history,1,"saved");
+    BinaryProgram program;
+    program.hardware.ddr_peak_bandwidth_mbytes_per_second = 51200;
+    program.bindings = {left,right,history,state,saved};
+    ModelPackage package;
+    package.model_name = "two-recurrent-outputs";
+    package.architecture = "test";
+    for (const auto& b : program.bindings)
+        package.values.push_back({b.name,b.element_type,b.shape,b.access==BindingAccess::Input,
+                                  b.access==BindingAccess::Output});
+    package.executables.push_back({"step",program,{}});
+    package.invocations.push_back({"step",0,{{0,"left"},{1,"right"},{2,"history"}},
+                                             {{0,"state"},{1,"saved"}},{}});
+    auto system = std::make_unique<C2cDmaSystem>();
+    ModelSession session(*system);
+    session.load(package);
+    auto bind = [&](ModelSession& s) {
+        const std::vector<std::string> halves{"left","right"};
+        s.bind_recurrent_io(halves,"state");
+        s.bind_recurrent_io("history","saved");
+    };
+    for (const std::vector<std::string> bad : {std::vector<std::string>{"left"},
+            {"left","left"}, {"left","history"}, {"left","right","history"}}) {
+        try { session.bind_recurrent_io(bad,"state"); }
+        catch (const std::invalid_argument&) { continue; }
+        throw std::logic_error("invalid state partition accepted");
+    }
+    bind(session);
+    std::vector<std::uint8_t> a(left.byte_size,1), b(left.byte_size,2), h(history.byte_size,3);
+    auto ab = a, ba = b;
+    ab.insert(ab.end(),b.begin(),b.end());
+    ba.insert(ba.end(),a.begin(),a.end());
+    session.set_input("left",a);
+    session.set_input("right",b);
+    session.set_input("history",h);
+    session.run();
+    if (session.value("state") != ba || session.value("saved") != h)
+        throw std::logic_error("initial state differs");
+    const auto previous = session.stored_output("state");
+    const auto historyVersion = session.stored_output("saved");
+    // The second DDR output is non-finite in the initial request below.
+    // Validation fails after the first output has already been stored.
+    auto otherSystem = std::make_unique<C2cDmaSystem>();
+    ModelSession other(*otherSystem);
+    other.load(std::move(package));
+    bind(other);
+    other.set_input("left",b);
+    other.set_input("right",a);
+    other.set_input("history",std::vector<std::uint8_t>(h.size(),255));
+    bool failed = false;
+    try { other.run(); }
+    catch (const std::logic_error& e) {
+        if (std::string_view(e.what()).find("non-finite") == std::string_view::npos) throw;
+        failed = true;
+    }
+    if (!failed) throw std::logic_error("expected invalid second output");
+    for (const auto* key : {"state","saved"}) {
+        try { (void)other.stored_output(key); }
+        catch (const std::logic_error&) { continue; }
+        throw std::logic_error("partial state visible after failed step");
+    }
+    const std::vector<std::uint8_t> fresh(h.size(),4);
+    other.set_input("history",fresh);
+    other.run();
+    if (!other.ddr_input_segments().empty() || other.value("state") != ab ||
+        other.value("saved") != fresh || session.stored_output("state") != previous ||
+        session.stored_output("saved") != historyVersion)
+        throw std::logic_error("retry or request isolation failed");
+    session.set_input("history",fresh);
+    for (const auto* expected : {&ab,&ba}) {
+        session.run();
+        if (session.ddr_input_segments().empty() || session.value("state") != *expected ||
+            session.value("saved") != h)
+            throw std::logic_error("incorrect recurrent version");
+    }
+    session.reset_states();
+    session.run();
+    if (!session.ddr_input_segments().empty() || session.value("saved") != fresh ||
+        session.value("state") != ba)
+        throw std::logic_error("reset did not discard both recurrent outputs");
+}
+
 void test_mixed_bank_output_pieces()
 {
     auto left = make_binding(BindingAccess::Input);
@@ -244,6 +363,10 @@ void test_coalesced_output_piece_readback()
 
 int main(int argc, char** argv)
 try {
+    if (argc == 2 && std::string_view(argv[1]) == "--dual-state") {
+        test_segmented_recurrent_io();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--high-bandwidth") {
         // Long bursts and non-contiguous rows on the same ICU exercise TX
         // backpressure and batching separately. Every byte traverses DDR.

@@ -5,7 +5,7 @@
 #include "table_input_fixture.hpp"
 #include "ddr_store_replay.hpp"
 #include <algorithm>
-#include <charconv>
+#include "ddr_handoff.hpp"
 #include <cstdlib>
 #include <cmath>
 #include <optional>
@@ -20,30 +20,7 @@
 
 using namespace ftlpu::software::runtime;
 
-struct HandoffContext {
-    std::unique_ptr<ftlpu::C2cDmaSystem> dma;
-    std::uint64_t next_address{};
-    std::set<std::uint32_t> requested;
-    std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>> stored;
-};
-
-// An input line "@ddr:output:byte_offset" references a compiler layout from
-// the preceding stage. The consumer never opens a diagnostic output file.
-static std::pair<std::uint32_t,std::uint64_t> parse_ddr_reference(std::string_view ref) {
-    if (!ref.starts_with("@ddr:")) throw std::invalid_argument("invalid DDR reference");
-    ref.remove_prefix(5);
-    const auto colon = ref.find(':');
-    if (colon == ref.npos) throw std::invalid_argument("missing DDR byte offset");
-    std::uint32_t output{};
-    std::uint64_t offset{};
-    const auto split = ref.data() + colon;
-    const auto end = ref.data() + ref.size();
-    const auto a = std::from_chars(ref.data(), split, output);
-    const auto b = std::from_chars(split + 1, end, offset);
-    if (a.ec != std::errc{} || b.ec != std::errc{} || a.ptr != split || b.ptr != end)
-        throw std::invalid_argument("invalid DDR output index or byte offset");
-    return {output,offset};
-}
+using namespace ftlpu::software::runtime::test;
 
 // A single package owns the cache throughout a prefix and its continuation.
 // The compiler specializes each launch for its valid window. The immutable
@@ -377,26 +354,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
         }
         if (steps) session.write_execution_trace_csv(argv[4]);
         if (handoff) {
-            handoff->next_address = session.first_free_ddr_address();
-            std::ofstream spans(std::string(argv[3]) + ".ddr_handoff.tsv");
-            spans << "direction\tbinding\tbank\themisphere\tslice\trow\twords\tddr_address\n";
-            for (const auto index : handoff->requested) {
-                auto source = session.stored_output("output" + std::to_string(index));
-                for (auto it = source->words.begin(); it != source->words.end();) {
-                    const auto [bank,side,slice,row] = it->first;
-                    const auto address = it++->second;
-                    std::size_t count = 1;
-                    while (it != source->words.end() && it->first == StoredDdrBinding::Word{bank,side,slice,row+count}
-                           && it->second == address+count*ftlpu::hw::kPhysicalVectorBytes) { ++it; ++count; }
-                    spans << "store\t" << index << '\t' << bank << '\t' << side << '\t' << slice << '\t'
-                          << row << '\t' << count << '\t' << address << '\n';
-                }
-                handoff->stored.emplace(index,std::move(source));
-            }
-            for (const auto& [index,s] : session.ddr_input_segments())
-                spans << "load\t" << index << '\t' << s.bank << '\t' << unsigned(s.hemisphere) << '\t'
-                      << s.slice << '\t' << s.base_row << '\t' << s.vector_count << '\t' << s.ddr4_address << '\n';
-            if (!spans) throw std::runtime_error("cannot save DDR handoff evidence");
+            save_handoff(session,*handoff,std::string(argv[3]) + ".ddr_handoff.tsv");
         }
         const auto& stats = session.stats();
         const auto& ddr = dma->ddr4().config();

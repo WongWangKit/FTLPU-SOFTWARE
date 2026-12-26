@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 from pathlib import Path
 
@@ -52,6 +53,11 @@ def main() -> None:
             raise AssertionError(f"Stream IR is missing {required!r}")
     if "qwen" in stream.lower():
         raise AssertionError("model-specific name leaked into generic Stream IR")
+    # The D32 fixture has two heads and 32 tokens. The carry update and
+    # the readout each use the same two partials and ordered merge.
+    reductions = [int(re.search(r"rows = (\d+) : i64", line)[1])
+                  for line in stream.splitlines() if "ftlpu.stream.step" in line and "reduce = true" in line]
+    assert reductions == [16, 16, 2] * (2 * 32 * 2)
 
     schedule = lower(args.tool, args.input,
                      args.output_dir / "delta.schedule.mlir",
@@ -68,7 +74,8 @@ def main() -> None:
             raise AssertionError(f"Schedule IR is missing {required!r}")
     frames = [line for line in schedule.splitlines() if "ftlpu.schedule.native_vxm_frames " in line]
     assert "ftlpu.schedule.vxm " not in schedule
-    assert sum("accumulate," in line for line in frames) == 2 * sum("global_word = 353 " in line for line in frames)
+    assert sum("accumulate," in line for line in frames) == len(reductions)
+    assert sum("global_word = 353 " in line for line in frames) == 32 * 2
     if "gated_delta_rule_task" in schedule:
         raise AssertionError("gated delta-rule task survived schedule lowering")
 

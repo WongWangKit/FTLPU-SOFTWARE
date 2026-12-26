@@ -1,6 +1,7 @@
 """Capture a static PyTorch module and execute its verified Kernel via ModelSession."""
 import csv
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -54,7 +55,33 @@ def _command(tools, env, out):
     return run
 
 
-def run_device(module, inputs, *, build, target, out, state=None, attention_precision=None, connected=False):
+def _run_tasks(run, out, tools, env, package, listing, target_name):
+    """Run all device images together. Only the final ABI outputs reach the host."""
+    log = run("package", "--package", package, listing, out, log_name="resident_stage_pair_runner")
+    return _check_tasks(log, out, out, tools, env, target_name)
+
+
+def _check_tasks(log, src, out, tools, env, target_name):
+    tasks = json.loads((src/"tasks.json").read_bytes())
+    proof.require(tasks, "missing device tasks")
+    completed = [line.split() for line in log.splitlines() if line.startswith("completed task ")]
+    proof.require(len(completed) == len(tasks), "incomplete package execution")
+    images = []
+    for i, (task, row) in enumerate(zip(tasks, completed)):
+        proof.require(row[2] == str(i) and {"host_operations=0", "device_copies=0"} <= set(row),
+                      f"invalid task execution {i}")
+        if i+1 < len(tasks):
+            proof.require("host_downloads=0" in row, "host transfer before final task")
+        stage = out/f"task{i}"
+        executed = proof.checked_file(stage/"actual.runtime.ftlpu")
+        # Each task is a separate launch with its own ingress and linked ICU program.
+        export_programs(_command(tools, env, stage), stage, executed, 0, target_name)
+        images.extend((src/task["image"], executed, stage/"runtime_icu_programs/index.csv"))
+    return log, len(tasks), [src/"tasks.json", *images]
+
+
+def run_device(module, inputs, *, build, target, out, state=None, attention_precision=None,
+               connected=False, device_tasks=False):
     """Return actual output files in ABI order. The caller must check numerical results."""
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -62,8 +89,9 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
     config = json.loads(target.read_text(encoding="utf-8-sig"))
     arch = config["sxm"]["transpose_architecture"]
     proof.require(arch == "fifo", "model regression requires FIFO")
+    connected = connected or device_tasks
     tools = {name: runner.executable(Path(build).resolve(), "Release", name)
-             for name in ("opt", "compile", "stage", "export")}
+             for name in ("opt", "compile", "package" if device_tasks else "stage", "export")}
     args = SimpleNamespace(build_dir=Path(build).resolve(), config="Release", suite="special", target_config=target)
     issues = runner.check_runtime_target(args, [], required_tools=tools.keys())
     proof.require(not issues, " / ".join(issues))
@@ -78,20 +106,29 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
     files = listing.read_text(encoding="utf8").splitlines()
 
     run = _command(tools, env, out)
-    binary = out/"program.ftlpu"
+    binary = out/("model.ftlpum" if device_tasks else "program.ftlpu")
     options = []
     if connected:
         logical = listing.rename(out / "logical_inputs.txt")
         options = ["--logical-inputs", logical, "--require-resolved-handoffs"]
-    run("compile", "--input", source, "--input-stage", "kernel", "--output", binary,
+    if device_tasks:
+        options.extend(["--emit-device-tasks", "--device-task-inputs", listing])
+    run("compile", "--input", source, "--input-stage", "kernel", "--output", out/"tasks.json" if device_tasks else binary,
         "--target-config", target, "--icu-compression", "raw-macro", "--verify-icu-issues", *options)
     trace = out/"runtime.pipeline.csv"
-    log = run("stage", binary, listing, out/"actual", trace, log_name="compiled_stage_file_runner")
+    if device_tasks:
+        log, launches, programs = _run_tasks(run, out, tools, env, binary, listing, config["target"]["name"])
+        blocks = 0
+    else:
+        log = run("stage", binary, listing, out/"actual", trace, log_name="compiled_stage_file_runner")
+        executed = proof.checked_file(out/"actual.runtime.ftlpu")
+        programs = [executed]
+        plan = json.loads((out / "program.ftlpu.resource_plan.json").read_bytes())
+        blocks = plan["native_blocks"]
+        launches = blocks or 1
+        export_programs(run, out, executed, blocks, config["target"]["name"])
     proof.require(f"sxm_architecture={arch}" in log.split(), "runtime target mismatch")
     proof.require("host_operations=0" in log.split(), "missing device-only execution evidence")
-    executed = proof.checked_file(out/"actual.runtime.ftlpu")
-    plan = json.loads((out / "program.ftlpu.resource_plan.json").read_bytes())
-    blocks = plan["native_blocks"]
     stats = dict(word.split("=", 1) for word in log.split() if "=" in word)
     pages = blocks
     if connected:
@@ -100,14 +137,13 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
     # A connected executable has a launch plus an epoch for each distinct
     # page-ready event. Multiple page transfers can share the same event.
     epochs = int(stats["execution_epochs"])
-    launches = blocks or 1
     proof.require(launches <= epochs <= launches + (pages if connected else 0),
                   "inconsistent device launches")
     proof.require(int(stats["weight_page_prefetches"]) == pages, "incomplete weight uploads")
     proof.trace(trace)
-    export_programs(run, out, executed, blocks, config["target"]["name"])
-    outputs = [proof.checked_file(out/f"actual.{i}.bin") for i in range(len(abi["outputs"]))]
-    artifacts = [out/"capture.pt2", out/"capture_signature.json", source, out/"bindings.json", binary, executed, trace, *outputs]
+    prefix = "output" if device_tasks else "actual."
+    outputs = [proof.checked_file(out/f"{prefix}{i}.bin") for i in range(len(abi["outputs"]))]
+    artifacts = [out/"capture.pt2", out/"capture_signature.json", source, out/"bindings.json", binary, *programs, trace, *outputs]
     if connected:
         artifacts.append(out/"graph_plan.json")
     runner.write_json(out/"execution.json", dict(
@@ -115,7 +151,8 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
         tools={k:runner.digest(v) for k,v in tools.items()},
         inputs=[runner.digest(Path(f)) for f in files],
         physical_inputs=[runner.digest(out/f) for f in listing.read_text(encoding="utf8").splitlines()],
-        artifacts={p.name:runner.digest(p) for p in artifacts}))
+        device_tasks=launches if device_tasks else 0,
+        artifacts={p.relative_to(out).as_posix():runner.digest(p) for p in artifacts}))
     return outputs
 
 
@@ -141,25 +178,38 @@ def _states(abi):
 
 
 def _physical_states(abi, graph, count):
-    """Map logical state arguments to whole physical DDR input bindings."""
+    """Cover each logical state by disjoint, contiguous physical row ranges."""
     states = _states(abi)
     if graph is None:
         proof.require(count == len(abi["operands"]), "expected direct ABI inputs")
-        return states
     mapped = {}
+    occupied = set()
     for name, (logical, output, dtype) in states.items():
-        sources = [s for s in graph["input_sources"] if s["logical_argument"] == logical]
-        proof.require(len(sources) == 1, "state must have exactly one physical input")
-        source, = sources
         operand = abi["operands"][logical]["sources"][0]
-        binding = source["binding_index"]
-        proof.require(type(binding) is int and 0 <= binding < count and source["source_contiguous"]
-                      and source["source_offset"] == 0 and source["shape"] == operand["shape"]
-                      and dtype == "tensor<" + "x".join([*map(str, source["shape"]), source["dtype"]]) + ">"
-                      and graph["external_output_indices"][output] == output,
-                      "state does not have an identity physical binding")
-        mapped[name] = binding, output, dtype
-    proof.require(len({v[0] for v in mapped.values()}) == len(mapped), "aliased state inputs")
+        shape = operand["shape"]
+        element = {"torch.float32": "f32", "torch.bfloat16": "bf16", "torch.float16": "f16"}.get(operand["dtype"])
+        proof.require(element and shape and dtype == "tensor<" + "x".join([*map(str, shape), element]) + ">",
+                      "unsupported state element type or incompatible kernel shape")
+        width = 4 if element == "f32" else 2
+        if graph is None:
+            sources = [dict(binding_index=logical, source_offset=0, source_contiguous=True,
+                            dtype=element, shape=shape)]
+        else:
+            sources = [s for s in graph["input_sources"] if s["logical_argument"] == logical]
+            proof.require(graph["external_output_indices"][output] == output, "non-identity state output")
+        parts = []
+        cursor = 0
+        for source in sorted(sources, key=lambda s: s["source_offset"]):
+            binding, dims = source["binding_index"], source["shape"]
+            proof.require(type(binding) is int and 0 <= binding < count and binding not in occupied
+                          and source["source_contiguous"] is True and source["source_offset"] == cursor
+                          and source["dtype"] == element and dims and dims[0] > 0 and dims[1:] == shape[1:],
+                          "invalid physical state segment or overlapping state inputs")
+            parts.append((binding, cursor * width, math.prod(dims) * width))
+            cursor += math.prod(dims)
+            occupied.add(binding)
+        proof.require(cursor == math.prod(shape), "incomplete physical state coverage")
+        mapped[name] = parts, output, dtype
     return mapped
 
 
@@ -168,26 +218,37 @@ def _ddr_words(path, direction, width):
     with proof.checked_file(path).open(encoding="utf8", newline="") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             base, count = int(row["ddr_address"]), int(row["words"])
-            proof.require(row["direction"] == direction and count > 0 and base >= 0 and base % width == 0,
+            proof.require(row["direction"] in ("store", "load"), "invalid transfer direction")
+            if row["direction"] != direction:
+                continue
+            proof.require(count > 0 and base >= 0 and base % width == 0,
                           "invalid DDR transfer")
             words.setdefault(int(row["binding"]), set()).update(range(base, base + count * width, width))
     return words
 
 
-def verify_state_handoff(first, second, *, build, target, out):
-    """Replay two previously checked device runs on shared DDR, without host state injection."""
-    first, second, target, out = (Path(x).resolve() for x in (first, second, target, out))
+def verify_state_handoff(first, second, *continuations, build, target, out):
+    """Replay checked device runs on shared DDR, without host state injection."""
+    sources = [Path(x).resolve() for x in (first, second, *continuations)]
+    target, out = Path(target).resolve(), Path(out).resolve()
+    packages = [(src/"model.ftlpum").is_file() for src in sources]
+    proof.require(all(packages) or (len(sources) == 2 and not any(packages)),
+                  "longer state chains require device packages for all steps")
+    tool = "package" if all(packages) else "stage"
     config = json.loads(target.read_text(encoding="utf-8-sig"))
     arch = config["sxm"]["transpose_architecture"]
     proof.require(arch == "fifo", "model regression requires FIFO")
-    tools = {k: runner.executable(Path(build).resolve(), "Release", k) for k in ("stage", "export")}
+    tools = {k: runner.executable(Path(build).resolve(), "Release", k) for k in (tool, "export")}
     out.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in runner.clean_environment(out).items() if not k.startswith("FTLPU_")}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=arch,
                FTLPU_FILE_RUNNER_TRACE_DDR_STORE_IMEM="1")
     stages = []
-    for src, directory in ((first, out/"producer"), (second, out/"consumer")):
+    for step, src in enumerate(sources):
+        directory = out/(("producer", "consumer")[step] if len(sources) == 2 else f"step{step}")
         meta = json.loads((src/"execution.json").read_bytes())
+        if tool == "package":
+            proof.require({"model.ftlpum", "tasks.json"} <= meta["artifacts"].keys(), "missing verified package")
         proof.require(meta["target"] == runner.digest(target) and meta["source"] == "torch.export",
                       "wrong target or source")
         for name, digest in meta["artifacts"].items():
@@ -205,47 +266,68 @@ def verify_state_handoff(first, second, *, build, target, out):
         directory.mkdir()
         stages.append(SimpleNamespace(src=src, dst=directory, files=files, meta=meta,
                                       states=_physical_states(abi, graph, len(files)), outputs=len(abi["outputs"])))
-    a, b = stages
-    proof.require(a.states.keys() == b.states.keys(), "different state names")
-    edges = {}
-    for name, (_, send, dtype) in a.states.items():
-        recv, _, required = b.states[name]
-        proof.require(dtype == required and recv not in edges and send not in edges.values()
-                      and 0 <= recv < len(b.files) and
-                      b.meta.get("physical_inputs", b.meta["inputs"])[recv] == a.meta["artifacts"][f"actual.{send}.bin"],
-                      "state reference does not match preceding device output")
-        edges[recv] = send
-        b.files[recv] = f"@ddr:{send}:0"
+    prefix = "output" if tool == "package" else "actual."
+    links = []
+    for a, b in zip(stages, stages[1:]):
+        proof.require(a.states.keys() == b.states.keys(), "different state names")
+        edges = {}
+        offsets = {}
+        for name, (_, send, dtype) in a.states.items():
+            parts, _, required = b.states[name]
+            proof.require(dtype == required and send not in edges.values(), "inconsistent state signature")
+            # Compare the saved reference bytes only. The replay uses the
+            # compiler's physical bindings and device-side DMA for every part.
+            result = memoryview((a.src/f"{prefix}{send}.bin").read_bytes())
+            proof.require(len(result) == sum(size for _, _, size in parts), "incorrect device state size")
+            for recv, offset, size in parts:
+                proof.require(recv not in edges and b.files[recv].read_bytes() == result[offset:offset+size],
+                              "state reference does not match preceding device output")
+                edges[recv] = send
+                offsets[recv] = offset
+                b.files[recv] = f"@ddr:{send}:{offset}"
+        links.append((edges, offsets))
     options = []
     for stage in stages:
         listing = stage.dst/"inputs.txt"
         listing.write_text("".join(f"{f}\n" for f in stage.files), encoding="utf8")
-        options.extend([stage.src/"program.ftlpu", listing, stage.dst/"actual", stage.dst/"runtime.pipeline.csv"])
-    log = _command(tools, env, out)("stage", "--handoff", *options)
-    for field, expected in (("host_operations", "0"), ("sxm_architecture", arch)):
-        proof.require([w.split("=", 1)[1] for w in log.split() if w.startswith(field+"=")] == [expected]*2,
-                      f"inconsistent {field} in state replay")
+        if tool == "package":
+            options.extend([stage.src/"model.ftlpum", listing, stage.dst])
+        else:
+            options.extend([stage.src/"program.ftlpu", listing, stage.dst/"actual", stage.dst/"runtime.pipeline.csv"])
+    log = _command(tools, env, out)(tool, "--package" if tool == "package" else "--handoff", *options)
+    proof.require(log.split().count(f"sxm_architecture={arch}") == len(stages), "inconsistent SXM architecture")
+    if tool == "stage":
+        proof.require([w for w in log.split() if w.startswith("host_operations=")] ==
+                      ["host_operations=0"]*len(stages), "unexpected host operation in DDR replay")
     topology = config["topology"]
     width = topology["tiles_per_slice"] * topology["lanes_per_tile"] * config["mem"]["bytes_per_lane"]
-    stored = _ddr_words(a.dst/"actual.ddr_handoff.tsv", "store", width)
-    loaded = _ddr_words(b.dst/"actual.ddr_handoff.tsv", "load", width)
-    proof.require(set(stored) == set(edges.values()) and loaded.keys() == edges.keys()
-                  and all(loaded[i] <= stored[o] for i, o in edges.items()), "DDR word source mismatch")
-    with (a.dst/"actual.ddr_store_icu.tsv").open(encoding="utf8", newline="") as f:
-        dma = {int(r["binding"]) for r in csv.DictReader(f, delimiter="\t")
-               if r["queue"] == "C2C.DMA" and int(r["queue_issued"]) > 0}
-    proof.require(dma == stored.keys(), "missing DMA store ICU")
-    for stage in stages:
+    checks = []
+    for a, b, (edges, offsets) in zip(stages[:-1], stages[1:], links, strict=True):
+        stored = _ddr_words(a.dst/"actual.ddr_handoff.tsv", "store", width)
+        loaded = _ddr_words(b.dst/"actual.ddr_handoff.tsv", "load", width)
+        proof.require(set(stored) == set(edges.values()) and loaded.keys() == edges.keys()
+                      and all(loaded[i] <= stored[o] for i, o in edges.items()), "DDR word source mismatch")
+        with (a.dst/"actual.ddr_store_icu.tsv").open(encoding="utf8", newline="") as f:
+            dma = {int(r["binding"]) for r in csv.DictReader(f, delimiter="\t")
+                   if r["queue"] == "C2C.DMA" and int(r["queue_issued"]) > 0}
+        proof.require(dma == stored.keys(), "missing DMA store ICU")
+        checks.append(dict(edges=edges, byte_offsets=offsets,
+                           unique_load_words={i: len(words) for i, words in loaded.items()}))
+    task_logs = log.split("sxm_architecture=")[1:]
+    for step, stage in enumerate(stages):
         proof.trace(stage.dst/"runtime.pipeline.csv")
-        export_programs(_command(tools, env, stage.dst), stage.dst,
-                        proof.checked_file(stage.dst/"actual.runtime.ftlpu"),
-                        stage.meta["native_blocks"], config["target"]["name"])
+        if tool == "package":
+            _check_tasks(task_logs[step], stage.src, stage.dst, tools, env, config["target"]["name"])
+        else:
+            export_programs(_command(tools, env, stage.dst), stage.dst,
+                            proof.checked_file(stage.dst/"actual.runtime.ftlpu"),
+                            stage.meta["native_blocks"], config["target"]["name"])
         for index in range(stage.outputs):
-            name = f"actual.{index}.bin"
+            name = f"{prefix}{index}.bin"
             proof.require(runner.digest(stage.dst/name) == stage.meta["artifacts"][name],
                           f"DDR replay differs from device reference for {stage.dst.name}/{name}")
     runner.write_json(out/"handoff.json", dict(
         target=runner.digest(target), tools={k: runner.digest(v) for k, v in tools.items()},
-        executions=[runner.digest(src/"execution.json") for src in (first, second)],
-        edges=edges, states=sorted(a.states), vector_bytes=width, outputs_identical=True,
-        unique_load_words={i: len(words) for i, words in loaded.items()}))
+        executions=[runner.digest(src/"execution.json") for src in sources],
+        states=sorted(stages[0].states), vector_bytes=width, outputs_identical=True,
+        **(checks[0] if len(checks) == 1 else {"handoffs": checks})))

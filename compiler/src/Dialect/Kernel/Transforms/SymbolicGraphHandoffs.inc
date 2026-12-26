@@ -399,9 +399,14 @@ std::string projectionBiasDrain(Key key) const {
 I nativeWideSlot(I ni) const {
   const auto direct=[&](I index) {
     const auto &n=planner.nodes[index];
-    return n.planarBf16Product && n.inputs.size()==2 &&
-           graphNativeReadPort(n,0)=="read_mxm_fifo_words" &&
-           graphNativeReadPort(n,1)=="read_mxm_fifo_words";
+    if (!n.planarBf16Product || n.inputs.size()!=planner.nodes[ni].inputs.size()) return false;
+    for (I i=0;i<I(n.inputs.size());++i) {
+      if (graphNativeReadPort(n,i)!="read_mxm_fifo_words") return false;
+      if (n.inputs.size()>2)
+        for (const auto &src:n.inputs[i].refs.producers())
+          if (!planner.nodes.at(src.first).mirroredJoin) return false;
+    }
+    return !n.inputs.empty();
   };
   if (!direct(ni)) return 0;
   I first=ni;
@@ -601,6 +606,12 @@ bool needsMirroredAssembly(const Node &n) const {
   if (n.gatheredFifo || n.module || !n.mirroredJoin || n.inputs.size()!=1 || n.outputs.size()!=1) return false;
   const auto &v=n.inputs.front();
   if (n.partitionQueryIngress && !v.external()) return true;
+  if (!v.external() && v.dtype=="bf16" && v.shape.size()==2 &&
+      v.shape[1]<=s.target.memory().bytes_per_word && !v.refs.empty() &&
+      llvm::all_of(v.refs.producers(),[&](Key k) {
+        return k.first>=0 && planner.nodes[k.first].gatheredFifo &&
+               planner.nodes[k.first].outputs[k.second].shape[1]>=v.shape[1];
+      })) return true;
   const I lanes=s.target.memory().bytes_per_word;
   // A striped projection owns each whole channel word on one hemisphere.
   // Native activations and decomposed pointwise chains both need a copy
@@ -846,7 +857,7 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
   const auto &value=node.inputs.front();
   const I word=s.target.memory().bytes_per_word;
   if (!value.external() || value.shape.size()!=2 ||
-      (value.shape[1]%word && !(value.shape[1]<word && node.mirroredJoin))) return {};
+      (value.shape[1]%word && !(node.mirroredJoin && (value.shape[1]<word || value.dtype=="bf16")))) return {};
   // An immutable mirrored FP32 table has one four-plane word per group.
   // A one-row table can select a single-side capacity fallback.
   const bool fp32Table=value.dtype=="f32" && (value.shape[0]>1 || node.mirroredJoin) && !node.partitionQueryIngress &&
@@ -863,8 +874,9 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
   const auto shape=fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
       node.mirroredJoin?"both":node.headIngressArgument>=0 && !node.headIngressWest?"east":"west",
       1,value.shape[0]*((value.shape[1]+word-1)/word)} :
-      fc::plan::planBf16Ingress(value.shape[0],std::max<I>(word,value.shape[1]),word,s.target.memory().sram_depth_rows,
-      node.mirroredJoin,node.headIngressArgument>=0 && !node.headIngressWest,node.partitionQueryIngress,retained);
+      fc::plan::planBf16Ingress(value.shape[0],((value.shape[1]+word-1)/word)*word,word,s.target.memory().sram_depth_rows,
+      node.mirroredJoin,planner.eastPanelIngress.count(key.first) ||
+      (node.headIngressArgument>=0 && !node.headIngressWest),node.partitionQueryIngress,retained);
   mlir::Builder b(&s.context);
   return b.getDictionaryAttr({b.getNamedAttr("layout",b.getStringAttr(shape.layout)),
       b.getNamedAttr("hemisphere",b.getStringAttr(shape.hemisphere)),
@@ -1335,18 +1347,25 @@ llvm::StringRef planarOperandContract(I n,I i) const {
                   && text(node.in[i],"kind")=="fp16_pair_planar";
   if (!projection && !vector && !conv) return {};
   if (!conv && (word!=32 || v.shape[1]%word)) return {};
-  if (conv && v.shape[1]%word) {
+  if (conv && (v.shape[1]%word || llvm::any_of(v.refs.producers(),[&](Key src) {
+        return src.first>=0 && planner.nodes[src.first].outputs[src.second].shape.back()%word;
+      }))) {
     // A history concatenation can move the complete physical row
     // including its padding. Never treat a column slice as a full row.
     const I width=v.shape[1];
     for (I j=0;j<v.size();j+=width) {
-      const auto r=v.refs[j];
-      if (r.node<0 || r.node>=n || r.index%width) return {};
-      const auto &src=planner.nodes.at(r.node);
-      if (!src.mirroredJoin || src.outputs.at(r.output).shape.back()!=width) return {};
-      for (I c=1;c<width;++c) {
-        const auto lane=v.refs[j+c];
-        if (lane.node!=r.node || lane.output!=r.output || lane.index!=r.index+c) return {};
+      for (I c=0;c<width;c+=word) {
+        auto a=v.refs[j+c];
+        if (a.node<0 || a.node>=n) return {};
+        const auto &owner=planner.nodes.at(a.node);
+        const I span=owner.outputs.at(a.output).shape.back();
+        const I valid=std::min(width-c,word);
+        if ((!owner.mirroredJoin && !owner.planarBf16Product) ||
+            a.index%span%word || a.index%span+valid>span) return {};
+        for (I k=1;k<valid;++k) {
+          const auto lane=v.refs[j+c+k];
+          if (lane.node!=a.node || lane.output!=a.output || lane.index!=a.index+k) return {};
+        }
       }
     }
     return "gather_operand_planes";
@@ -1356,6 +1375,7 @@ llvm::StringRef planarOperandContract(I n,I i) const {
     if(key.first<0 || key.first>=n)return {};
     const auto &src=planner.nodes.at(key.first);
     if (src.gatheredFifo && src.mirroredJoin) continue;
+    if (conv && src.planarBf16Product && src.outputs.at(key.second).shape[1]==word) continue;
     if (conv && src.inputs.size()==1 && src.inputs.front().external() && src.outputs.size()==1 &&
         src.outputs.front().dtype=="bf16" && src.outputs.front().shape.size()==2 &&
         src.outputs.front().shape.back()%word==0) continue;
@@ -1599,6 +1619,20 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
           if (layout!=(vector?"fp32_scalar_broadcast_planar":"fp16_scalar_broadcast_planar")) return 0;
           return planner.nodes[r.node].outputs[r.output].size();
         })) return projection?"gather_scalar_projection_rows":"gather_scalar_vector_rows";
+  }
+  // A unary pointwise reader preserves lane order even for a short
+  // final word. A unilateral drain must first be replicated by transport.
+  if (v.dtype=="f32" && v.shape.size()==2 && v.shape[1]>1 && v.shape[1]<s.target.memory().bytes_per_word &&
+      i==0 && node.in[i] && !node.inputSlots[i].empty() &&
+      text(node.in[i],"kind")=="fp32_quad_planar" && wordPlaneCount(node.in[i])==4) {
+    auto alu=llvm::dyn_cast<fc::kernel::VectorAluOp>(node.inputSlots[i][0].op);
+    auto r=v.refs.front();
+    const Key key{r.node,r.output};
+    if (alu && alu.getUseImmediate() && !alu.getReduce() && r.node>=0 && !r.index &&
+        planner.nodes[r.node].outputs[r.output].shape==v.shape && v.refs.isWholeProducer(r,v.size()) &&
+        fixedNativeDrain(key) && fixedDrainLayout(key).first=="fp32_quad_planar")
+      return fixedDrainLayout(key).second=="both" && text(node.in[i],"hemisphere")=="both"
+             ? "read_serial_identity" : "gather_serial_vector_operand";
   }
   // A scalar stored in lane 0 of a packed FP32 word does not become a
   // channel vector by repeating its MEM address. Preserve its exact source
@@ -2290,6 +2324,16 @@ mlir::OwningOpRef<mlir::ModuleOp> makeSymbolicHandoffs(Planner &source) {
             view.getDictionary(&s.context),ports);
       } else {
         const auto portContract=tilePortContract(n,i);
+        if (portContract.empty() && std::getenv("FTLPU_GRAPH_PROGRESS")) {
+          const auto r=v.refs.front();
+          llvm::errs()<<"unmatched port "<<node.name<<" input "<<i<<" "<<v.dtype
+                      <<" first="<<r.index<<" groups="<<v.refs.producers().size();
+          if (node.module && node.in[i]) {
+            llvm::errs()<<" target="<<node.in[i]<<" slots="<<node.inputSlots[i].size();
+            for (auto slot:node.inputSlots[i]) llvm::errs()<<" "<<slot.op->getName();
+          }
+          llvm::errs()<<"\n";
+        }
         for (const auto &[src,runs] : elementRuns(v)) {
           const auto contract=sourceReadContract(portContract,src);
           auto view=b.getDictionaryAttr({b.getNamedAttr("kind",b.getStringAttr("element_runs")),

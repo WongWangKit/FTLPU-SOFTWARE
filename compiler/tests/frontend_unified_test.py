@@ -318,7 +318,18 @@ def test_state_replay_checks_both_abi_directions(monkeypatch):
     source = dict(binding_index=1, logical_argument=0, shape=shape, dtype="f32",
                   source_offset=0, source_contiguous=True)
     graph = dict(input_sources=[source], external_output_indices=[0])
-    assert _physical_states(abi, graph, 2) == {"carry": (1, 0, tensor)}
+    assert _physical_states(abi, graph, 2) == {"carry": ([(1, 0, 8192)], 0, tensor)}
+    assert _physical_states(abi, None, 1) == {"carry": ([(0, 0, 8192)], 0, tensor)}
+    first = dict(source, shape=[32, 32])
+    last = dict(first, binding_index=0, source_offset=1024)
+    split = dict(graph, input_sources=[last, first])
+    assert _physical_states(abi, split, 2) == {"carry": ([(1, 0, 4096), (0, 4096, 4096)], 0, tensor)}
+    for field, bad in (("binding_index", 1), ("source_offset", 1023), ("source_offset", 1025),
+                       ("shape", [31, 32]), ("shape", [33, 32])):
+        with monkeypatch.context() as change:
+            change.setitem(last, field, bad)
+            with pytest.raises(MissingEvidence):
+                _physical_states(abi, split, 2)
     for field, bad in (("source_offset", 1), ("source_contiguous", False), ("dtype", "bf16"),
                        ("binding_index", 2), ("shape", [32, 64])):
         with monkeypatch.context() as change:
