@@ -210,6 +210,10 @@ add_test(NAME runtime_common_barrier_test COMMAND $<TARGET_FILE:runtime_common_b
 add_executable(common_overlap_link_test tests/runtime/common_overlap_link_test.cpp)
 target_link_libraries(common_overlap_link_test PRIVATE ftlpu_software)
 
+add_executable(weight_ddr_layout_test tests/runtime/weight_ddr_layout_test.cpp)
+target_link_libraries(weight_ddr_layout_test PRIVATE ftlpu_software)
+add_test(NAME weight_ddr_layout_test COMMAND $<TARGET_FILE:weight_ddr_layout_test>)
+
 add_executable(binary_barrier_test tests/runtime/binary_barrier_test.cpp)
 target_link_libraries(binary_barrier_test PRIVATE ftlpu_software)
 add_test(NAME binary_barrier_test COMMAND $<TARGET_FILE:binary_barrier_test>)

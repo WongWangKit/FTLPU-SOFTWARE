@@ -2,14 +2,19 @@
 
 #include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "ftlpu/core/instruction_codec.hpp"
+#include "ftlpu/sxm/config.hpp"
 #include "ftlpu/software/runtime/native_issue_window.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ftlpu::software::runtime {
@@ -46,12 +51,15 @@ public:
         // every native run and its drain guard. NVX1 backpressure prevents
         // inferring a final tick from repeat intervals alone.
         native_begin_ = first_native_issue(program);
+        bool held_fifo = false;
         if (!program.native_compute_images.empty() && program.max_cycle) {
             const bool mxm_only = std::ranges::all_of(program.native_compute_images,
                 [](const auto& image) { return image.kind == NativeComputeImage::Kind::Mxm; });
             std::uint64_t last = 0;
-            visit_native_issue_windows(program, [&](const char*, auto, auto, auto end) {
+            bool timed = true;
+            visit_native_issue_windows(program, [&](std::string_view kind, auto, auto, auto end) {
                 last = std::max(last, end);
+                if (kind == "NVX1") timed = false;
             });
             if (mxm_only && program.max_cycle - 1 > last + guard_)
                 terminal_stop_ = program.max_cycle - 1;
@@ -67,21 +75,29 @@ public:
             }
             if (terminal_stop_ || !mxm_stops_.empty() || !mixed_floors_.empty()) {
                 // Reserve each port for the entire native phase, including
-                // repeat gaps. Transport uses westbound byte streams. Weight
-                // port IDs are local, so reserve them in either orientation.
-                const auto reserve = [&](std::size_t base, std::size_t width) {
+                // repeat gaps. Keep directionless weight IDs separate from
+                // decoded westbound activations and results, even if aliased.
+                std::set<std::size_t> weights;
+                const auto reserve = [&](std::size_t base, std::size_t width, bool weight = false) {
                     if (base >= streams_ || width > streams_ - base)
                         throw std::invalid_argument("invalid native MXM stream range");
                     for (std::size_t i = 0; i < width; ++i) {
                         if (mixed_floors_.empty()) stream_issues_[base+i].add(native_begin_, last);
-                        else mixed_native_streams_.insert(base+i);
+                        else (weight ? weights : mixed_native_streams_).insert(base+i);
                     }
                 };
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                // A HOLD with transposes needs an independent proof over
+                // both byte planes and the full return route. Keep the
+                // existing reservations for other HOLD and legacy images.
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+                held_fifo = frozen_ && timed && prove_held_fifos(program, max_issues);
+#endif
+                const bool canTimeColumns = timed && (!frozen_ || held_fifo) && !mixed_floors_.empty();
+                std::vector<IssueCycles> columnUses(streams_);
+#endif
                 for (const auto& image : program.native_compute_images) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-                    // Keep every byte of each BF16/FP32 column stream unavailable
-                    // for asynchronous weight traffic. This is in addition
-                    // to the actual MEM/SXM issues and the MXM reservations.
                     if (image.kind == NativeComputeImage::Kind::Vxm && !mixed_floors_.empty()) {
                         const auto decoded = decode_vxm_program_image(image.words);
                         for (const auto& run : decoded.first.runs) {
@@ -93,7 +109,7 @@ public:
                             // fixed edge, so lease all lanes through that edge
                             // plus the ordinary propagation guard. Other frames
                             // and all MXM ports retain the whole-program lease.
-                            if (frozen_) {
+                            if (frozen_ && !held_fifo) {
                                 std::set<unsigned> fp32;
                                 for (const auto& c : run.command.columns->columns) {
                                     if (!c.active) continue;
@@ -113,12 +129,24 @@ public:
                                     continue;
                                 }
                             }
+                            const auto& resident = run.command.resident;
+                            const auto lastResult = canTimeColumns ? std::uint64_t(run.start) +
+                                vxm_column_last_result(*run.command.columns,
+                                    resident.count * (run.per_token ? decoded.second : 1u),
+                                    resident.interval) : 0;
+                            const auto column = [&](std::size_t base, std::size_t width) {
+                                if (!canTimeColumns) return reserve(base, width);
+                                if (base >= streams_ || width > streams_ - base)
+                                    throw std::invalid_argument("invalid native VXM stream range");
+                                for (auto s = base; s < base + width; ++s)
+                                    columnUses[s].add(run.start, lastResult);
+                            };
                             for (const auto& c : run.command.columns->columns) {
                                 if (!c.active) continue;
                                 for (const auto* arg : {&c.lhs, &c.rhs})
                                     if (arg->source == VxmColumnSource::Stream)
-                                        reserve(2 * arg->index, 2 * vxm_column_pairs(arg->format));
-                                if (c.emit) reserve(2 * c.output_pair, 2 * vxm_column_pairs(c.output));
+                                        column(2 * arg->index, 2 * vxm_column_pairs(arg->format));
+                                if (c.emit) column(2 * c.output_pair, 2 * vxm_column_pairs(c.output));
                             }
                         }
                     }
@@ -126,10 +154,10 @@ public:
                     if (image.kind != NativeComputeImage::Kind::Mxm) continue;
                     const auto mxm = decode_mxm_program_image(image.words);
                     const auto& p = mxm.program;
-                    reserve(p.weight_q_stream, 1);
-                    reserve(rtl::Config::raw_weight_lo, 1);
-                    reserve(rtl::Config::raw_weight_hi, 1);
-                    for (auto stream : p.parameter_streams) reserve(stream, 1);
+                    reserve(p.weight_q_stream, 1, true);
+                    reserve(rtl::Config::raw_weight_lo, 1, true);
+                    reserve(rtl::Config::raw_weight_hi, 1, true);
+                    for (auto stream : p.parameter_streams) reserve(stream, 1, true);
                     if (p.result_stream >= streams_)
                         reserve(p.result_stream - streams_, 4);
                     for (const auto& run : p.runs) if (run.stream == MxmStream::Compute) {
@@ -137,6 +165,25 @@ public:
                         if (stream >= streams_) reserve(stream - streams_, 2);
                     }
                 }
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                // Keep established routes if a dedicated SR exists. If their
+                // union exhausts the fabric, reclaim column streams only
+                // after the whole frame, all repetitions and the drain guard.
+                if (canTimeColumns) {
+                    timed_leases_ = true;
+                    for (std::size_t s = 0; s < streams_; ++s)
+                        if (!held_fifo && !mixed_native_streams_.contains(s) && !weights.contains(s) &&
+                            columnUses[s].runs.empty())
+                            timed_leases_ = false;
+                    for (std::size_t s = 0; s < streams_; ++s) {
+                        if (columnUses[s].runs.empty()) continue;
+                        if (timed_leases_) stream_issues_[s] = std::move(columnUses[s]);
+                        else mixed_native_streams_.insert(s);
+                    }
+                }
+#endif
+                if (!timed_leases_ || !separate_weight_routes(hw::config::kStreamTopology))
+                    mixed_native_streams_.insert(weights.begin(), weights.end());
             }
         }
         auto computation = program;
@@ -155,7 +202,7 @@ public:
             for (const auto& run : *runs) {
                 all_issues_.add(run.first, run.last, run.stride);
                 mem_issues_[q.index].add(run.first, run.last, run.stride);
-                if (frozen_ && run.delay3)
+                if ((frozen_ || timed_leases_) && run.delay3)
                     long_mem_issues_[q.index].add(run.first, run.last, run.stride);
                 if (run.stream >= 2 * streams_)
                     throw std::invalid_argument("overlap proof packed SR is invalid");
@@ -202,7 +249,7 @@ public:
                     mark(m.map_stream % streams_,1);
                 }
                 mem_issues_[q.index].push_back(issue.cycle);
-                if (frozen_ && m.delay3)
+                if ((frozen_ || timed_leases_) && m.delay3)
                     long_mem_issues_[q.index].push_back(issue.cycle);
                 packed(m.stream);
                 break;
@@ -211,11 +258,23 @@ public:
                 (void)decode_vxm_topk_command(c);
                 throw std::invalid_argument("cannot prove transport overlap across a TOPK reduction");
             case InstructionKind::Sxm: {
-                if (frozen_ && issue.cycle < mixed_floors_.rbegin()->first)
+                if (frozen_ && !held_fifo && issue.cycle < mixed_floors_.rbegin()->first)
                     throw std::invalid_argument("unproved SXM tail before a frozen page");
                 const auto op = decode_sxm_command(c);
-                for (auto id : op.src_streams) packed(id.stream);
-                for (auto id : op.dst_streams) packed(id.stream);
+                // The output of a FIFO transpose can appear hundreds of
+                // cycles after issue. Include the final superlane, not just
+                // the control edge, when recycling a native SR.
+                const bool fifo = timed_leases_ && op.opcode == SxmOpcode::FifoTranspose;
+                const auto end = issue.cycle + sxm_fifo::execution_cycles - 1;
+                if (fifo) all_issues_.add(issue.cycle, end);
+                const auto sxm = [&](std::size_t id) {
+                    packed(id);
+                    if (id < streams_ || !timed_leases_) return;
+                    if (fifo) stream_issues_[id-streams_].add(issue.cycle, end);
+                    else mixed_native_streams_.insert(id-streams_);
+                };
+                for (auto id : op.src_streams) sxm(id.stream);
+                for (auto id : op.dst_streams) sxm(id.stream);
                 break;
             }
             default: throw std::invalid_argument("unproved computation resource in overlap image");
@@ -261,6 +320,17 @@ public:
         return common_compute_drain_guard(h);
     }
 
+    // Stage one read latency in the finite DMA FIFO. This does not move
+    // the RX tag, any SRAM write, or the epoch's all-of completion. The
+    // controller still waits for the preceding physical transfer to drain.
+    std::uint32_t dma_start(std::uint32_t previous_stop, std::uint32_t launch,
+                            std::uint32_t stop, std::uint32_t latency) const {
+        if (!previous_stop || previous_stop >= launch) return launch;
+        if (frozen_) return previous_stop + 1;
+        if (!timed_leases_ || launch >= stop) return launch;
+        return launch - std::min(latency, launch - previous_stop - 1);
+    }
+
     Selection select(std::uint32_t stop,std::uint64_t earliest,
                      std::span<const std::size_t> queues) const
     {
@@ -275,11 +345,27 @@ public:
         // Never erase real stream or MEM reservations for a serial lease.
         for (const auto s : mixed_native_streams_)
             available[s] = std::max<std::uint64_t>(available[s], std::uint64_t(stop) + frozen_);
-        const auto e=*std::min_element(available.begin(),available.end());
+        auto e=*std::min_element(available.begin(),available.end());
+        // Losing a DMA lane can turn one contiguous wave into two. For a
+        // formerly serial page, wait for a full wave or retain E=C. Never
+        // request more endpoints than the physical packet can encode.
+        const auto routes = timed_leases_ ? encodableC2cRoutes(lanes_) : lanes_;
+        if (!routes) throw std::invalid_argument("no encodable C2C route");
+        if (timed_leases_ && e < stop) {
+            std::array<std::set<std::size_t>, hw::kHemispheres> destinations;
+            for (const auto q : queues)
+                destinations.at(q / InstructionControlUnit::kMemQueuesPerHemisphere).insert(q);
+            std::size_t width = 1;
+            for (const auto& side : destinations) width = std::max(width, side.size());
+            width = std::min(width, routes);
+            auto sorted = available;
+            std::ranges::nth_element(sorted, sorted.begin() + (width - 1));
+            e = sorted[width - 1];
+        }
         if (e>stop) throw std::invalid_argument("no proved MEM/SR overlap lease before safe stop");
         Selection selected{static_cast<std::uint32_t>(e),{}};
         // Earliest E, then most lanes, then fixed high-to-low stream order.
-        for (std::size_t s=streams_;s-->0 && selected.streams.size()<lanes_;)
+        for (std::size_t s=streams_;s-->0 && selected.streams.size()<routes;)
             if (available[s]<=e) selected.streams.push_back(static_cast<std::uint16_t>(s));
         return selected;
     }
@@ -304,7 +390,199 @@ public:
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
     }
 private:
+#if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    // A frozen MXM descriptor is legal, an in-flight SXM is not. Rebuild
+    // the actual FIFO trains from the final ICU image. The two byte planes
+    // may be on different slices, and a near WriteTap is not a terminal.
+    bool prove_held_fifos(const BinaryProgram& p, std::size_t budget) const {
+        BinaryProgram control;
+        control.max_cycle = p.max_cycle;
+        control.hardware = p.hardware;
+        for (const auto& q : p.queues)
+            if (q.kind == QueueKind::SxmTranspose || q.kind == QueueKind::SxmPermute)
+                control.queues.push_back(q);
+        if (control.queues.empty()) return false;
+
+        constexpr auto width = sxm_fifo::width;
+        constexpr auto boundary = hw::kC2cSxmBoundaryStreamRegisterColumn;
+        const auto& topo = hw::config::kStreamTopology;
+        const auto flight = 2 * tile_rows_;
+        const auto& h = p.hardware;
+        using ftlpu::target::StreamFlow;
+        using ftlpu::target::StreamRouteKind;
+        struct Frame {
+            std::uint64_t floor, stop;
+            std::array<unsigned char, width> beats{};
+        };
+        struct Port { std::size_t frame, byte; };
+        using Route = std::pair<std::size_t, std::size_t>; // fabric, packed SR
+        std::map<Route, std::map<std::uint64_t, Port>> trains;
+        constexpr unsigned input = 1, near_write = 4, far_write = 16, tap = 64;
+        constexpr unsigned both = input | (input << 1);
+        std::vector<Frame> frames;
+        const auto timeline = inspect_logical_issues(control, budget);
+        for (const auto& q : timeline.queues) {
+            std::uint64_t next = 0;
+            for (const auto& issue : q.issues) {
+                const auto cut = mixed_floors_.upper_bound(issue.cycle);
+                if (cut == mixed_floors_.end()) continue;
+                const auto op = decode_sxm_command(issue.instruction);
+                op.validate_stream_operation();
+                if (q.kind != QueueKind::SxmTranspose || q.index >= 2 ||
+                    op.opcode != SxmOpcode::FifoTranspose ||
+                    op.src_streams.front().stream >= streams_ ||
+                    op.dst_streams.front().stream < streams_ ||
+                    issue.cycle < next ||
+                    issue.cycle + sxm_fifo::execution_cycles + flight > cut->first)
+                    throw std::invalid_argument("unproved FIFO issue or tail before a frozen page");
+                next = issue.cycle + width;
+                if (budget < width) throw LogicalIssueAnalysisLimit();
+                budget -= width;
+                for (unsigned b = 0; b < 2; ++b) {
+                    trains[{q.index, op.src_streams[b].stream}].emplace(
+                        issue.cycle, Port{frames.size(), b});
+                    trains[{q.index, op.dst_streams[b].stream}].emplace(
+                        issue.cycle + sxm_fifo::output_offset, Port{frames.size(), b});
+                }
+                frames.push_back({cut == mixed_floors_.begin() ? 0 : std::prev(cut)->first,
+                                  cut->first});
+            }
+        }
+        if (frames.empty()) return false;
+        // Use the target's actual forward/reverse linear path. Reserve even
+        // an unused tail through the bridge and the opposite fabric's end.
+        if (!hw::config::kSxmUseFifo || h.hemispheres != 2 ||
+            h.tile_rows != sxm_fifo::superlanes || h.lanes_per_tile != sxm_fifo::lanes ||
+            h.slices_per_hemisphere != hw::kMemSliceColumns ||
+            h.banks_per_slice != hw::kMemBanksPerSlice ||
+            h.mem_slices_per_register_group != hw::kMemSlicesPerGroup ||
+            !separate_weight_routes(topo) || topo.sxm.forward_input.column != boundary ||
+            topo.sxm.forward_input.flow != StreamFlow::Forward ||
+            topo.sxm.reverse_output.flow != StreamFlow::Reverse ||
+            topo.sxm.reverse_output.column != boundary || topo.system_transfers.size() != 2 ||
+            flight < boundary + 1 + hw::kSystemStreamRegisterColumns)
+            throw std::invalid_argument("unproved FIFO fabric at frozen page");
+        std::array<bool,2> bridges{};
+        for (const auto& b : topo.system_transfers)
+            if (b.source_fabric >= 2 || b.destination_fabric != 1 - b.source_fabric ||
+                b.latency_cycles != 1 || std::exchange(bridges[b.source_fabric], true))
+                throw std::invalid_argument("unproved FIFO bridge at frozen page");
+        for (const auto flow : {StreamFlow::Forward, StreamFlow::Reverse}) {
+            std::array<bool, hw::kSystemStreamRegisterColumns - 1> hops{};
+            for (const auto& r : topo.routes) {
+                if (r.flow != flow) continue;
+                const auto a = flow == StreamFlow::Forward ? r.source_column : r.destination_column;
+                const auto b = flow == StreamFlow::Forward ? r.destination_column : r.source_column;
+                if (a >= hops.size() || b != a + 1 || !r.enabled_by_default ||
+                    r.kind != StreamRouteKind::Normal || r.multicast_allowed ||
+                    r.latency_cycles != 1 || std::exchange(hops[a], true))
+                    throw std::invalid_argument("unproved FIFO link at frozen page");
+            }
+            if (std::ranges::find(hops, false) != hops.end())
+                throw std::invalid_argument("incomplete FIFO path at frozen page");
+        }
+
+        // Project only matching MEM macros back to FIFO input/output time.
+        // The ordinary calendar independently validates address induction,
+        // duplicates, queue occupancy and every unrelated macro in the image.
+        constexpr auto ports = InstructionControlUnit::kMemQueuesPerHemisphere;
+        for (const auto& q : p.queues) {
+            if (q.kind != QueueKind::Mem) continue;
+            const auto side = q.index / ports;
+            const auto group = q.index % ports / hw::kMemBanksPerSlice / hw::kMemSlicesPerGroup;
+            if (side >= 2) throw std::invalid_argument("invalid FIFO MEM fabric");
+            for (const auto& c : q.commands) {
+                if (!is_macro_schedule_command(c) || c.instruction_kind != InstructionKind::Mem)
+                    throw std::invalid_argument("unproved FIFO MEM encoding at frozen page");
+                const auto mem = isa::decode_mem_instruction(
+                    std::uint64_t(c.words[0]) | (std::uint64_t(c.words[1]) << 32));
+                const bool read = mem.opcode != MemOpcode::Write;
+                const bool local = mem.stream >= streams_;
+                if (read && local) continue;
+                const auto path = trains.find({read || local ? side : 1 - side,
+                    read || local ? mem.stream : mem.stream + streams_});
+                if (path == trains.end()) continue;
+                const auto& phases = path->second;
+                const auto travel = read || local ? boundary - group : boundary + 2 + group;
+                const auto m = decode_macro_schedule_command(c);
+                if (!m.inner_count || !m.outer_count || m.inner_count > budget / m.outer_count)
+                    throw LogicalIssueAnalysisLimit();
+                budget -= m.inner_count * m.outer_count;
+                for (std::uint64_t outer = 0; outer < m.outer_count; ++outer)
+                    for (std::uint64_t inner = 0; inner < m.inner_count; ++inner) {
+                        const auto t = m.start_cycle + outer*m.outer_interval + inner*m.inner_interval;
+                        if (!read && t < travel) continue;
+                        const auto at = read ? t + travel : t - travel;
+                        auto it = phases.upper_bound(at);
+                        if (it == phases.begin()) continue;
+                        --it;
+                        if (at - it->first >= width) continue;
+                        auto& frame = frames[it->second.frame];
+                        if (mem.delay3 || (read && mem.opcode != MemOpcode::Read) ||
+                            (!local && mem.preserve_stream) ||
+                            t < frame.floor || t + tile_rows_ > frame.stop)
+                            throw std::invalid_argument("unproved FIFO MEM phase at frozen page");
+                        const auto bit = (read ? input : !local ? far_write :
+                            mem.preserve_stream ? tap : near_write) << it->second.byte;
+                        auto& beat = frame.beats[at - it->first];
+                        if (beat & bit)
+                            throw std::invalid_argument("duplicate FIFO MEM route at frozen page");
+                        beat |= static_cast<unsigned char>(bit);
+                    }
+            }
+        }
+        for (const auto& frame : frames) {
+            bool tail = false;
+            for (const auto beat : frame.beats) {
+                // Both input bytes are mandatory, including padded rows.
+                // A live row ends locally, remotely, or remotely after a tap.
+                if (beat == both) {
+                    tail = true;
+                    continue;
+                }
+                if (tail || (beat != both*(input | near_write) &&
+                             beat != both*(input | far_write) &&
+                             beat != both*(input | far_write | tap)))
+                    throw std::invalid_argument("incomplete FIFO MEM train at frozen page");
+            }
+            if (frame.beats.front() == both)
+                throw std::invalid_argument("missing FIFO sink at frozen page");
+        }
+        return true;
+    }
+#endif
+    // RX supplies only reverse (W) streams. The transport validator
+    // requires a consuming MEM write at boundary group+1, strictly before
+    // the bridge at column 0. Thus no RX segment can reach a forward (E)
+    // MXM weight port. With a different topology keep both reservations.
+    static bool separate_weight_routes(const ftlpu::target::StreamTopologyDescriptor& t) {
+        using namespace ftlpu::target;
+        if (t.mxm.weight_input.flow != StreamFlow::Forward ||
+            t.c2c.rx_output.flow != StreamFlow::Reverse ||
+            t.mem_boundary_columns.size() != hw::kMemGroups + 1 ||
+            t.c2c.rx_output.column != hw::kMemGroups ||
+            t.mxm.weight_input.column <= t.c2c.rx_output.column) return false;
+        for (std::size_t i = 0; i < t.mem_boundary_columns.size(); ++i)
+            if (t.mem_boundary_columns[i] != i) return false;
+        for (const auto& x : t.system_transfers)
+            if (x.kind != StreamSystemTransferKind::PassiveBridge ||
+                x.source.flow != StreamFlow::Reverse || x.source.column != 0 ||
+                x.destination.flow != StreamFlow::Forward || x.destination.column != 0)
+                return false;
+        std::array<bool, hw::kMemGroups + 1> reverse{};
+        for (const auto& r : t.routes) {
+            if (r.flow != StreamFlow::Reverse || r.source_column > hw::kMemGroups) continue;
+            if (r.kind != StreamRouteKind::Normal || !r.enabled_by_default ||
+                r.multicast_allowed || r.latency_cycles != 1 || !r.source_column ||
+                r.destination_column != r.source_column - 1 || reverse[r.source_column])
+                return false;
+            reverse[r.source_column] = true;
+        }
+        return std::all_of(reverse.begin() + 1, reverse.end(), [](bool b) { return b; });
+    }
+
     bool frozen_{false};
+    bool timed_leases_{false};
     MixedPageFloors mixed_floors_;
     std::set<std::size_t> mixed_native_streams_;
     std::set<std::uint64_t> mxm_stops_;

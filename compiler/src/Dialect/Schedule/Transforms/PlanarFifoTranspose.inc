@@ -212,8 +212,25 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
       hasResidentNativeRoute(planner.nodes[node.activationWindow]);
   const bool duringGate=activation &&
       !planner.nodes[node.activationWindow+1].residentActivationTileCommands;
-  const I port=longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
-  const I inputPort=activation?22:concurrentInput?capturePort:16;
+  // The inward FIFO result crosses to the opposite outward fabric in
+  // mirrored captures. Keep both directions away from the WS and row SRs.
+  const bool rotary=activation && planner.columnQK && streams==32;
+  // Keep the opposite capture on a disjoint request and return pair.
+  // The physical calendar still verifies both directions, the passive
+  // bridge, all participating MEM queues and the reverse C2C budget.
+  I rotaryPort=14;
+  if(rotary && sourceSide && node.mirroredJoin && node.in.empty() &&
+     node.inputs.size()==2 && !node.fifoPanelRows) {
+    constexpr I other=22;
+    I free=0;
+    for(I sr=streams;sr<2*streams;++sr)
+      if(sr!=streams+other && sr!=streams+other+1 &&
+         !resourceCalendar.usesStream(sr))++free;
+    if(free>=s.target.streams().c2c_streams_per_direction)
+      rotaryPort=other;
+  }
+  const I port=rotary?rotaryPort:longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
+  const I inputPort=rotary?rotaryPort:activation?22:concurrentInput?capturePort:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});

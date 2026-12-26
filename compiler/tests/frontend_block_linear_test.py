@@ -270,3 +270,43 @@ def test_runtime_scale_cannot_be_frozen_as_an_attribute():
     args = torch.ones(2, 32, dtype=torch.bfloat16), torch.ones(1, 1)
     with pytest.raises(ValueError, match="must be captured constants"):
         import_exported_program(torch.export.export(RuntimeScale(), args))
+
+
+def test_block_linear_float_accumulator(tmp_path):
+    class Wide(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            rng = torch.Generator().manual_seed(276)
+            self.proj = BlockLinear.from_weight(torch.randn(33, 29, generator=rng), 32)
+
+        def forward(self, x):
+            return self.proj(x, output_dtype=torch.float32)
+
+    layer = Wide()
+    x = torch.randn(17, 29, generator=torch.Generator().manual_seed(91)).bfloat16()
+    out = tmp_path / "wide"
+    export_model(layer, out, example_inputs=(x,), verify_numerics=True, rtol=0, atol=0)
+    ir = (out / "model.kernel.mlir").read_text(encoding="utf8")
+    assert ir.count("ftlpu.kernel.matmul") == 1 and "ftlpu.kernel.vector_alu" not in ir
+    assert "tensor<17x33xf32>" in ir and "rhs_block_scales" in ir
+    scales = layer.proj.scales.bfloat16().float().repeat_interleave(32, 0).repeat_interleave(32, 1)
+    rounded = (layer.proj.codes.float() * scales[:33, :29]).bfloat16()
+    assert torch.equal(layer(x), torch.nn.functional.linear(x.float(), rounded.float()))
+    assert not torch.equal(layer(x), layer.proj(x).float())
+    with pytest.raises(ValueError, match="BF16 activation"):
+        layer(x.float())
+    with pytest.raises(ValueError, match="BF16 or FP32"):
+        layer.proj(x, output_dtype=torch.float16)
+
+
+def test_grouped_fp8_does_not_select_w8_accumulator():
+    codes = torch.ones(128, 64).to(torch.float8_e4m3fn)
+    scales = torch.ones(4, 2).to(torch.float8_e8m0fnu)
+    layer = BlockLinear(codes, scales, 32, groups=2)
+    x = torch.ones(8, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ungrouped INT8"):
+        layer(x, output_dtype=torch.float32)
+    module = import_exported_program(torch.export.export(layer, (x,), strict=False))
+    assert module.abi["patterns"][0]["kind"] == "block_fp8_projection"
+    assert module.abi["patterns"][0]["groups"] == 2
+    assert module.abi["outputs"][0]["kernel_type"] == "tensor<8x128xbf16>"

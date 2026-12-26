@@ -698,6 +698,15 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 const mm::UnitMap owners{unitsPerSide, std::min<int64_t>(unitsPerSide, outputGroups)};
                 const bool paired = weightPlacement.contains("paired_w8_stripes");
                 const bool dualDrain=op.getConfigAttr().contains("paired_planar_drain");
+                int64_t chainBase=accumulatorBase;
+                if (auto slot=op.getConfigAttr().getAs<mlir::IntegerAttr>("grouped_acc_context")) {
+                    if (!chain || !paired || dualDrain || m!=tile || liveTiles!=4 ||
+                        !slot.getType().isSignlessInteger(64) || slot.getInt()<0 ||
+                        slot.getInt()>=accumulatorRows/tile ||
+                        !op.getConfigAttr().contains("split_mxm_results"))
+                        return op.emitOpError("invalid grouped output accumulator context");
+                    chainBase=slot.getInt()*tile;
+                }
                 if (dualDrain && (!paired || (endsReduction && (fp32Partial || !resultStripe ||
                         resultStripe.getInt()!=m || resultSlices.size()!=2))))
                     return op.emitOpError("paired planar drain requires independent BF16 result banks");
@@ -715,6 +724,12 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                 // changes only the receiving MEM queue, never the producer.
                 const auto bands=resultPlacement.getAs<mlir::ArrayAttr>("projection_row_bands");
                 const bool parallelBands=resultPlacement.contains("parallel_band_drain");
+                // Only a closing grouped FP32 page with two reserved banks
+                // and two independent result buses may drain both MXMs on
+                // one activation. A saved one-bank Tensor stays serialized.
+                const bool parallelOutput=op.getConfigAttr().contains("grouped_acc_context") &&
+                    endsReduction && fp32Partial && resultStripe && resultStripe.getInt()==m &&
+                    resultSlices.size()==4 && target.memory().banks_per_slice==2 && !bands;
                 if (parallelBands && (!resultPlacement.getAs<mlir::UnitAttr>("parallel_band_drain") ||
                     !bands || dualDrain || !op.getConfigAttr().contains("split_mxm_results")))
                     return op.emitOpError("parallel FP32 bands require independent result streams");
@@ -750,7 +765,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         // cycles. Align both Computes to the later Load; issue
                         // just one broadcast activation. Serialize result bursts
                         // only if they still share their MEM or SR ports.
-                        const bool broadcast = paired && (!last || dualDrain || parallelBands);
+                        const bool broadcast = paired && (!last || dualDrain || parallelBands || parallelOutput);
                         const int64_t parameter = cursor + (broadcast ? g : 0);
                         const int64_t load = parameter + WS::loadOffset;
                         const int64_t compute = cursor + int64_t(broadcast) + WS::computeOffset(tile);
@@ -842,7 +857,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             emitMatmulTile(rewriter, op.getLoc(), ports, parameter, load, compute, m,
                                 kb % target.throughput().mxm_weight_buffers,
                                 fp8Blocks ? rtl::WeightFormat::Fp8E4M3Fn : rtl::WeightFormat::Int8,
-                                sideReduction, accumulatorBase, !fp32Partial);
+                                sideReduction, chainBase, !fp32Partial);
                             if (switchScale) op->getPrevNode()->setAttr("second_scale_at",scaleSplit);
                             if (sideReduction.last) {
                                 const auto bank = resultStripe && resultStripe.getInt() ? resultBank ^ (g%2) : resultBank;
@@ -912,10 +927,11 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                      rtl::Config::read_to_write%2 &&
                                      target.throughput().mxm_weight_buffers==2 &&
                                      chain && !(paired && !dualDrain && startsReduction && !endsReduction &&
+                                        !op.getConfigAttr().contains("grouped_acc_context") &&
                                         chain.getAs<mlir::IntegerAttr>("total_k").getInt()<2*k) &&
                                      !op.getConfigAttr().contains("resident_k_chain") &&
                                      (!paired || (broadcast &&
-                                        (dualDrain || parallelBands || !endsReduction || kb+2<reductionBlocks)))) {
+                                        (dualDrain || parallelBands || parallelOutput || !endsReduction || kb+2<reductionBlocks)))) {
                                 const int64_t reuse=compute-cursor+m+1-
                                     WS::loadOffset-rtl::Config::dequant_stages;
                                 // Keep successive row-zero reads on the same

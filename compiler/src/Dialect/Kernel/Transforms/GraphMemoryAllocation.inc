@@ -622,6 +622,18 @@
                std::make_tuple(b.first,pressure.at(b.second),b.second);
       });
     }
+    // Separate long-lived activation reads from the fixed ingress and
+    // staging ports. Distinct banks still share the physical slice.
+    if(planner.streamValueProjection && key.first==-2 && packed && planes==2 &&
+       hemisphere=="both" && rows>s.target.memory().bytes_per_word) {
+      std::set<I> used(weightSlotSlices.begin(),weightSlotSlices.end());
+      for(const auto &[id,home]:live)if(id.first==-2)
+        for(auto slice:slices(home))used.insert(slice);
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+        for(I i=0;i<planes;++i)if(used.count(h.second+i))return false;
+        return true;
+      });
+    }
     // Smaller mirrored tables (including W8 scales) can be read at
     // the same time as larger tables and multiword projection inputs.
     // Prefer independent queues, retaining the full list as a fallback.
@@ -795,6 +807,43 @@
        hemisphere=="both" && planes==4 && born==key.first && dead==born &&
        rows>0 && rows*8==s.target.memory().bytes_per_word)
       seedProbe.emplace(resources);
+    // A complete output wave may broadcast its last activation as well
+    // as every earlier K block. Its two FP32 returns need separate MEM
+    // queues. Try both banks as one allocation, retaining the ordinary
+    // single-bank candidates for a serialized drain if space is tight.
+    const bool groupedExport=[&] {
+      const I word=s.target.memory().bytes_per_word;
+      if(!planner.groupedOutputPipeline || !planner.splitMxmResults ||
+         !weightPingPong || key.first<0 || key.first>=I(planner.nodes.size()) ||
+         key.second!=0 || dead!=I(planner.nodes.size()) || !last.count(key) ||
+         users!=consumersByValue.end() || finals.size()!=1 || !externalOutputs.count(0) ||
+         !planner.persistentAttentionOutputs.empty() || finals.front().shape.size()!=2 ||
+         finals.front().shape[0]!=word || finals.front().shape[1]<=4*word ||
+         s.target.memory().banks_per_slice!=2 || !prototype || !packed ||
+         text(prototype,"kind")!="fp32_hemisphere_pair_planar" ||
+         field(prototype,"bank_tile_rows") || field(prototype,"address_stride",1)!=1 ||
+         rows!=2*word || hemisphere!="both" || planes!=4 ||
+         t.dtype!="f32" || t.shape!=V{word,4*word})return false;
+      auto &source=planner.nodes.at(key.first);
+      if(source.outputSlots.empty() || !source.outputSlots.front().op)return false;
+      auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(source.outputSlots.front().op);
+      return task && task.getConfig().contains("grouped_acc_context") &&
+             task.getConfig().contains("paired_w8_stripes") &&
+             task.getConfig().contains("split_mxm_results");
+    }();
+    if(groupedExport) {
+      auto single=request.candidates;
+      request.candidates.clear();
+      for(auto route:single) {
+        if(route.banks.size()!=1 || route.banks.front()!=1 ||
+           llvm::any_of(route.slices,[&](I id){
+             return weightSlotSlices.count(id) || dynamicPageSlices.count(id);
+           }))continue;
+        route.banks.push_back(0);
+        request.candidates.push_back(std::move(route));
+      }
+      request.candidates.insert(request.candidates.end(),single.begin(),single.end());
+    }
     auto result=selectOutputBinding(resources,request,key,prototype,stats);
     if(result && seedProbe && result->banks.size()==1 && result->slices.size()==4) {
       auto extended=*result;
@@ -829,6 +878,8 @@
       }
       if(prototype && field(prototype,"bank_tile_rows"))
         p=s.change(p,J{{"bank_tile_rows",field(prototype,"bank_tile_rows")}});
+      if(groupedExport && result->banks.size()==2)
+        p=s.change(p,J{{"bank_tile_rows",rows/2}});
       llvm::json::Array queueAccesses;
       for(auto access:request.queue_accesses)
         queueAccesses.push_back(J{{"begin",access.begin},{"end_exclusive",access.end}});

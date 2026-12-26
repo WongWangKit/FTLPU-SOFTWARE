@@ -226,6 +226,13 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     return planarAlu(label+".causal",score,mask,"add");
   };
   const I firstAttentionNode=nodes.size();
+  if(columnFlash && streamValueProjection) {
+    if(flash || sinks || window || batch!=1 || qt!=word || kt!=word || causal ||
+       projectedAttentionBegin>=0 ||
+       q.external() || k.external() || v.external() || !firstAttentionNode)
+      throw std::runtime_error("unsupported projected column attention boundary");
+    projectedAttentionBegin=firstAttentionNode;
+  }
   std::vector<Tensor> batches;
   for (I b=0; b<batch; ++b) {
     const auto prefix=name+".b"+std::to_string(b);
@@ -272,13 +279,58 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
     // QK and PV tiles can still issue in parallel on independent MXMs.
     const bool fullWave=mirrorValues && ((qt==word && kt==word && directQ && directK) ||
                                            (flash && qt<=word));
-    // A key-major QK result feeds each FP32 reduction without a packed
-    // FP32 row join. Each head still sees every key in the sequence.
-    const I headGroup=shortBiasedAttention?1:fullWave?std::min({heads,residentHeads,I(target.memory().hemispheres*
+    // Only a closed projected one-word QK wave may use a score before
+    // the matching PV group. Shared KV, Flash and causal masks stay on
+    // the ordinary panel path with their own SRAM and recompute budget.
+    const bool projected=columnFlash && columnQK && streamValueProjection &&
+        splitMxmResults && fullWave && !flash && !causal && !sinks && !window &&
+        directQ && directK && qt==word && kt==word &&
+        heads==kvHeads && dk==dv && out.dtype=="bf16";
+    const I residentLimit=projected
+        ?std::max<I>(1,std::min<I>(bankRows/(kt*featureWords),scoreWords/(8*kt)))
+        :residentHeads;
+    const I headGroup=shortBiasedAttention?1:fullWave?std::min({heads,residentLimit,I(target.memory().hemispheres*
                                       target.throughput().mxms_per_hemisphere)}):
         !flash && !causal && kt<=word && qt<word?std::min({heads,word/qt,residentHeads}):1;
+    // A pair of feature words is a complete set of five D=128 heads
+    // on MAX. That consumption boundary is independent of the number
+    // of physical engines. Do not create a singleton fifth MXM wave.
+    const I panelHeads=dv>0 && (2*word)%dv==0 ? 2*word/dv : 0;
+    const bool grouped=projected && groupedHeadPipeline && headGroup==4 &&
+        panelHeads==headGroup+1 && heads%headGroup==0 && residentLimit>headGroup;
+    // Retain a bounded window of independent, key-major scores. The
+    // limit is per physical engine. All scores still get ordinary SRAM
+    // homes (including explicit queue and live interval checks). Keeping
+    // the early waves small lets already projected heads feed the tail
+    // of the QKV projection. The last window can then issue QK ahead
+    // of any context that is waiting for the next output page.
+    const bool ahead=projected && scoreLookahead && !grouped && headGroup>1 &&
+        !(heads%headGroup) && residentLimit>=headGroup && heads>residentLimit*headGroup;
+    const I trailing=ahead?headGroup*residentLimit:0;
+    std::vector<Tensor> readyScores;
+    std::vector<Tensor> nextScores;
     for (I first=0;first<heads;first+=headGroup) {
       const I count=std::min(headGroup,heads-first);
+      // A single head can send K Q^T directly to the key-axis softmax.
+      // Packed short heads still share query lanes in the original order.
+      const bool keyMajor=(count==1 || fullWave) && bankRows>=word &&
+          (flash || kt*8<=scoreWords);
+      if (flash && (!keyMajor || columnFlash))
+        throw std::runtime_error("wide Flash needs key-major NVX1 words and resident row statistics");
+      if(ahead && keyMajor && first==heads-trailing)
+        for(I j=first;j<heads;++j) {
+          auto label=prefix+".h"+std::to_string(j)+".q0.qk0";
+          readyScores.push_back(wideProduct(label,{reductionRows(k,b,j,0)},
+              {reductionRows(q,b,j,0)},"f32"));
+        }
+      if(!readyScores.empty()) {
+        const I off=first-(heads-trailing);
+        nextScores.assign(readyScores.begin()+off,readyScores.begin()+off+count);
+      }
+      const bool scored=!nextScores.empty();
+      if (scored && ((!grouped && !ahead) || !keyMajor || I(nextScores.size())!=count))
+        throw std::runtime_error("incomplete lookahead score wave");
+      // A complete lookahead wave already consumed K. PV still needs V.
       std::vector<Pages> valueByHead(count),keysByHead(count);
       auto featureName=[&](const std::string &prefix,I offset,I width) {
         return width<=word?prefix:prefix+".f"+std::to_string(offset);
@@ -286,7 +338,8 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
       for (I h=first;h<first+count;++h) {
         const I kv=h/(heads/kvHeads);
         const auto head=prefix+".h"+std::to_string(h);
-        auto &keyWords=keysByHead[h-first];keyWords.resize(keyTiles);
+        auto &keyWords=keysByHead[h-first];
+        if (!scored) keyWords.resize(keyTiles);
         auto &valueWords=valueByHead[h-first];valueWords.resize((dv+word-1)/word);
         // Consecutive GQA readers have identical K/V features. Retain
         // their shared FIFO result rather than transposing K for every head.
@@ -297,8 +350,8 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         }
         for (I t=0; t<keyTiles; ++t) {
           auto tile=head+".kv"+std::to_string(t);
-          if (directK) keyWords[t].push_back(reductionRows(k,b,kv,t*word));
-          else for (I f=0; f<dk; f+=word) {
+          if (!scored && directK) keyWords[t].push_back(reductionRows(k,b,kv,t*word));
+          else if (!scored) for (I f=0; f<dk; f+=word) {
             auto kPart=headRows(keys[t],kv*dk+f,std::min(word,dk-f),featureName(tile+".k",f,dk),true);
             keyWords[t].push_back(paddedWordTranspose(featureName(tile+".weights",f,dk),kPart,true));
           }
@@ -308,17 +361,11 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
       }
       for (I t=0;t<queryTiles;++t) {
         std::vector<Tensor> groupScores;
-        // A single head can send K Q^T directly to the key-axis softmax.
-        // Packed short heads still share query lanes in the original order.
-        const bool keyMajor=(count==1 || fullWave) && bankRows>=word &&
-            (flash || kt*8<=scoreWords);
-        if (flash && (!keyMajor || columnFlash))
-          throw std::runtime_error("wide Flash needs key-major NVX1 words and resident row statistics");
         std::vector<Tensor> keyMajorTiles;
         // Stage the whole wave before any QK issue. A mask or a FIFO
         // transpose between products breaks adjacent MXM allocation.
         Pages queriesByHead(count);
-        for (I h=first;h<first+count;++h) {
+        for (I h=first;!scored && h<first+count;++h) {
           const auto head=prefix+".h"+std::to_string(h);
           auto tile=head+".q"+std::to_string(t);
           auto &queryWords=queriesByHead[h-first];
@@ -348,7 +395,10 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         // the max pass. PV still accumulates consecutive panels on NMX2.
         const bool recompute=flash && keyTiles>1 && kt*count>bankRows;
         Pages panels;
-        if (!recompute) {
+        if (scored) {
+          panels.emplace_back();
+          panels.back().swap(nextScores);
+        } else if (!recompute) {
           for (I j=0;j<keyTiles;++j) panels.push_back(wave(j,false));
           for (I i=0;i<count;++i) for (I j=0;j<keyTiles;++j)
             panels[j][i]=maskScores(qk(i,j,false),panels[j][i],t,j,keyMajor);
@@ -388,6 +438,20 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
           }
           if (fullWave && count>1) {
             for (I i=0;i<count;++i) {
+              // Drain the first context wave promptly. Thereafter, if the
+              // current feature pair needs another score wave, start that
+              // whole wave as soon as the outstanding rows fit. Always
+              // follow the new scores with their older, ready vector work.
+              const I h=first+i, next=first+count;
+              if (grouped && first && i>0 && keyMajor && nextScores.empty() &&
+                  next+headGroup<=heads && count-i+headGroup<=residentLimit &&
+                  (h/panelHeads+1)*panelHeads>next) {
+                for (I j=next;j<next+headGroup;++j) {
+                  const auto scoreName=label(j-first)+".qk0";
+                  nextScores.push_back(wideProduct(scoreName,{reductionRows(k,b,j,0)},
+                      {reductionRows(q,b,j,0)},"f32"));
+                }
+              }
               std::vector<Tensor> keysForHead{keyMajorTiles.at(i)};
               lowerPlanarRowSoftmax(label(i)+".softmax",groupScores[i],scale,
                                     &states[i].probabilities,&keysForHead);

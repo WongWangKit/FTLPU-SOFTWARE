@@ -120,3 +120,5 @@ void compactResidentPageCuts() {
   s.cursor=mapTick(s.cursor);
 #endif
 }
+
+#include "HeadPageCuts.inc"

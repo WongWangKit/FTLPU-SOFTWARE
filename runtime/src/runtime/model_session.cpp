@@ -15,6 +15,7 @@
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "stored_ddr_binding.hpp"
+#include "weight_ddr_layout.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <limits>
 #include <ranges>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -888,12 +890,20 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
 #else
   constexpr bool allowInputWaves = false;
 #endif
-  const auto batch = plan_planar_input_batch(images, *bank, program.hardware,
-                                             executable_ddr4_address_, allowInputWaves);
+  auto batch = plan_planar_input_batch(images, *bank, program.hardware,
+                                       executable_ddr4_address_, allowInputWaves);
   if (!batch) return false;
 
   auto address = executable_ddr4_address_;
-  for (auto data : batch->fragments) {
+  const char *layout = std::getenv("FTLPU_WEIGHT_DDR_LAYOUT");
+  std::optional<WeightDdrLayout> placement;
+  if (uses_banked_ddr(c2c_system_->ddr4().config()) &&
+      (!layout || std::string_view(layout) == "AUTO"))
+    placement = spread_planar_input_wave(address, *batch,
+        encodableC2cRoutes(program.hardware.c2c_streams_per_direction));
+  for (std::size_t i = 0; i < batch->fragments.size(); ++i) {
+    if (placement) address = placement->addresses[i];
+    const auto data = batch->fragments[i];
     for (std::size_t offset = 0; offset < data.size(); offset += hw::kPhysicalVectorBytes) {
       C2cVector payload;
       for (std::size_t byte = 0; byte < hw::kPhysicalVectorBytes; ++byte)
@@ -902,7 +912,7 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
       address += hw::kPhysicalVectorBytes;
     }
   }
-  executable_ddr4_address_ = address;
+  executable_ddr4_address_ = placement ? placement->end : address;
   std::size_t wave = 0;
   for (const auto& page : batch->pages) {
     std::size_t bytes = 0;
@@ -1163,10 +1173,18 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
   if (compiledReads.empty() && lanesPerHemisphere > 1) {
     // Interleave independent bank queues while preserving the order of
     // each queue. byte_offset retains the logical unpacking order.
-    for (auto& indices : byHemisphere)
+    for (auto& indices : byHemisphere) {
       std::stable_sort(indices.begin(), indices.end(), [&](auto a, auto b) {
         return queueRound[a] < queueRound[b];
       });
+      if (!retained && !compilerProgram && uses_banked_ddr(c2c_system_->ddr4().config()) &&
+          std::ranges::all_of(indices, [&](auto i) {
+              return segmentBank(image.segments[i]) == binding.bank;
+          }))
+        balance_diagnostic_bursts(indices, queueRound, lanesPerHemisphere, [&](auto i) {
+            return image.segments[i].slice;
+        });
+    }
   }
   std::array<std::size_t, hw::kHemispheres> cursor{};
   std::size_t transferredVectors = 0;
@@ -1538,6 +1556,12 @@ ModelSession::build_executable_weight_pages(
   const ExecutableHardwareConfig runtimeHardware =
       effective_external_transport(program.hardware);
   auto plans = plan_weight_prefetches(program, runtimeHardware);
+  const char *layout = std::getenv("FTLPU_WEIGHT_DDR_LAYOUT");
+  if (layout && std::string_view(layout) != "AUTO" &&
+      std::string_view(layout) != "LINEAR")
+    throw std::invalid_argument("FTLPU_WEIGHT_DDR_LAYOUT expects AUTO or LINEAR");
+  const bool spreadWeights = uses_banked_ddr(c2c_system_->ddr4().config()) &&
+      (!layout || std::string_view(layout) == "AUTO");
   transfers.reserve(plans.size());
   for (const WeightPrefetchPlan &plan : plans) {
     ExecutableWeightTransfer transfer;
@@ -1573,7 +1597,13 @@ ModelSession::build_executable_weight_pages(
             std::to_string(binding.page_rows) + ": " + error.what());
       }
       transfer.uses.push_back(use);
-      for (const PackedWeightSegment &segment : image.segments) {
+      WeightDdrLayout placement;
+      if (indexed == indexed_weights_.end())
+        placement = plan_weight_ddr(nextDdrAddress, image.segments, binding,
+            spreadWeights && plan.use_indices.size() == 1,
+            encodableC2cRoutes(program.hardware.c2c_streams_per_direction));
+      for (std::size_t i = 0; i < image.segments.size(); ++i) {
+        const auto &segment = image.segments[i];
         const auto side = static_cast<std::size_t>(segment.hemisphere);
         if (side >= hw::kHemispheres)
           throw std::logic_error(
@@ -1605,7 +1635,7 @@ ModelSession::build_executable_weight_pages(
           streamLoads[side][lane]+=segment.vector_count;
           continue;
         }
-        const std::uint64_t ddrAddress = nextDdrAddress;
+        const std::uint64_t ddrAddress = placement.addresses[i];
         for (std::uint32_t vector = 0; vector < segment.vector_count;
              ++vector) {
           C2cVector payload;
@@ -1628,9 +1658,8 @@ ModelSession::build_executable_weight_pages(
             use.bank, segment.base_row, static_cast<std::uint16_t>(lane),
             ddrAddress, segment.vector_count});
         streamLoads[side][lane] += segment.vector_count;
-        nextDdrAddress += static_cast<std::uint64_t>(segment.vector_count) *
-                          hw::kPhysicalVectorBytes;
       }
+      if (indexed == indexed_weights_.end()) nextDdrAddress = placement.end;
     }
     transfer.plan.bytes = {};
     for (const C2cWeightSegment &segment : transfer.page.segments)
@@ -2133,6 +2162,28 @@ void ModelSession::observe_executable_weight_page_tick() {
     record_indexed_reads(runtime_, *c2c_system_, runtime_.execution_trace_local_cycle(physicalCycle),
                          "C2C.IndexedWeightRead");
   const auto observe = [&](ExecutableWeightTransfer &transfer) {
+    // This callback runs after the ICU tick, before the session copies
+    // launch_released. Observe the first actual issue independently of
+    // that copy and retain the existing actual_start diagnostic interval.
+    if (transfer.fence.common_stop_cycle && !transfer.first_dma_cycle &&
+        transfer.launch_event_tag && weight_pager_->started(transfer.fence) &&
+        runtime_.common_transport_launched(static_cast<std::uint32_t>(transfer.launch_event_tag))) {
+      transfer.first_dma_cycle = physicalCycle;
+      transfer.first_dma_logical = runtime_.logical_cycles();
+    }
+    if (execution_trace_enabled_ && transfer.first_dma_cycle && !transfer.trace_recorded) {
+      // A linked common page emits one receive per DMA segment in the
+      // same launch order. Observe each side's first actual RX issue, as
+      // the DMA can start before it owns any on-chip route.
+      const auto &fence = transfer.fence;
+      auto &icu = c2c_system_->chip().icu();
+      for (std::size_t side = 0; side < hw::kHemispheres; ++side)
+        if (!transfer.first_rx_cycle[side] &&
+            fence.dma_issues_end[side] > fence.dma_issues_begin[side] &&
+            icu.c2c_rx_iq(static_cast<Hemisphere>(side)).issued_count() >
+                fence.dma_issues_begin[side])
+          transfer.first_rx_cycle[side] = physicalCycle;
+    }
     if (transfer.launch_event_tag == 0 || !transfer.launch_released ||
         transfer.trace_recorded)
       return;
@@ -2344,26 +2395,9 @@ void ModelSession::record_weight_page_trace(
   const std::size_t c2cStreamCount =
       c2c_system_->chip().hardware_configuration()
           .c2c_streams_per_direction;
-  const std::size_t activeStreamCount =
-      transfer.page.fabric_streams.empty()
-          ? c2cStreamCount : transfer.page.fabric_streams.size();
-  const std::uint64_t bandwidth =
-      static_cast<std::uint64_t>(activeStreamCount) *
-      c2c_bytes_per_stream_per_cycle_;
   const std::size_t fabricStreamBase =
       transfer.page.fabric_stream_base.value_or(
           static_cast<std::uint16_t>(hw::kWestStreams - c2cStreamCount));
-  std::ostringstream fabricStreams;
-  if (transfer.page.fabric_streams.empty()) {
-    fabricStreams << fabricStreamBase << ".."
-                  << (fabricStreamBase + c2cStreamCount - 1);
-  } else {
-    for (std::size_t index = 0;
-         index < transfer.page.fabric_streams.size(); ++index) {
-      if (index != 0) fabricStreams << '/';
-      fabricStreams << transfer.page.fabric_streams[index];
-    }
-  }
   if (std::getenv("FTLPU_SESSION_PROGRESS") != nullptr)
     std::clog << "FTLPU executable page complete: binding="
               << bindings.str() << " page=" << transfer.plan.page_index
@@ -2378,6 +2412,17 @@ void ModelSession::record_weight_page_trace(
     if (transfer.plan.bytes[side] == 0)
       continue;
     const char *sideName = side == 0 ? "E" : "W";
+    const auto &streams = transfer.fence.common_stop_cycle
+        ? transfer.fence.rx_streams[side] : transfer.page.fabric_streams;
+    const auto bandwidth = std::uint64_t(streams.empty() ? c2cStreamCount : streams.size())
+                           * c2c_bytes_per_stream_per_cycle_;
+    std::ostringstream fabricStreams;
+    if (streams.empty()) {
+      fabricStreams << fabricStreamBase << ".." << (fabricStreamBase + c2cStreamCount - 1);
+    } else {
+      for (std::size_t i = 0; i < streams.size(); ++i)
+        fabricStreams << (i ? "/" : "") << streams[i];
+    }
     std::ostringstream detail;
     detail << "page=" << transfer.plan.page_index
            << " bank=" << transfer.plan.bank
@@ -2393,6 +2438,20 @@ void ModelSession::record_weight_page_trace(
       detail << "inter_invocation_lookahead";
     else if (transfer.plan.pre_execution)
       detail << "pre_execution";
+    else if (transfer.fence.common_stop_cycle) {
+      const auto stop = *transfer.fence.common_stop_cycle;
+      const auto issue = transfer.first_dma_logical.value_or(stop);
+      detail << (issue < stop ? "overlap" : "serialized")
+             << " lease_cycle=" << transfer.fence.scheduled_start_cycle
+             << " stop_cycle=" << stop;
+      if (transfer.first_rx_cycle[side])
+        detail << " first_rx_cycle=" << *transfer.first_rx_cycle[side];
+      if (transfer.first_dma_cycle && transportReady > *transfer.first_dma_cycle)
+        detail << " first_dma_cycle=" << *transfer.first_dma_cycle
+               << " first_dma_logical=" << issue
+               << " payload_bytes_per_cycle=" << double(transfer.plan.bytes[side]) /
+                      double(transportReady - *transfer.first_dma_cycle);
+    }
     else
       detail << (transfer.fence.scheduled_start_cycle < transfer.plan.ready_cycle
                      ? "overlap" : "serialized");
@@ -2409,14 +2468,17 @@ void ModelSession::record_weight_page_trace(
     runtime_.record_execution_trace_interval(traceStart,
         traceEnd,
         std::string("C2C.") + sideName + ".Prefetch", detail.str());
-    runtime_.record_execution_trace_interval(traceStart,
+    // These two rows describe the reservation envelope. Per-tick
+    // activity is recorded separately by the actual transport queues.
+    const auto rxStart = absolute && transfer.first_rx_cycle[side]
+        ? runtime_.execution_trace_local_cycle(*transfer.first_rx_cycle[side]) : traceStart;
+    runtime_.record_execution_trace_interval(rxStart,
         traceEnd,
         std::string("SR.") + sideName + ".C2C.Shared",
         "page=" + std::to_string(transfer.plan.page_index) +
             " bank=" + std::to_string(transfer.plan.bank) +
-            " streams=" + std::to_string(fabricStreamBase) + ".." +
-            std::to_string(fabricStreamBase + c2cStreamCount - 1));
-    runtime_.record_execution_trace_interval(traceStart,
+            " streams=" + fabricStreams.str());
+    runtime_.record_execution_trace_interval(rxStart,
         traceEnd,
         std::string("MEM.") + sideName + ".C2CWrite",
         "page=" + std::to_string(transfer.plan.page_index) +

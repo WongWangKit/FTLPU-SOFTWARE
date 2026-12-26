@@ -3293,6 +3293,7 @@ static void applyGraphOrder(Planner &planner,std::vector<Tensor> &finals,const V
 #include "RotaryColumnPipeline.inc"
 #include "GatedProjectionStrategy.inc"
 #include "GraphFeatureSelection.inc"
+#include "ProjectedAttentionStrategy.inc"
 
 class Linker final : public PhysicalContext {
   Planner &planner;
@@ -3530,6 +3531,7 @@ public:
             }
           };
           if (auto end=pageEnd.find(ni);end!=pageEnd.end()) reserveThrough(end->second);
+#include "ProjectionTailSlot.inc"
           if (!selected) reserveThrough(lastConsumer);
           if(!selected) throw GraphSramAllocationFailure("weight page conflicts with native consumer workspace");
           nextSlot=(selected->bank+1)%s.target.memory().banks_per_slice;
@@ -4057,7 +4059,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     policies.set("ftlpu.graph_schedule_overlap",attr);
   auto streamVxm = module->getAttrOfType<mlir::BoolAttr>("ftlpu.vxm_output_each");
   auto boundaryRne=module->getAttrOfType<mlir::BoolAttr>("ftlpu.vxm_rne_boundaries");
-  // NVX1 is the only executable vector format. Decide this before
+  // Select the numerical boundaries before vector placement and graph
   // partitioning: conversion frames change ownership and live ranges.
   const bool hasVectorWork=llvm::any_of(function.front(),[](mlir::Operation &op) {
     return llvm::isa<fc::kernel::BiasAddOp,fc::kernel::VectorAluOp,
@@ -4099,37 +4101,6 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
       planner.stripedBiasedAttention ||
       (planner.residentHeadRotary && planner.residentProjectionWidth>0),
       "invalid shared stripe gains");
-  if(function->hasAttr("ftlpu.experimental_vxm_qk")) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk") ||
-       !planner.residentHeadRotary || !planner.residentProjectionWidth ||
-       planner.target.streams().streams_per_direction!=32 ||
-       !function.getOps<fc::kernel::FlashAttentionOp>().empty())
-      throw std::runtime_error("NVX2 Q/K requires standalone projected rotary heads");
-    for(auto op:function.getOps<fc::kernel::MultiAxisRopeOp>())
-      if(op.getInput().getType().getDimSize(0)!=planner.target.memory().bytes_per_word)
-        throw std::runtime_error("NVX2 Q/K requires complete token words");
-    planner.columnQK=true;
-#else
-    throw std::runtime_error("NVX2 Q/K requires the experimental column target");
-#endif
-  }
-  saved.verify("ftlpu.plan.column_qk",planner.columnQK,"NVX2 Q/K plan mismatch");
-  if(function->hasAttr("ftlpu.experimental_vxm_flash")) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_flash") ||
-       !planner.residentHeadRotary || planner.target.streams().streams_per_direction!=32)
-      throw std::runtime_error("NVX2 FlashAttention requires resident rotary attention");
-    planner.columnFlash=true;
-#else
-    throw std::runtime_error("NVX2 FlashAttention requires the experimental column target");
-#endif
-  }
-  saved.verify("ftlpu.plan.column_flash",planner.columnFlash,"NVX2 FlashAttention plan mismatch");
-  planner.pairSoftmaxRows=saved.select("ftlpu.plan.paired_softmax_rows",
-      planner.residentHeadRotary && planner.residentProjectionWidth>0 && !planner.columnFlash &&
-      planner.target.memory().bytes_per_word%2==0,
-      "invalid paired softmax rows");
   planner.tileWideBias=saved.select("ftlpu.plan.tiled_projection_bias",
       planner.stripedBiasedAttention,"invalid tiled projection bias");
   planner.shortBiasedAttention=planner.stripedBiasedAttention ||
@@ -4166,7 +4137,40 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     policies.set("ftlpu.weight_page_rows",mlir::IntegerAttr::get(mlir::IntegerType::get(&context,64),weightPageRowLimit));
   auto weightPolicy=fc::target::GraphWeightPaging::resolve(*target,policies.getDictionary(&context));
   const bool directColumns=directColumnCandidate(function,planner,gatedProjection,weightPolicy.overlap,policies);
-  selectProjectionColumns(function,planner,directColumns);
+  selectGraphColumns(function,planner,weightPolicy,policies,saved,directColumns);
+  // Save only the permitted search scope. A Plan does not know whether
+  // the bound weight rows, queues and MXM train can share a rendezvous.
+  // Other projections retain their own (e.g. FP8 tiling) paging policy.
+  const auto ingressPolicy=[&]() -> mlir::StringAttr {
+    constexpr auto option="ftlpu.projection_paging";
+    constexpr auto key="ftlpu.plan.projection_paging";
+    const auto requested=module->getAttrOfType<mlir::StringAttr>(option);
+    auto adaptive=[](mlir::StringAttr value) {
+      return value && (value.getValue()=="bandwidth-local" || value.getValue()=="bandwidth");
+    };
+    if(module->hasAttr(option) && (!requested || (!adaptive(requested) &&
+        requested.getValue()!="capacity" && requested.getValue()!="bandwidth-uniform")))
+      throw std::runtime_error("invalid projection paging policy");
+    const bool recorded=suppliedPlan && suppliedPlan->hasAttr(key);
+    if(!recorded && !adaptive(requested))return {};
+    bool eligible=false;
+#if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    eligible=weightPolicy.overlap && planner.columnQK && planner.splitMxmResults &&
+        planner.groupedOutputPipeline && target->streams().streams_per_direction==32 &&
+        target->throughput().mxms_per_hemisphere==2 && target->throughput().mxm_weight_buffers==2 &&
+        canPipelineProjectedAttention(function,planner,weightPolicy,policies);
+#endif
+    if(!suppliedPlan)return eligible?requested:mlir::StringAttr{};
+    const auto selected=suppliedPlan->getAttrOfType<mlir::StringAttr>(key);
+    if(recorded && (!eligible || !adaptive(selected)))
+      throw std::runtime_error("invalid Plan projection paging policy or incompatible target");
+    // Absence in a saved Plan is the original capacity policy, even when
+    // an otherwise identical graph now has a profitable split candidate.
+    if(eligible && requested && requested!=selected)
+      throw std::runtime_error("Plan -> Tensor requires replanning: projection paging policy mismatch");
+    return selected;
+  }();
+  if(ingressPolicy)policies.set("ftlpu.projection_paging",ingressPolicy);
   planner.mxmBufferOverlap=weightPolicy.overlap && target->throughput().mxm_weight_buffers>=2;
   bool hasWeightDemand=false;
   function.walk([&](fc::kernel::BlockFp8ProjectionOp) { hasWeightDemand = true; });
@@ -4227,19 +4231,6 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     }
     values[arg] = std::move(t);
   }
-  if (function->hasAttr("ftlpu.experimental_vxm_qk_products")) {
-    if(!planner.columnQK || !planner.splitMxmResults ||
-       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk_products"))
-      throw std::runtime_error("column product fusion requires split NVX2 Q/K");
-    planner.fuseColumnProducts=true;
-    planner.exposeValueProjection=function.getNumResults()==3;
-  }
-  if(function->hasAttr("ftlpu.experimental_vxm_qkv_overlap")) {
-    if(!planner.exposeValueProjection ||
-       !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qkv_overlap"))
-      throw std::runtime_error("QKV overlap requires a projected V result");
-    planner.streamValueProjection=true;
-  }
   std::map<I, llvm::SmallVector<mlir::Operation*>> groups;
   llvm::DenseMap<mlir::Operation*, I> groupOf;
   if (suppliedPlan) groups=fc::plan::readConnectedRegions(suppliedPlan,function);
@@ -4263,6 +4254,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   KernelPlanIds kernelPlanIds(function);
   context.getOrLoadDialect<fc::plan::PlanDialect>();
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
+  if(ingressPolicy)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.projection_paging",ingressPolicy);
   if(planner.gateReturn)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_gate_return",mlir::UnitAttr::get(&context));
   if(planner.simpleSwiGlu)
@@ -4295,6 +4288,12 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_qk",mlir::UnitAttr::get(&context));
   if(planner.columnFlash)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.column_flash",mlir::UnitAttr::get(&context));
+  if(planner.scoreLookahead)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.score_lookahead",mlir::UnitAttr::get(&context));
+  if(planner.groupedOutputPipeline)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.grouped_output_pipeline",mlir::UnitAttr::get(&context));
+  if(planner.groupedHeadPipeline)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.grouped_head_pipeline",mlir::UnitAttr::get(&context));
   if(planner.pairSoftmaxRows)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_softmax_rows",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)

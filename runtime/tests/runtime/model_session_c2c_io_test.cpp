@@ -18,7 +18,12 @@ using namespace ftlpu;
 using namespace ftlpu::software::runtime;
 
 constexpr std::size_t kRows = 32;
-constexpr std::size_t kColumns = 1536;
+constexpr std::size_t kWord = hw::kPhysicalVectorBytes;
+constexpr bool kLegacyDistributed = kWord == 32 && hw::kLanesPerTile == 8;
+constexpr std::size_t aligned_columns(std::size_t columns) {
+    return ((columns + kWord - 1) / kWord) * kWord;
+}
+constexpr std::size_t kColumns = aligned_columns(1536);
 
 BinaryBinding make_binding(BindingAccess access)
 {
@@ -26,14 +31,22 @@ BinaryBinding make_binding(BindingAccess access)
     binding.index = 0;
     binding.access = access;
     binding.element_type = BindingElementType::BF16;
-    binding.layout = BindingLayout::Fp16MxmDistributed16;
+    // Keep the original 32-byte distributed roundtrip on the target it fits.
+    // Wider words use one planar byte pair mirrored on the two hemispheres.
+    if constexpr (kLegacyDistributed) {
+        binding.layout = BindingLayout::Fp16MxmDistributed16;
+        binding.instruction_count = 192;
+        for (std::uint16_t slice = 0; slice < 16; ++slice)
+            binding.slices.push_back(slice);
+    } else {
+        binding.layout = BindingLayout::Fp16PairPlanar;
+        binding.instruction_count = kRows * (kColumns / kWord);
+        binding.slices = {0,1};
+    }
     binding.byte_size = kRows * kColumns * sizeof(std::uint16_t);
     binding.base_row = 100;
-    binding.instruction_count = 192;
     binding.address_stride = 1;
     binding.shape = {kRows, kColumns};
-    for (std::uint16_t slice = 0; slice < 16; ++slice)
-        binding.slices.push_back(slice);
     binding.role = access == BindingAccess::Input ? "activation" : "result";
     binding.name = access == BindingAccess::Input ? "input" : "output";
     binding.hemisphere_mask = 3;
@@ -245,10 +258,11 @@ void test_segmented_recurrent_io()
 
 void test_mixed_bank_output_pieces()
 {
+    constexpr std::size_t rowBytes = 2 * kWord;
     auto left = make_binding(BindingAccess::Input);
     left.layout = BindingLayout::Fp16PairPlanar;
-    left.shape = {2,32};
-    left.byte_size = 128;
+    left.shape = {2,kWord};
+    left.byte_size = 2 * rowBytes;
     left.instruction_count = 2;
     left.slices = {32,33};
     left.hemisphere_mask = 2;
@@ -258,15 +272,15 @@ void test_mixed_bank_output_pieces()
     right.name = "right";
     auto output = left;
     output.access = BindingAccess::Output;
-    output.shape = {4,32};
-    output.byte_size = 256;
+    output.shape = {4,kWord};
+    output.byte_size = 4 * rowBytes;
     output.name = "output";
     output.role = "result";
     for (int row = 0; row < 2; ++row) {
         for (auto piece : {left, right}) {
             piece.access = BindingAccess::Output;
-            piece.shape = {1,32};
-            piece.byte_size = 64;
+            piece.shape = {1,kWord};
+            piece.byte_size = rowBytes;
             piece.instruction_count = 1;
             piece.base_row += row;
             output.pieces.push_back(std::move(piece));
@@ -285,19 +299,19 @@ void test_mixed_bank_output_pieces()
     ModelPackage package;
     package.model_name = "mixed-bank-output-roundtrip";
     package.architecture = "test";
-    package.values = {{"left",BindingElementType::BF16,{2,32},true,false},
-                      {"right",BindingElementType::BF16,{2,32},true,false},
-                      {"output",BindingElementType::BF16,{4,32},false,true}};
+    package.values = {{"left",BindingElementType::BF16,{2,kWord},true,false},
+                      {"right",BindingElementType::BF16,{2,kWord},true,false},
+                      {"output",BindingElementType::BF16,{4,kWord},false,true}};
     package.executables.push_back({"identity",program,{}});
     package.invocations.push_back({"identity",0,{{0,"left"},{1,"right"}},{{0,"output"}},{}});
-    std::vector<std::uint8_t> a(128),b(128),expected;
+    std::vector<std::uint8_t> a(left.byte_size),b(right.byte_size),expected;
     for (std::size_t i = 0; i < a.size(); ++i) {
         a[i] = static_cast<std::uint8_t>(i);
         b[i] = static_cast<std::uint8_t>(255 - i);
     }
-    for (std::size_t offset : {0u,64u}) {
-        expected.insert(expected.end(),a.begin()+offset,a.begin()+offset+64);
-        expected.insert(expected.end(),b.begin()+offset,b.begin()+offset+64);
+    for (std::size_t offset = 0; offset < a.size(); offset += rowBytes) {
+        expected.insert(expected.end(),a.begin()+offset,a.begin()+offset+rowBytes);
+        expected.insert(expected.end(),b.begin()+offset,b.begin()+offset+rowBytes);
     }
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
@@ -326,16 +340,18 @@ void test_mixed_bank_output_pieces()
 
 void test_coalesced_output_piece_readback()
 {
+    constexpr std::size_t columns = 4 * kWord;
+    constexpr std::size_t rowBytes = 2 * columns;
     auto input=make_binding(BindingAccess::Input);
     input.layout=BindingLayout::Fp16PairPlanar;
-    input.shape={8,128};input.byte_size=8*128*2;
+    input.shape={8,columns};input.byte_size=8*rowBytes;
     input.slices={32,33};input.base_row=0;
     input.instruction_count=32;input.hemisphere_mask=2;
     auto output=input;
     output.access=BindingAccess::Output;output.name="output";output.role="result";
     for(int token=7;token>=0;--token) {
         auto piece=input;
-        piece.access=BindingAccess::Output;piece.shape={1,128};piece.byte_size=256;
+        piece.access=BindingAccess::Output;piece.shape={1,columns};piece.byte_size=rowBytes;
         piece.instruction_count=4;piece.base_row=token;piece.address_stride=8;
         output.pieces.push_back(std::move(piece));
     }
@@ -344,14 +360,14 @@ void test_coalesced_output_piece_readback()
     program.bindings={input,output};
     ModelPackage package;
     package.model_name="coalesced-native-output-roundtrip";package.architecture="test";
-    package.values={{"input",BindingElementType::BF16,{8,128},true,false},
-                    {"output",BindingElementType::BF16,{8,128},false,true}};
+    package.values={{"input",BindingElementType::BF16,{8,columns},true,false},
+                    {"output",BindingElementType::BF16,{8,columns},false,true}};
     package.executables.push_back({"identity",program,{}});
     package.invocations.push_back({"identity",0,{{0,"input"}},{{0,"output"}},{}});
     std::vector<std::uint8_t> bytes(input.byte_size),expected;
     for(std::size_t i=0;i<bytes.size();++i)bytes[i]=(i*23+i/67)%251;
     for(int token=7;token>=0;--token)
-        expected.insert(expected.end(),bytes.begin()+token*256,bytes.begin()+(token+1)*256);
+        expected.insert(expected.end(),bytes.begin()+token*rowBytes,bytes.begin()+(token+1)*rowBytes);
     auto system=std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
     session.load(std::move(package));session.set_input("input",bytes);session.run();
@@ -420,10 +436,15 @@ try {
         throw std::runtime_error(
             "ModelSession did not account for physical C2C I/O");
 
+    constexpr std::size_t columns = aligned_columns(1024);
+    constexpr std::size_t occupied = kRows * (columns / kWord);
+    static_assert(occupied <= hw::kSramDepthRows);
+    constexpr auto base = hw::kSramDepthRows - occupied;
     test_planar_output(BindingElementType::BF16, BindingLayout::Fp16PairPlanar,
-                       {32,1024}, {32,33}, 2, 6432);
+                       {kRows,columns}, {32,33}, 2, base < 6432 ? base : 6432);
+    // Four full words per token exercise strided packing up to the bank limit.
     test_planar_output(BindingElementType::F32, BindingLayout::Fp32QuadPlanar,
-                       {2048,128}, {8,9,10,11}, 1, 0);
+                       {hw::kSramDepthRows / 4,4 * kWord}, {8,9,10,11}, 1, 0);
     test_mixed_bank_output_pieces();
     test_coalesced_output_piece_readback();
     std::cout << "model_session_c2c_io_test passed"

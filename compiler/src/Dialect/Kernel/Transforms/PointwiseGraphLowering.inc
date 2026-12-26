@@ -44,7 +44,11 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
   // Original is the logical LHS, even if a subsequent frame commutes its
   // inputs to fit the SR ports. NVX1 cannot select that LHS in a later
   // frame. Keep it live as an ordinary SSA operand across the split.
-  if (!inlineOriginal && !reduce && dtype=="f32" && resident &&
+  const bool columnSeed=columnFlash && columnQK && streamValueProjection &&
+      kind=="reciprocal" && immediate && llvm::any_of(tail,[](const auto &step){
+        return step.rhs==ChainRhs::Intermediate;
+      });
+  if (!columnSeed && !inlineOriginal && !reduce && dtype=="f32" && resident &&
       llvm::any_of(tail,[](const PointwiseStep &s){return s.rhs==ChainRhs::Original;})) {
     auto current=pointwiseChain(name+".head",a,b,kind,immediate,value,dtype,false,{});
     for (size_t i=0;i<tail.size();++i) {

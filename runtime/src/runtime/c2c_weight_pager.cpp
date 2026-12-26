@@ -842,6 +842,7 @@ C2cWeightPageFence C2cWeightPager::schedule_common(
     fence.completed_segments = scheduled_rx_segments_;
     fence.scheduled_start_cycle = producerStart;
     fence.scheduled_end_cycle = producerStart;
+    fence.common_stop_cycle = stop;
     const auto getTransport = [&](std::size_t index) -> QueueProgram& {
         const auto found = std::ranges::find_if(binary.transport_queues,
             [&](const QueueProgram& queue) { return queue.kind == QueueKind::Mem && queue.index == index; });
@@ -861,6 +862,10 @@ C2cWeightPageFence C2cWeightPager::schedule_common(
         // find_or_create_queue may reallocate binary.queues: reacquire refs.
         for (const auto& segment : lowered.segments) {
             if (hemisphere_index(segment.hemisphere) != side) continue;
+            auto& streams = fence.rx_streams[side];
+            if (segment.lane == streams.size()) streams.push_back(segment.fabric_stream);
+            if (segment.lane >= streams.size() || streams[segment.lane] != segment.fabric_stream)
+                throw std::logic_error("inconsistent C2C lane mapping within a linked page");
             append_c2c_endpoint(find_queue(binary, QueueKind::C2cRx, side)->commands, segment.rx);
             append_c2c_dma(find_queue(binary, QueueKind::C2cDma, side)->commands, segment.dma);
             const auto encoded = encode_mem_synchronized_icu_packet(segment.mem_write_sync);

@@ -307,6 +307,166 @@ void test_frozen_leases()
 #endif
 }
 
+void test_frozen_fifo()
+{
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+    if constexpr (!hw::config::kSxmUseFifo || hw::kPhysicalVectorBytes != 320) return;
+    constexpr unsigned boundary = hw::kC2cSxmBoundaryStreamRegisterColumn;
+    constexpr unsigned launch = stop - sxm_fifo::execution_cycles - 2 * hw::kTileRows;
+    const auto build = [&](unsigned at, unsigned width, bool remote) {
+        auto p = candidate(false);
+        p.transport_overlap_protocol = true;
+        for (auto& w : p.timelines) w.start_cycle = w.end_cycle - 1;
+        const auto fifo = SxmInstruction::FifoTranspose({14}, {hw::kWestStreams + 20});
+        p.queues.push_back({QueueKind::SxmTranspose, 0, {
+            encode_macro_schedule_command(encode_sxm_command(fifo),
+                {at, 1, sxm_fifo::width, 0, 1, 1, 0, IcuInductionTarget::None})}});
+        const auto add = [&](Hemisphere side, unsigned slice, unsigned cycle,
+                             unsigned count, const MemInstruction& instruction) {
+            const auto bits = isa::encode_mem_instruction(instruction);
+            QueueCommand command;
+            command.command = static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
+            command.instruction_kind = InstructionKind::Mem;
+            command.word_count = 2;
+            command.words[0] = static_cast<std::uint32_t>(bits);
+            command.words[1] = static_cast<std::uint32_t>(bits >> 32);
+            p.queues.push_back({QueueKind::Mem, InstructionControlUnit::mem_queue(side, slice, 0),
+                {encode_macro_schedule_command(command, {cycle, count, 1, 1, 1, 1, 0,
+                    IcuInductionTarget::MemAddress})}});
+        };
+        for (unsigned b = 0; b < 2; ++b) {
+            add(Hemisphere::East, b, at - boundary, sxm_fifo::width,
+                MemInstruction::Read(0, StreamId::East(14+b)));
+            const auto sr = StreamId::West(20+b);
+            add(Hemisphere::East, 2+b, at + sxm_fifo::output_offset + boundary, width,
+                remote ? MemInstruction::WriteTap(0, sr) : MemInstruction::Write(0, sr));
+            if (remote)
+                add(Hemisphere::West, b, at + sxm_fifo::output_offset + boundary + 2, width,
+                    MemInstruction::Write(0, StreamId::East(20+b)));
+        }
+        return p;
+    };
+    const auto full = build(launch, sxm_fifo::width, false);
+    const CommonOverlapCalendar calendar(full);
+    const std::array<std::size_t,1> q{InstructionControlUnit::mem_queue(Hemisphere::East, 0, 1)};
+    const auto lease = calendar.select(stop, 0, q);
+    calendar.validate(lease.launch, stop, q, lease.streams);
+    const std::array<std::uint16_t,2> destination{20, 21};
+    rejects([&] { calendar.validate(stop, stop, q, destination); },
+            "HOLD lost final FIFO stream propagation");
+    const auto partial = build(launch, 128, true);
+    (void)CommonOverlapCalendar(partial);
+    rejects([&] { (void)CommonOverlapCalendar(build(launch + 1, 128, true)); },
+            "a short sink hid the last FIFO output at HOLD");
+    auto bad = partial;
+    bad.queues.pop_back();
+    rejects([&] { (void)CommonOverlapCalendar(bad); }, "unconsumed FIFO tap was accepted");
+    bad = full;
+    bad.queues.erase(bad.queues.begin() + 1);
+    rejects([&] { (void)CommonOverlapCalendar(bad); }, "missing FIFO byte was accepted");
+    bad = full;
+    ++bad.queues.back().commands.front().extension_words[1];
+    rejects([&] { (void)CommonOverlapCalendar(bad); }, "late FIFO write was accepted");
+    bad = full;
+    bad.queues.front().index = 1;
+    rejects([&] { (void)CommonOverlapCalendar(bad); }, "wrong FIFO hemisphere was accepted");
+#endif
+}
+
+void test_timed_drained_leases()
+{
+    auto p = candidate(false);
+    auto& image = p.native_compute_images.back();
+    auto [program, tokens] = decode_vxm_program_image(image.words);
+    auto& graph = program.runs.back().command.columns.emplace();
+    for (unsigned i = 0; i < 4; ++i)
+        graph.columns[i] = {true, rtl::VxmOperation::Add,
+            {VxmColumnSource::Stream, 4 * i, rtl::Format::Fp32},
+            {VxmColumnSource::Stream, 4 * i + 2, rtl::Format::Fp32},
+            rtl::Format::Bf16, true, issue, i};
+    image.words = encode_vxm_program_image(program, tokens);
+    const auto release = start + vxm_column_last_result(graph, rows * repeats, interval)
+                       + common_compute_drain_guard(p.hardware);
+    const CommonOverlapCalendar calendar(p);
+    std::vector<std::size_t> queues;
+    for (auto h : {Hemisphere::East, Hemisphere::West})
+        for (unsigned i = 0; i < 9; ++i)
+            queues.push_back(InstructionControlUnit::mem_queue(h, i, 0));
+    const auto before = calendar.select(first, 0, queues);
+    require(before.launch < first, "suffix occupied a previous epoch");
+    const auto after = calendar.select(stop, 0, queues);
+    require(after.launch == release &&
+            after.streams.size() == encodableC2cRoutes(p.hardware.c2c_streams_per_direction),
+            "drained frame lost its tail or an encodable lane");
+    calendar.validate(after.launch, stop, queues, after.streams);
+    require(calendar.dma_start(first, after.launch, stop, 100) == after.launch - 100 &&
+            calendar.dma_start(first, after.launch, stop, UINT32_MAX) == first + 1 &&
+            calendar.dma_start(first, after.launch, stop, 0) == after.launch &&
+            calendar.dma_start(0, after.launch, stop, 100) == after.launch &&
+            calendar.dma_start(stop, after.launch, stop, 100) == after.launch &&
+            calendar.dma_start(first, stop, stop, 100) == stop,
+            "DMA staging moved a serial, startup or same-stop transfer");
+    rejects([&] { calendar.validate(calendar.dma_start(first, after.launch, stop, 100),
+                                   stop, queues, after.streams); },
+            "early DDR request incorrectly authorized an early RX");
+    for (auto s : after.streams) {
+        const std::array<std::uint16_t,1> lane{s};
+        rejects([&] { calendar.validate(after.launch - 1, stop, queues, lane); },
+                "timed frame lost a byte of a live vector");
+    }
+    const auto mxm = decode_mxm_program_image(p.native_compute_images.front().words).program;
+    const std::array<std::uint16_t,1> reserved{static_cast<std::uint16_t>(
+        mxm.result_stream - p.hardware.streams_per_direction)};
+    rejects([&] { calendar.validate(after.launch, stop, queues, reserved); },
+            "recycled a permanent MXM port");
+    if constexpr (hw::config::kSxmUseFifo && hw::kPhysicalVectorBytes == 320) {
+        const std::array<std::uint16_t,1> opposite{static_cast<std::uint16_t>(mxm.weight_q_stream)};
+        calendar.validate(after.launch, stop, queues, opposite);
+        const auto guard = common_compute_drain_guard(p.hardware);
+        const auto tail = stop - guard - 1;
+        const auto sxmStart = static_cast<std::uint32_t>(tail + 1 - sxm_fifo::execution_cycles);
+        auto withFifo = p;
+        const auto bytes = p.hardware.streams_per_direction;
+        const auto fifo = SxmInstruction::FifoTranspose({2}, {bytes + 28u});
+        withFifo.queues.push_back({QueueKind::SxmTranspose, 0, {
+            encode_macro_schedule_command(encode_sxm_command(fifo),
+                {sxmStart, 1, hw::kPhysicalVectorBytes, 0, 1, 1, 0, IcuInductionTarget::None})}});
+        const CommonOverlapCalendar delayed(withFifo);
+        const std::array<std::uint16_t,2> dst{28, 29};
+        rejects([&] { delayed.validate(tail + guard - 1, stop, queues, dst); },
+                "released FIFO output before the final SL and propagation guard");
+        delayed.validate(tail + guard, stop, queues, dst);
+        delayed.validate(after.launch, stop, queues, opposite);
+    }
+    auto mixed = candidate(true);
+    auto legacy = decode_vxm_program_image(mixed.native_compute_images.back().words).first;
+    legacy.runs.back() = program.runs.back();
+    mixed.native_compute_images.back().words = encode_vxm_program_image(legacy, tokens);
+    require(CommonOverlapCalendar(mixed).select(stop, 0, queues).launch == stop,
+            "NVX1 stall treated as a fixed latency");
+
+    const auto last = stop - common_compute_drain_guard(p.hardware) - 1;
+    const auto bits = isa::encode_mem_instruction(
+        MemInstruction::Read(4, StreamId::West(29)).with_delay3(true));
+    QueueCommand read;
+    read.command = static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
+    read.instruction_kind = InstructionKind::Mem;
+    read.word_count = 2;
+    read.words[0] = static_cast<std::uint32_t>(bits);
+    read.words[1] = static_cast<std::uint32_t>(bits >> 32);
+    QueueProgram q{QueueKind::Mem, queues.front(), {encode_macro_schedule_command(read,
+        IcuMacroSchedule{static_cast<std::uint32_t>(last - 16), 1, 1, 0, 3, 8, 1,
+                         IcuInductionTarget::MemAddress})}};
+    q.requires_raw_macro = true;
+    p.queues.push_back(q);
+    const CommonOverlapCalendar skewed(p);
+    const auto lease = skewed.select(stop, 0, queues);
+    require(lease.launch == last + 3 * (p.hardware.tile_rows - 1) + 1,
+            "timed lease ignored the last delay3 superlane");
+    rejects([&] { skewed.validate(lease.launch - 1, stop, queues, lease.streams); },
+            "loader accepted an in-flight delay3 read");
+}
+
 void test_full_width_frozen_lease()
 {
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
@@ -354,6 +514,7 @@ void inspect_page_leases(const std::filesystem::path& path)
     const auto floors = mixed_page_floors(p);
     const CommonOverlapCalendar calendar(p);
     std::set<std::size_t> seen;
+    std::size_t failedSelections = 0;
     std::cout << "plan,use,binding,page,bank,rows,queues,previous_release,mem_floor,"
                  "epoch_floor,launch,stop,available,ready,release,lanes,streams\n";
     for (std::size_t i = 0; i < plans.size(); ++i) {
@@ -387,7 +548,23 @@ void inspect_page_leases(const std::filesystem::path& path)
         require(earliest <= stop64 && stop64 <= std::numeric_limits<std::uint32_t>::max(),
                 "late SRAM release or unencodable transport stop");
         const auto cut = static_cast<std::uint32_t>(stop64);
-        const auto lease = calendar.select(cut, earliest, queues);
+        CommonOverlapCalendar::Selection lease;
+        try {
+            lease = calendar.select(cut, earliest, queues);
+        } catch (const std::invalid_argument& error) {
+            ++failedSelections;
+            std::cerr << "Rejected lease " << i << " at " << cut << ": "
+                      << error.what() << ", individually free SRs";
+            for (std::uint16_t sr = 0; sr < p.hardware.streams_per_direction; ++sr) {
+                try {
+                    const std::array<std::uint16_t, 1> one{sr};
+                    calendar.validate(cut, cut, queues, one);
+                    std::cerr << ' ' << sr;
+                } catch (const std::invalid_argument&) {}
+            }
+            std::cerr << '\n';
+            continue;
+        }
         calendar.validate(lease.launch, cut, queues, lease.streams);
         if (lease.launch > earliest)
             rejects([&] { calendar.validate(lease.launch - 1, cut, queues, lease.streams); },
@@ -413,6 +590,7 @@ void inspect_page_leases(const std::filesystem::path& path)
             std::cout << '\n';
         }
     }
+    require(!failedSelections, "one or more physical page leases failed");
     require(seen.size() == p.weight_page_uses.size(), "missing checked page use");
     std::cerr << "Static leases verified for " << seen.size() << " uses across "
               << plans.size() << " transfers\n";
@@ -432,6 +610,8 @@ int main(int argc, char** argv) try {
     test_terminal_ports();
     test_mem_lease();
     test_frozen_leases();
+    test_frozen_fifo();
+    test_timed_drained_leases();
     test_full_width_frozen_lease();
     std::cout << "NVX2 mixed overlap proof passed\n";
     return 0;

@@ -4,6 +4,7 @@ import operator
 
 import torch
 
+from . import rounded_attention
 from .matcher import Var, checked_metadata_assert, match, op
 
 
@@ -82,6 +83,8 @@ def regions(nodes):
     roots, internal = {}, set()
     patterns = {torch.ops.aten.mul.Tensor: list(_patterns()),
                 torch.ops.aten.to.dtype: [*_l2_rows(), *_hyper_connections()]}
+    for kind, expr in rounded_attention.patterns():
+        patterns.setdefault(expr.target, []).append((kind, expr))
     for node in reversed(nodes):
         if node in internal:
             continue
@@ -92,7 +95,11 @@ def regions(nodes):
                 continue
             members = set(matched.values())
             if any(not checked_metadata_assert(u) for n in members - {node} for u in set(n.users) - members):
+                if kind in ("multi_axis_rope", "attention_bshd"):
+                    raise ValueError(f"{node.name}: shared {kind} intermediate")
                 continue
+            if kind in ("multi_axis_rope", "attention_bshd"):
+                rounded_attention.validate(kind, captured, node.meta["val"])
             if kind in ("hc_pre", "hc_post") and any(
                     v.meta["val"].dtype != torch.bfloat16 for v in captured.values()):
                 continue
@@ -103,7 +110,17 @@ def regions(nodes):
                         or any(type(v) not in (int, float) or not math.isfinite(v) for v in (eps, scale))
                         or eps <= 0 or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
                     continue
-            if kind == "rms_norm":
+            if kind == "head_rms_norm":
+                # Drop only the exact BF16 widening of a matrix. Other ranks
+                # and dtypes retain the regular ATen RMSNorm lowering.
+                x, weight = (captured[k].meta.get("val") if isinstance(captured[k], torch.fx.Node)
+                             else None for k in ("x", "weight"))
+                if (not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16
+                        or not isinstance(weight, torch.Tensor) or weight.dtype != torch.float32):
+                    continue
+                rounded_attention.validate(kind, captured, node.meta["val"])
+                kind = "rms_norm"
+            elif kind == "rms_norm":
                 # Collapsing several BF16 operations would drop intermediate rounding.
                 if any(n.meta["val"].dtype != torch.float32 for n in members):
                     continue

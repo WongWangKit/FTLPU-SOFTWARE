@@ -2258,15 +2258,15 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
         ordered.push_back(std::move(common_transports_[*next]));
     }
     common_transports_ = std::move(ordered);
-    const bool independent = frozen_page_program(program);
     std::uint32_t previous = 0;
     for (auto& page : common_transports_) {
-        page.dma_cycle = page.launch_cycle;
         // Only the next page is eligible, after the last page committed
         // and its clock has resumed. No change to the RX launch tag,
         // calendar or storage proof. FIFO credits throttle a late lease.
-        if (independent && previous && previous < page.launch_cycle)
-            page.dma_cycle = previous + 1;
+        page.dma_cycle = calendar
+            ? calendar->dma_start(previous, page.launch_cycle, page.stop_cycle,
+                                  program.hardware.ddr_read_latency_cycles)
+            : page.launch_cycle;
         previous = page.stop_cycle;
     }
 }

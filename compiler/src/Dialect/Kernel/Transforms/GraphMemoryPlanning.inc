@@ -365,7 +365,12 @@
               throw GraphSramAllocationFailure("bound MXM column view differs from saved Plan at "+node.name);
           } else if (contract=="read_serial_identity" || contract=="read_mirrored_solve_matrix") {
             const auto required=contract=="read_serial_identity"?text(node.in[idx],"kind"):"fp32_quad_planar";
-            if (text(home,"kind")!=required || text(home,"hemisphere")!="both" ||
+            const bool score=contract=="read_serial_identity" && idx==0 &&
+                planner.columnFlash && planner.columnQK && node.inputs.size()==1 &&
+                node.function && node.function->hasAttr("ftlpu.column_rows") &&
+                planner.nodes[firstRef.node].planarBf16Product && required=="fp32_quad_planar" &&
+                text(home,"hemisphere")=="east" && wordPlaneCount(home)==4;
+            if (text(home,"kind")!=required || (!score && text(home,"hemisphere")!="both") ||
                 (contract=="read_mirrored_solve_matrix" && wordPlaneCount(home)!=4) ||
                 home.get("storage_offset") || home.get("storage_shape") || home.get("planar_read"))
               throw GraphSramAllocationFailure("planned identity view lost its native layout at "+node.name);

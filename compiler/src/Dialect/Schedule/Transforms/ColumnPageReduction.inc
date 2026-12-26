@@ -412,7 +412,8 @@ void fuseTerminalPageSums() {
 // Run only after the elastic cut pass. In particular a retained Load can
 // move the last Drain into the next page. Admission uses the resulting
 // physical train, never the nominal range of either producer.
-void advanceTerminalPageSums() {
+enum class ReductionPlacement { Advance, BalanceReceivers };
+void advanceTerminalPageSums(ReductionPlacement mode) {
 #if defined(FTLPU_EXPERIMENTAL_VXM_FP32_IO) && defined(FTLPU_EXPERIMENTAL_PAGE_HOLD)
   using Op=mlir::Operation*;
   using Port=std::tuple<I,I,I>;
@@ -564,23 +565,32 @@ void advanceTerminalPageSums() {
     }
     cursor=start+integer(terminalSumPackets[i].command,"frame_interval");
   };
-  for(;;) {
-    size_t pick=size;
-    I best=lastCompute;
-    for(size_t i=0;i<size;++i) {
-      if(starts[i]>=0 || !terminalBands.count(terminalSumPackets[i].owner+3))continue;
-      const I t=earliest(i);
-      if(t<best && t+available[i].span<=lastCompute) {best=t;pick=i;}
+  I saving=0;
+  if(mode==ReductionPlacement::BalanceReceivers) {
+    // Panel interleaving can change both page lengths and HOLD cuts.
+    // Rebuild the same physical constraints against that final layout.
+    for(size_t i=0;i<size;++i)starts[i]=launch(i);
+#include "BalanceReturnLeases.inc"
+    if(llvm::all_of(llvm::seq<size_t>(0,size),[&](size_t i){return starts[i]==launch(i);}))return;
+  } else {
+    for(;;) {
+      size_t pick=size;
+      I best=lastCompute;
+      for(size_t i=0;i<size;++i) {
+        if(starts[i]>=0 || !terminalBands.count(terminalSumPackets[i].owner+3))continue;
+        const I t=earliest(i);
+        if(t<best && t+available[i].span<=lastCompute) {best=t;pick=i;}
+      }
+      if(pick==size)break;
+      place(pick,best);
     }
-    if(pick==size)break;
-    place(pick,best);
+    cursor=std::max(cursor,launch(serial));
+    for(size_t i=0;i<size;++i)if(starts[i]<0)place(i,earliest(i));
+    // Preserve the original final drain. The narrow tail stays in order.
+    if(starts.back()<lastCompute)return;
+    saving=launch(size-1)-starts.back();
+    if(saving<=0)return;
   }
-  cursor=std::max(cursor,launch(serial));
-  for(size_t i=0;i<size;++i)if(starts[i]<0)place(i,earliest(i));
-  // Preserve the original final drain. The narrow tail stays in order.
-  if(starts.back()<lastCompute)return;
-  const I saving=launch(size-1)-starts.back();
-  if(saving<=0)return;
   std::map<I,Span> ranges;
   for(size_t i=0;i<size;++i) {
     const auto &packet=terminalSumPackets[i];

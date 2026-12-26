@@ -568,6 +568,44 @@ std::optional<I> captureInFrame(I ni,I lead,I sourceSide,mlir::DictionaryAttr so
   }
   return {};
 }
+// Half-open Compute intervals for the current projection. Keep the
+// command, reads and writes rigid; the resource calendar has the last word.
+std::vector<std::pair<I,I>> rotaryCompute;
+void rememberRotaryCompute(llvm::ArrayRef<mlir::Operation *> native) {
+  rotaryCompute.clear();
+  if(!planner.columnQK || !planner.splitMxmResults ||
+     !llvm::any_of(planner.nodes,[](const auto &node){
+       return node.gatheredFifo && node.activationWindow>=0;
+     }))return;
+  std::vector<std::pair<I,I>> spans;
+  for(auto *op:native)if(llvm::isa<fc::schedule::NativeW8TileOp>(op)) {
+    I start=integer(op,"cycle")+integer(op,"compute_offset");
+    spans.emplace_back(start,start+integer(op,"tokens"));
+  }
+  // For an internal ACC boundary the preceding WS panel can issue
+  // with this page's parameters. Include that potential Compute interval
+  // in the preference only. Physical placement still checks the calendar.
+  if(!spans.empty() && activeActivationPage>=0) {
+    I start=std::numeric_limits<I>::max();
+    bool continues=false;
+    for(auto *op:native)if(llvm::isa<fc::schedule::NativeW8TileOp>(op) &&
+                             integer(op,"cycle")<start) {
+      start=integer(op,"cycle");
+      auto mode=op->getAttrOfType<mlir::StringAttr>("backend");
+      continues=mode && mode.getValue()=="acc_store";
+    }
+    if(continues) {
+      spans.emplace_back(start,start+s.target.throughput().mxm_rows);
+    }
+  }
+  llvm::sort(spans);
+  for(auto [start,end]:spans) {
+    if(rotaryCompute.empty() || start>rotaryCompute.back().second)
+      rotaryCompute.emplace_back(start,end);
+    else rotaryCompute.back().second=std::max(end,rotaryCompute.back().second);
+  }
+}
+
 bool finishGraphRegion() {
   if(!graphRegion)return false;
   auto mark=std::move(*graphRegion);
@@ -654,6 +692,7 @@ bool finishGraphRegion() {
       latestPhysicalIssueEnd=std::max(latestPhysicalIssueEnd,page.end);
       publishGraphReady(mark.node,s.cursor);
       activeActivationPage=mark.node;
+      rememberRotaryCompute(native);
       physicalPlacements.push_back(J{{"node",mark.node},{"role","anchored_weight_page"},
           {"start",page.first},{"end",page.end}});
       return false;
@@ -666,7 +705,7 @@ bool finishGraphRegion() {
     const I streams=s.target.streams().streams_per_direction;
     const I lanes=s.target.streams().c2c_streams_per_direction;
     if (activeActivationPage>=0 && hasResidentNativeRoute(planner.nodes[activeActivationPage])
-        && whole.usesVxmState) {
+        && (whole.usesVxmState || (planner.columnQK && stripe.gatheredFifo))) {
       // CommonOverlapCalendar proves actual reverse SR leases from the
       // linked image. Require enough free full routes in this window too.
       V earlier,member;
@@ -801,7 +840,40 @@ bool finishGraphRegion() {
     }
     for(auto *op:group)if(op->hasAttr("ready_cycle"))
       floor=std::max(floor,region.first-integer(op,"ready_cycle"));
-    const I delta=part.delta=resourceCalendar.place(region,floor,limiter);
+    I delta=resourceCalendar.place(region,floor,limiter);
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if(native && activeActivationPage>=0 && !rotaryCompute.empty() &&
+       region.usesVxmState && region.closed && delta<0) {
+      I first=std::numeric_limits<I>::max(),last=0;
+      for(auto *op:group) {
+        auto data=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");
+        if(!data)continue;
+        auto words=data.asArrayRef();
+        auto program=ftlpu::decode_vxm_program_image({words.begin(),words.end()});
+        for(const auto &run:program.first.runs) {
+          if(!run.command.columns)continue;
+          for(const auto &c:run.command.columns->columns) {
+            if(!c.active || c.op==ftlpu::rtl::VxmOperation::Bypass)continue;
+            I at=integer(op,"cycle")+c.issue;
+            first=std::min(first,at);
+            last=std::max<I>(last,at+run.command.resident.count);
+          }
+        }
+      }
+      if(first<last)for(auto [a,b]:rotaryCompute) {
+        if(first+delta>=a && last+delta<=b)break;
+        if(first+delta>=a || last+a-first>b)continue;
+        std::string reason;
+        auto candidate=resourceCalendar.place(region,region.first+a-first,reason);
+        if(first+candidate>=a && last+candidate<=b) {
+          delta=candidate;
+          limiter="rotary_compute";
+        }
+        break;
+      }
+    }
+#endif
+    part.delta=delta;
     if(limiter=="region_floor" && floor>graphScheduleFloor && floor==producerReady[mark.node])
       limiter="producer_ready";
     if(delta) {

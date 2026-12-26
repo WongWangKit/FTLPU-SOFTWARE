@@ -29,16 +29,24 @@ void rejects(Function&& function, const char* message)
 }
 BinaryBinding binding()
 {
+    // Keep the attention fixture for narrow profiles. The MAX weight
+    // packer uses dense stripes, with one word per hemisphere on eight
+    // physical slices. Both fixtures exercise the same 16 DMA lanes.
+    constexpr auto width = hw::kPhysicalVectorBytes;
+    constexpr bool attention = width == 16 || width == 32 || width == 64;
+    constexpr auto columns = width * (attention ? 4 : 2);
+    constexpr auto rows = width / (attention ? 4 : 8);
     BinaryBinding value;
     value.index = 0;
     value.access = BindingAccess::Input;
     value.element_type = BindingElementType::I8;
-    value.layout = BindingLayout::W8A16AttentionWeightStriped;
-    value.byte_size = 32 * 128;
+    value.layout = attention ? BindingLayout::W8A16AttentionWeightStriped
+                             : BindingLayout::W8A16MxmWeightStriped;
+    value.byte_size = width * columns;
     value.base_row = 0;
-    value.instruction_count = 8;
+    value.instruction_count = rows;
     value.address_stride = 1;
-    value.shape = {32, 128};
+    value.shape = {width, columns};
     value.slices = {20, 21, 22, 23, 24, 25, 26, 27};
     value.role = "weight";
     value.name = "q_proj.weight";
@@ -46,7 +54,7 @@ BinaryBinding binding()
     value.bank = 1;
     value.paged_weight = true;
     value.page_count = 1;
-    value.page_rows = 8;
+    value.page_rows = rows;
     value.page_granularity = 1;
     value.page_role_group_count = 1;
     value.page_items_per_slice_group = 1;
@@ -54,7 +62,12 @@ BinaryBinding binding()
     value.page_storage_slices = value.slices;
     return value;
 }
-constexpr std::size_t kStop = 128;
+// Keep the original logical computation trace. On a larger target allow
+// the complete target drain after the last Native issue in each epoch.
+const std::uint32_t kGuard = common_compute_drain_guard(ExecutableHardwareConfig{});
+const std::uint32_t kStop = std::max(128u, 33u + kGuard);
+const std::uint32_t kSecondStop = std::max(384u, 320u + kGuard);
+const std::uint32_t kFutureStop = std::max(590u, 520u + kGuard);
 constexpr std::size_t kBudget = 516;
 constexpr std::uint64_t kDdrBase = 0x10000;
 constexpr std::size_t macro_queue()
@@ -69,7 +82,8 @@ PackedWeightImage image()
     return pack_weight_binding_page(binding(), 0, values, ExecutableHardwareConfig{});
 }
 BinaryProgram linked_program(C2cDmaSystem& system, const PackedWeightImage& packed,
-                             bool overlap = false, std::size_t proofBudget = 8'000'000)
+                             bool overlap = false, std::size_t proofBudget = 8'000'000,
+                             bool singleLane = false)
 {
     BinaryProgram program;
     program.common_barrier_protocol = true;
@@ -105,6 +119,7 @@ BinaryProgram linked_program(C2cDmaSystem& system, const PackedWeightImage& pack
          encode_icu_control_raw_word(IcuControlInstruction::Nop(256)), nativeRead(702)}});
     C2cWeightPage page;
     page.bank = 1;
+    if (singleLane) page.fabric_streams = {0};
     for (const auto& segment : packed.segments)
         page.segments.push_back({static_cast<Hemisphere>(segment.hemisphere),
             segment.slice, 1, segment.base_row, 0,
@@ -213,7 +228,8 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     config.read_latency_cycles = latency;
     config.read_latency_jitter_cycles = 0;
     config.write_latency_jitter_cycles = 0;
-    auto system = std::make_unique<C2cDmaSystem>(config, backpressure ? 2 : 16);
+    auto system = std::make_unique<C2cDmaSystem>(
+        config, backpressure ? 2 : hw::config::kDmaFifoDepthVectors);
     const auto packed = image();
     auto program = linked_program(*system, packed, overlap,
         proofBudgetFallback ? 0 : 8'000'000);
@@ -317,6 +333,33 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         auto validationSystem = std::make_unique<C2cDmaSystem>(config);
         CModelRuntime validationRuntime(*validationSystem);
         reject_corrupt_transport(validationRuntime, program);
+        // Swap complete DMA descriptors after WAIT. Tags, counts, addresses
+        // and RX/MEM packets stay intact. Only one lane imposes FIFO order.
+        const auto swapLoads = [](BinaryProgram& candidate, bool sameLane) {
+            auto dma = std::ranges::find_if(candidate.queues,
+                [](const auto& q) { return q.kind == QueueKind::C2cDma && q.index == 0; });
+            require(dma != candidate.queues.end(), "missing DMA order fixture");
+            constexpr auto words = C2cDmaIcuPacket::kWordCount;
+            const auto a = C2cIcuPacketCodec::decode_dma(decode_c2c_dma_icu_packet(*dma, 1));
+            const auto b = C2cIcuPacketCodec::decode_dma(decode_c2c_dma_icu_packet(*dma, 1 + words));
+            require((a.lane == b.lane) == sameLane && a.sync_tag != b.sync_tag,
+                "unexpected lanes or tags in DMA order fixture");
+            auto first = dma->commands.begin() + 1;
+            std::swap_ranges(first, first + words, first + words);
+        };
+        auto independent = program;
+        swapLoads(independent, false);
+        preflightLoad(independent);
+        auto ordered = linked_program(*validationSystem, packed, false, 8'000'000, true);
+        preflightLoad(ordered);
+        swapLoads(ordered, true);
+        try {
+            preflightLoad(ordered);
+            throw std::runtime_error("loader accepted reordered DMA packets on the same lane");
+        } catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find("DMA/RX packet order") != std::string_view::npos,
+                "reordered DMA packets rejected for an unrelated reason");
+        }
         // All transient resources can drain while a stable SRAM operand is
         // still live. A page may not overwrite it merely because C is idle.
         auto alias = program;
@@ -395,7 +438,7 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         secondUse.ready_cycle = 256;
         ++secondUse.transport_launch_event_id;
         overlap.weight_page_uses.push_back(secondUse);
-        overlap.barriers.push_back({129, 0x30001});
+        overlap.barriers.push_back({kStop + 1, 0x30001});
         overlap.barrier_events.push_back({0x30001, {1}});
         bool rejectedReuse = false;
         try { preflightLoad(overlap); }
@@ -408,12 +451,12 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         auto futurePage = program;
         futurePage.max_cycle = 700;
         futurePage.bindings.push_back(secondBinding);
-        secondUse.ready_cycle = 600;
+        secondUse.ready_cycle = kFutureStop + 10;
         secondUse.release_cycle = 700;
         futurePage.weight_page_uses.push_back(secondUse);
-        futurePage.timelines.push_back({"c2c.window.binding:1.page:0", 520, 590});
+        futurePage.timelines.push_back({"c2c.window.binding:1.page:0", 520, kFutureStop});
         futurePage.queues.push_back({QueueKind::Mem, aliasQueue, {
-            encode_macro_schedule_command(read, {600, 1, 1, 0, 1, 1, 0, IcuInductionTarget::MemAddress})}});
+            encode_macro_schedule_command(read, {kFutureStop+10, 1, 1, 0, 1, 1, 0, IcuInductionTarget::MemAddress})}});
         futurePage.queues.back().requires_raw_macro = true;
         futurePage.address_relocations.push_back({1, BindingAccess::Input, QueueKind::Mem,
             static_cast<std::uint16_t>(aliasQueue), 0});
@@ -427,7 +470,7 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         const std::array<std::size_t, 1> firstUse {0}, nextUse {1};
         static_cast<void>(futurePager.schedule(futurePage, physicalPage, 32, 48, kStop,
             0x10000, 0x30000, 32, firstUse));
-        static_cast<void>(futurePager.schedule(futurePage, physicalPage, 520, 540, 600,
+        static_cast<void>(futurePager.schedule(futurePage, physicalPage, 520, 540, kFutureStop+10,
             0x10001, 0x30001, 516, nextUse));
         futurePager.finalize_schedule(futurePage);
         preflightLoad(futurePage);
@@ -451,10 +494,10 @@ void repeated_load_and_all_of()
     std::vector<std::uint8_t> values(first.data.size(),0x5a),other(first.data.size(),0xa7);
     const auto second=pack_weight_binding_page(secondBinding,0,values,program.hardware);
     const auto third=pack_weight_binding_page(thirdBinding,0,other,program.hardware);
-    program.weight_page_uses.push_back({1,0,1,384,kBudget,true});
-    program.weight_page_uses.push_back({2,0,1,384,kBudget,true});
-    program.timelines.push_back({"c2c.window.binding:1.page:0",320,384});
-    program.timelines.push_back({"c2c.window.binding:2.page:0",320,384});
+    program.weight_page_uses.push_back({1,0,1,kSecondStop,kBudget,true});
+    program.weight_page_uses.push_back({2,0,1,kSecondStop,kBudget,true});
+    program.timelines.push_back({"c2c.window.binding:1.page:0",320,kSecondStop});
+    program.timelines.push_back({"c2c.window.binding:2.page:0",320,kSecondStop});
     C2cWeightPager pager(*system);pager.begin_schedule(program);
     const auto link=[&](const auto& packed,std::uint64_t base,std::size_t instance,std::size_t stop,std::size_t earliest) {
         C2cWeightPage page;page.bank=1;
@@ -464,8 +507,8 @@ void repeated_load_and_all_of()
             instance?0x30001:0x30000,earliest,use);
     };
     link(first,kDdrBase,0,kStop,32);
-    link(second,kDdrBase+0x100000,1,384,300);
-    link(third,kDdrBase+0x200000,2,384,300);
+    link(second,kDdrBase+0x100000,1,kSecondStop,300);
+    link(third,kDdrBase+0x200000,2,kSecondStop,300);
     pager.finalize_schedule(program);
     require(program.barriers.size()==2 && program.barrier_events[1].page_use_indices.size()==2,
         "same-C dependencies were not aggregated");
@@ -477,8 +520,8 @@ void repeated_load_and_all_of()
             duplicated=true;
         }
         if(system->chip().icu().compute_enabled()){
-            if(current->logical_cycles()>=128 && !sawFirst){verify_commit(*system,first);sawFirst=true;}
-            if(current->logical_cycles()>=384 && !sawSecond){
+            if(current->logical_cycles()>=kStop && !sawFirst){verify_commit(*system,first);sawFirst=true;}
+            if(current->logical_cycles()>=kSecondStop && !sawSecond){
                 verify_commit(*system,second);verify_commit(*system,third);sawSecond=true;
             }
         }
@@ -647,7 +690,7 @@ try {
               << " finite_fifo_physical=" << pressured.physical
               << " bounded_fallback_physical=" << bounded.physical
               << " all_of=verified repeated_load=verified resource_conflicts=rejected"
-              << " issues=" << early.issues.size() << " native_issues=" << early.native_issues.size() << " generation=isolated real_mem_commit=verified corrupt_transport_cases=10 cycle_zero=verified stable_sram=protected\n";
+              << " issues=" << early.issues.size() << " native_issues=" << early.native_issues.size() << " generation=isolated real_mem_commit=verified corrupt_transport_cases=11 cycle_zero=verified stable_sram=protected\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "runtime_common_barrier_test failed: " << error.what() << '\n';

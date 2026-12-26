@@ -6,7 +6,7 @@ namespace ftlpu::software::stream_timing {
 // Defaults for the linear-SR executable ABI. Native MXM programs schedule
 // the backend separately; this legacy compute-to-result field is not a
 // native backend launch time.
-constexpr auto &topology = hw::config::kStreamTopology;
+inline constexpr auto &topology = hw::config::kStreamTopology;
 constexpr std::size_t hops(std::size_t from, std::size_t to) {
     return from > to ? from - to : to - from;
 }

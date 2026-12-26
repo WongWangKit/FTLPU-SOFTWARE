@@ -17,6 +17,22 @@ python -B tools/model_status/regression.py run --profile LPU-MAX --build-dir $b 
 
 ## 统一 PyTorch 导入
 
+### 带分块权重的多头 Attention
+
+[投影与旋转示例](tests/frontend_projected_attention.py) 是普通的 PyTorch 模块。四个投影使用
+[`BlockLinear`](tools/ftlpu_frontend/block_linear.py)，Q、K、V 的结果保留 BF16 边界。
+O 投影使用 `output_dtype=torch.float32`。权重仍按块反量化到 BF16，FP32 累加结果直接输出。
+[公共 Attention 算子](tools/ftlpu_frontend/attention.py) 由 ATen 运算组成，导出后仍能执行。
+
+- `head_rms_norm` 把 BF16 输入扩至 FP32，保持 FP32 增益和归约。
+- `multi_axis_rope` 使用 FP32 位置，前半与后半配对旋转，BF16 乘加保持舍入点，未旋转的尾部原样传递。
+- `attention_bshd` 接收批次、序列、头、头维顺序的输入。当前支持非因果、无掩码、标准缩放。分数和 Softmax 使用 FP32，概率乘 V 前必须舍入至 BF16。导出时指定 `attention_precision="bf16_qkp"`。
+
+通过 `export_model` 走 `ftlpu-kernel-to-plan`，传入目标配置和普通后端参数。
+[公共 Planner](src/Dialect/Kernel/Transforms/ProjectedAttentionStrategy.inc) 检查完整的数据依赖、列程序能力、投影分页和可用累加器。
+硬件专用选项在构建时设置。模型不选择列流水、寄存器、预取或分组。
+实验配置和复现见 [列程序说明](docs/vxm-columns.zh-CN.md) 与 [完整 Attention 验收记录](../model_status/reviews/h3-attention-paging-20261226.md)。
+
 ### 入口与扩展规则
 
 `tools/export_hf.py` 只负责 CLI 参数和调用 `export_model`。所有正式 PyTorch 导出使用同一个

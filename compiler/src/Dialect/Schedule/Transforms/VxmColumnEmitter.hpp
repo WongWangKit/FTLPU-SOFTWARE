@@ -343,7 +343,10 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     const int64_t sample=target.streams().system_register_columns+sl+2;
     const bool binary=!first.getUseImmediate() && first.getRhs()!=first.getLhs();
     const bool reduce=reduceAlongRows(last);
-    if(!lhs.both || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
+    // A unary full-word FP32 column samples only E, never its mirror.
+    const bool eastScore=!binary && !lhs.west && !lhs.access && count==word &&
+                         x.getElementType().isF32() && ops.size()==1 && first.getUseImmediate();
+    if((!lhs.both && !eastScore) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
        (binary && (!rhs.both || rhs.tokenPartition || !(y.getElementType().isF32() || y.getElementType().isBF16()) ||
            y.getDimSize(1)!=word || (y.getDimSize(0)!=1 && y.getDimSize(0)!=count))) ||
        !(x.getElementType().isF32() || x.getElementType().isBF16()) || x.getDimSize(1)!=word || count<1 ||

@@ -176,6 +176,9 @@ private:
         std::size_t launch_event_tag{0};
         std::size_t page_ready_event_tag{0};
         std::optional<std::int64_t> actual_start_cycle{};
+        std::optional<std::int64_t> first_dma_cycle{};
+        std::optional<std::uint64_t> first_dma_logical{};
+        std::array<std::optional<std::int64_t>, hw::kHemispheres> first_rx_cycle{};
         std::optional<std::int64_t> actual_transport_ready_cycle{};
         std::optional<std::int64_t> actual_ready_cycle{};
         std::size_t pre_execution_cycles{0};

@@ -1,0 +1,81 @@
+{
+  "sheet": "H3",
+  "order": 9,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "数值验证",
+    "updated": "2026-12-26",
+    "blocker": "设备与冻结原生参考逐位一致。PyTorch W8 仍有 30,322 项超历史逐项容差。",
+    "next_action": "保留原始数值门槛。核查输出投影首个停点与 QKV 尾部的 SR、MEM 冲突。",
+    "reviewer": "",
+    "software": "PyTorch 绑定图 a40579ead386，SOFTWARE 18902af 工作区增量，编译器 c0136a024f47，--projection-paging bandwidth。",
+    "cmodel": "Andromeda，005569e 加 DDR 分 Bank 时序，MAX FIFO32，配置 38ee0d2d6929，运行器 030c69204490。",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/metrics.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/task0/runtime_icu_programs/index.csv",
+    "command": "ulimit -s 65536 && FTLPU_SESSION_PROGRESS=1 FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=fifo FTLPU_WEIGHT_DDR_LAYOUT=AUTO build/runtime/resident_stage_pair_runner --package output/model.ftlpum ../device/inputs.txt \"$(mktemp -d)\"",
+    "mac": "46.18660% / 77.40193%"
+  },
+  "data": {
+    "id": "H3-ATTN-TORCH-NVX2-S320-PAGING",
+    "model": "MiniMax H3",
+    "scope": "PyTorch 绑定图重放 → DiT 第 0 层完整 Attention 至 O，带宽感知分页",
+    "shape": "S320，32 文本 + 32 音频 + 256 视频，56 头 × 128，BF16[320,5376] 和 FP32[320,3] → FP32[320,5376]",
+    "target": "LPU-MAX FIFO · NVX2 · BANKED · DMA 深度 32 · 4 MXM · 16 VXM",
+    "precision": "分块 W8A16，FP32 归约及 O 累加，BF16 旋转及概率边界",
+    "result": "Andromeda 实测。原生 FP32 参考 1,720,320 项逐位相同，PyTorch 逐项未过。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 268490,
+    "mxm": "48.93739% / 82.01185%",
+    "vxm": "6.52073% / 10.92778%",
+    "timing": "含外存 / 净 268,490 / 160,211 拍。4 MXM 48.93739% / 82.01185%，16 VXM 6.52073% / 10.92778%，有效 MAC 46.18660% / 77.40193%。总窗 [0,268490)，调用 [18694,268490)，纯等页 89,585，回读另计 23,587 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "与同机 24 停点基线相比少 44,352 拍。64 页，61 停点，QKV 等待 69,065，O 等待 20,520。",
+    "todo": "保留原始数值门槛。核查输出投影首个停点与 QKV 尾部的 SR、MEM 冲突。",
+    "review": "官方权重量化、合成 hidden。误差栏以冻结原生参考为准。对 PyTorch W8 相对 L2 0.02686%，30,322 项超逐项阈值。对原始 BF16 权重参考相对 L2 4.31218%。",
+    "detail": "包 ff1452e78fbc，镜像 840787ae3575，输出 9be110ae6aa3。",
+    "pipeline": "打开实测流水",
+    "segments": "实际 ICU 程序索引",
+    "step2": "数值和双窗口",
+    "step3": "权重页与预取复核",
+    "trace_scope": "Andromeda CModel，单任务。初装至 O 输出就绪，无持久状态。",
+    "idle": null,
+    "total_window": 268490,
+    "net_window": 160211
+  },
+  "meta": {
+    "id": {
+      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-attention-paging-20261226.md"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/pipeline.html",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 4bfc309bf6d8ed48880f52938a8b4614d4100d5619e7cb87160bbd61e5ae5af1",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/task0/runtime_icu_programs/index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/metrics.json"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/attention_nvx2_s320/frontend/latest/cmodel/paging-1226/output/pages.json"
+    },
+    "cycles": {
+      "format": "#,##0"
+    },
+    "host_ops": {
+      "format": "0"
+    },
+    "error": {
+      "format": "0.0000%",
+      "comment": [
+        "与运行前冻结的原生 FP32 参考对照。PyTorch 差异见复核栏。",
+        "Codex"
+      ]
+    }
+  }
+}

@@ -367,6 +367,8 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
     if(columnFlash) {
       const auto mark=[&](Tensor value) {
         nodes.back().function->setAttr("ftlpu.column_rows",mlir::UnitAttr::get(&context));
+        if(columnQK && streamValueProjection)
+          nodes.back().function->setAttr("ftlpu.column_compact_issue",mlir::UnitAttr::get(&context));
         return value;
       };
       auto score=keyMajorTiles->at(0);
@@ -376,9 +378,18 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       auto exp=mark(pointwiseChain(tile+".exp",score,high,"subtract",false,0.f,"f32",false,
           {{"multiply",.5f},{"exp",0.f},{"multiply",0.f,ChainRhs::Current}}));
       auto total=mark(planarAlu(tile+".sum",exp,exp,"multiply",true,1.f,"f32",true));
-      auto seed=mark(planarImmediate(tile+".reciprocal",total,"reciprocal",0.f));
-      auto inv=mark(pointwiseChain(tile+".inverse",seed,total,"multiply",false,0.f,"f32",false,
-          {{"multiply",-1.f},{"add",2.f},{"multiply",0.f,ChainRhs::Original}}));
+      Tensor inv;
+      if(columnQK && streamValueProjection) {
+        // Single feedback-free column chain. Preserve both the raw sum
+        // and the exact LUT seed through their last FP32 multiplies.
+        inv=mark(pointwiseChain(tile+".inverse",total,total,"reciprocal",true,0.f,"f32",false,
+            {{"multiply",0.f,ChainRhs::Original},{"multiply",-1.f},{"add",2.f},
+             {"multiply",0.f,ChainRhs::Intermediate,0}}));
+      } else {
+        auto seed=mark(planarImmediate(tile+".reciprocal",total,"reciprocal",0.f));
+        inv=mark(pointwiseChain(tile+".inverse",seed,total,"multiply",false,0.f,"f32",false,
+            {{"multiply",-1.f},{"add",2.f},{"multiply",0.f,ChainRhs::Original}}));
+      }
       auto p=mark(planarAlu(tile+".prob",exp,inv,"multiply",false,0.f,"bf16"));
       auto packed=paddedWordTranspose(tile+".token_major",p,true);
       bf16ProbabilityWords->push_back(packed);

@@ -6,6 +6,10 @@ std::map<V,Tensor> residentGainTables;
 bool shareStripeGains=false;
 bool pairSoftmaxRows=false;
 bool columnFlash=false;
+bool groupedHeadPipeline=false;
+bool groupedOutputPipeline=false;
+bool scoreLookahead=false;
+I projectedAttentionBegin=-1;
 bool fuseColumnProducts=false;
 bool exposeValueProjection=false,streamValueProjection=false;
 

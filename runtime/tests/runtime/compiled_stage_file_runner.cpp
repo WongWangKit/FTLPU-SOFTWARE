@@ -214,8 +214,8 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
         if (steps) append_decode_steps(package, steps, argv+5, initialInputs);
         std::unique_ptr<ftlpu::C2cDmaSystem> localDma;
         auto& dma = handoff ? handoff->dma : localDma;
-        if (!dma) dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{}, 16,
-            ftlpu::SystemHardwareConfiguration{});
+        if (!dma) dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
+            ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
         ModelSession session(*dma);
         if (argc == 5) session.enable_execution_trace();
         session.load(std::move(package), handoff ? handoff->next_address : 0);

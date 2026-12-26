@@ -87,6 +87,10 @@ struct C2cWeightPageFence {
     // estimate; a finite ready cycle may reserve the MEM ICU for longer.
     std::size_t scheduled_start_cycle{0};
     std::size_t scheduled_end_cycle{0};
+    // Link-time observations only. The packet stream can use fewer lanes
+    // than the pre-link plan or the hardware exposes.
+    std::optional<std::size_t> common_stop_cycle{};
+    std::array<std::vector<std::uint16_t>, hw::kHemispheres> rx_streams{};
 };
 
 // The direct-lowering result for one C2C weight-page segment. Every member is

@@ -59,7 +59,7 @@ class BlockLinear(nn.Module):
         return cls(codes, torch.from_numpy(np.concatenate(scales)), block,
                    independent_halves=independent_halves)
 
-    def forward(self, x):
+    def forward(self, x, *, output_dtype=torch.bfloat16):
         n, k = self.codes.shape
         scale = self.scales.bfloat16().float()
         scale = scale.repeat_interleave(self.block, 0).repeat_interleave(self.block, 1)
@@ -70,6 +70,16 @@ class BlockLinear(nn.Module):
         else:
             scale = scale[:n, :k]
         weight = (self.codes.float() * scale).bfloat16()
+        if output_dtype == torch.float32:
+            # Widen both rounded BF16 operands before the dot. Casting its
+            # BF16 output to FP32 would already have lost accumulator bits.
+            if self.codes.dtype != torch.int8 or self.groups != 1:
+                raise ValueError("FP32 output requires an ungrouped INT8 projection")
+            if x.dtype != torch.bfloat16:
+                raise ValueError("FP32 block Linear requires a BF16 activation")
+            return nn.functional.linear(x.float(), weight.float())
+        if output_dtype != torch.bfloat16:
+            raise ValueError("expected BF16 or FP32 block Linear output")
         if self.groups == 1:
             return nn.functional.linear(x, weight)
         m, g = x.shape[0], self.groups

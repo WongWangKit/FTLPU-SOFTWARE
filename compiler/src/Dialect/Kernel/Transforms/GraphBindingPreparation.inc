@@ -481,6 +481,35 @@
         range.fuse &= fuse;
         range.users.push_back(op);
       }
+    // A mixed output wave opens the narrow band before the last full
+    // band. Keep its immutable scale allocations independent of that
+    // execution order so they do not fragment earlier attention panels.
+    // Move the complete range (values, binding name and readers) together.
+    auto orderOutputScales=[&] {
+      if(!planner.groupedOutputPipeline)return;
+      const I count=2*s.target.throughput().mxm_accumulator_blocks+2;
+      if(count<=2 || I(planner.nodes.size())<count || I(tables.size())<count)return;
+      V wave;
+      for(I i=I(planner.nodes.size())-count;i<I(planner.nodes.size());++i)wave.push_back(i);
+      if(!groupedOutputChains(planner,wave,false))return;
+      const size_t first=tables.size()-count;
+      for(I i=0;i<count;++i) {
+        auto &range=tables[first+i];
+        auto ops=planner.nodes[wave[i]].function.getOps<fc::tensor::ProjectionTaskOp>();
+        if(range.fuse || range.users.size()!=1 || range.users.front()!=*ops.begin())return;
+      }
+      // Full bands first, then ascending K, preserving N order for ties.
+      auto key=[](const ScaleRange &range) {
+        auto op=range.users.front();
+        auto cfg=op.getConfig();
+        auto acc=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+        return std::make_pair(-cfg.getAs<mlir::IntegerAttr>("n").getInt(),
+                              acc.getAs<mlir::IntegerAttr>("first_k").getInt());
+      };
+      std::stable_sort(tables.begin()+first,tables.end(),
+          [&](const ScaleRange &a,const ScaleRange &b){return key(a)<key(b);});
+    };
+    orderOutputScales();
     for (size_t first=0;first<tables.size();) {
       const I word=s.target.memory().bytes_per_word;
       I rows=tables[first].values.size()/tables[first].groups;

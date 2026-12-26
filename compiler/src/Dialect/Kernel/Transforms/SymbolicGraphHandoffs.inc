@@ -425,7 +425,7 @@ std::pair<std::string,std::string> fixedDrainLayout(Key key) const {
     return {"fp16_pair_planar",projectionBiasDrain(key)};
   if (producer.planarBf16Product)
     return {producer.outputs.at(key.second).dtype=="f32"?"fp32_quad_planar":"fp16_pair_planar",
-            fc::target::NativeProjectionTiming::fits(s.target) &&
+            fc::target::NativeProjectionTiming::fits(s.target) && !projectedColumnProducts() &&
             nativeWideSlot(key.first)>=std::min<I>(2,s.target.throughput().mxms_per_hemisphere)?"west":"east"};
   if (retainsMxmAccumulator(key)) return {"mxm_accumulator","both"};
   if (packedResultSides.count(key.first)) return {"token_partition_planar","both"};
@@ -1292,7 +1292,7 @@ mlir::DictionaryAttr serialReadGeometry(const Node &node,I i,llvm::StringRef con
 // A capture uses one SXM for the whole rectangle. Each beat reads a
 // contiguous word from one producer, with all non-mirrored words on the
 // same side. Resolve the side from logical ownership before MEM placement.
-int fifoReadSide(const Tensor &value) const {
+int fifoReadSide(const Tensor &value, int mirroredSide=0) const {
   const I word=s.target.memory().bytes_per_word;
   if (value.shape.size()!=2 || value.dtype!="bf16" || value.refs.empty()) return -1;
   const I cols=value.shape[1];
@@ -1327,7 +1327,7 @@ int fifoReadSide(const Tensor &value) const {
     if (!capture || (side>=0 && capture->side>=0 && capture->side!=side)) return -1;
     if (capture->side>=0) side=capture->side;
   }
-  return std::max(0,side);
+  return side<0?mirroredSide:side;
 }
 // The input contract depends on physical words and ownership. Scalar
 // weight scales do not change the lane order of a BF16 activation.
@@ -1392,10 +1392,35 @@ llvm::StringRef planarOperandContract(I n,I i) const {
 }
 
 llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool allowFifoIdentity=true,
-                                 bool allowReductionDirect=true) const {
+                                 bool allowReductionDirect=true,bool mirrorKey=true) const {
   if(i==0 && pairedWindows.count(n))return "read_local_score_stripes";
   if (i==0 && planner.nodes[n].gatheredFifo) {
-    const auto side=fifoReadSide(planner.nodes[n].inputs[i]);
+    const auto &capture=planner.nodes[n];
+    // Each complete probability word is mirrored. Route the second
+    // lane of a pair through the other FIFO, but keep a saved east
+    // contract verbatim. Do not infer a second owner from shape alone.
+    const bool westProbability=mirrorKey && planner.scoreLookahead && [&] {
+      const I word=s.target.memory().bytes_per_word;
+      auto probability=[&](I id) {
+        const auto &f=planner.nodes[id];
+        if(!f.gatheredFifo || !f.mirroredJoin || f.inputs.size()!=1 ||
+           f.inputs[0].dtype!="bf16" || f.inputs[0].shape!=V{word,word} ||
+           f.inputs[0].refs.empty())return false;
+        auto ref=f.inputs[0].refs.front();
+        if(ref.node<0 || ref.node!=id-1 || ref.output || ref.index ||
+           !f.inputs[0].refs.isWholeProducer(ref,word*word))return false;
+        const auto &producer=planner.nodes[ref.node];
+        return producer.function && producer.function->hasAttr("ftlpu.column_compact_issue");
+      };
+      if(!probability(n))return false;
+      I ordinal=0;
+      for(I id=n-1;id>=0 && !planner.nodes[id].planarBf16Product;--id)
+        if(probability(id))++ordinal;
+      return ordinal%2==1;
+    }();
+    const bool west=westProbability || (mirrorKey && preferWestKeyCapture(planner,n) &&
+                                      fifoReadSide(capture.inputs[1],1)==1);
+    const auto side=fifoReadSide(capture.inputs[i],west?1:0);
     return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
   }
   if (packedResultSides.count(n)) return "read_local_packed_update";
@@ -1435,6 +1460,14 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
       value.dtype=="bf16" && shape==value.shape && shape[1]>0 &&
       (wordPair || shape[1]<=s.target.memory().bytes_per_word) && r.index==0 &&
       value.refs.isWholeProducer(r,value.size()))
+    return "read_serial_identity";
+  // Unary NVX2 consumes the first operand exclusively on the east.
+  // Reuse the entire native FP32 score matrix with its true hemisphere.
+  if(allowFifoIdentity && planner.columnFlash && planner.columnQK && i==0 &&
+     node.inputs.size()==1 && node.function->hasAttr("ftlpu.column_rows") &&
+     source.planarBf16Product && wanted=="fp32_quad_planar" && value.dtype=="f32" &&
+     shape==value.shape && shape[0]==s.target.memory().bytes_per_word &&
+     shape[1]==shape[0] && r.index==0 && value.refs.isWholeProducer(r,value.size()))
     return "read_serial_identity";
   const bool compatible=source.module ? fixedNativeDrain({r.node,r.output}) &&
       fixedDrainLayout({r.node,r.output})==std::make_pair(wanted,std::string("both")) :
@@ -2671,7 +2704,10 @@ VerifiedOperands verifyTilePlanCoverage(mlir::ModuleOp module) {
           const bool gather=requested && requested.getValue()=="gather_projection_activation_words";
           const bool staged=requested && requested.getValue()=="gather_serial_vector_operand";
           const bool reduction=requested && requested.getValue()=="gather_fp32_reduction_rows";
-          selected->second=tilePortContract(port.first,port.second,!gather,!staged,!reduction);
+          // Old Plans pin mirrored exits to east. Never reinterpret a saved
+          // hemisphere or override single-owner and padding restrictions.
+          const bool mirrorKey=requested && requested.getValue()=="read_fifo_west_words";
+          selected->second=tilePortContract(port.first,port.second,!gather,!staged,!reduction,mirrorKey);
         }
         auto contract=sourceReadContract(selected->second,source);
         if (contract.empty()) contract=joinedWordContract(edge,planner.nodes[port.first],port.second);

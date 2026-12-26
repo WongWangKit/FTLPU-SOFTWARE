@@ -1,4 +1,8 @@
+#include "llvm/ADT/ScopeExit.h"
 #include "PhysicalStreamContext.hpp"
+#include "CompactWeightStripe.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Analysis/hold_page_traffic.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/projection_transfer.hpp"
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/program.hpp"
 #endif
@@ -25,7 +29,14 @@ public:
 #include "RotaryTilePipeline.inc"
 #include "PhysicalStreamGraph.inc"
 #include "LoadedPanelPipeline.inc"
+#include "PairedPageIngress.inc"
 #include "ColumnPageReduction.inc"
+#include "TerminalReductionOverlap.inc"
+#include "IndependentPanelPipeline.inc"
+#include "ColumnMatrixReduction.inc"
+#include "SingleSideHeadReturns.inc"
+#include "ResidentHeadPipeline.inc"
+#include "ProjectionCapturePipeline.inc"
 #include "ElasticPageCuts.inc"
 #include "ScheduleStreamRegions.inc"
 };

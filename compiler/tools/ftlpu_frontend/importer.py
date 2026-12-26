@@ -89,6 +89,16 @@ class ImportContext(Operators):
         if region is not None:
             kind, c, members = region
             self.patterns.append(dict(kind=kind, root=node.name, nodes=len(members)))
+            if kind == "multi_axis_rope":
+                attrs = (f'frequencies_per_axis={c["frequencies"]}:i64,'
+                         f'theta={c["theta"]:.9e}:f32')
+                operands = [self.values[c[key]] for key in ("x", "positions")]
+                return self.op(node.name, kind, operands, attrs, **spec)
+            if kind == "attention_bshd":
+                if self.attention_precision != "bf16_qkp":
+                    raise ValueError("BSHD attention requires explicit attention_precision='bf16_qkp'")
+                q, k, v = (self.values[c[key]] for key in "qkv")
+                return self.attention(node.name, q, k, v, "bf16")
             if kind == "rope":
                 _, h, d = spec["shape"]
                 attrs = (f'heads={h}:i64,head_dim={d}:i64,theta={c["theta"]:.9e}:f32,'

@@ -458,7 +458,23 @@ bool rotaryTileOverlap() const {
   return policy && policy.getValue();
 }
 
+// A projected column program binds the W8 result streams for the whole
+// image. Both flags survive Stream replay. Its BF16 products use those
+// same ports, with a passive return to East for West computations.
+bool projectedColumnProducts() const {
+  return planner.columnQK && planner.splitMxmResults &&
+         fc::target::NativeProjectionTiming::fits(s.target);
+}
+
 I wideWaveCapacity() const {
+  if (projectedColumnProducts()) {
+    using E=fc::target::StreamEndpoint;
+    using D=fc::target::StreamDirection;
+    return planner.mxmBufferOverlap && s.target.memory().hemispheres==2 &&
+           s.target.throughput().mxms_per_hemisphere==2 &&
+           s.target.streams().streams_per_direction==32 &&
+           s.target.supports_route(E::VxmBridgeResult,E::Mem,D::East) ? 4 : 1;
+  }
   // Native panels use one fixed BF16 ingress pair per side. Local
   // compute can overlap the next panel after its ingress lease ends.
   if (fc::target::NativeProjectionTiming::fits(s.target))

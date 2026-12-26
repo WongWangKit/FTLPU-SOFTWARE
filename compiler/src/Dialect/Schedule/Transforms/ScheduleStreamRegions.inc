@@ -292,14 +292,15 @@
       mlir::Operation *watermark;
     };
     std::optional<StagedProjectionInput> stagedProjectionInput;
-    struct StagedFlashInput {
+    struct StagedVectorInput {
       Tensor value;
       mlir::DictionaryAttr home;
       mlir::Operation *watermark;
       I lastConsumer;
       I operand;
     };
-    std::vector<StagedFlashInput> stagedFlashInputs;
+    std::vector<StagedVectorInput> stagedFlashInputs;
+    std::optional<StagedVectorInput> stagedHead;
     // The page DMA writes are linked later. Exclude their queues as well as
     // checking writes already present in the compute schedule below.
     std::set<I> pagedSlices = weightSlotSlices;
@@ -617,17 +618,15 @@
                     llvm::none_of(slices(p),[&](I slice){return pagedSlices.count(slice);});
                 bool reusedFlashInput=false;
                 const auto savedKv=flashKvPreparation.find({ni,idx});
-                if(flashInput)for(const auto &resident:stagedFlashInputs) {
-                  if(savedKv!=flashKvPreparation.end() &&
-                      (savedKv->second!=resident.lastConsumer || resident.operand!=idx))continue;
+                const auto reusable=[&](const StagedVectorInput &resident) {
                   if(resident.home!=p || resident.value.shape!=a.shape || resident.value.dtype!=a.dtype ||
-                      resident.value.refs.size()!=a.refs.size())continue;
+                      resident.value.refs.size()!=a.refs.size())return false;
                   bool same=true;
                   for(size_t j=0;same && j<a.refs.size();++j) {
                     const auto x=a.refs[j],y=resident.value.refs[j];
                     same=x.node==y.node && x.output==y.output && x.index==y.index;
                   }
-                  if(!same)continue;
+                  if(!same)return false;
                   // Validate emitted writers too. Equal SSA views alone do
                   // not prove the prepared K/V tiles remain in SRAM.
                   for(auto *writer=resident.watermark->getNextNode();writer;writer=writer->getNextNode()) {
@@ -638,15 +637,38 @@
                           (text(p,"hemisphere")=="both" || text(p,"hemisphere")==side))same=false;
                     } else if(llvm::isa<fc::schedule::MemWriteRead2DOp,fc::schedule::MemWriteOp>(writer))same=false;
                   }
-                  if(same) {reusedFlashInput=true;break;}
+                  return same;
+                };
+                if(flashInput)for(const auto &resident:stagedFlashInputs) {
+                  if(savedKv!=flashKvPreparation.end() &&
+                      (savedKv->second!=resident.lastConsumer || resident.operand!=idx))continue;
+                  if(reusable(resident)){reusedFlashInput=true;break;}
                 }
+                // A head crossing a word boundary is gathered for the
+                // reduction. The scale kernel can use the identical rows
+                // in the same epoch if the intervening factor left both
+                // planes untouched. Never retain a dynamic weight port.
+                const bool splitHead=planner.columnQK && idx==0 && activeActivationPage>=0 &&
+                    node.activationWindow==activeActivationPage && node.parallel<0 &&
+                    !node.deviceTaskDrain && text(p,"kind")=="fp16_pair_planar" &&
+                    text(p,"hemisphere")=="both" && a.dtype=="bf16" &&
+                    a.refs.producers().size()==2 && !field(p,"bank_tile_rows") &&
+                    !p.get("planar_read") && !p.get("address_binding") &&
+                    llvm::none_of(slices(p),[&](I slice){return pagedSlices.count(slice);});
+                const bool reuseHead=splitHead && stagedHead && stagedHead->lastConsumer+2==ni &&
+                    planner.nodes[ni-2].activationWindow==activeActivationPage &&
+                    planner.nodes[ni-1].activationWindow==activeActivationPage &&
+                    node.inputs.size()==3 && planner.nodes[ni-2].inputs.size()==1 &&
+                    reusable(*stagedHead);
                 if(savedKv!=flashKvPreparation.end() && savedKv->second>=0 && !reusedFlashInput)
                   throw GraphSramAllocationFailure("saved Flash K/V tile lost its resident port at "+node.name+
                       " input "+std::to_string(idx)+"; return to Kernel planning");
-                if ((!projectionInput || !reusedProjectionInput) && !reusedFlashInput)
+                if ((!projectionInput || !reusedProjectionInput) && !reusedFlashInput && !reuseHead)
                   materialize(a, p, projectionInput && node.parallel < 0 &&
                       node.projectionSolvePeer < 0 && !node.projectionConvReady &&
                       node.function->hasAttr("ftlpu.imem_drain_after"),{ni,idx});
+                if(splitHead && node.inputs.size()==1)
+                  stagedHead=StagedVectorInput{a,p,&s.function.front().back(),ni,idx};
                 if(flashInput && (!reusedFlashInput || savedKv!=flashKvPreparation.end()))
                   stagedFlashInputs.push_back({a,p,&s.function.front().back(),ni,idx});
                 if (projectionInput)
@@ -1424,9 +1446,20 @@
           {"storage","native_sram"},{"gathered",false},{"segments",std::move(segments)}});
     }
     pipelineLoadedPanels();
+    foldColumnReductions();
+    packProjectionCaptures();
+    pruneSingleSideHeadReturns();
+    const bool groupedIngress=pairPageIngress(true);
+#include "CompactEpochCaptures.inc"
+    pipelineResidentHeads();
+    pairPageIngress(false,groupedIngress);
     fuseTerminalPageSums();
     compactResidentPageCuts();
-    advanceTerminalPageSums();
+    compactHeadPageCuts();
+    advanceTerminalPageSums(ReductionPlacement::Advance);
+    interleaveIndependentPanels();
+    advanceTerminalPageSums(ReductionPlacement::BalanceReceivers);
+    compactTerminalReductionTail();
     s.b.create<mlir::func::ReturnOp>(s.loc);
     (*s.module)->setAttr("ftlpu.graph_lowering",
                          s.b.getStringAttr("native_cpp"));
@@ -1449,6 +1482,8 @@
       inputSourceReport.push_back(J{{"binding_index",i},{"logical_argument",input.constant},
           {"source_offset",input.sourceOffset},{"source_contiguous",input.sourceContiguous},
           {"shape",s.array(input.shape)},{"dtype",input.dtype}});
+      if(mixedWeightSources.count(i))
+        (*inputSourceReport.back().getAsObject())["panel_sources"]=std::move(mixedWeightSources.at(i));
     }
     planStream << llvm::json::Value(
         J{{"planning", "tensor_subgraph_before_schedule"},

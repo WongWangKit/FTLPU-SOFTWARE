@@ -118,6 +118,10 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     if (!matches) groups.clear();
   }
   // Row-major head tiles can also be captured directly by the input FIFO.
+  // Feed the physical zero-padded reduction words to the following QK
+  // products directly. Keep grouped compact exits for standalone results.
+  const bool directHeads=compact && columnFlash && columnQK && streamValueProjection &&
+                         shape[0]==word && !groups.empty();
   bool headTiles=groups.empty() && !compact && !x.external() && heads>1 &&
                  shape[0]%word==0 && width<=word;
   for (I t=0;headTiles && t<shape[0];++t) for (I h=0;headTiles && h<heads;++h) {
@@ -133,7 +137,7 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
     strategySelections.push_back(J{{"node",name},{"selected","feature_word_view"},
         {"logical_rows",rows},{"features",width},{"word_lanes",word},
         {"source_tiles",I(groups.size())}});
-  std::vector<Tensor> ordered(groups.empty() || compact ? 0 : rows);
+  std::vector<Tensor> ordered(groups.empty() || (compact && !directHeads) ? 0 : rows);
   std::vector<Tensor> tiles,headFeatures;
   const I count=!groups.empty()?I(groups.size()):compact?((shape[0]+word-1)/word)*heads:(rows+word-1)/word;
   for (I i=0;i<count;++i) {
@@ -219,7 +223,7 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
       nodes.back().function->setAttr("ftlpu.imem_drain_after",mlir::UnitAttr::get(&context));
     if (width>2*half) chunks.push_back(sliceRows(features,2*half,width-2*half));
     auto packed=concat(chunks);
-    if (compact) {
+    if (compact && !directHeads) {
       // Each physical row is one feature across token lanes. Select whole
       // feature rows, including heads split at a word boundary, before the
       // FIFO writes the compact token-major rows needed by later kernels.
@@ -251,7 +255,7 @@ Tensor lowerMultiAxisRotary(const std::string &name, Tensor x, const Tensor &pos
       tiles.push_back(transposeRectangle(prefix+".token_major",resident,0,width,0,live));
     }
   }
-  auto result=groups.empty() || compact ?concat(tiles):concat(ordered);
+  auto result=groups.empty() || (compact && !directHeads) ?concat(tiles):concat(ordered);
   if (headTiles) result=transposeRowGroups(result,heads,word);
   result.shape=shape;return result;
 }

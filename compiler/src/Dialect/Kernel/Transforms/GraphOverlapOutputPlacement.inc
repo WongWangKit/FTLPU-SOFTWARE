@@ -34,6 +34,586 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     }
     return resources.allocate(trial);
   };
+  // Protect the two sides of a weight-page cut. A retained final K
+  // panel needs its activation just as the next page reads its scale.
+  // A terminating FP32 panel may also return during the next Store.
+  // Do not force either route when the regular allocator needs it.
+  if(planner.columnQK && planner.splitMxmResults && weightPingPong &&
+     !wideProductLanes.empty() && index>=0 && index+1<I(planner.nodes.size()) &&
+     output==0) {
+    const auto &current=planner.nodes[index];
+    const auto &next=planner.nodes[index+1];
+    QueueSet avoid;
+    auto exclude=[&](mlir::DictionaryAttr home) {
+      if(home && home.get("slices"))
+        for(I slice:slices(home))avoid.insert({slice,field(home,"bank")});
+    };
+    if(current.gatheredFifo && projectionWordReaders.count(key)) {
+      // A late context can be transposed while the independent opening
+      // pages still read their activation prefix and quantization scales.
+      // Separate their MEM queues even where the row ranges are disjoint.
+      // Keep all normal placements available if the preferred set fails.
+      if(planner.groupedOutputPipeline && planner.scoreLookahead && planner.columnFlash &&
+         current.mirroredJoin) {
+        auto latePack=[&]() -> std::optional<fc::analysis::MemoryResourceRegion> {
+          const I depth=s.target.throughput().mxm_accumulator_blocks;
+          const I first=I(planner.nodes.size())-2*depth-2;
+          if(depth<2 || first<=index)return {};
+          for(I reader:projectionWordReaders.at(key))
+            if(reader<first+depth || retainsMxmAccumulator({reader,0}))return {};
+          V wave;
+          for(I i=first;i<I(planner.nodes.size());++i)wave.push_back(i);
+          if(!groupedOutputChains(planner,wave,false))return {};
+          QueueSet busy;
+          auto protect=[&](mlir::DictionaryAttr home) {
+            if(!home || !home.get("slices") || !home.get("bank"))return false;
+            for(I sl:slices(home)) {
+              busy.emplace(sl,field(home,"bank"));
+              if(field(home,"bank_tile_rows"))
+                for(I bank=0;bank<s.target.memory().banks_per_slice;++bank)
+                  busy.emplace(sl,bank);
+            }
+            return true;
+          };
+          for(I i=first;i<first+depth;++i) {
+            auto &opening=planner.nodes[i];
+            for(auto src:opening.inputs[0].refs.producers()) {
+              auto home=cache.find(src);
+              if(home==cache.end() || !protect(home->second))return {};
+            }
+            auto ops=opening.function.getOps<fc::tensor::ProjectionTaskOp>();
+            auto cfg=(*ops.begin()).getConfig();
+            if(!protect(cfg.getAs<mlir::DictionaryAttr>("w8_scale_home")))return {};
+          }
+          std::set<I> pages(weightSlotSlices.begin(),weightSlotSlices.end());
+          pages.insert(dynamicPageSlices.begin(),dynamicPageSlices.end());
+          return tryRoutes(pages,busy,true);
+        };
+        if(auto home=latePack())return home;
+      }
+      for(I reader:projectionWordReaders.at(key)) {
+        if(reader<=index || !retainsMxmAccumulator({reader,0}))continue;
+        const auto &page=planner.nodes[reader];
+        if(page.inputs.empty() || page.inputs[0].external() || !page.inputs[0].size())continue;
+        const auto &x=page.inputs[0];
+        const auto r=x.refs[x.size()-1];
+        if(r.node!=index || r.output!=output)continue;
+        for(const auto &[id,home]:live)
+          if(id.first==-2 && field(home,"instruction_count")<=s.target.memory().bytes_per_word)
+            exclude(home);
+      }
+    }
+    if(current.outputs.size()==1 && current.outputs.front().dtype=="f32" &&
+       !current.outputSlots.empty() && current.outputSlots[0].op &&
+       llvm::isa<fc::tensor::ProjectionTaskOp>(current.outputSlots[0].op) &&
+       !retainsMxmAccumulator(key) && !consumersByValue.count(key) &&
+       retainsMxmAccumulator({index+1,0}) && !next.inputs.empty() &&
+       !next.inputs[0].external() && next.inputs[0].size()) {
+      const auto r=next.inputs[0].refs[0];
+      if(auto it=cache.find({r.node,r.output});it!=cache.end())exclude(it->second);
+      // Parameter loads precede the first activation. A disjoint row
+      // in the same scale queue cannot accept a concurrent drain.
+      for(const auto &[id,home]:live)
+        if(id.first==-2 && field(home,"instruction_count")<=s.target.memory().bytes_per_word)
+          exclude(home);
+    }
+    if(!avoid.empty()) {
+      std::set<I> slots(weightSlotSlices.begin(),weightSlotSlices.end());
+      if(auto home=tryRoutes(slots,avoid,true))return home;
+    }
+  }
+  // Reserve the least-used bank of the inward fabric for the first
+  // mirrored value panel and the probability FIFO that consumes it.
+  // Retiring a late rotary word must not be a prerequisite of either.
+  const auto coldPair=[&]() -> std::optional<fc::analysis::MemoryResourceRegion> {
+    auto trial=request;
+    const I groups=s.target.throughput().mxms_per_hemisphere;
+    std::erase_if(trial.candidates,[&](const auto &c) {
+      return c.slices.size()!=2 || c.banks.size()!=1 ||
+             llvm::any_of(c.slices,[&](I sl){return sl>=groups*s.group ||
+                 weightSlotSlices.count(sl) || dynamicPageSlices.count(sl);});
+    });
+    std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
+                          [](const auto &c){return c.banks.front()==0;});
+    if(trial.candidates.empty())return {};
+    return resources.allocate(trial);
+  };
+  if(planner.columnFlash && planner.columnQK && planner.splitMxmResults &&
+     weightPingPong && index>=0 && output>=0 && wideProductLanes.empty() &&
+     planner.nodes[index].gatheredFifo && !planner.nodes[index].fifoOutputLocalMxm.empty()) {
+    const auto &n=planner.nodes[index];
+    if(n.inputs.size()==1 && !n.inputs.front().external() && n.inputs.front().size()) {
+      auto ref=n.inputs.front().refs.front();
+      bool leading=!ref.index && ref.node>=0;
+      for(I i=index-1;i>=0 && leading && planner.nodes[i].gatheredFifo;--i)
+        if(!planner.nodes[i].fifoOutputLocalMxm.empty())leading=false;
+      // A packed value band has one FIFO destination per physical
+      // output word. Protect the entire first band from late reuse.
+      if(planner.groupedHeadPipeline && ref.node>=0) {
+        I panels=0;
+        for(I i=index-1;i>=0 && planner.nodes[i].gatheredFifo;--i)
+          if(!planner.nodes[i].fifoOutputLocalMxm.empty())++panels;
+        if(panels<wideWaveCapacity())leading=true;
+      }
+      if(leading)if(auto home=coldPair())return home;
+    }
+  }
+  #include "ProjectionPanelPlacement.inc"
+  // A context shares no activation with the trailing V projection.
+  // Its first drain must also have an independent queue to use a
+  // vacant matrix unit while the projection is still reading tokens.
+  if(planner.columnFlash && planner.columnQK && planner.splitMxmResults &&
+     weightPingPong && index>=0 && output==0 && !wideProductLanes.empty() &&
+     planner.nodes[index].planarBf16Product && planner.nodes[index].outputs.size()==1 &&
+     planner.nodes[index].outputs.front().shape.size()==2 &&
+     planner.nodes[index].outputs.front().dtype=="bf16") {
+    I priorContexts=0;
+    for(I i=wideProductLanes.begin()->first;i<index;++i)
+      if(planner.nodes[i].planarBf16Product && planner.nodes[i].outputs.size()==1 &&
+         planner.nodes[i].outputs.front().shape==planner.nodes[index].outputs.front().shape)
+        ++priorContexts;
+    if(priorContexts<s.target.throughput().mxms_per_hemisphere) {
+      // Keep the first PV results live before the second score pair.
+      // Neither the chain's exponent nor its probability may have to
+      // retire to release these addresses. Try the upper portion of
+      // the second input group before reverting to the original pool.
+      if(planner.scoreLookahead && s.group>0) {
+        auto trial=request;
+        const I span=s.target.memory().bytes_per_word;
+        std::erase_if(trial.candidates,[&](const auto &c) {
+          return c.banks.size()!=1 || c.banks.front()!=0 || c.slices.size()!=2 ||
+            llvm::any_of(c.slices,[&](I sl){return sl/s.group!=1 ||
+              weightSlotSlices.count(sl) || dynamicPageSlices.count(sl);});
+        });
+        for(auto &c:trial.candidates)c.min_row=std::max<I>(c.min_row,3*span);
+        if(!trial.candidates.empty())if(auto result=resources.allocate(trial))return result;
+      }
+      if(auto home=coldPair())return home;
+    }
+  }
+  // Avoid reclaiming a still-busy projection queue for the first
+  // softmax chain. Its score can now be ready before the value stripe.
+  // Ordinary allocation stays available if every queue has traffic.
+  if(planner.columnFlash && planner.columnQK && planner.splitMxmResults &&
+     weightPingPong && index>=0 && output==0 && !wideProductLanes.empty() &&
+     !planner.nodes[index].planarBf16Product && planner.nodes[index].outputs.size()==1 &&
+     ((planner.nodes[index].residentComputeRegion && !planner.nodes[index].gatheredFifo) ||
+      (planner.nodes[index].gatheredFifo && planner.nodes[index].inputs.size()==1 &&
+       planner.nodes[index].inputs.front().shape==V{s.target.memory().bytes_per_word,
+                                                  s.target.memory().bytes_per_word}))) {
+    const auto first=wideProductLanes.begin()->first;
+    #include "HeadColumnPlacement.inc"
+    bool firstChain=first<index && !planner.nodes[index].gatheredFifo;
+    for(I j=first;j<index && firstChain;++j)
+      if(planner.nodes[j].gatheredFifo)firstChain=false;
+    if(firstChain) {
+      QueueSet occupied;
+      for(I j=0;j<first;++j)for(auto home:planner.nodes[j].out)if(home && home.get("slices")) {
+        for(I slice:slices(home)) {
+          occupied.insert({slice,field(home,"bank")});
+          if(field(home,"bank_tile_rows"))
+            for(I b=0;b<s.target.memory().banks_per_slice;++b)occupied.insert({slice,b});
+        }
+      }
+      std::set<I> dynamic(weightSlotSlices.begin(),weightSlotSlices.end());
+      dynamic.insert(dynamicPageSlices.begin(),dynamicPageSlices.end());
+      if(auto home=tryRoutes(dynamic,occupied,true))return home;
+      if(request.rows==1)if(auto home=tryRoutes(dynamic))return home;
+      // A queue touched in the prefix can still have a large cold suffix.
+      // Try the inward, non-weight bank for a full reduction matrix before
+      // recycling a projection panel whose last read may be much later.
+      if(planner.nodes[index].outputs.front().shape==
+         V{s.target.memory().bytes_per_word,s.target.memory().bytes_per_word}) {
+        auto trial=request;
+        const I inward=s.target.throughput().mxms_per_hemisphere*s.group;
+        std::erase_if(trial.candidates,[&](const auto &c) {
+          return c.slices.size()!=4 || c.banks.size()!=1 || c.banks.front()!=0 ||
+                 llvm::any_of(c.slices,[&](I id){return id>=inward || dynamic.count(id);});
+        });
+        if(!trial.candidates.empty())if(auto home=resources.allocate(trial))return home;
+      }
+    }
+    // Keep the vector train away from outstanding rotary/value captures.
+    // Use the physical producers, including every stripe of a split word.
+    QueueSet panels;
+    auto exclude=[&](mlir::DictionaryAttr a) {
+      if(!a || !a.get("slices"))return;
+      for(I slice:slices(a))panels.insert({slice,field(a,"bank")});
+    };
+    auto inputs=[&](const auto &n) {
+      for(const auto &operand:n.inputs)if(!operand.external())
+        for(auto src:operand.refs.producers())
+          if(auto it=cache.find(src);it!=cache.end())exclude(it->second);
+    };
+    if(index>first && planner.nodes[index-1].gatheredFifo)
+      inputs(planner.nodes[index-1]);
+    // A probability issue can share a frame with the next head's
+    // Scale/Max if both sets of inputs use independent MEM queues.
+    // Prefer a return port disjoint from the next already-bound score.
+    // This is a soft constraint on the same first-fit request. Do not
+    // reserve a second route or relax the normal fallback.
+    const auto width=s.target.memory().bytes_per_word;
+    const auto &curr=planner.nodes[index];
+    if(!planner.groupedHeadPipeline && index+2<I(planner.nodes.size()) &&
+       curr.residentComputeRegion && !curr.gatheredFifo &&
+       curr.outputs.front().dtype=="bf16" && curr.outputs.front().shape==V{width,width} &&
+       planner.nodes[index+1].gatheredFifo) {
+      const auto &next=planner.nodes[index+2];
+      if(next.residentComputeRegion && next.outputs.size()==1 &&
+         next.outputs.front().dtype=="f32" && next.outputs.front().shape==V{width,width})
+        for(const auto &operand:next.inputs)if(!operand.external())
+          for(auto src:operand.refs.producers())
+            if(src.first>=first && src.first<index &&
+               planner.nodes[src.first].planarBf16Product &&
+               planner.nodes[src.first].outputs.front().dtype=="f32")
+              if(auto it=cache.find(src);it!=cache.end())exclude(it->second);
+      // Two independent probabilities can leave the column array in
+      // the same cycle. A previous probability is often already dead
+      // in SSA order. Prefer a different return queue, even in that case.
+      for(I j=index-1;j>first;--j) {
+        const auto &older=planner.nodes[j];
+        if(older.planarBf16Product)break;
+        if(!older.gatheredFifo)continue;
+        if(older.inputs.size()==1 && older.inputs.front().dtype=="bf16" &&
+           older.inputs.front().shape==curr.outputs.front().shape)
+          inputs(older);
+        break;
+      }
+    }
+    const auto draining=panels;
+    for(I j=first;j>0 && planner.nodes[j-1].gatheredFifo;--j) {
+      const auto &capture=planner.nodes[j-1];
+      for(auto a:capture.out)exclude(a);
+      inputs(capture);
+    }
+    // Keep the column output and the probability consumer away from
+    // the queues that continue to serve independent QK and O pages.
+    if(!firstChain && !curr.gatheredFifo) {
+      std::set<I> dynamic(weightSlotSlices.begin(),weightSlotSlices.end());
+      dynamic.insert(dynamicPageSlices.begin(),dynamicPageSlices.end());
+      if(auto home=tryRoutes(dynamic,panels))return home;
+      if(auto home=tryRoutes(dynamic,draining))return home;
+    }
+    // Until the first PV wave has issued, do not let pending value
+    // captures block transposed probabilities and, transitively, the
+    // next head's writer. Later waves should reuse the retired homes.
+    if(planner.nodes[index].gatheredFifo) {
+      bool warmup=true;
+      for(const auto &[id,lane]:wideProductLanes)
+        if(planner.nodes[id].outputs.front().dtype!="f32"){warmup=false;break;}
+      // Once only the final context wave remains, the next W8 page
+      // consumes the packed output on its own queues. Avoid introducing
+      // an artificial WAR on those queues through the last probabilities.
+      if(!warmup) {
+        I remaining=0;
+        for(I i=index+1;i<I(planner.nodes.size()) && remaining<=wideWaveCapacity();++i)
+          if(planner.nodes[i].planarBf16Product)++remaining;
+        if(remaining>0 && remaining<=wideWaveCapacity()) {
+          if(auto home=coldPair())return home;
+        }
+      }
+      if(warmup) {
+        if(auto home=coldPair())return home;
+        inputs(planner.nodes[index]);
+        std::set<I> slots(weightSlotSlices.begin(),weightSlotSlices.end());
+        if(auto home=tryRoutes(slots,panels,true))return home;
+      }
+    } else if(auto home=tryRoutes({},panels,true))return home;
+    if(!draining.empty())
+      if(auto home=tryRoutes({},draining,true))return home;
+  }
+  // A direct head product need not wait for the last softmax temporary
+  // of an unrelated head. Prefer the bank opposite the resident panels,
+  // with distinct queue groups for the two result precisions. This is
+  // strictly a placement preference. The full search remains available.
+  if(planner.columnQK && planner.splitMxmResults && weightPingPong &&
+     index>=0 && output==0 && !prototype && planner.nodes[index].planarBf16Product &&
+     planner.nodes[index].inputs.size()==2) {
+    bool matrix=planner.nodes[index].outputs.front().dtype=="f32";
+    std::map<std::pair<I,I>,I> traffic;
+    for(const auto &[id,home]:cache) {
+      if(id.first<0 || id.first>=index || id.second<0)continue;
+      const auto &src=planner.nodes[id.first];
+      if(!src.residentComputeRegion)continue;
+      // Each new score or context should avoid the opposite producer,
+      // and the queues of live operands of this and neighboring heads.
+      if(src.planarBf16Product && (src.outputs[0].dtype=="f32")==matrix)continue;
+      // An isolated non-page score on the alternate bank in the
+      // priming waves will have retired before these PV returns.
+      // Don't inflate its queue pressure for the rest of the graph.
+      if (!matrix && src.planarBf16Product && planner.groupedOutputPipeline &&
+          planner.scoreLookahead && last.count(id) && last.at(id)<index &&
+          field(home,"bank")==1 && !weightSlotSlices.empty() &&
+          llvm::all_of(slices(home),[&](I sl) {
+            return sl>*std::max_element(weightSlotSlices.begin(),weightSlotSlices.end());
+          }) && wideProductLanes.count(id.first)) {
+        I heads=0;
+        for(const auto &[q,l]:wideProductLanes)
+          if(q<id.first && planner.nodes[q].outputs.front().dtype=="f32")++heads;
+        if(heads<2*wideWaveCapacity())continue;
+      }
+      for(auto slice:slices(home))++traffic[{slice,field(home,"bank")}];
+    }
+    auto cost=[&](const auto &c) {
+      I count=0;
+      for(auto slice:c.slices)for(auto bank:c.banks) {
+        auto it=traffic.find({slice,bank});
+        if(it!=traffic.end())count+=it->second;
+      }
+      return count;
+    };
+    auto trial=request;
+    std::stable_sort(trial.candidates.begin(),trial.candidates.end(),
+        [&](const auto &a,const auto &b){return cost(a)<cost(b);});
+    // Keep a wave of scores off the pending input panel queues. The
+    // pages themselves remain allocated and protected by the calendar.
+    if(matrix && planner.columnFlash)
+      std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
+          [&](const auto &c) {return llvm::all_of(c.slices,[&](I slice) {
+            return weightSlotSlices.count(slice)!=0;
+          });});
+    // The thin projection leaves one unit to issue early score waves.
+    // Select low, non-page rows in the bank opposite the W8 load,
+    // distinguishing the two halves of a wave. No early stream may
+    // cross a live weight region; the scheduler rechecks every access.
+    if(matrix && planner.groupedOutputPipeline && planner.scoreLookahead) {
+      I prior=0;
+      for(const auto &[id,l]:wideProductLanes)
+        if(id<index && planner.nodes[id].outputs.front().dtype=="f32")++prior;
+      const I width=wideWaveCapacity();
+      // Early writes may move in front of a logically retired score or FIFO read.
+      // Give each of the first waves independent rows and ports. The scheduler's
+      // original read-before-write, queue, WS, SR and ACC guards still apply.
+      if (planner.columnFlash && width == 4 && prior < (width - 1) * width &&
+          wideProductLanes.count(index) && wideProductLanes.at(index).direct &&
+          wideProductReads.count(index) && wideProductReads.at(index).size() == 2 &&
+          llvm::all_of(wideProductReads.at(index), [&](const auto &segments) {
+            return !segments.empty() && llvm::all_of(segments, [&](const auto &x) {
+              return x.home && text(x.home, "hemisphere") == "west";
+            });
+          })) {
+        const I word = s.target.memory().bytes_per_word;
+        const I depth = std::min(s.target.memory().words_per_bank,
+                                 s.target.memory().sram_depth_rows);
+        const I wave = prior / width, slot = prior % width;
+        const bool second = slot >= width / 2;
+        // Keep the first pair off the queue of its exponent. Earlier full
+        // queues should not be relocated merely to use an idle output port.
+        const bool warm = !wave && slot == width - 1;
+        // A four-head peak needs all score operands simultaneously.
+        // If the two pairs occupy opposite weight banks, neither half
+        // of a ping-pong interval can carry this reduction. Probe the
+        // nearest non-weight quad above the reserved range for its
+        // last slot, and the first independent low quad for its mate.
+        const bool trailing = wave && second;
+        if (word > 0 && request.rows == word && depth >= width * word &&
+            planner.nodes[index].outputs.front().shape == V{word, word} &&
+            (warm || trailing || (wave && !second))) {
+          // In the last resident wave try the second low queue first, leaving
+          // the first queue to its partner only where genuinely free.
+          I upper = 0;
+          for (I sl : weightSlotSlices) upper = std::max(upper, sl + 1);
+          const I low = warm ? 0 : slot + 1 == width ? upper : (width - 1 - slot) * width;
+          // The first wave after warmup can overlap the outstanding
+          // rotary returns on the first non-weight quad.  Prefer its
+          // other bank, away from both the page and the SUM queues.
+          // Retry the original request if this quad has no spare word.
+          // Keep the second pair in a common bank on the next wave,
+          // below the weight range. This leaves the other bank usable by
+          // the W8 load. It also separates the two queue sets of the Max.
+          if (wave == 2 && second && !weightSlotSlices.empty()) {
+            auto high = trial;
+            high.prefer_tight_fit = false;
+            const I first=*std::min_element(weightSlotSlices.begin(),weightSlotSlices.end());
+            const I lane=slot+1==width ? first-width : 0;
+            std::erase_if(high.candidates, [&](const auto &c) {
+              return c.hemispheres!=1 || c.banks.size()!=1 || c.banks.front()!=0 ||
+                     c.slices.size()!=width || c.slices.front()!=lane ||
+                     llvm::any_of(c.slices,[&](I sl) {
+                       return weightSlotSlices.count(sl) || dynamicPageSlices.count(sl);
+                     });
+            });
+            for (auto &c:high.candidates)
+              c.min_row=std::max<I>(c.min_row,lane ? (width-1)*word : 2*word+word/(width+1));
+            if(!high.candidates.empty())
+              if(auto choice=resources.allocate(high))return choice;
+          }
+          const bool splitBank = wave == 1 && slot + 1 == width && upper > 0;
+          for (I bank = splitBank ? 1 : 0; bank >= 0; --bank) {
+            auto preferred = trial;
+            preferred.prefer_tight_fit = false;
+            std::erase_if(preferred.candidates, [&](const auto &c) {
+              if (c.hemispheres != 1 || c.slices.size() != width ||
+                  c.banks.size() != 1 || c.banks.front() != bank) return true;
+              for (I j = 0; j < width; ++j) {
+                const I sl = c.slices[j];
+                if (second ? (sl != low + j || weightSlotSlices.count(sl) ||
+                              dynamicPageSlices.count(sl))
+                           : !weightSlotSlices.count(sl)) return true;
+              }
+              return false;
+            });
+            // first-fit considers the live SSA set. Also exclude the actual
+            // intervals written by every older head, including aliases whose
+            // textual lifetime ended before this node but which could retire
+            // during a physically earlier WS epoch. Keep all normal constraints.
+            const I frontier = wideProductLanes.begin()->first;
+            for (auto &c : preferred.candidates) {
+              if (warm) c.min_row = std::max<I>(c.min_row, (width - 1) * word);
+              if (!second) c.min_row = std::max<I>(c.min_row, wave * word);
+            }
+            auto probe = resources;
+            bool legal = !preferred.candidates.empty();
+            for (const auto &[id, home] : cache) {
+              if (!legal) break;
+              if (id.first < frontier || id.first >= index || !home ||
+                  !home.get("slices") || text(home, "hemisphere") == "west" ||
+                  (field(home, "bank") != bank && !field(home, "bank_tile_rows"))) continue;
+              fc::analysis::MemoryResourceRegion old;
+              for (I sl : slices(home))
+                if (!llvm::is_contained(old.slices, sl) &&
+                    llvm::any_of(preferred.candidates, [&](const auto &c) {
+                      return llvm::is_contained(c.slices, sl);
+                    })) old.slices.push_back(sl);
+              if (old.slices.empty()) continue;
+              if (!home.get("base_row") || !home.get("instruction_count") ||
+                  field(home, "bank_tile_rows")) {
+                legal = false;
+                break;
+              }
+              old.name = request.name;
+              old.banks = {bank};
+              old.hemispheres = 1;
+              old.base_row = field(home, "base_row");
+              old.rows = field(home, "instruction_count");
+              old.live_start = request.live_start;
+              old.live_end = request.live_end;
+              legal = probe.addConstraint(std::move(old));
+            }
+            if (legal)
+              if (auto choice = probe.allocate(preferred))
+                if (resources.reserveBinding(request, *choice)) return choice;
+          }
+        }
+      }
+      if(width==4 && prior>=4*width) {
+        auto scoreAt=[&](I j) {
+          return j>=0 && j<I(planner.nodes.size()) && planner.nodes[j].planarBf16Product &&
+                 planner.nodes[j].outputs.front().dtype=="f32";
+        };
+        I low=index,high=index+1;
+        while(scoreAt(low-1))--low;
+        while(scoreAt(high))++high;
+        // On a long score frontier, avoid straddling both live weight
+        // banks for every four-head reduction. Leave the second pair
+        // on two quiet, disjoint non-page queues while the first pair
+        // reuses the bank opposite the next output projection.
+        if(high-low>=width*width) {
+          I wave=(index-low)/width, slot=(index-low)%width;
+          if(wave && wave<width-1 && slot>=width/2) {
+            I aboveWeights=0;
+            for(I sl:weightSlotSlices)aboveWeights=std::max(aboveWeights,sl+1);
+            const I first=slot==width/2?width:aboveWeights;
+            auto quiet=trial;
+            quiet.prefer_tight_fit=false;
+            std::erase_if(quiet.candidates,[&](const auto &c) {
+              return c.banks.size()!=1 || c.banks.front()!=1 || c.slices.size()!=width ||
+                     c.slices.front()!=first ||
+                     llvm::any_of(c.slices,[&](I sl){return weightSlotSlices.count(sl)||dynamicPageSlices.count(sl);});
+            });
+            if(!quiet.candidates.empty())if(auto choice=resources.allocate(quiet))return choice;
+          }
+          if(wave && slot<width/2) {
+            auto opposite=trial;
+            opposite.prefer_tight_fit=false;
+            std::erase_if(opposite.candidates,[&](const auto &c) {
+              return c.banks.size()!=1 || c.banks.front()!=I(wave<width-1) ||
+                     llvm::any_of(c.slices,[&](I sl){return !weightSlotSlices.count(sl);});
+            });
+            if(!opposite.candidates.empty())if(auto choice=resources.allocate(opposite))return choice;
+          }
+        }
+      }
+      if(width==4 && prior<4*width) {
+        const I bank=(prior%width)>=width/2;
+        auto half=trial;
+        for(auto &candidate:half.candidates)
+          candidate.min_row=std::max<I>(candidate.min_row,((prior/width)%3)*s.target.memory().bytes_per_word);
+        half.prefer_tight_fit=false;
+        std::erase_if(half.candidates,[&](const auto &c){
+          return c.banks.size()!=1 || c.banks.front()!=bank ||
+              llvm::any_of(c.slices,[&](I slice){return !weightSlotSlices.count(slice);});
+        });
+        if(!half.candidates.empty())if(auto home=resources.allocate(half))return home;
+      }
+    }
+    // Reserve page ports for subsequent score waves. A pending
+    // gather can still be using the previous context in the meantime.
+    if (!matrix && planner.groupedOutputPipeline && planner.scoreLookahead) {
+      I returned=0;
+      for(const auto &[q,l]:wideProductLanes)
+        if(q<index && planner.nodes[q].outputs.front().dtype=="bf16")++returned;
+      if (returned>=wideWaveCapacity() && returned<wideWaveCapacity()*3)
+        std::stable_partition(trial.candidates.begin(),trial.candidates.end(),[&](const auto &c) {
+          return llvm::none_of(c.slices,[&](I sl){return weightSlotSlices.count(sl);});
+        });
+    }
+    // A trailing context may still be read by a FIFO after the next
+    // weight stop. Avoid the page loader even for disjoint row ranges.
+    I after=index+1;
+    while(after<I(planner.nodes.size()) && planner.nodes[after].gatheredFifo)++after;
+    if(!matrix && after>index+1 && after<I(planner.nodes.size()) &&
+       !planner.nodes[after].planarBf16Product)
+      std::stable_partition(trial.candidates.begin(),trial.candidates.end(),
+          [&](const auto &c) {return llvm::none_of(c.slices,[&](I slice) {
+            return weightSlotSlices.count(slice) || dynamicPageSlices.count(slice);
+          });});
+    // After the final score wave, context results can be drained into
+    // output stripes several waves later. Reusing a retired PV row here
+    // would force the next context to wait for that stripe's FIFO read.
+    // Prefer fresh rows on the same queues. The original allocation and
+    // the scheduler's physical dependencies remain the fallback.
+    if(!matrix && planner.columnFlash && planner.groupedOutputPipeline &&
+       planner.scoreLookahead && wideProductLanes.count(index) &&
+       wideProductLanes.at(index).direct &&
+       planner.nodes[index].outputs.front().dtype=="bf16") {
+      const I word=s.target.memory().bytes_per_word;
+      const I depth=std::min(s.target.memory().words_per_bank,s.target.memory().sram_depth_rows);
+      I score=-1;
+      for(I i=I(planner.nodes.size())-1;i>=0;--i)
+        if(planner.nodes[i].planarBf16Product && planner.nodes[i].outputs.front().dtype=="f32") {
+          score=i;break;
+        }
+      if(score>=0 && score<index && request.rows>0 && request.rows<=depth &&
+         planner.nodes[index].outputs.front().shape==V{request.rows,word}) {
+        std::map<std::pair<I,I>,I> ends;
+        for(const auto &[id,lane]:wideProductLanes) {
+          if(id<=score || id>=index || !lane.direct)continue;
+          auto it=cache.find({id,0});
+          if(it==cache.end() || !it->second || field(it->second,"bank_tile_rows"))continue;
+          auto home=it->second;
+          const I end=field(home,"base_row")+field(home,"instruction_count");
+          for(I slice:slices(home)) {
+            auto &high=ends[{slice,field(home,"bank")}];
+            high=std::max(high,end);
+          }
+        }
+        if(!ends.empty()) {
+          auto separated=trial;
+          for(auto &c:separated.candidates)
+            for(I slice:c.slices)for(I bank:c.banks)
+              if(auto it=ends.find({slice,bank});it!=ends.end())
+                c.min_row=std::max<I>(c.min_row,it->second);
+          std::erase_if(separated.candidates,[&](const auto &c) {
+            return c.slices.size()!=2 || c.banks.size()!=1 || c.min_row>depth-request.rows;
+          });
+          if(!separated.candidates.empty())
+            if(auto home=resources.allocate(separated))return home;
+        }
+      }
+    }
+    if(auto home=resources.allocate(trial))return home;
+  }
   // The external gain is read once per head, including while the next
   // projection is streaming its activation and scales. Prefer an unused
   // queue group, with all original candidates available on failure.
@@ -371,6 +951,65 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     const auto reserve=[&](mlir::DictionaryAttr placement) {
       if(placement)for(auto slice:slices(placement))occupied.insert(slice);
     };
+    if(planner.streamValueProjection && output>=0 &&
+       (current.activationWindow>=0 || current.opensActivationWindow ||
+        (current.projectionPageFamily>=0 && !current.gatheredFifo))) {
+      // A captured feature tile feeds a different epoch from its writer.
+      // Do not reuse its live siblings' ports just because their rows fit.
+      const I anchor=current.activationWindow>=0?current.activationWindow:index;
+      std::set<I> avoid(weightSlotSlices.begin(),weightSlotSlices.end());
+      auto exclude=[&](mlir::DictionaryAttr home){
+        if(home)for(I id:slices(home))avoid.insert(id);
+      };
+      for(const auto &[key,home]:live)
+        if(key.first==-2 || (key.first>=0 && key.first<anchor &&
+            !planner.nodes[key.first].gatheredFifo &&
+            planner.nodes[key.first].projectionPageFamily>=0))exclude(home);
+      const auto &page=planner.nodes[anchor];
+      for(auto h:page.in)exclude(h);
+      if(anchor!=index)for(auto h:page.out)exclude(h);
+      for(I j=anchor+1;j<I(planner.nodes.size());++j) {
+        const auto &peer=planner.nodes[j];
+        if(peer.activationWindow!=anchor)break;
+        if(index!=anchor && current.gatheredFifo==peer.gatheredFifo)continue;
+        for(const auto &arg:peer.inputs)
+          for(auto src:arg.refs.producers())
+            if(auto h=cache.find(src);h!=cache.end())exclude(h->second);
+        if(j<index) {
+          for(auto h:peer.in)exclude(h);
+          for(auto h:peer.out)exclude(h);
+        }
+      }
+      // A head split across feature words is reassembled ahead of
+      // the reduction. Keep the reduction inputs close to the VXM.
+      if(current.gatheredFifo && current.mirroredJoin) {
+        auto nearInputs=avoid;
+        const I limit=s.target.memory().slices_per_hemisphere-
+                      s.target.streams().mem_slices_per_register_group;
+        for(auto &home:request.candidates)for(auto id:home.slices)
+          if(id>=limit)nearInputs.insert(id);
+        if(auto place=tryRoutes(nearInputs,{},true))return place;
+        QueueSet active;
+        const auto addQueues=[&](mlir::DictionaryAttr h) {
+          if(h)for(auto id:slices(h))active.insert({id,field(h,"bank")});
+        };
+        for(I j=anchor;j<index;++j) {
+          for(auto h:planner.nodes[j].in)addQueues(h);
+          for(auto h:planner.nodes[j].out)addQueues(h);
+        }
+        for(const auto &[key,h]:live)if(key.first==-2)addQueues(h);
+        std::set<I> distant(weightSlotSlices.begin(),weightSlotSlices.end());
+        for(I id=limit;id<s.target.memory().slices_per_hemisphere;++id)distant.insert(id);
+        if(auto place=tryRoutes(distant,active,true))return place;
+      }
+      const bool transfer=current.gatheredFifo || index==anchor;
+      auto preferred=avoid;
+      const I split=s.target.memory().slices_per_hemisphere/2;
+      for(auto &home:request.candidates)for(auto id:home.slices)
+        if((id<split)!=transfer)preferred.insert(id);
+      if(auto place=tryRoutes(preferred,{},true))return place;
+      if(auto place=tryRoutes(avoid,{},true))return place;
+    }
     if(current.opensActivationWindow) {
       // The already-materialized inputs to the concurrent activation include
       // both the first polynomial input and its final numerator operand.

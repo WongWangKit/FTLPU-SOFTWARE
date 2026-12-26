@@ -34,9 +34,15 @@ def regions(nodes, bindings):
     patterns = list(_weight_patterns())
     for node in nodes:
         aten = torch.ops.aten
+        wide = False
         if node.target == aten.linear.default and len(node.args) == 2 and not node.kwargs:
             groups = 1
-            choices = (op("linear.default", Var("x"), w) for w in patterns)
+            wide = node.meta["val"].dtype == torch.float32
+            if wide:
+                x = op("to.dtype", Var("x"), torch.float32)
+                choices = (op("linear.default", x, op("to.dtype", w, torch.float32)) for w in patterns)
+            else:
+                choices = (op("linear.default", Var("x"), w) for w in patterns)
         elif (node.target == aten.reshape.default and node.args[0].target == aten.transpose.int
               and node.args[0].args[0].target == aten.bmm.default):
             rhs = node.args[0].args[0].args[1].meta["val"]
@@ -64,6 +70,9 @@ def regions(nodes, bindings):
             fp8 = w.dtype == torch.float8_e4m3fn and s.dtype == torch.float8_e8m0fnu
             if type(block) is not int or w.ndim != 2 or block <= 0:
                 raise ValueError(f"{node.name}: invalid block projection")
+            if wide and (w.dtype != torch.int8 or not isinstance(c["x"], Node)
+                         or c["x"].meta["val"].dtype != torch.bfloat16):
+                raise ValueError(f"{node.name}: expected BF16 activation and INT8 block weights for FP32 output")
             if fp8:
                 if block != 32 or "padded_k" in c or w.shape[0] % (64*groups) or w.shape[1] % 32:
                     raise ValueError(f"{node.name}: invalid grouped FP8 block projection")
@@ -86,7 +95,7 @@ def regions(nodes, bindings):
                 if any(u is not node and u not in members and not checked_metadata_assert(u)
                        for u in part.users):
                     raise ValueError(f"{node.name}: shared block dequantization intermediate")
-            roots[node] = (codes, scales, block, independent, groups, c["x"])
+            roots[node] = (codes, scales, block, independent, groups, c["x"], wide)
             internal.update(members | {codes, scales})
             break
     for part in internal:
@@ -99,12 +108,12 @@ def regions(nodes, bindings):
 def emit(ctx, node, region, spec):
     from block_weight_quantization import scale_attributes
 
-    codes, scales, block, independent, groups, source = region
+    codes, scales, block, independent, groups, source, wide = region
     x = ctx.values[source]
     n, k = codes.meta["val"].shape
     if (len(x["shape"]) != 2 or x["shape"][1] != groups*k or x["dtype"] != "bf16"
-            or spec != dict(shape=[x["shape"][0], n], dtype="bf16")):
-        raise ValueError("block Linear expects BF16 [M,K] and BF16 [M,N]")
+            or spec != dict(shape=[x["shape"][0], n], dtype="f32" if wide else "bf16")):
+        raise ValueError("block Linear expects BF16 [M,K] and matching [M,N] output")
     b = ctx.builder
     def tensor(t):
         val = t.meta["val"]
@@ -138,6 +147,10 @@ def emit(ctx, node, region, spec):
     else:
         attrs += f",rhs_block_size={block}:i64"
     acc = ctx.op(node.name, "matmul", [x, {"ssa": name}], attrs, [m, n], "f32")
+    if wide:
+        semantics["output_dtype"] = "f32"
     ctx.patterns.append(dict(kind="block_linear", root=node.name, block=block, weight=name, **semantics))
+    if wide:
+        return acc
     return ctx.op(node.name + ".bf16", "vector_alu", [acc, acc],
                   'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false', **spec)

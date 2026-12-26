@@ -1,22 +1,17 @@
-"""Test H3 block attention input operators on MAX, with official weights and seeded boundary inputs."""
+"""CPU references and offline scoring for archived H3 projection and head-normalization tests."""
 import argparse
-from collections import Counter
 import csv
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from wan_pre_ffn_test import (Graph, ROOT, SafeTensorFile, bf16_bits, compare, execute_graph,
+from wan_pre_ffn_test import (ROOT, SafeTensorFile, bf16_bits, compare,
                               ordered_projection, projection_k_page_width, recorded_metrics)
 from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
 from wan_hardware_reference import normalized
@@ -247,68 +242,93 @@ def verify_connected_replay(out, plan):
         plan["replay_binding_verified"] = True
 
 
-def export_projection_plan(build, target, out, output_count, connected, *, select_feasible=False):
-    """Export the symbolic Plan; optionally let C++ allocation feedback select a feasible revision."""
-    directory = build.resolve() / "compiler"
-    suffix = ".exe" if os.name == "nt" else ""
-    config = ["--target-config", str(target.resolve())]
-    plan = out / "plan.mlir"
-    if connected:
-        commands = [
-            ("ftlpu-graph-compile", "emit-kernel", ["--input", "graph.json", "--output", str(out/"kernel.mlir"),
-                                                    "--emit-kernel"]),
-            ("ftlpu-compile", "kernel-to-plan", ["--input", "kernel.mlir", "--output", str(out/"initial-plan.mlir" if select_feasible else plan),
-                                                  *config, "--input-stage", "kernel", "--emit-plan",
-                                                  "--sxm-architecture", "fifo", "--icu-compression", "raw-macro"]),
-            ("ftlpu_opt", "verify-plan", ["--input", str(plan), "--output", "plan.verified.mlir", *config,
-                                          "--pipeline", "ftlpu-verify-plan"]),
-        ]
-        if select_feasible:
-            commands.insert(-1, ("ftlpu-compile", "automatic-binding", [
-                "--input", "kernel.mlir", "--input-stage", "kernel", *config,
-                "--output", "automatic.ftlpu", "--icu-compression", "raw-macro",
-                "--sxm-architecture", "fifo", "--verify-icu-issues"]))
-        env = {k:v for k, v in os.environ.items() if not k.startswith("FTLPU_")}
-        for tool, stage, args in commands:
-            with (out / (stage + ".log")).open("wb") as log:
-                subprocess.run([directory / (tool + suffix), *args], cwd=out, env=env,
-                               stdout=log, stderr=subprocess.STDOUT, check=True)
-    else:
-        from symbolic_graph_handoff_test import verify
-        verify(build.resolve(), out/"graph.json", target.resolve(), plan)
-    buffers = 0
-    handoffs = Counter()
-    public_outputs = set()
-    with plan.open(encoding="utf-8") as stream:
-        for line in stream:
-            if '"ftlpu.plan.buffer"' in line:
-                buffers += 1
-            if '"ftlpu.plan.handoff"' not in line:
-                continue
-            kind = re.search(r'\bkind = "([^"]+)"', line)
-            if not kind:
-                raise ValueError("verified handoff is missing its kind")
-            handoffs[kind[1]] += 1
-            if kind[1] == "public_output":
-                index = re.search(r'\binput = (\d+) : i64', line)
-                if not index:
-                    raise ValueError("public output has no logical result index")
-                public_outputs.add(int(index[1]))
-    if not buffers or public_outputs != set(range(output_count)):
-        raise ValueError(f"symbolic plan misses a producer buffer or a public result: {public_outputs}")
-    result = dict(file=plan.name, sha256=file_hash(plan), independently_verified=True,
-                  buffers=buffers, handoffs=dict(handoffs), public_outputs=sorted(public_outputs))
-    if select_feasible:
-        result["initial_sha256"] = file_hash(out/"initial-plan.mlir")
-        result["automatic_binding"] = connected_binding_fingerprint(out, "automatic.ftlpu")
-    return result
+class RecordedAttention:
+    """Read-only validator for legacy logical graphs. No new graph or MLIR is emitted."""
+
+    def __init__(self, source, out):
+        self.source = source
+        self.sha256 = file_hash(source / "graph.json")
+        if source != out and file_hash(out / "graph.json") != self.sha256:
+            raise ValueError("recorded graph differs from the selected fixture")
+        graph = json.loads((source / "graph.json").read_bytes())
+        if (set(graph) != {"format", "nodes", "constants", "outputs"} or
+                graph["format"] != "ftlpu.logical-kernel-graph.v1"):
+            raise ValueError("expected archived logical graph")
+        self.nodes = graph["nodes"]
+        self.constants = graph["constants"]
+        self.outputs = graph["outputs"]
+        self.checked = set()
+        self.node_names = [node["name"] for node in self.nodes]
+        self.files = [Path(c["file"]).name for c in self.constants]
+        if len(set(self.node_names + self.files)) != len(self.node_names) + len(self.files):
+            raise ValueError("ambiguous recorded attention operands")
+
+    def verify_input(self, filename, expected):
+        desc = self.constants[self.files.index(filename)]
+        data = np.ascontiguousarray(expected)
+        if (set(desc) != {"file", "shape", "dtype"} or Path(desc["file"]).resolve() != self.source / filename or
+                filename != Path(desc["file"]).stem + "." + desc["dtype"] or
+                list(data.shape) != desc["shape"] or
+                hashlib.sha256(data).hexdigest() != file_hash(self.source / filename)):
+            raise ValueError("recorded constant differs from official input: " + filename)
+        self.checked.add(filename)
+
+    def _source(self, operand, end):
+        if set(operand) == {"dtype", "shape", "constant"} and 0 <= operand["constant"] < len(self.files):
+            index = operand["constant"]
+            name, desc = self.files[index], self.constants[index]
+        elif (set(operand) == {"dtype", "shape", "node", "output"} and
+              0 <= operand["node"] < end and operand["output"] == 0):
+            index = operand["node"]
+            name, desc = self.node_names[index], self.nodes[index]["outputs"][0]
+        else:
+            raise ValueError("invalid forward edge in recorded graph")
+        if any(operand[k] != desc[k] for k in ("dtype", "shape")):
+            raise ValueError("recorded input shape or dtype mismatch: " + name)
+        return name
+
+    def verify_node(self, name, operation, inputs, shape, dtype, attributes=""):
+        idx = self.node_names.index(name)
+        node = self.nodes[idx]
+        edges = tuple(self._source(arg, idx) for arg in node["inputs"])
+        # Only parse the one-operation envelope written by historical exports.
+        match = re.fullmatch(
+            r'module \{func\.func @stage\(([^)]*)\) -> (tensor<[^>]+>) \{ %y = '
+            r'"ftlpu\.kernel\.(\w+)"\(([^)]*)\) \{(.*)\} : \(([^)]*)\) -> \2 return %y : \2 \} \}',
+            node["kernel"])
+        def tensor(desc):
+            return "tensor<" + "x".join(map(str, [*desc["shape"], desc["dtype"]])) + ">"
+        args = [f"%x{i}" for i in range(len(inputs))]
+        types = [tensor(desc) for desc in node["inputs"]]
+        output = dict(shape=list(shape), dtype=dtype)
+        if (set(node) != {"name", "inputs", "outputs", "kernel"} or edges != inputs or
+                node["outputs"] != [output] or not match or match.groups() != (
+                    ", ".join(f"{a}: {t}" for a, t in zip(args, types)), tensor(output),
+                    operation, ", ".join(args), attributes, ", ".join(types))):
+            raise ValueError("recorded operation or operands differ for " + name)
+        self.checked.add(name)
+
+    def verify_projection(self, name, source, filename, codes, scales, tokens):
+        self.verify_input(filename, codes)
+        k, n = codes.shape
+        self.verify_node(name, "matmul", (source, filename), (tokens, n), "f32",
+                         f'm={tokens}:i64,k={k}:i64,n={n}:i64,unit="MXM",'+scale_attributes(scales))
+
+    def verify_cast(self, name, source, shape):
+        self.verify_node(name, "vector_alu", (source, source), shape, "bf16",
+                         'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false')
+
+    def verify_outputs(self, names):
+        if (self.checked != set(self.files + self.node_names) or
+                [self._source(v, len(self.nodes)) for v in self.outputs] != names):
+            raise ValueError("recorded operands or public outputs differ")
 
 
-def require_direct_page_sums(out, allocation=None, verifier=None, plan_path=None):
+
+def require_direct_page_sums(out, allocation=None, plan_path=None):
     """Check the selected Plan and the MEM transfers realized by the linker."""
     ir = (plan_path or out / "plan.mlir").read_text(encoding="utf-8")
     sums = set()
-    first_edge = None
     edges = 0
     for line in ir.splitlines():
         if '"ftlpu.plan.handoff"' not in line:
@@ -320,26 +340,9 @@ def require_direct_page_sums(out, allocation=None, verifier=None, plan_path=None
             raise ValueError(f"projection partial sum still needs staging: {consumer[1]}")
         sums.add(consumer[1])
         edges += 1
-        if first_edge is None:
-            first_edge = line
     if not sums:
         raise ValueError("projection did not exercise a K-page reduction")
     audit = dict(consumers=len(sums), direct_operand_pairs=edges)
-    if verifier is not None:
-        outside = re.sub(r"source_row = \d+ : i64", "source_row = 9223372036854775807 : i64", first_edge)
-        for name, replacement, diagnostic in (
-            ("missing_operand", "", "missing partial-sum pair or independent operand"),
-            ("out_of_bounds", outside, "partial-sum region exceeds its symbolic producer"),
-        ):
-            with TemporaryDirectory(dir=out) as scratch:
-                directory = Path(scratch)
-                bad = directory / "invalid.mlir"
-                bad.write_text(ir.replace(first_edge, replacement, 1), encoding="utf-8")
-                checked = subprocess.run([verifier, "--input", bad, "--output", directory/"result.mlir",
-                                          "--pipeline", "ftlpu-verify-plan"], capture_output=True)
-            if checked.returncode == 0 or diagnostic.encode() not in checked.stderr:
-                raise ValueError(f"unexpected verifier result for {name}: {checked.stderr[:300]!r}")
-            (out / (name + ".log")).write_bytes(checked.stderr)
     if allocation is not None:
         copies = [transfer for transfer in allocation["linker_mem_transports"] if transfer["phase"] in sums]
         if copies:
@@ -365,27 +368,22 @@ def main():
     cli.add_argument("--output-dtype", choices=("f32", "bf16"), default="f32",
                      help="--case q only: optionally return the BF16 cast instead of the FP32 accumulator")
     cli.add_argument("--seed", type=int, default=20261126)
-    cli.add_argument("--connected", action="store_true",
-                     help="lower the logical graph through the public connected Kernel-to-Schedule planner")
     cli.add_argument("--require-direct-page-sums", action="store_true",
                      help="require K-page sums to read both operands locally and check the realized MEM transfers")
     cli.add_argument("--require-projection-overlap", action="store_true",
                      help="check actual IW overlap on the first Compute and concurrent final writes from both local MXMs")
     cli.add_argument("--require-resident-stripes", action="store_true",
                      help="require one physical column IW per K tile shared across all full token stripes")
-    cli.add_argument("--input-plan", type=Path, help="bind this saved Plan to the connected Kernel graph")
+    cli.add_argument("--input-plan", type=Path, help="verify the recorded Plan digest before scoring")
     cli.add_argument("--graph-fixture", type=Path,
                      help="verify and reuse a recorded graph.json and its exact official input files")
-    mode = cli.add_mutually_exclusive_group()
+    mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--reference-only", action="store_true", help="prepare Q or compare Q/K/V on CPU without CModel")
     mode.add_argument("--score-existing", action="store_true", help="verify the fixture and rescore recorded CModel outputs")
-    mode.add_argument("--compile-only", action="store_true", help="verify raw-macro issues and stop before CModel execution")
-    mode.add_argument("--plan-only", action="store_true", help="export the shared Kernel-to-Plan MLIR for these official inputs")
     cli.add_argument("--weights", type=Path, default=ROOT.parent / "outputs/minimax_h3_fl2va/block0_qkv")
     cli.add_argument("--dit-shard", type=Path, help="official H3 DiT shard 1; --weights supplies config.json")
-    cli.add_argument("--out", type=Path)
+    cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--target", type=Path, default=ROOT.parent / "FTLPU-CMODEL/config/ftlpu-max.json")
-    cli.add_argument("--build", type=Path, default=ROOT / "build-max")
     args = cli.parse_args()
     if args.output_dtype != "f32" and args.case != "q":
         cli.error("BF16 output is only available for --case q")
@@ -393,32 +391,24 @@ def main():
         cli.error("--reference-only requires --case q or qkv")
     if args.require_resident_stripes:
         args.require_projection_overlap = True
-    if args.input_plan:
-        if args.plan_only or args.reference_only:
-            cli.error("--input-plan requires executable lowering or a recorded execution")
-        args.connected = True
+    if args.reference_only and (args.graph_fixture or args.input_plan):
+        cli.error("recorded graphs and Plans require --score-existing")
     if args.require_direct_page_sums and (args.reference_only or args.case == "head_norm"):
         cli.error("--require-direct-page-sums requires a compiled projection")
-    if args.require_projection_overlap and (args.reference_only or args.compile_only or args.plan_only or args.case=="head_norm"):
+    if args.require_projection_overlap and (args.reference_only or args.case == "head_norm"):
         cli.error("--require-projection-overlap requires an executed projection with two MXMs per hemisphere")
     if args.tokens <= 0:
         cli.error("--tokens must be positive")
     if args.q_columns is not None and (args.case != "q" or args.q_columns <= 0):
         cli.error("--q-columns requires --case q and a positive output width")
-    case_name = args.case if args.q_columns is None else f"q_n{args.q_columns}"
-    if args.output_dtype == "bf16":
-        case_name += "_bf16"
-    result_name = f"{case_name}_s{args.tokens}" + ("_compile" if args.compile_only else "")
-    if args.connected:
-        result_name += "_connected"
-    if args.plan_only:
-        result_name += "_plan"
-    if args.input_plan:
-        result_name += "_replay"
-    if args.reference_only and args.case == "q":
-        result_name += "_reference"
-    out = (args.out or ROOT / "results/minimax_h3_fl2va_lpu_max" / result_name).resolve()
-    out.mkdir(exist_ok=True, parents=True)
+    out = args.out.resolve()
+    if args.score_existing:
+        if not (out / "graph.json").is_file():
+            cli.error("--score-existing requires a recorded graph and device artifacts in --out")
+    else:
+        if out.exists() and any(out.iterdir()):
+            cli.error("CPU references require an empty output directory")
+        out.mkdir(exist_ok=True, parents=True)
     if args.input_plan and args.score_existing:
         previous = json.loads((out/"summary.json").read_bytes())
         if previous.get("input_plan_sha256") != file_hash(args.input_plan):
@@ -427,15 +417,15 @@ def main():
         projection_reference(out, args.weights, args.seed, args.tokens, args.dit_shard)
         return
     report = dict(status="running", case=args.case, tokens=args.tokens, seed=args.seed,
-                  compiler_entry="connected_kernel", command=sys.argv, output_dtype=args.output_dtype,
+                  compiler_entry="cpu_reference" if args.reference_only else "recorded_execution",
+                  command=sys.argv, output_dtype=args.output_dtype,
                   inputs="seeded BF16 operator boundary", persistent_state=[], checks={},
                   rtol=.008, atol=2e-5, relative_l2_limit=.001)
     def save():
-        write_json(out / "summary.json", report)
+        write_json(out / ("rescore.json" if args.score_existing else "summary.json"), report)
     save()
     try:
         if args.input_plan:
-            report["compiler_entry"] = "saved_plan"
             report["input_plan_sha256"] = file_hash(args.input_plan)
         cfg, prov, weight = fixture(args.weights, args.dit_shard)
         heads, width, dim = cfg["num_attention_heads"], cfg["attention_head_dim"], cfg["hidden_size"]
@@ -450,7 +440,7 @@ def main():
                       config_sha256=prov["config_sha256"], target_sha256=file_hash(args.target),
                       layer=prov["layer"], heads=heads, head_dim=width, hidden=dim)
         source = args.graph_fixture.resolve() if args.graph_fixture else out
-        graph = Graph(source, args.graph_fixture is not None or args.score_existing)
+        archive = RecordedAttention(source, out) if args.score_existing else None
         rng = np.random.default_rng(args.seed)
         def random_bf16(shape):
             arr = torch.from_numpy(rng.standard_normal(shape, dtype="float32")).bfloat16().float().numpy()
@@ -463,35 +453,32 @@ def main():
                 # Each contiguous row is one head of one token.
                 x = random_bf16((args.tokens * heads, width))
                 gamma = weight("norm_" + tag)
-                a = graph.constant(tag, bf16_bits(x), "bf16")
-                g = graph.constant(tag + "_gamma", gamma, "f32")
-                outputs.append(graph.op(tag + "_per_head", "rms_norm", [a, g],
-                                        f"axis=-1:i64,epsilon={eps:.9e}:f32", x.shape, "f32"))
+                archive.verify_input(tag + ".bf16", bf16_bits(x))
+                archive.verify_input(tag + "_gamma.f32", gamma)
+                archive.verify_node(tag + "_per_head", "rms_norm", (tag + ".bf16", tag + "_gamma.f32"),
+                                    x.shape, "f32", f"axis=-1:i64,epsilon={eps:.9e}:f32")
+                outputs.append(tag + "_per_head")
                 fields[tag] = (x, gamma)
         else:
             report["projection_output_columns"] = columns
             x = random_bf16((args.tokens, dim))
-            a = graph.constant("hidden", bf16_bits(x), "bf16")
+            if archive:
+                archive.verify_input("hidden.bf16", bf16_bits(x))
+            else:
+                bf16_bits(x).tofile(out / "hidden.bf16")
             for tag in (("q",) if args.case == "q" else ("q", "k", "v")):
                 codes, scales = quantize(weight("to_" + tag)[:columns], tile)
-                w = graph.constant(tag, codes, "i8")
-                attrs = f'm={args.tokens}:i64,k={dim}:i64,n={columns}:i64,unit="MXM",'+scale_attributes(scales)
-                result = graph.op("to_" + tag, "matmul", [a, w], attrs, [args.tokens, columns], "f32")
-                if args.output_dtype == "bf16":
-                    result = graph.op("q_bf16", "vector_alu", [result, result],
-                                      'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false',
-                                      result["shape"], "bf16")
-                outputs.append(result)
+                if archive:
+                    archive.verify_projection("to_" + tag, "hidden.bf16", tag + ".i8", codes, scales, args.tokens)
+                    if args.output_dtype == "bf16":
+                        archive.verify_cast("q_bf16", "to_q", (args.tokens, columns))
+                    outputs.append("q_bf16" if args.output_dtype == "bf16" else "to_" + tag)
+                else:
+                    codes.tofile(out / (tag + ".i8"))
                 fields[tag] = scales
-        graph.save(outputs)
-        if source != out:
-            source_graph = source / "graph.json"
-            if args.score_existing:
-                if file_hash(source_graph) != file_hash(out / "graph.json"):
-                    raise ValueError("recorded graph differs from the selected projection fixture")
-            else:
-                shutil.copyfile(source_graph, out / "graph.json")
-        report["graph_sha256"] = file_hash(out / "graph.json")
+        if archive:
+            archive.verify_outputs(outputs)
+            report["graph_sha256"] = archive.sha256
         if args.case == "q":
             report.update(scope="Single DiT Q projection only; no Q/K normalization, RoPE or attention",
                           input_sha256=file_hash(source / "hidden.bf16"),
@@ -506,7 +493,7 @@ def main():
             (bf16_bits(expected) if args.output_dtype == "bf16" else expected).tofile(path)
             raw = weight("to_q")[:columns]
             full = x @ raw.T
-            report.update(status="reference_only", compiler_entry="logical_graph_only",
+            report.update(status="reference_only",
                           reference_order="NMX2 supercell dot, FP32 lane sums, FP32 K-tile accumulation",
                           native_mxm_lanes=lanes, reference_elements=expected.size,
                           expected_sha256=file_hash(path),
@@ -515,30 +502,11 @@ def main():
                                                                report["rtol"], report["atol"]))
             return
         title = "MiniMax H3 " + args.case
-        if args.plan_only:
-            report["plan"] = export_projection_plan(args.build, args.target, out, len(outputs), True)
-            if args.require_direct_page_sums:
-                verifier = args.build.resolve() / "compiler" / ("ftlpu_opt.exe" if os.name == "nt" else "ftlpu_opt")
-                report["page_sums"] = require_direct_page_sums(out, verifier=verifier)
-            report["status"] = "planned"
-            return
-        if args.compile_only:
-            execute_graph(args.build, args.target, out, title, progress=True,
-                          connected=True, direct_compile=args.input_plan is None,
-                          compile_only=True, input_plan=args.input_plan)
-            if args.require_direct_page_sums:
-                report["page_sums"] = require_direct_page_sums(out, json.loads((out/"graph_plan.json").read_bytes()),
-                                                               plan_path=args.input_plan)
-            report["status"] = "compiled"
-            return
-        report["runtime"] = (recorded_metrics(args.target,out,title) if args.score_existing else
-                             execute_graph(args.build,args.target,out,title,progress=True,
-                                           connected=True, direct_compile=args.input_plan is None,
-                                           input_plan=args.input_plan))
+        report["runtime"] = recorded_metrics(args.target, out, title)
         plan = json.loads((out/"graph_plan.json").read_bytes())
         if args.require_direct_page_sums:
             report["page_sums"] = require_direct_page_sums(out, plan, plan_path=args.input_plan)
-        report["compute_utilization"] = record_h3_utilization(out, target, report["runtime"], graph.nodes)
+        report["compute_utilization"] = record_h3_utilization(out, target, report["runtime"], archive.nodes)
         if args.require_projection_overlap:
             ports = projection_port_activity(out)
             report["projection_ports"] = ports

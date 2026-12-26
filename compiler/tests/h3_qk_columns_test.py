@@ -1,13 +1,12 @@
-"""Recompile a standalone H3 hidden -> Q,K fixture and test saved window validation.
+"""Inspect historical standalone S320 Q/K or QKV archives or compute a Q/K CPU reference.
 
-The input is the six-input S320 kernel in the Q/K baseline, before opt-in.
-Only the compiler produces the Plan, physical layouts and device program.
+New attention graphs go through ftlpu_frontend.export_model. This helper
+never creates or edits Kernel IR, selects a strategy, or invokes the compiler.
 """
 import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 from h3_flash_attention_evidence import check, digest
@@ -43,135 +42,66 @@ def reference(kernel, output):
     return result
 
 
+def check_archive(path):
+    """Check archived projection, FIFO and product contracts read-only."""
+    plan = (path / "plan.mlir").read_text(encoding="utf8")
+    order = plan.splitlines()[0]
+    graph = json.loads((path / "graph_plan.json").read_bytes())
+    outputs = graph["final_output_sources"]
+    check(len(outputs) in (2, 3), "expected a standalone Q/K or QKV archive")
+    for out in outputs:
+        check(sum(x["elements"] for x in out["segments"]) == 320*56*128,
+              "invalid Q/K logical size")
+    project_v = len(outputs) == 3
+    nvx2 = "ftlpu.plan.column_qk," in order
+    split = "ftlpu.plan.vxm_split_results," in order
+    products = "ftlpu.plan.vxm_qk_products," in order
+    overlap = "ftlpu.plan.vxm_qkv_overlap," in order
+    check(not (split and not nvx2 or products and not split or overlap and not project_v),
+          "inconsistent Q/K policies")
+    check(not project_v or products, "missing QKV product fusion")
+    schedule = (path / "decoder_layer.schedule.mlir").read_text(encoding="utf8")
+    commands = schedule.count("ftlpu.column_program =")
+    check(commands == (2*56*(4 if products else 7) if nvx2 else 0), "column program count")
+    if split:
+        pages = 54 if project_v else 36
+        check(order.count("paired_w8_stripes = true") == pages and
+              order.count("split_mxm_results = true") == pages, "missing tail pairing")
+        if overlap:
+            tiles = re.findall(r'groups = array<i64: ([^>]+)>, opens_window = (true|false).*?tile = "([^"]+)"', order)
+            anchors = {i for i, (_, opens, _) in enumerate(tiles) if opens == "true"}
+            check(len(anchors) == 51, "missing QKV page windows")
+            captures = [(i, int(group.split(",")[-1])) for i, (group, _, name) in enumerate(tiles)
+                        if ".features" in name or (".columns" in name and ".kpage" not in name)]
+            check(len(captures) == 92 and all(a in anchors and a < i for i, a in captures),
+                  "FIFO capture outside its projected epoch")
+        else:
+            check(order.count("opens_window = true") == 30, "missing K page windows")
+        if products:
+            check(plan.count("group_stride = -48 : i64, offset = 48 : i64") == 112,
+                  "one half-swap per head expected")
+    return dict(image=digest(path / "task0.ftlpu"), outputs=len(outputs), columns=commands,
+                split_results=split, fused_products=products, qkv_overlap=overlap)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("kernel", type=Path)
-    cli.add_argument("output", type=Path)
-    cli.add_argument("--compiler", type=Path)
-    cli.add_argument("--target", type=Path)
+    cli.add_argument("source", type=Path, help="archive directory, or a six-input Kernel with --reference-only")
+    cli.add_argument("output", type=Path, nargs="?", help="new CPU reference directory")
     cli.add_argument("--reference-only", action="store_true")
-    cli.add_argument("--split-results", action="store_true",
-                     help="use dual MXM returns and schedule Q/K heads across K pages")
-    cli.add_argument("--fuse-products", action="store_true",
-                     help="use two multiply columns in both RMS scaling and rotation")
-    cli.add_argument("--project-v", type=Path,
-                     help="extract the matching V from the original joint Kernel and compare QKV orders")
     args = cli.parse_args()
-    if args.project_v and (not args.fuse_products or args.reference_only):
-        cli.error("--project-v requires a compiler test with --fuse-products")
-    if args.fuse_products and not args.split_results:
-        cli.error("--fuse-products requires --split-results")
-    kernel = args.kernel.read_text(encoding="utf8")
-    marker = "ftlpu.experimental_vxm_qk"
-    check(marker not in kernel and kernel.count("ftlpu.kernel.multi_axis_rope") == 2
-          and "tensor<320x56x128xbf16>" in kernel and "flash_attention" not in kernel,
-          "expected the unmarked S320 Q/K fixture")
-    if args.project_v:
-        # Import the original W8 V, BF16 cast and logical row view only.
-        src = args.project_v.read_text(encoding="utf8").splitlines()
-        q = kernel.splitlines()
-        def inputs(lines):
-            return json.loads(re.search(r'logical_inputs = (\[.*?\])', lines[1])[1])
-        check(src[2:14] == q[2:14] and inputs(src)[:6] == inputs(q) and len(inputs(src)) == 8,
-              "shared Q/K source differs")
-        check('matmul"(%arg1, %arg6)' in src[14] and 'logical_name = "to_v"' in src[14]
-              and "rhs_block_scales" in src[14] and 'kind = "cast"' in src[15]
-              and "reshape %13" in src[16], "missing original V")
-        q[1] = q[1].replace("%arg5: tensor<128xf32>)",
-                            "%arg5: tensor<128xf32>, %arg6: tensor<5376x7168xi8>)")
-        q[1] = q[1].replace("xbf16>) attributes", "xbf16>, tensor<17920x128xbf16>) attributes")
-        q[1] = q[1].replace(json.dumps(inputs(q)), json.dumps(inputs(src)[:7]))
-        check(len(inputs(q)) == 7 and "return %5, %11 :" in q[14], "wrong interface")
-        q[14] = q[14].replace("%11 :", "%11, %14 :") + ", tensor<17920x128xbf16>"
-        kernel = "\n".join(q[:14]+src[14:17]+q[14:])+"\n"
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=False)
+    if args.reference_only != (args.output is not None):
+        cli.error("the output directory is only for --reference-only")
     if args.reference_only:
-        print(json.dumps(reference(kernel, root), indent=2))
-        return
-    if not args.compiler or not args.target:
-        cli.error("provide --compiler and --target for the raw-macro test")
-    cmd = [str(args.compiler.resolve()), "--input-stage", "kernel", "--input", "kernel.mlir",
-           "--target-config", str(args.target.resolve()), "--icu-compression", "raw-macro",
-           "--sxm-architecture", "fifo", "--mxm-execution", "ws", "--require-resolved-handoffs"]
-    bind = cmd + ["--input-plan", "plan.mlir", "--emit-device-tasks", "--verify-icu-issues",
-                  "--device-task-inputs", "inputs.txt", "--output", "tasks.json"]
-
-    def directory(name, opt_in):
-        path = root / name
-        path.mkdir()
-        flags = marker + ", "
-        if args.split_results:
-            flags += "ftlpu.experimental_vxm_split_results, "
-        if args.fuse_products:
-            flags += "ftlpu.experimental_vxm_qk_products, "
-        if args.project_v and opt_in:
-            flags += "ftlpu.experimental_vxm_qkv_overlap, "
-        attr = (flags if opt_in or args.project_v else "") + f'ftlpu.artifact_directory = "{path.as_posix()}"'
-        text, count = re.subn(r'ftlpu.artifact_directory = "[^"]+"', lambda _: attr, kernel)
-        check(count == 1, "expected a unique archive path")
-        (path / "kernel.mlir").write_text(text, encoding="utf8")
-        return path
-
-    for opt_in in (False, True):
-        path = directory("candidate" if opt_in else "baseline", opt_in)
-        for name, command in (("plan", cmd + ["--emit-plan", "--output", "plan.mlir"]), ("bind", bind)):
-            with (path / (name+".log")).open("wb") as log:
-                subprocess.run(command, cwd=path, stdout=log, stderr=subprocess.STDOUT, check=True)
-        plan = (path / "plan.mlir").read_text(encoding="utf8")
-        nvx2 = opt_in or bool(args.project_v)
-        check(("ftlpu.plan.vxm_qkv_overlap" in plan) == bool(args.project_v and opt_in), "QKV policy")
-        check(("ftlpu.plan.column_qk" in plan) == nvx2, "plan policy lost")
-        schedule = (path / "decoder_layer.schedule.mlir").read_text(encoding="utf8")
-        check(schedule.count("ftlpu.column_program =") == (2*56*(4 if args.fuse_products else 7) if nvx2 else 0), "column program count")
-        if nvx2 and args.split_results:
-            order = plan.splitlines()[0]
-            check("ftlpu.plan.vxm_split_results," in order, "lost split policy")
-            pages = 54 if args.project_v else 36
-            check(order.count("paired_w8_stripes = true") == pages and
-                  order.count("split_mxm_results = true") == pages, "missing tail pairing")
-            check(order.count("opens_window = true") == (34 if args.project_v and opt_in else 30), "missing K page windows")
-            check(("ftlpu.plan.vxm_qk_products," in order) == args.fuse_products, "product policy")
-            if args.fuse_products:
-                check(plan.count("group_stride = -48 : i64, offset = 48 : i64") == 112,
-                      "one half-swap per head expected")
-            graph = json.loads((path / "graph_plan.json").read_bytes())
-            check(len(graph["final_output_sources"]) == (3 if args.project_v else 2), "missing Q or K")
-            for out in graph["final_output_sources"]:
-                check(sum(x["elements"] for x in out["segments"]) == 320*56*128,
-                      "invalid Q/K logical size")
-        print(path.name, digest(path / "task0.ftlpu"))
-
-    policy = "NVX2 Q/K plan mismatch"
-    window = "invalid projected rotary column window"
-    cases = [
-        ("bool", "ftlpu.plan.column_qk,", "ftlpu.plan.column_qk = false,", policy),
-        ("missing", "ftlpu.plan.column_qk,", "", policy),
-        ("unpaired", "opens_window = true", "opens_window = false",
-         "non-contiguous MXM accumulator handoff" if args.split_results else window),
-        ("early", "opens_window = false", "opens_window = true", window),
-    ]
-    if args.split_results:
-        cases.append(("missing-return", "ftlpu.plan.vxm_split_results,", "",
-                      "incompatible saved MXM result policy"))
-    if args.fuse_products:
-        cases += [
-            ("missing-products", "ftlpu.plan.vxm_qk_products,", "",
-             "incompatible saved Q/K product policy"),
-            ("bad-swap", "group_stride = -48 : i64, offset = 48 : i64",
-             "group_stride = -48 : i64, offset = 0 : i64", "invalid saved tile operand"),
-        ]
-    if args.project_v:
-        cases.append(("missing-overlap", "ftlpu.plan.vxm_qkv_overlap,", "",
-                      "incompatible saved QKV overlap policy"))
-    for tag, left, right, expected in cases:
-        path = directory(tag, True)
-        check(left in plan, "missing mutation site")
-        (path / "plan.mlir").write_text(plan.replace(left, right, 1), encoding="utf8")
-        result = subprocess.run(bind, cwd=path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (path / "replay.log").write_bytes(result.stdout)
-        check(result.returncode != 0 and expected.encode() in result.stdout, tag)
-        check(not any((path / name).exists() for name in ("tasks.json", "task0.ftlpu", "model.ftlpum")), tag)
+        kernel = args.source.read_text(encoding="utf8")
+        check(kernel.count("ftlpu.kernel.multi_axis_rope") == 2
+              and "tensor<320x56x128xbf16>" in kernel and "flash_attention" not in kernel,
+              "expected the standalone S320 Q/K reference fixture")
+        args.output.mkdir(parents=True, exist_ok=False)
+        result = reference(kernel, args.output)
+    else:
+        result = check_archive(args.source)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

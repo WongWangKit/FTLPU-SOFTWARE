@@ -95,8 +95,8 @@ static int runPackages(int argc,char** argv) {
     if (argc<5 || (argc-2)%3)
         throw std::invalid_argument("--package expects one or more package, input list, directory triples");
     HandoffContext handoff;
-    handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
-        ftlpu::SystemHardwareConfiguration{});
+    handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
     ModelSession session(*handoff.dma);
     for (int i=2;i<argc;i+=3) {
         handoff.requested.clear();
@@ -153,8 +153,8 @@ int main(int argc, char** argv) try {
     const fs::path dir(argv[5]);
     fs::create_directories(dir);
     write_model_package(package,dir/"pair.ftlpum");
-    auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},16,
-        ftlpu::SystemHardwareConfiguration{});
+    auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
     ModelSession session(*chip);
     session.enable_execution_trace();
     session.load(read_model_package(dir/"pair.ftlpum"));

@@ -209,13 +209,127 @@ static bool independentResidentMember(Node &n,I anchor) {
   return true;
 }
 
+static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg);
+
+// The interleaved order is the decision stored in Plan. On both paths,
+// reconstruct the physical context from its position in a *complete*
+// wave. The opening and closing page of each chain have the same fixed
+// output tile and no other page may write its private ACC rows.
+static bool groupedOutputChains(Planner &p,const V &wave,bool bind,bool restoring=false) {
+  const I contexts=p.target.throughput().mxm_accumulator_blocks;
+  const I width=p.target.memory().bytes_per_word;
+  const bool mixed=p.groupedOutputPipeline && I(wave.size())==2*contexts+2;
+  if(!(p.groupedHeadPipeline || p.groupedOutputPipeline) || !p.columnFlash || !p.columnQK || !p.splitMxmResults ||
+     contexts<2 || width<=0 || (!mixed && I(wave.size())!=2*contexts) ||
+     p.target.throughput().mxm_rows!=width)return false;
+  std::set<std::string> names;
+  std::vector<fc::tensor::ProjectionTaskOp> tasks;
+  I split=0,total=0;
+  for(I i=0;i<I(wave.size());++i) {
+    auto &n=p.nodes[wave[i]];
+    const bool last=i>=2*contexts;
+    const bool closing=last?i>2*contexts:i>=contexts;
+    const bool narrow=mixed && !last && i%contexts==contexts-1;
+    if(!n.function || n.inputs.size()!=2 || n.inputs[0].external() ||
+       n.inputs[0].dtype!="bf16" || !n.inputs[1].external() || n.inputs[1].dtype!="i8" ||
+       n.deviceTaskDrain || n.recurrent || n.nativeChunkwiseState ||
+       n.parallel>=0 || n.activationWindow>=0 || n.opensActivationWindow ||
+       n.projectionSolvePeer>=0 || n.projectionConvGroup>=0 || n.projectionVectorMember ||
+       n.function->hasAttr("ftlpu.imem_drain_after"))return false;
+    for(auto key:n.inputs[0].refs.producers())if(key.first>=wave.front())return false;
+    auto ops=n.function.getOps<fc::tensor::ProjectionTaskOp>();
+    if(!llvm::hasSingleElement(ops))return false;
+    auto task=*ops.begin();
+    auto cfg=task.getConfig();
+    auto k=cfg.getAs<mlir::IntegerAttr>("k");
+    auto acc=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
+    if(!acc || !k || k.getInt()<=0 || k.getInt()%width ||
+       (!narrow && (!supportsPairedSweep(p,cfg) || cfg.contains("graph_live_output_columns"))) ||
+       cfg.contains("graph_pair_order_reversed") ||
+       cfg.contains("yield_before_final_compute"))return false;
+    if(mixed) {
+      // Reconstruct the original contiguous N bands from their SSA
+      // identities, including the displaced full K0/K1 pair. Both
+      // halves of the narrow band must be the same single E0 tile.
+      const I band=last?contexts-1:narrow?contexts:i%contexts;
+      const I cols=(narrow?2:4)*width;
+      auto m=cfg.getAs<mlir::IntegerAttr>("m"),columns=cfg.getAs<mlir::IntegerAttr>("n");
+      auto live=cfg.getAs<mlir::IntegerAttr>("graph_live_output_columns");
+      if(n.kernelTileIndex!=p.nodes[wave.front()].kernelTileIndex+2*band+I(closing) ||
+         !m || m.getInt()!=width || !columns || columns.getInt()!=cols ||
+         n.inputs[0].shape!=V{width,k.getInt()} || n.inputs[1].shape!=V{k.getInt(),cols} ||
+         n.outputs.size()!=1 || n.outputs[0].shape!=V{width,cols} || n.outputs[0].dtype!="f32" ||
+         (narrow && (!live || live.getInt()<=0 || live.getInt()>width ||
+                     cfg.contains("paired_w8_stripes"))) ||
+         (restoring && (!cfg.contains("split_mxm_results") ||
+                        cfg.contains("paired_w8_stripes")==narrow ||
+                        cfg.contains("paired_planar_drain"))))return false;
+      const I ref=closing?contexts:0;
+      if(i!=ref && !fc::plan::sameFlashKvView(n.inputs[0].refs,
+                                             p.nodes[wave[ref]].inputs[0].refs))return false;
+    }
+    auto chain=acc.getAs<mlir::StringAttr>("chain");
+    auto first=acc.getAs<mlir::IntegerAttr>("first_k");
+    auto extent=acc.getAs<mlir::IntegerAttr>("total_k");
+    if(!chain || !first || !extent)return false;
+    if(!i){split=k.getInt();total=extent.getInt();}
+    if(split>=total || extent.getInt()!=total ||
+       first.getInt()!=(closing?split:0) ||
+       k.getInt()!=(closing?total-split:split))return false;
+    if(!closing) {
+      if(!names.insert(chain.getValue().str()).second)return false;
+    } else {
+      auto prior=tasks[last?i-1:i-contexts].getConfig();
+      auto src=prior.getAs<mlir::DictionaryAttr>("acc_reduction");
+      if(src.get("chain")!=chain ||
+         (narrow && prior.get("graph_live_output_columns")!=cfg.get("graph_live_output_columns")) ||
+         n.outputs.size()!=1 ||
+         n.outputs.front().dtype!="f32")return false;
+    }
+    tasks.push_back(task);
+  }
+  if(bind)for(I i=0;i<I(tasks.size());++i) {
+    // A single-unit page already uses the last tile of ACC by construction.
+    // Keep its ordinary W8 load and result path. Only the full-width
+    // successor reopens slot zero, after all four contexts have retired.
+    if(mixed && i<2*contexts && i%contexts==contexts-1)continue;
+    mlir::NamedAttrList cfg(tasks[i].getConfig());
+    cfg.set("grouped_acc_context",mlir::IntegerAttr::get(
+        mlir::IntegerType::get(&p.context,64),i>=2*contexts?0:i%contexts));
+    tasks[i]->setAttr("config",cfg.getDictionary(&p.context));
+  }
+  return true;
+}
+
 // Each ACC handoff is local to a physical MXM. A different projection (or
 // even another M burst of the same projection) could overwrite its rows.
 // Keep the wave contiguous and check both the exported and replayed order.
-static void verifyAccReductions(Planner &p) {
+static void verifyAccReductions(Planner &p,bool restoring=false) {
   mlir::StringAttr active;
   I nextK=0, totalK=0, rows=0, columns=0, page=-1, owner=-1;
+  const I waveSize=2*p.target.throughput().mxm_accumulator_blocks;
+  I groupedEnd=0;
   for (auto [index,n]:llvm::enumerate(p.nodes)) {
+    if(I(index)<groupedEnd)continue;
+    if(!active && (p.groupedHeadPipeline || p.groupedOutputPipeline) && n.function && n.inputs.size()==2 &&
+       n.inputs[1].dtype=="i8" && !n.inputs[0].external() &&
+       waveSize>2 && I(index)+waveSize<=I(p.nodes.size())) {
+      V wave;
+      for(I i=0;i<waveSize;++i)wave.push_back(I(index)+i);
+      if(p.groupedOutputPipeline && I(index)+waveSize+2==I(p.nodes.size())) {
+        auto mixed=wave;
+        mixed.push_back(I(index)+waveSize);
+        mixed.push_back(I(index)+waveSize+1);
+        if(groupedOutputChains(p,mixed,true,restoring)) {
+          groupedEnd=I(index)+waveSize+2;
+          continue;
+        }
+      }
+      if(groupedOutputChains(p,wave,true)) {
+        groupedEnd=I(index)+waveSize;
+        continue;
+      }
+    }
     mlir::DictionaryAttr cfg;
     if (n.function) {
       auto tasks=n.function.getOps<fc::tensor::ProjectionTaskOp>();
@@ -1630,7 +1744,7 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
         throw std::runtime_error("saved device task exceeds or disagrees with its native VXM budget");
     }
   }
-  verifyAccReductions(p);
+  verifyAccReductions(p,true);
   // Only check requested handoffs, after restoring all parallel groups,
   // activation windows and drains. Older Plans can omit this optimization.
   std::set<I> shared;

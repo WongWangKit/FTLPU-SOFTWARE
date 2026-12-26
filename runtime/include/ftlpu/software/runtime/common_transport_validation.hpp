@@ -277,10 +277,12 @@ validate_common_transport_packet_links(const BinaryProgram& program)
     struct RxSegment {
         std::uint32_t launch{0};
         C2cRxIcuInstruction instruction{};
+        std::size_t lane_position{};
     };
     struct DmaSegment {
         std::uint32_t launch{0};
         C2cDmaIcuInstruction instruction{};
+        std::size_t lane_position{};
     };
     std::map<std::uint32_t, MemSegment> mems;
     std::map<std::uint32_t, RxSegment> receives;
@@ -359,6 +361,9 @@ validate_common_transport_packet_links(const BinaryProgram& program)
             fail("common transport contains an invalid or duplicate DMA/RX queue");
         std::optional<std::uint32_t> launch;
         std::set<std::uint32_t> queue_launches;
+        // The DMA payload FIFO is per hemisphere and lane. RX consumes its
+        // head, not a vector looked up by sync tag. Count only data packets.
+        std::map<std::size_t, std::size_t> lane_positions;
         for (std::size_t pc = 0; pc < queue.commands.size();) {
             const auto& command = queue.commands[pc];
             if (is_icu_control_raw_word_command(command)) {
@@ -369,6 +374,7 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                         || !queue_launches.insert(static_cast<std::uint32_t>(control.event_tag)).second)
                         fail("common DMA/RX launch WAIT is orphaned or repeated");
                     launch = static_cast<std::uint32_t>(control.event_tag);
+                    lane_positions.clear();
                 } else if (control.opcode == IcuControlOpcode::Sync) {
                     if (queue.kind != QueueKind::C2cDma || !launch)
                         fail("common completion SYNC is outside a DMA launch domain");
@@ -387,7 +393,7 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                     || rx.lane >= program.hardware.c2c_streams_per_direction
                     || !rx.notify.enabled || rx.notify.hemisphere != rx.endpoint_hemisphere
                     || rx.sync_tag == 0
-                    || !receives.emplace(rx.sync_tag, RxSegment{*launch, rx}).second)
+                    || !receives.emplace(rx.sync_tag, RxSegment{*launch, rx, lane_positions[rx.lane]++}).second)
                     fail("common RX route, lane or unique synchronization tag is invalid");
                 ++pc;
             } else {
@@ -397,7 +403,7 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                     || dma.direction != C2cDmaDirection::Ddr4ToC2c
                     || dma.address_stride_bytes != hw::kPhysicalVectorBytes
                     || dma.sync_tag == 0
-                    || !dmas.emplace(dma.sync_tag, DmaSegment{*launch, dma}).second)
+                    || !dmas.emplace(dma.sync_tag, DmaSegment{*launch, dma, lane_positions[dma.lane]++}).second)
                     fail("common DMA must be a uniquely tagged physical-stride page-in load");
                 pc += C2cDmaIcuPacket::kWordCount;
             }
@@ -424,6 +430,8 @@ validate_common_transport_packet_links(const BinaryProgram& program)
             || mem.location.first != queue || mem.delay != expected_delay
             || mem.instruction.stream != StreamId::West(rx.fabric_stream).packed())
             fail("common MEM/RX/DMA launch, route, stream, count or physical delay mismatch");
+        if (rx_it->second.lane_position != dma_it->second.lane_position)
+            fail("common DMA/RX packet order differs within a launch and lane");
         result.emplace(mem.location, rx_it->second.launch);
         linked_launches.insert(rx_it->second.launch);
     }

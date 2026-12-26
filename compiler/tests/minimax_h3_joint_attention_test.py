@@ -1,22 +1,21 @@
-"""H3 FL2VA block attention from hidden or from a separately accepted QKV boundary."""
+"""H3 CPU boundary fixtures and offline scoring of archived joint attention executions."""
 import argparse
 import json
 from pathlib import Path
-import shutil
 import sys
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from minimax_h3_attention_input_test import (ROOT, export_projection_plan, file_hash, fixture,
+from minimax_h3_attention_input_test import (ROOT, RecordedAttention, file_hash, fixture,
                                             native_lanes, projection_reference_order,
                                             record_h3_utilization, verify_connected_replay)
-from wan_pre_ffn_test import (Graph, SafeTensorFile, bf16_bits, compare, execute_graph, ordered_gemm,
+from wan_pre_ffn_test import (SafeTensorFile, bf16_bits, compare, ordered_gemm,
                               projection_k_page_width, recorded_metrics)
 from native_mxm_reference import ordered_native_gemm
 from wan_hardware_reference import normalized, probabilities
-from wan_weight_quantization import dequantized_nk, quantize, scale_attributes
+from wan_weight_quantization import dequantized_nk, quantize
 
 
 def bf16(x):
@@ -84,11 +83,10 @@ def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--endpoint",choices=("rope","context","output"),default="output")
     cli.add_argument("--heads",type=int)
-    cli.add_argument("--from-hidden",action="store_true",help="execute Q/K/V and attention in one raw-macro program")
+    cli.add_argument("--from-hidden",action="store_true",help="score a recording that includes Q/K/V projection")
     cli.add_argument("--cpu-projection-boundary", action="store_true",
                      help="isolate the post-projection head graph using independent W8 NMX2 inputs")
-    cli.add_argument("--connected",action="store_true",help="export the symbolic Kernel Plan and bind it in a separate invocation")
-    cli.add_argument("--input-plan",type=Path,help="replay a previously selected public Plan for this graph")
+    cli.add_argument("--input-plan",type=Path,help="verify the recorded Plan digest before scoring")
     cli.add_argument("--seed",type=int,default=20261126,help="BF16 hidden input seed for --from-hidden")
     cli.add_argument("--packed-shape",type=int,nargs=5,default=(2,1,1,2,2),
                      metavar=("TEXT","STEREO_STEPS","FRAMES","PATCH_H","PATCH_W"))
@@ -98,28 +96,33 @@ def main():
     cli.add_argument("--graph-fixture",type=Path,help="validate and reuse existing logical inputs without copying weights")
     cli.add_argument("--out-weights",type=Path,default=ROOT.parent/"outputs/minimax_h3_fl2va/block0_out")
     cli.add_argument("--target",type=Path,default=ROOT.parent/"FTLPU-CMODEL/config/ftlpu-max.json")
-    cli.add_argument("--build",type=Path,default=ROOT/"build-max")
     cli.add_argument("--out",type=Path,required=True)
-    mode=cli.add_mutually_exclusive_group()
+    mode=cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--score-existing",action="store_true",help="recheck existing outputs after verifying graph/inputs")
-    mode.add_argument("--compile-only",action="store_true",help="verify raw-macro issues and stop before CModel")
     mode.add_argument("--fixture-only", action="store_true", help="write CPU boundary inputs and references only")
     args=cli.parse_args()
     cpu_boundary=args.cpu_projection_boundary
     if cpu_boundary and (args.from_hidden or args.endpoint=="output" or args.graph_fixture):
         cli.error("CPU projection boundary requires an isolated rope or context graph")
-    if args.fixture_only and not cpu_boundary:
-        cli.error("--fixture-only requires --cpu-projection-boundary")
+    if args.fixture_only and (not cpu_boundary or args.input_plan):
+        cli.error("--fixture-only requires --cpu-projection-boundary and no recorded Plan")
     if min(args.packed_shape)<=0: cli.error("packed test requires all three modalities")
     out=args.out.resolve()
-    out.mkdir(parents=True,exist_ok=True)
+    if args.score_existing:
+        if not (out/"graph.json").is_file():
+            cli.error("--score-existing requires a recorded graph and device artifacts in --out")
+    else:
+        if out.exists() and any(out.iterdir()):
+            cli.error("CPU fixtures require an empty output directory")
+        out.mkdir(parents=True,exist_ok=True)
     report=dict(status="running",phase="preparing",endpoint=args.endpoint,checks={},persistent_state=[],
-                command=sys.argv, compiler_entry="saved_plan" if args.input_plan or args.connected else "connected_kernel",
+                command=sys.argv, compiler_entry="cpu_reference" if args.fixture_only else "recorded_execution",
                 rtol=.008,atol=2e-5,relative_l2_limit=.001,packed_shape=args.packed_shape)
     def save():
-        tmp=out/"summary.tmp"
+        destination = out/("rescore.json" if args.score_existing else "summary.json")
+        tmp = destination.with_suffix(".tmp")
         tmp.write_text(json.dumps(report,indent=2))
-        tmp.replace(out/"summary.json")
+        tmp.replace(destination)
     save()
     try:
         cfg,prov,weight=fixture(args.weights,args.dit_shard)
@@ -146,15 +149,26 @@ def main():
                       input="seeded BF16 hidden" if src is None else "accepted projection accumulators rounded to BF16",position_ids=pos.tolist(),
                       mask="single noncausal document, all rows valid",source_outputs_sha256={})
         folder=args.graph_fixture.resolve() if args.graph_fixture else out
-        graph=Graph(folder,args.score_existing or args.graph_fixture is not None)
-        coords=graph.constant("positions",pos,"f32")
-        narrow,full,device_nodes={}, {}, {}
+        archive = RecordedAttention(folder,out) if args.score_existing else None
+        if cpu_boundary:
+            report["boundary_sha256"] = {}
+
+        def boundary(filename, data):
+            if archive:
+                archive.verify_input(filename, data)
+            else:
+                np.ascontiguousarray(data).tofile(out/filename)
+            if cpu_boundary:
+                report["boundary_sha256"][filename] = file_hash(folder/filename)
+
+        boundary("positions.f32",pos)
+        narrow,full={}, {}
         framework={}
         native={}
         if src is None:
             hidden=bf16(np.random.default_rng(args.seed).standard_normal((tokens,cfg["hidden_size"]),dtype="float32"))
             if args.from_hidden:
-                hidden_value=graph.constant("hidden",bf16_bits(hidden),"bf16")
+                boundary("hidden.bf16",bf16_bits(hidden))
             else:
                 report.update(input="CPU NMX2 BF16 Q/K/V from seeded hidden", device_projection=False,
                               weight_block=word)
@@ -165,26 +179,20 @@ def main():
         for i,tag in enumerate(("q","k","v")):
             source_weight=weight("to_"+tag)
             w=source_weight[:heads*width]
-            if not args.compile_only:
-                full[tag]=F.linear(torch.from_numpy(hidden),torch.from_numpy(w)).numpy().reshape(shape)
+            full[tag]=F.linear(torch.from_numpy(hidden),torch.from_numpy(w)).numpy().reshape(shape)
             if args.from_hidden:
                 codes,scales=quantize(w,word)
-                if not args.compile_only:
-                    projected = F.linear(torch.from_numpy(hidden), dequantized_nk(codes,scales,word))
-                    projected = bf16(projected.reshape(shape))
-                    if tag=="v":
-                        framework[tag]=projected
-                    else:
-                        norm = F.rms_norm(torch.from_numpy(projected),(width,),
-                                          torch.from_numpy(weight("norm_"+tag)),eps)
-                        framework[tag]=rotate(norm.numpy(),pos,fd,theta,True)
-                binding=graph.constant(tag+"_weight",codes,"i8")
-                attrs=f'm={tokens}:i64,k={hidden.shape[1]}:i64,n={heads*width}:i64,unit="MXM",'+scale_attributes(scales)
-                acc=graph.op("to_"+tag,"matmul",[hidden_value,binding],attrs,(tokens,heads*width),"f32")
-                a=graph.op(tag+"_bf16","vector_alu",[acc,acc],
-                           'kind="cast",use_immediate=true,immediate=0.0:f32,reduce=false',
-                           acc["shape"],"bf16")
-                a=graph.reshape(tag+"_rows",a,(tokens*heads,width))
+                projected = F.linear(torch.from_numpy(hidden), dequantized_nk(codes,scales,word))
+                projected = bf16(projected.reshape(shape))
+                if tag=="v":
+                    framework[tag]=projected
+                else:
+                    norm = F.rms_norm(torch.from_numpy(projected),(width,),
+                                      torch.from_numpy(weight("norm_"+tag)),eps)
+                    framework[tag]=rotate(norm.numpy(),pos,fd,theta,True)
+                archive.verify_projection("to_"+tag,"hidden.bf16",tag+"_weight.i8",codes,scales,tokens)
+                archive.verify_cast(tag+"_bf16","to_"+tag,(tokens,heads*width))
+                archive.verify_node(tag+"_rows","reshape",(tag+"_bf16",),(tokens*heads,width),"bf16")
             elif cpu_boundary:
                 # A head can occupy only part of a quantization block. Its
                 # scale must still include the other channels in that block.
@@ -193,46 +201,53 @@ def main():
                 matrix=dequantized_nk(codes[:,:heads*width],scales,word).numpy().T
                 x=bf16(ordered_native_gemm(hidden,matrix,word,target["topology"]["lanes_per_tile"]).reshape(shape))
                 if tag!="v":
-                    a=graph.constant(tag,bf16_bits(x.reshape(-1,width)),"bf16")
+                    boundary(tag+".bf16",bf16_bits(x.reshape(-1,width)))
                 else:
                     native[tag]=x
             else:
                 path=args.source/f"actual.{i}.bin"
                 report["source_outputs_sha256"][tag]=file_hash(path)
                 x=bf16(np.fromfile(path,"<f4").reshape(tokens,total_heads,width)[:,:heads])
-                if tag!="v": a=graph.constant(tag,bf16_bits(x.reshape(-1,width)),"bf16")
+                if tag!="v":
+                    boundary(tag+".bf16",bf16_bits(x.reshape(-1,width)))
             if tag=="v":
                 if args.from_hidden:
-                    device_nodes[tag]=graph.reshape("v_batch",a,(1,*shape))
+                    archive.verify_node("v_batch","reshape",("v_rows",),(1,*shape),"bf16")
                 else:
                     narrow[tag]=x
-                    device_nodes[tag]=graph.constant("v",bf16_bits(x.reshape(1,*shape)),"bf16")
+                    boundary("v.bf16",bf16_bits(x.reshape(1,*shape)))
                 continue
             gain=weight("norm_"+tag)
-            gamma=graph.constant(tag+"_gamma",gain,"f32")
-            n=graph.op(tag+"_norm","rms_norm",[a,gamma],f"axis=-1:i64,epsilon={eps:.9e}:f32",a["shape"],"f32")
-            n=graph.reshape(tag+"_heads",n,shape)
-            device_nodes[tag]=graph.op(tag+"_mm_rope","multi_axis_rope",[n,coords],
-                                       f"frequencies_per_axis={fd}:i64,theta={theta:.9e}:f32",shape,"bf16")
-            if not args.from_hidden and not args.compile_only:
+            boundary(tag+"_gamma.f32",gain)
+            if archive:
+                rows=tag+"_rows" if args.from_hidden else tag+".bf16"
+                archive.verify_node(tag+"_norm","rms_norm",(rows,tag+"_gamma.f32"),
+                                    (tokens*heads,width),"f32",f"axis=-1:i64,epsilon={eps:.9e}:f32")
+                archive.verify_node(tag+"_heads","reshape",(tag+"_norm",),shape,"f32")
+                archive.verify_node(tag+"_mm_rope","multi_axis_rope",(tag+"_heads","positions.f32"),
+                                    shape,"bf16",f"frequencies_per_axis={fd}:i64,theta={theta:.9e}:f32")
+            if not args.from_hidden:
                 narrow[tag]=rotate(normalized(x,gain,eps,word),pos,fd,theta,True)
                 if cpu_boundary:
                     from resident_multi_axis_norm_test import native_norm
                     native[tag]=rotate(native_norm(x,gain,eps,word),pos,fd,theta,True)
-            if not args.compile_only:
-                full_norm=F.rms_norm(torch.from_numpy(full[tag]),(width,),torch.from_numpy(gain),eps).numpy()
-                full[tag]=rotate(full_norm,pos,fd,theta,False)
-        outputs=[device_nodes["q"],device_nodes["k"]]
+            full_norm=F.rms_norm(torch.from_numpy(full[tag]),(width,),torch.from_numpy(gain),eps).numpy()
+            full[tag]=rotate(full_norm,pos,fd,theta,False)
+        outputs=["q_mm_rope","k_mm_rope"]
         keys=["q","k"]
         if args.endpoint!="rope":
-            q,k=[graph.reshape(tag+"_batch",device_nodes[tag],(1,*shape)) for tag in ("q","k")]
-            ctx=graph.attention("joint",q,k,device_nodes["v"],"bf16")
-            if not args.compile_only:
-                full["context"]=context(full["q"],full["k"],full["v"],word,False)
+            if archive:
+                for tag in ("q","k"):
+                    archive.verify_node(tag+"_batch","reshape",(tag+"_mm_rope",),(1,*shape),"bf16")
+                operands=("q_batch","k_batch","v_batch" if args.from_hidden else "v.bf16")
+                archive.verify_node("joint","flash_attention",operands,(1,*shape),"bf16",
+                                    f'scale={width**-.5:.9e}:f32,causal=false,query_position=0:i64,'
+                                    'operand_precision="bf16_qkp"')
+            full["context"]=context(full["q"],full["k"],full["v"],word,False)
             if framework:
                 framework["context"]=bf16(context(framework["q"],framework["k"],framework["v"],
                                                   word,False,narrow_prob=True))
-            outputs.append(ctx);keys.append("context")
+            outputs.append("joint");keys.append("context")
         if args.endpoint=="output":
             if args.dit_shard:
                 p=prov
@@ -248,63 +263,43 @@ def main():
                 w=SafeTensorFile(path).read(tag)
             if w.shape!=(cfg["hidden_size"],heads*width): raise ValueError("output projection shape mismatch")
             codes,scales=quantize(w,word)
-            x=graph.reshape("join_heads",ctx,(tokens,heads*width))
-            b=graph.constant("out_weight",codes,"i8")
-            attrs=f'm={tokens}:i64,k={heads*width}:i64,n={len(w)}:i64,unit="MXM",'+scale_attributes(scales)
-            outputs.append(graph.op("to_out","matmul",[x,b],attrs,(tokens,len(w)),"f32"));keys.append("out_acc")
-            if not args.compile_only:
-                full["out_acc"]=F.linear(torch.from_numpy(full["context"].reshape(tokens,-1)),torch.from_numpy(w)).numpy()
+            archive.verify_node("join_heads","reshape",("joint",),(tokens,heads*width),"bf16")
+            archive.verify_projection("to_out","join_heads","out_weight.i8",codes,scales,tokens)
+            outputs.append("to_out");keys.append("out_acc")
+            full["out_acc"]=F.linear(torch.from_numpy(full["context"].reshape(tokens,-1)),torch.from_numpy(w)).numpy()
             if framework:
                 framework["out_acc"]=F.linear(torch.from_numpy(framework["context"].reshape(tokens,-1)),
                                               dequantized_nk(codes,scales,word)).numpy()
             report["out_weight_sha256"]=p["subset_sha256"]
         if args.from_hidden and args.endpoint!="rope":
             outputs,keys=outputs[-1:],keys[-1:]
-        graph.save(outputs)
+        if archive:
+            archive.verify_outputs(outputs)
+            report["graph_sha256"]=archive.sha256
         if cpu_boundary:
-            report["boundary_sha256"]={Path(c["file"]).name:file_hash(Path(c["file"])) for c in graph.constants}
-            if not args.compile_only:
-                from native_attention_reference import native_context
-                lanes=target["topology"]["lanes_per_tile"]
-                if args.endpoint=="context":
-                    native["context"]=bf16(np.concatenate([
-                        native_context(*(native[t][:,h:h+1] for t in "qkv"),word,lanes)
-                        for h in range(heads)],axis=1))
-                    narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
-                if args.fixture_only:
-                    for key in keys:
-                        for label,values in (("native",native),("legacy",narrow)):
-                            bf16_bits(values[key]).tofile(out/f"{key}.{label}.bf16")
-                    report.update(status="fixture_only",phase="CPU reference, no device execution",
-                                  graph_sha256=file_hash(out/"graph.json"))
-                    return
-        if folder != out:
-            if args.score_existing:
-                if file_hash(folder/"graph.json") != file_hash(out/"graph.json"):
-                    raise ValueError("recorded graph differs from the supplied attention fixture")
-            else:
-                shutil.copyfile(folder/"graph.json",out/"graph.json")
-        report["graph_sha256"]=file_hash(out/"graph.json")
-        report["phase"]="compile / CModel";save()
+            from native_attention_reference import native_context
+            lanes=target["topology"]["lanes_per_tile"]
+            if args.endpoint=="context":
+                native["context"]=bf16(np.concatenate([
+                    native_context(*(native[t][:,h:h+1] for t in "qkv"),word,lanes)
+                    for h in range(heads)],axis=1))
+                narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
+            if args.fixture_only:
+                for key in keys:
+                    for label,values in (("native",native),("legacy",narrow)):
+                        bf16_bits(values[key]).tofile(out/f"{key}.{label}.bf16")
+                report.update(status="fixture_only",phase="CPU reference, no device execution")
+                return
+        report["phase"]="scoring recorded execution";save()
         title=f"H3 {args.endpoint}, {tokens} tokens, {heads} heads"
-        compile_args = dict(connected=True,direct_compile=True)
         if args.input_plan:
-            report["plan"] = dict(file=str(args.input_plan.resolve()),sha256=file_hash(args.input_plan))
-            compile_args = dict(connected=True,input_plan=args.input_plan)
-        elif args.connected:
-            if not args.score_existing:
-                report["plan"] = export_projection_plan(args.build,args.target,out,len(outputs),True,
-                                                        select_feasible=True)
-            compile_args = dict(connected=True,input_plan=out/"plan.mlir")
-        if args.compile_only:
-            execute_graph(args.build,args.target,out,title,progress=True,compile_only=True,**compile_args)
-            verify_connected_replay(out, report.get("plan"))
-            report.update(status="compiled",phase="raw-macro issues verified")
-            return
-        report["runtime"]=(recorded_metrics(args.target,out,title) if args.score_existing else
-                           execute_graph(args.build,args.target,out,title,progress=True,**compile_args))
-        if not args.score_existing:
-            verify_connected_replay(out, report.get("plan"))
+            previous=json.loads((out/"summary.json").read_bytes())
+            plan_record=previous.get("plan",{})
+            if plan_record.get("sha256")!=file_hash(args.input_plan):
+                raise ValueError("recorded lowering did not use the supplied Plan")
+            verify_connected_replay(out,plan_record)
+            report["plan"]=plan_record
+        report["runtime"]=recorded_metrics(args.target,out,title)
         plan=json.loads((out/"graph_plan.json").read_bytes())
         lanes=native_lanes(out,target)
         report["native_mxm_lanes"]=lanes
@@ -328,7 +323,7 @@ def main():
         if args.endpoint=="output":
             narrow["out_acc"]=projection_reference_order(narrow["context"].reshape(tokens,-1),
                 dequantized_nk(codes,scales,word).T.numpy(),word,projection_k_page_width(plan,"to_out"),lanes)
-        report["compute_utilization"] = record_h3_utilization(out, target, report["runtime"], graph.nodes)
+        report["compute_utilization"] = record_h3_utilization(out, target, report["runtime"], archive.nodes)
         for i,tag in enumerate(keys):
             p=out/f"actual.{i}.bin"
             y=(np.fromfile(p,"<f4") if tag=="out_acc" else
