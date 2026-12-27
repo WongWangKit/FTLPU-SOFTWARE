@@ -113,6 +113,33 @@ def check_device(stats):
     require(type(host) in (str, int) and str(host) == "0", "missing or nonzero host_operations")
 
 
+def check_qwen25_native(metrics, tokens):
+    """Check the current writes separately from the unchanged cache prefix."""
+    require(tokens in (1, 32), "unexpected Qwen2.5 invocation size")
+    validate_numbers(metrics)
+    check_device(metrics)
+    states = metrics.get("state_metrics")
+    require(isinstance(states, dict), "missing Qwen2.5 cache comparisons")
+    for name in ("hidden", "key_cache", "value_cache"):
+        values = metrics.get("metrics") if name == "hidden" else states.get(name)
+        count = tokens * (1536 if name == "hidden" else 256)
+        require(isinstance(values, dict) and values.get("values") == count
+                and type(values.get("mismatches")) is int and 0 <= values["mismatches"] <= .001 * count
+                and type(values.get("mae")) in (float, int) and 0 <= values["mae"] <= .075
+                and type(values.get("max_error")) in (float, int) and 0 <= values["max_error"] <= 32,
+                f"invalid {name} comparison")
+        if name == "hidden":
+            require(type(values.get("p99")) in (float, int) and 0 <= values["p99"] <= .5,
+                    "invalid hidden p99")
+            continue
+        require(values.get("native_bit_mismatches") == 0 and values.get("tail_nonzero_words") == 0,
+                f"inexact native {name} or changed unused words")
+        if tokens == 1:
+            prefix = values.get("prefix")
+            require(isinstance(prefix, dict) and prefix.get("tokens") == 32
+                    and prefix.get("byte_mismatches") == 0, f"missing or changed {name} prefix")
+
+
 def check_comparisons(metrics, required, *, error, limit, cosine, inclusive=False):
     """Use caller-owned limits, never those supplied by a result file."""
     validate_numbers(metrics)

@@ -764,22 +764,16 @@ if(Python3_Interpreter_FOUND)
         qwen2_5_1_5b_decoder_layer_decode_cmodel_test
         COMMAND
             ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_1_5b_decode_cmodel_test.py
-            --opt $<TARGET_FILE:ftlpu_opt>
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen2_5_native_cache_test.py
             --compile $<TARGET_FILE:ftlpu_compile>
-            --runtime-test $<TARGET_FILE:compiled_qwen_real_decoder_layer_runtime_test>
-            --icu-export $<TARGET_FILE:ftlpu_icu_program_export>
-            --input ${CMAKE_CURRENT_SOURCE_DIR}/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir
+            --runner $<TARGET_FILE:compiled_stage_file_runner>
+            --exporter $<TARGET_FILE:ftlpu_icu_program_export>
             --target-config ${FTLPU_HARDWARE_CONFIG}
-            --weight-bank 1
-            --past-len 32
-            --current-len 1
-            --kv-cache-capacity 256
-            --output-dir ${CMAKE_SOURCE_DIR}/results/qwen2_5_decoder_layer_decode
+            --suite decode
+            --out ${CMAKE_SOURCE_DIR}/results/qwen2_5_decoder_layer_decode
         DEPENDS
-            ftlpu_opt
             ftlpu_compile
-            compiled_qwen_real_decoder_layer_runtime_test
+            compiled_stage_file_runner
             ftlpu_icu_program_export
         USES_TERMINAL)
     add_custom_target(

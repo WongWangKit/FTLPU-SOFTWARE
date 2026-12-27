@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 import tempfile
@@ -23,7 +24,7 @@ class EntryPointTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.target = self.root / 'hardware.json'
-        self.target.write_text('{"clock":500}', encoding='utf-8')
+        self.target.write_text('{"clock":500,"sxm":{"transpose_architecture":"fifo"}}', encoding='utf-8')
         self.args = SimpleNamespace(all=False, model=None, suite='prefill',
             build_dir=self.root/'build with spaces', config='Release',
             target_config=self.target, output_root=self.root/'results',
@@ -59,18 +60,267 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(command[command.index('--result-dir')+1], str(out))
         self.assertIn('--no-pipeline', command)
 
-    def test_prefill_compiles_directly_without_layout_regression_assertions(self):
+    def test_qwen25_compile_only_still_compiles_without_runtime(self):
+        self.args.suite = 'compile'
         plan = entry.commands(self.args, 'qwen2_5_1_5b', self.root/'out', self.root/'work')
-        self.assertEqual([phase for phase, _ in plan], ['compile', 'fixture', 'cmodel'])
+        self.assertEqual([phase for phase, _ in plan], ['compile'])
         self.assertEqual(plan[0][1][0], str(entry.executable(self.args.build_dir,'Release','compile')))
         self.assertEqual(plan[0][1][-1], 'on')
-        # The numerical harness validates K/V state as well as the layer output.
         command = plan[0][1]
         self.assertEqual(command[command.index('--kv-cache-capacity') + 1], '256')
         self.assertEqual(command[command.index('--sxm-architecture') + 1], 'fifo')
-        self.assertEqual(plan[-1][1][0],str(entry.executable(self.args.build_dir,'Release','decode')))
-        self.assertEqual(plan[-1][1][-1],str(self.root/'out/fixture'))
-        self.assertFalse(any('pipeline_test.py' in arg for _, cmd in plan for arg in cmd))
+        self.assertEqual(entry.tool_keys('qwen2_5_1_5b', 'compile'), {'compile'})
+
+    def test_qwen25_uses_target_sxm_for_prefill_decode_and_evidence(self):
+        for architecture in ('mem-buffered', 'fifo'):
+            self.target.write_text(json.dumps({'sxm': {'transpose_architecture': architecture}}))
+            for suite in ('prefill', 'decode'):
+                with self.subTest(architecture=architecture, suite=suite):
+                    self.args.suite = suite
+                    def stop(command, log, env):
+                        log.write_text('mock stop')
+                        return 1
+                    with patch.object(entry, 'execute', side_effect=stop) as execute, \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        result = entry.run_case(self.args, 'qwen2_5_1_5b')
+                    execute.assert_called_once()
+                    self.assertEqual(result['sxm_architecture'], architecture)
+                    command, _, env = execute.call_args.args
+                    self.assertEqual(env['FTLPU_QWEN_SXM_ARCHITECTURE'], architecture)
+                    self.assertEqual(env['FTLPU_TRACE_QWEN_FINAL'], '1')
+                    self.assertEqual(env['FTLPU_SESSION_BENCHMARK'], '1')
+                    self.assertEqual(command[command.index('--target-config') + 1], str(self.target))
+                    self.assertIn('qwen2_5_native_cache_test.py', ' '.join(command))
+                    self.assertEqual(command[command.index('--suite') + 1], suite)
+                    self.assertEqual(command[command.index('--projection-rope-overlap') + 1], 'on')
+                    self.assertEqual(command[command.index('--runner') + 1],
+                                     str(entry.executable(self.args.build_dir, 'Release', 'stage')))
+                    self.assertIn('--no-pipeline', command)
+                    self.assertNotIn('--exporter', command)
+                    self.assertEqual(entry.tool_keys('qwen2_5_1_5b', suite, False), {'compile', 'stage'})
+                    self.assertEqual(entry.tool_keys('qwen2_5_1_5b', suite), {'compile', 'stage', 'export'})
+
+    def decode_cli(self):
+        compiler = SCRIPT.parents[1]/'compiler'
+        source = compiler/'examples/qwen2_5_1_5b_decoder_layer/decoder_layer_decode1.kernel.mlir'
+        spec = importlib.util.spec_from_file_location(
+            'decode_test', compiler/'tests/qwen2_5_1_5b_decode_cmodel_test.py')
+        decode = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(decode)
+        return decode, source
+
+    def test_decode_uses_unmodified_one_token_kernel_and_raw_ws_planning(self):
+        decode, source = self.decode_cli()
+        for arch in ('fifo', 'mem-buffered'):
+            with self.subTest(architecture=arch):
+                self.target.write_text(json.dumps({'sxm': {'transpose_architecture': arch}}))
+                out = self.root/arch
+                args = ['decode', '--input', str(source), '--output-dir', str(out),
+                        '--target-config', str(self.target), '--compile', 'compile', '--opt', 'opt',
+                        '--compile-only']
+                with patch.object(sys, 'argv', args), patch.object(decode, 'run', side_effect=StopIteration) as call:
+                    with self.assertRaises(StopIteration):
+                        decode.main()
+                command = call.call_args.args[0]
+                self.assertEqual(Path(command[command.index('--input') + 1]).read_bytes(), source.read_bytes())
+                self.assertEqual(command[command.index('--icu-compression') + 1], 'raw-macro')
+                self.assertEqual(command[command.index('--decode-current-len') + 1], '1')
+                self.assertEqual('--sxm-architecture' in command, arch == 'fifo')
+
+    def test_legacy_decode_runtime_is_only_available_for_is(self):
+        decode, source = self.decode_cli()
+        args = ['decode', '--input', str(source), '--output-dir', str(self.root/'old'),
+                '--target-config', str(self.target), '--compile', 'compile', '--opt', 'opt',
+                '--runtime-test', 'runner', '--icu-export', 'export']
+        for policy in ('auto', 'ws'):
+            with self.subTest(policy=policy), patch.object(sys, 'argv', args+['--mxm-execution', policy]), \
+                    contextlib.redirect_stderr(io.StringIO()) as error, patch.object(decode, 'run') as run:
+                with self.assertRaises(SystemExit):
+                    decode.main()
+                self.assertIn('qwen2_5_native_cache_test.py', error.getvalue())
+                run.assert_not_called()
+        with patch.object(sys, 'argv', args+['--mxm-execution', 'is']), \
+                patch.object(decode, 'run', side_effect=StopIteration) as run:
+            with self.assertRaises(StopIteration):
+                decode.main()
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index('--mxm-execution')+1], 'is')
+
+    def test_native_buckets_are_compile_only_without_legacy_executables(self):
+        import build_qwen2_5_decode_buckets as buckets
+        import select_qwen2_5_decode_bucket as selector
+        out = self.root/'buckets'
+        args = ['buckets', '--target-config', str(self.target), '--opt', str(self.target),
+                '--compile', str(self.target), '--past-lengths', '32', '--output-dir', str(out)]
+
+        def generate(command):
+            destination = Path(command[command.index('--output-dir')+1])
+            destination.mkdir(parents=True)
+            if '--compile-only' in command:
+                (destination/'decoder.ftlpu').write_bytes(b'native')
+
+        with patch.object(sys, 'argv', args), patch.object(buckets, 'checked', side_effect=generate) as calls, \
+                contextlib.redirect_stdout(io.StringIO()):
+            buckets.main()
+        command = calls.call_args_list[0].args[0]
+        self.assertIn('--compile-only', command)
+        self.assertNotIn('--runtime-test', command)
+        self.assertNotIn('--icu-export', command)
+        manifest = out/'manifest.json'
+        self.assertTrue(json.loads(manifest.read_bytes())['compile_only'])
+        with patch.object(sys, 'argv', ['select', '--manifest', str(manifest), '--past-len', '32']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            selector.main()
+        self.assertTrue(json.loads(output.getvalue())['compile_only'])
+
+    def test_qwen25_refuses_sxm_override(self):
+        self.args.sxm_architecture = 'mem-buffered'
+        for suite in ('prefill', 'decode'):
+            self.args.suite = suite
+            with self.assertRaisesRegex(ValueError, 'differs from target'):
+                entry.commands(self.args, 'qwen2_5_1_5b', self.root/'out', self.root/'work')
+
+    def run_native_qwen25(self, suite, *, pipeline=True, change=None):
+        self.target.write_text(json.dumps(dict(target=dict(name='test-target'),
+                                              sxm=dict(transpose_architecture='mem-buffered'))))
+        self.args.suite, self.args.no_pipeline = suite, not pipeline
+        decode = suite == 'decode'
+        rows = 1 if decode else 32
+
+        def mock_backend(command, log, env):
+            folder = log.parent
+            log.write_text('mock native execution')
+            (folder/'device.ftlpu').write_bytes(suite.encode('ascii'))
+            summary = dict(status='passed', suite=suite, execution_epochs=2, host_operations=0,
+                           program_sha256=entry.digest(folder/'device.ftlpu'),
+                           sxm_architecture='mem-buffered',
+                           metrics=dict(values=rows*1536, mismatches=0, max_error=.01, mae=.001, p99=.01),
+                           state_metrics={})
+            (folder/'result.0.bin').write_bytes(b'\x01' * (rows*1536*2))
+            for kind in ('key', 'value'):
+                name = f'result.state.kv.{kind}.bin'
+                state = b'\x02' * (256*256*2)
+                (folder/name).write_bytes(state)
+                metrics = dict(values=rows*256, mismatches=0, max_error=.01, mae=.001,
+                               native_bit_mismatches=0, tail_nonzero_words=0)
+                if decode:
+                    (folder/'prefix').mkdir(exist_ok=True)
+                    (folder/'prefix'/name).write_bytes(state)
+                    metrics['prefix'] = dict(tokens=32, byte_mismatches=0)
+                summary['state_metrics'][kind+'_cache'] = metrics
+            if pipeline:
+                (folder/'result.runtime.ftlpu').write_bytes(b'actual native image')
+                (folder/'pipeline.csv').write_text('resource,start,end\nSession.Invocation,0,5\n')
+                (folder/'pipeline.html').write_text('viewer fixture')
+                for block in range(2):
+                    directory = folder/'icu'/str(block)
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory/'index.csv').write_text('file,active\nprogram.csv,1\n')
+                    (directory/'program.csv').write_text('# target=test-target\nopcode\nCompute\n')
+            if change:
+                change(folder, summary)
+            (folder/'summary.json').write_text(json.dumps(summary))
+            return 0
+
+        with patch.object(entry, 'execute', side_effect=mock_backend) as execute, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = entry.run_case(self.args, 'qwen2_5_1_5b')
+        execute.assert_called_once()
+        command = execute.call_args.args[0]
+        self.assertEqual('--exporter' in command, pipeline)
+        self.assertEqual('--no-pipeline' in command, not pipeline)
+        return result
+
+    def test_qwen25_native_runtime_evidence(self):
+        for suite in ('prefill', 'decode'):
+            with self.subTest(suite=suite):
+                report = self.run_native_qwen25(suite)
+                self.assertEqual(report['status'], 'passed', report.get('error'))
+                self.assertEqual(report['active_programs'], 2)
+                self.assertEqual(report['artifacts']['pipeline_csv'], 'pipeline.csv')
+                for name in ('numeric', 'state', 'pipeline', 'icu'):
+                    self.assertEqual(report['checks'][name], 'passed')
+        numeric = self.run_native_qwen25('decode', pipeline=False)
+        self.assertEqual(numeric['status'], 'numeric_only')
+        self.assertTrue(numeric['numeric_passed'])
+        self.assertEqual(numeric['checks']['icu'], 'not_requested')
+
+    def test_mem_configuration_reuses_only_complete_native_qwen25_runs(self):
+        import run_mem_configuration_tests as mem
+        build = self.root/'bin'
+        program = build/'compiler/ftlpu-compile'
+        program.parent.mkdir(parents=True)
+        program.write_bytes(b'compiler')
+        prefill = self.root/mem.CASES['Q25-P']
+        for case, suite in (('Q25-P', 'prefill'), ('Q25-D', 'decode')):
+            report = self.run_native_qwen25(suite)
+            out = self.root/mem.CASES[case]
+            shutil.copytree(report['results'], out)
+            if case == 'Q25-D':
+                shutil.copytree(prefill, out/'prefix', dirs_exist_ok=True)
+            target = json.loads(self.target.read_bytes())
+            target['mem'] = dict(slices_per_hemisphere=32)
+            self.target.write_text(json.dumps(target))
+            receipt = dict(status='passed', toolchain=str(build.resolve()), target_sha256=mem.sha(self.target),
+                           executables={str(program.relative_to(build)): mem.sha(program)})
+            (self.root/(case+'.run.json')).write_text(json.dumps(receipt))
+            args = ['mem', '--target-config', str(self.target), '--toolchain', str(build),
+                    '--slices', '32', '--case', case, '--output-root', str(self.root)]
+            with self.subTest(case=case), patch.object(mem, 'acquire_case_lock', return_value=(None, True)), \
+                    patch.object(mem.time, 'time', return_value=0), patch.object(sys, 'argv', args), \
+                    patch.object(mem.subprocess, 'run', side_effect=StopIteration) as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                mem.main()
+                run.assert_not_called()
+                # A waiting invocation must run again if the selected image was replaced.
+                (out/'device.ftlpu').write_bytes(b'changed')
+                with self.assertRaises(StopIteration):
+                    mem.main()
+                (out/'device.ftlpu').write_bytes(suite.encode('ascii'))
+        summary = mem.read_receipt(out/'summary.json')
+        for name in ('prefix/device.ftlpu', 'prefix/summary.json', 'prefix/icu/1/index.csv',
+                     'icu/1/program.csv', 'pipeline.csv', 'result.runtime.ftlpu', 'result.0.bin',
+                     'prefix/result.state.kv.value.bin'):
+            with self.subTest(incomplete=name):
+                file = out/name
+                original = file.read_bytes()
+                damage = b'' if name == 'result.runtime.ftlpu' else b'bad'
+                file.write_bytes(bytes(len(original)) if '.state.kv.' in name else damage)
+                self.assertFalse(mem.reusable_qwen25(out, summary, 'decode', target))
+                file.write_bytes(original)
+        self.assertTrue(mem.reusable_qwen25(out, summary, 'decode', target))
+
+    def test_qwen25_native_rejects_missing_blocks_or_misleading_evidence(self):
+        for change in (lambda out, row: (out/'icu/1/index.csv').unlink(),
+                       lambda out, row: (out/'prefix/result.state.kv.value.bin').write_bytes(bytes(256*256*2)),
+                       lambda out, row: row['state_metrics']['key_cache'].update(values=33*256),
+                       lambda out, row: row['state_metrics']['key_cache'].update(mismatches=1),
+                       lambda out, row: row['state_metrics']['value_cache'].update(native_bit_mismatches=1),
+                       lambda out, row: row['state_metrics']['key_cache'].update(tail_nonzero_words=1),
+                       lambda out, row: row['metrics'].update(p99=.51),
+                       lambda out, row: row.update(sxm_architecture='fifo'),
+                       lambda out, row: row.update(host_operations=1)):
+            with self.subTest(change=change):
+                report = self.run_native_qwen25('decode', change=change)
+                self.assertEqual(report['status'], 'incomplete', report.get('error'))
+
+    def test_hardware_check_passes_configured_timing_to_standalone_generator(self):
+        generator = self.root/'cmake/FTLPUHardwareConfig.cmake'
+        generator.parent.mkdir()
+        generator.touch()
+        self.args.build_dir.mkdir()
+        for timing, detailed in (('FLAT', 'OFF'), ('BANKED', 'ON')):
+            (self.args.build_dir/'CMakeCache.txt').write_text(
+                f'CMAKE_COMMAND:FILEPATH=cmake\nFTLPU_CMODEL_DIR:PATH={self.root}\n'
+                f'FTLPU_DDR_TIMING:STRING={timing}\nFTLPU_DETAILED_DMA:BOOL={detailed}\n')
+            def generate(command, **kwargs):
+                self.assertIn('-DFTLPU_DDR_TIMING=' + timing, command)
+                self.assertIn('-DFTLPU_DETAILED_DMA=' + detailed, command)
+                header = next(c.split('=', 1)[1] for c in command if c.startswith('-DFTLPU_CHECK_HEADER='))
+                Path(header).write_text('generated')
+                return SimpleNamespace(returncode=0)
+            with patch.object(entry.subprocess, 'run', side_effect=generate):
+                self.assertEqual(entry.render_hardware_header(self.target, self.args.build_dir), 'generated')
 
     def test_local_pinned_checkpoint_is_not_redownloaded(self):
         self.args.suite = 'official'
@@ -127,7 +377,7 @@ class EntryPointTests(unittest.TestCase):
             self.assertEqual(entry.check_runtime_target(self.args,['qwen2_5_1_5b'],check_binaries=False), [])
 
     def test_doctor_rejects_unverifiable_or_stale_runtime(self):
-        binary = entry.executable(self.args.build_dir, self.args.config, 'decode')
+        binary = entry.executable(self.args.build_dir, self.args.config, 'stage')
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b'old runtime')
         issues = entry.check_runtime_target(self.args,['qwen2_5_1_5b'])
@@ -141,7 +391,7 @@ class EntryPointTests(unittest.TestCase):
         self.assertTrue(any('may be stale' in issue for issue in issues), issues)
 
     def test_frozen_runtime_requires_matching_source_and_copy_hashes(self):
-        binary = entry.executable(self.args.build_dir, self.args.config, 'decode')
+        binary = entry.executable(self.args.build_dir, self.args.config, 'stage')
         binary.parent.mkdir(parents=True)
         source_build = self.root/'original build'
         source = source_build/'runtime'/binary.name

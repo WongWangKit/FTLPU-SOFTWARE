@@ -39,8 +39,7 @@ def main() -> None:
     parser.add_argument(
         "--input",
         type=Path,
-        default=repo / "results" / "qwen2_5_decoder_layer_decode"
-        / "decoder.kernel.mlir",
+        default=repo / "compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_decode1.kernel.mlir",
     )
     parser.add_argument(
         "--target-config",
@@ -51,17 +50,9 @@ def main() -> None:
     parser.add_argument(
         "--compile", type=Path, default=build / "compiler" / "ftlpu-compile.exe"
     )
-    parser.add_argument(
-        "--runtime-test",
-        type=Path,
-        default=build / "runtime"
-        / "compiled_qwen_real_decoder_layer_runtime_test.exe",
-    )
-    parser.add_argument(
-        "--icu-export",
-        type=Path,
-        default=build / "runtime" / "ftlpu_icu_program_export.exe",
-    )
+    # Accept old invocation scripts. Neither executable participates in compilation.
+    parser.add_argument("--runtime-test", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--icu-export", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     lengths = sorted(set(args.past_lengths))
@@ -82,8 +73,6 @@ def main() -> None:
         args.target_config,
         args.opt,
         args.compile,
-        args.runtime_test,
-        args.icu_export,
     ):
         if not path.is_file():
             raise FileNotFoundError(path)
@@ -107,10 +96,6 @@ def main() -> None:
                 str(args.opt),
                 "--compile",
                 str(args.compile),
-                "--runtime-test",
-                str(args.runtime_test),
-                "--icu-export",
-                str(args.icu_export),
                 "--input",
                 str(args.input),
                 "--target-config",
@@ -143,6 +128,7 @@ def main() -> None:
         buckets.append(
             {
                 "past_len": past_len,
+                "compile_only": True,
                 "current_len": 1,
                 "position_offset": past_len,
                 "resident_kv_tokens": past_len + 1,
@@ -155,7 +141,8 @@ def main() -> None:
     manifest = {
         "schema_version": 1,
         "model": "Qwen2.5-1.5B decoder layer",
-        "decode_layout": "native4",
+        "decode_layout": "native_attention",
+        "compile_only": True,
         "selection_policy": "exact_past_length",
         "past_length_alignment": ALIGNMENT,
         "current_len": 1,

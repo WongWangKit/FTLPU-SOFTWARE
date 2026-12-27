@@ -7,6 +7,7 @@ Each MEM configuration owns a separate fixed result directory.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -17,6 +18,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import model_evidence as evidence
+
 CASES = {
     'Q25-P': 'qwen25_prefill', 'Q25-P-PLANAR': 'qwen25_planar_prefill', 'Q25-D': 'qwen25_decode',
     'Q35-L': 'qwen35_linear', 'Q35-F': 'qwen35_full_attention',
@@ -32,6 +36,50 @@ CASES = {
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_receipt(path):
+    """An interrupted writer may leave a missing or incomplete receipt."""
+    try:
+        receipt = json.loads(path.read_bytes())
+        return receipt if isinstance(receipt, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def reusable_qwen25(out, summary, suite, hardware):
+    """Decode consumes the device prefill from this same invocation."""
+    runs = [(out, summary, suite)]
+    if suite == 'decode':
+        runs.append((out/'prefix', read_receipt(out/'prefix/summary.json'), 'prefill'))
+    try:
+        for folder, row, stage in runs:
+            epochs = row.get('execution_epochs')
+            if (row.get('status') != 'passed' or row.get('suite') != stage
+                    or row.get('sxm_architecture') != hardware['sxm']['transpose_architecture']
+                    or type(epochs) is not int or epochs < 1
+                    or row.get('program_sha256') != sha(evidence.checked_file(folder/'device.ftlpu'))):
+                return False
+            evidence.checked_file(folder/'result.runtime.ftlpu')
+            rows = 32 if stage == 'prefill' else 1
+            evidence.check_qwen25_native(row, rows)
+            if evidence.checked_file(folder/'result.0.bin').stat().st_size != rows * 1536 * 2:
+                return False
+            for name in ('result.state.kv.key.bin', 'result.state.kv.value.bin'):
+                state = evidence.checked_file(folder/name)
+                if state.stat().st_size != 256 * 256 * 2:
+                    return False
+                if stage == 'decode':
+                    size = 32 * 256 * 2
+                    if state.read_bytes()[:size] != (folder/'prefix'/name).read_bytes()[:size]:
+                        return False
+        for folder, row, _ in runs:
+            evidence.trace(folder/'pipeline.csv')
+            for block in range(row['execution_epochs']):
+                evidence.icu(folder/'icu'/str(block)/'index.csv', target=hardware['target']['name'])
+    except (OSError, ValueError, csv.Error, evidence.MissingEvidence):
+        return False
+    return True
 
 
 def acquire_case_lock(path):
@@ -82,17 +130,21 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if waited:
         prior_path=result_root/(a.case+'.run.json')
-        prior=json.loads(prior_path.read_text()) if prior_path.exists() else {}
-        summary=json.loads((out/'summary.json').read_text()) if (out/'summary.json').exists() else {}
+        prior=read_receipt(prior_path)
+        summary=read_receipt(out/'summary.json')
         reusable=prior.get('status')=='passed' and summary.get('status')=='passed'
         reusable &= prior_path.is_file() and prior_path.stat().st_mtime>=requested_at
         reusable &= prior.get('toolchain')==str(toolchain) and prior.get('target_sha256')==sha(target)
         reusable &= bool(prior.get('executables')) and all((toolchain/name).exists() and sha(toolchain/name)==value
             for name,value in prior.get('executables',{}).items())
-        expected=summary.get('program_sha256',summary.get('compiler_binary_sha256',summary.get('signatures',{}).get('program')))
-        program=out/('decoder_layer.ftlpu' if a.case=='Q35-L' else 'program.ftlpu')
-        reusable &= bool(expected) and program.is_file() and sha(program)==expected
-        reusable &= (out/'runtime.pipeline.csv').is_file() and (out/'runtime_icu_programs/index.csv').is_file()
+        if a.case in ('Q25-P', 'Q25-D'):
+            suite = 'decode' if a.case == 'Q25-D' else 'prefill'
+            reusable = reusable and reusable_qwen25(out, summary, suite, hardware)
+        else:
+            expected=summary.get('program_sha256',summary.get('compiler_binary_sha256',summary.get('signatures',{}).get('program')))
+            program=out/('decoder_layer.ftlpu' if a.case=='Q35-L' else 'program.ftlpu')
+            reusable &= bool(expected) and program.is_file() and sha(program)==expected
+            reusable &= (out/'runtime.pipeline.csv').is_file() and (out/'runtime_icu_programs/index.csv').is_file()
         if summary.get('state_source'):
             reusable &= all((Path(summary['state_source'])/name).is_file() and sha(Path(summary['state_source'])/name)==value
                 for name,value in summary.get('state_sha256',{}).items())
@@ -107,10 +159,8 @@ def main():
     compiler = toolchain / 'compiler' / ('ftlpu-compile' + extension)
     opt = compiler.with_name('ftlpu_opt' + extension)
     runner = toolchain / 'runtime' / ('compiled_stage_file_runner' + extension)
-    qwen_runner = runner.with_name('compiled_qwen_real_decoder_layer_runtime_test' + extension)
     exporter = runner.with_name('ftlpu_icu_program_export' + extension)
     py = sys.executable
-    example = ROOT / 'compiler/examples/qwen2_5_1_5b_decoder_layer/decoder_layer_seq32.kernel.mlir'
     def script(name, *args):
         return [py, str(ROOT / 'compiler/tests' / name), *map(str, args)]
     common = ['--build-dir', toolchain, '--target-config', target, '--output-dir', out]
@@ -121,28 +171,13 @@ def main():
           '--model-config', ROOT / 'results/deepseek_v41_flash_assessment/official_config.json']
     env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
     env['FTLPU_SESSION_PROGRESS'] = '1'
-    if a.case == 'Q25-P':
-        binary = out / 'decoder_layer.ftlpu'
-        commands = [script('qwen2_5_1_5b_prefill_cmodel_fixture.py', '--output-dir', out / 'fixture'),
-            list(map(str, [compiler, '--input', example, '--output', binary,
-                '--target-config', target, '--weight-bank', '1', '--kv-cache-capacity', '256',
-                '--icu-compression', 'raw-macro', '--mxm-execution', 'ws', '--ffn-schedule', 'fused',
-                '--attention-schedule', 'tail', '--projection-rope-overlap', 'off', '--sxm-architecture', 'wide'])),
-            list(map(str, [qwen_runner, binary, out / 'fixture'])),
-            list(map(str, [exporter, out / 'linked.ftlpu', out / 'runtime_icu_programs',
-                '--compute-imem-segments', '--pre-execution-dir', out / 'pre_execution_programs']))]
-        env.update(FTLPU_QWEN_SXM_ARCHITECTURE='wide',
-            FTLPU_QWEN_PIPELINE_CSV=str(out / 'runtime.pipeline.csv'),
-            FTLPU_QWEN_C2C_LINKED_BINARY=str(out / 'linked.ftlpu'),
-            FTLPU_QWEN_C2C_PRE_EXECUTION_DIR=str(out / 'pre_execution_programs'),
-            FTLPU_QWEN_KV_DUMP_DIR=str(out / 'kv'), FTLPU_TRACE_QWEN_FINAL='1')
+    if a.case in ('Q25-P', 'Q25-D'):
+        env['FTLPU_SESSION_BENCHMARK'] = '1'
+        commands = [script('qwen2_5_native_cache_test.py', '--compile', compiler,
+            '--runner', runner, '--exporter', exporter, '--target-config', target, '--out', out,
+            '--suite', 'prefill' if a.case == 'Q25-P' else 'decode')]
     elif a.case == 'Q25-P-PLANAR':
         commands = [script('qwen2_5_planar_decoder_layer_test.py', *common)]
-    elif a.case == 'Q25-D':
-        commands = [script('qwen2_5_1_5b_decode_cmodel_test.py', '--opt', opt,
-            '--compile', compiler, '--runtime-test', qwen_runner, '--icu-export', exporter,
-            '--input', example, '--target-config', target, '--output-dir', out,
-            '--mxm-execution', 'ws', '--sxm-architecture', 'wide', '--projection-rope-overlap', 'off')]
     elif a.case == 'Q35-L':
         commands = [script('qwen3_5_resident_decoder_layer_test.py', *q35,
             '--package', ROOT / 'results/qwen3_5_0_8b_decoder_layer_prefill/package',
@@ -184,8 +219,7 @@ def main():
     # Compare generated physical headers before any numerical test. The formal
     # model entries also keep their normal ABI and hardware validation checks.
     doctor = [py, str(ROOT / 'tools/run_model_tests.py'), 'doctor', '--model', 'qwen2_5_1_5b',
-              '--suite', 'prefill', '--build-dir', str(toolchain), '--target-config', str(target),
-              '--sxm-architecture', 'wide']
+              '--suite', 'prefill', '--build-dir', str(toolchain), '--target-config', str(target)]
     record = dict(case=a.case, slices_per_hemisphere=a.slices,
         started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), status='running',
         target_config=str(target), target_sha256=sha(target), toolchain=str(toolchain),

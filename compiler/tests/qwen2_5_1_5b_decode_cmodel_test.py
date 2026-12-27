@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Build and run one Qwen2.5-1.5B decode token through ICU/CModel."""
+"""Compile Qwen2.5 decode buckets and run the legacy IS test.
+
+Native WS numerical tests use qwen2_5_native_cache_test.py with a device prefix.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +11,12 @@ import csv
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from device_target import sxm_architecture
 
 
 def run(
@@ -55,16 +61,44 @@ def verify_raw_staging_extent(stream_text: str, schedule_text: str, current_len:
         raise AssertionError('WS decode has no raw Q/K MEM domain to validate')
 
 
+def verify_resident_decode(stream_text, schedule, command, binary, args):
+    """Resident attention carries row extents in its seven projection routes."""
+    for field, expected in (("m", [1] * 7), ("stripe_rows", [1] * 7),
+                            ("k", [1536] * 6 + [8960]),
+                            ("n", [1536, 256, 256, 1536, 8960, 8960, 1536])):
+        values = [int(x) for x in re.findall(rf"\b{field} = (\d+) : i64", stream_text)]
+        if values != expected:
+            raise AssertionError(f"invalid one-token {field} extents in resident routes: {values}")
+    for artifact, op in ((schedule, "ftlpu.schedule.device_task"), (command, "ftlpu.command.device_task")):
+        text = artifact.read_text(encoding="utf-8")
+        require(text, op, artifact)
+        require(text, 'implementation = "resident_attention"', artifact)
+        require(text, 'ftlpu.icu_compression = "raw-macro"', artifact)
+        require(text, f"ftlpu.decode_past_len = {args.past_len} : i64", artifact)
+        require(text, f"ftlpu.decode_current_len = {args.current_len} : i64", artifact)
+        require(text, f"ftlpu.kv_cache_capacity = {args.kv_cache_capacity} : i64", artifact)
+        require(text, 'weights = array<i64: 2, 3, 4, 5, 10, 11, 12>', artifact)
+        require(text, 'bias = array<i32: 6, 7, 8>', artifact)
+    plan = json.loads(Path(str(binary) + ".resource_plan.json").read_bytes())
+    if plan["strategy"] != "native_attention" or plan["native_blocks"] < 1 or plan["physical_weight_buffers"] < 1:
+        raise AssertionError("missing native attention or weight buffers")
+    image = binary.read_bytes()
+    for marker in (b"NMX2", b"NVX1", b"key_cache", b"value_cache"):
+        if marker not in image:
+            raise AssertionError(f"missing native decode image marker {marker!r}")
+
+
 def main() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt", type=Path, required=True)
     parser.add_argument("--compile", type=Path, required=True)
-    parser.add_argument("--runtime-test", type=Path, required=True)
-    parser.add_argument("--icu-export", type=Path, required=True)
-    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--runtime-test", type=Path, help="IS execution only")
+    parser.add_argument("--icu-export", type=Path, help="IS execution only")
+    parser.add_argument("--input", type=Path, required=True, help="one-token decoder Kernel IR")
     parser.add_argument("--target-config", type=Path, required=True)
-    parser.add_argument("--sxm-architecture", choices=('fifo',), default='fifo')
+    parser.add_argument("--sxm-architecture", choices=("fifo", "mem-buffered"),
+                        help="require the specified target SXM architecture")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -88,9 +122,18 @@ def main() -> None:
     )
     args = parser.parse_args()
     hardware = json.loads(args.target_config.read_text(encoding="utf-8"))
+    architecture = sxm_architecture(args.target_config)
+    if args.sxm_architecture and args.sxm_architecture != architecture:
+        parser.error(f"requested SXM {args.sxm_architecture} differs from target {architecture}")
     if args.mxm_execution == "auto":
         # Match the compiler's Auto policy: WS unless IS is explicitly chosen.
         args.mxm_execution = "ws"
+    if not args.compile_only:
+        if args.mxm_execution == "ws":
+            parser.error("WS buckets require --compile-only here. Run qwen2_5_native_cache_test.py "
+                         "--suite decode for native past32 device execution.")
+        if not args.runtime_test or not args.icu_export:
+            parser.error("IS execution requires --runtime-test and --icu-export")
     if args.past_len <= 0 or args.current_len <= 0:
         raise ValueError("decode lengths must be positive")
     if args.past_len % 32 != 0:
@@ -112,19 +155,15 @@ def main() -> None:
     kv_dump = args.output_dir / "kv"
     runtime_icu_programs = args.output_dir / "runtime_icu_programs"
     runtime_pipeline = args.output_dir / "pipeline.csv"
-    source = args.input.read_text(encoding="utf-8")
-    # Decode has one logical token. Keep the seq32 source as the prefill
-    # reference, but make the decode ABI and all current-token operations
-    # genuinely 1xH rather than hiding 31 padded rows in the public tensor.
-    source = source.replace("decoder_layer_seq32", "decoder_layer_decode1")
-    source = source.replace("tensor<32x", "tensor<1x")
-    source = source.replace("x32x", "x1x")
-    source = source.replace("tensor<12x1x32", "tensor<12x1x1")
-    source = source.replace("array<i64: 32,", "array<i64: 1,")
-    kernel_source.write_text(source, encoding="utf-8")
+    # Preserve the exact input in the run directory. The one-token
+    # fixture has its own ABI, including each projection's M dimension.
+    if args.input.resolve() != kernel_source.resolve():
+        shutil.copyfile(args.input, kernel_source)
 
     common = [
-        "--sxm-architecture", args.sxm_architecture,
+        *(["--sxm-architecture", "fifo"] if architecture == "fifo" else []),
+        # Match ftlpu-compile's resident WS ABI at the Kernel -> Plan boundary.
+        *(["--icu-compression", "raw-macro"] if args.mxm_execution == "ws" else []),
         "--mxm-execution", args.mxm_execution,
         "--ffn-schedule", "fused",
         "--projection-rope-overlap", args.projection_rope_overlap,
@@ -150,6 +189,7 @@ def main() -> None:
         str(args.compile), "--input", str(command),
         "--output", str(binary), "--input-stage", "command",
         "--icu-compression", "raw-macro",
+        *(["--verify-icu-issues"] if args.mxm_execution == "ws" else []),
         "--target-config", str(args.target_config),
         "--mxm-execution", args.mxm_execution,
         "--weight-bank", str(args.weight_bank),
@@ -158,54 +198,18 @@ def main() -> None:
 
     stream_text = stream.read_text(encoding="utf-8")
     if args.mxm_execution == "ws":
-        verify_raw_staging_extent(stream_text, schedule.read_text(encoding="utf-8"), args.current_len)
         require(stream_text, 'ftlpu.mxm_execution_policy = "ws"', stream)
         require(stream_text, "tensor<1x1536xbf16>", stream)
         command_text = command.read_text(encoding="utf-8")
         require(command_text, 'ftlpu.command_lowering = "direct"', command)
-        require(command_text, "ftlpu.command.macro", command)
-        require(command_text, "ftlpu.command.weight_page", command)
-        require(command_text, "ftlpu.command.native_vxm_program", command)
-        if args.compile_only:
-            print(f"Qwen2.5-1.5B WS decode compiled: {binary}", flush=True)
-            return
-        fixture_script = Path(__file__).with_name(
-            "qwen2_5_1_5b_decode_cmodel_fixture.py"
-        )
-        run([
-            sys.executable, str(fixture_script),
-            "--output-dir", str(fixture),
-            "--capacity", str(args.kv_cache_capacity),
-            "--past-len", str(args.past_len),
-        ], "generate-ddr-fixture")
-        runtime_environment = os.environ.copy()
-        runtime_environment["FTLPU_QWEN_SXM_ARCHITECTURE"] = args.sxm_architecture
-        runtime_environment["FTLPU_QWEN_C2C_LINKED_BINARY"] = str(
-            linked_binary.resolve()
-        )
-        runtime_environment["FTLPU_QWEN_C2C_PRE_EXECUTION_DIR"] = str(
-            pre_execution.resolve()
-        )
-        runtime_environment["FTLPU_QWEN_KV_DUMP_DIR"] = str(kv_dump.resolve())
-        runtime_environment["FTLPU_QWEN_PIPELINE_CSV"] = str(
-            runtime_pipeline.resolve()
-        )
-        run(
-            [str(args.runtime_test), str(binary), str(fixture)],
-            "icu-cmodel-decode",
-            environment=runtime_environment,
-        )
-        run([
-            str(args.icu_export), str(linked_binary), str(runtime_icu_programs),
-            "--compute-imem-segments",
-            "--pre-execution-dir", str(pre_execution),
-        ], "export-runtime-icu-programs")
-        print(
-            "Qwen2.5-1.5B WS ICU/CModel decode passed: "
-            f"past={args.past_len}, current={args.current_len}, "
-            f"capacity={args.kv_cache_capacity}, binary={binary}",
-            flush=True,
-        )
+        if 'implementation = "resident_attention"' in stream_text:
+            verify_resident_decode(stream_text, schedule, command, binary, args)
+        else:
+            verify_raw_staging_extent(stream_text, schedule.read_text(encoding="utf-8"), args.current_len)
+            require(command_text, "ftlpu.command.macro", command)
+            require(command_text, "ftlpu.command.weight_page", command)
+            require(command_text, "ftlpu.command.native_vxm_program", command)
+        print(f"Qwen2.5-1.5B WS decode compiled: {binary}", flush=True)
         return
     require(stream_text, f"ftlpu.decode_past_len = {args.past_len} : i64", stream)
     require(stream_text,
@@ -559,7 +563,7 @@ def main() -> None:
         "--past-len", str(args.past_len),
     ], "generate-ddr-fixture")
     runtime_environment = os.environ.copy()
-    runtime_environment["FTLPU_QWEN_SXM_ARCHITECTURE"] = args.sxm_architecture
+    runtime_environment["FTLPU_QWEN_SXM_ARCHITECTURE"] = architecture
     runtime_environment["FTLPU_QWEN_C2C_LINKED_BINARY"] = str(
         linked_binary.resolve()
     )

@@ -32,6 +32,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import model_evidence as evidence
 sys.path.insert(0, str(ROOT / 'compiler/tools'))
 from model_test_outputs import OutputContract, TestOutput
+sys.path.append(str(ROOT / 'compiler/tests'))
+from device_target import sxm_architecture
 
 ATTENTION_SUITES = ('attention-prefill', 'attention-decode')
 
@@ -103,8 +105,7 @@ def tool_keys(model, suite, pipeline=True):
         keys.add('graph')
         if suite != 'compile': keys.add('stage')
     elif model.startswith('qwen'):
-        if suite == 'decode': keys.update(('opt', 'decode', 'export'))
-        elif suite != 'compile': keys.add('decode' if model.startswith('qwen2') else 'qwen3')
+        if suite != 'compile': keys.add('stage' if model == 'qwen2_5_1_5b' else 'qwen3')
     elif suite == 'official': keys.add('dense')
     elif suite != 'compile': keys.add('dense')
     if pipeline and suite != 'compile' and model != 'qwen3_0_6b': keys.add('export')
@@ -142,7 +143,18 @@ def selected_models(a):
             raise ValueError(f'{model} does not support {a.suite}; supported: {CATALOG[model]["suites"] or "none"}')
     if a.checkpoint and len(models) != 1:
         raise ValueError('--checkpoint requires one model; use --checkpoint-root for a batch')
+    if getattr(a, 'sxm_architecture', None) == 'mem-buffered' and 'qwen3_5_0_8b' in models:
+        raise ValueError('The Qwen3.5 harness only accepts --sxm-architecture fifo')
     return list(dict.fromkeys(models))
+
+
+def qwen25_sxm(a):
+    """An explicit SXM request is a consistency check against the target."""
+    target = sxm_architecture(a.target_config)
+    requested = getattr(a, 'sxm_architecture', None)
+    if requested and requested != target:
+        raise ValueError(f'Qwen2.5 requested SXM {requested} differs from target {target}')
+    return target
 
 
 def needs_checkpoint(model, suite):
@@ -166,6 +178,10 @@ def output_contract(model, suite):
 
 
 def case_scope(model, suite):
+    if model == 'qwen2_5_1_5b' and suite in ('prefill', 'decode'):
+        return ('Qwen2.5-1.5B full-size synthetic W8A16 decoder layer, '
+                + ('seq32 prefill with K/V cache outputs' if suite == 'prefill'
+                   else 'one-token decode with 32 tokens of device-produced K/V history'))
     if suite in ATTENTION_SUITES:
         return ('GLM-4-9B attention core QK/softmax/PV; existing device-produced QKV fixture; '
                 + ('seq32 causal prefill, no new KV' if suite == 'attention-prefill'
@@ -192,7 +208,10 @@ def render_hardware_header(target, build):
                           'include("${FTLPU_GENERATOR}")\n'
                           'ftlpu_generate_hardware_config("${FTLPU_REQUESTED_CONFIG}" "${FTLPU_CHECK_HEADER}")\n',
                           encoding='utf-8')
-        process = subprocess.run([str(cmake), '-DFTLPU_GENERATOR='+str(generator.resolve()),
+        # Standalone cmake -P does not inherit the configured build's cache.
+        timing = [f'-D{key}={cache[key]}' for key in ('FTLPU_DDR_TIMING', 'FTLPU_DETAILED_DMA')
+                  if key in cache]
+        process = subprocess.run([str(cmake), *timing, '-DFTLPU_GENERATOR='+str(generator.resolve()),
             '-DFTLPU_REQUESTED_CONFIG='+str(target.resolve()), '-DFTLPU_CHECK_HEADER='+str(header),
             '-P', str(script)], text=True, encoding='utf-8', errors='replace',
             capture_output=True, timeout=30)
@@ -276,6 +295,11 @@ def check_environment(a, models, *, check_binaries=True):
     if a.download and importlib.util.find_spec('requests') is None:
         issues.append('Missing Python dependency: requests; python -m pip install requests')
     for model in models:
+        if model == 'qwen2_5_1_5b' and a.target_config.is_file():
+            try:
+                qwen25_sxm(a)
+            except (ValueError, KeyError, OSError) as error:
+                issues.append(f'Invalid Qwen2.5 SXM setting: {error}')
         if a.suite in ATTENTION_SUITES:
             fixture = getattr(a, 'fixture', None) or ROOT/('results/glm4_9b_prefill_attention_comparison/projections/fixture.npz'
                 if a.suite == 'attention-prefill' else 'results/glm4_9b_decoder_layer_decode_flash')
@@ -349,32 +373,32 @@ def commands(a, model, out, work):
         if a.suite == 'compile': command += ['--compile-only']
         elif not a.no_pipeline: command += ['--pipeline-csv', str(trace)]
         phases.append(('resident', command))
-    elif model.startswith('qwen'):
-        source = ROOT/'compiler/examples'/('qwen2_5_1_5b_decoder_layer' if model.startswith('qwen2') else 'qwen3_0_6b_decoder_layer')/'decoder_layer_seq32.kernel.mlir'
-        if a.suite == 'decode':
-            phases.append(('decode', python + [str(ROOT/'compiler/tests/qwen2_5_1_5b_decode_cmodel_test.py'),
-                '--opt',opt,'--compile',compiler,'--runtime-test',str(executable(a.build_dir,a.config,'decode')),
-                '--icu-export',str(executable(a.build_dir,a.config,'export')), '--input',str(source),
-                '--target-config',str(a.target_config),'--output-dir',str(out),
-                '--sxm-architecture',getattr(a,'sxm_architecture','fifo')]))
+    elif model == 'qwen2_5_1_5b' and a.suite in ('prefill', 'decode'):
+        qwen25_sxm(a)
+        command = python + [str(ROOT/'compiler/tests/qwen2_5_native_cache_test.py'),
+            '--compile', compiler, '--runner', str(executable(a.build_dir, a.config, 'stage')),
+            '--target-config', str(a.target_config), '--out', str(out), '--suite', a.suite,
+            '--projection-rope-overlap', a.projection_rope_overlap]
+        if a.no_pipeline:
+            command.append('--no-pipeline')
         else:
-            sxm = ['--sxm-architecture',getattr(a,'sxm_architecture','fifo')] if model.startswith('qwen2') else []
-            phases.append(('compile', [compiler, '--input',str(source),
-                '--output',str(out/'decoder_layer.ftlpu'),'--target-config',str(a.target_config),
-                '--weight-bank','1','--kv-cache-capacity','256',
-                '--icu-compression','raw-macro',
-                '--mxm-execution','ws','--ffn-schedule','fused','--attention-schedule','tail',
-                *sxm,
-                '--projection-rope-overlap',a.projection_rope_overlap]))
-            if a.suite != 'compile':
-                if model.startswith('qwen2'):
-                    phases.append(('fixture',python+[str(ROOT/'compiler/tests/qwen2_5_1_5b_prefill_cmodel_fixture.py'),
-                        '--output-dir',str(out/'fixture')]))
-                    phases.append(('cmodel',[str(executable(a.build_dir,a.config,'decode')),
-                        str(out/'decoder_layer.ftlpu'),str(out/'fixture')]))
-                else:
-                    phases.append(('cmodel', [str(executable(a.build_dir,a.config,'qwen3')),
-                                              str(out/'decoder_layer.ftlpu')]))
+            command += ['--exporter', str(executable(a.build_dir, a.config, 'export'))]
+        phases.append(('decode' if a.suite == 'decode' else 'cmodel', command))
+    elif model.startswith('qwen'):
+        examples = ROOT/'compiler/examples'/('qwen2_5_1_5b_decoder_layer' if model.startswith('qwen2') else 'qwen3_0_6b_decoder_layer')
+        source = examples/'decoder_layer_seq32.kernel.mlir'
+        architecture = qwen25_sxm(a) if model == 'qwen2_5_1_5b' else None
+        sxm = ['--sxm-architecture', 'fifo'] if architecture == 'fifo' else []
+        phases.append(('compile', [compiler, '--input',str(source),
+            '--output',str(out/'decoder_layer.ftlpu'),'--target-config',str(a.target_config),
+            '--weight-bank','1','--kv-cache-capacity','256',
+            '--icu-compression','raw-macro',
+            '--mxm-execution','ws','--ffn-schedule','fused','--attention-schedule','tail',
+            *sxm,
+            '--projection-rope-overlap',a.projection_rope_overlap]))
+        if a.suite != 'compile':
+            phases.append(('cmodel', [str(executable(a.build_dir,a.config,'qwen3')),
+                                      str(out/'decoder_layer.ftlpu')]))
     elif a.suite == 'official' or model == 'glm4_9b':
         # Pass exact paths so checkpoint directory names need not match model IDs.
         checkpoint = checkpoint_directory(a,model)
@@ -485,6 +509,53 @@ def collect_graph_cases(a, out, since=0):
     return cases
 
 
+def check_qwen25_output(report, out, since):
+    """Keep the generated prefix separate from the one-token comparison."""
+    result = report.get('native_reports', {}).get('summary.json', {})
+    evidence.require(report['runtime_attempted'] and result.get('suite') == report['suite'],
+                     'missing Qwen2.5 summary for this invocation')
+    evidence.require(result.get('sxm_architecture') == report['sxm_architecture'],
+                     'Qwen2.5 runtime SXM differs from the target')
+    evidence.require(result.get('numeric_passed', True) is True, 'failed Qwen2.5 comparison')
+    decode = report['suite'] == 'decode'
+    rows = 1 if decode else 32
+    evidence.check_qwen25_native(result, rows)
+    hidden = result.get('metrics')
+    states = result.get('state_metrics')
+    actual = evidence.checked_file(out/'result.0.bin', since)
+    evidence.require(actual.stat().st_size == rows * 1536 * 2, 'invalid hidden output size')
+    files = {}
+    for kind in ('key', 'value'):
+        name = kind + '_cache'
+        state = evidence.checked_file(out/f'result.state.kv.{kind}.bin', since)
+        evidence.require(state.stat().st_size == 256 * 256 * 2, f'invalid {name} capacity')
+        files[name] = state.name
+        if decode:
+            previous = evidence.checked_file(out/'prefix'/state.name, since)
+            size = 32 * 256 * 2
+            evidence.require(previous.stat().st_size == state.stat().st_size
+                             and previous.read_bytes()[:size] == state.read_bytes()[:size],
+                             f'changed {name} prefix bytes')
+    report.update(metrics=hidden, state_metrics=states)
+    report['artifacts'].update(hidden=actual.name, **files)
+    if decode:
+        report['artifacts']['prefill'] = 'prefix'
+    return True
+
+
+def check_qwen25_icu(report, out, since):
+    """The stage runner emits one ICU index per executed native block."""
+    summary = report['native_reports']['summary.json']
+    epochs = summary.get('execution_epochs')
+    evidence.require(type(epochs) is int and epochs > 0, 'no executed native blocks')
+    target = json.loads(Path(report['target_config']).read_bytes())['target']['name']
+    image = evidence.checked_file(out/'result.runtime.ftlpu', since)
+    report['active_programs'] = sum(evidence.icu(out/'icu'/str(i)/'index.csv', since, target=target)
+                                    for i in range(epochs))
+    report['artifacts'].update(linked_program=image.name, icu_programs='icu', native_blocks=epochs)
+    report['checks']['icu'] = 'passed'
+
+
 def run_case(a, model):
     out = result_directory(a, model).resolve()
     work = ((a.output_root/'_work'/model/a.suite) if a.output_root else ROOT/'tmp/model_tests'/model).resolve()
@@ -498,9 +569,11 @@ def run_case(a, model):
     temp = work/'_temp' if a.output_root else ROOT/'tmp/model_tests/_temp'
     temp.mkdir(parents=True,exist_ok=True)
     env = clean_environment(temp)
+    native_qwen = model == 'qwen2_5_1_5b' and a.suite in ('prefill', 'decode')
     if model == 'qwen2_5_1_5b':
-        env['FTLPU_QWEN_SXM_ARCHITECTURE'] = getattr(a, 'sxm_architecture', 'fifo')
-        env['FTLPU_QWEN_KV_DUMP_DIR'] = str(out/'kv')
+        env['FTLPU_QWEN_SXM_ARCHITECTURE'] = qwen25_sxm(a)
+        env['FTLPU_TRACE_QWEN_FINAL'] = '1'
+        env['FTLPU_SESSION_BENCHMARK'] = '1'
     official = needs_checkpoint(model,a.suite)
     report = dict(model=model,suite=a.suite,status='running',scope=case_scope(model,a.suite),
         weights='device_projection_fixture_w8a16' if a.suite in ATTENTION_SUITES else
@@ -508,7 +581,8 @@ def run_case(a, model):
         runtime_attempted=False,runtime_executed=False,numeric_passed=False,started_at=datetime.now(timezone.utc).isoformat(),
         target_config=str(a.target_config),target_sha256=digest(a.target_config),phases=[],artifacts={},results=str(out),
         output_contract=output_contract(model, a.suite),
-        sxm_architecture=getattr(a, 'sxm_architecture', 'fifo') if model in ('qwen2_5_1_5b','qwen3_5_0_8b') else None,
+        sxm_architecture=(getattr(a, 'sxm_architecture', 'fifo') if model == 'qwen3_5_0_8b'
+                          else env.get('FTLPU_QWEN_SXM_ARCHITECTURE')),
         entry_sha256=digest(Path(__file__)),
         output_contract_helper_sha256=digest(Path(__file__).resolve().parents[1]/'compiler/tools/model_test_outputs.py'))
     report['checks'] = dict(numeric='pending', state='pending', pipeline='pending',
@@ -529,7 +603,7 @@ def run_case(a, model):
         image.unlink()
     for name in ('index.csv','README.md'):
         (out/'icu_programs'/name).unlink(missing_ok=True)
-    if not a.no_pipeline:
+    if not a.no_pipeline and not native_qwen:
         trace = str(out/'runtime.pipeline.csv')
         env.update(FTLPU_DENSE_PIPELINE_CSV=trace, FTLPU_QWEN_PIPELINE_CSV=trace, FTLPU_QWEN_C2C_PIPELINE_CSV=trace,
                    FTLPU_QWEN_C2C_LINKED_BINARY=str(out/'linked.ftlpu'),
@@ -589,15 +663,18 @@ def run_case(a, model):
             if a.suite == 'compile':
                 report['status'] = 'compiled'
             else:
-                state = evidence.validate_output(report, out, since)
+                state = (check_qwen25_output(report, out, since) if native_qwen
+                         else evidence.validate_output(report, out, since))
                 report['runtime_executed'] = True
                 checks.update(numeric='passed', state='passed' if state else 'missing')
                 if a.suite == 'attention-prefill':
                     checks['state'] = 'not_required'
                 report['numeric_passed'] = state
                 report['status'] = 'numeric_only' if a.no_pipeline and not graph else 'passed'
+                if native_qwen and a.no_pipeline:
+                    checks.update(pipeline='not_requested', icu='not_requested')
             if not graph and not a.no_pipeline and a.suite!='compile':
-                trace=out/('pipeline.csv' if a.suite=='decode' else 'runtime.pipeline.csv')
+                trace=out/('pipeline.csv' if native_qwen or a.suite=='decode' else 'runtime.pipeline.csv')
                 if not trace.is_file(): raise RuntimeError('Runtime succeeded but requested pipeline CSV is missing')
                 evidence.trace(trace, since)
                 checks['pipeline'] = 'passed'
@@ -605,9 +682,11 @@ def run_case(a, model):
                 if not (out/'pipeline.html').is_file():
                     embedded_viewer(ROOT/'tools/pipeline_viewer',trace,out/'pipeline.html',CATALOG[model]['label'])
                 report['artifacts'].update(pipeline_csv=trace.name,pipeline_html='pipeline.html')
-                linked = next((p for p in (out/'linked.ftlpu',out/'decoder.linked.ftlpu',out/'resident.runtime.ftlpu') if p.is_file()),None)
-                evidence.require(linked, 'missing executed linked program')
-                if linked:
+                if native_qwen:
+                    check_qwen25_icu(report, out, since)
+                else:
+                    linked = next((p for p in (out/'linked.ftlpu',out/'decoder.linked.ftlpu',out/'resident.runtime.ftlpu') if p.is_file()),None)
+                    evidence.require(linked, 'missing executed linked program')
                     evidence.checked_file(linked, since)
                     export=[str(executable(a.build_dir,a.config,'export')),str(linked),str(out/'icu_programs'),
                             '--compute-imem-segments']
@@ -647,8 +726,8 @@ def main(argv=None):
     parser.add_argument('--build-dir',type=Path,default=default_build())
     parser.add_argument('--config',default='Release')
     parser.add_argument('--target-config',type=Path)
-    parser.add_argument('--sxm-architecture',choices=('fifo',), default='fifo',
-                        help='Match Qwen2.5/Qwen3.5 compiler layout and CModel SXM mode')
+    parser.add_argument('--sxm-architecture', choices=('fifo', 'mem-buffered'), default=argparse.SUPPRESS,
+                        help='Check Qwen2.5 target SXM or select the Qwen3.5 FIFO harness')
     parser.add_argument('--projection-rope-overlap', choices=('off', 'on'), default='off',
                         help='Qwen prefill/compile scheduling; fixed-port chain VXM baseline uses off')
     parser.add_argument('--output-root',type=Path,help='Override results as ROOT/model/suite')

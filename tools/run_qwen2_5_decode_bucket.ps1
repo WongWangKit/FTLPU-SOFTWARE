@@ -28,6 +28,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Decode bucket selection failed for past_len=$PastLen"
 }
 $selection = $selectionText | ConvertFrom-Json
+if ($selection.compile_only) {
+    throw "This WS bucket is compile-only. Use compiler/tests/qwen2_5_native_cache_test.py --suite decode for native past32 execution."
+}
 $arguments = @{
     Program = $selection.program
     Fixture = $selection.fixture
