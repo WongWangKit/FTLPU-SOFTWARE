@@ -673,6 +673,91 @@ public:
     nodes.push_back(std::move(n));
     return out;
   }
+  // Without a FIFO transpose there is no packed-to-scalar SXM macro.
+  // A depthwise filter has no inter-channel dependencies. Replicating its
+  // input and taps per channel lets the ordinary BF16 filter produce the
+  // scalar words required by a tokenwise recurrence, including its rounding.
+  std::optional<Tensor> lowerScalarFilter(fc::kernel::DepthwiseConv1DOp conv,
+      const std::string &name,const std::string &source,const Tensor &x,const Tensor &weight) {
+    const I word=target.memory().bytes_per_word, depth=target.memory().words_per_bank;
+    if(ftlpu::hw::config::kSxmUseFifo || word!=32 || distributedConvOutput ||
+       x.external() || x.dtype!="bf16" || x.shape.size()!=2 || x.refs.empty() ||
+       !weight.external() || weight.dtype!="bf16" || !weight.sourceContiguous ||
+       weight.shape!=V{x.shape[1],4} || x.shape[1]%word || conv.getActivation()!="none")
+      return {};
+    const I rows=x.shape[0], channels=x.shape[1], taps=weight.shape[1];
+    if(rows<=0 || channels<=0 || rows>depth-(taps-1)) return {};
+    auto isView=[](mlir::Operation *op) {
+      return llvm::isa<fc::kernel::SliceRowsOp,fc::kernel::ReshapeOp,
+                       fc::kernel::TransposeOp,fc::kernel::IndexedViewOp>(op);
+    };
+    mlir::Value edge=conv.getResult();
+    while(edge.hasOneUse()) {
+      auto *user=*edge.getUsers().begin();
+      if(!isView(user) || user->getNumOperands()!=1) return {};
+      edge=user->getResult(0);
+    }
+    if(edge.use_empty()) return {};
+    auto scan=llvm::dyn_cast<fc::kernel::GatedDeltaRuleOp>(*edge.getUsers().begin());
+    if(!scan || scan->getOperand(0)!=edge || scan->getOperand(1)!=edge ||
+       !llvm::all_of(edge.getUses(),[&](mlir::OpOperand &u) {
+         return u.getOwner()==scan.getOperation() && u.getOperandNumber()<2;
+       }) || scan->hasAttr("chunk_size") ||
+       !llvm::cast<mlir::RankedTensorType>(scan->getOperand(5).getType()).getElementType().isF32())
+      return {};
+    auto function=conv->getParentOfType<mlir::func::FuncOp>();
+    for(auto *op:{function.getOperation(),function->getParentOp()}) {
+      if(op->hasAttr("ftlpu.gdn_chunk_size"))return {};
+      if(auto policy=op->getAttrOfType<mlir::StringAttr>("ftlpu.gdn_prefill_strategy");
+         policy && policy.getValue()!="tokenwise")return {};
+    }
+    // Preserve logical external bindings, in particular the history state.
+    // Do not change the ingress of an activation shared with another operator.
+    const auto sources=x.refs.producers();
+    llvm::SmallDenseSet<mlir::Value,16> visited;
+    for(auto key:sources) {
+      const auto &join=nodes.at(key.first);
+      if(key.second || join.module || join.inputs.size()!=1 || join.mirroredJoin) return {};
+      const auto &v=join.inputs[0];
+      if(!v.external() || !v.sourceContiguous || v.dtype!="bf16" || v.shape.size()!=2 ||
+         v.shape[1]!=channels || v.size()>depth || v.constant>=I(function.getNumArguments()))
+        return {};
+      llvm::SmallVector<mlir::Value> work{function.getArgument(v.constant)};
+      while(!work.empty()) {
+        auto value=work.pop_back_val();
+        if(!visited.insert(value).second)continue;
+        for(auto *user:value.getUsers()) {
+          if(user==conv.getOperation() || llvm::isa<mlir::func::ReturnOp>(user))continue;
+          if(!isView(user))return {};
+          work.push_back(user->getResult(0));
+        }
+      }
+    }
+    const I tile=std::min<I>(fc::depthwiseConvBlocksPerEpoch(rows),depth/(rows+(taps-1)));
+    if(tile<=0 || sources.empty())return {};
+    for(auto key:sources)nodes[key.first].replicatedBf16Words=true;
+    std::vector<Tensor> pieces;
+    for(I first=0;first<channels;first+=tile) {
+      const I count=std::min(tile,channels-first), width=count*word;
+      V activations,weights,representatives;
+      for(I t=0;t<rows;++t)
+        for(I c=0;c<count;++c) {
+          activations.insert(activations.end(),word,t*channels+first+c);
+          representatives.push_back(t*width+c*word);
+        }
+      for(I c=first;c<first+count;++c)
+        for(I lane=0;lane<word;++lane)
+          for(I j=0;j<taps;++j)weights.push_back(c*taps+j);
+      Tensor out;out.dtype="bf16";out.shape={rows,width};
+      auto result=add(name+".scalar_words"+std::to_string(first),source,
+                      {view(x,activations,out.shape),view(weight,weights,{width,taps})},{out});
+      nodes.back().replicatedBf16Words=true;
+      pieces.push_back(view(result.front(),representatives,{rows,count}));
+    }
+    strategySelections.push_back(J{{"node",name},{"selected","depthwise_scalar_words"},
+        {"lanes",word},{"channels_per_tile",tile}});
+    return concat(pieces,1);
+  }
   // A feature slice can start inside a physical word (e.g. the second
   // half of a packed gated projection). Open aligned source words in the
   // FIFO, select whole feature rows, then pack them into destination lanes.
@@ -4746,9 +4831,15 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
         throw std::runtime_error("independent W8 domain mismatch");
     }
     planner.replayActivationPages=bool(suppliedPlan);
-    auto lowered = planner.lower(J{{"name",name ? name.getValue().str() : "region"+std::to_string(group)},
-                                  {"kernel",source}},std::move(args),std::move(results),privateProjection,
-                                  finalSumNarrowing.count(group)!=0);
+    const auto label=name ? name.getValue().str() : "region"+std::to_string(group);
+    std::vector<Tensor> lowered;
+    if(ops.size()==1 && args.size()==2 && selected==handoffProducers.end())
+      if(auto conv=llvm::dyn_cast<fc::kernel::DepthwiseConv1DOp>(ops.front()))
+        if(auto filter=planner.lowerScalarFilter(conv,label,source,args[0],args[1]))
+          lowered.push_back(std::move(*filter));
+    if(lowered.empty())
+      lowered = planner.lower(J{{"name",label},{"kernel",source}},std::move(args),std::move(results),
+                              privateProjection,finalSumNarrowing.count(group)!=0);
     if(selected!=handoffProducers.end())
       lowered[0]=reorderChannelAxis(lowered[0],normHandoffs.at(selected->second).logicalToPhysical,false);
     if(ops.size()==1 && handoffNorms.count(ops.front()))

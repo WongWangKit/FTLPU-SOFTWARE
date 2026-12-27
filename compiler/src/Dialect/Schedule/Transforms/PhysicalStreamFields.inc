@@ -820,6 +820,8 @@ void regionFields(PF &f, bool load, Node &n) {
   f.fieldIO(load, "state_head_index", n.stateHeadIndex);
   f.fieldIO(load, "ffn", n.ffn);
   f.fieldIO(load, "mirrored_join", n.mirroredJoin);
+  if (load ? bool(f.fields.get("replicated_bf16_words")) : n.replicatedBf16Words)
+    f.fieldIO(load, "replicated_bf16_words", n.replicatedBf16Words);
   f.fieldIO(load, "fifo_tile_train", n.fifoTileTrain);
   f.fieldIO(load, "fifo_local_rows", n.fifoLocalRows);
   f.fieldIO(load, "partition_query_ingress", n.partitionQueryIngress);

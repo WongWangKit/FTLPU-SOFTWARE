@@ -649,6 +649,8 @@ struct Node {
   I stateHeadIndex = -1;
   bool ffn = false;
   bool mirroredJoin = false;
+  // Scalar BF16 ingress, or a channel-wise filter preserving that replication.
+  bool replicatedBf16Words = false;
   bool fifoTileTrain = false;
   bool fifoLocalRows = false;
   bool partitionQueryIngress = false;

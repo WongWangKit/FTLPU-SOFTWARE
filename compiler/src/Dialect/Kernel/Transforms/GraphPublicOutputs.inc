@@ -488,7 +488,13 @@
             }
           }
         }
-        if(!p)p=allocate({-3,i},value,"west",packedPieces?1:-1,finalPrototype);
+        // A history suffix may span several scalar inputs. Keep one word
+        // per scalar so the next launch can consume the same DDR words.
+        const bool scalarPieces=value.dtype=="bf16" && llvm::all_of(value.refs,[&](const auto &ref) {
+          return planner.nodes.at(ref.node).replicatedBf16Words &&
+                 text(cache.at({ref.node,ref.output}),"kind")=="fp16_scalar_broadcast_planar";
+        });
+        if(!p)p=allocate({-3,i},value,"west",scalarPieces?0:packedPieces?1:-1,finalPrototype);
       }
       V exportedShape=value.shape;
       if (identity) {

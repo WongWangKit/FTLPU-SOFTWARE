@@ -793,7 +793,39 @@
       const Node *consumer=port.first>=0 && port.first<I(planner.nodes.size())
           ? &planner.nodes[port.first] : nullptr;
       const I reader=consumer && consumer->projectionPageSum ? consumer->pairedColumnReader : -1;
-      if(reader>=0 && reader<2 && port.second>=0 && port.second<2 &&
+      const auto &owner=planner.nodes.at(kv.first.first);
+      if(consumer && consumer->replicatedBf16Words && port.second==0) {
+        // C2C has already populated all lanes of each external scalar word.
+        // Validate the complete destination lane map before copying one word.
+        const auto &[ix,pos]=kv.second;
+        if(!owner.replicatedBf16Words || text(source,"kind")!="fp16_scalar_broadcast_planar" ||
+           text(dest,"kind")!="fp16_pair_planar" || value.shape.size()!=2 ||
+           value.shape[1]%word || ix.size()%word || wordPlaneCount(dest)!=2)
+          throw std::runtime_error("invalid scalar ingress for depthwise filter");
+        V reads,writes;
+        for(I i=0;i<I(ix.size());i+=word) {
+          if(pos[i]%word)throw std::runtime_error("unaligned depthwise scalar word");
+          for(I lane=0;lane<word;++lane)
+            if(ix[i+lane]!=ix[i] || pos[i+lane]!=pos[i]+lane)
+              throw std::runtime_error("incomplete depthwise scalar replication");
+          reads.push_back(ix[i]);
+          writes.push_back(pos[i]%value.shape[1]/word*value.shape[0]+pos[i]/value.shape[1]);
+        }
+        s.copy(source,dest,reads,writes);
+      } else if(owner.replicatedBf16Words && text(source,"kind")=="fp16_pair_planar") {
+        // Each ordinary channel-major filter word has identical lanes.
+        // Its chosen representative is lane zero, including repeated heads.
+        if(!consumer || !consumer->recurrent || port.second<0 || port.second>1 ||
+           text(dest,"kind")!="fp16_scalar_broadcast_planar" || producer.shape.size()!=2 ||
+           producer.shape[1]%word || wordPlaneCount(source)!=2)
+          throw std::runtime_error("invalid scalar reader for replicated filter output");
+        V reads;
+        for(I index:kv.second.first) {
+          if(index%word)throw std::runtime_error("unaligned replicated filter result");
+          reads.push_back(index%producer.shape[1]/word*producer.shape[0]+index/producer.shape[1]);
+        }
+        s.copy(source,dest,reads,kv.second.second);
+      } else if(reader>=0 && reader<2 && port.second>=0 && port.second<2 &&
           consumer->inputs.size()==2 && &value==&consumer->inputs[port.second] &&
           value.dtype=="f32" && value.shape.size()==2 && value.shape[1]==2*word &&
           producer.dtype=="f32" && text(source,"kind")=="fp32_hemisphere_pair_planar" &&

@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/model_package.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
+#include "../../src/runtime/stored_ddr_binding.hpp"
 #include "ftlpu/core/bf16.hpp"
 
 #include <algorithm>
@@ -26,6 +27,59 @@ namespace {
 using namespace ftlpu::software::runtime;
 
 void require(bool condition, const std::string& message);
+
+void test_scalar_ddr_handoff()
+{
+    StoredDdrBinding source;
+    auto& binding = source.binding;
+    binding.layout = BindingLayout::Fp16ScalarBroadcastPlanar;
+    binding.element_type = BindingElementType::BF16;
+    binding.shape = {3, 32};
+    binding.slices = {4, 5};
+    binding.address_stride = 1;
+    binding.instruction_count = 96;
+    binding.byte_size = 192;
+    binding.base_row = 8;
+    binding.hemisphere_mask = 1;
+    const auto width = source.hardware.bytes_per_word;
+    for (auto slice : binding.slices)
+        for (unsigned i = 0; i < 96; ++i)
+            source.words.emplace(StoredDdrBinding::Word{0, 0, slice, 8 + i},
+                                 (slice * 128 + i) * width);
+
+    auto dest = binding;
+    dest.slices = {6, 7};
+    dest.hemisphere_mask = 2;
+    dest.base_row = 13;
+    dest.shape[0] = 2;
+    dest.byte_size = 128;
+    dest.instruction_count = 64;
+    const auto plan = resolve_ddr_input(source, dest, source.hardware, 64);
+    require(plan.placements.size() == 2, "expected two scalar byte planes");
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& segment = plan.placements[i];
+        require(segment.vector_count == 64 && segment.hemisphere == 1
+                && segment.slice == 6 + i && segment.base_row == 13
+                && plan.addresses[i] == ((4 + i) * 128 + 32) * width,
+                "scalar broadcast DDR words do not match the stored row range");
+    }
+    auto reject = [&](const BinaryBinding& target) {
+        try {
+            resolve_ddr_input(source, target, source.hardware, 64);
+        } catch (const std::logic_error&) {
+            return;
+        }
+        throw std::runtime_error("invalid scalar DDR handoff accepted");
+    };
+    auto packed = dest;
+    packed.layout = BindingLayout::Fp16PairPlanar;
+    reject(packed);
+    auto malformed = dest;
+    malformed.shape[0] = 3;
+    reject(malformed);
+    source.words.erase({0, 0, 4, 40});
+    reject(dest);
+}
 
 void test_native_output_pieces()
 {
@@ -1062,6 +1116,11 @@ void test_partial_rope_bias()
 
 int main(int argc, char** argv)
 try {
+    test_scalar_ddr_handoff();
+    if (argc == 2 && std::string(argv[1]) == "--scalar-ddr-handoff") {
+        std::cout << "Scalar broadcast DDR handoff passed\n";
+        return 0;
+    }
     test_native_pair_direct_binding();
     if (argc==2 && std::string(argv[1])=="--native-pair-direct") {
         std::cout << "Native pair direct SRAM addresses and readback passed\n";

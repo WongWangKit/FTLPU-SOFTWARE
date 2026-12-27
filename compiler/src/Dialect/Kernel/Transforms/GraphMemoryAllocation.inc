@@ -62,15 +62,24 @@
     // queues only while the consuming filters run. Include every use
     // of this argument view, including repeated and parallel stages.
     if (key.first==-2 && prototype && text(prototype,"kind")=="fp16_depthwise_kernel4" &&
-        planner.isArgument(t) && t.sourceContiguous) {
+        planner.isArgument(t) && (t.sourceContiguous || !t.sourceView.empty())) {
       bool exact=true;
       for (I i=0;i<I(planner.nodes.size());++i) {
         const auto &reader=planner.nodes[i];
         for (I j=0;j<I(reader.inputs.size());++j) {
           const auto &arg=reader.inputs[j];
           if (!arg.external() || arg.constant!=t.constant) continue;
-          if (!arg.sourceContiguous) {exact=false;break;}
-          if (arg.sourceOffset>=t.sourceOffset+t.size() || t.sourceOffset>=arg.sourceOffset+arg.size()) continue;
+          if (t.sourceContiguous) {
+            if (!arg.sourceContiguous) {exact=false;break;}
+            if (arg.sourceOffset>=t.sourceOffset+t.size() || t.sourceOffset>=arg.sourceOffset+arg.size()) continue;
+          } else {
+            // A replicated coefficient tile gets its own upload, identified by
+            // the complete logical view used in GraphInputBinding. Equal views
+            // share the lease. Distinct views still reserve separate SRAM rows.
+            if (arg.sourceOffset!=t.sourceOffset || arg.sourceView!=t.sourceView ||
+                arg.dtype!=t.dtype || arg.shape!=t.shape) continue;
+            if (!reader.replicatedBf16Words || arg.sourceContiguous || j!=1) {exact=false;break;}
+          }
           if (!reader.module || reader.projectionConvGroup>=0 || j>=I(reader.in.size()) ||
               !reader.in[j] || text(reader.in[j],"kind")!="fp16_depthwise_kernel4" ||
               arg.sourceOffset!=t.sourceOffset || arg.shape!=t.shape) {exact=false;break;}

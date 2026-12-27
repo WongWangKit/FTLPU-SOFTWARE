@@ -86,7 +86,8 @@ LogicalResult PlanBufferOp::verify() {
     if (auto attr=(*this)->getAttr("c2c_ingress")) {
         auto shape=dyn_cast<DictionaryAttr>(attr);
         if (!shape || shape.get("layout")!=getLayoutAttr() || shape.get("hemisphere")!=getHemisphereAttr() ||
-            (getLayout()!="fp16_pair_planar" && getLayout()!="token_partition_east_first_planar" && getLayout()!="fp32_quad_planar") ||
+            (getLayout()!="fp16_pair_planar" && getLayout()!="fp16_scalar_broadcast_planar" &&
+             getLayout()!="token_partition_east_first_planar" && getLayout()!="fp32_quad_planar") ||
             (getHemisphere()!="east" && getHemisphere()!="west" && getHemisphere()!="both"))
             return emitOpError("invalid C2C ingress layout or ownership");
         auto pairs=shape.getAs<IntegerAttr>("word_groups"), rows=shape.getAs<IntegerAttr>("rows_per_group");
@@ -94,6 +95,9 @@ LogicalResult PlanBufferOp::verify() {
             (getLayout()=="fp32_quad_planar" ? (!getBuffer().getType().getElementType().isF32() ||
              pairs.getInt()!=1) : !getBuffer().getType().getElementType().isBF16()))
             return emitOpError("C2C ingress requires matching word geometry, precision and positive rows");
+        if (getLayout()=="fp16_scalar_broadcast_planar" &&
+            (pairs.getInt()!=1 || rows.getInt()!=getBuffer().getType().getNumElements()))
+            return emitOpError("scalar BF16 ingress requires one physical word per logical element");
     }
     for (auto field:{"rotary_source_word","normalization_source_word"}) if (auto attr=(*this)->getAttr(field)) {
         auto word=dyn_cast<IntegerAttr>(attr);

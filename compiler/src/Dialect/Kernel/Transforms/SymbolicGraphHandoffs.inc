@@ -871,7 +871,9 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
       auto owners=result.refs.producers();
       if (owners.size()>1 && llvm::is_contained(owners,key)) { retained=true; break; }
     }
-  const auto shape=fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
+  const auto shape=node.replicatedBf16Words ?
+      fc::plan::PlanarIngress{"fp16_scalar_broadcast_planar","west",1,value.size()} :
+      fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
       node.mirroredJoin?"both":node.headIngressArgument>=0 && !node.headIngressWest?"east":"west",
       1,value.shape[0]*((value.shape[1]+word-1)/word)} :
       fc::plan::planBf16Ingress(value.shape[0],((value.shape[1]+word-1)/word)*word,word,s.target.memory().sram_depth_rows,
@@ -1346,6 +1348,27 @@ llvm::StringRef planarOperandContract(I n,I i) const {
   const bool conv=i==0 && llvm::isa<fc::kernel::DepthwiseConv1DOp,fc::tensor::DepthwiseConv1DTaskOp>(reader)
                   && text(node.in[i],"kind")=="fp16_pair_planar";
   if (!projection && !vector && !conv) return {};
+  if (conv && node.replicatedBf16Words) {
+    // A scalar ingress word already contains all copies of its BF16 lane.
+    // Prove the whole word on every source edge, including history joins.
+    if (word<=0 || v.shape[1]%word || wordPlaneCount(node.in[i])!=2) return {};
+    for (const auto key:v.refs.producers()) {
+      if (key.first<0 || key.first>=n || key.second!=0 ||
+          !planner.nodes[key.first].replicatedBf16Words) return {};
+      auto home=symbolicIngress(key);
+      if (!home || text(home,"layout")!="fp16_scalar_broadcast_planar" ||
+          field(home,"word_groups")!=1) return {};
+    }
+    for (I j=0;j<v.size();j+=word) {
+      const auto first=v.refs[j];
+      if (first.index<0 || first.index>=planner.nodes[first.node].outputs[0].size()) return {};
+      for (I lane=1;lane<word;++lane) {
+        const auto ref=v.refs[j+lane];
+        if (ref.node!=first.node || ref.output!=first.output || ref.index!=first.index) return {};
+      }
+    }
+    return "gather_operand_planes";
+  }
   if (!conv && (word!=32 || v.shape[1]%word)) return {};
   if (conv && (v.shape[1]%word || llvm::any_of(v.refs.producers(),[&](Key src) {
         return src.first>=0 && planner.nodes[src.first].outputs[src.second].shape.back()%word;

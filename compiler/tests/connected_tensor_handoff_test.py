@@ -13,6 +13,14 @@ import re
 import subprocess
 import time
 
+from device_target import sxm_architecture
+
+
+def sxm_args(config):
+    # The explicit compiler flag only names FIFO. MEM buffering is selected
+    # by the hardware JSON and checked against the tool's physical target.
+    return ['--sxm-architecture', 'fifo'] if sxm_architecture(config) == 'fifo' else []
+
 
 def digest(path):
     with path.open('rb') as f:
@@ -26,7 +34,7 @@ def inputs(folder):
 def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream, logical_inputs=None):
     """Each transition runs in a new process. Only allocation sees the Kernel."""
     cmd = [str(opt.resolve()), '--target-config', str(config.resolve()),
-           '--sxm-architecture', 'fifo', '--mxm-execution', 'ws',
+           *sxm_args(config), '--mxm-execution', 'ws',
            '--icu-compression', 'raw-macro']
     commands = []
 
@@ -49,6 +57,17 @@ def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream,
             return [line.strip() for line in f if 'ftlpu.schedule.' in line]
 
     binding = ['--logical-input-list', str(logical_inputs)] if logical_inputs else []
+    # A broadcast input must reserve one word per element on both byte planes.
+    # Corrupt only the saved Plan in this negative test, never the Kernel.
+    text = plan.read_text(encoding='utf-8')
+    scalar = re.search(r'c2c_ingress = \{[^}]*layout = "fp16_scalar_broadcast_planar", '
+                       r'rows_per_group = ([0-9]+) : i64', text)
+    if scalar:
+        bad = out / 'wrong-scalar-extent.mlir'
+        bad.write_text(text[:scalar.start(1)] + str(int(scalar[1])+1) + text[scalar.end(1):],
+                       encoding='utf-8')
+        run('ftlpu-plan-to-tensor', bad, 'rejected-scalar.mlir', '--kernel-input', 'kernel.mlir',
+            *binding, reject=b'scalar BF16 ingress requires one physical word per logical element')
     run('ftlpu-plan-to-tensor', plan, 'tensor.mlir', '--kernel-input', 'kernel.mlir', *binding)
     run('ftlpu-tensor-to-schedule', 'tensor.mlir', 'paired.mlir')
     timed = schedule('paired.mlir')
@@ -134,7 +153,7 @@ def main():
     (out / 'kernel.mlir').write_text(kernel, encoding='utf-8')
     cmd = [str(args.compile.resolve()), '--input-stage', 'kernel', '--input', 'kernel.mlir',
            '--target-config', str(args.target_config.resolve()), '--icu-compression', 'raw-macro',
-           '--sxm-architecture', 'fifo', '--mxm-execution', 'ws', '--require-resolved-handoffs',
+           *sxm_args(args.target_config), '--mxm-execution', 'ws', '--require-resolved-handoffs',
            '--emit-device-tasks', '--verify-icu-issues', '--device-task-inputs', 'inputs.txt',
            '--output', 'tasks.json']
     if logical_inputs:

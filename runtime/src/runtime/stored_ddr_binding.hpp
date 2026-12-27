@@ -21,8 +21,19 @@ void visit_ddr_binding_words(const BinaryBinding& binding, const ExecutableHardw
     std::uint64_t logical_offset, F&& visit)
 {
     constexpr auto width = hw::kPhysicalVectorBytes;
-    if (binding.layout != BindingLayout::Fp16PairPlanar && binding.layout != BindingLayout::Fp32QuadPlanar)
-        throw std::invalid_argument("DDR handoff requires a dense planar compiler binding");
+    // Scalar broadcast already occupies a complete physical word per byte
+    // plane. Reuse the stored words only when the consumer requests the same
+    // layout and all lane labels match. DMA cannot expand a packed vector.
+    if (binding.layout == BindingLayout::Fp16ScalarBroadcastPlanar) {
+        if ((binding.element_type != BindingElementType::BF16 && binding.element_type != BindingElementType::F16)
+            || binding.slices.size() != 2 || binding.shape.size() != 2
+            || !binding.shape[0] || !binding.shape[1] || binding.byte_size % 2
+            || binding.byte_size / 2 / binding.shape[0] != binding.shape[1]
+            || binding.byte_size / 2 % binding.shape[0])
+            throw std::invalid_argument("invalid two-plane scalar broadcast DDR binding");
+    } else if (binding.layout != BindingLayout::Fp16PairPlanar && binding.layout != BindingLayout::Fp32QuadPlanar) {
+        throw std::invalid_argument("DDR handoff requires a supported planar compiler binding");
+    }
     if (binding.byte_size > std::numeric_limits<std::uint32_t>::max() ||
         logical_offset > std::numeric_limits<std::uint32_t>::max() - binding.byte_size)
         throw std::invalid_argument("DDR binding labels exceed uint32 range");
