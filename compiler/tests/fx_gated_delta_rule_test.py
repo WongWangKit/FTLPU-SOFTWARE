@@ -8,6 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from run_fx_device import run_device, verify_state_handoff
+from device_target import sxm_architecture
 
 
 class Recurrence(torch.nn.Module):
@@ -59,6 +60,7 @@ def main():
     args = parser.parse_args()
     if args.prefill_tokens < 2 or args.decode_steps < 1:
         parser.error("need at least two prefill tokens and one decode step")
+    arch = sxm_architecture(args.target)
     torch.manual_seed(args.seed)
     dim = args.dim
     model = Stateful(dim) if args.with_history else Recurrence()
@@ -81,7 +83,7 @@ def main():
         else:
             expected, reference = model(*inputs, reference)
         y, carry, *extra = run_device(model, (*inputs, state), build=args.build, target=args.target,
-                                      out=out, state=edges, connected=args.with_history)
+                                      out=out, state=edges, connected=args.with_history, expected_sxm=arch)
         if args.with_history:
             history = torch.frombuffer(bytearray(extra[0].read_bytes()), dtype=torch.bfloat16).reshape(3, dim)
             torch.testing.assert_close(history, reference_history, rtol=0, atol=0)
@@ -91,7 +93,8 @@ def main():
         print(t, errors, flush=True)
         torch.testing.assert_close(output, expected, rtol=0, atol=2e-5)
         torch.testing.assert_close(state, reference, rtol=0, atol=1e-6)
-        summary = dict(tokens=t, dim=dim, seed=args.seed, max_abs=errors, states=sorted(edges),
+        summary = dict(tokens=t, dim=dim, seed=args.seed, sxm_architecture=arch,
+                       max_abs=errors, states=sorted(edges),
                        output_mismatches=int((output != expected).sum()),
                        state_mismatches=int((state != reference).sum()))
         if args.with_history:
@@ -100,7 +103,8 @@ def main():
 
         if args.verify_ddr and previous is not None:
             verify_state_handoff(previous, out, build=args.build, target=args.target,
-                                 out=args.out / ("ddr" if step == 1 else f"ddr{step}"))
+                                 out=args.out / ("ddr" if step == 1 else f"ddr{step}"),
+                                 expected_sxm=arch)
         previous = out
 
 

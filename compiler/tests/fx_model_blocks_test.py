@@ -15,6 +15,7 @@ from ftlpu_frontend.block_linear import BlockLinear
 from native_vector_reference import native_silu
 from native_mxm_reference import ordered_native_gemm
 from deepseek_v41_pre_moe_module import PreMoE, synthetic_parameters
+from device_target import sxm_architecture
 from fx_gated_delta_rule_test import Recurrence, Stateful
 from frontend_h3_ffn_test import FeedForward
 from run_fx_device import run_device
@@ -116,6 +117,7 @@ def main():
     args = parser.parse_args()
     if args.decode_batch < 1:
         parser.error("--decode-batch must be positive")
+    arch = sxm_architecture(args.target)
     config = json.loads(args.target.read_text(encoding="utf-8-sig"))
     word = config["topology"]["tiles_per_slice"] * config["topology"]["lanes_per_tile"]
     failures = {}
@@ -127,7 +129,7 @@ def main():
             reference = model(*inputs)
             expected = reference if isinstance(reference, tuple) else (reference,)
             files = run_device(model, inputs, build=args.build, target=args.target, out=out,
-                               state=state, connected=True)
+                               state=state, connected=True, expected_sxm=arch)
             errors = []
             for file, ref in zip(files, expected, strict=True):
                 actual = torch.frombuffer(bytearray(file.read_bytes()), dtype=ref.dtype).reshape(ref.shape)
@@ -164,7 +166,8 @@ def main():
             if case == "ffn":
                 errors[0]["native_bit_mismatches"] = check_native_ffn(
                     model, inputs[0], files[0], word, config["topology"]["lanes_per_tile"])
-            (out/"summary.json").write_text(json.dumps(dict(case=case, status="passed", errors=errors), indent=2))
+            (out/"summary.json").write_text(json.dumps(dict(
+                case=case, status="passed", sxm_architecture=arch, errors=errors), indent=2))
             print(case, errors, flush=True)
         except Exception as exc:
             failures[case] = str(exc)

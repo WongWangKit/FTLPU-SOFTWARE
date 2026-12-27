@@ -11,6 +11,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "compiler/tools"))
+sys.path.insert(1, str(ROOT / "compiler/tests"))
+from device_target import sxm_architecture
 from ftlpu_frontend import export_model
 import model_evidence as proof
 import run_model_tests as runner
@@ -80,24 +82,34 @@ def _check_tasks(log, src, out, tools, env, target_name):
     return log, len(tasks), [src/"tasks.json", *images]
 
 
-def run_device(module, inputs, *, build, target, out, state=None, attention_precision=None,
-               connected=False, device_tasks=False):
-    """Return actual output files in ABI order. The caller must check numerical results."""
-    out = Path(out).resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    target = Path(target).resolve()
-    config = json.loads(target.read_text(encoding="utf-8-sig"))
-    arch = config["sxm"]["transpose_architecture"]
-    proof.require(arch == "fifo", "model regression requires FIFO")
-    connected = connected or device_tasks
-    tools = {name: runner.executable(Path(build).resolve(), "Release", name)
-             for name in ("opt", "compile", "package" if device_tasks else "stage", "export")}
-    args = SimpleNamespace(build_dir=Path(build).resolve(), config="Release", suite="special", target_config=target)
+def _runtime(build, target, out, names, expected_sxm):
+    # Dashboard probes require FIFO. Standalone tests can explicitly request
+    # the architecture from their hardware JSON, including mem-buffered.
+    arch = sxm_architecture(target)
+    proof.require(arch == expected_sxm, f"expected SXM {expected_sxm}, target specifies {arch}")
+    build = Path(build).resolve()
+    tools = {name: runner.executable(build, "Release", name) for name in names}
+    for path in tools.values():
+        proof.require(path.is_file(), f"missing device tool {path}")
+    args = SimpleNamespace(build_dir=build, config="Release", suite="special", target_config=target)
     issues = runner.check_runtime_target(args, [], required_tools=tools.keys())
     proof.require(not issues, " / ".join(issues))
+    out.mkdir(parents=True, exist_ok=False)
     env = runner.clean_environment(out)
     env = {k:v for k,v in env.items() if not k.startswith("FTLPU_")}
     env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=arch)
+    return tools, env, arch
+
+
+def run_device(module, inputs, *, build, target, out, state=None, attention_precision=None,
+               connected=False, device_tasks=False, expected_sxm="fifo"):
+    """Return actual output files in ABI order. The caller must check numerical results."""
+    out = Path(out).resolve()
+    target = Path(target).resolve()
+    config = json.loads(target.read_text(encoding="utf-8-sig"))
+    connected = connected or device_tasks
+    tools, env, arch = _runtime(build, target, out,
+        ("opt", "compile", "package" if device_tasks else "stage", "export"), expected_sxm)
     export_model(module.eval(), out, example_inputs=tuple(inputs), backend_tool=tools["opt"],
                  state=state, attention_precision=attention_precision, materialize_inputs=True)
     source = out / "model.kernel.mlir"
@@ -127,7 +139,8 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
         blocks = plan["native_blocks"]
         launches = blocks or 1
         export_programs(run, out, executed, blocks, config["target"]["name"])
-    proof.require(f"sxm_architecture={arch}" in log.split(), "runtime target mismatch")
+    proof.require({w for w in log.split() if w.startswith("sxm_architecture=")}
+                  == {f"sxm_architecture={arch}"}, "runtime target mismatch")
     proof.require("host_operations=0" in log.split(), "missing device-only execution evidence")
     stats = dict(word.split("=", 1) for word in log.split() if "=" in word)
     pages = blocks
@@ -147,6 +160,7 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
     if connected:
         artifacts.append(out/"graph_plan.json")
     runner.write_json(out/"execution.json", dict(
+        sxm_architecture=arch,
         source="torch.export", native_blocks=blocks, weight_pages=pages, execution_epochs=epochs, target=runner.digest(target),
         tools={k:runner.digest(v) for k,v in tools.items()},
         inputs=[runner.digest(Path(f)) for f in files],
@@ -227,7 +241,7 @@ def _ddr_words(path, direction, width):
     return words
 
 
-def verify_state_handoff(first, second, *continuations, build, target, out):
+def verify_state_handoff(first, second, *continuations, build, target, out, expected_sxm="fifo"):
     """Replay checked device runs on shared DDR, without host state injection."""
     sources = [Path(x).resolve() for x in (first, second, *continuations)]
     target, out = Path(target).resolve(), Path(out).resolve()
@@ -236,17 +250,14 @@ def verify_state_handoff(first, second, *continuations, build, target, out):
                   "longer state chains require device packages for all steps")
     tool = "package" if all(packages) else "stage"
     config = json.loads(target.read_text(encoding="utf-8-sig"))
-    arch = config["sxm"]["transpose_architecture"]
-    proof.require(arch == "fifo", "model regression requires FIFO")
-    tools = {k: runner.executable(Path(build).resolve(), "Release", k) for k in (tool, "export")}
-    out.mkdir(parents=True, exist_ok=False)
-    env = {k: v for k, v in runner.clean_environment(out).items() if not k.startswith("FTLPU_")}
-    env.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=arch,
-               FTLPU_FILE_RUNNER_TRACE_DDR_STORE_IMEM="1")
+    tools, env, arch = _runtime(build, target, out, (tool, "export"), expected_sxm)
+    env["FTLPU_FILE_RUNNER_TRACE_DDR_STORE_IMEM"] = "1"
     stages = []
     for step, src in enumerate(sources):
         directory = out/(("producer", "consumer")[step] if len(sources) == 2 else f"step{step}")
         meta = json.loads((src/"execution.json").read_bytes())
+        # Earlier execution records were exclusively FIFO.
+        proof.require(meta.get("sxm_architecture", "fifo") == arch, "state replay SXM mismatch")
         if tool == "package":
             proof.require({"model.ftlpum", "tasks.json"} <= meta["artifacts"].keys(), "missing verified package")
         proof.require(meta["target"] == runner.digest(target) and meta["source"] == "torch.export",
@@ -295,7 +306,8 @@ def verify_state_handoff(first, second, *continuations, build, target, out):
         else:
             options.extend([stage.src/"program.ftlpu", listing, stage.dst/"actual", stage.dst/"runtime.pipeline.csv"])
     log = _command(tools, env, out)(tool, "--package" if tool == "package" else "--handoff", *options)
-    proof.require(log.split().count(f"sxm_architecture={arch}") == len(stages), "inconsistent SXM architecture")
+    proof.require([w for w in log.split() if w.startswith("sxm_architecture=")]
+                  == [f"sxm_architecture={arch}"] * len(stages), "inconsistent SXM architecture")
     if tool == "stage":
         proof.require([w for w in log.split() if w.startswith("host_operations=")] ==
                       ["host_operations=0"]*len(stages), "unexpected host operation in DDR replay")
@@ -327,6 +339,7 @@ def verify_state_handoff(first, second, *continuations, build, target, out):
             proof.require(runner.digest(stage.dst/name) == stage.meta["artifacts"][name],
                           f"DDR replay differs from device reference for {stage.dst.name}/{name}")
     runner.write_json(out/"handoff.json", dict(
+        sxm_architecture=arch,
         target=runner.digest(target), tools={k: runner.digest(v) for k, v in tools.items()},
         executions=[runner.digest(src/"execution.json") for src in sources],
         states=sorted(stages[0].states), vector_bytes=width, outputs_identical=True,
