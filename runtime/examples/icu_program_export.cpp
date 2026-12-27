@@ -260,6 +260,9 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                     break;
                 case ftlpu::MemOpcode::Gather: row.opcode="MEM_GATHER_MACRO"; break;
                 case ftlpu::MemOpcode::Scatter: row.opcode="MEM_SCATTER_MACRO"; break;
+                case ftlpu::MemOpcode::DiagonalRead: row.opcode="MEM_DIAGONAL_READ_MACRO"; break;
+                case ftlpu::MemOpcode::DiagonalWrite: row.opcode="MEM_DIAGONAL_WRITE_MACRO"; break;
+                default: throw std::invalid_argument("unsupported MEM opcode in packed macro");
                 }
                 if (instruction.opcode==ftlpu::MemOpcode::Gather || instruction.opcode==ftlpu::MemOpcode::Scatter)
                     row.details+=" map_"+stream_description(instruction.map_stream_id().packed());

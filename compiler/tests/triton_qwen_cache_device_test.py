@@ -162,10 +162,14 @@ def execute(args, folder, bn, prefix=None):
     (folder / "run.log").write_text(subprocess.list2cmdline(list(map(str, runner))) + "\n" + log)
     assert not proc.returncode and "host_operations=0" in log, log
     if args.exporter:
+        sys.path.insert(0, str(COMPILER.parent / "tools"))
+        from model_evidence import icu
+        target = json.loads(args.target_config.read_bytes())["target"]["name"]
         epochs = int(re.search(r"execution_epochs=(\d+)", log)[1])
         for index in range(epochs):
             run(folder, f"icu{index}", [args.exporter, folder / "result.runtime.ftlpu",
                                        folder / "icu" / str(index), "--native-block", str(index)])
+            icu(folder / "icu" / str(index) / "index.csv", target=target)
 
 
 def summarize_chain(root, metrics):
@@ -232,9 +236,11 @@ def chain(args):
 def test(args):
     timings = {}
     root = args.output_dir.resolve()
-    for bn in (0, 64, 128):
-        pre, dec = [root / str(bn) / name for name in ("cache32", "decode1")]
-        pre.mkdir(parents=True, exist_ok=True)
+    native = getattr(args, "native_only", False)
+    for bn in ((0,) if native else (0, 64, 128)):
+        base = root if native else root / str(bn)
+        pre, dec = [base / name for name in ("cache32", "decode1")]
+        pre.mkdir(parents=True, exist_ok=not native)
         arrays = fixture(pre, True, True)
         x = decode_fixture(pre, dec)
         arrays[0] = np.concatenate([arrays[0], x])
@@ -245,6 +251,8 @@ def test(args):
             if bn:
                 assert (folder / "result.0.bin").read_bytes() == (
                     root / "0" / folder.name / "result.0.bin").read_bytes()
+    if native:
+        return
     winners = {case: min(scores, key=scores.get) for case, scores in timings.items()}
     (root / "tuning.json").write_text(json.dumps(dict(cycles_bytes=timings, best=winners), indent=2))
 
@@ -255,7 +263,18 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--decode-steps", type=int, choices=range(1, 33),
                         help="run one prefix and this many Decode steps in one ModelSession")
+    parser.add_argument("--native-only", action="store_true",
+                        help="run the compiler baseline with KV and Plan replay, without Triton tuning")
     args = parser.parse_args()
+    if args.native_only:
+        if not __debug__ or args.prepare or args.decode_steps or not args.exporter:
+            parser.error("--native-only requires assertions and an ICU exporter, without preparation or tuning")
+        from device_target import sxm_architecture
+        for key in list(os.environ):
+            if key.startswith("FTLPU_"):
+                del os.environ[key]
+        os.environ.update(FTLPU_FILE_RUNNER_MODEL_SESSION="1", FTLPU_SESSION_BENCHMARK="1",
+                          FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=sxm_architecture(args.target_config))
     if args.prepare:
         prepare(args.prepare)
     else:
