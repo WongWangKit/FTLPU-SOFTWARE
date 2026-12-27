@@ -75,6 +75,7 @@ def records(path):
 def verify(folder, config):
     import numpy as np
     import model_evidence
+    from analyze_runtime_pipeline import windows
     from lpu32_trace_utilization import measure_model_compute
 
     base = folder / "base"
@@ -98,7 +99,7 @@ def verify(folder, config):
     rows = records(trace)
 
     def events(name):
-        return [(int(row["start"]), int(row["end"])) for row in rows if row["resource"] == name]
+        return [interval for row in rows if row["resource"] == name for interval in windows(row)]
 
     require(events("ICU.ProgramLoad") and events("ICU.ProgramStart"), "missing physical ICU startup")
     ready = max(end for start, end in events("Session.Invocation"))
@@ -109,7 +110,7 @@ def verify(folder, config):
     hw = config["throughput"]
     usage = measure_model_compute(base, ready, hw["mxms_per_hemisphere"],
         hw.get("mxm_rows", word) * hw.get("mxm_columns", word),
-        {"projection": 32 * 64 * 256, "down": 32 * 256 * 128})
+        {"projection": 32 * 64 * 256, "down": 32 * 256 * 128}, vxm_slots=config["vxm"]["alus"])
     for name in ("compute_window", "input_to_output_ready"):
         w = usage[name]
         w["mxm_useful_mac_utilization"] = usage["logical_macs"] / (

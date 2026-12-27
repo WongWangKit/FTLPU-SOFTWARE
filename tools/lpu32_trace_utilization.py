@@ -5,9 +5,13 @@ import json
 import re
 from pathlib import Path
 
+# Runtime VXM.C<n> events report SL0 arithmetic stages, one per physical ALU.
+# The eight control queues each serve a pair of columns.
+LPU32_VXM_SLOTS = 16
+
 
 def vxm_bypass(detail):
-    if detail.startswith("native arithmetic "):
+    if re.search(r"(?:^|\s)native arithmetic ", detail):
         return False
     # A stitched trace may prefix the opcode with one or more stage names.
     prefix, marker, _ = detail.partition(" chain_depth=")
@@ -36,7 +40,7 @@ def measure(folder):
         previous = summary["compute_utilization"]
         return measure_model_compute(folder, summary["runtime"]["output_ready_cycle"],
                                      previous["mxms_per_hemisphere"], previous["macs_per_mxm_cycle"],
-                                     previous["logical_macs_by_op"], vxm_slots=previous.get("vxm_control_slots", 8))
+                                     previous["logical_macs_by_op"], vxm_slots=previous.get("vxm_control_slots", 8))  # Legacy summaries.
     if "hash_columns" in summary and "steps" in summary:
         stages = []
         for stage in summary["steps"]:
@@ -55,7 +59,7 @@ def measure(folder):
             if count != stage["tokens"] * summary["hash_columns"]:
                 raise ValueError("Ingress trace did not cover every lookup")
         cycles=sum(s["cycles"] for s in stages)
-        active=dict.fromkeys(["MXM.E0.Compute", "MXM.W0.Compute", *(f"VXM.C{i}" for i in range(8))], 0)
+        active=dict.fromkeys(["MXM.E0.Compute", "MXM.W0.Compute", *(f"VXM.C{i}" for i in range(LPU32_VXM_SLOTS))], 0)
         return dict(period_cycles=cycles, mxm=0., vxm=0., active=active,
                     input_to_output_ready=occupancy_window(active,0,cycles),
                     compute_window=dict(cycles=0,mxm=None,vxm=None),
@@ -122,7 +126,7 @@ def aggregate(stages, trace_end, ready_interval=None):
                 timeline_with_all_readbacks=trace_end, stages=stages)
 
 
-def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration=False,
+def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS,cold_duration=False,
                   trace_name="runtime.pipeline.csv"):
     input_markers = {"C2C.HostInput", "C2C.TableLookup", "C2C.StatePageIn"}
     if limit is None:
@@ -256,7 +260,7 @@ def net_mxm_budget(usage, minimum_percent):
 
 
 def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_per_mxm_cycle,
-                          logical_macs_by_op, *, vxm_slots=8):
+                          logical_macs_by_op, *, vxm_slots=LPU32_VXM_SLOTS):
     """Record runtime slot occupancy and logical model MACs per available peak MAC."""
     if macs_per_mxm_cycle < 1 or mxms_per_hemisphere < 1 or any(v < 0 for v in logical_macs_by_op.values()):
         raise ValueError("invalid MXM capacity or logical MAC count")
@@ -265,7 +269,10 @@ def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_
     active = usage["active"]
     mxm_count = sum(key.startswith("MXM.") for key in active)
     useful_macs = sum(logical_macs_by_op.values())
-    available_macs = mxm_count * macs_per_mxm_cycle * output_ready_cycle
+    wall = usage["input_to_output_ready"]
+    available_macs = mxm_count * macs_per_mxm_cycle * wall["cycles"]
+    usage.update(period_cycles=wall["cycles"], mxm=wall["mxm"], vxm=wall["vxm"])
+    usage["compute_window"]["outside_invocation_cycles"] -= wall["start_cycle"]
     issued_compute = sum(n for key, n in active.items() if key.startswith("MXM."))
     issued_macs = issued_compute * macs_per_mxm_cycle
     if useful_macs > issued_macs:
