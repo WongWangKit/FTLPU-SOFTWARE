@@ -42,13 +42,10 @@ struct C2cWeightPage {
     std::uint16_t bank{0};
     std::vector<C2cWeightSegment> segments{};
     // Ordinary westbound SR range used after the C2C receive lanes. When
-    // absent, the pager retains the target's conventional high stream range.
+    // absent, use the target's D wiring or its legacy high stream range.
     std::optional<std::uint16_t> fabric_stream_base{};
-    // Optional lane-to-SR mapping.  The C2C transport lane number and the
-    // ordinary West SR number are independent hardware fields, so a linked
-    // page may use any statically idle subset instead of waiting for one
-    // fixed contiguous range.  When present this takes precedence over
-    // fabric_stream_base and its size is the number of active C2C lanes.
+    // Optional ordered lease of reachable West SRs, overriding the base.
+    // On distributed targets a selected SR determines its physical D port.
     std::vector<std::uint16_t> fabric_streams{};
 };
 

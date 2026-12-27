@@ -40,10 +40,10 @@ inline std::size_t configure_host_input_routes(C2cWeightPage& page, std::size_t 
         throw std::logic_error("invalid host input fabric");
     const auto count = encodableC2cRoutes(configured);
     if (!count) throw std::logic_error("no encodable C2C input lane");
-    if (count < configured)
+    if (AxiProfile::distributed || count < configured)
         for (std::size_t lane = 0; lane < count; ++lane)
             page.fabric_streams.push_back(static_cast<std::uint16_t>(
-                hw::kWestStreams - configured + lane));
+                c2cDataStream(lane, hw::kWestStreams - configured + lane)));
     return count;
 }
 

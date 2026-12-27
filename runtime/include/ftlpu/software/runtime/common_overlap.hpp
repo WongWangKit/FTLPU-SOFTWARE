@@ -337,10 +337,11 @@ public:
         check_native_stop(stop);
         if (!mixed_floors_.empty()) earliest = std::max(earliest, mixed_floors_.at(stop));
         for (const auto q:queues) earliest=std::max(earliest,port_release(q,stop));
-        std::vector<std::uint64_t> available(streams_);
+        std::vector<std::uint64_t> available(streams_, std::numeric_limits<std::uint64_t>::max());
         for (std::size_t s=0;s<streams_;++s)
-            available[s]=std::max({earliest,release(stream_issues_[s],stop,guard_),
-                crossing_release(stream_spans_[s],stop,guard_)});
+            if (c2cCanUseDataStream(s, lanes_))
+                available[s]=std::max({earliest,release(stream_issues_[s],stop,guard_),
+                    crossing_release(stream_spans_[s],stop,guard_)});
         // All decoded native ports stay reserved up to the checked stop.
         // Never erase real stream or MEM reservations for a serial lease.
         for (const auto s : mixed_native_streams_)
@@ -384,7 +385,8 @@ public:
             if (port_release(q,stop)>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation MEM port");
         for (const auto s:streams)
-            if (s>=streams_ || ((frozen_ || launch < stop) && mixed_native_streams_.contains(s)) ||
+            if (s>=streams_ || !c2cCanUseDataStream(s, lanes_) ||
+                    ((frozen_ || launch < stop) && mixed_native_streams_.contains(s)) ||
                     std::max(release(stream_issues_[s],stop,guard_),
                     crossing_release(stream_spans_[s],stop,guard_))>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");

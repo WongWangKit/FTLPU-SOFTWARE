@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/common_transport_validation.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/icu/location.hpp"
@@ -50,7 +51,8 @@ std::vector<std::size_t> allocate_c2c_lanes(
 std::vector<std::size_t> resolve_fabric_streams(
     const C2cWeightPage& page, std::size_t hardwareLaneCount)
 {
-    if (hardwareLaneCount == 0 || hardwareLaneCount > hw::kWestStreams)
+    if (hardwareLaneCount == 0 || hardwareLaneCount > hw::kWestStreams ||
+        (AxiProfile::distributed && hardwareLaneCount > AxiProfile::data_ports))
         throw std::invalid_argument(
             "invalid C2C lane count for the ordinary SR fabric");
     if (!page.fabric_streams.empty()) {
@@ -61,10 +63,13 @@ std::vector<std::size_t> resolve_fabric_streams(
             page.fabric_streams.begin(), page.fabric_streams.end());
         std::ranges::sort(streams);
         if (streams.back() >= hw::kWestStreams
+            || !std::ranges::all_of(streams, [&](auto stream) {
+                return c2cCanUseDataStream(stream, hardwareLaneCount);
+            })
             || std::adjacent_find(streams.begin(), streams.end())
                 != streams.end())
             throw std::invalid_argument(
-                "C2C page fabric streams must be unique West SR indices");
+                "C2C page fabric streams must be unique reachable West SR indices");
         return std::vector<std::size_t>(
             page.fabric_streams.begin(), page.fabric_streams.end());
     }
@@ -75,8 +80,11 @@ std::vector<std::size_t> resolve_fabric_streams(
         throw std::out_of_range(
             "C2C fabric stream range is outside the ordinary west SR file");
     std::vector<std::size_t> streams(laneCount);
-    for (std::size_t lane = 0; lane < laneCount; ++lane)
-        streams[lane] = base + lane;
+    for (std::size_t lane = 0; lane < laneCount; ++lane) {
+        streams[lane] = c2cDataStream(lane, base + lane);
+        if (page.fabric_stream_base && streams[lane] != base + lane)
+            throw std::invalid_argument("C2C page requests a contiguous range outside the D port routes");
+    }
     return streams;
 }
 
@@ -92,6 +100,9 @@ void validate_weight_page(
         throw std::invalid_argument(
             "invalid C2C lane count for weight-page lowering");
     for (const auto& segment : page.segments) {
+        if (AxiProfile::distributed && (segment.ddr4_address % AxiProfile::beat ||
+                                      segment.ddr_vector_stride % AxiProfile::beat))
+            throw std::invalid_argument("C2C D load requires a beat-aligned address and stride");
         if (segment.bank != page.bank
             || segment.bank >= hw::kMemBanksPerSlice
             || segment.slice >= hw::kMemSliceColumns
@@ -468,8 +479,9 @@ C2cWeightPageIcuProgram lower_c2c_weight_page_to_icu(
     for (std::size_t segmentIndex = 0;
          segmentIndex < page.segments.size(); ++segmentIndex) {
         const auto& segment = page.segments[segmentIndex];
-        const auto lane = laneAssignments[segmentIndex];
-        const auto fabricStream = fabricStreams[lane];
+        const auto slot = laneAssignments[segmentIndex];
+        const auto fabricStream = fabricStreams[slot];
+        const auto lane = c2cDataLane(fabricStream, hardwareLaneCount, slot);
         const auto queue = InstructionControlUnit::mem_queue(
             segment.hemisphere, segment.slice, segment.bank);
         const auto group = segment.slice / hw::kMemSlicesPerGroup;
@@ -863,8 +875,16 @@ C2cWeightPageFence C2cWeightPager::schedule_common(
         for (const auto& segment : lowered.segments) {
             if (hemisphere_index(segment.hemisphere) != side) continue;
             auto& streams = fence.rx_streams[side];
-            if (segment.lane == streams.size()) streams.push_back(segment.fabric_stream);
-            if (segment.lane >= streams.size() || streams[segment.lane] != segment.fabric_stream)
+            // A distributed lease may start at D5 or use only D6/D7. Record
+            // actual routes, not a contiguous prefix of physical lane IDs.
+            if constexpr (AxiProfile::distributed) {
+                if (!c2cDataRoute(segment.lane, segment.fabric_stream))
+                    throw std::logic_error("unreachable C2C lane in a linked page");
+                if (std::ranges::find(streams, segment.fabric_stream) == streams.end())
+                    streams.push_back(segment.fabric_stream);
+            } else if (segment.lane == streams.size()) {
+                streams.push_back(segment.fabric_stream);
+            } else if (segment.lane > streams.size() || streams[segment.lane] != segment.fabric_stream)
                 throw std::logic_error("inconsistent C2C lane mapping within a linked page");
             append_c2c_endpoint(find_queue(binary, QueueKind::C2cRx, side)->commands, segment.rx);
             append_c2c_dma(find_queue(binary, QueueKind::C2cDma, side)->commands, segment.dma);

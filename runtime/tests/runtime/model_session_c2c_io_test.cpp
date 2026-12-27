@@ -1,4 +1,7 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
+#include "ftlpu/software/runtime/icu_program.hpp"
+#include "ftlpu/software/runtime/macro_queue_link.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include "ftlpu/core/bf16.hpp"
@@ -8,6 +11,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -68,6 +72,52 @@ std::vector<std::uint8_t> make_input()
     return result;
 }
 
+void test_session_target_abi()
+{
+    BinaryProgram program;
+    program.queues.push_back({QueueKind::Mem, 0,
+        {encode_icu_control_raw_word(IcuControlInstruction::Nop(3))}});
+    program.max_cycle = 4;
+    if (program.hardware.queue_control_version == 1) {
+        program.queue_link_source.queues = program.queues;
+        link_queue_controls(program, false);
+    }
+    ModelPackage package;
+    package.model_name = "session-transport-abi";
+    package.architecture = "test";
+    package.executables.push_back({"identity", program, {}});
+    package.invocations.push_back({"identity", 0, {}, {}, {}});
+    auto system = std::make_unique<C2cDmaSystem>();
+    ModelSession session(*system);
+    const auto reject = [&] {
+        bool rejected = false;
+        try { session.load(package); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected || system->cycle() || system->ddr4().read_bytes_transferred() ||
+            system->ddr4().write_bytes_transferred() || !system->can_load_program())
+            throw std::runtime_error("session did not reject a foreign ABI before dispatch");
+    };
+    // The queue linker must not replace an incompatible target identity.
+    auto& executable = package.executables.front();
+    executable.program.target_abi ^= 1;
+    reject();
+    executable.program = program;
+    // Lazy metadata and payload must agree even if both are valid in isolation.
+    const auto serialize = [&](const BinaryProgram& image) {
+        std::ostringstream bytes(std::ios::binary);
+        write_binary_program(image, bytes);
+        const auto encoded = bytes.str();
+        executable.serialized_program.assign(encoded.begin(), encoded.end());
+    };
+    auto other = program;
+    ++other.hardware.ddr_read_latency_cycles;
+    other.target_abi = executable_target_abi(other.hardware);
+    serialize(other);
+    reject();
+    serialize(program);
+    session.load(std::move(package));
+}
+
 void test_planar_output(BindingElementType type, BindingLayout layout,
                        std::vector<std::uint64_t> shape,
                        std::vector<std::uint16_t> slices,
@@ -94,6 +144,10 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     program.hardware = hardware;
     program.target_abi = executable_target_abi(program.hardware);
     program.bindings = {inputBinding, outputBinding};
+    // Give the identity a real instruction image without moving any tensor.
+    program.queues.push_back({QueueKind::Mem, 0,
+        {encode_icu_control_raw_word(IcuControlInstruction::Nop(3))}});
+    program.max_cycle = 4;
     ModelPackage package;
     package.model_name = "planar-output-roundtrip";
     package.architecture = "test";
@@ -113,13 +167,34 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     }
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
-    session.load(std::move(package));
+    constexpr std::uint64_t dataBase = 0x100000000ULL;
+    session.load(std::move(package), dataBase);
     session.set_input("input", input);
     const auto beginCycle = system->cycle();
     session.run();
     if (session.value("output") != input)
         throw std::runtime_error("multi-lane planar C2C output changed bytes");
+    const auto& stats = session.stats();
+    if constexpr (AxiProfile::distributed) {
+        const auto& load = system->program_loader().statistics();
+        if (stats.instruction_load_count != 1 || !load.first_ddr_request ||
+            !load.all_images_committed || !load.frontend_ready || !load.program_start ||
+            !load.request_accepted || !load.kernel_done_cycle || !load.dma_bytes ||
+            load.images.empty() || load.images.front().image.source_address < dataBase + input.size() ||
+            stats.instruction_dma_bytes != load.dma_bytes ||
+            stats.instruction_load_cycles != *load.all_images_committed - *load.request_accepted ||
+            stats.instruction_prime_cycles != *load.frontend_ready - *load.all_images_committed ||
+            stats.instruction_startup_cycles != *load.program_start - *load.request_accepted ||
+            stats.instruction_startup_cycles + stats.main_logical_cycles != stats.main_physical_cycles ||
+            stats.weight_page_runtime_wait_cycles)
+            throw std::runtime_error("timed session load overlapped data or lost physical cycles");
+    } else if (stats.instruction_load_count || stats.instruction_dma_bytes ||
+               stats.instruction_load_cycles || stats.instruction_startup_cycles) {
+        throw std::runtime_error("direct session incorrectly charged timed instruction loading");
+    }
     const auto elapsed = system->cycle() - beginCycle;
+    if (stats.c2c_ingress_cycles + stats.main_physical_cycles + stats.c2c_egress_cycles != elapsed)
+        throw std::runtime_error("planar invocation elapsed cycles do not match its physical intervals");
     if (session.stats().c2c_ingress_cycles + session.stats().c2c_egress_cycles > elapsed)
         throw std::runtime_error("C2C I/O accounting added absolute clocks instead of elapsed cycles");
     session.bind_recurrent_io("input","output");
@@ -289,6 +364,9 @@ void test_mixed_bank_output_pieces()
     BinaryProgram program;
     program.hardware.ddr_peak_bandwidth_mbytes_per_second = 51200;
     program.bindings = {left,right,output};
+    program.queues.push_back({QueueKind::Mem, 0,
+        {encode_icu_control_raw_word(IcuControlInstruction::Nop(3))}});
+    program.max_cycle = 4;
     validate_native_output_pieces(output,program.hardware);
     auto alias = output;
     alias.pieces[1].bank = 0;
@@ -325,9 +403,29 @@ void test_mixed_bank_output_pieces()
 
     // Source pieces alternate banks. Rebind two complete, adjacent logical
     // row ranges and verify both calls use the same physical DDR device.
-    ModelSession consumer(*system);
-    consumer.load(std::move(package), session.first_free_ddr_address());
     const auto state = session.stored_output("output");
+    if constexpr (AxiProfile::distributed) {
+        // Both inputs already exist below the free range. A new instruction
+        // image cannot fit in the last aligned word. The valid consumer below
+        // must still be able to read the original committed data.
+        ModelSession overflow(*system);
+        overflow.load(package, UINT64_MAX - (hw::kPhysicalVectorBytes - 1));
+        overflow.bind_ddr_input("left", state, 0);
+        overflow.bind_ddr_input("right", state, a.size());
+        bool rejectedImage = false;
+        try { overflow.run(); }
+        catch (const std::overflow_error&) { rejectedImage = true; }
+        if (!rejectedImage || !system->can_load_program())
+            throw std::runtime_error("overflowing instruction image did not leave the system idle");
+    }
+    ModelSession consumer(*system);
+    consumer.load(package);
+    bool rejectedUnreserved = false;
+    try { consumer.bind_ddr_input("left", state, 0); }
+    catch (const std::invalid_argument&) { rejectedUnreserved = true; }
+    if (!rejectedUnreserved)
+        throw std::runtime_error("accepted a DDR snapshot overlapping session allocations");
+    consumer.load(std::move(package), session.first_free_ddr_address());
     consumer.bind_ddr_input("left", state, 0);
     consumer.bind_ddr_input("right", state, a.size());
     consumer.run();
@@ -383,11 +481,13 @@ try {
         test_segmented_recurrent_io();
         return 0;
     }
+    test_session_target_abi();
     if (argc == 2 && std::string_view(argv[1]) == "--high-bandwidth") {
         // Long bursts and non-contiguous rows on the same ICU exercise TX
         // backpressure and batching separately. Every byte traverses DDR.
         ExecutableHardwareConfig hardware;
-        hardware.lpu_clock_mhz = 1000;
+        // The detailed AXI target has a fixed 500 MHz LPU clock.
+        hardware.lpu_clock_mhz = AxiProfile::distributed ? 500 : 1000;
         hardware.ddr_peak_bandwidth_mbytes_per_second = 1200000;
         hardware.ddr_scheduling_efficiency_percent = 100;
         hardware.ddr_write_latency_cycles = 100;
@@ -417,7 +517,16 @@ try {
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
     session.set_ddr_peak_bandwidth_mbytes_per_second(25600);
+    if constexpr (AxiProfile::distributed) {
+        bool rejected = false;
+        try { session.load(package, 1); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("misaligned DDR session base accepted");
+    }
     session.load(std::move(package));
+    if (AxiProfile::distributed &&
+        system->ddr4().config().transfer_channels != Ddr4Config{}.transfer_channels)
+        throw std::runtime_error("session replaced the shared AXI service width with the D lane count");
     if (system->ddr4().config().peak_bandwidth_bytes_per_second
         != 25'600'000'000ULL)
         throw std::runtime_error(

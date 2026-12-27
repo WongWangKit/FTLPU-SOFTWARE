@@ -1,7 +1,10 @@
 #include "ftlpu/software/runtime/model_session.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -96,8 +99,48 @@ void run_overlap_hazard_test()
     auto system = std::make_unique<C2cDmaSystem>(
         Ddr4Config {32, 2, 2, 256, 8});
     ModelSession session(*system);
+    // One vector would fit before the cursor wraps. Even that first
+    // vector must remain untouched if the two-page reservation fails.
+    constexpr auto nearEnd = UINT64_MAX - 2 * hw::kPhysicalVectorBytes + 1;
+    C2cVector guard{};
+    guard.payload[0][0] = 0x9b;
+    system->ddr4().initialize_vector(nearEnd, guard);
+    bool rejected = false;
+    try { session.load(package, nearEnd); }
+    catch (const std::overflow_error&) { rejected = true; }
+    if (!rejected || system->ddr4().read_vector(nearEnd).payload[0][0] != 0x9b)
+        throw std::runtime_error("overflowing weight pages modified DDR");
     session.load(std::move(package));
+    session.enable_execution_trace();
     session.run_invocation(0, 0);
+    if constexpr (AxiProfile::distributed) {
+        // No BARR, reload or drain ticks precede this single deferred page.
+        // The last boundary tick ends exactly when that page becomes ready.
+        const auto start = system->program_loader().statistics().program_start;
+        const auto wait = session.stats().weight_page_boundary_wait_cycles;
+        if (!start || !wait)
+            throw std::runtime_error("deferred weight page did not wait at the boundary");
+        // Linking the lookahead descriptors extends the original logical program.
+        // Use the length actually executed, then verify against the device clock.
+        const auto expected = *start + session.stats().main_logical_cycles + wait;
+        if (expected != system->cycle())
+            throw std::runtime_error("lookahead boundary did not end on the device clock");
+        const auto path = std::filesystem::temp_directory_path() /
+            ("ftlpu_lookahead_" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()) + ".csv");
+        session.write_execution_trace_csv(path);
+        std::ifstream input(path);
+        std::string row;
+        while (std::getline(input, row))
+            if (row.find(" phase=inter_invocation_lookahead") != std::string::npos)
+                break;
+        input.close();
+        std::filesystem::remove(path);
+        if (row.find(" actual_ready=" + std::to_string(expected)
+                     + " phase=inter_invocation_lookahead") == std::string::npos)
+            throw std::runtime_error("lookahead readiness did not match the physical clock: "
+                                     + std::to_string(expected) + " vs " + row);
+    }
     session.run_invocation(1, 0);
     // The scratch binding remains live through this invocation. Prefetch
     // must incur a boundary wait after that lifetime; it cannot be hidden.

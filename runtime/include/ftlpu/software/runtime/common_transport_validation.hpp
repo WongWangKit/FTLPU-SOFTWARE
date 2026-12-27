@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/common_page_range.hpp"
@@ -391,6 +392,7 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                     decode_c2c_raw_word(command, InstructionKind::C2cEndpoint));
                 if (hemisphere_index(rx.endpoint_hemisphere) != queue.index
                     || rx.lane >= program.hardware.c2c_streams_per_direction
+                    || !c2cDataRoute(rx.lane, rx.fabric_stream)
                     || !rx.notify.enabled || rx.notify.hemisphere != rx.endpoint_hemisphere
                     || rx.sync_tag == 0
                     || !receives.emplace(rx.sync_tag, RxSegment{*launch, rx, lane_positions[rx.lane]++}).second)
@@ -401,6 +403,7 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                 if (hemisphere_index(dma.endpoint_hemisphere) != queue.index
                     || dma.lane >= program.hardware.c2c_streams_per_direction
                     || dma.direction != C2cDmaDirection::Ddr4ToC2c
+                    || (AxiProfile::distributed && dma.ddr4_address % AxiProfile::beat)
                     || dma.address_stride_bytes != hw::kPhysicalVectorBytes
                     || dma.sync_tag == 0
                     || !dmas.emplace(dma.sync_tag, DmaSegment{*launch, dma, lane_positions[dma.lane]++}).second)

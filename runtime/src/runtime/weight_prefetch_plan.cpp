@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 
@@ -471,8 +472,7 @@ void schedule_weight_prefetches(const BinaryProgram& program,
     // Runtime DDR parameters configure the physical DMA model only. They
     // must not become logical ICU delays or a floor on the next page launch.
     static_cast<void>(runtimeHardware);
-    // C2C transport lanes and ordinary SR numbers are independent hardware
-    // fields.  Select, per page, the West SR lanes whose final compiled use
+    // Select, per page, reachable West SR lanes whose final compiled use
     // has already drained at the earliest legal SRAM-reuse cycle.  This lets
     // a transfer start on an idle subset instead of waiting for the fixed
     // high 24..31 range as a unit.
@@ -635,6 +635,7 @@ void schedule_weight_prefetches(const BinaryProgram& program,
             } selected;
             std::vector<std::uint64_t> candidates {earliest};
             for (std::size_t stream = 0; stream < streamCount; ++stream) {
+                if (!c2cCanUseDataStream(stream, lanes)) continue;
                 const auto release =
                     program.stream_release_cycles[streamCount + stream];
                 if (release > earliest) candidates.push_back(release);
@@ -649,7 +650,8 @@ void schedule_weight_prefetches(const BinaryProgram& program,
                 for (std::size_t stream = streamCount;
                      stream-- > 0
                      && candidateStreams.size() < lanes;) {
-                    if (program.stream_release_cycles[streamCount + stream]
+                    if (c2cCanUseDataStream(stream, lanes)
+                        && program.stream_release_cycles[streamCount + stream]
                         <= candidateStart)
                         candidateStreams.push_back(
                             static_cast<std::uint16_t>(stream));
@@ -680,7 +682,7 @@ void schedule_weight_prefetches(const BinaryProgram& program,
             plan.start_cycle = earliest;
             for (std::size_t lane = 0; lane < lanes; ++lane)
                 plan.fabric_streams.push_back(static_cast<std::uint16_t>(
-                    streamCount - static_cast<std::size_t>(lanes) + lane));
+                    c2cDataStream(lane, streamCount - static_cast<std::size_t>(lanes) + lane)));
         }
         const std::uint64_t activeLanes = plan.fabric_streams.size();
         const auto sideBytes = std::max(plan.bytes[0], plan.bytes[1]);

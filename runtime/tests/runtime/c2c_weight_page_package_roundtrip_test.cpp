@@ -47,8 +47,9 @@ void configureSystem(
     ddr.write_latency_jitter_cycles =
         hardware.ddr_write_latency_jitter_cycles;
     ddr.request_queue_depth = hardware.ddr_request_queue_depth;
-    ddr.transfer_channels = static_cast<std::size_t>(hardware.hemispheres)
-        * hardware.c2c_streams_per_direction;
+    if constexpr (!ftlpu::AxiProfile::distributed)
+        ddr.transfer_channels = static_cast<std::size_t>(hardware.hemispheres)
+            * hardware.c2c_streams_per_direction;
     ddr.lpu_clock_hz =
         static_cast<std::uint64_t>(hardware.lpu_clock_mhz) * 1'000'000;
     ddr.peak_bandwidth_bytes_per_second =

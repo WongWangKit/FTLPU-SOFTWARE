@@ -206,6 +206,38 @@ void test_planar_input_batch()
     require(!plan_planar_input_batch(inputs, 0, hardware, 0), "batch reordered aliasing writes");
 }
 
+void test_distributed_data_routes()
+{
+    if constexpr (!AxiProfile::distributed) return;
+    auto page = timing_page();
+    const SystemHardwareConfiguration hardware{};
+    // A single lease on a noncontiguous SR must use its real port even
+    // when it is the only entry (slot zero) in the selected lease.
+    for (std::size_t lane = 0; lane < hardware.c2c_streams_per_direction; ++lane) {
+        const auto sr = AxiProfile::data_sr(lane);
+        page.fabric_streams = {static_cast<std::uint16_t>(sr)};
+        const auto linked = lower_c2c_weight_page_to_icu(page, hardware);
+        const auto &segment = linked.segments.at(0);
+        const auto rx = C2cIcuPacketCodec::decode_rx(segment.rx);
+        const auto dma = C2cIcuPacketCodec::decode_dma(segment.dma);
+        require(rx.fabric_stream == sr && rx.lane == lane && dma.lane == lane,
+                "sparse West SR lease was renumbered as a DMA lane");
+    }
+    const auto rejected = [&](const C2cWeightPage& bad) {
+        try { (void)lower_c2c_weight_page_to_icu(bad, hardware); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    page.fabric_streams = {static_cast<std::uint16_t>(AxiProfile::peer_sr(0))};
+    require(rejected(page), "DDR page borrowed a dedicated Peer route");
+    page.fabric_streams.clear();
+    page.segments.front().ddr4_address++;
+    require(rejected(page), "misaligned D address reached the DMA queue");
+    page.segments.front().ddr4_address--;
+    page.segments.front().ddr_vector_stride++;
+    require(rejected(page), "misaligned D stride reached the DMA queue");
+}
+
 void test_native_overlap_prefix()
 {
     auto program = common_paging_program();
@@ -244,7 +276,7 @@ void test_native_overlap_prefix()
     const auto spare = terminal.select(end, 0, queues);
     require(spare.launch == 0, "terminal MXM lease lost unused SR routes");
     terminal.validate(0, end, queues, spare.streams);
-    const std::array<std::uint16_t,1> result{16};
+    const std::array<std::uint16_t,1> result{AxiProfile::distributed ? 18u : 16u};
     require(rejects([&]{ terminal.validate(0, end, queues, result); }),
         "terminal transport overwrote an MXM result");
     require(rejects([&]{ terminal.validate(0, end - 1, queues, spare.streams); }),
@@ -572,6 +604,7 @@ void test_common_paging_linker()
 } // namespace
 int main() try {
     test_planar_input_batch();
+    test_distributed_data_routes();
     test_native_overlap_prefix();
     test_common_paging_linker();
     std::cout<<"c2c_weight_ping_pong_test passed: all-of, repeated pages, relink, SRAM protection, Macro preservation\n";

@@ -36,6 +36,18 @@
 namespace ftlpu::software::runtime {
 namespace {
 
+void validate_session_target(const ModelExecutable& executable, const BinaryProgram& program) {
+  if (program.target_abi != executable_target_abi(program.hardware) ||
+      program.target_abi != executable.program.target_abi)
+    throw std::invalid_argument("model executable target ABI mismatch: " + executable.name);
+}
+
+BinaryProgram materialize_session_program(const ModelExecutable& executable) {
+  auto program = materialize_model_executable(executable);
+  validate_session_target(executable, program);
+  return program;
+}
+
 template <typename System>
 void configure_instruction_data_arbiter_if_supported(
     System& system, std::size_t issueWidth)
@@ -381,7 +393,7 @@ std::uint64_t safe_inter_invocation_prefetch_cycle(
 }
 
 struct C2cFabricLease {
-  std::uint16_t stream_base{0};
+  std::optional<std::uint16_t> stream_base{};
   std::uint64_t start_cycle{0};
 };
 
@@ -405,7 +417,7 @@ C2cFabricLease select_inter_invocation_c2c_fabric(
     // C2C RX enters the ordinary fabric through the West stream file.
     releaseOffset = streamCount;
   } else if (program.stream_release_cycles.size() != streamCount) {
-    return {static_cast<std::uint16_t>(defaultBase),
+    return {AxiProfile::distributed ? std::nullopt : std::optional{static_cast<std::uint16_t>(defaultBase)},
             std::max<std::uint64_t>(
                 earliestCycle,
                 static_cast<std::uint64_t>(program.max_cycle) + 1)};
@@ -416,11 +428,13 @@ C2cFabricLease select_inter_invocation_c2c_fabric(
     for (std::size_t lane = 0; lane < laneCount; ++lane)
       cycle = std::max(
           cycle,
-          program.stream_release_cycles[releaseOffset + base + lane]);
+          program.stream_release_cycles.at(releaseOffset + c2cDataStream(lane, base + lane)));
     return cycle;
   };
   std::size_t bestBase = defaultBase;
   std::uint64_t bestCycle = availableAt(bestBase);
+  if constexpr (AxiProfile::distributed)
+    return {std::nullopt, bestCycle};
   for (std::size_t base = 0; base + laneCount <= streamCount; ++base) {
     const std::uint64_t cycle = availableAt(base);
     if (cycle < bestCycle) {
@@ -711,6 +725,10 @@ ModelSession::ModelSession(C2cDmaSystem &system)
                [this, &system](TspSliceSystem::LogSinks sinks) {
                  system.tick(sinks);
                  observe_weight_page_tick();
+                 // A cycle-zero launch tag belongs to the installed program.
+                 // The runtime delivers BARR tags once all images are committed.
+                 if (system.program_loader().busy() && !runtime_.common_barrier_protocol())
+                   return;
                  observe_executable_weight_page_tick();
                  release_due_executable_weight_pages();
                }),
@@ -806,8 +824,11 @@ void ModelSession::configure_external_transport(
   ddr.write_latency_jitter_cycles =
       hardware.ddr_write_latency_jitter_cycles;
   ddr.request_queue_depth = hardware.ddr_request_queue_depth;
-  ddr.transfer_channels = static_cast<std::size_t>(hardware.hemispheres) *
-                          hardware.c2c_streams_per_direction;
+  // The AXI profile shares DDR service between D and I ports. Its transfer
+  // width is a physical limit, independent of the number of active D lanes.
+  if constexpr (!AxiProfile::distributed)
+    ddr.transfer_channels = static_cast<std::size_t>(hardware.hemispheres) *
+                            hardware.c2c_streams_per_direction;
   ddr.lpu_clock_hz =
       static_cast<std::uint64_t>(hardware.lpu_clock_mhz) * 1'000'000;
   ddr.peak_bandwidth_bytes_per_second =
@@ -1110,9 +1131,13 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
 
   const std::size_t laneCount = encodableC2cRoutes(hardware.c2c_streams_per_direction);
   if (!laneCount) throw std::logic_error("no encodable C2C output lane");
+  const auto outputLane = [laneCount](StreamId stream) {
+    if (stream.direction() != StreamDirection::East)
+      throw std::logic_error("compiled MEM_READ_SYNC requires an East SR");
+    return c2cDataLane(stream.index(), laneCount, stream.index());
+  };
   for (const auto& read : compiledReads)
-    if (read.instruction.stream_id().index() >= laneCount)
-      throw std::logic_error("compiled MEM_READ_SYNC route cannot be encoded");
+    (void)outputLane(read.instruction.stream_id());
   if (retained) {
     if (image.data.size() > std::numeric_limits<std::uint64_t>::max() - retainedBase)
       throw std::overflow_error("C2C retained output address overflow");
@@ -1137,31 +1162,50 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       hw::kPhysicalVectorBytes;
   const std::size_t lanesPerHemisphere =
       effectiveBandwidth < vectorDemand ? 1 : laneCount;
-  // An issued MEM read cannot stall its SR vector. Reserve enough receive
-  // space for the whole diagnostic burst, including at high DDR rates where
-  // several TX lanes compete for write credits. Each batch drains before
-  // the next one is submitted.
+  // Keep the packer's row map intact for unpacking and recurrent DDR handoff.
+  // A distributed TX requests each MEM read only after reserving a FIFO credit.
+  // Its synchronized descriptor can span multiple AXI bursts. Legacy TX must
+  // be able to hold the entire descriptor in the FIFO.
+  std::vector<PackedWeightSegment> transfers;
+  std::vector<std::uint32_t> readStrides;
   if (compiledReads.empty()) {
-    std::vector<PackedWeightSegment> bursts;
     for (const auto &segment : image.segments) {
+      constexpr std::uint32_t maxCount = 1u << 16; // count - 1 on both packets
+      if (AxiProfile::distributed && segment.vector_count == 1 && !transfers.empty()) {
+        auto& previous = transfers.back();
+        const auto count = previous.vector_count;
+        const auto stride = count == 1 ? segment.base_row - previous.base_row : readStrides.back();
+        if (previous.hemisphere == segment.hemisphere && previous.slice == segment.slice &&
+            segmentBank(previous) == segmentBank(segment) && count < maxCount &&
+            stride > 0 && stride < (1u << 13) &&
+            previous.base_row + std::uint64_t(count) * stride == segment.base_row &&
+            previous.byte_offset + std::uint64_t(count) * hw::kPhysicalVectorBytes == segment.byte_offset) {
+          readStrides.back() = stride;
+          ++previous.vector_count;
+          continue;
+        }
+      }
+      const auto limit = AxiProfile::distributed ? maxCount :
+          c2c_system_->dma(static_cast<Hemisphere>(segment.hemisphere)).fifo_depth_vectors();
       for (std::uint32_t offset = 0; offset < segment.vector_count;) {
         auto burst = segment;
         burst.base_row += offset;
         burst.byte_offset += std::uint64_t(offset) * hw::kPhysicalVectorBytes;
-        burst.vector_count = std::min<std::uint32_t>(
-            segment.vector_count - offset,
-            c2c_system_->dma(static_cast<Hemisphere>(segment.hemisphere)).fifo_depth_vectors());
-        bursts.push_back(burst);
+        burst.vector_count = std::min<std::size_t>(segment.vector_count - offset, limit);
+        transfers.push_back(burst);
+        readStrides.push_back(1);
         offset += burst.vector_count;
       }
     }
-    image.segments = std::move(bursts);
+  } else {
+    transfers = image.segments;
+    readStrides.assign(transfers.size(), 1);
   }
   std::array<std::vector<std::size_t>, hw::kHemispheres> byHemisphere;
-  std::vector<std::size_t> queueRound(image.segments.size());
+  std::vector<std::size_t> queueRound(transfers.size());
   std::unordered_map<std::size_t, std::size_t> nextRound;
-  for (std::size_t index = 0; index < image.segments.size(); ++index) {
-    const auto& segment = image.segments[index];
+  for (std::size_t index = 0; index < transfers.size(); ++index) {
+    const auto& segment = transfers[index];
     const auto side = static_cast<std::size_t>(segment.hemisphere);
     if (side >= hardware.hemispheres)
       throw std::logic_error("packed C2C output has an invalid hemisphere");
@@ -1179,10 +1223,10 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       });
       if (!retained && !compilerProgram && uses_banked_ddr(c2c_system_->ddr4().config()) &&
           std::ranges::all_of(indices, [&](auto i) {
-              return segmentBank(image.segments[i]) == binding.bank;
+              return segmentBank(transfers[i]) == binding.bank;
           }))
         balance_diagnostic_bursts(indices, queueRound, lanesPerHemisphere, [&](auto i) {
-            return image.segments[i].slice;
+            return transfers[i].slice;
         });
     }
   }
@@ -1208,11 +1252,10 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
            cursor[side] < byHemisphere[side].size();
            ++lane, ++cursor[side]) {
         const std::size_t imageIndex = byHemisphere[side][cursor[side]];
-        const PackedWeightSegment &segment = image.segments[imageIndex];
+        const PackedWeightSegment &segment = transfers[imageIndex];
         // A MEM ICU can service only one synchronized read at a time.
         // A TX lane must not send its notifications ahead of that read.
-        if (lane && queueRound[imageIndex] != queueRound[batch.back().image_index]
-            && compiledReads.empty())
+        if (lane && queueRound[imageIndex] != queueRound[batch.back().image_index])
           break;
         const std::uint64_t ddrAddress = retained ? retainedBase + segment.byte_offset : executable_ddr4_address_;
         if (!retained) executable_ddr4_address_ +=
@@ -1231,7 +1274,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
               continue;
             candidate.used = true;
             compiledRead = read;
-            transportLane = candidate.instruction.stream_id().index();
+            transportLane = outputLane(candidate.instruction.stream_id());
             break;
           }
           if (!compiledRead.has_value())
@@ -1254,10 +1297,10 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
                    effectiveBandwidth));
     std::array<std::size_t, hw::kHemispheres> dmaTransfers{};
     for (const BatchSegment &copy : batch) {
-      const PackedWeightSegment &segment = image.segments[copy.image_index];
+      const PackedWeightSegment &segment = transfers[copy.image_index];
       const auto hemisphere =
           static_cast<Hemisphere>(segment.hemisphere);
-      const std::size_t fabricStream = copy.lane;
+      const std::size_t fabricStream = c2cDataStream(copy.lane, copy.lane);
       const auto queue = InstructionControlUnit::mem_queue(
           hemisphere, segment.slice, segmentBank(segment));
       if (copy.compiled_read.has_value()) {
@@ -1280,7 +1323,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
         const auto tag = static_cast<std::uint32_t>(0x8000u + copy.lane);
         c2c_system_->chip().icu().enqueue_mem_synchronized_read(queue,
             MemInstruction::Read(segment.base_row, StreamId::East(fabricStream)),
-            segment.vector_count, tag, 0, 1, segment.vector_count);
+            segment.vector_count, tag, 0, readStrides[copy.image_index], segment.vector_count);
         c2c_system_->chip().icu().enqueue_c2c_tx_raw(hemisphere,
             C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
                 hemisphere, copy.lane, fabricStream, segment.vector_count, tag,
@@ -1407,10 +1450,11 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
     }
 
     for (const BatchSegment &copy : batch) {
-      const PackedWeightSegment &segment = image.segments[copy.image_index];
+      const PackedWeightSegment &segment = transfers[copy.image_index];
       for (std::uint32_t vector = 0; vector < segment.vector_count; ++vector) {
         if (retained) {
-          const StoredDdrBinding::Word word{segmentBank(segment),segment.hemisphere,segment.slice,segment.base_row + vector};
+          const StoredDdrBinding::Word word{segmentBank(segment),segment.hemisphere,segment.slice,
+                                           segment.base_row + vector * readStrides[copy.image_index]};
           if (!retained->words.emplace(word,copy.ddr_address + vector * hw::kPhysicalVectorBytes).second)
             throw std::logic_error("stored DDR word has multiple producers");
         }
@@ -1855,7 +1899,7 @@ void ModelSession::prepare_executable_weight_lookahead(
       package_.executables.at(nextInvocation.executable_index);
   const BinaryProgram nextProgram = parameterize_program(
       package_, nextInvocation, memory_plan_.invocations.at(nextIndex),
-      materialize_model_executable(nextExecutable));
+      materialize_session_program(nextExecutable));
   if (!nextProgram.native_blocks.empty()) return;
   lookahead_executable_weight_transfers_ =
       build_executable_weight_pages(nextProgram, nextInvocation);
@@ -2311,8 +2355,7 @@ std::size_t ModelSession::settle_executable_weight_lookahead() {
         throw std::overflow_error("lookahead C2C timeout overflows size_t");
       maximumCycles += vectors * 64;
     }
-  const std::int64_t physicalBase =
-      static_cast<std::int64_t>(runtime_.physical_cycles());
+  const auto physicalBase = static_cast<std::int64_t>(c2c_system_->cycle());
   std::size_t waited = 0;
   const auto allReady = [&] {
     return std::ranges::all_of(transfers, [&](const auto *transfer) {
@@ -2320,10 +2363,11 @@ std::size_t ModelSession::settle_executable_weight_lookahead() {
     });
   };
   while (!allReady() && waited < maximumCycles) {
+    // Use the same half-open [tick, tick + 1) interval as the runtime callback.
+    // This direct tick advances the shared device clock before we inspect it.
+    const auto physicalCycle = static_cast<std::int64_t>(c2c_system_->cycle());
     c2c_system_->tick();
     ++waited;
-    const std::int64_t physicalCycle =
-        physicalBase + static_cast<std::int64_t>(waited);
     for (ExecutableWeightTransfer *transfer : transfers) {
       if (!transfer->actual_start_cycle &&
           weight_pager_->started(transfer->fence))
@@ -2358,8 +2402,7 @@ std::size_t ModelSession::settle_executable_weight_lookahead() {
     if (!transfer->actual_start_cycle)
       transfer->actual_start_cycle = physicalBase;
     if (!transfer->actual_ready_cycle)
-      transfer->actual_ready_cycle = physicalBase +
-          static_cast<std::int64_t>(waited) + 1;
+      transfer->actual_ready_cycle = physicalBase + static_cast<std::int64_t>(waited);
     if (!transfer->actual_transport_ready_cycle)
       transfer->actual_transport_ready_cycle =
           transfer->actual_ready_cycle;
@@ -2417,7 +2460,10 @@ void ModelSession::record_weight_page_trace(
     const auto bandwidth = std::uint64_t(streams.empty() ? c2cStreamCount : streams.size())
                            * c2c_bytes_per_stream_per_cycle_;
     std::ostringstream fabricStreams;
-    if (streams.empty()) {
+    if (AxiProfile::distributed && streams.empty()) {
+      for (std::size_t i = 0; i < c2cStreamCount; ++i)
+        fabricStreams << (i ? "/" : "") << AxiProfile::data_sr(i);
+    } else if (streams.empty()) {
       fabricStreams << fabricStreamBase << ".." << (fabricStreamBase + c2cStreamCount - 1);
     } else {
       for (std::size_t i = 0; i < streams.size(); ++i)
@@ -2525,7 +2571,25 @@ void ModelSession::load(ModelPackage package) {
 }
 
 void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress) {
+  if (AxiProfile::distributed && firstFreeDdrAddress % AxiProfile::beat)
+    throw std::invalid_argument("C2C D transfers require a beat-aligned DDR base");
   validate_model_package(package);
+  // Validate the full packed range before initializing any page. The cursor
+  // after the last vector must still be representable for later allocations.
+  auto pageBudget = (UINT64_MAX - firstFreeDdrAddress) / hw::kPhysicalVectorBytes;
+  for (const auto &page : package.weight_pages)
+    for (const auto &segment : page.segments) {
+      if (segment.vector_count > pageBudget)
+        throw std::overflow_error("C2C model weight page address overflow");
+      pageBudget -= segment.vector_count;
+    }
+  // A QCTL relink recomputes the command ABI. Check the original hardware
+  // and transport identity before planning or writing any resident data.
+  for (const auto& executable : package.executables) {
+    validate_session_target(executable, executable.program);
+    if (!executable.serialized_program.empty())
+      validate_session_target(executable, read_binary_program_metadata(executable.serialized_program));
+  }
   memory_plan_ = SessionMemoryPlanner::plan(package);
   package_ = std::move(package);
   values_.clear();
@@ -2534,6 +2598,7 @@ void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress)
   ddr_inputs_.clear();
   ddr_input_segments_.clear();
   ddr_store_imem_trace_ = nullptr;
+  external_ddr_end_ = firstFreeDdrAddress;
   executable_ddr4_address_ = firstFreeDdrAddress;
   host_input_overrides_.clear();
   table_inputs_.clear();
@@ -2688,8 +2753,14 @@ std::shared_ptr<const StoredDdrBinding> ModelSession::stored_output(const std::s
 void ModelSession::bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
     std::uint64_t logicalOffset) {
   if (!loaded_ || !source || !c2c_system_ || source->system != c2c_system_ ||
-      !ddr_inputs_.emplace(name,std::make_pair(std::move(source),logicalOffset)).second)
+      source->words.empty() || ddr_inputs_.contains(name))
     throw std::logic_error("invalid DDR input reference for " + name);
+  // The allocation cursor can already include this session's weights.
+  // Only the original reservation protects an external snapshot.
+  for (const auto &[word, address] : source->words)
+    if (address > external_ddr_end_ || hw::kPhysicalVectorBytes > external_ddr_end_ - address)
+      throw std::invalid_argument("DDR input exceeds the range reserved at load for " + name);
+  ddr_inputs_.emplace(name, std::make_pair(std::move(source), logicalOffset));
 }
 
 void ModelSession::set_state(std::string name,
@@ -2828,10 +2899,10 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   const auto &executable = package_.executables.at(invocation.executable_index);
   const SessionInvocationPlan &invocation_plan =
       memory_plan_.invocations.at(index);
+  auto compiledInput = materialize_session_program(executable);
   if (invocation.weight_page != 0xffffffffu)
     ensure_weight_page(invocation.weight_page);
   report("model weight page ready");
-  auto compiledInput=materialize_model_executable(executable);
   // A single resident RCU page already has its final routing queues.
   // Only ordinary QCTL images have a boundary recipe for the pager.
   const bool routedTile = moe_operands_.contains(index) &&
@@ -2972,6 +3043,8 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     const auto hidden = runtime_.download_binding(find_binding(tile, BindingAccess::Input, 0));
     const auto &output = find_binding(tile, BindingAccess::Output, 0);
     // Transient expert pages live beyond the session's allocated DDR.
+    if (executable_ddr4_address_ > UINT64_MAX - 4095)
+      throw std::overflow_error("DDR expert scratch base alignment overflow");
     const auto scratch = (executable_ddr4_address_ + 4095) & ~std::uint64_t(4095);
     const auto result = execute_moe_tile(runtime_, *c2c_system_, tile, source->second,
         hidden, moe_observer_.get(), execution_trace_cycle_cursor_, execution_trace_has_segment_, scratch);
@@ -3075,6 +3148,73 @@ void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &progr
       ++stats_.host_downloads;
     }
   }
+}
+
+std::uint64_t ModelSession::instruction_image_base(const BinaryProgram& program) const {
+  // Session allocations include current and lookahead pages. Explicit DDR
+  // bindings and embedded DMA addresses may be above that allocation cursor.
+  // No further allocations occur until this image has committed and drained.
+  constexpr std::uint64_t word = hw::kPhysicalVectorBytes;
+  auto base = executable_ddr4_address_;
+  const auto reserve = [&](std::uint64_t address, std::uint64_t count,
+                           std::uint64_t stride, std::uint64_t bytes) {
+    if (!count) return;
+    if (bytes > UINT64_MAX - address ||
+        (stride && count - 1 > (UINT64_MAX - address - bytes) / stride))
+      throw std::overflow_error("DDR data reservation leaves no room for program images");
+    base = std::max(base, address + (count - 1) * stride + bytes);
+  };
+  for (const auto& [name, input] : ddr_inputs_)
+    for (const auto& [key, address] : input.first->words)
+      reserve(address, 1, word, word);
+  for (const auto& [name, table] : table_inputs_) {
+    reserve(table.ddr_base, table.table_rows, table.row_stride_bytes, table.row_stride_bytes);
+    if (table.index_ddr_base)
+      reserve(*table.index_ddr_base, table.device_index_count, 4, 4);
+    for (const auto& page : table.linked_pages)
+      for (const auto& segment : page.segments) {
+        reserve(segment.ddr4_address, segment.vector_count, segment.ddr_vector_stride, word);
+        if (segment.row_index.row_limit) {
+          reserve(segment.row_index.address, 1, 4, 4);
+          reserve(segment.ddr4_address, segment.row_index.row_limit, 512, 512);
+        }
+      }
+  }
+  if (!indexed_weights_.empty()) {
+    for (const auto& invocation : package_.invocations)
+      for (const auto& input : invocation.inputs) {
+        const auto found = indexed_weights_.find(input.value);
+        if (found == indexed_weights_.end()) continue;
+        const auto& source = found->second;
+        const auto& executable = package_.executables.at(invocation.executable_index).program;
+        const auto& binding = find_binding(executable, BindingAccess::Input, input.binding_index);
+        reserve(source.index_address, 1, 4, 4);
+        // Reserve complete catalog stripes for all possible index values.
+        const auto stripes = binding.byte_size / 512 + (binding.byte_size % 512 != 0);
+        const auto stride = std::uint64_t{512} * source.table_rows;
+        for (const auto address : source.page_bases)
+          reserve(address, stripes, stride, stride);
+      }
+  }
+  for (const auto& queue : program.queues) {
+    if (queue.kind != QueueKind::C2cDma) continue;
+    for (std::size_t pc = 0; pc < queue.commands.size(); ++pc) {
+      if (queue.commands[pc].instruction_kind != InstructionKind::C2cDma) continue;
+      const auto dma = C2cIcuPacketCodec::decode_dma(decode_c2c_dma_icu_packet(queue, pc));
+      reserve(dma.ddr4_address, dma.vector_count, dma.address_stride_bytes, word);
+      pc += C2cDmaIcuPacket::kWordCount - 1;
+    }
+  }
+  for (const auto& descriptor : program.routing_descriptors) {
+    if (descriptor.opcode != RoutingOpcode::WeightTable) continue;
+    for (std::size_t i = 0; i < descriptor.weight_table.segments; ++i) {
+      const auto segment = expert_weight_segment(descriptor.weight_table, i);
+      reserve(segment.ddr_address, segment.vector_count, word, word);
+    }
+  }
+  if (base > UINT64_MAX - (word - 1))
+    throw std::overflow_error("DDR program image base alignment overflow");
+  return (base + word - 1) / word * word;
 }
 
 void ModelSession::execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
@@ -3190,7 +3330,21 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
       throw std::logic_error("saved final image differs from the checked current Native paging plan");
     runtimeProgram=std::move(loadedImage);
   }
-  runtime_.load(runtimeProgram, weight_pager_ == nullptr);
+  // Link-only and partial-cycle diagnostics retain their direct load lifecycle.
+  const bool timedLaunch = AxiProfile::distributed && c2c_system_ &&
+      !std::getenv("FTLPU_SESSION_LINK_ONLY") && !std::getenv("FTLPU_SESSION_STOP_CYCLE");
+  if (timedLaunch) {
+    // execute_invocation has resolved these inputs and initialized constants
+    // before the preloads. Page-backed inputs retain their linked ICU fences.
+    std::vector<std::size_t> residentInputs;
+    residentInputs.reserve(invocation_plan.inputs.size());
+    for (const auto& input : invocation_plan.inputs)
+      residentInputs.push_back(input.binding_index);
+    runtime_.load_timed_resident(runtimeProgram, instruction_image_base(runtimeProgram),
+                                 residentInputs);
+  } else {
+    runtime_.load(runtimeProgram, weight_pager_ == nullptr);
+  }
   const auto invocationPhysicalBegin=runtime_.physical_cycles();
   if(runtimeProgram.queue_control_protocol) last_linked_program_=runtimeProgram;
   if(runtime_.queue_control_protocol()) {
@@ -3341,11 +3495,47 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
       if (transfer.launch_event_tag != 0
           && transfer.actual_ready_cycle.has_value())
         verify_c2c_weight_page_residency(*c2c_system_, transfer.page);
-  const std::size_t invocationPhysicalCycles = runtime_.physical_cycles()-invocationPhysicalBegin;
+  // The boundary wait ticks the shared system directly. Count it only in the
+  // lookahead interval; include any subsequent loader drain in the main window.
+  std::size_t lookaheadBoundaryCycles = 0;
+  const auto finishLaunch = [&] {
+    lookaheadBoundaryCycles = settle_executable_weight_lookahead();
+    if (!std::getenv("FTLPU_SESSION_STOP_CYCLE") && !runtime_.run_until_complete(10'000'000))
+      throw std::runtime_error("kernel did not safely drain after invocation and lookahead transport");
+  };
+  if (timedLaunch) finishLaunch();
+  const std::size_t invocationPhysicalCycles =
+      (timedLaunch ? c2c_system_->cycle() - lookaheadBoundaryCycles : runtime_.physical_cycles())
+      - invocationPhysicalBegin;
+  std::size_t instructionLoadCycles = 0, instructionStartupCycles = 0;
+  if (timedLaunch) {
+    const auto& load = runtime_.program_load_statistics();
+    if (!load.request_accepted || !load.all_images_committed || !load.frontend_ready ||
+        !load.program_start || *load.request_accepted != invocationPhysicalBegin ||
+        *load.all_images_committed < *load.request_accepted ||
+        *load.frontend_ready < *load.all_images_committed || *load.program_start < *load.frontend_ready)
+      throw std::logic_error("inconsistent timed instruction loader timestamps");
+    instructionLoadCycles = *load.all_images_committed - *load.request_accepted;
+    instructionStartupCycles = *load.program_start - *load.request_accepted;
+    ++stats_.instruction_load_count;
+    stats_.instruction_dma_bytes += load.dma_bytes;
+    stats_.instruction_load_cycles += instructionLoadCycles;
+    stats_.instruction_startup_cycles += instructionStartupCycles;
+    if (execution_trace_enabled_) {
+      if (instructionLoadCycles)
+        runtime_.record_execution_trace_interval(0, instructionLoadCycles, "ICU.ProgramLoad",
+            "bytes=" + std::to_string(load.dma_bytes));
+      if (instructionStartupCycles > instructionLoadCycles)
+        runtime_.record_execution_trace_interval(instructionLoadCycles, instructionStartupCycles,
+            "ICU.ProgramStart", "prime_cycles=" + std::to_string(runtime_.instruction_prefill_cycles()));
+    }
+  }
   if (std::getenv("FTLPU_SESSION_BENCHMARK") != nullptr) {
     std::cout << "Session benchmark: invocation=" << index
               << ", logical_cycles=" << runtime_.logical_cycles()
               << ", physical_cycles=" << invocationPhysicalCycles
+              << ", instruction_load_cycles=" << instructionLoadCycles
+              << ", instruction_startup_cycles=" << instructionStartupCycles
               << ", instruction_prefill_cycles=" << runtime_.instruction_prefill_cycles()
               << ", imem_reload_cycles=" << runtime_.imem_reload_cycles()
               << ", imem_reload_count=" << runtime_.imem_reload_count()
@@ -3382,13 +3572,14 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
   stats_.compute_rx_overlap_cycles += overlap.compute_rx;
   stats_.compute_commit_overlap_cycles += overlap.compute_commit;
   stats_.transport_commit_segments += overlap.commit_segments;
-  if (program.common_barrier_protocol)
-    stats_.weight_page_runtime_wait_cycles +=
-        invocationPhysicalCycles - runtime_.logical_cycles() - runtime_.imem_reload_cycles();
-  const std::size_t lookaheadBoundaryCycles =
-      settle_executable_weight_lookahead();
-  if(std::getenv("FTLPU_SESSION_STOP_CYCLE")==nullptr && !runtime_.run_until_complete(10'000'000))
-    throw std::runtime_error("kernel did not safely drain after invocation and lookahead transport");
+  if (program.common_barrier_protocol) {
+    const auto accounted = runtime_.logical_cycles() + runtime_.imem_reload_cycles() +
+                           instructionStartupCycles;
+    if (accounted > invocationPhysicalCycles)
+      throw std::logic_error("invocation intervals exceed the physical execution window");
+    stats_.weight_page_runtime_wait_cycles += invocationPhysicalCycles - accounted;
+  }
+  if (!timedLaunch) finishLaunch();
   if (c2c_system_ != nullptr)
     for (std::size_t queue = 0;
          queue < InstructionControlUnit::kMemQueues; ++queue)

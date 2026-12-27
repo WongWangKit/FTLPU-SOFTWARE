@@ -1,5 +1,6 @@
 #include "ftlpu/software/runtime/schedule_trace.hpp"
 
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 
 #include "ftlpu/core/instruction_codec.hpp"
@@ -275,7 +276,6 @@ void write_weight_prefetches(
         throw std::logic_error(
             "paged weight trace requires non-zero C2C bandwidth");
 
-    const std::uint64_t bandwidth = lanes * bytesPerLane;
     std::vector<WeightPrefetchPlan> computedPrefetches;
     if (physicalPrefetches.empty())
         computedPrefetches = plan_weight_prefetches(program);
@@ -289,6 +289,9 @@ void write_weight_prefetches(
             preExecutionCursor -= static_cast<std::int64_t>(
                 prefetch.transfer_end_cycle - prefetch.start_cycle);
     for (const auto& prefetch : prefetches) {
+        const auto activeLanes = AxiProfile::distributed && !prefetch.fabric_streams.empty()
+            ? prefetch.fabric_streams.size() : lanes;
+        const auto bandwidth = activeLanes * bytesPerLane;
         std::vector<std::string> bindings;
         for (const std::size_t useIndex : prefetch.use_indices) {
             const auto& use = program.weight_page_uses[useIndex];
@@ -308,7 +311,7 @@ void write_weight_prefetches(
                 detail << bindings[index];
             }
             detail << " bytes=" << prefetch.bytes[side]
-                   << " lanes=" << lanes
+                   << " lanes=" << activeLanes
                    << " bandwidth=" << bandwidth
                    << "B/cycle consumer_cycle=" << prefetch.ready_cycle
                    << " phase="
@@ -333,10 +336,16 @@ void write_weight_prefetches(
             pathDetail << "page=" << prefetch.page_index
                        << " residency_page="
                        << prefetch.residency_page_index
-                       << " bank=" << prefetch.bank
-                       << " streams=W" << (hw::kWestStreams - lanes)
-                       << "..W" << (hw::kWestStreams - 1)
-                       << " sync=target_mem+stream_tag"
+                       << " bank=" << prefetch.bank << " streams=";
+            if constexpr (AxiProfile::distributed) {
+                for (std::size_t i = 0; i < activeLanes; ++i)
+                    pathDetail << (i ? "/W" : "W") << (prefetch.fabric_streams.empty()
+                        ? c2cDataStream(i, 0) : prefetch.fabric_streams[i]);
+            } else {
+                pathDetail << "W" << (hw::kWestStreams - lanes)
+                           << "..W" << (hw::kWestStreams - 1);
+            }
+            pathDetail << " sync=target_mem+stream_tag"
                        << " timing=per_vector_notification";
             write_event(output, start, end,
                 {std::string("SR.") + sideName + ".C2C.Shared",

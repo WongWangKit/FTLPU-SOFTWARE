@@ -80,6 +80,10 @@ struct ModelSessionStats {
     // value is captured before output/state C2C transfers reset ICU state.
     std::size_t weight_page_synchronized_writes{0};
     std::size_t main_logical_cycles{0}, main_physical_cycles{0}, instruction_prime_cycles{0};
+    // Physical subintervals of the main launch, measured from loader acceptance.
+    // Startup includes image commits, frontend priming and the start dependency gate.
+    std::size_t instruction_load_count{}, instruction_dma_bytes{};
+    std::size_t instruction_load_cycles{}, instruction_startup_cycles{};
     std::size_t imem_reload_cycles{0}, imem_reload_count{0};
     std::size_t qctl_prime_reads{0},qctl_run_reads{0},qctl_max_arbitration_wait{0},qctl_peak_pending{0},qctl_peak_cached{0};
     std::size_t compute_dma_overlap_cycles{0}, compute_rx_overlap_cycles{0}, compute_commit_overlap_cycles{0};
@@ -99,10 +103,14 @@ public:
     }
 
     void load(ModelPackage package);
+    // Reserve all external allocations below this aligned address. Timed
+    // launches use temporary space past the live data and release it on drain.
     void load(ModelPackage package, std::uint64_t first_free_ddr_address);
     std::uint64_t first_free_ddr_address() const { return executable_ddr4_address_; }
     void retain_output_in_ddr(const std::string& name);
     std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
+    // Pass the producer's first_free_ddr_address() to load() before
+    // binding its outputs. The reservation covers the complete snapshot.
     void bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
                         std::uint64_t logical_byte_offset);
     // Connect external state values between successive run() calls. All
@@ -158,6 +166,7 @@ public:
         const std::filesystem::path& directory) const;
 
 private:
+    std::uint64_t instruction_image_base(const BinaryProgram& program) const;
     void resolve_outputs(std::size_t index, const BinaryProgram& program);
     void execute_invocation(std::size_t index, std::size_t drain_cycles, bool await_quiescence);
     enum class LaunchKind { Standalone, IntermediateBlock, FinalBlock };
@@ -255,6 +264,7 @@ private:
         lookahead_model_weight_transfer_{};
     std::optional<std::size_t> lookahead_invocation_index_{};
     std::uint64_t executable_cycle_{0};
+    std::uint64_t external_ddr_end_{0};
     std::uint64_t executable_ddr4_address_{0};
     std::unordered_map<std::string, std::shared_ptr<StoredDdrBinding>> ddr_outputs_;
     std::unordered_map<std::string,

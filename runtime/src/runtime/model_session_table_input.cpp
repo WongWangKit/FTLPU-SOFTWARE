@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include <chrono>
 
 namespace ftlpu::software::runtime {
@@ -11,14 +12,34 @@ std::size_t ModelSession::run_ddr_store(const BinaryProgram& program) {
     auto& icu=system.chip().icu();
     std::size_t vectors=0;
     for(const auto& q:program.queues) {
-        if(q.kind==QueueKind::Mem || q.kind==QueueKind::C2cTx)continue;
+        if(q.kind==QueueKind::Mem)continue;
+        if(q.kind==QueueKind::C2cTx) {
+            if constexpr (AxiProfile::distributed) {
+                for(const auto& command:q.commands) {
+                    if(command.instruction_kind!=InstructionKind::C2cEndpoint)continue;
+                    const auto tx=C2cIcuPacketCodec::decode_tx(
+                        decode_c2c_raw_word(command, InstructionKind::C2cEndpoint));
+                    if(hemisphere_index(tx.endpoint_hemisphere)!=q.index ||
+                       tx.lane>=program.hardware.c2c_streams_per_direction ||
+                       !c2cDataRoute(tx.lane,tx.fabric_stream))
+                        throw std::invalid_argument("DDR store TX requires an active D port and its East SR");
+                }
+            }
+            continue;
+        }
         if(q.kind!=QueueKind::C2cDma)throw std::invalid_argument("unexpected DDR store queue");
         for(std::size_t i=0;i<q.commands.size();++i) {
             if(q.commands[i].instruction_kind!=InstructionKind::C2cDma)continue;
             const auto packet=decode_c2c_dma_icu_packet(q,i);
             const auto dma=C2cIcuPacketCodec::decode_dma(packet);
             if(dma.direction!=C2cDmaDirection::C2cToDdr4)throw std::invalid_argument("expected DDR writer");
-            vectors+=dma.vector_count;++i;
+            if(AxiProfile::distributed && (hemisphere_index(dma.endpoint_hemisphere)!=q.index ||
+                dma.lane>=program.hardware.c2c_streams_per_direction ||
+                dma.ddr4_address%AxiProfile::beat || !dma.address_stride_bytes ||
+                dma.address_stride_bytes%AxiProfile::beat))
+                throw std::invalid_argument("DDR store requires an active D port and beat-aligned address and stride");
+            vectors+=dma.vector_count;
+            i+=C2cDmaIcuPacket::kWordCount-1;
         }
     }
     if(!vectors)throw std::invalid_argument("empty DDR store program");

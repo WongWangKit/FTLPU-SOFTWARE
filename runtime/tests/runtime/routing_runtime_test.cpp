@@ -763,10 +763,10 @@ static void weight_group(int group) {
   auto address = b.address_template(a);
   b.dispatch({1, address, 32}, 3);
   std::vector<ExpertWeightEntry> entries{{0, 2}, {0, 2}, {0, 2}, {2, 2}};
-  std::vector<ExpertWeightSegment> segments{{0x20000, 2, 0, 20, 1, 10, 30},
-                                            {0x21000, 1, 0, 21, 1, 20, 30},
-                                            {0x22000, 2, 0, 20, 1, 10, 30},
-                                            {0x23000, 1, 0, 21, 1, 20, 30}};
+  std::vector<ExpertWeightSegment> segments{{0x20000, 2, 0, 20, 1, 10},
+                                            {0x21000, 1, 0, 21, 1, 20},
+                                            {0x22000, 2, 0, 20, 1, 10},
+                                            {0x23000, 1, 0, 21, 1, 20}};
   b.weight_table(1, entries, segments);
   b.completion_event(77, {3});
   b.wait_for(rt::QueueKind::Mem,

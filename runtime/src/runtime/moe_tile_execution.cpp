@@ -265,10 +265,13 @@ MoeTileReport execute_moe_tile(CModelRuntime &runtime, C2cDmaSystem &system,
   totals.k = global.k;
   totals.assignments.resize(global.experts + 1);
   const auto begin_cycle = system.chip().cycle();
+  constexpr std::uint64_t instructionOffset = 0x100000000ull;
+  if (scratch_base > UINT64_MAX - instructionOffset)
+    throw std::overflow_error("MoE instruction image address overflow");
   const auto launch = [&](const BinaryProgram &block) {
     const auto offset = system.chip().cycle() - begin_cycle;
     runtime.configure_execution_trace_segment(trace_origin + offset, append_trace || offset);
-    runtime.load_timed(block, scratch_base + 0x100000000ull);
+    runtime.load_timed(block, scratch_base + instructionOffset);
   };
   unsigned first = 0;
   // Finish the entire device-side router before choosing a resident table.

@@ -27,15 +27,15 @@ void rejects(Function&& function, const char* message)
     try { function(); } catch (const std::exception&) { return; }
     throw std::runtime_error(message);
 }
-BinaryBinding binding()
+BinaryBinding binding(std::size_t waves = 1)
 {
     // Keep the attention fixture for narrow profiles. The MAX weight
     // packer uses dense stripes, with one word per hemisphere on eight
     // physical slices. Both fixtures exercise the same 16 DMA lanes.
     constexpr auto width = hw::kPhysicalVectorBytes;
     constexpr bool attention = width == 16 || width == 32 || width == 64;
-    constexpr auto columns = width * (attention ? 4 : 2);
-    constexpr auto rows = width / (attention ? 4 : 8);
+    const auto columns = width * (attention ? 4 : 2) * waves;
+    const auto rows = width / (attention ? 4 : 8) * waves;
     BinaryBinding value;
     value.index = 0;
     value.access = BindingAccess::Input;
@@ -55,9 +55,9 @@ BinaryBinding binding()
     value.paged_weight = true;
     value.page_count = 1;
     value.page_rows = rows;
-    value.page_granularity = 1;
+    value.page_granularity = waves;
     value.page_role_group_count = 1;
-    value.page_items_per_slice_group = 1;
+    value.page_items_per_slice_group = waves;
     value.page_bank_count = 2;
     value.page_storage_slices = value.slices;
     return value;
@@ -74,12 +74,12 @@ constexpr std::size_t macro_queue()
 {
     return InstructionControlUnit::mem_queue(Hemisphere::East, 0, 0);
 }
-PackedWeightImage image()
+PackedWeightImage image(std::size_t waves = 1)
 {
-    std::vector<std::uint8_t> values(binding().byte_size);
+    std::vector<std::uint8_t> values(binding(waves).byte_size);
     for (std::size_t index = 0; index < values.size(); ++index)
         values[index] = static_cast<std::uint8_t>(index * 13 + 19);
-    return pack_weight_binding_page(binding(), 0, values, ExecutableHardwareConfig{});
+    return pack_weight_binding_page(binding(waves), 0, values, ExecutableHardwareConfig{});
 }
 BinaryProgram linked_program(C2cDmaSystem& system, const PackedWeightImage& packed,
                              bool overlap = false, std::size_t proofBudget = 8'000'000,
@@ -89,7 +89,7 @@ BinaryProgram linked_program(C2cDmaSystem& system, const PackedWeightImage& pack
     program.common_barrier_protocol = true;
     program.transport_overlap_protocol = overlap;
     program.max_cycle = kBudget;
-    program.bindings = {binding()};
+    program.bindings = {binding(packed.data.size() / binding().byte_size)};
     program.weight_page_uses = {{0, 0, 1, kStop, kBudget, true}};
     program.timelines = {{"c2c.window.binding:0.page:0", 32, kStop}};
     const auto encoded = isa::encode_mem_instruction(MemInstruction::Read(600, StreamId::East(0)));
@@ -117,9 +117,23 @@ BinaryProgram linked_program(C2cDmaSystem& system, const PackedWeightImage& pack
         {encode_icu_control_raw_word(IcuControlInstruction::Nop(32)), nativeRead(700),
          encode_icu_control_raw_word(IcuControlInstruction::Nop(223)), nativeRead(701),
          encode_icu_control_raw_word(IcuControlInstruction::Nop(256)), nativeRead(702)}});
+    if constexpr (AxiProfile::distributed) {
+        // With the real DDR service rate, the original single read is already
+        // drained when the first tile commits. Exercise a separate MEM port
+        // across the page's receive interval, with the same work in every run.
+        const auto bits = isa::encode_mem_instruction(MemInstruction::Read(608, StreamId::East(3)));
+        auto independent = read;
+        independent.words[0] = static_cast<std::uint32_t>(bits);
+        independent.words[1] = static_cast<std::uint32_t>(bits >> 32);
+        program.queues.push_back({QueueKind::Mem,
+            InstructionControlUnit::mem_queue(Hemisphere::East, 6, 0),
+            {encode_macro_schedule_command(independent,
+                IcuMacroSchedule {48, 8, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress})}});
+        program.queues.back().requires_raw_macro = true;
+    }
     C2cWeightPage page;
     page.bank = 1;
-    if (singleLane) page.fabric_streams = {0};
+    if (singleLane) page.fabric_streams = {static_cast<std::uint16_t>(c2cDataStream(6, 0))};
     for (const auto& segment : packed.segments)
         page.segments.push_back({static_cast<Hemisphere>(segment.hemisphere),
             segment.slice, 1, segment.base_row, 0,
@@ -228,9 +242,14 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     config.read_latency_cycles = latency;
     config.read_latency_jitter_cycles = 0;
     config.write_latency_jitter_cycles = 0;
-    auto system = std::make_unique<C2cDmaSystem>(
-        config, backpressure ? 2 : hw::config::kDmaFifoDepthVectors);
-    const auto packed = image();
+    // Exercise the physical AXI FIFO with an oversized page instead of
+    // reducing the configured FIFO depth in the integrated model.
+    const auto depth = backpressure && !AxiProfile::distributed ? 2u : hw::config::kDmaFifoDepthVectors;
+    auto system = std::make_unique<C2cDmaSystem>(config, depth);
+    const auto waves = backpressure && AxiProfile::distributed ? depth / 4 : 1;
+    const auto packed = image(waves);
+    require(packed.data.size() == binding().byte_size * waves,
+            "stress page did not include every logical wave");
     auto program = linked_program(*system, packed, overlap,
         proofBudgetFallback ? 0 : 8'000'000);
     if (proofBudgetFallback) {
@@ -246,7 +265,7 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     }
     if (backpressure)
         for (auto& queue : program.transport_queues)
-            queue.commands.insert(queue.commands.begin(),encode_icu_control_raw_word(IcuControlInstruction::Nop(256)));
+            queue.commands.insert(queue.commands.begin(),encode_icu_control_raw_word(IcuControlInstruction::Nop(AxiProfile::distributed ? 1024 : 256)));
     if (cycleZero) program.barriers.front().stop_cycle = 0;
     if (overlap && latency == 3) {
         CModelRuntime preflight(*system,[&](auto sinks){system->tick(sinks);});
@@ -259,7 +278,8 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
             return encode_macro_schedule_command(command,{64,1,1,0,1,1,0,IcuInductionTarget::MemAddress});
         };
         auto srConflict=program;
-        srConflict.queues.push_back({QueueKind::Mem,InstructionControlUnit::mem_queue(Hemisphere::East,2,0),{makeRead(StreamId::West(31).packed())}});
+        const auto selectedSr = c2cDataStream(5, 31); // highest available data SR
+        srConflict.queues.push_back({QueueKind::Mem,InstructionControlUnit::mem_queue(Hemisphere::East,2,0),{makeRead(StreamId::West(selectedSr).packed())}});
         srConflict.queues.back().requires_raw_macro=true;
         rejects([&]{preflight.load(srConflict);},"loader accepted an SR propagation lease conflict");
         auto portConflict=program;
@@ -274,11 +294,13 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
             write_binary_program(program, std::filesystem::path(output));
     Result result;
     CModelRuntime* current = nullptr;
-    bool checked_resumption = false, sawFullFifo = false;
+    bool checked_resumption = false;
+    std::size_t peakRx = 0;
     CModelRuntime runtime(*system, [&](TspSliceSystem::LogSinks sinks) {
         system->tick(sinks);
         auto& icu = system->chip().icu();
-        sawFullFifo |= system->dma(Hemisphere::East).receive_queue_size(0) == 2;
+        for (std::size_t lane = 0; lane < hw::kC2cStreamsPerDirection; ++lane)
+            peakRx = std::max(peakRx, system->dma(Hemisphere::East).receive_queue_size(lane));
         if (icu.compute_enabled() && current->logical_cycles() >= (cycleZero ? 0 : kStop) && !checked_resumption) {
             verify_commit(*system, packed);
             checked_resumption = true;
@@ -298,13 +320,30 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     // Loading advances the generation. An unfinished task cannot be replaced,
     // and a stale completion must not release the current task's event.
     const auto old_generation = runtime.execution_generation();
-    runtime.load(program);
+    if (cycleZero && AxiProfile::distributed) {
+        runtime.load_timed(program);
+        runtime.upload_input(0, packed.data);
+    } else {
+        runtime.load(program);
+    }
     require(runtime.execution_generation() != old_generation, "reload reused execution generation");
     rejects([&] { runtime.load(program); }, "loader replaced an unfinished task");
     runtime.notify_common_page_commit(old_generation, 0);
     initialize_ddr(*system, packed);
     runtime.run_cycles(kBudget);
-    if (backpressure) require(sawFullFifo,"delayed MEM admission never exercised the finite two-vector RX FIFO");
+    if (backpressure) {
+#if FTLPU_DETAILED_DMA
+        // AR reserves the whole burst. Returned and still-reordering vectors
+        // share the FIFO with the readable head, so inspect all credits.
+        const auto& counters = system->dma(Hemisphere::East).counters();
+        if (!peakRx || peakRx > depth || counters.peak_rx != depth || !counters.rx_wait)
+            throw std::runtime_error("missing RX backpressure: readable=" + std::to_string(peakRx)
+                + " reserved=" + std::to_string(counters.peak_rx)
+                + " waits=" + std::to_string(counters.rx_wait));
+#else
+        require(peakRx == depth, "delayed MEM admission did not fill the legacy RX FIFO");
+#endif
+    }
     require(checked_resumption, "test never resumed computation after its common stop");
     require(runtime.logical_cycles() == kBudget, "physical waiting consumed the requested logical budget");
     if (!overlap || latency >= 128) require(runtime.physical_cycles() > runtime.logical_cycles(), "stale completion released the new task or real transport never waited");
@@ -545,8 +584,11 @@ void mem_macro_calendar_matches_pointwise()
             InstructionKind::Mem, 2,
             {static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32), 0, 0}};
     };
-    const auto read = mem(MemInstruction::Read(64, StreamId::West(31)));
-    const auto write = mem(MemInstruction::Write(48, StreamId::East(2)));
+    constexpr std::uint16_t map = c2cDataStream(0, 8);
+    constexpr std::uint16_t data = c2cDataStream(7, 31);
+    constexpr std::uint16_t idle = c2cDataStream(6, 2);
+    const auto read = mem(MemInstruction::Read(64, StreamId::West(data)));
+    const auto write = mem(MemInstruction::Write(48, StreamId::East(idle)));
     const IcuMacroSchedule rows {12, 8, 1, -1, 3, 80, 3, IcuInductionTarget::MemAddress};
     const IcuMacroSchedule sparse {216, 4, 3, 1, 1, 1, 0, IcuInductionTarget::MemAddress};
     const IcuMacroSchedule regular {232, 2, 39, 1, 3, 78, 2, IcuInductionTarget::MemAddress};
@@ -587,7 +629,7 @@ void mem_macro_calendar_matches_pointwise()
                     && (!a || (a->launch == b->launch && a->streams == b->streams)),
                 "MEM row compression altered a safe launch or SR selection");
         }
-        for (const std::uint16_t stream : {2, 31})
+        for (const std::uint16_t stream : {idle, data})
             for (const auto launch : {0U, stop / 2, stop})
                 require(accepts(pointwise, launch, stop, stream) == accepts(compact, launch, stop, stream),
                     "MEM row compression altered lease validation");
@@ -595,8 +637,7 @@ void mem_macro_calendar_matches_pointwise()
 
     // A Gather reads its map SR even when the destination stream or a DMA
     // page uses a different MEM queue. Exercise both calendar inspectors.
-    const auto gather = mem(MemInstruction::Gather(StreamId::West(31),StreamId::East(8)));
-    const std::uint16_t map = 8, data = 31, idle = 2;
+    const auto gather = mem(MemInstruction::Gather(StreamId::West(data),StreamId::East(map)));
     for (bool macro : {false,true}) {
         auto indirect = image;
         auto& program = indirect.queues.front().commands;

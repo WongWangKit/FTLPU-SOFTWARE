@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include "ftlpu/mxm/program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -290,18 +292,24 @@ try {
          stream < sharedStreamProgram.hardware.streams_per_direction;
          ++stream)
         sharedStreamProgram.stream_release_cycles[westBase + stream] = 400;
-    // Four high West streams are already idle at the SRAM reuse boundary.
+    // Four reachable West streams are already idle at the SRAM reuse boundary.
     // The linker must start immediately with those four transport lanes
     // instead of waiting for a fixed contiguous eight-stream range.
-    for (std::size_t stream = 28; stream < 32; ++stream)
+    const std::vector<std::uint16_t> routes = ftlpu::AxiProfile::distributed
+        ? std::vector<std::uint16_t>{29, 28, 27, 26, 25, 24, 19, 18}
+        : std::vector<std::uint16_t>{31, 30, 29, 28, 27, 26, 25, 24};
+    const std::vector<std::uint16_t> firstFour(routes.begin(), routes.begin()+4);
+    for (auto stream : firstFour)
         sharedStreamProgram.stream_release_cycles[westBase + stream] = 0;
+    if (ftlpu::AxiProfile::distributed)
+        for (auto peer : {30, 31})
+            sharedStreamProgram.stream_release_cycles[westBase + peer] = 0;
     const auto sharedStreamPlans =
         plan_weight_prefetches(sharedStreamProgram);
     if (sharedStreamPlans.size() != 2
         || !sharedStreamPlans[0].pre_execution
         || sharedStreamPlans[1].start_cycle != 320
-        || sharedStreamPlans[1].fabric_streams
-            != std::vector<std::uint16_t>({31, 30, 29, 28}))
+        || sharedStreamPlans[1].fabric_streams != firstFour)
         throw std::runtime_error(
             "runtime C2C prefetch did not use the idle West SR subset");
 
@@ -576,10 +584,10 @@ try {
     BinaryProgram wideningStreamProgram = overlappingProgram;
     wideningStreamProgram.stream_release_cycles.assign(
         wideningStreamProgram.hardware.encoded_streams, 400);
-    for (std::size_t stream = 28; stream < 32; ++stream)
-        wideningStreamProgram.stream_release_cycles[westBase + stream] = 0;
-    for (std::size_t stream = 24; stream < 28; ++stream)
+    for (auto stream : routes)
         wideningStreamProgram.stream_release_cycles[westBase + stream] = 8;
+    for (auto stream : firstFour)
+        wideningStreamProgram.stream_release_cycles[westBase + stream] = 0;
     std::vector<WeightPrefetchPlan> wideningPlans(2);
     wideningPlans[0].ready_cycle = 100;
     wideningPlans[0].release_cycle = 0;
@@ -591,9 +599,7 @@ try {
     wideningPlans[1].regions = {{1, 1, 20, 0, 8, false}};
     schedule_weight_prefetches(wideningStreamProgram, wideningPlans);
     if (wideningPlans[1].start_cycle != 8
-        || wideningPlans[1].fabric_streams
-            != std::vector<std::uint16_t>(
-                {31, 30, 29, 28, 27, 26, 25, 24}))
+        || wideningPlans[1].fabric_streams != routes)
         throw std::runtime_error(
             "C2C planner did not wait briefly for the faster wide stream set");
 
@@ -715,6 +721,20 @@ try {
     package.weight_pages.push_back(std::move(nextModelPage));
     package.invocations.back().weight_page = 0;
 
+    {
+        // The model page fits, but the local image needs more storage.
+        auto small = std::make_unique<C2cDmaSystem>();
+        ModelSession bounded(*small);
+        bounded.load(package, UINT64_MAX - 3 * hw::kPhysicalVectorBytes + 1);
+        bool rejected = false;
+        try { bounded.run_invocation(0, 0); }
+        catch (const std::overflow_error& e) {
+            if (std::string_view(e.what()) != "C2C staging address overflow") throw;
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("accepted an overflowing executable weight page");
+    }
     auto device = std::make_unique<C2cDmaSystem>();
     auto& system = *device;
     ModelSession session(system);
