@@ -363,7 +363,7 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                     ftlpu::C2cIcuPacketCodec::decode_tx(packet);
                 row.opcode = "SEND";
                 c2c << "lane=" << instruction.lane
-                    << " fabric_stream=W" << instruction.fabric_stream
+                    << " fabric_stream=E" << instruction.fabric_stream
                     << " vectors=" << instruction.vector_count
                     << " synchronization_tag=" << instruction.sync_tag;
             }

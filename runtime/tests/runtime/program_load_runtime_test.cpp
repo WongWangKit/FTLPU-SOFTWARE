@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <source_location>
 
 using namespace ftlpu;
 namespace rt = ftlpu::software::runtime;
@@ -20,10 +21,11 @@ namespace {
 std::filesystem::path artifactDirectory;
 void require(bool value, const char* message)
 { if (!value) throw std::runtime_error(message); }
-template <typename F> void rejects(F action)
+template <typename F> void rejects(F action,
+    std::source_location site = std::source_location::current())
 {
     try { action(); } catch (const std::exception&) { return; }
-    throw std::runtime_error("unsupported format was accepted");
+    throw std::runtime_error("invalid program accepted at test line " + std::to_string(site.line()));
 }
 rt::QueueCommand macro(MemInstruction instruction, std::size_t start,
     std::size_t count = 4)
@@ -146,6 +148,70 @@ void native_program_load()
         rejects([&] { (void)rt::prepare_program_images(program, 0x10000); });
         image.words.front() ^= 1;
     }
+}
+
+void distributed_transport_contract()
+{
+    if constexpr (!AxiProfile::distributed) return;
+    auto system = std::make_unique<C2cDmaSystem>();
+    rt::CModelRuntime runtime(*system);
+    auto invalid = copy_program();
+    invalid.target_abi ^= 1;
+    rejects([&] { (void)rt::prepare_program_images(invalid, 0x10000); });
+    rejects([&] { runtime.load_timed(invalid); });
+    invalid.target_abi = 0;
+    rejects([&] { (void)rt::prepare_program_images(invalid, 0x10000); });
+    rejects([&] { runtime.load_timed(invalid); });
+    for (std::size_t lane = 0; lane < AxiProfile::peer_ports; ++lane) {
+        auto peer = [lane](C2cMemNotifyRoute notify) {
+            const auto packet = C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
+                Hemisphere::East, lane, AxiProfile::peer_sr(lane), 1, 17, notify));
+            rt::BinaryProgram program;
+            program.queues.push_back({rt::QueueKind::C2cTx, 0,
+                {rt::encode_c2c_endpoint_icu_packet(packet)}});
+            return program;
+        };
+        const auto valid = peer(C2cMemNotifyRoute::Disabled());
+        require(rt::prepare_program_images(valid, 0x10000).size() == 1,
+                "ordinary Peer TX was rejected");
+        const auto bad = peer(C2cMemNotifyRoute::Mem(Hemisphere::East, 16, 0));
+        rejects([&] { (void)rt::prepare_program_images(bad, 0x10000); });
+        rejects([&] { runtime.load_timed(bad); });
+        rejects([&] { runtime.load(bad); });
+    }
+    for (const auto kind : {rt::QueueKind::C2cTx, rt::QueueKind::C2cRx}) {
+        for (const auto lane : {6u, 7u}) {
+            auto endpoint = [&](std::size_t sr) {
+                auto packet = kind == rt::QueueKind::C2cTx
+                    ? C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(Hemisphere::East, lane, sr))
+                    : C2cIcuPacketCodec::encode(C2cRxIcuInstruction::Receive(Hemisphere::East, lane, sr));
+                rt::BinaryProgram program;
+                program.queues.push_back({kind, 0, {rt::encode_c2c_endpoint_icu_packet(packet)}});
+                return program;
+            };
+            rejects([&] { runtime.load_timed(endpoint(24 + lane)); });
+            rejects([&] { runtime.load(endpoint(24 + lane)); });
+            auto disabled = endpoint(AxiProfile::data_sr(lane));
+            disabled.hardware.c2c_streams_per_direction = lane;
+            disabled.target_abi = rt::executable_target_abi(disabled.hardware);
+            rejects([&] { runtime.load_timed(disabled); });
+            rejects([&] { runtime.load(disabled); });
+            const auto images = rt::prepare_program_images(endpoint(AxiProfile::data_sr(lane)), 0x10000);
+            require(images.size() == 1 && images.front().descriptor.transport_abi == AxiProfile::abi(),
+                "distributed D6/D7 image lost transport ABI");
+        }
+    }
+    rejects([&] {
+        const auto words = rt::encode_c2c_dma_icu_packet(C2cIcuPacketCodec::encode(
+            C2cDmaIcuInstruction::Load(Hemisphere::East, 0, 0x8001, 2)));
+        rt::QueueProgram queue{rt::QueueKind::C2cDma, 0, {}};
+        queue.commands.assign(words.begin(), words.end());
+        rt::BinaryProgram program;
+        program.queues.push_back(queue);
+        runtime.load_timed(program);
+    });
+    require(!system->cycle() && !system->program_loader().last_generation() && !runtime.execution_generation(),
+        "invalid transport contract changed device state");
 }
 
 void all_physical_formats() {
@@ -349,6 +415,7 @@ int main(int argc,char** argv) try
     const auto check=[](const char* name,auto test) {
         try {test();}catch(const std::exception& ex){throw std::runtime_error(std::string(name)+": "+ex.what());}
     };
+    check("distributed endpoint and image ABI",distributed_transport_contract);
     check("pending writes",pending_write_resubmit);
     check("all formats",all_physical_formats);
     check("BARR transport",barr_transport_roundtrip);

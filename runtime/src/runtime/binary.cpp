@@ -1507,6 +1507,8 @@ void read_hardware_config(BinaryProgram& program, std::uint32_t version,
         if (program.target_abi == legacy.value())
             upgradeTargetAbi = true;
     }
+    if (upgradeTargetAbi && AxiProfile::distributed)
+        throw std::invalid_argument("legacy image has no distributed DMA binding; recompile for this target");
     if (upgradeTargetAbi)
         program.target_abi = executable_target_abi(program.hardware);
 }

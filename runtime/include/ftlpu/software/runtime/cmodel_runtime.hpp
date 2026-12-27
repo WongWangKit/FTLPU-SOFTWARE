@@ -130,6 +130,11 @@ public:
     void print_datapath_performance(std::ostream& os) const;
 
 private:
+    friend class ModelSession;
+    // Only the session can attest that input bindings have already been
+    // provided by C2C, a resident alias, or a linked page dependency.
+    void load_timed_resident(const BinaryProgram& program, std::uint64_t image_base,
+        std::span<const std::size_t> resident_inputs);
     void load_impl(const BinaryProgram& program, bool timed, std::uint64_t image_base,
         bool initialize_internal_data);
     void upload_binding_impl(const BinaryBinding& binding, std::span<const std::uint8_t> data);

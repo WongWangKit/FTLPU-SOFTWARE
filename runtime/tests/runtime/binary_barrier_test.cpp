@@ -151,8 +151,15 @@ try {
     for (const auto cycle : {4u,11u,0xffffffffu}) {
         auto corrupt=data; put32(corrupt,launchOffset+4,cycle); reject_all_readers(corrupt);
     }
-    check_all_readers(legacy_v36(), 0);
-    check_all_readers(legacy_v36(37), 0);
+    for (const auto version : {36u, 37u}) {
+        const auto legacy = legacy_v36(version);
+        // Legacy containers do not declare distributed DMA wiring. All
+        // readers must agree, including metadata-only and stream readers.
+        if constexpr (ftlpu::AxiProfile::distributed)
+            reject_all_readers(legacy);
+        else
+            check_all_readers(legacy, 0);
+    }
     for (const auto [offset, value] : {std::pair<std::size_t, std::uint32_t>{0, 'X'},
             {4, 2}, {6, 7}, {12, 1}}) {
         auto bad = data;

@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 
 namespace ftlpu::software::runtime {
 
@@ -915,8 +916,62 @@ void load_transport_queue_programs_into_icu(
 }
 
 namespace {
+template<class Endpoint>
+void validate_endpoint_binding(const Endpoint& endpoint, std::size_t ports = AxiProfile::data_ports)
+{
+    if constexpr (AxiProfile::distributed) {
+        const auto lane = endpoint.lane;
+        const auto sr = endpoint.fabric_stream;
+        if (lane < ports && sr == AxiProfile::data_sr(lane)) return;
+        if (lane < AxiProfile::peer_ports && sr == AxiProfile::peer_sr(lane)) {
+            if constexpr (std::is_same_v<Endpoint, C2cTxIcuInstruction>)
+                if (endpoint.notify.enabled)
+                    throw std::invalid_argument("Peer TX has no synchronized MEM read port");
+            return;
+        }
+        throw std::invalid_argument("distributed C2C endpoint lane/SR binding mismatch");
+    }
+}
+
+void validate_dma_binding(const C2cDmaIcuInstruction& dma, std::size_t ports = AxiProfile::data_ports)
+{
+    if constexpr (AxiProfile::distributed) {
+        if (dma.lane >= ports || dma.ddr4_address % AxiProfile::beat ||
+            !dma.address_stride_bytes || dma.address_stride_bytes % AxiProfile::beat)
+            throw std::invalid_argument("distributed C2C DMA requires an active D port and aligned full beats");
+    }
+}
+
+// Direct loads skip off-device iMEM construction. Check their endpoint
+// bindings before replacing the active device generation. Also validate
+// smaller logical port sets before encoding the full physical endpoint.
+void validate_distributed_ports(const BinaryProgram& program)
+{
+    const auto ports = program.hardware.c2c_streams_per_direction;
+    for (const auto& queue : program.queues) {
+        if (queue.kind != QueueKind::C2cDma && queue.kind != QueueKind::C2cRx &&
+            queue.kind != QueueKind::C2cTx) continue;
+        for (std::size_t pc = 0; pc < queue.commands.size(); ++pc) {
+            const auto& command = queue.commands[pc];
+            if (command.instruction_kind == InstructionKind::C2cEndpoint) {
+                const auto word = decode_c2c_raw_word(command, InstructionKind::C2cEndpoint);
+                if (queue.kind == QueueKind::C2cTx)
+                    validate_endpoint_binding(C2cIcuPacketCodec::decode_tx(word), ports);
+                else
+                    validate_endpoint_binding(C2cIcuPacketCodec::decode_rx(word), ports);
+            } else if (command.instruction_kind == InstructionKind::C2cDma) {
+                const auto packet = decode_c2c_dma_icu_packet(queue, pc);
+                validate_dma_binding(C2cIcuPacketCodec::decode_dma(packet), ports);
+                pc += C2cDmaIcuPacket::kWordCount - 1;
+            }
+        }
+    }
+}
+
 void append_program_image(std::vector<ProgramQueueImage>& result, ProgramImage descriptor,
     std::vector<std::uint8_t> bytes, std::uint64_t& source) {
+    if constexpr (AxiProfile::distributed)
+        descriptor.transport_abi = AxiProfile::abi();
     descriptor.source_address=source;descriptor.byte_count=bytes.size();
     const auto dmaBytes=descriptor.vector_count()*hw::kPhysicalVectorBytes;
     if(source>UINT64_MAX-dmaBytes) throw std::overflow_error("program image DDR address overflow");
@@ -954,6 +1009,11 @@ std::vector<ProgramQueueImage> prepare_program_images(
     return result;
 }
 std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& program,std::uint64_t source_base,bool include_imem) {
+    // Do not re-label a foreign executable when physicalizing its queues.
+    if (AxiProfile::distributed && program.target_abi != executable_target_abi(program.hardware))
+        throw std::invalid_argument("program image does not match the distributed DMA target ABI");
+    if (AxiProfile::distributed && (!include_imem || program.hardware.c2c_streams_per_direction != AxiProfile::data_ports))
+        validate_distributed_ports(program);
     if (!include_imem)
         for (const auto& queue : program.queues) validate_compute_queue_format(queue);
     auto result=include_imem?prepare_program_images(program.queues,source_base,program.hardware.mxms_per_hemisphere):std::vector<ProgramQueueImage>{};
@@ -1061,6 +1121,7 @@ std::size_t load_queue_programs_into_icu(
                 const auto side = static_cast<Hemisphere>(queue_index);
                 if (queue.kind == QueueKind::C2cTx) {
                     const auto decoded = C2cIcuPacketCodec::decode_tx(word);
+                    validate_endpoint_binding(decoded);
                     if (decoded.endpoint_hemisphere != side)
                         throw std::logic_error(
                             "C2C TX packet hemisphere does not match its queue");
@@ -1068,6 +1129,7 @@ std::size_t load_queue_programs_into_icu(
                         .push_encoded_c2c_endpoint_packet(word);
                 } else {
                     const auto decoded = C2cIcuPacketCodec::decode_rx(word);
+                    validate_endpoint_binding(decoded);
                     if (decoded.endpoint_hemisphere != side)
                         throw std::logic_error(
                             "C2C RX packet hemisphere does not match its queue");
@@ -1083,6 +1145,7 @@ std::size_t load_queue_programs_into_icu(
                 const auto packet = decode_c2c_dma_icu_packet(
                     queue, command_index);
                 const auto decoded = C2cIcuPacketCodec::decode_dma(packet);
+                validate_dma_binding(decoded);
                 const auto side = static_cast<Hemisphere>(queue_index);
                 if (decoded.endpoint_hemisphere != side)
                     throw std::logic_error(

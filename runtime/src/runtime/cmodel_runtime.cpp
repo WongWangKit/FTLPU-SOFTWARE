@@ -440,6 +440,21 @@ void CModelRuntime::load_timed(const BinaryProgram& program, std::uint64_t image
     load_impl(program, true, image_base, true);
 }
 
+void CModelRuntime::load_timed_resident(const BinaryProgram& program, std::uint64_t image_base,
+    std::span<const std::size_t> resident_inputs)
+{
+    if (!c2c_system_ || c2c_system_->program_loader().busy())
+        throw std::logic_error("timed resident program requires an idle C2C program loader");
+    std::unordered_set<std::size_t> ready(resident_inputs.begin(), resident_inputs.end());
+    for (const auto& binding : program.bindings)
+        if (binding.access == BindingAccess::Input && !ready.contains(binding.index))
+            throw std::invalid_argument("missing resident input for timed program launch");
+    // load_impl stages the final physical images but does not tick the device.
+    // Preserve the SRAM already initialized before the session's C2C preloads.
+    load_impl(program, true, image_base, false);
+    uploaded_inputs_ = std::move(ready);
+}
+
 bool CModelRuntime::all_images_committed() const
 { return timed_program_load_ && c2c_system_->program_loader().all_images_committed(); }
 bool CModelRuntime::ready_to_start() const
@@ -466,6 +481,15 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     if (!can_load_program())
         throw std::logic_error("cannot replace a program before all execution and transport resources drain");
     validate_cmodel_hardware_config(program);
+    if constexpr (AxiProfile::distributed) {
+        if (program.hardware.sram_depth_rows != hw::kSramDepthRows ||
+            program.hardware.lpu_clock_mhz != hw::config::axi::lpu_clock_mhz)
+            throw std::invalid_argument("distributed DMA image SRAM depth or clock mismatch");
+        if (c2c_system_)
+            for (auto side : {Hemisphere::East, Hemisphere::West})
+                if (c2c_system_->dma(side).fifo_depth_vectors() != hw::config::kDmaFifoDepthVectors)
+                    throw std::invalid_argument("distributed DMA runtime FIFO depth mismatch");
+    }
     validate_binary_barriers(program);
     validate_queue_sync_plan(program);
     if(program.queue_link_source.required) throw std::invalid_argument("QCTL candidate requires final paging link before loading hardware");
@@ -2461,10 +2485,12 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
     advance_common_transport();
     if (timed_program_load_) {
         auto& loader = c2c_system_->program_loader();
-        const bool initialPagesReady = std::all_of(common_transports_.begin(),
-            common_transports_.end(), [](const auto& page) {
-                return page.stop_cycle != 0 || page.committed;
-            });
+        // The linked BARR or QCTL WAIT gates the consumer, including at L=0.
+        // Its page-in queue is part of this same image and cannot run until
+        // the loader starts. Only external dependencies can gate that start.
+        const bool initialPagesReady = AxiProfile::distributed ||
+            std::all_of(common_transports_.begin(), common_transports_.end(),
+                [](const auto& page) { return page.stop_cycle != 0 || page.committed; });
         const bool dependenciesReady = inputReady && (loader.started()
             || (initialPagesReady && (!program_start_dependency_checker_
                 || program_start_dependency_checker_())));
@@ -2512,12 +2538,26 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
     if (common_barrier_protocol_ || queue_control_protocol_) {
         const bool compute = enabled && !system_.common_compute_resources_drained();
         bool dma = false, rx = false;
+#if FTLPU_DETAILED_DMA
+        // A bank may grant only a fraction of a D beat. Count activity
+        // on each fragment and retire the beat exactly once.
+        std::size_t data_beats = 0, data_bytes = 0;
+        if (c2c_system_)
+            for (const auto& grant : c2c_system_->ddr4().grants()) {
+                if (!grant.has_transport_lane || grant.port >= AxiProfile::instruction_base) continue;
+                data_bytes += grant.bytes;
+                data_beats += grant.tail;
+            }
+        dma = data_bytes != 0;
+#endif
         std::size_t commits = 0;
         for (std::size_t h=0;h<hw::kHemispheres;++h) {
             const auto side=static_cast<Hemisphere>(h);
             commits += system_.mem_array(side).last_transport_commit_segments();
             rx |= system_.stream_fabric(side).last_cycle_activity().c2c_staged_writes != 0;
+#if !FTLPU_DETAILED_DMA
             if (c2c_system_) dma |= c2c_system_->dma(side).last_beat().has_value();
+#endif
         }
         paging_overlap_.compute_active += compute;
         paging_overlap_.compute_dma += compute && dma;
@@ -2528,6 +2568,9 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
             execution_trace_.record_interval(physical_cycles_-loaded_physical_cycle_,physical_cycles_-loaded_physical_cycle_+1,
                 "Paging.Activity", "compute="+std::to_string(compute)
                     +" dma="+std::to_string(dma)+" rx="+std::to_string(rx)
+#if FTLPU_DETAILED_DMA
+                    +" dma_beats="+std::to_string(data_beats)+" dma_bytes="+std::to_string(data_bytes)
+#endif
                     +" mem_commit="+std::to_string(commits));
     }
     if (execution_trace_enabled_)
