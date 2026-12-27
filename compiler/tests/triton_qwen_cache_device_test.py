@@ -162,14 +162,18 @@ def execute(args, folder, bn, prefix=None):
     (folder / "run.log").write_text(subprocess.list2cmdline(list(map(str, runner))) + "\n" + log)
     assert not proc.returncode and "host_operations=0" in log, log
     if args.exporter:
-        sys.path.insert(0, str(COMPILER.parent / "tools"))
-        from model_evidence import icu
-        target = json.loads(args.target_config.read_bytes())["target"]["name"]
         epochs = int(re.search(r"execution_epochs=(\d+)", log)[1])
-        for index in range(epochs):
-            run(folder, f"icu{index}", [args.exporter, folder / "result.runtime.ftlpu",
-                                       folder / "icu" / str(index), "--native-block", str(index)])
-            icu(folder / "icu" / str(index) / "index.csv", target=target)
+        export_icu(args, folder, epochs)
+
+
+def export_icu(args, folder, epochs):
+    sys.path.insert(0, str(COMPILER.parent / "tools"))
+    from model_evidence import icu
+    target = json.loads(args.target_config.read_bytes())["target"]["name"]
+    for index in range(epochs):
+        run(folder, f"icu{index}", [args.exporter, folder / "result.runtime.ftlpu",
+                                   folder / "icu" / str(index), "--native-block", str(index)])
+        icu(folder / "icu" / str(index) / "index.csv", target=target)
 
 
 def summarize_chain(root, metrics):
@@ -208,11 +212,12 @@ def summarize_chain(root, metrics):
 
 def chain(args):
     root = args.output_dir.resolve()
+    native = getattr(args, "native_only", False)
     pre = root / "prefill"
-    pre.mkdir(parents=True, exist_ok=True)
+    pre.mkdir(parents=True, exist_ok=not native)
     arrays = fixture(pre, True, True)
     folders = [pre]
-    compile_step(args, pre, 64, 0)
+    compile_step(args, pre, 0 if native else 64, 0)
     cmd = [args.runner, "--kv-chain", pre / "device.ftlpu", pre / "inputs.txt", pre / "result",
            root / "pipeline.csv"]
     for i in range(args.decode_steps):
@@ -220,7 +225,7 @@ def chain(args):
         folders.append(folder)
         token = decode_fixture(pre, folder, 715+i)
         arrays[0] = np.concatenate([arrays[0], token])
-        compile_step(args, folder, 128, 32+i)
+        compile_step(args, folder, 0 if native else 128, 32+i)
         cmd += [folder / "device.ftlpu", folder / "token.bin", folder / "result"]
     if args.decode_steps > 1:
         run(root, "skip-window", [*cmd[:6], *cmd[9:12]], "consecutive native windows", failure=True)
@@ -230,6 +235,12 @@ def chain(args):
         assert int(re.search(event + r"=(\d+)", log)[1]) == 2*len(folders)
     reference = cached_reference(arrays)
     metrics = [check_values(folder, arrays, reference, 32+i) for i, folder in enumerate(folders)]
+    if native:
+        counts = [json.loads((folder/"device.ftlpu.resource_plan.json").read_bytes())["native_blocks"]
+                  for folder in folders]
+        assert min(counts) > 0 and f"execution_epochs={sum(counts)}" in log.split()
+        for folder, count in zip(folders, counts):
+            export_icu(args, folder, count)
     summarize_chain(root, metrics)
 
 
@@ -267,7 +278,7 @@ if __name__ == "__main__":
                         help="run the compiler baseline with KV and Plan replay, without Triton tuning")
     args = parser.parse_args()
     if args.native_only:
-        if not __debug__ or args.prepare or args.decode_steps or not args.exporter:
+        if not __debug__ or args.prepare or not args.exporter:
             parser.error("--native-only requires assertions and an ICU exporter, without preparation or tuning")
         from device_target import sxm_architecture
         for key in list(os.environ):
