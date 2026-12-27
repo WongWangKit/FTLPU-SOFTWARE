@@ -1,5 +1,7 @@
 # LPU32 详细 DMA 联调
 
+固定 LPU32 配置的 Qwen2.5、Qwen3、GDN 实测和 DeepSeek 编译限制见 [Prefill 和 Decode 迁移对照](lpu32_dma_regression.zh-CN.md)。
+
 本次适配从 SOFTWARE `dd48a4f` 开始，配套 CModel 从 `e0a63a7` 开始的 `codex/dma-hz-port` 改动。默认关闭详细 DMA，沿用原有硬件 JSON。编译器、运行时和 CModel 必须使用同一份配置及相同开关重建。启用详细模式后重新生成程序、计划和物理排程。
 
 | 构建选项 | 运行行为 |
