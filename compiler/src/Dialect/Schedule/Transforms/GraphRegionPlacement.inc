@@ -452,7 +452,10 @@ I placePanelsInReduction(I ni,I ingress,I start,I end) {
       // store/acc_store below retire into ACC and cannot drive the SR.
       const bool localAcc=(column || single) && planner.splitMxmResults &&
           integer(op,"unit_id")%2==1 && result==streams+low;
-      if((!localAcc && result<streams+low+4) || result+4>2*streams-ports.c2c_streams_per_direction ||
+      for(I id=result;id<result+4;++id)
+        if(id>=streams && ftlpu::software::runtime::c2cDefaultStream(
+              id-streams,streams,ports.c2c_streams_per_direction))return 0;
+      if((!localAcc && result<streams+low+4) || result+4>2*streams ||
          !backend || !params || !llvm::all_of(params.asArrayRef(),reserved) ||
          !reserved(integer(op,"weight_stream")) || !reserved(integer(op,"weight_stream")+1) ||
          !reserved(integer(op,"activation_stream")) || !reserved(integer(op,"activation_stream")+1) ||
@@ -714,14 +717,15 @@ bool finishGraphRegion() {
         const bool previous=resourceCalendar.usesStream(id),current=whole.usesStream(id);
         if(previous)earlier.push_back(id);
         if(current)member.push_back(id);
-        if(!previous && !current)++free;
+        if(!previous && !current && ftlpu::software::runtime::c2cCanUseDataStream(id-streams,lanes))++free;
       }
       physicalPlacements.push_back(J{{"node",mark.node},{"role","reverse_sr_budget"},
           {"earlier",s.array(earlier)},{"member",s.array(member)},{"free",free},{"required",lanes}});
       if(free<lanes)mark.barrier="dynamic_weight_stream";
     } else {
-      for(I id=streams-lanes;id<streams;++id)
-        if(whole.usesStream(id) || whole.usesStream(id+streams))
+      for(I id=0;id<streams;++id)
+        if(ftlpu::software::runtime::c2cDefaultStream(id,streams,lanes) &&
+           (whole.usesStream(id) || whole.usesStream(id+streams)))
           mark.barrier="dynamic_weight_stream";
     }
   }

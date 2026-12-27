@@ -1,4 +1,5 @@
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/attention_projection_planner.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/projection_transfer.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -7,6 +8,17 @@ int main()
 {
     using namespace ftlpu::compiler;
     const target::LPUTargetModel target;
+    if constexpr (ftlpu::AxiProfile::distributed) {
+        const auto curve = plan::projection_transfer::readCurve(target);
+        if (!curve.shortBytes || !curve.shortCycles || curve.longCycles <= curve.shortCycles)
+            throw std::logic_error("distributed projection planner failed to sample DMA service");
+        const auto bytes = 3 * curve.shortBytes;
+        const auto estimate = plan::estimateProjectionTransferCycles(target, bytes);
+        if (estimate != std::max(plan::projectionTransferLowerBound(target, bytes), curve.cycles(bytes)))
+            throw std::logic_error("projection estimate ignored the measured read curve");
+        std::cout << "DMA sample bytes=" << curve.shortBytes << " short=" << curve.shortCycles
+                  << " long=" << curve.longCycles << " trials=" << curve.trials << '\n';
+    }
     const auto tile = target.throughput().mxm_rows;
     const schedule::AttentionProjectionPlanner planner({4 * tile, 18 * tile, 9, 3, 2 * tile}, target);
     int64_t query = 0;

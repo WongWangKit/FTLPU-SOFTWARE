@@ -1,6 +1,7 @@
 // Link causal window/global DDR row ranges against each consumer's physical
 // KV binding. The plan depends only on shapes, positions and placement.
 #include "ftlpu/software/runtime/row_table_input.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -93,11 +94,12 @@ static void link_store(const BinaryProgram& source, const BinaryBinding& binding
         const auto h=hemisphere_index(side);
         const auto q=InstructionControlUnit::mem_queue(side,s.slice,s.bank);
         const unsigned tag=0x8000;
+        const auto fabric=c2cDataStream(0,0);
         const auto mem=encode_mem_synchronized_icu_packet(InstructionControlUnit::MemIcu::encode_synchronized_raw_packet(
-            s.vector_count,tag,0,s.mem_row_stride,MemInstruction::Read(s.base_row,StreamId::East(0)),s.vector_count));
+            s.vector_count,tag,0,s.mem_row_stride,MemInstruction::Read(s.base_row,StreamId::East(fabric)),s.vector_count));
         auto& mq=queue(QueueKind::Mem,q);mq.insert(mq.end(),mem.begin(),mem.end());
         queue(QueueKind::C2cTx,h).push_back(encode_c2c_endpoint_icu_packet(C2cIcuPacketCodec::encode(
-            C2cTxIcuInstruction::Send(side,0,0,s.vector_count,tag,C2cMemNotifyRoute::Mem(side,s.slice,s.bank)))));
+            C2cTxIcuInstruction::Send(side,0,fabric,s.vector_count,tag,C2cMemNotifyRoute::Mem(side,s.slice,s.bank)))));
         const auto dma_words=encode_c2c_dma_icu_packet(C2cIcuPacketCodec::encode(
             C2cDmaIcuInstruction::Store(side,0,s.ddr4_address,s.vector_count)));
         auto& dma=queue(QueueKind::C2cDma,h);dma.insert(dma.end(),dma_words.begin(),dma_words.end());

@@ -8,6 +8,7 @@
 #include "ftlpu/compiler/Support/rsqrt_bands.hpp"
 #include "ftlpu/compiler/Analysis/depthwise_conv_epoch.hpp"
 #include "ftlpu/software/runtime/sxm_timing.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/compiler/Analysis/planar_access_attrs.hpp"
 #include "ftlpu/core/instruction_codec.hpp"
 #include "ftlpu/compiler/Analysis/memory_resource_attrs.hpp"

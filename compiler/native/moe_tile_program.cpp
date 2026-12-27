@@ -189,9 +189,9 @@ std::vector<ExpertWeightSegment> native_expert_segments(unsigned experts, unsign
     for (unsigned i = 0; i < kMoeTileSegments; ++i) {
       const auto address = 0x200000ull + segments.size() * pitch;
       if (i < 6)
-        segments.push_back({address, vectors, unsigned(i >= 4), i, 1, 64, 30});
+        segments.push_back({address, vectors, unsigned(i >= 4), i, 1, 64});
       else
-        segments.push_back({address, 1, 1, i + 4, 1, 64, 30});
+        segments.push_back({address, 1, 1, i + 4, 1, 64});
     }
   return segments;
 }

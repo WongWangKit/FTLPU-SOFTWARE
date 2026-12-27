@@ -490,8 +490,11 @@ I wideWaveCapacity() const {
   I count = sides * units;
   // Four input bytes per local MXM. Remote results cross the bridge, so
   // give every participating MXM four globally disjoint result streams.
-  while (count > 1 && 4 * ((count + sides - 1) / sides + count) >
-                          ports.streams_per_direction - ports.c2c_streams_per_direction)
+  I usable = 0;
+  while (usable < ports.streams_per_direction && !ftlpu::software::runtime::c2cDefaultStream(
+      usable, ports.streams_per_direction, ports.c2c_streams_per_direction))
+    ++usable;
+  while (count > 1 && 4 * ((count + sides - 1) / sides + count) > usable)
     --count;
   return count;
 }

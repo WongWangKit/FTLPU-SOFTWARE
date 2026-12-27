@@ -48,7 +48,8 @@ inline ReadCurve sampleReadCurve(const target::LPUTargetModel &model) {
     // arena. Cap footprint and total work even for much larger targets or
     // very slow DDR. A partial or unrepresentative curve is never cached.
     constexpr int64_t maxVectorsPerLane = 2048;
-    constexpr int64_t maxOutstanding = 1024;
+    constexpr int64_t maxOutstanding = AxiProfile::distributed
+        ? AxiProfile::data_ports * hw::kHemispheres * hw::config::kDmaFifoDepthVectors : 1024;
     int64_t remainingCycles = 131072;
     const int64_t shortVectors = std::min(mem.sram_depth_rows / 2, maxVectorsPerLane) / 4;
     if (mem.bytes_per_word != hw::kPhysicalVectorBytes ||
@@ -59,7 +60,8 @@ inline ReadCurve sampleReadCurve(const target::LPUTargetModel &model) {
 
     Ddr4Config config;
     config.beat_bytes = model.streams().c2c_bytes_per_stream_per_cycle;
-    config.transfer_channels = channels;
+    if constexpr (!AxiProfile::distributed)
+        config.transfer_channels = channels;
     config.lpu_clock_hz = ddr.lpu_clock_mhz * 1'000'000ULL;
     config.peak_bandwidth_bytes_per_second = ddr.ddr_peak_bandwidth_mbytes_per_second * 1'000'000ULL;
     config.request_queue_depth = ddr.ddr_request_queue_depth;
@@ -111,6 +113,7 @@ inline ReadCurve sampleReadCurve(const target::LPUTargetModel &model) {
 inline ReadCurve readCurve(const target::LPUTargetModel &model) {
     const auto &ddr = model.external_memory();
     const auto key = std::make_tuple(
+        AxiProfile::abi(),
         model.memory().hemispheres, model.memory().bytes_per_word,
         model.memory().sram_depth_rows, lanesPerSide(model),
         model.streams().c2c_bytes_per_stream_per_cycle, ddr.lpu_clock_mhz,

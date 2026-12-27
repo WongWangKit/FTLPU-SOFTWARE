@@ -136,9 +136,10 @@
           reason="serialized_conv_resources";
         for(I sr:v.streams) {
           if(p.streams.count(sr))reason="serialized_shared_sr";
-          // Runtime C2C sinks use the highest westbound stream IDs.
-          if(sr >= 2*s.target.streams().streams_per_direction -
-                   s.target.streams().c2c_streams_per_direction)reason="serialized_c2c_sr";
+          const auto &ports=s.target.streams();
+          if(sr>=ports.streams_per_direction && ftlpu::software::runtime::c2cDefaultStream(
+               sr-ports.streams_per_direction,ports.streams_per_direction,
+               ports.c2c_streams_per_direction))reason="serialized_c2c_sr";
         }
         for(auto queue:v.mem) {
           if(p.mem.count(queue))reason="serialized_shared_mem_queue";

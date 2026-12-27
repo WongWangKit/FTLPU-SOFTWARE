@@ -2,6 +2,7 @@
 
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/ffn_schedule_builders.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "mlir/Support/LogicalResult.h"
@@ -124,8 +125,9 @@ inline mlir::FailureOr<int64_t> selectFfnActivationStream(
     for (int64_t mxm = 0; mxm < t.mxms_per_hemisphere; ++mxm)
         reserve(mxm * width + width - t.mxm_int8_load_streams_per_cycle,
             t.mxm_int8_load_streams_per_cycle);
-    reserve(streams - target.streams().c2c_streams_per_direction,
-        target.streams().c2c_streams_per_direction);
+    for (int64_t stream = 0; stream < streams; ++stream)
+        if (software::runtime::c2cDefaultStream(stream, streams, target.streams().c2c_streams_per_direction))
+            reserve(stream, 1);
     for (int64_t first = 0; first + 1 < streams; first += 2)
         if (!occupied[static_cast<std::size_t>(first)]
             && !occupied[static_cast<std::size_t>(first + 1)])
@@ -156,9 +158,9 @@ inline mlir::FailureOr<int64_t> selectFfnWeightStream(
     const auto activation = selectFfnActivationStream(target);
     if (mlir::failed(activation)) return mlir::failure();
     int64_t slot = 0;
-    for (int64_t stream = 0;
-         stream < streams - target.streams().c2c_streams_per_direction;
-         ++stream) {
+    for (int64_t stream = 0; stream < streams; ++stream) {
+        if (software::runtime::c2cDefaultStream(stream, streams, target.streams().c2c_streams_per_direction))
+            continue;
         if (stream < 10 || (stream >= 12 && stream < 22)
             || (stream >= *activation && stream < *activation + 2))
             continue;

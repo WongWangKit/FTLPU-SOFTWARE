@@ -11,6 +11,7 @@
 #include "ftlpu/core/instruction_codec.hpp"
 #include "ftlpu/software/runtime/native_issue_window.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
@@ -1070,7 +1071,7 @@ void emit_compiled_mem_read_sync(software::runtime::BinaryProgram& program)
                 encode_synchronized_raw_packet(segment.vector_count,
                     nextTag++, 0, 1,
                     MemInstruction::Read(segment.base_row,
-                        StreamId::East(lane)),
+                        StreamId::East(c2cDataStream(lane, lane))),
                     segment.vector_count);
             const auto commands = encode_mem_synchronized_icu_packet(packet);
             const std::size_t packetStart = queue->commands.size();

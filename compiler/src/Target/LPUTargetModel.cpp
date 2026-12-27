@@ -989,6 +989,14 @@ mlir::LogicalResult LPUTargetModel::validate(std::string* error) const
     if (streams_.encoded_streams
         < 2 * streams_.streams_per_direction)
         return fail("encoded_streams must cover east and west stream ranges");
+    if constexpr (ftlpu::AxiProfile::distributed) {
+        if (streams_.c2c_bytes_per_stream_per_cycle != ftlpu::AxiProfile::beat ||
+            memory_.bytes_per_word != ftlpu::AxiProfile::beat ||
+            memory_.sram_depth_rows != hw::kSramDepthRows ||
+            external_memory_.dma_fifo_depth_vectors != hw::config::kDmaFifoDepthVectors ||
+            external_memory_.lpu_clock_mhz != hw::config::axi::lpu_clock_mhz)
+            return fail("distributed DMA target does not match built SRAM, FIFO, beat or clock geometry");
+    }
     if (streams_.c2c_bytes_per_stream_per_cycle > memory_.bytes_per_word)
         return fail(
             "a C2C beat must fit within one SRAM row");
@@ -1093,6 +1101,7 @@ std::uint64_t LPUTargetModel::abi_fingerprint() const
 {
     software::runtime::TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
+    software::runtime::add_transport_abi(hash);
     hash.add(hw::config::kSxmUseFifo);
     hash.add(hw::config::kMxmBf16DirectStages);
     hash.add(hw::config::kMxmDequantStages);

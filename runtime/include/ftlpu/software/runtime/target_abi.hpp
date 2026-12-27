@@ -2,7 +2,7 @@
 
 #include "ftlpu/software/runtime/stream_timing.hpp"
 #include "ftlpu/core/hardware_params.hpp"
-#include "ftlpu/software/runtime/stream_timing.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 
 #include <cstdint>
 #include <string_view>
@@ -366,6 +366,14 @@ private:
     std::uint64_t value_ = 14695981039346656037ULL;
 };
 
+// Keep deployed v0 images byte-identical. Distributed images also bind
+// the non-contiguous D/Peer map and resolved transport configuration.
+constexpr void add_transport_abi(TargetAbiHasher& hash)
+{
+    if constexpr (AxiProfile::distributed)
+        hash.add(static_cast<std::int64_t>(AxiProfile::abi()));
+}
+
 // This list is the command ABI contract for the CModel-backed 32-stream LPU.
 // LPUTargetModel::abi_fingerprint() hashes fields in exactly this order.
 constexpr std::uint64_t lpu_32stream_target_abi(
@@ -376,6 +384,7 @@ constexpr std::uint64_t lpu_32stream_target_abi(
         static_cast<std::uint32_t>(mxms_per_hemisphere);
     TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
+    add_transport_abi(hash);
     hash.add(hw::config::kSxmUseFifo);
     hash.add(hw::config::kMxmBf16DirectStages);
     hash.add(hw::config::kMxmDequantStages);
@@ -404,6 +413,7 @@ constexpr std::uint64_t executable_target_abi(
 {
     TargetAbiHasher hash;
     hash.add(ftlpu::software::runtime::kCommandAbiRevision);
+    add_transport_abi(hash);
     hash.add(hw::config::kSxmUseFifo);
     hash.add(hw::config::kMxmBf16DirectStages);
     hash.add(hw::config::kMxmDequantStages);
