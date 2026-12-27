@@ -4,6 +4,8 @@
 
 FTLPU 项目的软件栈。
 
+使用可选的 LPU32 事务级 DMA 模型时，参见[详细 DMA 联调](docs/detailed_dma.zh-CN.md)。
+
 整体职责、跨层接口和验收边界见[软件栈总规范](docs/software_stack_spec.zh-CN.md)，
 可编辑文档见[Word 版](docs/software_stack_spec.zh-CN.docx)。
 
