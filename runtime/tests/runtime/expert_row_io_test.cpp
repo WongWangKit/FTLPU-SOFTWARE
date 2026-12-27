@@ -213,7 +213,7 @@ void dispatch_pages(C2cDmaSystem& system, const fs::path& router, const fs::path
             for(unsigned c=0;c<lanes;++c)
                 v.payload[c/hw::kLanesPerTile][c%hw::kLanesPerTile]=valid?data[(e*2+p)*lanes+c]:0xa5;
             system.ddr4().initialize_vector(ddr,v);
-            segments.push_back({ddr,1,0,16+p,1,64,30});
+            segments.push_back({ddr,1,0,16+p,1,64});
         }
         return ExpertWeightEntry{first,2};
     };

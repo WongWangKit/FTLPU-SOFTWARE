@@ -1,6 +1,7 @@
 #include "csa2_bucket_profile.hpp"
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/compiler/Native/csa2_program.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
@@ -177,6 +178,39 @@ public:
     if (traced_submissions_)
       timed_runtime_.write_execution_trace_csv(radix_trace_ / "runtime.pipeline.csv");
   }
+  // Exercise the same parameter upload and both egress paths independently
+  // of the Radix computation's optional FIFO transpose instructions.
+  void verify_dma_roundtrip() {
+    constexpr U rows = 8;
+    constexpr U group = layout::dense_score;
+    std::vector<U> expected(rows * lanes);
+    begin_timed_radix(false);
+    for (U i = 0; i < expected.size(); ++i) {
+      expected[i] = (i + 1) * 0x0103070bu;
+      write(group, i / lanes, i % lanes, expected[i]);
+    }
+    flush_parameters();
+    constexpr auto bytes = rows * lanes * 4;
+    if (round_trip.parameter_upload.ddr_bytes != bytes)
+      throw std::runtime_error("CSA2 parameter upload size mismatch");
+    for (const bool fused : {false, true}) {
+      begin_timed_radix(fused);
+      // Poison the shared staging slot after upload. A missing Store must
+      // not succeed by reading the original parameter bytes back from DDR.
+      for (U offset = 0; offset < bytes; offset += lanes)
+        c2c_->ddr4().initialize_vector(data_base + offset, C2cVector{});
+      const auto before = c2c_->ddr4().write_bytes_transferred();
+      if (readback(group, 0, rows, 4, lanes) != expected ||
+          c2c_->ddr4().write_bytes_transferred() - before != bytes ||
+          !c2c_->can_load_program())
+        throw std::runtime_error("CSA2 timed egress mismatch or did not drain");
+    }
+    if (round_trip.program_load.calls < 3 || !round_trip.program_load.ddr_bytes)
+      throw std::runtime_error("CSA2 transfers bypassed instruction DMA");
+    std::cout << "CSA2 DMA round trip: " << bytes << " B in, " << 2 * bytes
+              << " B out, " << round_trip.program_load.ddr_bytes << " B instructions\n";
+  }
+
   void begin_timed_radix(bool fused) {
     timed_ = true;
     fused_ = fused;
@@ -331,8 +365,9 @@ void append_egress(rt::BinaryProgram &program,
       if (lane >= program.hardware.c2c_streams_per_direction)
         throw std::logic_error("too many simultaneous Radix egress streams");
       const auto plane = layout::planes(request.group, request.row)[b];
+      const auto fabric = rt::c2cDataStream(lane, lane);
       const auto tx = C2cIcuPacketCodec::encode(
-          C2cTxIcuInstruction::Send(west, lane, lane, request.rows));
+          C2cTxIcuInstruction::Send(west, lane, fabric, request.rows));
       const auto dma = C2cIcuPacketCodec::encode(C2cDmaIcuInstruction::Store(
           west, lane, address, request.rows, lanes));
       append_packets(program, rt::QueueKind::C2cTx, side,
@@ -347,7 +382,7 @@ void append_egress(rt::BinaryProgram &program,
       schedule.induction_target = IcuInductionTarget::MemAddress;
       layout::emit(program, rt::QueueKind::Mem, layout::queue(plane),
                    layout::mem_cmd(
-                       MemInstruction::Read(request.row, StreamId::East(lane))),
+                       MemInstruction::Read(request.row, StreamId::East(fabric))),
                    schedule);
       address += static_cast<std::uint64_t>(request.rows) * lanes;
     }
@@ -449,12 +484,13 @@ std::vector<U> Device::download(U group, U row, U rows, U bytes,
     const auto tag = 0x8000u + b;
     const auto address =
         data_base + static_cast<std::uint64_t>(b * rows) * lanes;
+    const auto fabric = rt::c2cDataStream(b, b);
     const auto mem =
         InstructionControlUnit::MemIcu::encode_synchronized_raw_packet(
-            rows, tag, 0, 1, MemInstruction::Read(row, StreamId::East(b)),
+            rows, tag, 0, 1, MemInstruction::Read(row, StreamId::East(fabric)),
             rows);
     const auto tx = C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
-        west, b, b, rows, tag,
+        west, b, fabric, rows, tag,
         C2cMemNotifyRoute::Mem(west, plane.slice, plane.bank)));
     const auto dma = C2cIcuPacketCodec::encode(
         C2cDmaIcuInstruction::Store(west, b, address, rows, lanes));
@@ -513,7 +549,9 @@ void Device::flush_parameters() {
   std::array<rt::C2cWeightPage, hw::kMemBanksPerSlice> pages;
   for (U bank = 0; bank < pages.size(); ++bank) {
     pages[bank].bank = static_cast<std::uint16_t>(bank);
-    pages[bank].fabric_streams = {16, 17, 18, 19};
+    for (U lane = 0; lane < 4; ++lane)
+      pages[bank].fabric_streams.push_back(static_cast<std::uint16_t>(
+          rt::c2cDataStream(lane, 16 + lane)));
   }
   auto address = data_base;
   for (auto first = pending_.cbegin(); first != pending_.cend();) {
@@ -584,6 +622,13 @@ int main(int argc, char **argv) try {
   if (argc >= 3 && std::string_view(argv[argc - 2]) == "--radix-trace-dir") {
     trace_directory = argv[argc - 1];
     argc -= 2;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--dma-roundtrip") {
+    Device device;
+    if (trace_directory) device.trace_radix(*trace_directory);
+    device.verify_dma_roundtrip();
+    device.finish_radix_trace();
+    return 0;
   }
   std::optional<ExecutionPlan> compiled;
   const bool roundtrip = argc > 1 && std::string_view(argv[1]) == "--indexer-roundtrip";

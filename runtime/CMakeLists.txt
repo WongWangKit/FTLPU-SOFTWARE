@@ -737,6 +737,7 @@ if(FTLPU_HAS_CSA2_RADIX)
         add_test(NAME native_csa2_indexer_roundtrip COMMAND csa2_indexer_radix_test
             --indexer-roundtrip "${CMAKE_CURRENT_BINARY_DIR}/native-csa2-indexer.plan")
     endif()
+    add_test(NAME csa2_dma_roundtrip_test COMMAND csa2_indexer_radix_test --dma-roundtrip)
     add_test(NAME csa2_indexer_radix_test COMMAND csa2_indexer_radix_test 1024 4 32)
     add_test(NAME csa2_indexer_mxm_radix_test COMMAND csa2_indexer_radix_test 512 32 128 mxm)
     add_test(NAME csa2_indexer_timed_radix_test
