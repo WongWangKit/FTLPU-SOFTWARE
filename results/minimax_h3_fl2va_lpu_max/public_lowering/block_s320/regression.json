@@ -1,0 +1,388 @@
+{
+  "software": "111143e454c3459a4a3eb60ad9ade6889f781918",
+  "builds": {
+    "lpu32": {
+      "ftlpu_opt": "37c6dadd2c7b49a7fc0dd610692f43801dc6def0c6fbef1246b47ccb3a39bb52",
+      "ftlpu-compile": "0effba4c91cf0f2ad31b6b883b0636406ab1eb1b349f3a347a17f39c7ea2fc8d",
+      "config": "d81fa3e06748c463a9a7708dbc4b6b2405ad9961d9fc7ae4fe971d1281ef05cb"
+    },
+    "max": {
+      "ftlpu_opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+      "ftlpu-compile": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+      "config": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3"
+    }
+  },
+  "frontend": {
+    "passed": 96,
+    "log": "52f4f0f2abf762fe1ea8e4b2c95d00eb013a06331fc2b0476e4b130e8dfd9055"
+  },
+  "ctest_max": [
+    "weight_ddr_layout_test",
+    "native_compute_image_test",
+    "program_load_runtime_test",
+    "macro_domain_lowering_test",
+    "ftlpu_physical_resource_calendar_test"
+  ],
+  "native_reference_dot": [
+    "midpoints 32 FP32 results passed",
+    "exponents 32 FP32 results passed",
+    "lanes 128 FP32 results passed",
+    "W2 32 FP32 results passed",
+    "one-page 32 FP32 results passed"
+  ],
+  "lpu32": {
+    "replay": [
+      "ffn matched through Command, rejected invalid timing",
+      "moe matched through Command, rejected invalid timing",
+      "packed FP4 rejected at Schedule"
+    ],
+    "triton_programs": {
+      "barrier": "b572e7d4ececcc13d7069b3e1ea9a4b2d7c11838e2d5a8db319a00292a4688d0",
+      "block": "9e9c9de849f3f666c7eee0a9208150eac972fd8bf8e9e4994b9757466313c32b",
+      "bound": "6b936dc8b7880735ea8580fe547cc02caf295da0b5fd6a11d7593fdf83e7b943",
+      "ffn": "73150f0a1b8f7f8489c152b45e1b523c3f254a23d631c05699267139a55689cd",
+      "ffn-hit": "6b936dc8b7880735ea8580fe547cc02caf295da0b5fd6a11d7593fdf83e7b943",
+      "ffn-miss": "73150f0a1b8f7f8489c152b45e1b523c3f254a23d631c05699267139a55689cd",
+      "hit": "9e9c9de849f3f666c7eee0a9208150eac972fd8bf8e9e4994b9757466313c32b",
+      "joint": "6b936dc8b7880735ea8580fe547cc02caf295da0b5fd6a11d7593fdf83e7b943",
+      "joint-miss": "73150f0a1b8f7f8489c152b45e1b523c3f254a23d631c05699267139a55689cd",
+      "linear": "a71e1b50cc4ac353b2da0766ff2ec82f59db95448ba4bf9eaa0d20e0a46cbda0",
+      "miss": "a71e1b50cc4ac353b2da0766ff2ec82f59db95448ba4bf9eaa0d20e0a46cbda0",
+      "tiled": "8425d38a71e0f82bbba0cb1185190d7790238669496810eef14b5180f455bfbd"
+    },
+    "ffn_outputs": "f3789ad88405865acd178f17c784824ba6ac002cfd55bee88c36246b91bfb211",
+    "paged_barrier": "rejected"
+  },
+  "rounded_affine": {
+    "bf16": {
+      "sha256": "fa34c91306ee358b399f5e150eeb79ec569f7cafbb7b0cb12913a0d0ca84da27",
+      "width": 576,
+      "frames": 2,
+      "differ_from_fma": 42035,
+      "rejected": [
+        "false_marker",
+        "invalid_type",
+        "missing_round",
+        "reused_multiply",
+        "wrong_add",
+        "wrong_op"
+      ],
+      "expected": "61cb681936c81b3eb5ea206c7fae029f7a343b1ec44ade6a7206ef4b77afcedb",
+      "device_checked": true,
+      "pipeline": "91e22e6e13d403602ffe8a3ea1d13c1e0395908b2fc1583caa677a07383073b0"
+    },
+    "f32": {
+      "sha256": "b6fa63f5bc2324303c1bd564d25b09c14baef02f04af0dde95bd282b430f3e57",
+      "width": 576,
+      "frames": 2,
+      "differ_from_fma": 42035,
+      "rejected": [
+        "false_marker",
+        "invalid_type",
+        "missing_round",
+        "reused_multiply",
+        "wrong_add",
+        "wrong_op"
+      ],
+      "expected": "61cb681936c81b3eb5ea206c7fae029f7a343b1ec44ade6a7206ef4b77afcedb",
+      "device_checked": true,
+      "pipeline": "1c7b1a17dc368fa53a37481e374d91da89c9212390f6cef48b7cf08a1bf888f8"
+    }
+  },
+  "legacy_plans": {
+    "msa": {
+      "rc": 0,
+      "files": {
+        "task0.ftlpu": true,
+        "tasks.json": true,
+        "model.ftlpum": true,
+        "graph_plan.json": true,
+        "inputs": true
+      },
+      "task": "0c92cee013048c87ffa48a221830904df12092cceafb8a4ee7ab2c5e03890924",
+      "plan": "f4be2966d6896d5648761e239d3ec5f2e6cb09da811fa50dc7d433899e9a1a08"
+    },
+    "res1": {
+      "rc": 0,
+      "files": {
+        "task0.ftlpu": true,
+        "tasks.json": true,
+        "model.ftlpum": true,
+        "graph_plan.json": true,
+        "inputs": true
+      },
+      "task": "051797389eb719bda4b128e182730aebc946c9ae8273b0455f2c35c0448fdc59",
+      "plan": "12208ba6db3ba0a20ab8c808a56ac615f987b24347dfc9e4689e73edf04baedc"
+    },
+    "mlp": {
+      "rc": 0,
+      "files": {
+        "task0.ftlpu": true,
+        "tasks.json": true,
+        "model.ftlpum": true,
+        "graph_plan.json": true,
+        "inputs": true
+      },
+      "task": "f34a02e476c4a9fdafe3c0889fe24078b171d8450e4d5e8e9f4ef64b792cd305",
+      "plan": "e5655deeb57d0010e2849d440eb492f854e1b8fbf443a447d4d9aa3648792a00"
+    },
+    "res2": {
+      "rc": 0,
+      "files": {
+        "task0.ftlpu": true,
+        "tasks.json": true,
+        "model.ftlpum": true,
+        "graph_plan.json": true,
+        "inputs": true
+      },
+      "task": "0f2095c456944b1d1be8189473affce018d66284c89aa5effc3ba0bbf696a975",
+      "plan": "67815278be3759df65a01f336541ecea9b6769cf35f94023f30a7f0bce6a1470"
+    }
+  },
+  "control_replay": {
+    "1": "5f04b26bb5ad78bf05f9f6bac89be3a3885944c52d607cd9173a083a2e44fda6",
+    "2": "e641b1f9a4adff203ee2cf9d05c173196380583668056b2f3cac6fcd7e3d64b6"
+  },
+  "stream_replays": {
+    "fresh": {
+      "msa": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 1483,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "f8295253faf49a2aca52b3787d9b3d50ba6459b42c5ca21ce01aa5c71af0fa68",
+        "physical_graph": "525a7cadb49dcfeaadade62a533862ba50a3b4ffbd3d44007642f35b3e209087"
+      },
+      "res1": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 343,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "3770d4184089ea8edd0465a85ea7f0f68ea258e151a69bc699d1ccd2c0aab97b",
+        "physical_graph": "bc1404e2defa1750659b9832ca5366e770be9d400e620aed7f8853bc1bba373e"
+      },
+      "mlp": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 1483,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "1227fd2192642ad0f46fd72fb6a6f51aee067bac3d6e9321dae2d4d88d723636",
+        "physical_graph": "525a7cadb49dcfeaadade62a533862ba50a3b4ffbd3d44007642f35b3e209087"
+      },
+      "res2": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 309,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "17a6f015cae6379bf0f04e5d5ac789529d2280b54aea7b9237a798bf2e3c9760",
+        "physical_graph": "51f6c4f56e8831212ba3879bb2c6645a0c5c680a417503d000c156f2f15d1ed3"
+      }
+    },
+    "saved": {
+      "msa": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 1483,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "f8295253faf49a2aca52b3787d9b3d50ba6459b42c5ca21ce01aa5c71af0fa68",
+        "physical_graph": "525a7cadb49dcfeaadade62a533862ba50a3b4ffbd3d44007642f35b3e209087"
+      },
+      "res1": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 343,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "3770d4184089ea8edd0465a85ea7f0f68ea258e151a69bc699d1ccd2c0aab97b",
+        "physical_graph": "bc1404e2defa1750659b9832ca5366e770be9d400e620aed7f8853bc1bba373e"
+      },
+      "mlp": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 1483,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "1227fd2192642ad0f46fd72fb6a6f51aee067bac3d6e9321dae2d4d88d723636",
+        "physical_graph": "525a7cadb49dcfeaadade62a533862ba50a3b4ffbd3d44007642f35b3e209087"
+      },
+      "res2": {
+        "compiler": "49cf6795c3518e8b606092215887486b83756410f6508eb34a5dc416213f64ef",
+        "opt": "f9ea8469ba6ee3acbec3da1c02a4b94eff85b11debb65ab9957e22680e38d374",
+        "replayed_ops": 309,
+        "same": {
+          "tasks.json": true,
+          "model.ftlpum": true,
+          "graph_plan.json": true,
+          "task0.ftlpu": true,
+          "inputs": true
+        },
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "stream": "17a6f015cae6379bf0f04e5d5ac789529d2280b54aea7b9237a798bf2e3c9760",
+        "physical_graph": "51f6c4f56e8831212ba3879bb2c6645a0c5c680a417503d000c156f2f15d1ed3"
+      }
+    }
+  },
+  "h3": {
+    "launch": "dc803095baf7f49097e036b2e6231493a52d2d19c0910e38c5345a40d9e1b5a8",
+    "files": 386,
+    "independent_build": {
+      "msa": {
+        "sources": 75,
+        "external_files": 70,
+        "plan": "9d890509a8a368aeb92ff19aaa3656a1a3087c4c38c3eadb92fc13bfab1d4f87",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "d1d7f6c447402c088b26a045e3e9e456fe4cb2767abfb4e045bc238071e2444b",
+          "device/decoder_layer.schedule.mlir": "9071b031134ddd3444dc5954a7ee847233c43daf9d615d20422c966e55015717"
+        }
+      },
+      "attention": {
+        "sources": 76,
+        "external_files": 71,
+        "plan": "4ed8cb4ac0bc6c7b18d9ea3786a3e89156640da98f25b6ad9e16ad787000bf15",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "32790b68e76b17c31f3f325506d0d560c9baac9dc59420dc36233c154462c83e",
+          "device/decoder_layer.schedule.mlir": "273de0deb344af091311af6ab5d68c7e678ea1c2735573648d6b7dd234fbd7d9"
+        }
+      },
+      "res1": {
+        "sources": 41,
+        "external_files": 36,
+        "plan": "bbc90b331e06cd7e5d5e4f0ac8f73cb58b2e15721e9b7f37cb495cb3c6a6e73f",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "7b2bf50421e5c6426b0d407fad6f82ff59c69ba9cd80e67b512bd94056270840",
+          "device/decoder_layer.schedule.mlir": "a510c54e53e7e62b8443bf61be5dd6c86501856172b0c4c8a430fd2ac48f3d89"
+        }
+      },
+      "mlp": {
+        "sources": 58,
+        "external_files": 53,
+        "plan": "9d890509a8a368aeb92ff19aaa3656a1a3087c4c38c3eadb92fc13bfab1d4f87",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "8b9c9c184896201479e5b232a5ab0094948a060c5224dc0d8d2b2f7dcc0d187e",
+          "device/decoder_layer.schedule.mlir": "3588c167cfa513390404cd91de8be78bbe8cfc28f47550bc2cadf2051954e345"
+        }
+      },
+      "ffn": {
+        "sources": 112,
+        "external_files": 107,
+        "plan": "573bb8701c634e96aa04e77a44656dc6f66394e9e186596799772e0aba3adc5b",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "d9949a0841963cb9ab6fefb12a5ac864121695996ab235c0adb7926bdbab4e09",
+          "device/decoder_layer.schedule.mlir": "fdd137184a9c73c99f9be341fc89c340c06b966a3b82fba4c1a6ee4e5de0199c"
+        }
+      },
+      "res2": {
+        "sources": 24,
+        "external_files": 19,
+        "plan": "dc2c2f715afaaacc6453475eba4993d7a24057311d19bcce2a314c47abefb01c",
+        "normalized": {
+          "bundle/bound.kernel.mlir": "878b76eaffbd14d5137a8a5ca24b74edc4ec34be9992a08afcb4b7baae6de225",
+          "device/decoder_layer.schedule.mlir": "f917fcfed3c063827b302843376307814e53f5aa2c98328fef611e0015b49ef1"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "diffusers": "f53d552036a0d1bd5570782a39cd40cfabf112bc",
+  "version": "0.40.0.dev0",
+  "torch": "2.7.1+cpu",
+  "sources": {
+    "transformers/transformer_minimax_h3.py": "435873d9bc26b8770342961e18cb20324aeeaa4d045e85e0941638d4857d7db3",
+    "embeddings.py": "4eb810f715786eb1f24f2a4641e529817f7c951b9caf2f7925811329a03ec796",
+    "attention.py": "a530e769345d20ed9296b608c5332351ecd94b12e7fedc289f9983afa04a3e4a",
+    "activations.py": "ab1767e8e44e7d4bf1cb18299ba33654329e2711fa983b1423fc4fe12de2c3ab",
+    "attention_dispatch.py": "5fa72380e153fc6e9cddd23848800958e1431fbfe1402e60595c250e75c77eb1"
+  },
+  "timestep": "ef9a98a03ec1a90169f861ed1df7549b4c36e3c11917b45cfaaef85e37634be5",
+  "adaln": "a41d005f3cabe3dccf72dbf1c21640b71518c6f4e77affc5f12bccd7481235fa",
+  "cpu": "torch CPU SDPA math",
+  "comparisons": {
+    "bf16": {
+      "msa": {
+        "sha256": "c7c0804fe9e18f40d014b9d313cbad4bb45fc929b14f7d27872b98af63607ed0",
+        "element_differences": 0
+      },
+      "attention": {
+        "sha256": "c6b06601f344d5cf271b654da56cfab0fd39137da27330910b9299a728fdb39b",
+        "element_differences": 0
+      },
+      "res1": {
+        "sha256": "22d6143d4e7afe531560e5a7640599eeddccd8770c76abd2a128cd3b3befdf3a",
+        "element_differences": 0
+      },
+      "mlp": {
+        "sha256": "700a67a468dad2207138869f51e44f9b7be55a439dff4fdbe9a475fddd0c4c24",
+        "element_differences": 0
+      },
+      "ffn": {
+        "sha256": "7117a4a26f7d50c046d53f053a76e8d683fabc89ea357f5cce8275f5e1b50245",
+        "element_differences": 0
+      },
+      "res2": {
+        "sha256": "a1cb436f9b293e41dc41c64b4b3534e59dc7945bc2ab13afc002ed41e57672b0",
+        "element_differences": 0
+      }
+    },
+    "w8_contiguous": {
+      "msa": {
+        "sha256": "c7c0804fe9e18f40d014b9d313cbad4bb45fc929b14f7d27872b98af63607ed0",
+        "element_differences": 0
+      },
+      "attention": {
+        "sha256": "083ad40709098a7ea7f543165707b78415677ea5a9580c1f28baf7c40b7a9c68",
+        "element_differences": 0
+      },
+      "res1": {
+        "sha256": "86910bb6264c78f9c4ad8ac46c57fc6755674fde20b62c8e943f2d197978fae3",
+        "element_differences": 0
+      },
+      "mlp": {
+        "sha256": "7596c8105a7ec003854bc5042df7baf008a800add9212b62cc9b1ae2b55e4f21",
+        "element_differences": 0
+      },
+      "ffn": {
+        "sha256": "e17d108da991f4f7982c6dcfa10800671cc2c81481eba9fec87b51a700e463ae",
+        "element_differences": 0
+      },
+      "res2": {
+        "sha256": "84447a23bb6329c88dd56b2030abe519fd3d9ee44d21992dc65c00de8e03c283",
+        "element_differences": 0
+      }
+    }
+  },
+  "quantized": {
+    "codes": 385351680,
+    "scales": 3859
+  }
+}
