@@ -23,9 +23,7 @@ async function loadEmbedded() {
   const ascii = atob(embedded.textContent);
   const binary = new Uint8Array(ascii.length);
   for (let i = 0; i < ascii.length; ++i) binary[i] = ascii.charCodeAt(i);
-  const decoded = new Blob([binary]).stream().pipeThrough(new DecompressionStream("gzip"));
-  const blob = await new Response(decoded).blob();
-  await loadFile(new File([blob], embeddedName, {type:"text/csv"}));
+  await loadFile({name:embeddedName, size:Number(embedded.dataset.bytes)}, binary);
   if (!state.allEvents.length || state.fileName !== embeddedName) {
     throw new Error(dom.interactionState.textContent);
   }
@@ -43,9 +41,15 @@ async function loadEmbedded() {
     }
   }).observe(dom.fileName, {childList:true});
   ranges.disabled = false;
+  const measuredStage = byId("traceStageMetrics");
   ranges.onchange = () => {
     if (state.fileName !== embeddedName) return;
     const pair = JSON.parse(ranges.value);
+    if (measuredStage) {
+      for (const row of measuredStage.children) {
+        row.hidden = !pair || row.dataset.range !== pair.join(",");
+      }
+    }
     diagnostic.scope = pair ? "view" : "full";
     diagnostic.key = "";
     if (!pair) { fitAll(); return; }
@@ -57,12 +61,26 @@ async function loadEmbedded() {
     state.scrollY = 0;
     drawAll();
   };
-  document.querySelector("#traceExport").onclick = () => {
-    const link = document.createElement("a");
-    link.download = "runtime.pipeline.csv";
-    link.href = URL.createObjectURL(blob);
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 2500);
+  document.querySelector("#traceExport").onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const csv = new Response(binary).body.pipeThrough(new DecompressionStream("gzip"));
+      if (window.showSaveFilePicker && window.isSecureContext) {
+        const handle = await showSaveFilePicker({suggestedName:"runtime.pipeline.csv"});
+        await csv.pipeTo(await handle.createWritable());
+      } else {
+        const link = document.createElement("a");
+        link.download = "runtime.pipeline.csv";
+        link.href = URL.createObjectURL(new Blob([await new Response(csv).arrayBuffer()], {type:"text/csv"}));
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      }
+    } catch (error) {
+      if (error.name !== "AbortError") dom.interactionState.textContent = "CSV 导出失败 · " + error.message;
+    } finally {
+      button.disabled = false;
+    }
   };
   document.querySelector("#traceExport").disabled = false;
   document.body.dataset.traceReady = "true";
@@ -105,8 +123,26 @@ def utilization_panel(rows, trace_digest):
         result.append("</tr>")
     result.append("</tbody></table>")
     result.append(
-        f'<p>纯等页 {rows["pure_wait"]:,} 拍 · 诊断回读另计 {rows["diagnostic_readback"]:,} 拍</p></section>'
+        f'<p>纯等页 {rows["pure_wait"]:,} 拍 · 诊断回读另计 {rows["diagnostic_readback"]:,} 拍</p>'
     )
+    # A segment's execution-only zoom can omit loads and include page waits.
+    # Only label a complete package range with its recorded two denominators.
+    if isinstance(rows.get("packages"), dict):
+        result.append('<div id="traceStageMetrics">')
+        for name, stage in rows["packages"].items():
+            if not isinstance(stage, dict) or not {"begin", "total", "net"} <= stage.keys():
+                continue
+            start, total, net = stage["begin"], stage["total"], stage["net"]
+            end = start + total["cycles"]
+            result.append(
+                f'<div hidden data-range="{start:d},{end:d}"><strong>{html.escape(name)} · 含外存 / 净窗口</strong>'
+                f'<p>{total["cycles"]:,} / {net["cycles"]:,} 拍<br>'
+                f'MXM {total["mxm"]:.3%} / {net["mxm"]:.3%}<br>'
+                f'VXM {total["vxm"]:.3%} / {net["vxm"]:.3%}<br>'
+                f'有效 MAC {total["mac"]:.3%} / {net["mac"]:.3%}</p></div>'
+            )
+        result.append("</div>")
+    result.append("<p>下方按区间内采样周期统计，Tile 占用含等待和在途工作。</p></section>")
     return "".join(result)
 
 
@@ -159,7 +195,7 @@ def render(trace, output, title, ranges=None, metrics=None):
     payload = base64.b64encode(gzip.compress(raw, compresslevel=5, mtime=0)).decode("ascii")
     page = page.replace(
         "</head>",
-        '<script type="application/octet-stream" id="embeddedTrace">' + payload + "</script></head>",
+        f'<script type="application/octet-stream" id="embeddedTrace" data-bytes="{len(raw)}">' + payload + "</script></head>",
     )
     names = []
 
