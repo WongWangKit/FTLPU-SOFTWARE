@@ -42,6 +42,64 @@ def independent_w8(layer):
     return totals
 
 
+def isolate(block, data, temb, idx, rotary, values, table, refs, args):
+    """Diagnostic only. Feed native *CPU* edges to the W8 Diffusers stages.
+
+    The hooks registered by run() see each value before substitution. Only
+    the four projection inputs and outputs are replaced. Both residuals must
+    follow from the original BF16 residual addition and gate multiplication.
+    """
+    from h3_block_reference import score
+
+    def earlier(name):
+        path = args.reference / f"native-{name}.bin"
+        require(digest(path) == refs["outputs"]["native"][name], name)
+        dtype = torch.float32 if name == "attention" else torch.bfloat16
+        return torch.frombuffer(bytearray(path.read_bytes()), dtype=dtype).reshape(1, *SHAPE)
+
+    inputs = {name: earlier(name) for name in STAGES}
+    native = {name: x.bfloat16() for name, x in inputs.items()}
+    values.clear()
+    handles = []
+    for module, source, result in ((block.attn, "msa", "attention"), (block.ff, "mlp", "ffn")):
+        handles.append(module.register_forward_pre_hook(lambda _, a, s=source: (native[s], *a[1:])))
+        handles.append(module.register_forward_hook(lambda _, a, y, k=result: native[k]))
+    try:
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            values["res2"] = raw(block(data, temb, idx, rotary))
+    finally:
+        for handle in handles:
+            handle.remove()
+    require(list(values) == STAGES, "incomplete isolated check")
+    measured = {}
+    for name, b in values.items():
+        comparator = torch.frombuffer(bytearray(b), dtype=torch.bfloat16).reshape(1, *SHAPE)
+        measured[name] = score(native[name].float().numpy(), comparator.float().numpy())
+    for name in ("res1", "res2"):
+        require(measured[name]["exact_mismatches"] == 0, f"wrong {name} at fixed inputs")
+    guards = {}
+    for name, base, update, gate_id in (
+        ("res1", data, inputs["attention"], 2),
+        ("res2", native["res1"], inputs["ffn"], 5),
+    ):
+        gate = table[:, gate_id].index_select(0, idx).float()
+        target = native[name].view(torch.int16)
+        product = gate * update.bfloat16().float()
+        late = (base.float() + product).bfloat16()
+        guards[name + "_skip_product_round"] = int((late.view(torch.int16) != target).sum())
+        if name == "res1":
+            wrong = base + (gate * update).bfloat16()
+            guards["res1_skip_O_round"] = int((wrong.view(torch.int16) != target).sum())
+    require(all(guards.values()), "rounding changes would not be detectable")
+    report = dict(
+        feed="native CPU inputs to each W8 projection, original Diffusers residuals",
+        local_native_vs_torch_w8=measured,
+        changed_elements_if_rounding_removed=guards,
+    )
+    args.isolated.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
+    print("Fixed-input residual checks", guards, flush=True)
+
+
 @torch.no_grad()
 def run(args):
     torch.set_num_threads(3)
@@ -164,10 +222,15 @@ def run(args):
         not any(m["element_differences"] for d in summary["comparisons"].values() for m in d.values()),
         "PyTorch reference differs from Diffusers block",
     )
+    if args.isolated:
+        isolate(block, data, temb, idx, rotary, values, expected, references, args)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     for field in ("fixture", "reference", "weights", "out"):
         cli.add_argument("--" + field, type=Path, required=True)
+    cli.add_argument(
+        "--isolated", type=Path, help="separate CPU check with fixed native projection inputs and outputs"
+    )
     run(cli.parse_args())
