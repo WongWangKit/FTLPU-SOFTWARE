@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from lpu32_trace_utilization import measure_trace, vxm_bypass
-from h3_block_link import require, load, sha, STAGES, EXPECTED
+from h3_block_link import require, load, sha, STAGES, EXPECTED, ddr_column_extent
 from h3_block_bindings import check_views
 from h3_ffn_mixed_evidence import read_columns
 
@@ -610,9 +610,7 @@ def check_edges(folder, icu, part, history, timing, origin):
     edges = part["bindings"]
     producer = {e["view"]["binding_index"]: e["source"]["package"] for e in edges}
     extent = {
-        e["view"]["binding_index"]: (e["view"]["shape"][1] + 319)
-        // 320
-        * N
+        e["view"]["binding_index"]: ddr_column_extent(e["view"]["source_offset"], e["view"]["shape"][1])
         * (4 if e["view"]["dtype"] == "f32" else 2)
         for e in edges
     }

@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from struct import Struct
 
-from h3_block_link import require
+from h3_block_link import ddr_column_extent, require
 
 
 @dataclass(frozen=True)
@@ -134,6 +134,7 @@ def check_views(folder, segment, info, prior):
     require(out.dtype == (4 if info["name"] == "attention" else 5), "unexpected output precision")
     labels = output_labels(out)
     intended = {}
+    covered = {int(k): set() for k in info["edges"]}
     expected = set()
     for edge in info["bindings"]:
         v, src = edge["view"], edge["source"]
@@ -142,30 +143,40 @@ def check_views(folder, segment, info, prior):
         planes = 4 if v["dtype"] == "f32" else 2
         col = v["source_offset"]
         width = v["shape"][1]
+        physical = ddr_column_extent(col, width)
+        columns = set(range(col, min(5376, col + width)))
+        seen = covered[v["logical_argument"]]
+        require(not seen.intersection(columns), "repeated source columns")
+        seen.update(columns)
         require(
             src == info["edges"][str(v["logical_argument"])]
             and src["package"] in prior
             and src["output"] == 0
             and b.shape == (320, width)
-            and width % 320 == col % 320 == 0
-            and 0 <= col < 5376
-            and 0 < width <= 5440 - col
+            and v["shape"][0] == 320
+            and v["dtype"] == ("f32" if src["package"] == 1 else "bf16")
+            and not v["source_contiguous"]
             and b.size == 320 * width * planes
             and b.mask == 3
             and b.stride == 1
-            and b.count == width
+            and b.count == physical
+            and not b.pieces
+            and 0 <= b.base <= 2048 - physical
+            and b.bank in (0, 1)
+            and all(0 <= s < 44 for s in b.slices)
             and len(b.slices) == planes
             and (b.dtype, b.layout) == ((4, 30) if planes == 4 else (5, 7)),
             "linked matrix binding",
         )
         expected.add((index, src["package"], 0, col))
-        for row in range(width):
+        for row in range(physical):
             logical = row % 320, (col + row) // 320
             for byte, s in enumerate(b.slices):
                 for side in range(2):
                     key = index, b.bank, side, s, b.base + row
                     require(key not in intended, "duplicate read label")
                     intended[key] = src["package"], (*logical, byte)
+    require(all(len(c) == 5376 for c in covered.values()), "incomplete source columns")
     observed = re.findall(r"^ddr_columns input(\d+) package=(\d+) output=(\d+) first=(\d+)$", segment, re.M)
     require(
         len(expected) == len(observed) == len(info["bindings"])

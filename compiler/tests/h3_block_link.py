@@ -30,6 +30,22 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
+def ddr_column_extent(first, width):
+    """Rows per plane for the S320 matrix view, including the final physical word."""
+    remaining = 5376 - first
+    live = min(width, remaining)
+    physical = (live + 319) // 320 * 320
+    require(
+        0 <= first < 5376
+        and first % 320 == 0
+        and live > 0
+        and (live == remaining or live % 320 == 0)
+        and width in (live, physical),
+        "DDR view cuts a word or has noncanonical tail padding",
+    )
+    return physical
+
+
 def verify_views(device, sources, arg, dtype):
     entries = [s for s in sources if s["logical_argument"] == arg]
     rows, total = 320, 5376
@@ -58,6 +74,7 @@ def verify_views(device, sources, arg, dtype):
             and offset < total,
             "unrecognized dynamic binding",
         )
+        ddr_column_extent(offset, count)
         basic = f"/columns@0:{total},{offset},{count}"
         padded = (total + 319) // 320 * 320
         chained = (
