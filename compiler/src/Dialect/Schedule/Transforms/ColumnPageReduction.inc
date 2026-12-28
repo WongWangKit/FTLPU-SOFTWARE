@@ -23,15 +23,21 @@ void fuseTerminalPageSums() {
   using S=ftlpu::VxmColumnSource;
   using F=ftlpu::rtl::Format;
   using O=ftlpu::rtl::VxmOperation;
-  const I word=s.target.memory().bytes_per_word, count=word/4;
+  auto rejectSum = [](int line) {
+    if (std::getenv("FTLPU_GRAPH_PROGRESS"))
+      llvm::errs() << "terminal sum fallback " << line << "\n";
+  };
+  const I word=s.target.memory().bytes_per_word;
+  const I rows=planner.columnRows(), count=rows/4;
   const I sl=s.target.throughput().tile_rows, refill=physicalIcuRefill();
   const I n=planner.nodes.size();
   if(!planner.pipelinedColumns || !planner.independentHalfScales ||
      !weightPingPong || terminalBands.empty() || !graphScheduleEnabled ||
-     !graphScheduleBoundary.empty() || word%8 || count<=0 ||
-     s.target.streams().streams_per_direction!=32)return;
+     !graphScheduleBoundary.empty() || word%8 || rows%8 || count<=0 ||
+     (rows!=word && !fc::target::NativeProjectionTiming::supportsLongSweep(s.target,rows)) ||
+     s.target.streams().streams_per_direction!=32)return rejectSum(__LINE__);
   I first=*terminalBands.begin()-3;
-  if(first<0 || n-first<4 || (n-first)%4)return;
+  if(first<0 || n-first<4 || (n-first)%4)return rejectSum(__LINE__);
   std::map<I,llvm::json::Object*> info;
   for(auto &v:nodeRanges)if(auto obj=v.getAsObject())
     if(auto id=obj->getInteger("node"))info[*id]=obj;
@@ -43,17 +49,17 @@ void fuseTerminalPageSums() {
     if(!info.count(i) || !info[i]->getInteger("nominal_start") ||
        !u.function || u.deviceTaskDrain || u.parallel>=0 || u.activationWindow>=0 ||
        u.function->hasAttr("ftlpu.imem_drain_after") ||
-       u.outputs.size()!=1 || u.outputs[0].shape!=V{i<stop?word:word/2,2*word} ||
+       u.outputs.size()!=1 || u.outputs[0].shape!=V{i<stop?rows:rows/2,2*word} ||
        u.outputs[0].dtype!=(stage==3?"bf16":"f32") ||
-       u.inputs.size()!=(stage==3?1:2) || retainedOutputHomes.count({i,0}))return;
-    if(stage && (u.inputs[0].refs.empty() || u.inputs[0].refs.front().node!=i-1))return;
+       u.inputs.size()!=(stage==3?1:2) || retainedOutputHomes.count({i,0}))return rejectSum(__LINE__);
+    if(stage && (u.inputs[0].refs.empty() || u.inputs[0].refs.front().node!=i-1))return rejectSum(__LINE__);
     if(stage<3) {
       auto it=consumersByValue.find({i,0});
       if(!u.projectionPageSum || it==consumersByValue.end() ||
          it->second.size()!=1 || !llvm::is_contained(it->second,i+1) ||
-         (i<stop && (!projectedRight.count(i) || (!stage && !projectedLeft.count(i)))))return;
+         (i<stop && (!projectedRight.count(i) || (!stage && !projectedLeft.count(i)))))return rejectSum(__LINE__);
     } else if(!pairedSumRounds.count(i) || (i<stop && !terminalBands.count(i)) ||
-              consumersByValue.count({i,0}) || !last.count({i,0}) || last.at({i,0})!=n)return;
+              consumersByValue.count({i,0}) || !last.count({i,0}) || last.at({i,0})!=n)return rejectSum(__LINE__);
   }
   auto start=[&](I i){return *info.at(i)->getInteger("nominal_start");};
   const I begin=start(first);
@@ -61,33 +67,33 @@ void fuseTerminalPageSums() {
   for(auto &op:s.function.front()) {
     if(auto line=llvm::dyn_cast<fc::schedule::TimelineOp>(op)) {
       if(integer(&op,"end")<=begin)continue;
-      if(integer(&op,"start")<begin || !line.getName().starts_with("mem_materialize."))return;
+      if(integer(&op,"start")<begin || !line.getName().starts_with("mem_materialize."))return rejectSum(__LINE__);
     } else {
       if(!op.hasAttr("cycle") || integer(&op,"cycle")<begin)continue;
       if(llvm::isa<fc::schedule::MemTransferOp>(op))mem.push_back(&op);
       else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op))frames.push_back(&op);
-      else return;
+      else return rejectSum(__LINE__);
       if(op.hasAttr("delay3") || op.hasAttr("runtime_prefetch") ||
-         op.hasAttr("weight_ready_cycle"))return;
+         op.hasAttr("weight_ready_cycle"))return rejectSum(__LINE__);
     }
     obsolete.push_back(&op);
   }
-  if(I(frames.size())!=n-first)return;
+  if(I(frames.size())!=n-first)return rejectSum(__LINE__);
   auto cycle=[](Op p){return integer(p,"cycle");};
   llvm::sort(frames,[&](Op a,Op b){return cycle(a)<cycle(b);});
   I moves=0,cut=s.cursor;
   for(auto &r:s.transportDomains) {
     auto obj=r.getAsObject();
-    if(!obj || !obj->getInteger("start"))return;
-    if(*obj->getInteger("start")<begin){if(moves)return;continue;}
+    if(!obj || !obj->getInteger("start"))return rejectSum(__LINE__);
+    if(*obj->getInteger("start")<begin){if(moves)return rejectSum(__LINE__);continue;}
     const I i=stop+std::max<I>(0,moves/2-1);
     if(!narrow || moves>=8 || obj->getInteger("byte_planes")!=4 ||
-       obj->getInteger("vectors")!=word/2 || obj->getString("phase")!=llvm::StringRef(planner.nodes[i].name))
-      return;
+       obj->getInteger("vectors")!=rows/2 || obj->getString("phase")!=llvm::StringRef(planner.nodes[i].name))
+      return rejectSum(__LINE__);
     cut=std::min(cut,*obj->getInteger("start"));
     ++moves;
   }
-  if(moves!=(narrow?8:0))return;
+  if(moves!=(narrow?8:0))return rejectSum(__LINE__);
   using Port=std::tuple<I,I,I>;
   auto port=[](Op p){return Port{integer(p,"hemisphere"),integer(p,"bank"),integer(p,"slice")};};
   auto addr=[](Op p){return integer(p,"address");};
@@ -105,16 +111,16 @@ void fuseTerminalPageSums() {
     if(cycle(p)<start(i) || (i+1<n && cycle(p)>=start(i+1)) ||
        integer(p,"frames")!=1 || integer(p,"resident_count")!=(i<stop?count:count/2) ||
        integer(p,"global_word")!=(round?353:614) || integer(p,"active_mask")!=255 ||
-       p->hasAttr("ftlpu.column_program"))return;
+       p->hasAttr("ftlpu.column_program"))return rejectSum(__LINE__);
   }
   for(auto p:mem) {
     if(integer(p,"address_stride")!=1 || integer(p,"group_count")!=1 ||
-       integer(p,"wave_count")!=1)return;
+       integer(p,"wave_count")!=1)return rejectSum(__LINE__);
     I side=integer(p,"hemisphere"),sr=stream(p);
-    if(side<0 || side>1)return;
+    if(side<0 || side>1)return rejectSum(__LINE__);
     if(cycle(p)>=cut) {
-      if(!narrow)return;
-      if(read(p) && integer(p,"repeat_count")==word/2) {
+      if(!narrow)return rejectSum(__LINE__);
+      if(read(p) && integer(p,"repeat_count")==rows/2) {
         for(I j=0;j<moves;++j) {
           auto &r=*s.transportDomains[s.transportDomains.size()-moves+j].getAsObject();
           if(cycle(p)>=*r.getInteger("start") && cycle(p)<*r.getInteger("end") &&
@@ -129,14 +135,14 @@ void fuseTerminalPageSums() {
     }
     I i=first;
     while(i+1<stop && start(i+1)<=cycle(p))++i;
-    if(integer(p,"repeat_count")!=count || integer(p,"repeat_interval")!=6)return;
+    if(integer(p,"repeat_count")!=count || integer(p,"repeat_interval")!=6)return rejectSum(__LINE__);
     if(read(p)) {
       I pos=sr-32-16*side;
-      if(pos<0 || pos>=16)return;
+      if(pos<0 || pos>=16)return rejectSum(__LINE__);
       planes[{i,side,pos/4,(pos%4)/2}].push_back(p);
     } else {
       I pos=sr-8*(1-side);
-      if(pos<0 || pos>=8)return;
+      if(pos<0 || pos>=8)return rejectSum(__LINE__);
       planes[{i,side,pos/2,2}].push_back(p);
     }
   }
@@ -150,17 +156,17 @@ void fuseTerminalPageSums() {
     return true;
   };
   for(auto &[key,ps]:planes)
-    if(!order(ps,(std::get<0>(key)-first)%4==3 && std::get<3>(key)==2?2:4))return;
+    if(!order(ps,(std::get<0>(key)-first)%4==3 && std::get<3>(key)==2?2:4))return rejectSum(__LINE__);
   for(I i=first;i<stop;++i)for(I side=0;side<2;++side)for(I h=0;h<4;++h) {
-    for(I arg=0;arg<3;++arg)if(((i-first)%4!=3 || arg!=1) && !planes.count({i,side,h,arg}))return;
+    for(I arg=0;arg<3;++arg)if(((i-first)%4!=3 || arg!=1) && !planes.count({i,side,h,arg}))return rejectSum(__LINE__);
     if((i-first)%4) {
       auto a=planes.at({i-1,side,h,2}).front(),b=planes.at({i,side,h,0}).front();
-      if(port(a)!=port(b) || addr(a)!=addr(b))return;
+      if(port(a)!=port(b) || addr(a)!=addr(b))return rejectSum(__LINE__);
     }
   }
   if(narrow) {
-    for(auto &ps:tail)if(!order(ps,4))return;
-    for(auto &ps:tailOut)if(!order(ps,2))return;
+    for(auto &ps:tail)if(!order(ps,4))return rejectSum(__LINE__);
+    for(auto &ps:tailOut)if(!order(ps,2))return rejectSum(__LINE__);
   }
 
   struct Transfer { Op original; I at,sr,offset; };
@@ -197,11 +203,11 @@ void fuseTerminalPageSums() {
           V hops;
           for(Op p:in) {
             auto hop=s.target.transport_latency(End::Mem,End::VxmInput,Dir::West,integer(p,"slice"));
-            if(!hop)return;
+            if(!hop)return rejectSum(__LINE__);
             hops.push_back(*hop);
             sample=std::max<I>(sample,used[port(p)]+*hop);
             for(auto [a,b]:outputs[port(p)])
-              if(addr(p)+offset<b && a<addr(p)+offset+count)return;
+              if(addr(p)+offset<b && a<addr(p)+offset+count)return rejectSum(__LINE__);
           }
           // A single-hop chain samples its first two inputs together.
           // Later operands arrive on the next two physical add edges.
@@ -230,12 +236,12 @@ void fuseTerminalPageSums() {
             c.output_pair=unsigned((1-outSide)*4);
             for(auto p:out) {
               auto hop=s.target.transport_latency(End::VxmResult,End::Mem,Dir::East,integer(p,"slice"));
-              if(!hop)return;
+              if(!hop)return rejectSum(__LINE__);
               issue=std::max<I>(issue,used[port(p)]-*hop);
             }
           }
           if(issue>ftlpu::kVxmColumnMaxIssue ||
-             (j && issue-ready-1>ftlpu::kVxmColumnMaxDelay))return;
+             (j && issue-ready-1>ftlpu::kVxmColumnMaxDelay))return rejectSum(__LINE__);
           c.issue=unsigned(issue);
           if(j)c.lhs={S::Column,col-1,F::Fp32};
           else {
@@ -246,7 +252,7 @@ void fuseTerminalPageSums() {
             c.rhs=operands[j+1];
             c.rhs.delay=unsigned(issue-1-samples[j+1]);
           }
-          if(std::max(c.lhs.delay,c.rhs.delay)>ftlpu::kVxmColumnMaxDelay)return;
+          if(std::max(c.lhs.delay,c.rhs.delay)>ftlpu::kVxmColumnMaxDelay)return rejectSum(__LINE__);
           ready=ftlpu::vxm_column_result(c);
         }
         for(I b=0;b<2;++b) {
@@ -301,7 +307,7 @@ void fuseTerminalPageSums() {
   }
   I end=now;
   for(auto [port,t]:freeAt)end=std::max<I>(end,t-refill+sl-1);
-  if(end>=s.cursor)return;
+  if(end>=s.cursor)return rejectSum(__LINE__);
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
   // Run already materialized reductions during the final, input-only
   // MXM sweep. The first reverse result occupies the same SRs as the
@@ -316,7 +322,9 @@ void fuseTerminalPageSums() {
           terminalPageGuard=std::max(terminalPageGuard,integer(&op,"end")-integer(&op,"start"));
           cut=std::max(cut,integer(&op,"end"));
         }
-    if(!cut || cut+2*flight>=begin)return;
+    // Long sweeps have a load in flight across HOLD. Place reductions
+    // against the final matrix calendar, after retiming these loads.
+    if(rows>word || !cut || cut+2*flight>=begin)return;
     I limit=begin,launch=cut+flight+1;
     std::vector<Op> concurrent;
     for(auto &op:s.function.front()) {

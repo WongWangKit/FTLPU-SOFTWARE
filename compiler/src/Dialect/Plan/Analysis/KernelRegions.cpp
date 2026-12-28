@@ -964,7 +964,12 @@ static DictionaryAttr linearProjectionPorts(Function f,const target::LPUTargetMo
     if (!nativeProjectionTypes(op)) return {};
     auto out=op.getResult().getType().getElementType();
     const int64_t tile=model.throughput().mxm_rows,m=op.getM(),n=op.getN(),k=op.getK();
-    if (tile<8 || tile%8 || m<=0 || n<=0 || k<=0 || (m>tile && m%tile) || n%(2*tile) || k%tile)
+    auto lhs=op.getLhs().getType().getElementType(),rhs=op.getRhs().getType().getElementType();
+    const bool longSweep=lhs.isBF16() && rhs.isInteger(8) && (out.isBF16() || out.isF32()) &&
+        op->hasAttr("rhs_block_scales") && op->hasAttr("acc_reduction") &&
+        target::NativeProjectionTiming::supportsLongSweep(model,m);
+    if (tile<8 || tile%8 || m<=0 || n<=0 || k<=0 || (m>tile && m%tile && !longSweep) ||
+        n%(2*tile) || k%tile)
         throw std::runtime_error("unaligned W8A16 projection port shape");
     const bool paired=op->hasAttr("ftlpu.replicated_narrow_pair");
     Builder b(f.getContext());

@@ -55,6 +55,21 @@ struct NativeProjectionTiming {
                h.tile_rows == hw::kTileRows && h.lanes_per_tile == hw::kLanesPerTile;
     }
 
+    // A rectangular WS panel loads one physical K x N tile. Its Compute
+    // and Backend commands then advance through one contiguous ACC span.
+    // Keep two independent spans available and four even row bands for
+    // the native FP32 drain. Single-tile callers retain their own policy.
+    static bool supportsLongSweep(const LPUTargetModel &model, int64_t rows) {
+        const auto &h = model.throughput();
+        const auto width = h.mxm_rows;
+        return fits(model) && width == h.mxm_columns && width == model.memory().bytes_per_word &&
+               rows > width && rows <= 2 * width && rows % 8 == 0 &&
+               2 * rows <= h.mxm_accumulator_blocks * width &&
+               h.mxms_per_hemisphere == 2 && h.mxm_weight_buffers == 2 &&
+               model.supports_mxm_weight_activation_overlap() &&
+               model.supports_mxm_local_dequant();
+    }
+
     static int64_t hop(int64_t slice) {
         return fabric - slice / static_cast<int64_t>(hw::kMemSlicesPerGroup);
     }

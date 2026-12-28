@@ -748,9 +748,17 @@
         return std::tuple{a.first,rank(a),a.second}<std::tuple{b.first,rank(b),b.second};
       });
     }
+    // Long sweeps place two M/4 column groups on each of four independent
+    // queues. The receiver bank is encoded per band on both write and read.
+    // Prefer bank zero for the upper quarters, but preserve legal routes in
+    // the other bank when it would otherwise fragment the live FP32 panel.
+    const bool compactBand=planner.directColumnRows && usedProjectionBands &&
+        key.second<=-760 && key.second>=-762 && rows*2==pageSumRows();
+    if(compactBand)
+      std::stable_partition(homes.begin(),homes.end(),[](Key h){return h.first==0;});
     for (auto [allocationBank,first] : homes) {
       if (key.second<=-760 && key.second>=-762 && usedProjectionBands) {
-        if(allocationBank!=0 || planes!=4 || first%s.group)continue;
+        if((!compactBand && allocationBank!=0) || planes!=4 || first%s.group)continue;
         bool reserved=false;
         for(I b=0;b<planes;++b)
           reserved |= weightSlotSlices.count(first+b) || dynamicPageSlices.count(first+b);

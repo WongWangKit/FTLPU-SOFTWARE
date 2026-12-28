@@ -3,6 +3,50 @@ PageSumRegion pageSumRegion(const Tensor &operand,I pairIndex,bool opposite=fals
   return checkedPageSumRegion(planner,operand,word,pairIndex,opposite);
 }
 
+// Width is a MEM word, while the row domain is the active ACC sweep.
+I pageSumRows() const {
+  const I word=s.target.memory().bytes_per_word;
+  return planner.columnPipeline && planner.independentHalfScales &&
+         fc::target::NativeProjectionTiming::supportsLongSweep(s.target,planner.columnRows())
+      ? planner.columnRows() : word;
+}
+
+// A four-way add whose only reader keeps the scratch bands consumes
+// and emits h0 at offsets 0 and M, each for M/4 rows. Preserve both
+// offsets and reserve the intervening gap, but leave the unused final
+// three quarters available to the next add. An assembled result still
+// owns the full 2*M rows.
+void sizeRetainedPageSum(Key key,llvm::ArrayRef<I> consumers,mlir::DictionaryAttr &home) {
+  const I i=key.first, rows=pageSumRows();
+  if(!planner.directColumnRows || rows!=planner.directColumnRows || key.second ||
+     consumers.size()!=1 || consumers.front()!=i+1 || last.at(key)!=i+1 ||
+     i+1>=I(planner.nodes.size()) || retainedOutputHomes.count(key) ||
+     // The final cast validates its full affine FP32 source. Only a
+     // direct paired add has the separate retained-quarters contract.
+     !projectedRight.count(i) || !localSumRhs.count(i+1))return;
+  auto &sum=planner.nodes[i], &reader=planner.nodes[i+1];
+  if(!sum.projectionPageSum || sum.pairedPageSum || sum.replicateColumns ||
+     sum.pairedColumnReader<0 || reader.pairedColumnReader!=(sum.pairedColumnReader^1) ||
+     sum.outputs.size()!=1 || sum.outputs.front().dtype!="f32" ||
+     sum.outputs.front().shape!=V{rows,2*s.target.memory().bytes_per_word} ||
+     !sum.function || !reader.function || sum.deviceTaskDrain ||
+     !sum.function->hasAttr("ftlpu.keep_row_chain_output") ||
+     sum.function->hasAttr("ftlpu.share_row_chain_output") ||
+     text(home,"kind")!="fp32_quad_planar" || text(home,"hemisphere")!="both" ||
+     field(home,"instruction_count")!=2*rows || field(home,"bank_tile_rows") ||
+     field(home,"address_stride",1)!=1 || home.get("storage_shape") ||
+     home.get("storage_offset") || home.get("planar_read"))return;
+  auto prev=reader.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
+  auto planes=sum.function->getAttrOfType<mlir::DenseI64ArrayAttr>("ftlpu.row_chain_planes");
+  if(!prev || prev.getInt() || !planes || planes.size()!=9 ||
+     reader.inputs.empty() || reader.inputs.front().refs.empty())return;
+  const auto &lhs=reader.inputs.front();
+  auto ref=lhs.refs.front();
+  if(ref.node!=i || ref.output || ref.index || lhs.shape!=sum.outputs.front().shape ||
+     !lhs.refs.isWholeProducer(ref,lhs.size()))return;
+  home=s.change(home,J{{"instruction_count",rows+rows/4}});
+}
+
 // Place the later page's writeback on queues that its binary VXM reader
 // can issue together with the earlier page, even when the SRAM rows differ.
 void reservePairedSumPeers(Key producer,llvm::ArrayRef<I> consumers,
@@ -32,15 +76,26 @@ mlir::DictionaryAttr pairedSumView(const PageSumRegion &region) {
       slices(p).size()!=4 || field(p,"address_stride")!=1 ||
       p.get("storage_shape") || p.get("storage_offset"))
     throw GraphPairedSumRetry("paired sum needs two native FP32 words");
-  const I offset=(region.column/pair)*part.shape[0]+region.row;
-  if (offset+region.rows>field(p,"instruction_count"))
+  const bool compact=p.contains("compact_projection_bands");
+  if(compact && (!p.getAs<mlir::UnitAttr>("compact_projection_bands") ||
+      !p.getAs<mlir::ArrayAttr>("projection_row_bands") ||
+      part.shape!=V{pageSumRows(),2*pair} || region.rows!=part.shape[0] || region.row ||
+      (region.column!=0 && region.column!=pair) || field(p,"bank_tile_rows") ||
+      field(p,"instruction_count")!=part.shape[0]/2))
+    throw GraphPairedSumRetry("invalid compact FP32 page sum");
+  // Only the first quarter of each same-side column lives in the main
+  // allocation. The other three are read from their own reserved queues.
+  const I stride=compact ? part.shape[0]/4 : part.shape[0];
+  const I size=compact ? stride : region.rows;
+  const I offset=(region.column/pair)*stride+region.row;
+  if (offset+size>field(p,"instruction_count"))
     throw GraphPairedSumRetry("paired sum crosses a producer allocation");
   const I stripe=field(p,"bank_tile_rows");
   if (stripe && (stripe!=part.shape[0] || offset/stripe!=(offset+region.rows-1)/stripe))
     throw GraphPairedSumRetry("partial-sum view crosses a result bank stripe");
   // The MXM writes a whole same-side column group at base + group*M.
   // Resolve its bank once; downstream reads and port checks use just that bank.
-  return s.change(p,J{{"base_row",field(p,"base_row")+offset},{"instruction_count",region.rows},
+  return s.change(p,J{{"base_row",field(p,"base_row")+offset},{"instruction_count",size},
                       {"bank",field(p,"bank")^(stripe?(offset/stripe)%2:0)},{"bank_tile_rows",0}});
 }
 
@@ -54,7 +109,7 @@ bool localRowSum(I ni,bool rhsOnly=false) const {
   if (planner.pageSumPlacement==PageSumPlacement::Independent ||
       !node.projectionPageSum || node.pairedPageSum || node.pairedColumnReader!=(opposite?1:0) ||
       node.inputs.size()!=2 || node.outputs.size()!=1 || node.outputs[0].dtype!="f32" ||
-      node.outputs[0].shape!=V{word,2*word} || node.inactiveSumSide>=0 ||
+      node.outputs[0].shape!=V{pageSumRows(),2*word} || node.inactiveSumSide>=0 ||
       residentRowChainPlanes(planner,node).empty()) return false;
   if (rhsOnly && specializedTilePort(ni,0)!="read_fp32_matrix") return false;
   std::set<Key> owners;
@@ -160,35 +215,39 @@ void planPairedProjectionSum(I ni) {
     node.out.push_back(allocate(key,node.outputs[i],"both",1,prototype,occupied));
   }
 }
-void planProjectionBands(Key key,llvm::ArrayRef<I> users,
+// Prove the two sole readers before shrinking the primary allocation.
+// Failure must leave the ordinary full-row placement intact.
+bool planProjectionBands(Key key,llvm::ArrayRef<I> users,
                          std::vector<mlir::DictionaryAttr> busy,mlir::DictionaryAttr &dest) {
   const I word=s.target.memory().bytes_per_word;
+  const I rows=pageSumRows();
+  auto &n=planner.nodes.at(key.first);
+  auto prototype=n.out.at(key.second);
   if(!tryProjectionBands || !weightPingPong || word<=0 || word%4 ||
      word!=s.target.throughput().mxm_rows || key.second!=0 || users.size()!=2 ||
      users[0]<=key.first || users[0]>=users[1] || last.at(key)!=users[1] ||
      retainedOutputHomes.count(key) || !fixedNativeDrain(key) ||
-     text(dest,"kind")!="fp32_hemisphere_pair_planar" || text(dest,"hemisphere")!="both" ||
-     field(dest,"bank_tile_rows") || field(dest,"address_stride")!=1 ||
-     field(dest,"instruction_count")!=2*word || dest.get("storage_shape") ||
-     dest.get("storage_offset") || slices(dest).size()!=4)return;
-  auto &n=planner.nodes.at(key.first);
-  if(n.outputs.size()!=1 || n.outputs.front().shape!=V{word,4*word} ||
+     text(prototype,"kind")!="fp32_hemisphere_pair_planar" || text(prototype,"hemisphere")!="both" ||
+     field(prototype,"bank_tile_rows") || field(prototype,"address_stride",1)!=1 ||
+     field(prototype,"instruction_count")!=2*rows || prototype.get("storage_shape") ||
+     prototype.get("storage_offset") || slices(prototype).size()!=4)return false;
+  if(n.outputs.size()!=1 || n.outputs.front().shape!=V{rows,4*word} ||
      n.outputs.front().dtype!="f32" || n.projectionPageFamily<0 || n.deviceTaskDrain ||
      n.projectionVectorMember || n.projectionConvGroup>=0 || n.activationWindow>=0 ||
-     n.parallel>=0 || !n.function || n.function->hasAttr("ftlpu.imem_drain_after"))return;
+     n.parallel>=0 || !n.function || n.function->hasAttr("ftlpu.imem_drain_after"))return false;
   auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(n.outputSlots[0].op);
   if(!task || task.getKind()!="linear" || !task.getConfig().contains("acc_reduction") ||
      !task.getConfig().contains("paired_w8_stripes") || s.group<=0 ||
      !llvm::cast<mlir::RankedTensorType>(task.getWeight().getType()).getElementType().isInteger(8) ||
-     !llvm::cast<mlir::RankedTensorType>(task.getInput().getType()).getElementType().isBF16() || retainsMxmAccumulator(key))return;
+     !llvm::cast<mlir::RankedTensorType>(task.getInput().getType()).getElementType().isBF16() || retainsMxmAccumulator(key))return false;
   auto config=task.getConfig();
   auto stripes=config.getAs<mlir::IntegerAttr>("resident_token_stripes");
   if(!config.contains("rhs_block_scales") || config.contains("linear_tiling") ||
      config.contains("yield_before_final_compute") || (stripes && stripes.getInt()!=1) ||
      !fc::target::NativeProjectionTiming::fits(s.target) ||
-     n.in.size()<2 || text(n.in[1],"kind")!="w8a16_mxm_weight_striped")return;
+     n.in.size()<2 || text(n.in[1],"kind")!="w8a16_mxm_weight_striped")return false;
   const bool firstAdd=!localSumRhs.count(users.front());
-  if(firstAdd && !tryFirstAddBands)return;
+  if(firstAdd && !tryFirstAddBands)return false;
   I operand=1;
   for(I j=0;j<2;++j) {
     const I user=users[j];
@@ -196,35 +255,37 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
     if(!u.function || u.deviceTaskDrain || !u.projectionPageSum || u.parallel>=0 ||
        u.function->hasAttr("ftlpu.imem_drain_after") || u.inputs.size()!=2 ||
        u.inputs.front().refs.empty() || u.outputs.size()!=1 ||
-       u.outputs[0].shape!=V{word,2*word} || u.outputs[0].dtype!="f32")return;
+       u.outputs[0].shape!=V{rows,2*word} || u.outputs[0].dtype!="f32")return false;
     auto prev=u.function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_row_chain_input");
     const PageSumRegion *view=nullptr;
     if(firstAdd) {
       if(prev || localSumRhs.count(user) || u.pairedPageSum ||
-         !u.function->hasAttr("ftlpu.row_chain_planes"))return;
+         !u.function->hasAttr("ftlpu.row_chain_planes"))return false;
       auto left=pageSumReads.find({user,0,0}), right=pageSumReads.find({user,1,0});
       if(left==pageSumReads.end() || right==pageSumReads.end() ||
-         left->second.source==right->second.source)return;
+         left->second.source==right->second.source)return false;
       if(!j)operand=left->second.source==key?0:1;
       view=operand?&right->second:&left->second;
     } else {
       auto it=localSumRhs.find(user);
       if(it==localSumRhs.end() || !prev || prev.getInt()!=0 ||
-         u.inputs.front().refs.front().node!=user-1)return;
+         u.inputs.front().refs.front().node!=user-1)return false;
       view=&it->second;
     }
-    if(view->source!=key || view->row || view->rows!=word || view->column!=2*word*j)return;
+    if(view->source!=key || view->row || view->rows!=rows || view->column!=2*word*j)return false;
   }
   for(I k=key.first+1;k<users.back();++k)
-    if(planner.nodes[k].deviceTaskDrain)return;
+    if(planner.nodes[k].deviceTaskDrain)return false;
 
+  if(rows!=word)prototype=s.change(prototype,J{{"instruction_count",rows/2}});
+  dest=allocate(key,n.outputs.front(),"both",1,prototype,busy);
   usedProjectionBands=true;
   if(firstAdd)usedFirstAddBands=true;
   auto &readers=operand?projectedRight:projectedLeft;
   busy.push_back(dest);
   Tensor tile;
   tile.dtype="f32";
-  tile.shape={word/2,word};
+  tile.shape={rows/2,word};
   llvm::SmallVector<mlir::Attribute> bands;
   for(I k=0;k<3;++k) {
     Key aux{key.first,-760-k};
@@ -234,11 +295,12 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
     bands.push_back(p);
     busy.push_back(p);
     for(I j=0;j<2;++j)
-      readers[users[j]].push_back(s.change(p,J{{"base_row",field(p,"base_row")+j*(word/4)},
-                                                    {"instruction_count",word/4}}));
+      readers[users[j]].push_back(s.change(p,J{{"base_row",field(p,"base_row")+j*(rows/4)},
+                                                    {"instruction_count",rows/4}}));
   }
   mlir::NamedAttrList result(dest);
   result.set("projection_row_bands",s.b.getArrayAttr(bands));
+  if(rows!=word)result.set("compact_projection_bands",s.b.getUnitAttr());
   // planProjectionBands has proved that the two readers are the only
   // consumers and that all four ranges have disjoint SRAM queues.
   // The ordinary bank-striped BF16 drain is a separate layout.
@@ -247,11 +309,12 @@ void planProjectionBands(Key key,llvm::ArrayRef<I> users,
      config.contains("resident_product_overlap") &&
      config.contains("resident_activation_overlap") &&
      !config.contains("paired_planar_drain") && !config.contains("paired_activation_ports") &&
-     word/4>=ftlpu::hw::kIcuFetchLatencyCycles+ftlpu::hw::kIcuMacroAdmissionLookahead+
+     rows/4>=ftlpu::hw::kIcuFetchLatencyCycles+ftlpu::hw::kIcuMacroAdmissionLookahead+
                 ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles)
     result.set("parallel_band_drain",s.b.getUnitAttr());
   dest=result.getDictionary(&s.context);
   cache[key]=live[key]=dest;
+  return true;
 }
 
 void excludeProjectionBands(I user,std::vector<mlir::DictionaryAttr> &busy) const {

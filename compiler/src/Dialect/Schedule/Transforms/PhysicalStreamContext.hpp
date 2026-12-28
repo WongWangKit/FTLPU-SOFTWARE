@@ -693,6 +693,12 @@ struct PhysicalGraph {
   bool mxmBufferOverlap = false;
   bool columnInputOverlap = false, columnPipeline = false, columnQK = false;
   bool pipelinedColumns = false, splitMxmResults = false, independentHalfScales = false;
+  // A direct gated projection can stream a taller activation through the
+  // same K x N weight tile. Old graphs carry no separate M extent.
+  I directColumnRows = 0;
+  I columnRows() const {
+    return directColumnRows ? directColumnRows : target.memory().bytes_per_word;
+  }
   bool persistentState = false;
   bool hasAttention = false;
   llvm::json::Array strategySelections;

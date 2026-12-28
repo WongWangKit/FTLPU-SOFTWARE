@@ -3,6 +3,7 @@
 
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 
 #include <cmath>
 
@@ -44,7 +45,10 @@ mlir::LogicalResult lower_matmul(kernel::MatmulOp op,
         return op.emitError("ftlpu.output_tile_n requires an i64 on a W8A16 projection");
     }
     if (w8a16) {
-        if ((op.getM() > tile && op.getM() % tile) || op.getN() % (2 * tile)
+        const bool longSweep = !fp8 && blockScales && op->hasAttr("acc_reduction") &&
+            lhsType.getElementType().isBF16() && (resultType.getElementType().isBF16() || fp32Partial) &&
+            target::NativeProjectionTiming::supportsLongSweep(target, op.getM());
+        if ((op.getM() > tile && op.getM() % tile && !longSweep) || op.getN() % (2 * tile)
             || op.getK() % tile) {
             op.emitError(
                 "W8A16 linear projection requires M/K aligned to the "

@@ -12,6 +12,7 @@
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Support/float_format.hpp"
 #include "ftlpu/compiler/Target/graph_weight_paging.hpp"
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_matmul.hpp"
 #include "ftlpu/core/stream.hpp"
 #include "DirectDomainEmitterUtils.hpp"
@@ -411,6 +412,28 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
         if (mlir::failed(emitResidentVectorStream(r,chain,target,lhsStorage,rhsStorage,outStorage,packedColumns,residentSquare)))
             return mlir::failure();
         auto result=bind({},outType,0,"output",outStorage);
+        // A retained projected add stores only the first quarter in its
+        // primary home. The other quarters stay on the three scratch ports
+        // validated by emitResidentVectorStream. Keep the column stride M.
+        auto function=op->getParentOfType<mlir::func::FuncOp>();
+        const int64_t rows=outType.getDimSize(0);
+        if(rows>wordElements && packed && packedColumns==2 && outStorage.both &&
+           outType==lhsType && outType==rhsType && outType.getElementType().isF32() &&
+           outType.getDimSize(1)==2*wordElements && chain.size()==1 && op.getKind()=="add" &&
+           function->hasAttr("ftlpu.keep_row_chain_output") &&
+           function->hasAttr("ftlpu.projected_row_rhs")) {
+            auto plan=tail->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_result_placement");
+            auto count=plan.getAs<mlir::IntegerAttr>("instruction_count");
+            if(count && count.getInt()!=2*rows) {
+                auto ports=function->getAttrOfType<mlir::ArrayAttr>("ftlpu.row_chain_scratch");
+                mlir::NamedAttrList physical(result.getPlacement());
+                physical.set("instruction_count",r.getI64IntegerAttr(rows+rows/4));
+                if(!target::NativeProjectionTiming::supportsLongSweep(target,rows) ||
+                   !ports || ports.size()!=9 || physical.getDictionary(r.getContext())!=plan)
+                    return op.emitError("invalid retained FP32 quarter output placement");
+                result->setAttr("placement",plan);
+            }
+        }
         r.replaceOp(tail,result.getValue());
         for(int64_t i=int64_t(chain.size())-2;i>=0;--i) r.eraseOp(chain[i]);
         return mlir::success();

@@ -870,6 +870,19 @@ void graphFields(PF &f, bool load, mlir::DictionaryAttr &zero, std::set<I> &defe
   columnFlag("pipelined_columns", planner.pipelinedColumns);
   columnFlag("split_mxm_results", planner.splitMxmResults);
   columnFlag("independent_half_scales", planner.independentHalfScales);
+  if (load && !f.fields.get("direct_column_rows"))
+    planner.directColumnRows = 0;
+  else if (load || planner.directColumnRows) {
+    if (load)
+      PF::require(f.get<mlir::IntegerAttr>("direct_column_rows").getType().isSignlessInteger(64),
+                  "invalid direct column extent type");
+    f.fieldIO(load, "direct_column_rows", planner.directColumnRows);
+    PF::require(planner.columnPipeline && planner.independentHalfScales &&
+                    planner.splitMxmResults && planner.pipelinedColumns && !planner.columnQK &&
+                    fc::target::NativeProjectionTiming::supportsLongSweep(
+                        planner.target, planner.directColumnRows),
+                "unsupported direct column extent");
+  }
   f.fieldIO(load, "distributed_conv_output", planner.distributedConvOutput);
   f.fieldIO(load, "used_alternate_sum_pages", planner.usedAlternateSumPages);
   f.fieldIO(load, "tight_fit_memory", tightFitMemory);

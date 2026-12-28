@@ -459,6 +459,17 @@
   }
   void reserveMatrixPeers(Key key,std::vector<mlir::DictionaryAttr> &queues) const {
     reserveProjectionReaders(key,queues);
+    // A long activation cannot fall back to a single contiguous staging
+    // strip. Keep its original word readable at every native K page,
+    // including the closing page that drains to the provisional result.
+    if(planner.directColumnRows && projectionWordReaders.count(key)) {
+      for(I user:projectionWordReaders.at(key)) {
+        const auto &page=planner.nodes.at(user);
+        for(I oi=0;oi<I(page.out.size());++oi)
+          if(!retainsMxmAccumulator({user,oi}) && page.out[oi] &&
+             !llvm::is_contained(queues,page.out[oi]))queues.push_back(page.out[oi]);
+      }
+    }
     // Native MXM workspaces and drain ports are already bound here. An
     // externally loaded RHS must avoid them from its first C2C placement.
     if (auto users=tileReaders.find(key);users!=tileReaders.end())

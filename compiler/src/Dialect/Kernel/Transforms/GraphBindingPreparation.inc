@@ -441,6 +441,22 @@
         // can coincide with its last activation stripe. Include every
         // projection, even those consuming an internal activation.
         if(planner.pipelinedColumns && planner.independentHalfScales) {
+          // Mirrored ingress panels have individual C2C bindings. Account
+          // for their real activation ports, also across a page cut.
+          if(planner.directColumnRows) {
+            auto &ports=scaleActivationSlices[scales];
+            for(I reader:{I(&node-planner.nodes.data()),previousScaleNode}) {
+              if(reader<0 || planner.nodes[reader].inputs.empty())continue;
+              const auto &activation=planner.nodes[reader].inputs.front();
+              if(activation.external())continue;
+              for(auto source:activation.refs.producers()) {
+                auto home=cache.find(source);
+                if(home==cache.end() || !isLongProjectionIngress(source))continue;
+                for(I id:slices(home->second))
+                  if(!llvm::is_contained(ports,id))ports.push_back(id);
+              }
+            }
+          }
           if(previousScaleNode>=0)
             if(auto prev=externalVectorHomes.find({previousScaleNode,0});prev!=externalVectorHomes.end()) {
               auto &ports=scaleActivationSlices[scales];
@@ -510,6 +526,27 @@
           [&](const ScaleRange &a,const ScaleRange &b){return key(a)<key(b);});
     };
     orderOutputScales();
+    // A narrow projection may later share a physical panel with an
+    // independent narrow projection. Its scale reads can then overlap the
+    // other projection's activation train. Prefer queues outside the union
+    // of real ingress homes, including those from nonadjacent K chains.
+    // concurrentReadSlices only changes allocation order. The final
+    // interleaver must still prove both complete physical port calendars.
+    const I panelWidth=2*s.target.memory().bytes_per_word;
+    const auto narrowChain=[&](const ScaleRange &range) {
+      return planner.directColumnRows && planner.pipelinedColumns &&
+             planner.independentHalfScales && llvm::any_of(range.users,[&](fc::tensor::ProjectionTaskOp task) {
+        auto n=task.getConfig().getAs<mlir::IntegerAttr>("n");
+        auto m=task.getConfig().getAs<mlir::IntegerAttr>("m");
+        return n && n.getInt()==panelWidth && m && m.getInt()>panelWidth/2 &&
+               task.getConfig().contains("acc_reduction") &&
+               task.getWeight().getType().getElementType().isInteger(8);
+      });
+    };
+    V panelActivations;
+    for(const auto &r:scaleActivationSlices)
+      for(I slice:r.second)
+        if(!llvm::is_contained(panelActivations,slice))panelActivations.push_back(slice);
     for (size_t first=0;first<tables.size();) {
       const I word=s.target.memory().bytes_per_word;
       I rows=tables[first].values.size()/tables[first].groups;
@@ -525,6 +562,9 @@
       V ports;
       I row=0;
       for(size_t i=first;i<end;++i) {
+        if(narrowChain(tables[i]))
+          for(I slice:panelActivations)
+            if(!llvm::is_contained(ports,slice))ports.push_back(slice);
         if(llvm::any_of(tables[i].users,[](auto op) {return op.getConfig().contains("resident_k_chain");}))
           for(const auto &item:scaleActivationSlices)
             for(I slice:item.second)if(!llvm::is_contained(ports,slice))ports.push_back(slice);

@@ -28,6 +28,7 @@ static bool directColumnCandidate(mlir::func::FuncOp fn, Planner &p,
     if (!row || row.getOffset()!=index) return nullptr;
     return row->getOperand(0).getDefiningOp();
   };
+  I rows=0;
   auto verify=[&]() {
     if (!gated || gate.getRhs()!=gate.getLhs() ||
         !gate.getResult().hasOneUse() || fn.getNumResults()!=1) return false;
@@ -52,8 +53,11 @@ static bool directColumnCandidate(mlir::func::FuncOp fn, Planner &p,
         dims[0]!=down.getM() || dims[2]!=down.getK()) return false;
     auto packed=cast.getLhs().getDefiningOp<fc::kernel::MatmulOp>();
     if (!packed || !packed->hasAttrOfType<mlir::UnitAttr>("ftlpu.rhs_independent_halves") ||
-        !feedsPackedActivation(packed) || packed.getM()!=p.target.throughput().mxm_rows)
+        !feedsPackedActivation(packed) || packed.getM()!=down.getM())
       return false;
+    rows=packed.getM();
+    if (rows!=p.target.throughput().mxm_rows &&
+        !fc::target::NativeProjectionTiming::supportsLongSweep(p.target,rows)) return false;
     for (auto alu:fn.getOps<fc::kernel::VectorAluOp>())
       if (alu.getKind()=="silu" && alu!=gate) return false;
     for (auto mm:fn.getOps<fc::kernel::MatmulOp>())
@@ -68,6 +72,7 @@ static bool directColumnCandidate(mlir::func::FuncOp fn, Planner &p,
     throw std::runtime_error("direct sigmoid requires projection consumer overlap");
   if (!paging || !p.nativeW8SiblingPorts() || p.target.throughput().vxm_alus!=16)
     throw std::runtime_error("direct sigmoid requires paged W8 with paired native projection ports");
+  if (rows!=p.target.throughput().mxm_rows) p.directColumnRows=rows;
   policies.set("ftlpu.projection_consumer_overlap",mlir::BoolAttr::get(fn.getContext(),true));
   return true;
 #else

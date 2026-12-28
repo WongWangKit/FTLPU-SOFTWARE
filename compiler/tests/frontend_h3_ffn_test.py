@@ -53,7 +53,7 @@ def checkpoint(weights):
     return config, meta, path
 
 
-def load_fixture(weights, source, crop, block, independent_gate=False):
+def load_fixture(weights, source, crop, block, independent_gate=False, *, rows=320):
     config, meta, path = checkpoint(weights)
     width, inner = config["hidden_size"], config["ffn_dim"]
     with safe_open(str(path), framework="pt") as store:
@@ -70,15 +70,15 @@ def load_fixture(weights, source, crop, block, independent_gate=False):
         module = FeedForward(BlockLinear.from_weight(first, block, independent_halves=independent_gate),
                              BlockLinear.from_weight(last, block)).eval()
     x = torch.from_numpy(np.fromfile(source, "<u2")).view(torch.bfloat16)
-    if x.numel() != 320 * width or not torch.isfinite(x).all():
-        raise ValueError("expected a finite BF16 S320 boundary with the selected width")
+    if rows <= 0 or x.numel() != rows * width or not torch.isfinite(x).all():
+        raise ValueError(f"expected a finite BF16 S{rows} boundary with the selected width")
     origin = dict(repo=meta["repo"], revision=meta["revision"], layer=0, crop=crop,
                   input=str(source), input_sha256=digest(source), checkpoint_sha256=meta["subset_sha256"],
                   precision="block INT8, BF16 scale and dequantized weight, BF16 activations",
                   block=block, state=[])
     if independent_gate:
         origin.update(independent_gate=True, silu_algorithm="direct_sigmoid")
-    return module, x.reshape(320, width), origin
+    return module, x.reshape(rows, width), origin
 
 
 def reference(args, report):

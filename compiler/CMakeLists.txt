@@ -520,10 +520,22 @@ add_test(NAME planar_access_test COMMAND $<TARGET_FILE:planar_access_test>)
 add_executable(hold_page_traffic_test tests/hold_page_traffic_test.cpp)
 target_include_directories(hold_page_traffic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME hold_page_traffic_test COMMAND $<TARGET_FILE:hold_page_traffic_test>)
+add_executable(row_tile_plan_test tests/row_tile_plan_test.cpp)
+target_include_directories(row_tile_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME row_tile_plan_test COMMAND $<TARGET_FILE:row_tile_plan_test>)
+
+# Use the compiler's JSON reader to consume physical input bindings. The
+# standalone runtime variant can also consume the resulting TSV sidecar.
+add_executable(row_stripe_io_test ../runtime/tests/runtime/row_stripe_io_test.cpp)
+target_include_directories(row_stripe_io_test PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(row_stripe_io_test PRIVATE FTLPU_ROW_STRIPE_LLVM_JSON=1)
+target_link_libraries(row_stripe_io_test PRIVATE LLVMSupport)
+add_test(NAME row_stripe_io_test COMMAND $<TARGET_FILE:row_stripe_io_test>)
 target_link_libraries(physical_memory_allocator_test PRIVATE ftlpu_compiler)
 add_test(NAME physical_memory_allocator_test COMMAND $<TARGET_FILE:physical_memory_allocator_test>)
 if(MSVC)
     target_compile_options(ftlpu_opt PRIVATE /EHsc)
+    target_compile_options(ftlpu_compile PRIVATE /EHsc)
     target_compile_options(ftlpu_translate PRIVATE /EHsc)
 endif()
 

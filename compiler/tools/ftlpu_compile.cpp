@@ -1,4 +1,11 @@
 #include "ftlpu/compiler/Dialect/Plan/IR/plan_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Plan/Analysis/row_tile_plan.hpp"
+#include "ftlpu/mxm/program.hpp"
+#include "ftlpu/compiler/Target/projection_ws_timing.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Analysis/hold_page_traffic.hpp"
+#include "ftlpu/software/runtime/row_stripe_io.hpp"
+#include "llvm/Support/FileSystem.h"
+#include "RowStripeJson.hpp"
 #include "ftlpu/compiler/Dialect/Stream/Transforms/physical_graph.hpp"
 #include "mlir/IR/IRMapping.h"
 #include "ftlpu/compiler/Analysis/csa2_graph.hpp"
@@ -71,6 +78,11 @@ enum class InputStage {
 };
 
 struct Args {
+    bool emitRowProgram=false;
+    int rowTrials=3;
+    int rowBandwidthMBps=0;
+    bool rowAllowNetRegression=false;
+    int rowIngressMBps=0, rowEgressMBps=0;
     bool emitDeviceTasks=false;
     std::filesystem::path deviceTaskInputs;
     std::string projection_paging;
@@ -117,6 +129,7 @@ InputStage parse_input_stage(const std::string& value)
 Args parse_args(int argc, char** argv)
 {
     Args args;
+    bool rowOptions = false;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         auto next = [&]() -> std::string {
@@ -130,6 +143,31 @@ Args parse_args(int argc, char** argv)
         else if (argument == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
         else if (argument == "--emit-operator-map") args.emit_operator_map = true;
         else if (argument == "--emit-plan") args.emit_plan = true;
+        else if (argument == "--emit-row-program") args.emitRowProgram=true;
+        else if (argument == "--row-allow-net-regression") {
+            rowOptions = true;
+            args.rowAllowNetRegression = true;
+        }
+        else if (argument == "--row-ingress-mbps" || argument == "--row-egress-mbps") {
+            rowOptions = true;
+            auto &rate = argument=="--row-ingress-mbps" ? args.rowIngressMBps : args.rowEgressMBps;
+            auto value = next();
+            if (llvm::StringRef(value).getAsInteger(10,rate) || rate<=0)
+                throw std::runtime_error("expected positive end-to-end physical I/O MB/s");
+        }
+        else if (argument == "--row-bandwidth-mbps") {
+            rowOptions = true;
+            auto value=next();
+            if (llvm::StringRef(value).getAsInteger(10,args.rowBandwidthMBps) || args.rowBandwidthMBps<=0)
+                throw std::runtime_error("expected positive sustained DDR MB/s");
+        }
+        else if (argument == "--row-tile-trials") {
+            rowOptions = true;
+            auto value=next();
+            if (llvm::StringRef(value).getAsInteger(10,args.rowTrials) ||
+                args.rowTrials<1 || args.rowTrials>64)
+                throw std::runtime_error("expected 1..64 row tile trials");
+        }
         else if (argument == "--emit-device-tasks") args.emitDeviceTasks = true;
         else if (argument == "--device-task-inputs") args.deviceTaskInputs=next();
         else if (argument == "--logical-inputs") args.logical_inputs = next();
@@ -249,6 +287,9 @@ Args parse_args(int argc, char** argv)
             "[--logical-inputs logical-tensor-files.txt (kernel input)] "
             "[--emit-plan (write symbolic Plan IR before physical allocation)] "
             "[--emit-device-tasks (output a manifest of images at planned drains)] "
+            "[--emit-row-program [--row-tile-trials N] [--row-bandwidth-mbps MB/s] "
+            "[--row-ingress-mbps MB/s] [--row-egress-mbps MB/s] [--row-allow-net-regression] "
+            "(package row-independent Kernel tiles, preserve one-word net MXM by default)] "
             "[--device-task-inputs inputs.txt (also build a model package with SRAM handoffs)] "
             "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
             "[--emit-operator-map] [--target-config target.json] [--weight-bank 0|1] "
@@ -284,6 +325,8 @@ Args parse_args(int argc, char** argv)
     if (!args.triton.attention_projections.empty()
         && (!args.triton.block_n || !args.triton.loop_order.empty()))
         throw std::runtime_error("--triton-attention-projections requires --triton-block-n and a one-dimensional tile");
+    if (rowOptions && !args.emitRowProgram)
+        throw std::runtime_error("row tile options require --emit-row-program");
     args.triton.target_config = args.target_config.string();
     args.triton.weight_bank = args.weight_bank;
     args.triton.attention_schedule =
@@ -412,10 +455,20 @@ void bind_logical_inputs(mlir::ModuleOp module, const Args& args)
 
 } // namespace
 
+static int compileOne(Args args);
+#include "RowTileProgram.inc"
+
 int main(int argc, char** argv)
 try {
     llvm::InitLLVM initLLVM(argc, argv);
-    Args args = parse_args(argc, argv);
+    return compileOne(parse_args(argc,argv));
+} catch (const std::exception &e) {
+    llvm::errs() << e.what() << "\n";
+    return 1;
+}
+
+static int compileOne(Args args)
+try {
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect,
         ftlpu::compiler::kernel::KernelDialect,
@@ -431,6 +484,7 @@ try {
         args.input.string(), &context);
     if (!module) return 1;
     if (!args.logical_inputs.empty()) bind_logical_inputs(*module, args);
+    if (args.emitRowProgram) return emitRowProgram(*module,args,load_target(args.target_config));
     auto funcs = module->getOps<mlir::func::FuncOp>();
     const bool connectedKernel = args.input_stage == InputStage::Kernel && !args.emit_plan &&
         llvm::hasSingleElement(funcs) && (*funcs.begin())->hasAttr("ftlpu.logical_inputs");

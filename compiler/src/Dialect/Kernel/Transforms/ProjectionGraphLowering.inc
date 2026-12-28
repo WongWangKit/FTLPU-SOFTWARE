@@ -199,6 +199,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
                        IndependentTail *tailPair = nullptr) {
   const I tile = target.throughput().mxm_rows;
   const I m = input.shape[0], k = input.shape[1], n = weight.shape[1];
+  const bool rectangular=directColumnRows && m==directColumnRows;
+  const bool fullSweep=m==tile || rectangular;
   // Translate the logical scale grid once, before padding K or slicing a page.
   // Every physical tile must be covered by exactly one logical weight block.
   if(auto block=attributes.getAs<mlir::IntegerAttr>("rhs_block_size")) {
@@ -238,7 +240,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       policies=attrs.getDictionary(&context);
       std::vector<Tensor> rows;
       for (I t=0; t<m;) {
-        I live=std::min(tile,m-t);
+        // The aligned SwiGLU tail has a real full-width physical owner.
+        // Its padded lanes never need to pass through a transpose FIFO.
+        I live=rectangular ? m-t : std::min(tile,m-t);
         // A transpose reads one source address sequence. Stop where the
         // producer of the partial K word changes its bank or row sequence.
         const auto start=input.refs[t*k+first];
@@ -297,6 +301,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           if(resident)padded=source;
         }
         if (!resident) {
+          if (rectangular)
+            throw std::runtime_error("rectangular W8 sweep needs a complete aligned activation tail");
           auto rectangle=sliceColumns(sliceRows(input,t,live),first,tail);
           auto features=planarGatherTranspose(p+".features",std::move(rectangle),live,false);
           // The FIFO repeats its last valid capture row to fill the output
@@ -362,6 +368,19 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   const auto blockScales = attributes.getAs<mlir::DenseF32ArrayAttr>("rhs_block_scales");
   if (blockScales && blockScales.size() != (fp8 ? (n/32)*(k/32) : dims.tile_count()))
     throw std::runtime_error("projection block scale shape mismatch");
+  if (rectangular && input.external()) {
+    if (!packedActivationRegion || !columnPairW1 || !independentHalfScales ||
+        !blockScales || input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
+        quantizeActivation || tailPair || attributes.get("acc_reduction"))
+      throw std::runtime_error("invalid rectangular W8 input");
+    // Six K words can exceed one bank at this M. Keep the exact logical
+    // activation, but bind each complete word independently once, shared
+    // by every N band. The physical linker proves both read ports.
+    std::vector<Tensor> words;
+    for(I c=0;c<k;c+=tile)
+      words.push_back(join(sliceColumns(input,c,tile),name+".input"+std::to_string(c),true));
+    return lowerProjection(name,concat(words,1),weight,output,attributes,false,narrowFinalPageSum);
+  }
   namespace mm = ftlpu::compiler::matmul;
   const auto &throughput=target.throughput();
   const I stripes=target.attention_output_weight_slices().size();
@@ -445,7 +464,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     // Preserve the existing W8 grouping and accumulator chain for direct
     // column drains. Segmented input selects a different row tiling before
     // the physical word owners and the final projection ports are known.
-    if (columnStreams && !input.external() && !input.refs.empty()) {
+    if (!rectangular && columnStreams && !input.external() && !input.refs.empty()) {
       const auto src=input.refs.front();
       if (src.node>=0 && nodes.at(src.node).function &&
           nodes.at(src.node).function->hasAttr("ftlpu.column_swiglu")) return false;
@@ -453,7 +472,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     if ((!limits.allow_bands && !attributes.get("acc_reduction")) || !blockScales ||
         quantizeActivation || input.external() ||
         input.dtype!="bf16" || weight.dtype!="i8" || !weight.external() ||
-        m!=tile || tile!=target.memory().bytes_per_word || tile%64 ||
+        !fullSweep || tile!=target.memory().bytes_per_word || tile%64 ||
         I(input.refs.size())!=m*k || target.memory().hemispheres!=2 ||
         tile!=ftlpu::hw::kTileRows*ftlpu::hw::kLanesPerTile) return false;
     for (I c=0;c<k;c+=tile) {
@@ -461,21 +480,24 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       if (src.node<0 || src.index!=0) return false;
       const auto &producer=nodes.at(src.node);
       const auto &word=producer.outputs.at(src.output);
-      if (word.shape!=V{tile,tile} || word.dtype!="bf16" ||
+      const bool ingress=rectangular && packedActivationRegion && !producer.module &&
+          producer.mirroredJoin && producer.inputs.size()==1 && producer.inputs[0].external() &&
+          producer.inputs[0].shape==V{m,tile} && producer.inputs[0].dtype=="bf16";
+      if (word.shape!=V{m,tile} || word.dtype!="bf16" ||
           !((producer.residentActivationTileCommands && !src.output) ||
-            (producer.gatheredFifo && producer.mirroredJoin))) return false;
-      for (I row=0;row<m;++row) for (I lane=0;lane<tile;++lane) {
-        const auto r=input.refs[row*k+c+lane];
-        if (r.node!=src.node || r.output!=src.output || r.index!=row*tile+lane) return false;
-      }
+            (producer.gatheredFifo && producer.mirroredJoin) || ingress)) return false;
+      TensorRefs refs;
+      for (I row=0;row<m;++row)refs.append(input.refs,row*k+c,tile);
+      if(!refs.isWholeProducer(src,m*tile))return false;
     }
     return true;
   }();
   const bool singleTile = tile != 32 || output.dtype == "f32" || (m > tile && m % tile);
   limits.segmented_input=segmentedActivation;
-  limits.max_rows=fp8 || singleTile || (segmentedActivation && attributes.get("acc_reduction"))
+  limits.rectangular_rows=rectangular;
+  limits.max_rows=rectangular ? m : fp8 || singleTile || (segmentedActivation && attributes.get("acc_reduction"))
       ? tile : resources.acc_rows;
-  limits.staged_input=singleTile && !fp8 && !(segmentedActivation && attributes.get("acc_reduction"));
+  limits.staged_input=!rectangular && singleTile && !fp8 && !(segmentedActivation && attributes.get("acc_reduction"));
   // Only substitute for a complete reduction. Existing spilled FP32
   // partial sums must retain their original rounding boundaries.
   // A panel too large for a full slot has an existing FP32 sum
@@ -483,11 +505,11 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
   // stripes. Lanes and row staging subdivide a group, never join two.
   const bool groupedW8=limits.can_retain_acc && !fp8 && !quantizeActivation &&
       limits.allow_bands && nativeW8SiblingPorts() && !attributes.get("acc_reduction") &&
-      m==tile && input.dtype=="bf16" && weight.external() && weight.dtype=="i8" &&
+      fullSweep && input.dtype=="bf16" && weight.external() && weight.dtype=="i8" &&
       output.dtype=="f32" && !weights.panel_capacity(resources.slot_rows);
   if(groupedW8)limits.parallel_columns=false;
   auto physical=mm::plan(weights,resources,limits);
-  if (!physical.split_k && physical.columns_per_page && m==tile &&
+  if (!physical.split_k && physical.columns_per_page && fullSweep &&
       nativeW8SiblingPorts() &&
       paging.overlap && limits.can_retain_acc &&
       input.dtype=="bf16" && weight.dtype=="i8" && weight.external() &&
@@ -498,7 +520,8 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     // Staging a whole K panel can force multiple M stripes even if
     // both output pairs fit. Retain each *existing* FP32 reduction
     // separately. Split only within it, never across a rounding boundary.
-    if (limits.staged_input && physical.row_tiles()>1 &&
+    if (((limits.staged_input && physical.row_tiles()>1) ||
+         (rectangular && k/tile>resources.bank_rows/tile)) &&
         n>=resources.sides*resources.units_per_side*tile &&
         output.dtype=="f32" && !attributes.get("planned_page_widths"))
       candidate.max_panels=1;
@@ -565,9 +588,9 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     // intact. A partial Up word also owns the first lanes of Gate, so pair
     // this boundary word with the final partial Gate word separately.
     V packedWords;
-    if(columnPairW1 && packedActivationRegion && input.external() && weight.external() &&
+    if(columnPairW1 && packedActivationRegion && (input.external() || rectangular) && weight.external() &&
        weight.dtype=="i8" && keepAcc && narrowFinalPageSum && blockScales &&
-       !tailPair && activationPages.empty() && band==4*tile && m==tile &&
+       !tailPair && activationPages.empty() && band==4*tile && fullSweep &&
        tile==target.memory().bytes_per_word && target.throughput().mxms_per_hemisphere==2 &&
        k%tile==0 && n%2==0 && blockScales.size()==((n+tile-1)/tile)*(k/tile)) {
       const I full=(n/2)/tile,tail=(n/2)%tile;
@@ -593,7 +616,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       usedIndependentScales=true;
     }
     const bool independent=tailPair && keepAcc && band==4*tile &&
-        n>band && n%band>0 && n%band<=tile && m==tile && activationPages.empty() &&
+        n>band && n%band>0 && n%band<=tile && fullSweep && activationPages.empty() &&
         blockScales && !narrowFinalPageSum &&
         tailPair->weights.shape==V{2*groupK,2*tile} &&
         I(tailPair->scales.size())==2*groupK/tile &&
@@ -662,7 +685,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       std::optional<IndependentTail> finalPair;
       bool pairedTailOnFirstSum=false;
       if(!tailPair && allowIndependentTails && !keepAcc && !paired &&
-         blockScales && activationPages.empty() && m==tile && tile%64==0 &&
+         blockScales && activationPages.empty() && fullSweep && tile%64==0 &&
          tile==target.memory().bytes_per_word && resources.sides==2 &&
          resources.units_per_side==2 && nativeW8SiblingPorts() &&
          k>=2*groupK && groupK>tile && column==0 && width==n &&
@@ -678,13 +701,13 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
           // producer packs the second half into the next column, while
           // column programs drain a row-major word. The physical linker
           // still proves the two owners and their actual ports.
-          const bool split=source.pairedColumnReader>=0 && source.replicateColumns &&
+          const bool split=!rectangular && source.pairedColumnReader>=0 && source.replicateColumns &&
               source.outputs.size()==1 && source.outputs.front().shape==V{tile/2,2*tile};
           const bool whole=columnStreams && source.residentActivationTileCommands==gateFrames() &&
               source.function && source.function->hasAttr("ftlpu.column_swiglu") &&
-              source.outputs.size()==1 && source.outputs.front().shape==V{tile,tile};
+              source.outputs.size()==1 && source.outputs.front().shape==V{m,tile};
           matched=(split || whole) && source.outputs.front().dtype=="bf16";
-          for(I row=0;matched && row<tile;++row)for(I lane=0;lane<tile;++lane) {
+          for(I row=0;matched && row<m;++row)for(I lane=0;lane<tile;++lane) {
             const auto r=input.refs[row*k+col+lane];
             if(r.node!=ref.node || r.output ||
                 r.index!=(split ? (row%(tile/2))*2*tile+(row/(tile/2))*tile+lane
@@ -722,7 +745,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
               complete=src.function && src.function->hasAttr("ftlpu.column_swiglu") &&
                    src.residentActivationTileCommands==gateFrames() &&
                    src.outputs.size()==1 && src.outputs.front().dtype=="bf16" &&
-                   src.outputs.front().shape==V{tile,tile};
+                   src.outputs.front().shape==V{m,tile};
               for(I r=0;complete && r<m;++r)for(I l=0;l<tile;++l) {
                 const auto x=input.refs[r*k+col+l];
                 if(x.node!=first.node || x.output || x.index!=r*tile+l) {
@@ -919,7 +942,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
             target.streams().streams_per_direction==32 && target.memory().slices_per_hemisphere>=40;
         const bool nativePair=each && each.getValue() && (sumDtype=="f32" || roundPair) && !paired &&
             target.memory().hemispheres==2 && tile==target.memory().bytes_per_word &&
-            m==tile && 2*m<=target.memory().words_per_bank && blockScales;
+            fullSweep && 2*m<=target.memory().words_per_bank && blockScales;
         for (I col=paired;col<width;) {
           const bool two=nativePair && width-col>=pair;
           const I live=two ? pair:std::min(tile,width-col);
