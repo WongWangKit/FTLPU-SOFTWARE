@@ -334,14 +334,17 @@
           const auto home=cache.at({firstRef.node,firstRef.output});
           if (contract=="read_sibling_projection_word") {
             const I w=s.target.memory().bytes_per_word;
+            const I rows=value.shape.at(0);
             const auto planes=slices(home);
             const I group=firstRef.index/(2*w);
-            const I row=field(home,"base_row")+group*w;
+            const I row=field(home,"base_row")+group*rows;
             if(node.inputs.size()!=2 || !planner.localColumnPair(node.inputs[0],node.inputs[1]) ||
+               (rows!=w && (!planner.columnPipeline || !planner.independentHalfScales ||
+                !fc::target::NativeProjectionTiming::supportsLongSweep(s.target,rows))) ||
                text(home,"kind")!="fp16_hemisphere_pair_planar" || text(home,"hemisphere")!="both" ||
-               field(home,"bank_tile_rows")!=w || field(home,"instruction_count")!=2*w ||
+               field(home,"bank_tile_rows")!=rows || field(home,"instruction_count")!=2*rows ||
                field(home,"address_stride")!=1 || planes.size()!=2 || planes[1]!=planes[0]+1 ||
-               group!=1-idx || row<0 || row+w>s.target.memory().words_per_bank)
+               group!=1-idx || row<0 || row+rows>s.target.memory().words_per_bank)
               {
                 std::string reason;
                 llvm::raw_string_ostream os(reason);
@@ -350,7 +353,7 @@
                 throw GraphSramAllocationFailure(os.str());
               }
             const auto side=(firstRef.index/w)%2?"west":"east";
-            auto view=s.placement("fp16_pair_planar",planes,side,field(home,"bank")^group,row,w);
+            auto view=s.placement("fp16_pair_planar",planes,side,field(home,"bank")^group,row,rows);
             node.in[idx]=view;
             for(auto &slot:node.inputSlots[idx])slot.set(view);
             node.stagedInputs[idx]=true;
@@ -2011,8 +2014,13 @@
         if ((node.outputs[oi].dtype=="f32" && competingReadPorts.count(key)) ||
             (planner.columnQK && planner.splitMxmResults && competingReadPorts.count(key)))
           busy=sharedReadExclusions(key,std::move(busy));
+        if(!partition && planner.directColumnRows && node.projectionPageSum)
+          sizeRetainedPageSum(key,consumers,node.out[oi]);
         mlir::DictionaryAttr dest;
-        if (partition && partitionOutputHomes.count(partitionKey)) {
+        if (!partition && oi==0 && node.projectionPageFamily>=0 && consumers.size()==2 &&
+            planProjectionBands(key,consumers,busy,dest)) {
+          // The primary and all three auxiliary queues are bound together.
+        } else if (partition && partitionOutputHomes.count(partitionKey)) {
           dest = s.change(partitionOutputHomes.at(partitionKey), J{{"hemisphere", "east"},
               {"instruction_count", field(node.out[oi], "instruction_count")}});
           cache[key] = live[key] = dest;
@@ -2141,8 +2149,6 @@
             }
           }
         }
-        if(oi==0 && node.projectionPageFamily>=0 && consumers.size()==2)
-          planProjectionBands(key,consumers,busy,dest);
         node.outputSlots[oi].set(dest);
         node.out[oi] = dest;
       }
@@ -2170,7 +2176,7 @@
         const I word=s.target.memory().bytes_per_word;
         const bool terminal=tryTerminalBands &&
             !keep && later<0 && width==2 && planes.size()==6 && pairedSumRounds.count(ni) &&
-            word>0 && word%4==0 && node.outputs.front().shape==V{word,2*word} &&
+            word>0 && word%4==0 && node.outputs.front().shape==V{pageSumRows(),2*word} &&
             !node.deviceTaskDrain && !node.materializedView && node.parallel<0 &&
             node.activationWindow<0 && !node.function->hasAttr("ftlpu.imem_drain_after") &&
             node.pairedColumnReader>=0 && node.pairedColumnReader<=1 &&

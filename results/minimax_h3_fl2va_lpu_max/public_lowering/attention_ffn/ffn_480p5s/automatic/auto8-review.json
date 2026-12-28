@@ -1,0 +1,79 @@
+{
+  "verified_offers": 3,
+  "selected": {
+    "calls": 24,
+    "estimated_cycles": 9390539,
+    "main_rows": 624,
+    "mxm_slots": 34186320,
+    "static_cycles": 8646873,
+    "static_net_mxm_pct": 98.84012405409447,
+    "tail_rows": 544
+  },
+  "variants": {
+    "320": {
+      "schedule_sha256": "9f79020e88b903ee2779dc85ba5ee9165258c3429e19d33ddadb3a1457ff9b36",
+      "concurrency": {
+        "0": 2371,
+        "1": 960,
+        "2": 1280,
+        "3": 0,
+        "4": 182720
+      },
+      "compute_union": 184960,
+      "static_cycles": 187331,
+      "slots": 734400
+    },
+    "376": {
+      "schedule_sha256": "f36c9491099ec4b7e7331512d79e9e8b808f6e5c892d5f69e9c4119a79c8551b",
+      "concurrency": {
+        "0": 83964,
+        "1": 1128,
+        "2": 14288,
+        "3": 0,
+        "4": 208304
+      },
+      "compute_union": 223720,
+      "static_cycles": 307684,
+      "slots": 862920
+    },
+    "440": {
+      "schedule_sha256": "80e009800017e9dbf5847ba4d847c326b746d6661acef3f3af75bf73a91560cd",
+      "concurrency": {
+        "0": 3115,
+        "1": 1320,
+        "2": 16720,
+        "3": 0,
+        "4": 243760
+      },
+      "compute_union": 261800,
+      "static_cycles": 264915,
+      "slots": 1009800
+    },
+    "544": {
+      "schedule_sha256": "0ebeb9b6802da73c51c770d945ca46fc281278cbae770a0e5978e6811ff536c7",
+      "concurrency": {
+        "0": 1841,
+        "1": 1632,
+        "2": 2176,
+        "3": 0,
+        "4": 310624
+      },
+      "compute_union": 314432,
+      "static_cycles": 316273,
+      "slots": 1248480
+    },
+    "624": {
+      "schedule_sha256": "97368dd0e02d9af3faf9f11d1af974f93a94a6b8be8a5eadc5e0471e4ec2069f",
+      "concurrency": {
+        "0": 1528,
+        "1": 1872,
+        "2": 2496,
+        "3": 0,
+        "4": 356304
+      },
+      "compute_union": 360672,
+      "static_cycles": 362200,
+      "slots": 1432080
+    }
+  }
+}

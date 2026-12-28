@@ -199,15 +199,15 @@ int gateFrames() const { return gateReturn ? 1 : columnGateFrames; }
 // words. The tail maps to two different hemispheres and is handled by
 // the ordinary joins. No inferred zeros or non-unit affine views.
 bool localColumnPair(const Tensor &gate,const Tensor &up) const {
-  const I w=target.memory().bytes_per_word;
+  const I w=target.memory().bytes_per_word, rows=columnRows();
   if(!localColumnInputs || gate.external() || up.external() ||
-     gate.shape!=V{w,w} || up.shape!=gate.shape || gate.dtype!="bf16" || up.dtype!="bf16")return false;
+     gate.shape!=V{rows,w} || up.shape!=gate.shape || gate.dtype!="bf16" || up.dtype!="bf16")return false;
   const auto ref=up.refs.front();
   if(ref.node<0 || ref.output || (ref.index!=0 && ref.index!=w))return false;
   const auto &node=nodes.at(ref.node);
-  if(!node.module || node.outputs.size()!=1 || node.outputs[0].shape!=V{w,4*w} ||
+  if(!node.module || node.outputs.size()!=1 || node.outputs[0].shape!=V{rows,4*w} ||
      node.outputs[0].dtype!="bf16")return false;
-  for(I j=0;j<w*w;++j) {
+  for(I j=0;j<rows*w;++j) {
     const I at=(j/w)*4*w+ref.index+j%w;
     const auto a=gate.refs[j], b=up.refs[j];
     if(a.node!=ref.node || b.node!=ref.node || a.output || b.output ||
@@ -233,7 +233,7 @@ Tensor residentSwiGlu(const std::string &name,const Tensor &gate,const Tensor &u
       auto gatePart=sliceColumns(g,c,count), upPart=sliceColumns(u,c,count);
       // Extend only a matching pair with a generated zero-weight suffix.
       // The physical product then supplies the entire last input word of W2.
-      if(alignPackedWeights && count<word && rows==word && !gatePart.external() && !upPart.external()) {
+      if(alignPackedWeights && count<word && rows==columnRows() && !gatePart.external() && !upPart.external()) {
         const auto a=gatePart.refs.front(), b=upPart.refs.front();
         if(a.node>=0 && a.node==b.node && a.output==b.output &&
            a.index==word && !b.index && alignedPairTails.count(a.node)) {

@@ -5,7 +5,8 @@
 void pipelineLoadedPanels() {
   using WS=fc::target::NativeProjectionTiming;
   using Op=mlir::Operation*;
-  const I rows=s.target.throughput().mxm_rows;
+  const I word=s.target.throughput().mxm_rows;
+  const I rows=planner.directColumnRows ? planner.columnRows() : word;
   const bool rotary=planner.splitMxmResults &&
       planner.columnQK && rows==s.target.memory().bytes_per_word;
   if((!rotary && (!planner.pipelinedColumns || !planner.independentHalfScales)) ||
@@ -56,12 +57,12 @@ void pipelineLoadedPanels() {
       p.fifos.push_back(&op);
       const I sl=s.target.throughput().tile_rows;
       p.fifoEnd=std::max<I>(p.fifoEnd,integer(&op,"cycle")+
-          ftlpu::sxm_fifo::first_output_cycle(rows,sl)+rows+sl-1);
+          ftlpu::sxm_fifo::first_output_cycle(word,sl)+word+sl-1);
     } else p.vectors.push_back(&op);
   }
   const auto at=[](Op o){return integer(o,"cycle");};
   const auto compute=[&](Op o){return at(o)+integer(o,"compute_offset");};
-  const I lead=WS::computeOffset(rows);
+  const I lead=WS::computeOffset(word);
   std::map<I,I> shifts;
   std::map<Op,I> delayed;
   const I perSide=s.target.throughput().mxms_per_hemisphere;
@@ -130,7 +131,7 @@ void pipelineLoadedPanels() {
       if(compute(op)!=tail){prior=std::max(prior,compute(op));continue;}
       if(!pending.emplace(integer(op,"unit_id"),op).second)return;
     }
-    if(!prior || tail-prior<rows || tail-prior>lead+1)return;
+    if(!prior || tail-prior<rows || tail-prior>std::max(rows,lead+1))return;
     for(auto op:q.tiles) {
       if(op->hasAttr("second_scale_at"))return;
       if(at(op)<=head+1 && !first.emplace(integer(op,"unit_id"),op).second)return;
@@ -208,6 +209,10 @@ void pipelineLoadedPanels() {
       if(firstCompute>head+step)head=firstCompute-step;
     }
 #endif
+    // The next panel may not start on the same MXM until every row
+    // of the retained panel has issued. A long sweep can exceed lead.
+    for(auto [u,t]:first)
+      if(pending.count(u) && compute(t)<head+rows)return;
     // The page window already drains the full fabric. Pack up to its
     // leading edge using the exact last retained issue, including the
     // backend, rather than adding a second refill/flight before the guard.

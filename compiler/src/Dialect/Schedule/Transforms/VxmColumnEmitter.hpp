@@ -268,7 +268,11 @@ mlir::LogicalResult emitColumnGateProduct(mlir::IRRewriter &r,stream::VxmOp op,
         hw::kIcuMacroAdmissionLookahead;
     const bool local=!lhs.both && !rhs.both && lhs.west==rhs.west &&
         lhs.slice==rhs.slice && lhs.bank!=rhs.bank && lhs.base==rhs.base+rows &&
-        !lhs.access && !rhs.access && rows==target.memory().bytes_per_word &&
+        !lhs.access && !rhs.access &&
+        (rows==target.memory().bytes_per_word ||
+         (rows>target.memory().bytes_per_word && rows<=2*target.memory().bytes_per_word &&
+          rows%8==0 && 2*rows<=target.memory().sram_depth_rows &&
+          op.getLhs().getType().getDimSize(1)==target.memory().bytes_per_word)) &&
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.pipelined_columns");
     if(rows<1 || rows>kVxmResidentMaxCount || !out.both || (!local && (!lhs.both || !rhs.both)) ||
        out.tokenPartition || lhs.tokenPartition || rhs.tokenPartition || out.access ||

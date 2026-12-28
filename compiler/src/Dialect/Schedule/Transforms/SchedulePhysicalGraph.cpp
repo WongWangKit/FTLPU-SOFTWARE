@@ -38,6 +38,7 @@ public:
 #include "ResidentHeadPipeline.inc"
 #include "ProjectionCapturePipeline.inc"
 #include "ElasticPageCuts.inc"
+#include "TerminalActivationOverlap.inc"
 #include "ScheduleStreamRegions.inc"
 };
 } // namespace

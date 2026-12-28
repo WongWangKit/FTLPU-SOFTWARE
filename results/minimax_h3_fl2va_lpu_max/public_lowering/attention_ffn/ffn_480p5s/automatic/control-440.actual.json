@@ -1,0 +1,39 @@
+{
+  "trace_sha256": "a413d729c4b9c4bdaf2f787393807aa97245691e0c8fa9ccc8a39149a44594e2",
+  "input_start": 0,
+  "invocation": [
+    15975,
+    324933
+  ],
+  "ingress": 15975,
+  "pure_wait": 5178,
+  "net": {
+    "cycles": 303780,
+    "mxm_pct": 83.10290341694648,
+    "vxm_pct": 3.3132530120481927,
+    "logical_mac_pct": 81.76022121271973
+  },
+  "input_to_ready": {
+    "cycles": 324933,
+    "mxm_pct": 77.69293977527676,
+    "vxm_pct": 3.0975616511711643,
+    "logical_mac_pct": 76.43766561106443
+  },
+  "post_ready_to_download_end": 18197,
+  "diagnostic": 18197,
+  "mxm_slots": 1009800,
+  "vxm_slots": 161040,
+  "both": 14487,
+  "dual_idle": 31649,
+  "rows": 440,
+  "live_rows": 440,
+  "logical_mac": 101732843520,
+  "units": {
+    "mxm": 4,
+    "vxm": 16
+  },
+  "mxm_runs": 2295,
+  "frames": 79,
+  "gates": 45,
+  "w2_frames": 34
+}

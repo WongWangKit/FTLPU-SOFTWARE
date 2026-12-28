@@ -178,7 +178,23 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         op.emitError("replicated gated projection requires one token tile with local dequantization");
         return mlir::failure();
     }
-    if ((m > tile && m % tile) || n % (2 * tile) || k % tile
+    // NMX2 encodes the weight tile and token span separately. Only the
+    // native striped path below keeps one contiguous ACC range across all
+    // K pages while reusing each loaded panel for more than one tile of M.
+    const auto config = op.getConfigAttr();
+    const auto weightLayout = weightPlacement.getAs<mlir::StringAttr>("kind");
+    const auto tokenStripes = config.getAs<mlir::IntegerAttr>("resident_token_stripes");
+    const bool longSweep = target::NativeProjectionTiming::supportsLongSweep(target,m) &&
+        localDequant && blockScales && !scaleSplit && !secondScales &&
+        inputType.getElementType().isBF16() && weightType.getElementType().isInteger(8) &&
+        (resultType.getElementType().isBF16() || fp32Partial) &&
+        weightLayout && weightLayout.getValue()=="w8a16_mxm_weight_striped" &&
+        config.getAs<mlir::DictionaryAttr>("acc_reduction") && config.contains("split_mxm_results") &&
+        config.contains("resident_activation_overlap") && config.contains("resident_product_overlap") &&
+        (!tokenStripes || tokenStripes.getInt()==1) && !config.contains("yield_before_final_compute") &&
+        !config.contains("linear_tiling") && !config.contains("grouped_acc_context") &&
+        !replicated && !tokenPartition && !solveOverlap && !vectorOverlap;
+    if ((m > tile && m % tile && !longSweep) || n % (2 * tile) || k % tile
         || (m < tile && !localDequant)
         || m > target.throughput().mxm_accumulator_blocks * tile) {
         op.emitError("linear projection dimensions are not MXM aligned");
@@ -242,7 +258,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             * target.throughput().lanes_per_tile
         + 3 + weightToIw + 1;
     const int64_t tokenBlocks = (m + tile - 1) / tile;
-    if(nativeInputs && (!localDequant || m<=0 || m>tile || k%64 || solveOverlap || vectorOverlap)) {
+    if(nativeInputs && (!localDequant || m<=0 || (m>tile && !longSweep) || k%64 || solveOverlap || vectorOverlap)) {
         op.emitError("native projection addresses require independent full-M locally dequantized tiles");
         return mlir::failure();
     }
@@ -269,7 +285,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             !fp32Partial || !blockScales || scaleSplit || secondScales ||
             !weightType.getElementType().isInteger(8) || !inputType.getElementType().isBF16() ||
             !kind || kind.getValue()!="w8a16_mxm_weight_striped" ||
-            !chain || n!=2*tile || m!=tile || k%tile ||
+            !chain || n!=2*tile || (m!=tile && !longSweep) || k%tile ||
             op.getConfigAttr().contains("paired_w8_stripes") ||
             !target::NativeProjectionTiming::fits(target) || (stripes && stripes.getInt()!=1) ||
             op.getConfigAttr().contains("yield_before_final_compute"))
@@ -296,6 +312,15 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
     const auto activationStreamFor=[&](int64_t hemisphere) {return ports[hemisphere];};
     const auto grouped = op.getConfigAttr().getAs<mlir::IntegerAttr>("output_groups_per_tile");
     const int64_t groupsPerTile = grouped ? grouped.getInt() : 1;
+    const auto overlap = config.getAs<mlir::BoolAttr>("overlap_weights");
+    if (longSweep && (groupsPerTile != 1 || (overlap && overlap.getValue())))
+        return op.emitOpError("rectangular W8 sweeps require one native ACC span per MXM");
+    const bool compactBands = resultPlacement.contains("compact_projection_bands");
+    if (compactBands && (!longSweep || !resultPlacement.getAs<mlir::UnitAttr>("compact_projection_bands") ||
+        !resultPlacement.contains("projection_row_bands") ||
+        !resultPlacement.getAs<mlir::IntegerAttr>("instruction_count") ||
+        resultPlacement.getAs<mlir::IntegerAttr>("instruction_count").getInt()!=m/2))
+        return op.emitOpError("compact W8 drain requires two contiguous quarter-row groups");
     // The direct row consumer requires the striped accumulator drain.
     // A generic contiguous write would leave the three extra homes empty.
     if (resultPlacement.contains("projection_row_bands")) {
@@ -309,7 +334,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
             op.getConfigAttr().contains("yield_before_final_compute"))
             return op.emitOpError("projection bands require native striped W8 accumulator output");
     }
-    if (fp32Partial && (!localDequant || tokenBlocks != 1 || groupsPerTile != 1
+    if (fp32Partial && (!localDequant || (tokenBlocks != 1 && !longSweep) || groupsPerTile != 1
         || replicated || tokenPartition || solveOverlap || vectorOverlap
         || op.getConfigAttr().get("linear_tiling")
         || (op.getConfigAttr().getAs<mlir::BoolAttr>("overlap_weights") &&
@@ -617,8 +642,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
         return createBinding(rewriter, loc, {}, outputIndex, "output", "result", resultType, resultPlacement).getValue();
     }
 
-    const auto overlap = op.getConfigAttr().getAs<mlir::BoolAttr>("overlap_weights");
-    if (localDequant && tokenBlocks == 1 && groupsPerTile == 1
+    if (localDequant && (tokenBlocks == 1 || longSweep) && groupsPerTile == 1
         && (!overlap || !overlap.getValue())) {
         const int64_t accumulatorAddress = accumulatorBase;
         // Emit the projection's loop nest directly. Final-K compute exports
@@ -715,7 +739,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                         (liveTiles != 4 && !(liveTiles == 3 && (!endsReduction || (dualDrain && !fp32Partial)) &&
                             op.getConfigAttr().contains("split_mxm_results") &&
                             (!reverse || !reverse.getValue()))) ||
-                        stripes != 8 || !pingPong || m != tile)))
+                        stripes != 8 || !pingPong || (m != tile && !longSweep))))
                     return op.emitOpError("paired W8 plan and physical projection ports disagree")
                         << " tiles=" << liveTiles << " stripes=" << stripes << " paired=" << paired
                         << " end=" << endsReduction << " split=" << op.getConfigAttr().contains("split_mxm_results")
@@ -875,7 +899,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                                             const auto first=receiver.getAs<mlir::IntegerAttr>("base_row").getInt();
                                             const auto destBank=receiver.getAs<mlir::IntegerAttr>("bank").getInt();
                                             const auto at=result+h*rows+WS::writeOffset(plane);
-                                            emitMem(rewriter,op.getLoc(),at,base+plane,"write",first+g*(dest?rows:m),
+                                            emitMem(rewriter,op.getLoc(),at,base+plane,"write",first+g*((dest || compactBands)?rows:m),
                                                 resultPort+b,rows,1,1,"sram",-1,destBank);
                                             ready=std::max(ready,at+rows);
                                         }
@@ -922,7 +946,7 @@ mlir::FailureOr<mlir::Value> emitLinearProjection(
                             // that edge. The two streams have identical skew.
                             else if (successor == mm::Prefetch::NextK && pingPong &&
                                      activationWindow && !fp8Blocks && !scaleSplit &&
-                                     m == tile && !(m%2) && reductionBlocks>1 &&
+                                     (m == tile || longSweep) && !(m%2) && reductionBlocks>1 &&
                                      rtl::Config::accumulator_banks==2 &&
                                      rtl::Config::read_to_write%2 &&
                                      target.throughput().mxm_weight_buffers==2 &&

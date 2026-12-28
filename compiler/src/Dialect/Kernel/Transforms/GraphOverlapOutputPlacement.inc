@@ -4,8 +4,53 @@
 std::optional<fc::analysis::MemoryResourceRegion>
 allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
                         const fc::analysis::MemoryResourceRequest &request,
-                        Key key, mlir::DictionaryAttr prototype) {
+                        Key key, mlir::DictionaryAttr prototype,bool preferStripedSpace=true) {
   const I index=key.first,output=key.second;
+  // A paired BF16 return needs the same contiguous row range in two
+  // banks. Independent FP32 drains and activation words can otherwise
+  // strand all remaining rows in opposite halves of different pairs.
+  // Keep one row interval per simultaneously live paired return. These
+  // are preferences only. The ordinary allocator remains authoritative.
+  if(preferStripedSpace && planner.directColumnRows && weightPingPong &&
+     index>=0 && index<I(planner.nodes.size())) {
+    const I rows=2*planner.columnRows();
+    V delta(planner.nodes.size()+2,0);
+    bool pending=false;
+    for(I i=0;i<I(planner.nodes.size());++i) {
+      const auto &producer=planner.nodes[i];
+      if(producer.projectionPageFamily<0 || producer.outputs.size()!=1 ||
+         producer.outputs[0].dtype!="bf16" || producer.outputSlots.empty() ||
+         !producer.outputSlots[0].op || !last.count({i,0}) ||
+         retainsMxmAccumulator({i,0}))continue;
+      auto task=llvm::dyn_cast<fc::tensor::ProjectionTaskOp>(producer.outputSlots[0].op);
+      if(!task || !task.getConfig().contains("paired_planar_drain"))continue;
+      ++delta[i];
+      --delta.at(last.at({i,0})+1);
+      pending|=i>=index && i<request.live_end;
+    }
+    if(pending) {
+      I peak=0,active=0;
+      for(I d:delta){active+=d;peak=std::max(peak,active);}
+      std::set<I> space;
+      for(I hi=s.target.memory().slices_per_hemisphere;hi>=2 && I(space.size())<2*peak;hi-=2) {
+        if(weightSlotSlices.count(hi-2) || weightSlotSlices.count(hi-1) ||
+           dynamicPageSlices.count(hi-2) || dynamicPageSlices.count(hi-1))continue;
+        space.insert(hi-2);space.insert(hi-1);
+      }
+      const bool paired=prototype && field(prototype,"bank_tile_rows")==planner.columnRows() &&
+          request.rows==rows && text(prototype,"kind")=="fp16_hemisphere_pair_planar";
+      auto trial=request;
+      for(auto &c:trial.candidates)
+        if(!paired && llvm::any_of(c.slices,[&](I id){return space.count(id);}))
+          c.min_row=std::max(c.min_row,rows);
+      std::erase_if(trial.candidates,[&](const auto &c) {
+        return paired ? llvm::any_of(c.slices,[&](I id){return !space.count(id);})
+                      : c.min_row+request.rows>s.target.memory().words_per_bank;
+      });
+      if(!trial.candidates.empty())
+        if(auto home=allocateGraphOutputRows(resources,trial,key,prototype,false))return home;
+    }
+  }
   // These preferences constrain a single attempt. Keep the complete
   // request for the fallback, including its queue and lifetime guards.
   using QueueSet=std::set<std::pair<I,I>>; // (slice,bank)
@@ -34,6 +79,30 @@ allocateGraphOutputRows(fc::analysis::MemoryResourcePlanner &resources,
     }
     return resources.allocate(trial);
   };
+  // The final narrow pair first gathers rows from each K group.
+  // Fusing those gathers into the FP32 chain brings the original
+  // projection queues back into the last BF16 frame. Its bypass cannot
+  // wait for an entire read train on the same queue. Prefer independent
+  // outputs but retain the serial, unfused path if none are available.
+  if(planner.directColumnRows && planner.pipelinedColumns && planner.independentHalfScales &&
+     index>=3 && index+1==I(planner.nodes.size()) && output==0 &&
+     pairedSumRounds.count(index) && !consumersByValue.count(key) &&
+     planner.nodes[index].outputs.front().shape==
+         V{planner.columnRows()/2,2*s.target.memory().bytes_per_word}) {
+    QueueSet reads;
+    for(I add=index-3;add<index;++add) {
+      const auto &sum=planner.nodes[add];
+      if(!sum.projectionPageSum || sum.inputs.size()!=2) {reads.clear();break;}
+      for(const auto &input:sum.inputs)if(!input.external())
+        for(auto src:input.refs.producers()) {
+          if(src.first<0 || src.first>=index-3)continue;
+          auto home=cache.find(src);
+          if(home==cache.end() || !home->second)continue;
+          for(I slice:slices(home->second))reads.emplace(slice,field(home->second,"bank"));
+        }
+    }
+    if(!reads.empty())if(auto home=tryRoutes({},reads,true))return home;
+  }
   // Protect the two sides of a weight-page cut. A retained final K
   // panel needs its activation just as the next page reads its scale.
   // A terminating FP32 panel may also return during the next Store.

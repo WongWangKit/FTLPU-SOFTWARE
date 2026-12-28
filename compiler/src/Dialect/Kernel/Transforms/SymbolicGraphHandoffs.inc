@@ -57,7 +57,7 @@ bool splitRowProjectionSource(Key key) const {
   return !key.second && src.outputs.size()==1 && src.pairedColumnReader>=0 &&
       src.replicateColumns && word>0 && word%2==0 &&
       src.outputs[0].dtype=="bf16" && src.outputs[0].shape.size()==2 &&
-      src.outputs[0].shape[0]>0 && src.outputs[0].shape[0]<=word/2 && src.outputs[0].shape[1]==2*word &&
+      src.outputs[0].shape[0]>0 && src.outputs[0].shape[0]<=planner.columnRows()/2 && src.outputs[0].shape[1]==2*word &&
       fixedNativeDrain(key) &&
       fixedDrainLayout(key)==std::make_pair(std::string("fp16_pair_planar"),std::string("both"));
 }
@@ -86,8 +86,10 @@ bool readsProjectionWords(I n, I i) const {
       !op->getAttrOfType<mlir::DictionaryAttr>("config").get("rhs_block_scales") ||
       op->getAttrOfType<mlir::DictionaryAttr>("config").get("linear_tiling") ||
       node.inputs.size()<2 || node.inputs[1].dtype!="i8" || node.inputs[1].shape.size()!=2 ||
-      x.shape.size()!=2 || x.shape[0]<=0 || x.shape[0]>word || x.shape[1]%word || x.shape[1]%64 ||
+      x.shape.size()!=2 || x.shape[0]<=0 || x.shape[0]>planner.columnRows() || x.shape[1]%word || x.shape[1]%64 ||
       x.dtype!="bf16" || I(x.refs.size())!=x.size()) return false;
+  if (x.shape[0]>word && (x.shape[0]!=planner.directColumnRows ||
+      !op->getAttrOfType<mlir::DictionaryAttr>("config").get("acc_reduction"))) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(node.inputSlots[0][0].op);
   if (mlir::failed(policy)) return false;
   const I sideK=node.independentActivationSides?node.inputs[1].shape[0]:x.shape[1];
@@ -110,9 +112,13 @@ bool readsProjectionWords(I n, I i) const {
         producer.outputs.at(ref.output).dtype=="bf16";
     const Key key{ref.node,ref.output};
     const bool split=splitRowProjectionSource(key);
-    if(x.shape[0]!=word && !split)return false;
-    if(!split && ((!tokenWordWriter(producer) && !mirroredFifo && !mirroredActivationWord(key)) ||
-       producer.outputs.at(ref.output).shape!=V{word,word})) return false;
+    if(x.shape[0]<word && !split)return false;
+    const bool ingress=planner.directColumnRows && !producer.module && producer.mirroredJoin &&
+        !ref.output && producer.outputs.size()==1 && producer.inputs.size()==1 &&
+        producer.inputs[0].external() && producer.inputs[0].dtype=="bf16" &&
+        producer.inputs[0].shape==V{x.shape[0],word} && producer.outputs[0].dtype=="bf16";
+    if(!split && ((!tokenWordWriter(producer) && !mirroredFifo && !ingress && !mirroredActivationWord(key)) ||
+       producer.outputs.at(ref.output).shape!=V{x.shape[0],word})) return false;
     if(!matchesProjectionWord(x,col,split))return false;
   }
   return true;

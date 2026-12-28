@@ -1,0 +1,142 @@
+[
+  {
+    "file": "compiler.exe",
+    "sha256": "5fbacfeb4e4646c93e7559a24f11355f562a447f99e447d879c26901eca79e91"
+  },
+  {
+    "file": "rows.json",
+    "sha256": "584415f0363dad0753999672a1ddf05b964288f1dabc001b1b10343366ae13b3"
+  },
+  {
+    "file": "E:/timesintelli/workspace2/FTLPU-CMODEL/config/ftlpu-max.json",
+    "sha256": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3"
+  },
+  {
+    "file": "plan14896/bound.kernel.mlir",
+    "sha256": "d26cd106a4a657b7b8f12852a50f18c3ededea640534332b90e48698f180054d"
+  },
+  {
+    "file": "full.bf16",
+    "sha256": "a1973388a9def3ccea47da4ff9164eb53164e204ca37f4937dbfb1ce4ae9248d"
+  },
+  {
+    "file": "rows.json.d/m320/model.ftlpum",
+    "sha256": "08dee1bebb576a03a3501214e3118891487f3195c39d0c2baaf3f608f41a3762"
+  },
+  {
+    "file": "rows.json.d/m320/task0.ftlpu",
+    "sha256": "a76898d1b1bd83c2890d0f7c7e621614b074d5b256265b6f4e9e7f5293930eb5"
+  },
+  {
+    "file": "rows.json.d/m320/graph_plan.json",
+    "sha256": "ded1e0009d2fe012ae7a1d64a5ba8e0889141d9789b9356de05141c9c174483d"
+  },
+  {
+    "file": "rows.json.d/m320/plan.mlir",
+    "sha256": "ddb0163ca92019b4fa712336708ac9a7674d2dab5cb215d9a8913b6f0611e013"
+  },
+  {
+    "file": "rows.json.d/m320/tasks.json",
+    "sha256": "52ad615eec6b8114747e9f0fed6fe4bdef5706d39ceff92249364df6513840e1"
+  },
+  {
+    "file": "rows.json.d/m320/decoder_layer.schedule.mlir",
+    "sha256": "9f79020e88b903ee2779dc85ba5ee9165258c3429e19d33ddadb3a1457ff9b36"
+  },
+  {
+    "file": "rows.json.d/m376/model.ftlpum",
+    "sha256": "375b1eac0fc4422aa42bc1af15e4ba5543f1d97e0d1a055bfabf2edae8b04a03"
+  },
+  {
+    "file": "rows.json.d/m376/task0.ftlpu",
+    "sha256": "bc0faf7f2f6c0c5ae13cfdf4c468ce7caed60565f6c226958dd812fb43ad9f29"
+  },
+  {
+    "file": "rows.json.d/m376/graph_plan.json",
+    "sha256": "12c42816c694eed4abcffb405cf37411dc146cd72393dd52533865fbaf1b7ade"
+  },
+  {
+    "file": "rows.json.d/m376/plan.mlir",
+    "sha256": "6dd3efb33e54250170efea7cb0b0f188399d11a2ec57791214e7c243433448bd"
+  },
+  {
+    "file": "rows.json.d/m376/tasks.json",
+    "sha256": "4e529496d26030208e61e7fc39d9ea1df39a42850c488f03a2a4d68358a48c6f"
+  },
+  {
+    "file": "rows.json.d/m376/decoder_layer.schedule.mlir",
+    "sha256": "f36c9491099ec4b7e7331512d79e9e8b808f6e5c892d5f69e9c4119a79c8551b"
+  },
+  {
+    "file": "rows.json.d/m440/model.ftlpum",
+    "sha256": "e95f28ac7ad6cfc466d05c2bf962af5ab809f93dcddc45018d8d12daf768beed"
+  },
+  {
+    "file": "rows.json.d/m440/task0.ftlpu",
+    "sha256": "dc2001c2e2b90e133ee944b9d991e5c1aa56f2b0ca9567d28000010305198b12"
+  },
+  {
+    "file": "rows.json.d/m440/graph_plan.json",
+    "sha256": "14b233f19ff7183ac279388fc0439d9c2951a8b958e0d311a5e80e3266e0d978"
+  },
+  {
+    "file": "rows.json.d/m440/plan.mlir",
+    "sha256": "a273f46f2174c21d1c8f89566fe828b26dc9e1d5a7a34bf6a6e541970ffa6650"
+  },
+  {
+    "file": "rows.json.d/m440/tasks.json",
+    "sha256": "63b8ae426e288560c65a04fec83f75b0f0ffc452fdd5591851dea44d547499d9"
+  },
+  {
+    "file": "rows.json.d/m440/decoder_layer.schedule.mlir",
+    "sha256": "80e009800017e9dbf5847ba4d847c326b746d6661acef3f3af75bf73a91560cd"
+  },
+  {
+    "file": "rows.json.d/m544/model.ftlpum",
+    "sha256": "18965dce2e1f3158f4fc66bf1665ed03bf5273175776d814dcfa5c2eb000eb12"
+  },
+  {
+    "file": "rows.json.d/m544/task0.ftlpu",
+    "sha256": "8ba0d63d24e3c33b8cadd3fbb309b114a4f31fe1ca10a898335fcde805b30231"
+  },
+  {
+    "file": "rows.json.d/m544/graph_plan.json",
+    "sha256": "353d2c58658a678b993dd5be6c99c01dd0a6f2b2e070b296ca2b76694e8dee65"
+  },
+  {
+    "file": "rows.json.d/m544/plan.mlir",
+    "sha256": "09c29ada8b5e02912328b5b0446516e24f4f867a3044df40fd8c44372505ea1e"
+  },
+  {
+    "file": "rows.json.d/m544/tasks.json",
+    "sha256": "ed9bef032a967abe56e8239a9ac51e16da2913c3aa0b9ca40e217774595ecce3"
+  },
+  {
+    "file": "rows.json.d/m544/decoder_layer.schedule.mlir",
+    "sha256": "0ebeb9b6802da73c51c770d945ca46fc281278cbae770a0e5978e6811ff536c7"
+  },
+  {
+    "file": "rows.json.d/m624/model.ftlpum",
+    "sha256": "9eacbea0e990cc3f958bc9e96e2359d3635fd0796ea40174df031f8e37971b6c"
+  },
+  {
+    "file": "rows.json.d/m624/task0.ftlpu",
+    "sha256": "1ca239af10b9d88db36b05b7b742fa50a58cf952504fb3a91c7085ea4229fb7d"
+  },
+  {
+    "file": "rows.json.d/m624/graph_plan.json",
+    "sha256": "bb2c2d76634a8e24db26edfb6b6d3e09fc3ea2c70b3fbda9c6a968295cca8a3c"
+  },
+  {
+    "file": "rows.json.d/m624/plan.mlir",
+    "sha256": "eccbc2dfa0e1fc1ce2dbc84f9ab66407c27ae6ebaee032faeea680447855420f"
+  },
+  {
+    "file": "rows.json.d/m624/tasks.json",
+    "sha256": "52ad615eec6b8114747e9f0fed6fe4bdef5706d39ceff92249364df6513840e1"
+  },
+  {
+    "file": "rows.json.d/m624/decoder_layer.schedule.mlir",
+    "sha256": "97368dd0e02d9af3faf9f11d1af974f93a94a6b8be8a5eadc5e0471e4ec2069f"
+  }
+]

@@ -27,6 +27,7 @@ struct Constraints {
     bool allow_short_acc = false;
     bool can_retain_acc = false;
     bool one_wave = false;
+    bool rectangular_rows = false;   // complete segmented M-row sweep, one ACC span per unit
 };
 
 struct Traversal {
@@ -98,6 +99,10 @@ inline PhysicalPlan plan(const WeightLayout& layout, Resources hw, Constraints l
         limits.max_rows <= 0 || limits.burst_rows < 0)
         throw std::invalid_argument("invalid MatMul physical capacity");
     const bool striped = limits.packing == Packing::Striped;
+    if (limits.rectangular_rows && (!striped || !limits.segmented_input ||
+        limits.staged_input || d.m > hw.bank_rows || d.m > hw.acc_rows / hw.units_per_side ||
+        d.m > limits.max_rows))
+        throw std::invalid_argument("invalid rectangular MatMul sweep");
     if ((!striped && (hw.sides != 1 || hw.units_per_side != 1)) ||
         hw.sides > INT64_MAX / d.width)
         throw std::invalid_argument("invalid MatMul port binding");
@@ -125,12 +130,15 @@ inline PhysicalPlan plan(const WeightLayout& layout, Resources hw, Constraints l
     // Retaining one output group per unit across K pages can avoid
     // staging FP32 partials. Preserve the full-K fallback under pressure.
     auto k_tiles = slot_k;
-    if (bands && !limits.segmented_input)
+    // In a rectangular sweep the segmented words remove the staging
+    // constraint on M. Preserve the existing full-width K panel partition
+    // so that a longer M never changes the FP32 reduction boundaries.
+    if (bands && (!limits.segmented_input || limits.rectangular_rows))
         k_tiles = std::min(k_tiles, std::max<int64_t>(1, hw.bank_rows / burst));
     const bool split = !capacity || (pair && (!full_burst || bands) && k_tiles < d.k_tiles());
     if (!split) k_tiles = d.k_tiles();
     const bool keep = split && (!striped || (limits.can_retain_acc && bands &&
-        d.m <= std::min(d.width, hw.acc_rows) &&
+        (limits.rectangular_rows || d.m <= std::min(d.width, hw.acc_rows)) &&
         (limits.segmented_input || k_tiles <= hw.bank_rows / d.m)));
     auto band = d.n;
     if (bands && split) {

@@ -1,0 +1,42 @@
+{
+  "scope": "selected_static_schedules",
+  "programs": {
+    "544": {
+      "schedule_sha256": "e518bbdb9af0db6210eb8ae23ae879fd1f4f11e045ae977600fd0cfdb15e58a0",
+      "uses": 1,
+      "concurrency": {
+        "0": 28525,
+        "1": 1632,
+        "2": 20672,
+        "3": 0,
+        "4": 301376
+      }
+    },
+    "624": {
+      "schedule_sha256": "f2a2ee91e0257226a61c16e5b658eabe890f55aea1094b4240cdcd4686f62a56",
+      "uses": 23,
+      "concurrency": {
+        "0": 27388,
+        "1": 1872,
+        "2": 23712,
+        "3": 0,
+        "4": 345696
+      }
+    }
+  },
+  "concurrency": {
+    "0": 658449,
+    "1": 44688,
+    "2": 566048,
+    "3": 0,
+    "4": 8252384
+  },
+  "mxm_slots": 34186320,
+  "static_cycles": 9521569,
+  "compute_union": 8863120,
+  "budget_at_single_word_mxm": 8720258,
+  "excess_cycles": 801311,
+  "mxm_pct": 89.76020653738895,
+  "mxm_pct_if_only_idle_removed": 96.42857142857143,
+  "excess_after_idle_removal": 142862
+}

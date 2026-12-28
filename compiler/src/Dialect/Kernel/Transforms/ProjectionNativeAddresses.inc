@@ -23,12 +23,23 @@ void excludeProjectionReadQueues(const Node &page,std::vector<mlir::DictionaryAt
     }
   }
 }
+// Long X panels can span more rows than one bank when concatenated.
+// Keep each externally loaded, mirrored K word at its own physical home.
+bool isLongProjectionIngress(Key source) const {
+  if (!planner.directColumnRows || source.second || source.first<0) return false;
+  const auto &src=planner.nodes.at(source.first);
+  const V shape{planner.columnRows(),s.target.memory().bytes_per_word};
+  return !src.module && src.mirroredJoin && src.inputs.size()==1 && src.outputs.size()==1 &&
+      src.inputs[0].external() && src.inputs[0].dtype=="bf16" && src.inputs[0].shape==shape &&
+      src.outputs[0].dtype=="bf16" && src.outputs[0].shape==shape;
+}
 void reserveProjectionReaders(Key source,std::vector<mlir::DictionaryAttr> &busy) const {
   auto users=tileReaders.find(source);
   if (users==tileReaders.end()) return;
   for (Key port:users->second)
     if (stripedProjectionPorts.count(port) ||
-        ((planner.nodes[source.first].residentActivationTileCommands || splitRowProjectionSource(source)) &&
+        ((planner.nodes[source.first].residentActivationTileCommands || splitRowProjectionSource(source) ||
+          isLongProjectionIngress(source)) &&
          projectionWordReaders.count(source) && projectionWordReaders.at(source).count(port.first)))
       excludeProjectionReadQueues(planner.nodes[port.first],busy);
 }
@@ -81,7 +92,10 @@ void planNativePageSumReads(Node &node) {
 bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tensor &value) {
   auto &node=planner.nodes.at(ni);
   const I tile=s.target.throughput().mxm_rows, m=value.shape[0], k=value.shape[1];
-  if (m<=0 || m>tile || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
+  const bool longSweep=planner.columnPipeline && planner.independentHalfScales &&
+      m==planner.columnRows() && op.getConfig().get("acc_reduction") &&
+      fc::target::NativeProjectionTiming::supportsLongSweep(s.target,m);
+  if (m<=0 || (m>tile && !longSweep) || tile!=s.target.memory().bytes_per_word || k%tile || k%64 ||
       value.refs.size()!=size_t(m*k) || node.inputs[1].dtype!="i8" ||
       op.getConfig().get("linear_tiling")) return false;
   auto policy=fc::target::mxm_execution_policy_from_operation(op.getOperation());
@@ -101,7 +115,8 @@ bool planCapturedProjectionWords(I ni,fc::tensor::ProjectionTaskOp op,const Tens
     const auto &src=planner.nodes[first.node];
     const Key key{first.node,first.output};
     const bool split=splitRowProjectionSource(key);
-    const bool mirrored=(src.residentActivationTileCommands || split) && projectionWordReaders.count(key) &&
+    const bool mirrored=(src.residentActivationTileCommands || split ||
+        (longSweep && isLongProjectionIngress(key))) && projectionWordReaders.count(key) &&
         llvm::any_of(projectionWordReaders.at(key),[&](I i){return &planner.nodes[i]==&node;});
     if ((!(src.gatheredFifo && src.mirroredJoin) && !sharedPlanarResults.count(key) && !mirrored) ||
         first.index!=0 || (split ? !mirrored : src.outputs[first.output].shape!=V{m,tile}))

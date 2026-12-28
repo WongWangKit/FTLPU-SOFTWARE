@@ -1,0 +1,5 @@
+midpoints 32 FP32 results passed
+exponents 32 FP32 results passed
+lanes 128 FP32 results passed
+W2 32 FP32 results passed
+one-page 32 FP32 results passed

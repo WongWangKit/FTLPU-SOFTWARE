@@ -1414,8 +1414,8 @@
         if(auto found=cache.find({ref.node,ref.output});found!=cache.end()) {
           auto p=found->second;
           if(terminalBands.count(ref.node)) {
-            const I rows=planner.nodes[ref.node].outputs[0].shape[0];
-            const I row=ref.index/(rows*2);
+            const auto &shape=planner.nodes[ref.node].outputs[0].shape;
+            const I rows=shape[0],row=ref.index/shape[1];
             auto band=terminalBand(ref.node,row);
             p=band.first;
             segment["physical_row_offset"]=band.second;
@@ -1457,8 +1457,15 @@
     fuseTerminalPageSums();
     compactResidentPageCuts();
     compactHeadPageCuts();
-    advanceTerminalPageSums(ReductionPlacement::Advance);
+    const bool deferredSums=planner.directColumnRows &&
+        planner.columnRows()>s.target.throughput().mxm_rows;
+    if(!deferredSums)advanceTerminalPageSums(ReductionPlacement::Advance);
     interleaveIndependentPanels();
+    if(deferredSums) {
+      compactLongAccumulatorCuts();
+      overlapTerminalActivation();
+      advanceTerminalPageSums(ReductionPlacement::Advance);
+    }
     advanceTerminalPageSums(ReductionPlacement::BalanceReceivers);
     compactTerminalReductionTail();
     s.b.create<mlir::func::ReturnOp>(s.loc);

@@ -1,11 +1,53 @@
+// Tall W1 operands are split into mirrored K words before placement. Keep
+// those argument bindings ahead of every projection and distinguish them
+// from the similarly shaped, but internally produced, inputs to W2.
+static bool columnArgumentWord(const Planner &p,const Node &n) {
+  return p.directColumnRows && !n.module && n.mirroredJoin && n.outputs.size()==1 &&
+      n.inputs.size()==1 && n.inputs.front().external() && n.inputs.front().dtype=="bf16" &&
+      n.inputs.front().shape==V{p.columnRows(),p.target.memory().bytes_per_word} &&
+      n.outputs.front().shape==n.inputs.front().shape && n.outputs.front().dtype=="bf16";
+}
+static bool columnArgumentInput(const Planner &p,const Tensor &input) {
+  if(input.external())return true;
+  if(!p.directColumnRows || input.refs.empty())return false;
+  for(auto src:input.refs.producers())
+    if(src.first<0 || src.second || !columnArgumentWord(p,p.nodes.at(src.first)))return false;
+  return true;
+}
+// Check both the argument words and the uses of a split BF16 return. A
+// saved order must not turn an internal W2 input into a local W1 drain.
+static bool localColumnDrain(const Planner &p,const Node &n,
+                             const std::vector<Tensor> &results,bool split) {
+  if(!(p.packActivationScales || split) || n.inputs.empty() ||
+     n.outputs.size()!=1 || n.outputs[0].dtype!="bf16" ||
+     p.target.memory().banks_per_slice!=2 || !columnArgumentInput(p,n.inputs[0]))return false;
+  const I id=&n-p.nodes.data(),width=p.target.throughput().mxm_rows;
+  bool local=true,used=false;
+  for(const auto &v:results)for(auto src:v.refs.producers())
+    if(src.first==id)local=false;
+  for(const auto &reader:p.nodes)for(const auto &v:reader.inputs)
+    for(auto src:v.refs.producers())if(src.first==id) {
+      used=true;
+      if(split && reader.function && reader.function->hasAttr("ftlpu.column_swiglu") &&
+         reader.inputs.size()==2 && p.localColumnPair(reader.inputs[0],reader.inputs[1]))
+        continue;
+      if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
+         v.shape.size()==2 && v.shape[1]<=width))local=false;
+    }
+  // A terminal projected V uses the existing split-bank output pieces.
+  // No internal consumer may assume a contiguous home.
+  if(p.exposeValueProjection && split && !used && results.size()==3)
+    for(auto src:results[2].refs.producers())if(src.first==id && !src.second)return true;
+  return local && used;
+}
 static I columnChainEnd(Planner &p,I begin,bool inputExternal) {
     auto &nodes=p.nodes;
-    const I count=nodes.size(),word=p.target.memory().bytes_per_word;
+    const I count=nodes.size();
     mlir::StringAttr name;
     I next=0,total=0;
     for(I i=begin;i<count;++i) {
       auto &n=nodes[i];
-      if(!n.function || n.inputs.size()!=2 || n.inputs[0].external()!=inputExternal ||
+      if(!n.function || n.inputs.size()!=2 || columnArgumentInput(p,n.inputs[0])!=inputExternal ||
          n.inputs[0].dtype!="bf16" || !n.inputs[1].external() || n.inputs[1].dtype!="i8")return -1;
       auto tasks=n.function.getOps<fc::tensor::ProjectionTaskOp>();
       if(!llvm::hasSingleElement(tasks))return -1;
@@ -17,7 +59,7 @@ static I columnChainEnd(Planner &p,I begin,bool inputExternal) {
       auto m=cfg.getAs<mlir::IntegerAttr>("m");
       auto start=acc.getAs<mlir::IntegerAttr>("first_k");
       auto extent=acc.getAs<mlir::IntegerAttr>("total_k");
-      if(!c || !k || !m || !start || !extent || m.getInt()!=word || k.getInt()<=0)return -1;
+      if(!c || !k || !m || !start || !extent || m.getInt()!=p.columnRows() || k.getInt()<=0)return -1;
       if(!name){name=c;total=extent.getInt();}
       if(name!=c || start.getInt()!=next || extent.getInt()!=total || k.getInt()>total-next)return -1;
       next+=k.getInt();
@@ -35,7 +77,7 @@ static bool localColumnCandidate(Planner &p,I i) {
   return p.pipelinedColumns && p.localColumnInputs && n.function &&
          n.function->hasAttr("ftlpu.column_swiglu") && n.inputs.size()==2 &&
          p.localColumnPair(n.inputs[0],n.inputs[1]) &&
-         n.outputs.size()==1 && n.outputs.front().shape==V{word,word};
+         n.outputs.size()==1 && n.outputs.front().shape==V{p.columnRows(),word};
 }
 
 // A complete ACC reduction is indivisible. Move whole independent chains,
@@ -50,7 +92,9 @@ static void orderColumnPipeline(Planner &p,std::vector<Tensor> &results) {
   auto &nodes=p.nodes;
   const I count=nodes.size(),word=p.target.memory().bytes_per_word;
   std::map<I,I> starts;
-  I first=0;
+  I ingress=0;
+  while(ingress<count && columnArgumentWord(p,nodes[ingress]))++ingress;
+  I first=ingress;
   while(first<count) {
     I end=columnChainEnd(p,first,true);
     if(end<0)break;
@@ -68,7 +112,7 @@ static void orderColumnPipeline(Planner &p,std::vector<Tensor> &results) {
     if(n.function && n.function->hasAttr("ftlpu.column_swiglu")) {
       if(n.residentActivationTileCommands!=p.gateFrames() || n.inputs.size()!=2 ||
          n.outputs.size()!=1 || n.outputs.front().shape.size()!=2 ||
-         n.outputs.front().shape[0]!=word || n.outputs.front().shape[1]<=0 ||
+         n.outputs.front().shape[0]!=p.columnRows() || n.outputs.front().shape[1]<=0 ||
          n.outputs.front().shape[1]>word)return;
       products.push_back(i);
     }
@@ -101,6 +145,7 @@ static void orderColumnPipeline(Planner &p,std::vector<Tensor> &results) {
     position[id]=order.size();order.push_back(id);
   };
   auto chain=[&](I end){for(I i=starts.at(end);i<=end;++i)append(i);};
+  for(I i=0;i<ingress;++i)append(i);
   for(I i=first;i<products.back()+1;++i) {
     refs(i,[&](I src){if(src<first && position[src]<0)chain(src);});
     if(nodes[i].function && nodes[i].outputs.front().shape[1]==word) {
@@ -183,7 +228,7 @@ static void verifyColumnWindows(Planner &p) {
                           localColumnCandidate(p,i-1) && localColumnCandidate(p,i))) ||
        n.function->hasAttr("ftlpu.imem_drain_after") ||
        n.residentActivationTileCommands!=p.gateFrames() || n.deviceTaskDrain || n.parallel>=0 ||
-       n.inputs.size()!=2 || n.outputs.size()!=1 || n.outputs.front().shape!=V{word,word})fail();
+       n.inputs.size()!=2 || n.outputs.size()!=1 || n.outputs.front().shape!=V{p.columnRows(),word})fail();
     auto check=[&](const Tensor &value) {
       for(auto k:value.refs.producers())if(k.first>=anchor)fail();
     };
@@ -203,7 +248,7 @@ static void verifyColumnWindows(Planner &p) {
       auto acc=cfg.getAs<mlir::DictionaryAttr>("acc_reduction");
       if(!acc || !acc.getAs<mlir::IntegerAttr>("first_k"))fail();
       if(!acc.getAs<mlir::IntegerAttr>("first_k").getInt()) {
-        if(columnChainEnd(p,j,page.inputs.front().external())!=anchor)fail();
+        if(columnChainEnd(p,j,columnArgumentInput(p,page.inputs.front()))!=anchor)fail();
         break;
       }
       if(j==0)fail();

@@ -20,6 +20,7 @@ void interleaveIndependentPanels() {
      s.target.streams().streams_per_direction!=32 ||
      s.target.throughput().mxm_weight_buffers!=2)return rejected(__LINE__);
   const I word=s.target.throughput().mxm_rows,lead=WS::computeOffset(word);
+  const I tokens=planner.directColumnRows ? planner.columnRows() : word;
   const I guard=physicalStreamFlight(),skew=s.target.throughput().tile_rows-1;
   auto at=[](Op p){return integer(p,"cycle");};
   auto sr=[](Op p){return integer(p,"packed_stream");};
@@ -65,8 +66,8 @@ void interleaveIndependentPanels() {
     } else if(llvm::isa<Tile>(op)) {
       I tick=at(&op)+integer(&op,"compute_offset");
       auto &w=waves[tick];w.tick=tick;
-      if(integer(&op,"tokens")!=word || op.hasAttr("second_scale_at") ||
-         integer(&op,"accumulator_row")<word ||
+      if(integer(&op,"tokens")!=tokens || op.hasAttr("second_scale_at") ||
+         integer(&op,"accumulator_row")<tokens ||
          !w.tiles.emplace(integer(&op,"unit_id"),&op).second)return rejected(__LINE__);
     } else if(llvm::isa<Mem>(op)) {
       if(integer(&op,"group_count")!=1 || integer(&op,"wave_count")!=1)return rejected(__LINE__);
@@ -114,8 +115,15 @@ void interleaveIndependentPanels() {
   if(n<4 || n%4 || m<1 || m>=n/2 || I(c.size())!=n ||
      !c[m]->tiles.count(2) || c.back()->tiles.count(2))return rejected(__LINE__);
   const I step=a[1]->tick-a[0]->tick;
-  if(step<word || step>lead || word%8)return rejected(__LINE__);
+  if(step<tokens || step>std::max(tokens,lead) || word%8)return rejected(__LINE__);
   const I shift1=n*step,shift2=m*step;
+  // The trailing page is retained in full. Its HOLD may carry an idle
+  // gap even when both pages themselves have constant Compute strides.
+  // Keep that gap in the suffix and move the HOLD by the removed prefix
+  // only. The prefix moved to the W1 sibling must be wholly in page 0.
+  const bool rectangular=tokens>word;
+  const I tailGap=c[n/2]->tick-c.front()->tick-step*(n/2);
+  if(tailGap<0 || (tailGap && !rectangular))return rejected(__LINE__);
   std::vector<Page*> dest{a.front()->page,a[n/2]->page,b[n/2]->page,b.front()->page,
                           b[n]->page,c.front()->page,c[n/2]->page};
   if(std::set<Page*>(dest.begin(),dest.end()).size()!=dest.size())return rejected(__LINE__);
@@ -134,7 +142,7 @@ void interleaveIndependentPanels() {
   for(auto &v:groups) {
     for(I j=0;j<I(v.size());++j) {
       Wave &w=*v[j];
-      if(w.tick!=v.front()->tick+j*step ||
+      if(w.tick!=v.front()->tick+j*step+((&v==&c && j>=n/2)?tailGap:0) ||
          w.page!=v[(j/(n/2))*(n/2)]->page || w.panel!=j%(n/2) ||
          (&v!=&c && w.tiles.size()!=2))return rejected(__LINE__);
       for(auto [u,q]:w.tiles) {
@@ -162,7 +170,7 @@ void interleaveIndependentPanels() {
       std::set<std::pair<I,I>> scalePorts,activationPorts,weightPorts;
       for(Op p:w.scales)if(sr(p)<28 || sr(p)>29 || count(p)!=1 || !read(p) ||
           !p->hasAttr("delay3") || !scalePorts.emplace(side(p),sr(p)).second)return rejected(__LINE__);
-      for(Op p:w.x)if(!p->hasAttr("delay3") || count(p)!=word || integer(p,"repeat_interval")!=1 ||
+      for(Op p:w.x)if(!p->hasAttr("delay3") || count(p)!=tokens || integer(p,"repeat_interval")!=1 ||
           integer(p,"address_stride")!=1 || !activationPorts.emplace(side(p),sr(p)).second)return rejected(__LINE__);
       for(Op p:w.weights)if(!read(p) || !p->hasAttr("delay3") || sr(p)!=24 ||
           count(p)!=word/8 || integer(p,"repeat_interval")!=8 || integer(p,"address_stride")!=1 ||
@@ -179,13 +187,21 @@ void interleaveIndependentPanels() {
      dest[5]->bank==dest[6]->bank)return rejected(__LINE__);
   const I first=b.front()->page->stop, resume=b[n]->page->stop;
   const I late=c.front()->page->stop,cut=c[n/2]->page->stop;
-  if(resume-first!=shift1 || cut-late!=step*n/2)return rejected(__LINE__);
+  if(resume-first!=shift1 || cut-late!=step*n/2+tailGap)return rejected(__LINE__);
   // The two consumers of the preceding two-column projection can now
   // start only after that projection's physical drain. Keep both complete
   // vector domains, including their peer writes, clear of the next hold.
   I previousEnd=0;
+  I prior=first;
+  if(rectangular) {
+    const auto head=waves.find(b.front()->tick);
+    if(head==waves.begin() || head==waves.end())return rejected(__LINE__);
+    // The longer sweeps can retire the preceding W1 results before the
+    // first hold. Still account for the full producer and flight time.
+    prior=std::min(first,std::prev(head)->first);
+  }
   for(Op p:mem)if(!read(p) && (sr(p)==40 || sr(p)==44) &&
-      at(p)>=first && at(p)<resume)previousEnd=std::max(previousEnd,at(p)+count(p)+skew+guard);
+      at(p)>=prior && at(p)<resume)previousEnd=std::max(previousEnd,at(p)+count(p)+skew+guard);
   I vectorStart=resume+lead;
   for(Op p:frames)if(at(p)>=first && at(p)<resume+lead)
     vectorStart=std::min(vectorStart,at(p));
@@ -202,6 +218,7 @@ void interleaveIndependentPanels() {
     return t-shift1-shift2;
   };
   std::map<Op,I> tick;
+  std::set<Op> movable;
   for(auto &op:s.function.front())if(op.hasAttr("cycle")) {
     I t=at(&op);
     if(t>=first && t<resume) {
@@ -211,10 +228,12 @@ void interleaveIndependentPanels() {
       tick[&op]=t;
     } else {
       tick[&op]=mapTick(t);
-      if(t>=vectorStart && t<vectorEnd+word+guard &&
+      if(t>=vectorStart && t<vectorEnd+tokens+guard &&
          (llvm::isa<fc::schedule::NativeVxmFramesOp>(op) ||
-          (llvm::isa<Mem>(op) && !op.hasAttr("delay3"))))
+          (llvm::isa<Mem>(op) && !op.hasAttr("delay3")))) {
         tick[&op]+=delay;
+        if(rectangular)movable.insert(&op);
+      }
     }
   }
   std::map<Op,I> route,offset,unit,context,binding,weightRow;
@@ -303,13 +322,73 @@ void interleaveIndependentPanels() {
       sources[dest[5]].emplace_back(w.page->id,j,0);
     }
   }
+  const auto port=[&](Op p)->Port {
+    I bank=binding.count(p)?pages.at(binding.at(p)).bank:integer(p,"bank");
+    return {side(p),slice(p),bank};
+  };
+  const auto length=[&](Op p)->I {
+    return binding.count(p)?word-3:(count(p)-1)*integer(p,"repeat_interval")+1;
+  };
+  if(rectangular) {
+    // The other projection now reads its activation here. Slide the
+    // complete gate pair, including peer copies, within its proven idle
+    // window. A skewed reader can retain its queue for two extra SL
+    // steps before a normal reader starts. Do not split either train.
+    std::map<Port,std::vector<Op>> fixed;
+    for(Op p:mem)if(!remove.count(p) && !movable.count(p))
+      fixed[port(p)].push_back(p);
+    std::vector<std::pair<I,I>> conflicts;
+    const I refill=physicalIcuRefill();
+    for(Op p:movable)if(llvm::isa<Mem>(p)) {
+      if(route.count(p) || remove.count(p) || p->hasAttr("address_binding") ||
+         integer(p,"repeat_interval")!=1 || integer(p,"address_stride")!=1 ||
+         count(p)!=tokens)return rejected(__LINE__);
+      for(Op q:fixed[port(p)]) {
+        const I diff=tick.at(q)-tick.at(p);
+        const I lo=diff-length(p)-refill+1;
+        const I hi=diff+length(q)+refill+(q->hasAttr("delay3")?2*skew:0);
+        if(hi>0)conflicts.emplace_back(lo,hi);
+      }
+    }
+    llvm::sort(conflicts);
+    I extra=0;
+    for(auto [lo,hi]:conflicts) {
+      if(lo>extra)break;
+      extra=std::max(extra,hi);
+    }
+    if(vectorEnd+delay+extra+guard>=b.back()->tick-WS::launch)return rejected(__LINE__);
+    for(Op p:movable)tick.at(p)+=extra;
+    // Preserve every read-after-write and write-after-read dependency,
+    // even when two disjoint issue trains exchange their order. The
+    // entire packet, including the trailing peer copy, must drain before
+    // the next HOLD. A free queue at dispatch is insufficient.
+    const auto next=cuts.upper_bound(resume);
+    if(next==cuts.end())return rejected(__LINE__);
+    const I limit=mapTick(next->first);
+    for(Op p:movable) {
+      const bool transfer=llvm::isa<Mem>(p);
+      const I duration=transfer?length(p)+skew:integer(p,"frame_interval");
+      if(tick.at(p)<first || tick.at(p)+duration+guard>limit)return rejected(__LINE__);
+      if(!transfer)continue;
+      for(Op q:fixed[port(p)]) {
+        if((read(p) && read(q)) || (at(q)<at(p))==(tick.at(q)<tick.at(p)))continue;
+        const I begin=weightRow.count(q)?weightRow.at(q):addr(q);
+        const I stride=integer(q,"address_stride");
+        const I repeat=binding.count(q)?word/4:count(q);
+        const I last=begin+stride*(repeat-1);
+        if(std::min(begin,last)<addr(p)+tokens && std::max(begin,last)>=addr(p))
+          return rejected(__LINE__);
+      }
+    }
+    if(std::getenv("FTLPU_GRAPH_PROGRESS"))
+      llvm::errs()<<"mixed panel gap "<<tailGap<<" gate delay "<<delay+extra<<"\n";
+  }
   std::map<Port,std::vector<std::pair<I,I>>> queues;
   std::map<Port,std::vector<Op>> byPort;
   for(Op p:mem)if(!remove.count(p)) {
     const I time=tick.at(p);
-    const I bank=binding.count(p)?pages.at(binding.at(p)).bank:integer(p,"bank");
-    I len=binding.count(p)?word-3:(count(p)-1)*integer(p,"repeat_interval")+1;
-    auto key=Port{side(p),slice(p),bank};
+    const I len=length(p);
+    auto key=port(p);
     queues[key].emplace_back(time,time+len);
     byPort[key].push_back(p);
     if(binding.count(p) && time<stops.at(&pages.at(binding.at(p))))return rejected(__LINE__);
@@ -318,17 +397,23 @@ void interleaveIndependentPanels() {
     llvm::sort(q);
     I end=0;
     for(auto [lo,hi]:q) {
-      if(lo<end)return rejected(__LINE__);
+      if(lo<end) {
+        if(std::getenv("FTLPU_GRAPH_PROGRESS"))
+          llvm::errs()<<"mixed panel overlap side "<<std::get<0>(key)<<" slice "
+                      <<std::get<1>(key)<<" bank "<<std::get<2>(key)<<" at "<<lo
+                      <<" prior end "<<end<<"\n";
+        return rejected(__LINE__);
+      }
       end=hi;
     }
   }
   // No write may cross an activation's read edge. This checks both
   // hemispheres with the actual stride and all intermediate writes.
   for(auto &group:groups)for(Wave *w:group)for(Op p:w->x) {
-    const I a=addr(p),lo=std::min(at(p),tick.at(p)),hi=std::max(at(p),tick.at(p))+word;
+    const I a=addr(p),lo=std::min(at(p),tick.at(p)),hi=std::max(at(p),tick.at(p))+tokens;
     for(Op other:byPort[{side(p),slice(p),integer(p,"bank")}])if(!read(other)) {
       I baddr=addr(other),last=baddr+(count(other)-1)*integer(other,"address_stride");
-      if(last<a || baddr>=a+word)continue;
+      if(last<a || baddr>=a+tokens)continue;
       I start=std::min(at(other),tick.at(other)),end=std::max(at(other),tick.at(other))+
             (count(other)-1)*integer(other,"repeat_interval")+1;
       if(start<hi && end>lo && (at(other)<at(p))!=(tick.at(other)<tick.at(p)))return rejected(__LINE__);
@@ -336,22 +421,22 @@ void interleaveIndependentPanels() {
   }
   for(Op p:mem)if(!remove.count(p) && !route.count(p) && (sr(p)==22 || sr(p)==23)) {
     for(Wave *w:b)for(Op x:w->x)if(side(p)==side(x) &&
-        tick[p]<tick[x]+word+guard && tick[x]<tick[p]+count(p)+guard)return rejected(__LINE__);
+        tick[p]<tick[x]+tokens+guard && tick[x]<tick[p]+count(p)+guard)return rejected(__LINE__);
   }
   std::map<I,std::vector<Op>> byUnit;
   for(auto &[t,w]:waves)for(auto [idx,q]:w.tiles)
     byUnit[unit.count(q)?unit.at(q):idx].push_back(q);
   for(auto &[idx,list]:byUnit) {
     llvm::sort(list,[&](Op x,Op y){return tick.at(x)<tick.at(y);});
-    I last=-word;
+    I last=-tokens;
     std::map<bool,I> free;
     std::set<I> pending;
     for(Op q:list) {
       const I t=tick.at(q),compute=t+(offset.count(q)?offset.at(q):integer(q,"compute_offset"));
       bool phase=buffer.count(q)?buffer.at(q):bit(q,"buffer");
       if(t+WS::loadOffset+I(ftlpu::rtl::Config::dequant_stages)<free[phase] ||
-         compute<last+word || compute-t<lead)return rejected(__LINE__);
-      free[phase]=compute+word;
+         compute<last+tokens || compute-t<lead)return rejected(__LINE__);
+      free[phase]=compute+tokens;
       last=compute;
       I row=context.count(q)?context.at(q):integer(q,"accumulator_row");
       if(backend(q)=="store") {

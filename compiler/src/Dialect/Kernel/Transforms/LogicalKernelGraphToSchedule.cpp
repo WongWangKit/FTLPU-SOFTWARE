@@ -1533,11 +1533,12 @@ void pairResidentColumns(Node &node,I reader,bool mirror) {
 }
 
 bool matchesWordPrefix(const Tensor &part,const Tensor &whole,I word) const {
+  const I m=columnRows();
   if(part.external() || whole.external() || part.shape.size()!=2 ||
-     part.shape[0]!=word || part.shape[1]<=0 || part.shape[1]>word ||
-     whole.shape!=V{word,word} || I(part.refs.size())!=part.size() ||
+     part.shape[0]!=m || part.shape[1]<=0 || part.shape[1]>word ||
+     whole.shape!=V{m,word} || I(part.refs.size())!=part.size() ||
      I(whole.refs.size())!=whole.size())return false;
-  for(I row=0;row<word;++row)for(I col=0;col<part.shape[1];++col) {
+  for(I row=0;row<m;++row)for(I col=0;col<part.shape[1];++col) {
     const auto u=part.refs.at(row*part.shape[1]+col);
     const auto v=whole.refs.at(row*word+col);
     if(u.node!=v.node || u.output!=v.output || u.index!=v.index)return false;
@@ -1581,10 +1582,10 @@ std::optional<Tensor> pageSumRows(const Tensor &value,I word) {
   const auto &y=writer.outputs.front();
   if(y.dtype!="f32")return std::nullopt;
   if(writer.projectionPageSum && writer.pairedColumnReader>=0 &&
-      writer.replicateColumns && !ref.index && y.shape==V{word/2,2*word}) {
+      writer.replicateColumns && !ref.index && y.shape==V{columnRows()/2,2*word}) {
     auto rows=concat({sliceColumns(y,0,word),sliceColumns(y,word,word)});
     if(matchesWordPrefix(value,rows,word))return y;
-  } else if(writer.function && y.shape==V{word,2*word} && ref.index<=word &&
+  } else if(writer.function && y.shape==V{columnRows(),2*word} && ref.index<=word &&
             llvm::hasSingleElement(writer.function.getOps<fc::tensor::ProjectionTaskOp>())) {
     auto rows=sliceColumns(y,ref.index,word);
     if(matchesWordPrefix(value,rows,word))return pairedRowView(rows);

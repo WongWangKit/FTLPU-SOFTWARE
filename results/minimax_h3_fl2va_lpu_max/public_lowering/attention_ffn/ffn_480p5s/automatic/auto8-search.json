@@ -1,0 +1,734 @@
+{
+  "acc_rows": 1280,
+  "alignment": 8,
+  "bandwidth_MBps": 1014750,
+  "baseline": {
+    "calls": 47,
+    "estimated_cycles": 12375002,
+    "main_rows": 320,
+    "mxm_slots": 34516800,
+    "static_cycles": 8804557,
+    "static_net_mxm_pct": 98.008338182148179,
+    "tail_rows": 320
+  },
+  "candidates": [
+    {
+      "calls": 47,
+      "estimated_cycles": 12375002,
+      "estimated_final_diagnostic": 4751,
+      "estimated_intermediate_download": 218546,
+      "estimated_screen_cost": 11210205,
+      "estimated_startup": 463749,
+      "estimated_wait": 2888150,
+      "main_rows": 320,
+      "mxm_slots": 34516800,
+      "physical_rows": 15040,
+      "preserves_baseline_net_mxm": true,
+      "static_cycles": 8804557,
+      "static_net_mxm_pct": 98.008338182148179,
+      "status": "verified_static_only",
+      "tail_live": 176,
+      "tail_rows": 320
+    },
+    {
+      "calls": 24,
+      "estimated_cycles": 9390539,
+      "estimated_final_diagnostic": 8113,
+      "estimated_intermediate_download": 211853,
+      "estimated_screen_cost": 8870271,
+      "estimated_startup": 391549,
+      "estimated_wait": 140264,
+      "main_rows": 624,
+      "mxm_slots": 34186320,
+      "physical_rows": 14896,
+      "preserves_baseline_net_mxm": true,
+      "static_cycles": 8646873,
+      "static_net_mxm_pct": 98.840124054094474,
+      "status": "verified_static_only",
+      "tail_live": 544,
+      "tail_rows": 544
+    },
+    {
+      "calls": 34,
+      "estimated_cycles": 10107402,
+      "estimated_final_diagnostic": 5592,
+      "estimated_intermediate_download": 215094,
+      "estimated_screen_cost": 8887062,
+      "estimated_startup": 421621,
+      "estimated_wait": 420808,
+      "main_rows": 440,
+      "mxm_slots": 34186320,
+      "physical_rows": 14896,
+      "preserves_baseline_net_mxm": false,
+      "static_cycles": 9049879,
+      "static_net_mxm_pct": 94.438610726176563,
+      "status": "verified_static_only",
+      "tail_live": 376,
+      "tail_rows": 376
+    },
+    {
+      "calls": 25,
+      "estimated_screen_cost": 8870387,
+      "main_rows": 600,
+      "status": "not_probed",
+      "tail_live": 496,
+      "tail_rows": 496
+    },
+    {
+      "calls": 26,
+      "estimated_screen_cost": 8870479,
+      "main_rows": 576,
+      "status": "not_probed",
+      "tail_live": 496,
+      "tail_rows": 496
+    },
+    {
+      "calls": 27,
+      "estimated_screen_cost": 8870570,
+      "main_rows": 552,
+      "status": "not_probed",
+      "tail_live": 544,
+      "tail_rows": 544
+    },
+    {
+      "calls": 28,
+      "estimated_screen_cost": 8870673,
+      "main_rows": 536,
+      "status": "not_probed",
+      "tail_live": 424,
+      "tail_rows": 424
+    },
+    {
+      "calls": 24,
+      "estimated_screen_cost": 8895234,
+      "main_rows": 632,
+      "status": "not_probed",
+      "tail_live": 360,
+      "tail_rows": 360
+    },
+    {
+      "calls": 27,
+      "estimated_screen_cost": 8909311,
+      "main_rows": 560,
+      "status": "not_probed",
+      "tail_live": 336,
+      "tail_rows": 336
+    },
+    {
+      "calls": 29,
+      "estimated_screen_cost": 8909505,
+      "main_rows": 520,
+      "status": "not_probed",
+      "tail_live": 336,
+      "tail_rows": 336
+    },
+    {
+      "calls": 36,
+      "estimated_screen_cost": 8910212,
+      "main_rows": 416,
+      "status": "not_probed",
+      "tail_live": 336,
+      "tail_rows": 336
+    },
+    {
+      "calls": 25,
+      "estimated_screen_cost": 8927811,
+      "main_rows": 608,
+      "status": "not_probed",
+      "tail_live": 304,
+      "tail_rows": 320
+    },
+    {
+      "calls": 33,
+      "estimated_screen_cost": 8928627,
+      "main_rows": 456,
+      "status": "not_probed",
+      "tail_live": 304,
+      "tail_rows": 320
+    },
+    {
+      "calls": 26,
+      "estimated_screen_cost": 8932665,
+      "main_rows": 584,
+      "status": "not_probed",
+      "tail_live": 296,
+      "tail_rows": 320
+    },
+    {
+      "calls": 30,
+      "estimated_screen_cost": 8942604,
+      "main_rows": 504,
+      "status": "not_probed",
+      "tail_live": 280,
+      "tail_rows": 320
+    },
+    {
+      "calls": 32,
+      "estimated_screen_cost": 8952336,
+      "main_rows": 472,
+      "status": "not_probed",
+      "tail_live": 264,
+      "tail_rows": 320
+    },
+    {
+      "calls": 31,
+      "estimated_screen_cost": 8956995,
+      "main_rows": 488,
+      "status": "not_probed",
+      "tail_live": 256,
+      "tail_rows": 320
+    },
+    {
+      "calls": 28,
+      "estimated_screen_cost": 8985273,
+      "main_rows": 544,
+      "status": "not_probed",
+      "tail_live": 208,
+      "tail_rows": 320
+    },
+    {
+      "calls": 35,
+      "estimated_screen_cost": 8985967,
+      "main_rows": 432,
+      "status": "not_probed",
+      "tail_live": 208,
+      "tail_rows": 320
+    },
+    {
+      "calls": 37,
+      "estimated_screen_cost": 8986191,
+      "main_rows": 408,
+      "status": "not_probed",
+      "tail_live": 208,
+      "tail_rows": 320
+    },
+    {
+      "calls": 24,
+      "estimated_screen_cost": 9003907,
+      "main_rows": 640,
+      "status": "not_probed",
+      "tail_live": 176,
+      "tail_rows": 320
+    },
+    {
+      "calls": 27,
+      "estimated_screen_cost": 9032807,
+      "main_rows": 568,
+      "status": "not_probed",
+      "tail_live": 128,
+      "tail_rows": 320
+    },
+    {
+      "calls": 25,
+      "estimated_screen_cost": 9042099,
+      "main_rows": 616,
+      "status": "not_probed",
+      "tail_live": 112,
+      "tail_rows": 320
+    },
+    {
+      "calls": 29,
+      "estimated_screen_cost": 9042527,
+      "main_rows": 528,
+      "status": "not_probed",
+      "tail_live": 112,
+      "tail_rows": 320
+    },
+    {
+      "calls": 34,
+      "estimated_screen_cost": 9043014,
+      "main_rows": 448,
+      "status": "not_probed",
+      "tail_live": 112,
+      "tail_rows": 320
+    },
+    {
+      "calls": 26,
+      "estimated_screen_cost": 9051740,
+      "main_rows": 592,
+      "status": "not_probed",
+      "tail_live": 96,
+      "tail_rows": 320
+    },
+    {
+      "calls": 36,
+      "estimated_screen_cost": 9076575,
+      "main_rows": 424,
+      "status": "not_probed",
+      "tail_live": 56,
+      "tail_rows": 320
+    },
+    {
+      "calls": 30,
+      "estimated_screen_cost": 9080731,
+      "main_rows": 512,
+      "status": "not_probed",
+      "tail_live": 48,
+      "tail_rows": 320
+    },
+    {
+      "calls": 33,
+      "estimated_screen_cost": 9081011,
+      "main_rows": 464,
+      "status": "not_probed",
+      "tail_live": 48,
+      "tail_rows": 320
+    },
+    {
+      "calls": 31,
+      "estimated_screen_cost": 9099885,
+      "main_rows": 496,
+      "status": "not_probed",
+      "tail_live": 16,
+      "tail_rows": 320
+    },
+    {
+      "calls": 32,
+      "estimated_screen_cost": 9099958,
+      "main_rows": 480,
+      "status": "not_probed",
+      "tail_live": 16,
+      "tail_rows": 320
+    },
+    {
+      "calls": 38,
+      "estimated_screen_cost": 9121900,
+      "main_rows": 392,
+      "status": "not_probed",
+      "tail_live": 392,
+      "tail_rows": 392
+    },
+    {
+      "calls": 38,
+      "estimated_screen_cost": 9126692,
+      "main_rows": 400,
+      "status": "not_probed",
+      "tail_live": 96,
+      "tail_rows": 320
+    },
+    {
+      "calls": 39,
+      "estimated_screen_cost": 9353955,
+      "main_rows": 384,
+      "status": "not_probed",
+      "tail_live": 304,
+      "tail_rows": 320
+    },
+    {
+      "calls": 40,
+      "estimated_screen_cost": 9587166,
+      "main_rows": 376,
+      "status": "not_probed",
+      "tail_live": 232,
+      "tail_rows": 320
+    },
+    {
+      "calls": 41,
+      "estimated_screen_cost": 9820075,
+      "main_rows": 368,
+      "status": "not_probed",
+      "tail_live": 176,
+      "tail_rows": 320
+    },
+    {
+      "calls": 42,
+      "estimated_screen_cost": 10052603,
+      "main_rows": 360,
+      "status": "not_probed",
+      "tail_live": 136,
+      "tail_rows": 320
+    },
+    {
+      "calls": 43,
+      "estimated_screen_cost": 10284831,
+      "main_rows": 352,
+      "status": "not_probed",
+      "tail_live": 112,
+      "tail_rows": 320
+    },
+    {
+      "calls": 44,
+      "estimated_screen_cost": 10516676,
+      "main_rows": 344,
+      "status": "not_probed",
+      "tail_live": 104,
+      "tail_rows": 320
+    },
+    {
+      "calls": 45,
+      "estimated_screen_cost": 10748223,
+      "main_rows": 336,
+      "status": "not_probed",
+      "tail_live": 112,
+      "tail_rows": 320
+    },
+    {
+      "calls": 46,
+      "estimated_screen_cost": 10979385,
+      "main_rows": 328,
+      "status": "not_probed",
+      "tail_live": 136,
+      "tail_rows": 320
+    }
+  ],
+  "constrained": {
+    "calls": 24,
+    "estimated_cycles": 9390539,
+    "main_rows": 624,
+    "mxm_slots": 34186320,
+    "static_cycles": 8646873,
+    "static_net_mxm_pct": 98.840124054094474,
+    "tail_rows": 544
+  },
+  "dtype": "bf16",
+  "efficiency_percent": 100,
+  "egress_override_MBps": 0,
+  "estimated_cycles": 9390539,
+  "format": "ftlpu.row_program.v1",
+  "ingress_override_MBps": 0,
+  "live_accumulators": 2,
+  "main_rows": 624,
+  "matrix_word": 320,
+  "mxm_units": 4,
+  "padding": 0,
+  "requests": [
+    {
+      "byte_count": 6709248,
+      "byte_offset": 0,
+      "index": 0,
+      "inputs": "request0/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 0
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 6709248,
+      "index": 1,
+      "inputs": "request1/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 624
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 13418496,
+      "index": 2,
+      "inputs": "request2/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 1248
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 20127744,
+      "index": 3,
+      "inputs": "request3/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 1872
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 26836992,
+      "index": 4,
+      "inputs": "request4/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 2496
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 33546240,
+      "index": 5,
+      "inputs": "request5/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 3120
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 40255488,
+      "index": 6,
+      "inputs": "request6/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 3744
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 46964736,
+      "index": 7,
+      "inputs": "request7/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 4368
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 53673984,
+      "index": 8,
+      "inputs": "request8/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 4992
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 60383232,
+      "index": 9,
+      "inputs": "request9/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 5616
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 67092480,
+      "index": 10,
+      "inputs": "request10/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 6240
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 73801728,
+      "index": 11,
+      "inputs": "request11/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 6864
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 80510976,
+      "index": 12,
+      "inputs": "request12/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 7488
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 87220224,
+      "index": 13,
+      "inputs": "request13/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 8112
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 93929472,
+      "index": 14,
+      "inputs": "request14/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 8736
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 100638720,
+      "index": 15,
+      "inputs": "request15/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 9360
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 107347968,
+      "index": 16,
+      "inputs": "request16/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 9984
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 114057216,
+      "index": 17,
+      "inputs": "request17/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 10608
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 120766464,
+      "index": 18,
+      "inputs": "request18/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 11232
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 127475712,
+      "index": 19,
+      "inputs": "request19/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 11856
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 134184960,
+      "index": 20,
+      "inputs": "request20/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 12480
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 140894208,
+      "index": 21,
+      "inputs": "request21/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 13104
+    },
+    {
+      "byte_count": 6709248,
+      "byte_offset": 147603456,
+      "index": 22,
+      "inputs": "request22/inputs.txt",
+      "live_rows": 624,
+      "package": "m624/model.ftlpum",
+      "physical_rows": 624,
+      "row": 13728
+    },
+    {
+      "byte_count": 5849088,
+      "byte_offset": 154312704,
+      "index": 23,
+      "inputs": "request23/inputs.txt",
+      "live_rows": 544,
+      "package": "m544/model.ftlpum",
+      "physical_rows": 544,
+      "row": 14352
+    }
+  ],
+  "root": "rows.json.d",
+  "row_limit": 640,
+  "rows": 14896,
+  "saturation_rows": 408,
+  "selection_policy": "preserve_baseline_net_mxm",
+  "static_cycles": 8646873,
+  "static_net_mxm_pct": 98.840124054094474,
+  "status": "verified_static_only",
+  "tail_rows": 544,
+  "trial_budget": 2,
+  "unconstrained": {
+    "calls": 24,
+    "estimated_cycles": 9390539,
+    "main_rows": 624,
+    "mxm_slots": 34186320,
+    "static_cycles": 8646873,
+    "static_net_mxm_pct": 98.840124054094474,
+    "tail_rows": 544
+  },
+  "variants": [
+    {
+      "directory": "m320",
+      "download_bytes": 3481600,
+      "estimated_download": 4751,
+      "estimated_startup": 9867,
+      "estimated_wait": 61450,
+      "mxm_slots": 734400,
+      "page_uses": 105,
+      "rows": 320,
+      "static_cycles": 187331,
+      "static_net_mxm_pct": 98.008338182148179,
+      "upload_bytes": 9911040,
+      "vxm_commands": 71,
+      "weight_bytes": 235315200
+    },
+    {
+      "directory": "m376",
+      "download_bytes": 4090880,
+      "estimated_download": 5592,
+      "estimated_startup": 11068,
+      "estimated_wait": 6328,
+      "mxm_slots": 862920,
+      "page_uses": 105,
+      "rows": 376,
+      "static_cycles": 307684,
+      "static_net_mxm_pct": 70.114143081863205,
+      "upload_bytes": 11129600,
+      "vxm_commands": 81,
+      "weight_bytes": 235315200
+    },
+    {
+      "directory": "m440",
+      "download_bytes": 4787200,
+      "estimated_download": 6518,
+      "estimated_startup": 12441,
+      "estimated_wait": 12560,
+      "mxm_slots": 1009800,
+      "page_uses": 105,
+      "rows": 440,
+      "static_cycles": 264915,
+      "static_net_mxm_pct": 95.294717173432986,
+      "upload_bytes": 12522240,
+      "vxm_commands": 79,
+      "weight_bytes": 235315200
+    },
+    {
+      "directory": "m544",
+      "download_bytes": 5918720,
+      "estimated_download": 8113,
+      "estimated_startup": 14671,
+      "estimated_wait": 6841,
+      "mxm_slots": 1248480,
+      "page_uses": 105,
+      "rows": 544,
+      "static_cycles": 316273,
+      "static_net_mxm_pct": 98.686893917596507,
+      "upload_bytes": 14785280,
+      "vxm_commands": 73,
+      "weight_bytes": 235315200
+    },
+    {
+      "directory": "m624",
+      "download_bytes": 6789120,
+      "estimated_download": 9211,
+      "estimated_startup": 16386,
+      "estimated_wait": 5801,
+      "mxm_slots": 1432080,
+      "page_uses": 105,
+      "rows": 624,
+      "static_cycles": 362200,
+      "static_net_mxm_pct": 98.845941468801769,
+      "upload_bytes": 16526080,
+      "vxm_commands": 71,
+      "weight_bytes": 235315200
+    }
+  ],
+  "weight_bytes": 5647564800,
+  "width": 5376
+}

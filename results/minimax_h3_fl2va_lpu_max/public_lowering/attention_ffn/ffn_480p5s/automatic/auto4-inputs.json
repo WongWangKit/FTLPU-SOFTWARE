@@ -1,0 +1,11 @@
+{
+  "requests": 34,
+  "rows": 14896,
+  "width": 5376,
+  "padded_rows": 0,
+  "activation_bytes": 162068480,
+  "zero_padding_bytes": 1906688,
+  "input_sha256": "851731997028b0d789b362467311c47a125d01b8720da0a8368128518da0eece",
+  "output_sha256": null,
+  "reference_bitwise_equal": null
+}

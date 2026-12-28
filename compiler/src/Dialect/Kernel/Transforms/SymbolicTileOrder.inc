@@ -1,3 +1,5 @@
+static bool localColumnDrain(const Planner &,const Node &,const std::vector<Tensor> &,bool);
+
 // Each partition provides half the query rows to each hemisphere. A
 // footprint larger than both banks of one slice pair puts pressure on
 // the queues normally used to overlap the score and context drains.
@@ -794,7 +796,7 @@ static bool supportsPairedSweep(Planner &p,mlir::DictionaryAttr cfg) {
   return cfg.contains("acc_reduction") && hw.mxms_per_hemisphere==2 &&
       (hw.mxm_prefill_weight_streams>=2 || p.nativeW8SiblingPorts()) &&
       hw.mxm_weight_buffers==2 && p.target.supports_mxm_weight_activation_overlap() &&
-      m && n && m.getInt()==hw.mxm_rows && n.getInt()==4*hw.mxm_rows &&
+      m && n && m.getInt()==p.columnRows() && n.getInt()==4*hw.mxm_rows &&
       (!cfg.contains("graph_live_output_columns") || triple) &&
       fc::target::GraphWeightPaging::resolve(p.target,p.policies).overlap;
 }
@@ -860,7 +862,7 @@ static V residentRowChainPlanes(PhysicalGraph &p,Node &n,bool allowFour=true) {
   // Count the available queues here. The allocator must still prove
   // distinct queues, live rows, SR groups and both read homes.
   const bool wideBinary=planes.size()==3 && planes[0]==4 && planes[1]==4 &&
-      planes[2]==4 && out.shape[0]<=word && n.activationWindow<0 &&
+      planes[2]==4 && out.shape[0]<=p.columnRows() && n.activationWindow<0 &&
       p.target.memory().banks_per_slice>=2 &&
       4*(planes[0]+planes[1]+planes[2])<=p.target.memory().slices_per_hemisphere*
           p.target.memory().banks_per_slice;
@@ -1216,7 +1218,7 @@ static bool sharedRowChainReader(Planner &p,I next,I last) {
 // resolving the paired projection's physical input.
 static fc::plan::PageSumRegion checkedPageSumRegion(PhysicalGraph &planner,const Tensor &operand,
                                                  I word,I pairIndex,bool opposite) {
-  if(opposite && (pairIndex || operand.shape!=V{word,2*word}))
+  if(opposite && (pairIndex || operand.shape!=V{planner.columnRows(),2*word}))
     throw GraphPairedSumRetry("opposite local sum requires exactly one word pair");
   const auto element=[&](I index) {
     // Prove physical E/W order by visiting the logical high word first.
@@ -1251,7 +1253,7 @@ static bool chainsLocalPageSum(Planner &p,I i) {
      src.materializedView || dst.materializedView)return false;
   const auto &lhs=dst.inputs[0], &rhs=dst.inputs[1];
   if(lhs.external() || rhs.external() || lhs.refs.empty() || rhs.refs.empty() ||
-     lhs.shape!=V{word,2*word} || rhs.shape!=lhs.shape ||
+     lhs.shape!=V{p.columnRows(),2*word} || rhs.shape!=lhs.shape ||
      src.outputs[0].shape!=lhs.shape || dst.outputs[0].shape!=lhs.shape ||
      lhs.dtype!="f32" || rhs.dtype!="f32" || src.outputs[0].dtype!="f32" ||
      dst.outputs[0].dtype!="f32")return false;
@@ -1264,7 +1266,7 @@ static bool chainsLocalPageSum(Planner &p,I i) {
      !llvm::hasSingleElement(owner.function.getOps<fc::tensor::ProjectionTaskOp>()))return false;
   try {
     const auto view=checkedPageSumRegion(p,rhs,word,0,dst.pairedColumnReader==1);
-    return view.source==Key{r.node,r.output} && view.rows==word &&
+    return view.source==Key{r.node,r.output} && view.rows==p.columnRows() &&
         residentRowChainPlanes(p,src)==V(9,4) && residentRowChainPlanes(p,dst)==V(9,4);
   } catch(const GraphPairedSumRetry &) {return false;}
 }
@@ -1552,32 +1554,8 @@ static void saveTileOrder(Planner &p, mlir::ModuleOp plan,const std::vector<Tens
         const bool split=p.splitMxmResults && flags.get("resident_activation_overlap") &&
             flags.get("resident_product_overlap");
         if(split)flags.set("split_mxm_results",b.getBoolAttr(true));
-        bool localDrain=(p.packActivationScales || split) && n.inputs[0].external() &&
-            flags.get("resident_activation_overlap") && flags.get("paired_w8_stripes") &&
-            n.outputs.size()==1 && n.outputs[0].dtype=="bf16" &&
-            p.target.memory().banks_per_slice==2;
-        if(localDrain) {
-          const I id=&n-p.nodes.data();
-          bool used=false;
-          for(const auto &v:results)for(auto src:v.refs.producers())
-            if(src.first==id)localDrain=false;
-          for(const auto &reader:p.nodes)for(const auto &v:reader.inputs)
-            for(auto src:v.refs.producers())if(src.first==id) {
-              used=true;
-              if(split && reader.function && reader.function->hasAttr("ftlpu.column_swiglu") &&
-                 reader.inputs.size()==2 && p.localColumnPair(reader.inputs[0],reader.inputs[1]))
-                continue;
-              if(!reader.gatheredFifo && !(reader.mirroredJoin && !reader.module &&
-                 v.shape.size()==2 && v.shape[1]<=width))localDrain=false;
-            }
-          // A terminal projected V uses the existing split-bank output
-          // pieces. No internal consumer may assume a contiguous home.
-          if(p.exposeValueProjection && split && !used && results.size()==3) {
-            for(auto src:results[2].refs.producers())if(src.first==id && !src.second)
-              localDrain=used=true;
-          }
-          localDrain &= used;
-        }
+        const bool localDrain=flags.get("resident_activation_overlap") &&
+            flags.get("paired_w8_stripes") && localColumnDrain(p,n,results,split);
         // Result stream IDs are bound for the whole invocation, including
         // the early ACC-only pages and downstream reduction.
         if(p.packActivationScales && flags.get("resident_activation_overlap"))
@@ -1706,6 +1684,12 @@ static void restoreTileOrder(Planner &p,std::vector<Tensor> &outputs,mlir::Modul
          !w8 || !saved.contains("resident_product_overlap") ||
          !saved.contains("resident_activation_overlap") || saved.contains("paired_activation_ports"))))
         throw std::runtime_error("inconsistent disjoint MXM result ports in saved Plan");
+      if(p.directColumnRows) {
+        const auto drain=saved.getAs<mlir::BoolAttr>("paired_planar_drain");
+        const bool local=paired && split && localColumnDrain(p,n,outputs,true);
+        if(saved.contains("paired_planar_drain")!=local || (local && (!drain || !drain.getValue())))
+          fail();
+      }
       hasPaired|=bool(paired);
       hasReservation|=bool(reserved);
       missingReservation|=w8 && !paired && !reserved;
