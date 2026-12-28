@@ -102,9 +102,15 @@ public:
     void load(ModelPackage package, std::uint64_t first_free_ddr_address);
     std::uint64_t first_free_ddr_address() const { return executable_ddr4_address_; }
     void retain_output_in_ddr(const std::string& name);
+    // Opt in only for a linked invocation chain with immutable column views.
+    void enable_column_transfer_batching(bool enabled) noexcept { batch_columns_ = enabled; }
     std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
     void bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
                         std::uint64_t logical_byte_offset);
+    // Bind an immutable, whole-word column slice of a prior matrix result.
+    // The only data path is DMA.Store -> DDR -> DMA.Load on the same chip.
+    void bind_ddr_columns(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
+                          std::uint64_t first_column);
     // Connect external state values between successive run() calls. All
     // declared edges advance together after the last successful invocation.
     void bind_recurrent_io(const std::string& input, const std::string& output);
@@ -233,7 +239,8 @@ private:
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,
         std::string trace_resource, std::string trace_detail,
-        const StoredDdrBinding* source = nullptr, std::uint64_t logical_byte_offset = 0);
+        const StoredDdrBinding* source = nullptr, std::uint64_t logical_byte_offset = 0,
+        std::optional<std::uint64_t> first_column = std::nullopt);
     void upload_table_input(const BinaryBinding&, const RowTableInput&,
                             const ExecutableHardwareConfig&);
     std::vector<std::uint8_t> download_binding_through_c2c(
@@ -257,8 +264,12 @@ private:
     std::uint64_t executable_cycle_{0};
     std::uint64_t executable_ddr4_address_{0};
     std::unordered_map<std::string, std::shared_ptr<StoredDdrBinding>> ddr_outputs_;
-    std::unordered_map<std::string,
-        std::pair<std::shared_ptr<const StoredDdrBinding>, std::uint64_t>> ddr_inputs_;
+    struct DdrInput {
+        std::shared_ptr<const StoredDdrBinding> source;
+        std::uint64_t byte_offset;
+        std::optional<std::uint64_t> first_column{};
+    };
+    std::unordered_map<std::string, DdrInput> ddr_inputs_;
     struct RecurrentSource { std::string output; std::uint64_t byte_offset; };
     std::map<std::string,RecurrentSource> recurrent_io_;
     std::vector<std::pair<std::uint32_t,C2cWeightSegment>> ddr_input_segments_;
@@ -266,6 +277,7 @@ private:
     std::optional<std::uint32_t>
         ddr_peak_bandwidth_mbytes_per_second_override_{};
     bool executable_clock_active_{false};
+    bool batch_columns_{false};
     bool execution_trace_enabled_{false};
     bool mem_execution_trace_enabled_{false};
     bool execution_trace_has_segment_{false};

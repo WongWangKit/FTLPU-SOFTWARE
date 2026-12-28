@@ -33,12 +33,12 @@ INPUTS = {
 }
 
 
-def fixture(weights, inputs):
+def fixture(weights, inputs, *, open_file=safe_open):
     cfg = weights / "config.json"
     if digest(cfg) != "74c11bff524336576096993cbfcdcdc2ef4fa2fa4409df693bdcbc6c666282ae":
         raise ValueError("unexpected DiT config")
     config = json.loads(cfg.read_bytes())
-    with safe_open(str(weights / "diffusion_pytorch_model-00001-of-00014.safetensors"),
+    with open_file(str(weights / "diffusion_pytorch_model-00001-of-00014.safetensors"),
                    framework="pt") as store:
         def load(key):
             value = store.get_tensor(f"transformer_blocks.0.attn.{key}.weight")

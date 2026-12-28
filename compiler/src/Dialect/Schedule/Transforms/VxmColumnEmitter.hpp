@@ -360,11 +360,45 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         return first.emitError("invalid NVX2 planar row geometry ") << x << " " << y << " " << z
            << " lhs " << lhs.both << "/" << lhs.west << " rhs " << rhs.both << "/" << rhs.west << " dst " << out.both << "/" << out.west << " access " << bool(out.access);
     const bool products=first->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
-    const bool pair=products && ops.size()==3;
+    auto function=first->getParentOfType<mlir::func::FuncOp>();
+    const bool affine=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_affine");
+    const bool narrow=affine && first.getKind()=="cast";
+    const bool pair=products && !affine && ops.size()==3;
     llvm::SmallVector<Storage> ports{lhs};
     llvm::SmallVector<mlir::RankedTensorType> types{x};
     if(binary) {ports.push_back(rhs);types.push_back(y);}
-    if(products) {
+    if(affine) {
+        // Real multiplicand, scale/gate, and addend. All external ports
+        // are sampled only on the edge that executes the instruction.
+        if(!products || reduce || ops.size()!=(narrow?3u:2u) || function.getNumArguments()!=3 ||
+           z.getShape()!=x.getShape() || !z.getElementType().isBF16() ||
+           (narrow?!x.getElementType().isF32():x!=z) || function.getArgument(0)!=first.getLhs() ||
+           !llvm::all_of(ops,[&](auto op){return !op.getReduce() && op.getResult().getType()==z &&
+                                                    op.getResult().hasOneUse();}))
+            return first.emitError("invalid affine column operands");
+        auto mul=ops[ops.size()-2];
+        const bool left=last.getLhs()==mul.getResult();
+        if(last.getKind()!="add" || last.getUseImmediate() ||
+           (left?last.getRhs():last.getLhs())!=function.getArgument(2) ||
+           mul.getKind()!="multiply" || mul.getUseImmediate() ||
+           (narrow ? (!first.getUseImmediate() || first.getLhs()!=first.getRhs() ||
+                      mul.getRhs()!=first.getResult() || mul.getLhs()!=function.getArgument(1))
+                   : (mul.getRhs()!=function.getArgument(1) || !binary)))
+            return first.emitError("invalid affine column DAG");
+        auto append=[&](stream::VxmOp op,bool right)->mlir::LogicalResult {
+            auto placement=op->getAttrOfType<mlir::DictionaryAttr>(
+                right?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+            if(!placement || op->getOperand(right?1:0).getType()!=z)
+                return op.emitError("missing affine operand placement");
+            auto st=storageOf(placement);
+            if(!st.both || st.tokenPartition)return op.emitError("affine requires mirrored input");
+            ports.push_back(st);
+            types.push_back(z);
+            return mlir::success();
+        };
+        if((narrow && mlir::failed(append(mul,false))) || mlir::failed(append(last,left)))
+            return mlir::failure();
+    } else if(products) {
         if(!binary || reduce || (!pair && ops.size()!=2) ||
            first.getKind()!="multiply" || !z.getElementType().isBF16() ||
            !x.getElementType().isBF16() || x!=z || y.getShape()!=x.getShape() ||
@@ -436,7 +470,18 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     unsigned col=0;
     Input value=a;
     mlir::Value prior=first.getLhs();
-    if(products) {
+    if(affine) {
+        // A BF16 column result is rounded before it becomes the
+        // downstream FP32 operand. This must not become a fused FMA.
+        Input scale{S::Stream,streamPair(1),F::Bf16};
+        Input addend{S::Stream,streamPair(2),F::Bf16};
+        if(narrow)value=chain.step(col++,Op::Bypass,a,{},F::Bf16);
+        value=narrow?chain.step(col++,Op::Multiply,scale,value,F::Bf16):
+                     chain.step(col++,Op::Multiply,value,scale,F::Bf16);
+        const bool productFirst=last.getLhs()==ops[ops.size()-2]->getResult(0);
+        value=productFirst?chain.step(col++,Op::Add,value,addend,F::Bf16):
+                           chain.step(col++,Op::Add,addend,value,F::Bf16);
+    } else if(products) {
         value=chain.step(col++,Op::Multiply,a,b,pair?F::Bf16:F::Fp32);
         Input c{S::Stream,streamPair(2),pair?F::Bf16:F::Fp32};
         if(pair) {

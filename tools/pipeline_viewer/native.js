@@ -10,9 +10,11 @@ const NativePipeline = (() => {
     "Operator.Gate": "#367da8", "Operator.Up": "#675da9", "Operator.Down": "#387885",
     "Operator.Router": "#586db0", "Operator.SwiGLU": "#af6e28", "Operator.Restore": "#68797e",
     "Operator.Matmul": "#367da8", "分析.交接": "#30a5aa", "MoE.Task": "#279786", "MoE.Page": "#94a9be",
-    "Session.Invocation": "#b4c9d0", "MoE.Router": "#8c9fd3"
+    "Session.Invocation": "#b4c9d0", "C2C.HostInput": "#428b94", "C2C.HostOutput": "#8668ab",
+    "C2C.StatePageIn": "#29869d", "ICU.PageReadyWait": "#dd9328", "MoE.Router": "#8c9fd3"
   };
-  const focus = ["Session.Invocation", "MoE.Router", "MoE.Page", "MoE.Task",
+  const focus = ["Session.Invocation", "C2C.HostInput", "C2C.StatePageIn", "C2C.HostOutput",
+    "C2C.E.Prefetch", "C2C.W.Prefetch", "ICU.PageReadyWait", "SXM.E.Transpose", "SXM.W.Transpose", "MoE.Router", "MoE.Page", "MoE.Task",
     "分析.阶段", "分析.交接", "分析.收尾", "ICU.ImemLoadWait", "MoE.WeightPending",
     "VXM.InputWait", "VXM.Command", "VXM.Execute", "VXM.Input", "VXM.TileBusy", "VXM.Result"];
   const isCore = r => focus.includes(r) || /^MXM\.[EW]\d+\.(MAC|WeightIngress|Result|Compute)$/.test(r);
@@ -23,7 +25,11 @@ const NativePipeline = (() => {
       case "MoE.Task": return "任务 " + f.task + " · 专家 " + f.expert + " · token " + f.tokens;
       case "MoE.Page": return "组 " + f.group + " · 页 " + f.page;
       case "MoE.Router": return "路由 " + f.block;
-      case "Session.Invocation": return f.name || e.detail;
+      case "Session.Invocation": return f.package || f.name || e.detail;
+      case "ICU.PageReadyWait": return f.binding ? "等页 " + f.binding : "等页";
+      case "C2C.HostInput": return "输入装载";
+      case "C2C.StatePageIn": return "从 DDR 接入";
+      case "C2C.HostOutput": return "写回 DDR";
       case "MoE.WeightPending": return "权重未就绪 · 任务 " + f.task;
       case "ICU.ImemLoadWait": return "程序装载";
       case "VXM.InputWait": return f.tiles + " 等输入";

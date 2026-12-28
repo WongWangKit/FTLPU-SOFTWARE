@@ -1436,6 +1436,7 @@ std::vector<Tensor> lowerChunkwiseDelta(const std::string &name,
   #include "ProjectionGraphLowering.inc"
   #include "PlanarFeatureRows.inc"
   #include "PlanarRmsNormLowering.inc"
+  #include "ColumnAffineLowering.inc"
   #include "RotaryGraphLowering.inc"
   #include "GridRotaryNormLowering.inc"
   #include "PlanarAttentionGraphLowering.inc"
@@ -1531,6 +1532,7 @@ Tensor pairedRowView(const Tensor &value) {
     auto parsed = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
     if (!parsed) throw std::runtime_error("invalid kernel subgraph: " + name);
     auto parsedFunction = *parsed->getOps<mlir::func::FuncOp>().begin();
+    if(columnAffine)return {lowerAffineColumns(name,parsedFunction,input)};
     // Expand composite gates before partitioning into resident VXM
     // regions. An arbitrary semantic DAG is not a single native frame.
     if (target.memory().bytes_per_word>32 &&
@@ -1827,6 +1829,34 @@ Tensor pairedRowView(const Tensor &value) {
           rowTiles.push_back(concat(columnTiles,1));
         }
         return {concat(rowTiles)};
+      }
+      // An external projection accumulator may span many channel words.
+      // Preserve its FP32 row stride and round once per live lane. Fragmenting
+      // only the rows would leave the consumer with an unbound wide layout.
+      if (auto cast=llvm::dyn_cast<fc::kernel::VectorAluOp>(operation);
+          cast && cast->hasAttr("ftlpu.vector_require_fp32") &&
+          cast.getKind()=="cast" && cast.getUseImmediate() && !cast.getReduce() &&
+          cast.getLhs()==cast.getRhs() && input.size()==1 && input[0].external() &&
+          input[0].dtype=="f32" && input[0].shape.size()==2 && outputs.size()==1 &&
+          outputs[0].dtype=="bf16" && outputs[0].shape==input[0].shape &&
+          input[0].shape[1]>target.memory().bytes_per_word &&
+          policies.get("ftlpu.vxm_output_each") && policies.get("ftlpu.vxm_rne_boundaries")) {
+        if (mlir::failed(cast.verify())) throw std::runtime_error("invalid planar cast");
+        const auto &x=input[0];
+        const I word=target.memory().bytes_per_word;
+        const I span=std::min<I>(1023,target.memory().words_per_bank);
+        std::vector<Tensor> bands;
+        for (I r=0;r<x.shape[0];r+=span) {
+          auto band=sliceRows(x,r,std::min(span,x.shape[0]-r));
+          std::vector<Tensor> cols;
+          for (I c=0;c<x.shape[1];c+=word) {
+            const auto tile=name+".r"+std::to_string(r)+".c"+std::to_string(c);
+            auto part=sliceColumns(band,c,std::min(word,x.shape[1]-c));
+            cols.push_back(planarImmediate(tile,part,"cast",0.f,"bf16"));
+          }
+          bands.push_back(concat(cols,1));
+        }
+        return {concat(bands)};
       }
       // FP32 pointwise consumers of wide projection pages run one packed
       // channel word at a time. A channel coefficient row uses MEM read stride 0.
@@ -4093,6 +4123,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   planner.shortVideoIngress=allowNativeVideo && patterns.canPackShortVideo(function);
   planner.videoEgress=allowNativeVideo && patterns.canUnpackNormalizedVideo(function);
   const SavedGraphChoices saved{suppliedPlan};
+  planner.columnAffine=saved.select("ftlpu.plan.vxm_affine",allowNativeVideo &&
+      planner.matchAffineColumns(function).has_value(),"incompatible VXM affine region");
   const bool striped=allowNativeVideo && saved.requested("ftlpu.plan.striped_biased_attention") &&
       patterns.matchesBiasedAttention(function,true);
   planner.stripedBiasedAttention=saved.select("ftlpu.plan.striped_biased_attention",
@@ -4235,8 +4267,12 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   std::map<I, llvm::SmallVector<mlir::Operation*>> groups;
   llvm::DenseMap<mlir::Operation*, I> groupOf;
   if (suppliedPlan) groups=fc::plan::readConnectedRegions(suppliedPlan,function);
-  else groups=fc::plan::chooseConnectedRegions(function,graph,*target,planner.columnStreams,
+  else if(planner.columnAffine) {
+    for(auto &op:function.front().without_terminator())groups[0].push_back(&op);
+  } else groups=fc::plan::chooseConnectedRegions(function,graph,*target,planner.columnStreams,
       [&](auto &attention){return planner.planarAttentionEligible(attention);});
+  if(planner.columnAffine && (groups.size()!=1 || groups.begin()->second.size()+1!=function.front().getOperations().size()))
+    throw std::runtime_error("affine column plan must preserve the complete SSA chain");
   for (const auto &[id,members] : groups)
     for (auto *member : members) groupOf[member]=id;
   if (directColumns) {
@@ -4271,6 +4307,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_aligned_weights",mlir::UnitAttr::get(&context));
   if(planner.streamValueProjection)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qkv_overlap",mlir::UnitAttr::get(&context));
+  if(planner.columnAffine)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_affine",mlir::UnitAttr::get(&context));
   if(planner.fuseColumnProducts)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qk_products",mlir::UnitAttr::get(&context));
   if(planner.splitMxmResults)
@@ -4419,6 +4457,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
                       "incompatible saved W8 scale boundary");
   savedChoices.verify("ftlpu.plan.vxm_qkv_overlap",planner.streamValueProjection,
                       "incompatible saved QKV overlap policy");
+  savedChoices.verify("ftlpu.plan.vxm_affine",planner.columnAffine,"invalid VXM affine selection");
   savedChoices.verify("ftlpu.plan.vxm_qk_products",planner.fuseColumnProducts,
                       "incompatible saved Q/K product policy");
   savedChoices.verify("ftlpu.plan.vxm_split_results",planner.splitMxmResults,

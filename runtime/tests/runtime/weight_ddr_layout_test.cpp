@@ -90,6 +90,35 @@ void boundaries() {
 #endif
 }
 
+void column_loads() {
+    const ExecutableHardwareConfig hw{};
+    const std::uint64_t base = 64 * word;
+    PlanarInputBatch host;
+    auto& input = host.pages.emplace_back();
+    input.bank = 1;
+    input.segments.push_back({Hemisphere::East, 0, 1, 0, 0, base, 8});
+    std::vector<ColumnLoad> loads{
+        {5, {0, 0, 0,  8, 8}, 0}, {6, {0, 0, 1, 0, 8}, 8*word},
+        {7, {0, 1, 0,  0, 8}, 0}, {8, {0, 0, 0, 16, 8}, 16*word}};
+    auto plan = [&]() { return plan_column_loads(loads, host, 1, hw, base, 2); };
+    const auto p = plan();
+    check(p && p->size() == 2 && p->front().segments.size() == 3 &&
+          p->back().segments.size() == 1 && p->back().segments.front().ddr4_address == 16*word,
+          "independent column loads or immutable fanout");
+    check(!plan_column_loads(loads, host, 1, hw, base, 1), "duplicate receive queue");
+    loads[3].target.base_row = 15;
+    check(!plan(), "stored columns overlap");
+    loads[3].target.base_row = 16;
+    loads[0].target.base_row = 7;
+    check(!plan(), "host and stored columns overlap");
+    loads[0].target.base_row = 8;
+    loads[0].address = 57*word;
+    check(!plan(), "column source reaches new host arena");
+    loads[0].address = 0;
+    loads[0].target.base_row = hw.sram_depth_rows - 7;
+    check(!plan(), "column destination crosses bank");
+}
+
 void diagnostic_batches() {
     constexpr unsigned lanes = 8;
     std::vector<std::size_t> ids, queues;
@@ -100,7 +129,7 @@ void diagnostic_batches() {
         }
     }
     std::vector<std::size_t> rounds(ids.size());
-    balance_diagnostic_bursts(ids, rounds, lanes, [&](auto i) { return queues.at(i); });
+    balance_planar_bursts(ids, rounds, lanes, [&](auto i) { return queues.at(i); });
     std::set<std::size_t> seen;
     std::set<std::pair<std::size_t,std::size_t>> visits;
     std::vector<std::size_t> next(22);
@@ -289,6 +318,7 @@ void audit(const ModelPackage& pkg, std::uint64_t cursor) {
 int main(int argc, char** argv) {
     boundaries();
     diagnostic_batches();
+    column_loads();
 #if __has_include("ftlpu/c2c/ddr_bank_timing.hpp")
     planar_input_wave();
 #endif

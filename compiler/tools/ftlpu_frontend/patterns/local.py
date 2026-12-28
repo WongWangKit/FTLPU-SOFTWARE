@@ -62,6 +62,17 @@ def _l2_rows():
         yield "l2_norm", op("to.dtype", op("mul.Tensor", x, value), torch.bfloat16)
 
 
+def _rounded_matrices():
+    # Capture each narrowing separately. In particular a mul then add has
+    # two observable RNE boundaries, even when kept in one device frame.
+    x = op("to.dtype", Var("x"), torch.float32)
+    y = op("to.dtype", Var("y"), torch.float32)
+    norm = op("rms_norm.default", x, Var("dims"), Var("weight"), Var("epsilon"))
+    yield "rounded_rms_norm", op("to.dtype", norm, torch.bfloat16)
+    for kind, target in (("rounded_multiply", "mul.Tensor"), ("rounded_add", "add.Tensor")):
+        yield kind, op("to.dtype", op(target, x, y), torch.bfloat16)
+
+
 def _hyper_connections():
     def wide(role):
         return op("to.dtype", Var(role), torch.float32)
@@ -82,7 +93,7 @@ def regions(nodes):
     """Match backwards before emitting anything. Never swallow a shared intermediate."""
     roots, internal = {}, set()
     patterns = {torch.ops.aten.mul.Tensor: list(_patterns()),
-                torch.ops.aten.to.dtype: [*_l2_rows(), *_hyper_connections()]}
+                torch.ops.aten.to.dtype: [*_l2_rows(), *_hyper_connections(), *_rounded_matrices()]}
     for kind, expr in rounded_attention.patterns():
         patterns.setdefault(expr.target, []).append((kind, expr))
     for node in reversed(nodes):
@@ -110,6 +121,17 @@ def regions(nodes):
                         or any(type(v) not in (int, float) or not math.isfinite(v) for v in (eps, scale))
                         or eps <= 0 or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
                     continue
+            if kind in ("rounded_rms_norm", "rounded_add", "rounded_multiply"):
+                out = node.meta["val"]
+                operands = ("x",) if kind == "rounded_rms_norm" else ("x", "y")
+                if (out.ndim != 2 or out.dtype != torch.bfloat16
+                        or any(not isinstance(captured[k], torch.fx.Node)
+                               or captured[k].meta["val"].dtype != torch.bfloat16
+                               or captured[k].meta["val"].shape != out.shape for k in operands)
+                        or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
+                    continue
+                if kind == "rounded_rms_norm":
+                    rounded_attention.validate("head_rms_norm", captured, node.args[0].meta["val"])
             if kind == "head_rms_norm":
                 # Drop only the exact BF16 widening of a matrix. Other ranks
                 # and dtypes retain the regular ATen RMSNorm lowering.

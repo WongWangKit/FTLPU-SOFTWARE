@@ -860,13 +860,13 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
       program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
       !plan.states.empty() || !prefetched_inputs_.empty() ||
       std::getenv("FTLPU_DISABLE_PLANAR_INPUT_BATCH")) return false;
-  // Look at the complete input list before reordering any uploads. Never
-  // move a write across a copy, table lookup, resident alias or stored DDR input.
-  std::vector<const SessionInputPlan*> hosts;
+  // No reordering across a copy, table lookup, resident alias or recurrent
+  // state. For immutable matrix edges, prove address and queue independence.
+  std::vector<const SessionInputPlan*> hosts, columns;
   std::optional<std::uint16_t> bank;
   for (const auto& input : plan.inputs) {
     const auto& b = find_binding(program, BindingAccess::Input, input.binding_index);
-    if (ddr_inputs_.contains(input.value) || table_inputs_.contains(input.value) ||
+    if (table_inputs_.contains(input.value) ||
         indexed_weights_.contains(input.value) || b.role == "prefetch.input") return false;
     if (input.transfer == SessionTransferKind::WeightPage && b.paged_weight) continue;
     if (input.transfer != SessionTransferKind::HostUpload || b.paged_weight ||
@@ -874,7 +874,12 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
          b.layout != BindingLayout::Fp32ScalarBroadcastPlanar) || (bank && *bank != b.bank))
       return false;
     bank = b.bank;
-    hosts.push_back(&input);
+    if (const auto src = ddr_inputs_.find(input.value); src != ddr_inputs_.end()) {
+      if (!batch_columns_ || !src->second.first_column) return false;
+      columns.push_back(&input);
+    } else {
+      hosts.push_back(&input);
+    }
   }
   if (hosts.size() < 2) return false;
   std::vector<PackedWeightImage> images;
@@ -893,6 +898,19 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
   auto batch = plan_planar_input_batch(images, *bank, program.hardware,
                                        executable_ddr4_address_, allowInputWaves);
   if (!batch) return false;
+
+  std::vector<ColumnLoad> loads;
+  for (const auto* input : columns) {
+    const auto& b = find_binding(program, BindingAccess::Input, input->binding_index);
+    const auto& src = ddr_inputs_.at(input->value);
+    auto resolved = resolve_ddr_input(*src.source, b, program.hardware, src.byte_offset, src.first_column);
+    if (resolved.placements.empty()) throw std::logic_error("empty DDR column view");
+    for (std::size_t i = 0; i < resolved.placements.size(); ++i)
+      loads.push_back({b.index, resolved.placements[i], resolved.addresses.at(i)});
+  }
+  auto transfers = plan_column_loads(loads, *batch, *bank, program.hardware,
+      executable_ddr4_address_, columns.size());
+  if (!transfers) return false;
 
   auto address = executable_ddr4_address_;
   const char *layout = std::getenv("FTLPU_WEIGHT_DDR_LAYOUT");
@@ -921,13 +939,27 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
         std::to_string(wave++) + " physical_bytes=" + std::to_string(bytes));
   }
   stats_.host_uploads += hosts.size();
+  wave = 0;
+  std::map<std::tuple<std::uint16_t, std::uint16_t, std::uint32_t>, std::uint32_t> owner;
+  for (const auto& load : loads) {
+    const auto& s = load.target;
+    owner[{s.hemisphere, s.slice, s.base_row}] = load.binding;
+  }
+  for (const auto& page : *transfers) {
+    submit_input_page(page, "C2C.StatePageIn", "columns=" + std::to_string(columns.size()) +
+        " wave=" + std::to_string(wave++));
+    for (const auto& s : page.segments)
+      ddr_input_segments_.emplace_back(
+          owner.at({static_cast<std::uint16_t>(s.hemisphere), s.slice, s.base_row}), s);
+  }
   return true;
 }
 
 void ModelSession::upload_binding_through_c2c(
     const BinaryBinding &binding, std::span<const std::uint8_t> data,
     const ExecutableHardwareConfig &hardware, std::string traceResource,
-    std::string traceDetail, const StoredDdrBinding* stored, std::uint64_t logicalOffset) {
+    std::string traceDetail, const StoredDdrBinding* stored, std::uint64_t logicalOffset,
+    std::optional<std::uint64_t> firstColumn) {
   if (c2c_system_ == nullptr || !weight_pager_)
     throw std::logic_error(
         "LPU input cannot bypass C2C in this ModelSession");
@@ -935,7 +967,7 @@ void ModelSession::upload_binding_through_c2c(
   std::vector<std::uint64_t> storedAddresses;
   try {
     if (stored) {
-      auto plan = resolve_ddr_input(*stored, binding, hardware, logicalOffset);
+      auto plan = resolve_ddr_input(*stored, binding, hardware, logicalOffset, firstColumn);
       image.segments = std::move(plan.placements);
       storedAddresses = std::move(plan.addresses);
     } else {
@@ -1177,11 +1209,11 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
       std::stable_sort(indices.begin(), indices.end(), [&](auto a, auto b) {
         return queueRound[a] < queueRound[b];
       });
-      if (!retained && !compilerProgram && uses_banked_ddr(c2c_system_->ddr4().config()) &&
+      if ((!retained || batch_columns_) && !compilerProgram && uses_banked_ddr(c2c_system_->ddr4().config()) &&
           std::ranges::all_of(indices, [&](auto i) {
               return segmentBank(image.segments[i]) == binding.bank;
           }))
-        balance_diagnostic_bursts(indices, queueRound, lanesPerHemisphere, [&](auto i) {
+        balance_planar_bursts(indices, queueRound, lanesPerHemisphere, [&](auto i) {
             return image.segments[i].slice;
         });
     }
@@ -2688,8 +2720,18 @@ std::shared_ptr<const StoredDdrBinding> ModelSession::stored_output(const std::s
 void ModelSession::bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
     std::uint64_t logicalOffset) {
   if (!loaded_ || !source || !c2c_system_ || source->system != c2c_system_ ||
-      !ddr_inputs_.emplace(name,std::make_pair(std::move(source),logicalOffset)).second)
+      !ddr_inputs_.emplace(name,DdrInput{std::move(source),logicalOffset}).second)
     throw std::logic_error("invalid DDR input reference for " + name);
+}
+
+void ModelSession::bind_ddr_columns(const std::string& name,
+                                    std::shared_ptr<const StoredDdrBinding> source,
+                                    std::uint64_t firstColumn) {
+  const auto* value = find_value_metadata(name);
+  if (!loaded_ || !value || !value->external_input || !source || !c2c_system_ ||
+      source->system != c2c_system_ || source->words.empty() ||
+      !ddr_inputs_.emplace(name, DdrInput{std::move(source), 0, firstColumn}).second)
+    throw std::logic_error("invalid DDR column reference for " + name);
 }
 
 void ModelSession::set_state(std::string name,
@@ -2874,7 +2916,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   report("persistent state paged in");
 
   const bool batchedInputs = try_batch_planar_inputs(program, invocation_plan);
-  if (batchedInputs) report("batched planar host inputs");
+  if (batchedInputs) report(ddr_inputs_.empty() ? "batched planar host inputs" : "batched planar inputs and DDR columns");
   for (const SessionInputPlan &input : invocation_plan.inputs) {
     if (batchedInputs && input.transfer == SessionTransferKind::HostUpload) continue;
     const auto& destinationBinding = find_binding(program, BindingAccess::Input, input.binding_index);
@@ -2882,7 +2924,8 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       if (destinationBinding.paged_weight || destinationBinding.role == "prefetch.input")
         throw std::logic_error("unsupported paged DDR input " + input.value);
       upload_binding_through_c2c(destinationBinding, {}, program.hardware, "C2C.StatePageIn",
-          "value=" + input.value, stored->second.first.get(), stored->second.second);
+          "value=" + input.value, stored->second.source.get(), stored->second.byte_offset,
+          stored->second.first_column);
       continue;
     }
     if (destinationBinding.role == "prefetch.input") continue;

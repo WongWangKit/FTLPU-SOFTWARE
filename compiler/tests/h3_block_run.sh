@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Execute one batch, one time point, one block. The C++ launcher owns all
+# intermediate DDR routing and all computation is from the six raw programs.
+set -euo pipefail
+ulimit -s 65536
+export FTLPU_SESSION_PROGRESS=1 FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=fifo FTLPU_WEIGHT_DDR_LAYOUT=AUTO
+bins=$(cd "$1" && pwd)
+result=$2
+mkdir "$result"
+parts=(msa attention res1 mlp ffn res2)
+python3 - <<'PY'
+import json,hashlib
+from pathlib import Path
+for file,want in json.loads(Path("launch.json").read_bytes())["sources"].items():
+    h=hashlib.sha256()
+    with open(file,"rb") as f:
+        for chunk in iter(lambda:f.read(1<<20),b''):
+            h.update(chunk)
+    if h.hexdigest()!=want:
+        raise ValueError(file)
+PY
+sha256sum "$bins"/{resident_stage_pair_runner,ftlpu_icu_program_export} launch.json >"$result"/identity.sha256
+args=()
+for part in "${parts[@]}"; do
+    args+=("$part/model.ftlpum" "$part/launch.txt" "$result/$part")
+done
+printf '%q ' "$bins/resident_stage_pair_runner" --package "${args[@]}" > "$result/launch.cmd"
+date -u >"$result/start.utc"
+stdbuf -oL -eL "$bins/resident_stage_pair_runner" --package "${args[@]}" >"$result/run.log" 2>&1 || { tail -25 "$result/run.log";exit 1; }
+date -u >"$result/finish.utc"
+for part in "${parts[@]}"; do
+    folder="$result/$part"
+    for d in "$folder"/task*; do
+        "$bins/ftlpu_icu_program_export" "$d/actual.runtime.ftlpu" "$d/icu" \
+           --pre-execution-dir "$d/actual.pre_execution" --compute-imem-segments > "$d/export.log" 2>&1
+    done
+    sha256sum "$folder"/output*.bin "$folder"/runtime.pipeline.csv
+done
+grep -E 'completed task|epochs=' "$result"/run.log

@@ -18,6 +18,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         requested && *requested && architecture!=requested)
         throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
     std::cout<<"sxm_architecture="<<architecture<<'\n';
+    fs::create_directories(dir);
     auto package=read_model_package(executable);
     if (package.executables.empty()) throw std::invalid_argument("empty model package");
     const auto count=package.invocations.size();
@@ -45,6 +46,14 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     for (const auto index : handoff.requested)
         session.retain_output_in_ddr("output"+std::to_string(index));
     for (const auto& [name,path]:inputs) {
+        if (path.starts_with("@ddr-columns:")) {
+            const auto from=parse_column_reference(path);
+            const auto& source=handoff.history.at(from.package).at(from.output);
+            session.bind_ddr_columns(name,source,from.first);
+            std::cout<<"ddr_columns "<<name<<" package="<<from.package
+                     <<" output="<<from.output<<" first="<<from.first<<'\n';
+            continue;
+        }
         if (path.starts_with("@ddr:")) {
             auto [output,offset]=parse_ddr_reference(path);
             session.bind_ddr_input(name,handoff.stored.at(output),offset);
@@ -87,7 +96,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         out.exceptions(std::ios::badbit|std::ios::failbit);
         out.write(reinterpret_cast<const char*>(data.data()),data.size());
     }
-    if (!handoff.requested.empty() || !handoff.stored.empty())
+    if (!handoff.requested.empty() || !session.ddr_input_segments().empty())
         save_handoff(session,handoff,dir/"actual.ddr_handoff.tsv");
 }
 
@@ -98,17 +107,45 @@ static int runPackages(int argc,char** argv) {
     handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
         ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
     ModelSession session(*handoff.dma);
-    for (int i=2;i<argc;i+=3) {
-        handoff.requested.clear();
-        if (i+3<argc) {
-            std::ifstream next(argv[i+4]);
-            for (std::string line;std::getline(next,line);) {
-                if (!line.empty() && line.back()=='\r') line.pop_back();
-                if (line.starts_with("@ddr:")) handoff.requested.insert(parse_ddr_reference(line).first);
+    const auto count=static_cast<std::uint32_t>((argc-2)/3);
+    std::vector<std::set<std::uint32_t>> requests(count);
+    std::vector<std::uint32_t> lastUse(count);
+    bool columnChain=false;
+    // Discover fan-out before executing. Earlier snapshots remain immutable
+    // until the final user (for example a residual after another projection).
+    for (std::uint32_t step=0;step<count;++step) {
+        std::ifstream file(argv[3+3*step]);
+        if (!file) throw std::invalid_argument("missing package input list");
+        bool connected=false;
+        for (std::string line;std::getline(file,line);) {
+            if (!line.empty() && line.back()=='\r') line.pop_back();
+            if (line.starts_with("@ddr-columns:")) {
+                columnChain=true;
+                const auto from=parse_column_reference(line);
+                if (from.package>=step) throw std::invalid_argument("forward DDR column edge");
+                requests[from.package].insert(from.output);
+                lastUse[from.package]=step;
+                connected=true;
+            } else if (line.starts_with("@ddr:")) {
+                if (!step) throw std::invalid_argument("missing previous DDR producer");
+                requests[step-1].insert(parse_ddr_reference(line).first);
+                lastUse[step-1]=step;
+                connected=true;
             }
-            if (handoff.requested.empty()) throw std::invalid_argument("missing next package state references");
         }
+        if (step && !connected) throw std::invalid_argument("missing next package state references");
+    }
+    session.enable_column_transfer_batching(columnChain &&
+        !std::getenv("FTLPU_DISABLE_DDR_HANDOFF_BATCH"));
+    for (std::uint32_t step=0;step<count;++step) {
+        handoff.requested=requests[step];
+        const auto i=2+3*step;
         runPackage(session,handoff,argv[i],argv[i+1],argv[i+2]);
+        if (!handoff.requested.empty()) handoff.history.emplace(step,handoff.stored);
+        for (auto it=handoff.history.begin();it!=handoff.history.end();) {
+            if (lastUse[it->first]<=step) it=handoff.history.erase(it);
+            else ++it;
+        }
     }
     return 0;
 }

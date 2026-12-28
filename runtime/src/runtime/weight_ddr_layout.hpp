@@ -192,11 +192,11 @@ inline WeightDdrLayout plan_weight_ddr(std::uint64_t start,
     return result;
 }
 
-// Diagnostic downloads only. Pick independent queue heads for each drain
-// batch, longest backlog first. The original segment index selects the
-// unpack offset, and the batch number prevents a second read of one queue.
+// Pick independent queue heads for full-drain transfers, longest backlog
+// first. The segment index fixes the unpack offset and, for retained edges,
+// the exact DDR address independently of transport order.
 template<class QueueOf>
-inline void balance_diagnostic_bursts(std::vector<std::size_t>& indices,
+inline void balance_planar_bursts(std::vector<std::size_t>& indices,
     std::span<std::size_t> rounds, std::size_t lanes, QueueOf queueOf)
 {
     if (lanes < 2 || indices.size() <= lanes) return;

@@ -15,7 +15,8 @@ bool exposeValueProjection=false,streamValueProjection=false;
 
 // Keep real SSA inputs and intermediate types in the Kernel. The second
 // product either scales the first result or forms the other arm of an add.
-Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args) {
+Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args,
+                      bool affine=false,bool narrowInput=false,bool productFirst=true) {
   const bool parallel=args.size()==4;
   if(!parallel && args.size()!=3)throw std::runtime_error("invalid column product inputs");
   Tensor result;
@@ -31,6 +32,7 @@ Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args) 
   fn->setAttr("ftlpu.vector_independent_ports",b.getBoolAttr(true));
   for(auto attr:{"ftlpu.tight_serial_schedule","ftlpu.column_rows","ftlpu.column_products"})
     fn->setAttr(attr,b.getUnitAttr());
+  if(affine)fn->setAttr("ftlpu.column_affine",b.getUnitAttr());
   m->push_back(fn);
   b.setInsertionPointToStart(fn.addEntryBlock());
   auto alu=[&](llvm::StringRef kind,mlir::Value a,mlir::Value c,bool narrow) {
@@ -39,24 +41,28 @@ Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args) 
     mlir::OperationState op(loc,fc::kernel::VectorAluOp::getOperationName());
     op.addOperands({a,c});op.addTypes(type(&context,t));
     op.addAttribute("kind",b.getStringAttr(kind));
-    op.addAttribute("use_immediate",b.getBoolAttr(false));
+    op.addAttribute("use_immediate",b.getBoolAttr(kind=="cast"));
     op.addAttribute("immediate",b.getF32FloatAttr(0.f));
     op.addAttribute("reduce",b.getBoolAttr(false));
     op.addAttribute("ftlpu.vector_require_fp32",b.getUnitAttr());
     return b.create(op)->getResult(0);
   };
-  auto x=alu("multiply",fn.getArgument(0),fn.getArgument(1),parallel);
-  if(parallel) {
-    auto y=alu("multiply",fn.getArgument(2),fn.getArgument(3),true);
+  auto a=fn.getArgument(0),other=fn.getArgument(1),c=fn.getArgument(2);
+  auto x=narrowInput?alu("cast",a,a,true):mlir::Value(a);
+  x=narrowInput?alu("multiply",other,x,true):alu("multiply",x,other,parallel||affine);
+  if(affine)
+    x=productFirst?alu("add",x,c,true):alu("add",c,x,true);
+  else if(parallel) {
+    auto y=alu("multiply",c,fn.getArgument(3),true);
     x=alu("add",x,y,true);
-  } else x=alu("multiply",x,fn.getArgument(2),true);
+  } else x=alu("multiply",x,c,true);
   b.create<mlir::func::ReturnOp>(loc,x);
   std::string source;llvm::raw_string_ostream os(source);m->print(os);
   return markColumnRows(add(label,source,args,{result})[0]);
 }
 Tensor markColumnRows(Tensor t) {
   nodes.back().function->setAttr("ftlpu.column_rows",mlir::UnitAttr::get(&context));
-  if (columnQK && splitMxmResults)
+  if (columnAffine || (columnQK && splitMxmResults))
     nodes.back().function->setAttr("ftlpu.column_compact_issue",mlir::UnitAttr::get(&context));
   return t;
 }
@@ -122,6 +128,16 @@ Tensor stripedRowNorm(const std::string &name,const Tensor &x,const Tensor &gain
   return concat(tiles,0);
 }
 
+Tensor columnRmsFactor(const std::string &prefix,const Tensor &sum,I hidden,float epsilon) {
+    // Retain variance and the LUT seed on distinct column taps. Do not
+    // reassociate (variance * seed) * seed or move either rounding point.
+    return markColumnRows(pointwiseChain(prefix+".factor",sum,sum,"multiply",true,
+        1.f/hidden,"f32",false,{{"add",epsilon},{"rsqrt"},
+          {"multiply",0.f,ChainRhs::Intermediate,1},
+          {"multiply",0.f,ChainRhs::Intermediate,2},
+          {"multiply",-.5f},{"add",1.5f},{"multiply",0.f,ChainRhs::Intermediate,2}}));
+}
+
 // A head and a multi-word row use identical FP32 Newton arithmetic.
 Tensor residentRmsFactor(const std::string &prefix,const Tensor &sum,I hidden,float epsilon) {
   auto mean=planarImmediate(prefix+".mean",sum,"multiply",1.f/hidden);
@@ -155,21 +171,25 @@ Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gai
     blocks.push_back(planarGatherTranspose(label+".features",part,word,true));
     auto &block=blocks.back();
     auto partial=planarProductSum(label+".partial",block,block,true);
+    if(columnAffine)partial=markColumnRows(std::move(partial));
     sum=c?planarAlu(label+".sum",sum,partial,"add"):partial;
+    if(columnAffine && c)sum=markColumnRows(std::move(sum));
   }
   if(x.external()) {
     const V key=bf16InputKey(x);
     if(!key.empty()) residentBf16Inputs.emplace(key,concat(inputWords,1));
   }
-  auto factor=residentRmsFactor(name,sum,hidden,epsilon);
+  auto factor=columnAffine?columnRmsFactor(name,sum,hidden,epsilon):
+                           residentRmsFactor(name,sum,hidden,epsilon);
   for(I c=0;c<hidden;c+=word) {
     const I n=std::min(word,hidden-c);
     const auto label=name+".c"+std::to_string(c);
     auto gamma=residentGainWord(label,gain,c,n);
-    auto weighted=planarAlu(label+".weighted",blocks[c/word],gamma,"multiply");
-    auto scaled=planarBinaryResult(label+".scaled",weighted,factor,"multiply","bf16");
+    auto scaled=columnAffine?columnProducts(label+".scaled",{blocks[c/word],gamma,factor}):
+        planarBinaryResult(label+".scaled",
+            planarAlu(label+".weighted",blocks[c/word],gamma,"multiply"),factor,"multiply","bf16");
     auto restored=planarGatherTranspose(label+".restore",scaled,word,true);
-    columns.push_back(sliceColumns(sliceRows(restored,0,live),0,n));
+    columns.push_back(columnAffine ? restored : sliceColumns(sliceRows(restored,0,live),0,n));
   }
   return concat(columns,1);
 }
@@ -188,13 +208,7 @@ Tensor normalizeResidentHeadWords(const std::string &prefix,const Tensor &v,
     // Each lane contains one token. Accumulate feature squares in the
     // original order. The last-row reduction must finish before rsqrt.
     auto sum=markColumnRows(planarProductSum(label+".partial",v,v,true));
-    // Retain variance and the LUT seed on distinct column taps. Do not
-    // reassociate (variance * seed) * seed or move either rounding point.
-    auto factor=markColumnRows(pointwiseChain(prefix+".factor",sum,sum,"multiply",true,
-        1.f/hidden,"f32",false,{{"add",epsilon},{"rsqrt"},
-          {"multiply",0.f,ChainRhs::Intermediate,1},
-          {"multiply",0.f,ChainRhs::Intermediate,2},
-          {"multiply",-.5f},{"add",1.5f},{"multiply",0.f,ChainRhs::Intermediate,2}}));
+    auto factor=columnRmsFactor(prefix,sum,hidden,epsilon);
     if(fuseColumnProducts) {
       auto scaled=columnProducts(label+".scaled",{v,gamma,factor});
       return sliceRows(transpose2dView(scaled),0,live);
