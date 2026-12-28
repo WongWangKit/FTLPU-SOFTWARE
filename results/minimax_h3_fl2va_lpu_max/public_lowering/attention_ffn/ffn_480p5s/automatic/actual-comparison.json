@@ -1,0 +1,111 @@
+{
+  "scope": "MiniMax-H3 block 0 FFN, BF16 synthetic input, independent W8, no state",
+  "hardware": "MAX NVX2 FIFO32 PAGE_HOLD AUTO, 1 GHz",
+  "runner_and_exporter": [
+    "030c692044908d4051a8bfb0f82619734f3dc53c735aeb9aea82415d8dcc3a8e",
+    "b7c4d9d657bda9b488ab6879cdd412ecbe4c87007d14dc225f457a47bec26c56"
+  ],
+  "controls": {
+    "auto6": {
+      "mode": "serial_accounting_from_all_request_traces",
+      "rows": 14896,
+      "requests": 24,
+      "padded_rows": 0,
+      "units": {
+        "mxm": 4,
+        "vxm": 16
+      },
+      "mxm_slots": 34186320,
+      "vxm_slots": 5451936,
+      "logical_mac": 3444119175168,
+      "both": 775587,
+      "dual_idle": 604640,
+      "ingress": 544534,
+      "pure_wait": 105287,
+      "intermediate_post_ready": 472949,
+      "intermediate_downloads": 472949,
+      "final_diagnostic": 21850,
+      "through_final_download": 10666189,
+      "input_to_ready": {
+        "cycles": 10644339,
+        "mxm_pct": 80.29225675732424,
+        "vxm_pct": 3.201194550455411,
+        "logical_mac_pct": 78.994985785402
+      },
+      "net": {
+        "cycles": 9521569,
+        "mxm_pct": 89.76020653738895,
+        "vxm_pct": 3.578674901163873,
+        "logical_mac_pct": 88.3099632003927
+      },
+      "archive": "D:\\ftlpu-test-archive\\h3-auto-20261227\\auto6\\device\\cmodel-evidence.tgz",
+      "archive_sha256": "de01258abafe851182315ca4419e37d466605801eaa6793925b9c170cd4ae4f3",
+      "output": "fdebe1606c765ca3857bb1c013dd3bae86873e55791779ecd654292572d7cb79",
+      "compared": 80080896,
+      "vs_exact": 0,
+      "vs_fp64": 2,
+      "host_operations": 0,
+      "pages": 2520,
+      "groups": 55080,
+      "frames": 1706,
+      "gates": 1080,
+      "distinct_traces": 2
+    },
+    "auto8": {
+      "mode": "serial_accounting_from_all_request_traces",
+      "rows": 14896,
+      "requests": 24,
+      "padded_rows": 0,
+      "units": {
+        "mxm": 4,
+        "vxm": 16
+      },
+      "mxm_slots": 34186320,
+      "vxm_slots": 5451936,
+      "logical_mac": 3444119175168,
+      "both": 813656,
+      "dual_idle": 21245,
+      "ingress": 545105,
+      "pure_wait": 159427,
+      "intermediate_post_ready": 480769,
+      "intermediate_downloads": 480769,
+      "final_diagnostic": 20195,
+      "through_final_download": 9852369,
+      "input_to_ready": {
+        "cycles": 9832174,
+        "mxm_pct": 86.92462114685928,
+        "vxm_pct": 3.4656221502996183,
+        "logical_mac_pct": 85.52019197381983
+      },
+      "net": {
+        "cycles": 8646873,
+        "mxm_pct": 98.84012405409447,
+        "vxm_pct": 3.9406846845096486,
+        "logical_mac_pct": 97.243177736044
+      },
+      "archive": "D:\\ftlpu-test-archive\\h3-auto-20261227\\auto8\\device\\cmodel-evidence.tgz",
+      "archive_sha256": "4f166a5fd2c9a544c4130a32b4734689056b3ef30ae2f137da2a93095bd8b3a2",
+      "output": "fdebe1606c765ca3857bb1c013dd3bae86873e55791779ecd654292572d7cb79",
+      "compared": 80080896,
+      "vs_exact": 0,
+      "vs_fp64": 2,
+      "host_operations": 0,
+      "pages": 2520,
+      "groups": 55080,
+      "frames": 1706,
+      "gates": 1080,
+      "distinct_traces": 2
+    }
+  },
+  "vs_old_bf16": [
+    [
+      1378,
+      3709
+    ],
+    [
+      8915,
+      2896
+    ]
+  ],
+  "optimized_vs_control_bf16": 0
+}

@@ -1,0 +1,61 @@
+{
+  "sheet": "H3",
+  "order": 10090,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-28",
+    "blocker": "",
+    "next_action": "复核 48 份已归档实际流水与两处原生点积舍入。后续优先减少独立冷调用的初装和中间回传。",
+    "reviewer": "",
+    "software": "实跑 main 18902af55163，含本地更改。合入版 1a34843 已复编核对全部程序及输入。",
+    "cmodel": "实跑 main 005569e822b0，含本地更改，MAX FIFO32。合入复编用 e0a63a78 的同摘要配置。",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/RESULTS.md",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/m624/icu/index.csv",
+    "command": "ftlpu-compile --input-stage kernel --input D:/ftlpu-test-archive/h3-ffn-480p5s/plan14896/bound.kernel.mlir --target-config ../FTLPU-CMODEL/config/ftlpu-max-fifo32.json --icu-compression raw-macro --sxm-architecture fifo --mxm-execution ws --require-resolved-handoffs --emit-row-program --row-tile-trials 2 --output D:/ftlpu-test-archive/h3-auto-20261227/reproduce/rows.json",
+    "mac": "85.52019% / 97.24318%"
+  },
+  "data": {
+    "id": "H3-FFN-NVX2-DDR-S14896",
+    "model": "MiniMax H3",
+    "scope": "第 0 层完整 FFN · 480p 5 秒无关键帧 · 真实长度，合成激活",
+    "shape": "BF16 [14896,5376] → 28672 → 14336 → BF16 [14896,5376]，无持久状态",
+    "target": "LPU-MAX · NVX2 · PAGE_HOLD · 分 Bank DDR · DMA FIFO 32 · 4 MXM · 16 VXM",
+    "precision": "Up 与 Gate 分别按 320×320 量化 W8，BF16 激活，FP32 累加，保留两次 BF16 RNE",
+    "result": "自动选择 23×624 加 544 行。Andromeda 同版 CModel 实测，完整 FFN 较同分块旧版快 7.63%，净 MXM 98.84%。两版 80,080,896 项 BF16 逐位相同。",
+    "error": 0,
+    "cosine": null,
+    "cycles": 9832174,
+    "mxm": "86.92462% / 98.84012%",
+    "vxm": "3.46562% / 3.94068%",
+    "timing": "24 次独立冷启动按设备拍串接。含外存 [0,9832174)，初装 545105，纯等页 159427，23 次中间回传 480769。净窗口 8646873 拍，最终诊断回读另计 20195 拍。按 4 MXM、16 VXM 统计，有效 MAC 85.52019% / 97.24318%。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "832×480，5 秒，视频 14430、音频 414、文本 52。原生 W8 参考 fdebe160… 与优化前后结果逐位一致。41 个候选中实编 3 种策略共 5 个行高。新排程的每段 45 个 SwiGLU 均单遍 II=1。",
+    "todo": "含外存 MXM 86.92%。若以 90% 为目标，还需省 335974 拍。优先压缩中间回传和初装，继续验证跨调用衔接。未验完整模型或上游真实激活。",
+    "review": "旧 FP64 参考有 2 项位差，保留未通过记录。两处均经独立整数点积复算，采用第 58 位对齐和 RNE 后验证全量输出。外部 Plan 重放、6 项 CTest、11 项拒绝测试、256 个 FP32 参考回归通过。待复核。",
+    "detail": "同 runner、硬件、输入输出和 24 个请求。auto6→auto8 含外存 10644339→9832174 拍，MXM/VXM/MAC 80.2923/3.2012/78.9950%→86.9246/3.4656/85.5202%。净 9521569→8646873 拍，89.7602/3.5787/88.3100%→98.8401/3.9407/97.2432%。净双空闲 604640→21245 拍。固定 320 行模板净 MXM 98.0083%。",
+    "pipeline": "主块 M624 · Pipeline Viewer",
+    "segments": "主块实际 ICU",
+    "step2": "全长报告与尾块流水图",
+    "step3": "自动分块复现",
+    "trace_scope": "真实流水按 24 段串接，各 105 次页使用，共 55080 个 MXM Compute，1706 个 NVX2 帧。主块和尾块各提供一份匹配的自包含流水图与 ICU。 合入版复编沿用同一实跑证据，未重复仿真。",
+    "idle": null,
+    "total_window": 9832174,
+    "net_window": 8646873
+  },
+  "meta": {
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/RESULTS.md"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/REPRO.md"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/m624/viewer.html"
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/attention_ffn/ffn_480p5s/automatic/m624/icu/index.csv"
+    }
+  }
+}

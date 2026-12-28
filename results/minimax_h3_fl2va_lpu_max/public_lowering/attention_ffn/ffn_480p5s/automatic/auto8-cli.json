@@ -1,0 +1,57 @@
+[
+  {
+    "case": "scope",
+    "rc": 1,
+    "message": "ftlpu-compile failed: row program: expected a stateless packed gated projection"
+  },
+  {
+    "case": "bandwidth",
+    "rc": 1,
+    "message": "ftlpu-compile failed: row program: bandwidth exceeds physical peak"
+  },
+  {
+    "case": "output",
+    "rc": 1,
+    "message": "ftlpu-compile failed: row program: use a stateless Kernel and --target-config without other output modes"
+  },
+  {
+    "case": "negative",
+    "rc": 1,
+    "message": "expected 1..64 row tile trials"
+  },
+  {
+    "case": "overflow",
+    "rc": 1,
+    "message": "expected 1..64 row tile trials"
+  },
+  {
+    "case": "detached",
+    "rc": 1,
+    "message": "row tile options require --emit-row-program"
+  },
+  {
+    "case": "policy_without_program",
+    "rc": 1,
+    "message": "row tile options require --emit-row-program"
+  },
+  {
+    "case": "ingress",
+    "rc": 1,
+    "message": "expected positive end-to-end physical I/O MB/s"
+  },
+  {
+    "case": "egress",
+    "rc": 1,
+    "message": "expected positive end-to-end physical I/O MB/s"
+  },
+  {
+    "case": "ingress_too_fast",
+    "rc": 1,
+    "message": "ftlpu-compile failed: row program: bandwidth exceeds physical peak"
+  },
+  {
+    "case": "egress_too_fast",
+    "rc": 1,
+    "message": "ftlpu-compile failed: row program: bandwidth exceeds physical peak"
+  }
+]

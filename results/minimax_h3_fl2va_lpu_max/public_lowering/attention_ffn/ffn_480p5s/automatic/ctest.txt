@@ -1,0 +1,8 @@
+1/6 Test  #9: native_compute_image_test ........   Passed    0.33 sec
+2/6 Test #18: program_load_runtime_test ........   Passed   40.33 sec
+3/6 Test #78: hold_page_traffic_test ...........   Passed    0.30 sec
+4/6 Test #79: row_tile_plan_test ...............   Passed    0.34 sec
+5/6 Test #80: row_stripe_io_test ...............   Passed    0.37 sec
+6/6 Test #86: macro_domain_lowering_test .......   Passed    2.23 sec
+100% tests passed, 0 tests failed out of 6
+Total Test time (real) =  43.95 sec

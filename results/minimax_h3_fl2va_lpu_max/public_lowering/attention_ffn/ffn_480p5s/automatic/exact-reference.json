@@ -1,0 +1,11 @@
+{
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "checkpoint": "f4fee6e55c9168e95d2d3c55f42b9b763af22b0f9dbed93b2cac172afb067b85",
+  "input": "851731997028b0d789b362467311c47a125d01b8720da0a8368128518da0eece",
+  "rows": 14896,
+  "columns": 5376,
+  "real_device": false,
+  "output": "fdebe1606c765ca3857bb1c013dd3bae86873e55791779ecd654292572d7cb79",
+  "compared_edge_fp32": true,
+  "dot": "bf16_common_exponent_bit58_rne"
+}

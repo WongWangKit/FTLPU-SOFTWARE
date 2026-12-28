@@ -1,0 +1,120 @@
+{
+  "status": "failed",
+  "output": "D:\\ftlpu-test-archive\\h3-ffn-480p5s\\plan14896",
+  "requested_configuration": {
+    "source": "FeedForward"
+  },
+  "tool_versions": {
+    "python": "3.12.11",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "torch": "2.7.1",
+    "transformers": "5.27.1",
+    "safetensors": "0.8.0",
+    "numpy": "2.2.6",
+    "ml_dtypes": "0.7.0"
+  },
+  "stages": [
+    {
+      "stage": "configuration",
+      "status": "passed",
+      "elapsed_seconds": 0.006891
+    },
+    {
+      "stage": "loading",
+      "status": "passed",
+      "elapsed_seconds": 0.001682
+    },
+    {
+      "stage": "capture",
+      "status": "passed",
+      "elapsed_seconds": 6.884085
+    },
+    {
+      "stage": "conversion",
+      "status": "passed",
+      "boundary": "forward",
+      "patterns": [
+        {
+          "kind": "block_linear",
+          "root": "linear",
+          "block": 320,
+          "weight": "arg1",
+          "independent_halves": true
+        },
+        {
+          "kind": "packed_swiglu",
+          "root": "mul_2",
+          "nodes": 5,
+          "silu_algorithm": "direct_sigmoid"
+        },
+        {
+          "kind": "block_linear",
+          "root": "linear_1",
+          "block": 320,
+          "weight": "arg2"
+        }
+      ],
+      "elapsed_seconds": 3.046559
+    },
+    {
+      "stage": "bundle_validation",
+      "status": "passed",
+      "elapsed_seconds": 2.328575
+    },
+    {
+      "stage": "backend",
+      "status": "failed",
+      "input_binding": "caller",
+      "command": [
+        "D:\\ftlpu-test-archive\\h3-ffn-bw-20261225\\b\\compiler\\ftlpu_opt.exe",
+        "--input",
+        "D:/ftlpu-test-archive/h3-ffn-480p5s/plan14896/bound.kernel.mlir",
+        "--output",
+        "D:/ftlpu-test-archive/h3-ffn-480p5s/plan14896/backend.mlir",
+        "--pipeline",
+        "ftlpu-kernel-to-plan",
+        "--target-config",
+        "E:/timesintelli/workspace2/FTLPU-CMODEL/config/ftlpu-max.json",
+        "--icu-compression",
+        "raw-macro",
+        "--sxm-architecture",
+        "fifo",
+        "--mxm-execution",
+        "ws"
+      ],
+      "returncode": 1,
+      "error_type": "RuntimeError",
+      "error": "backend failed with exit code 1: loc(\"D:/ftlpu-test-archive/h3-ffn-480p5s/plan14896/bound.kernel.mlir\":2:3): error: direct sigmoid needs a packed independent W8 [up, gate] projection, BF16 gate and FP32 product (see backend.stderr.txt)",
+      "elapsed_seconds": 0.874622
+    }
+  ],
+  "effective_configuration": {
+    "model": "FeedForward",
+    "entry": "forward",
+    "entry_options": {},
+    "revision": null,
+    "loader": null,
+    "load_dtype": null,
+    "quantization": "none",
+    "verification": "strict_torch_close",
+    "exporter": "torch_export",
+    "inputs": [
+      {
+        "name": "hidden",
+        "shape": [
+          14896,
+          5376
+        ],
+        "dtype": "bfloat16"
+      }
+    ]
+  },
+  "backend_verification": {
+    "status": "failed",
+    "error": "backend failed with exit code 1: loc(\"D:/ftlpu-test-archive/h3-ffn-480p5s/plan14896/bound.kernel.mlir\":2:3): error: direct sigmoid needs a packed independent W8 [up, gate] projection, BF16 gate and FP32 product (see backend.stderr.txt)"
+  },
+  "numerical_verification": {
+    "status": "not_requested"
+  },
+  "failed_stage": "backend"
+}
