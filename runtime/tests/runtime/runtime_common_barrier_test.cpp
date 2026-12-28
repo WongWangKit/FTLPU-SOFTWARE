@@ -244,9 +244,11 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     config.write_latency_jitter_cycles = 0;
     // Exercise the physical AXI FIFO with an oversized page instead of
     // reducing the configured FIFO depth in the integrated model.
-    const auto depth = backpressure && !AxiProfile::distributed ? 2u : hw::config::kDmaFifoDepthVectors;
-    auto system = std::make_unique<C2cDmaSystem>(config, depth);
-    const auto waves = backpressure && AxiProfile::distributed ? depth / 4 : 1;
+    const auto legacyDepth = backpressure && !AxiProfile::distributed ? 2u : hw::config::kDmaFifoDepthVectors;
+    auto system = std::make_unique<C2cDmaSystem>(config, legacyDepth);
+    const auto depth = system->dma(Hemisphere::East).fifo_depth_vectors();
+    // Two RX capacities per D lane, with eight 32-byte rows per wave.
+    const auto waves = backpressure && AxiProfile::distributed ? 2 * depth / binding().page_rows : 1;
     const auto packed = image(waves);
     require(packed.data.size() == binding().byte_size * waves,
             "stress page did not include every logical wave");

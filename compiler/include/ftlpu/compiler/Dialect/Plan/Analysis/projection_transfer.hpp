@@ -12,6 +12,10 @@
 namespace ftlpu::compiler::plan {
 namespace projection_transfer {
 
+inline int64_t dataRxDepth(const target::ExternalMemoryModel &ddr) {
+    return static_cast<int64_t>(AxiProfile::data_rx_depth(ddr.dma_fifo_depth_vectors));
+}
+
 // Each striped weight slice has one destination MEM queue. Extra transport
 // lanes cannot increase the number of simultaneous writes to those queues.
 inline int64_t lanesPerSide(const target::LPUTargetModel &model) {
@@ -43,13 +47,13 @@ inline ReadCurve sampleReadCurve(const target::LPUTargetModel &model) {
     const auto &mem = model.memory();
     const auto lanes = lanesPerSide(model);
     const auto channels = lanes * mem.hemispheres;
-    const auto credits = std::min(ddr.ddr_request_queue_depth, channels * ddr.dma_fifo_depth_vectors);
+    const auto credits = std::min(ddr.ddr_request_queue_depth, channels * dataRxDepth(ddr));
     // Sample the first and third quartiles of the native upper-half weight
     // arena. Cap footprint and total work even for much larger targets or
     // very slow DDR. A partial or unrepresentative curve is never cached.
     constexpr int64_t maxVectorsPerLane = 2048;
     constexpr int64_t maxOutstanding = AxiProfile::distributed
-        ? AxiProfile::data_ports * hw::kHemispheres * hw::config::kDmaFifoDepthVectors : 1024;
+        ? AxiProfile::data_ports * hw::kHemispheres * AxiProfile::data_rx_beats : 1024;
     int64_t remainingCycles = 131072;
     const int64_t shortVectors = std::min(mem.sram_depth_rows / 2, maxVectorsPerLane) / 4;
     if (mem.bytes_per_word != hw::kPhysicalVectorBytes ||
@@ -73,7 +77,7 @@ inline ReadCurve sampleReadCurve(const target::LPUTargetModel &model) {
         std::vector<C2cDmaEngine> engines;
         engines.reserve(mem.hemispheres);
         for (int64_t side = 0; side < mem.hemispheres; ++side)
-            engines.emplace_back(memory, ddr.dma_fifo_depth_vectors, lanes,
+            engines.emplace_back(memory, dataRxDepth(ddr), lanes,
                                  side * hw::kC2cStreamsPerDirection);
         int64_t pending = channels * vectors;
         for (int64_t cycle = 0; remainingCycles > 0; ++cycle) {
@@ -118,7 +122,7 @@ inline ReadCurve readCurve(const target::LPUTargetModel &model) {
         model.memory().sram_depth_rows, lanesPerSide(model),
         model.streams().c2c_bytes_per_stream_per_cycle, ddr.lpu_clock_mhz,
         ddr.ddr_peak_bandwidth_mbytes_per_second, ddr.ddr_request_queue_depth,
-        ddr.dma_fifo_depth_vectors, ddr.ddr_read_latency_cycles,
+        dataRxDepth(ddr), ddr.ddr_read_latency_cycles,
         ddr.ddr_read_latency_jitter_cycles, ddr.ddr_latency_random_seed);
     // A compiler worker generally processes one target at a time. Keep just
     // the last one so a process compiling many targets has bounded storage.
@@ -135,7 +139,7 @@ inline int64_t projectionTransferLowerBound(const target::LPUTargetModel &model,
     const int64_t vectors = llvm::divideCeil(bytes, vectorBytes);
     const int64_t beats = llvm::divideCeil(vectorBytes, model.streams().c2c_bytes_per_stream_per_cycle);
     const auto channels = model.memory().hemispheres * projection_transfer::lanesPerSide(model);
-    const auto credits = std::min(ddr.ddr_request_queue_depth, channels * ddr.dma_fifo_depth_vectors);
+    const auto credits = std::min(ddr.ddr_request_queue_depth, channels * projection_transfer::dataRxDepth(ddr));
     const int64_t wire = llvm::divideCeil(vectors * vectorBytes * ddr.lpu_clock_mhz,
                                           ddr.ddr_peak_bandwidth_mbytes_per_second);
     const int64_t fabric = llvm::divideCeil(vectors * beats, channels);

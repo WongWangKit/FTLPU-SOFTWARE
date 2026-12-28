@@ -1,5 +1,5 @@
 #include "hemisphere_pair_layout.hpp"
-#include "ftlpu/software/runtime/native_projection.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include "ftlpu/core/hardware_params.hpp"
@@ -1471,7 +1471,18 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
     if (is_nmx2_weight(binding.layout)) {
         if (!binding.paged_weight) throw std::invalid_argument("expected a paged NMX2 weight");
         const auto physical = nmx2_weight_planes(binding, hardware.bytes_per_word, page_index);
-        return pack_binding_image(physical, convert_nmx2_weights(binding, data, false, page_index), hardware);
+        const auto placement = resolve_weight_page_placement(binding, page_index);
+        auto dataPage = convert_nmx2_weights(binding, data, false, page_index);
+        if (!striped_nmx2_page(binding, placement))
+            return pack_binding_image(physical, dataPage, hardware);
+        const auto parts = nmx2_page_partition(binding, placement);
+        PackedWeightImage image;
+        image.data = std::move(dataPage);
+        for (std::uint32_t i = 0; i < parts.size(); ++i)
+            image.segments.push_back({std::uint64_t(parts.begin(i)) * hardware.bytes_per_word,
+                static_cast<std::uint16_t>(Hemisphere::West), binding.page_storage_slices[i],
+                0, parts.rows(i)});
+        return image;
     }
     if (binding.role == "prefetch.input") {
         if (!binding.paged_weight || binding.page_count != 1 || page_index != 0)

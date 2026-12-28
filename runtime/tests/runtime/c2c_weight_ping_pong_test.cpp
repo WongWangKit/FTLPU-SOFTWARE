@@ -1,5 +1,8 @@
+#include "../../src/runtime/weight_preload.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
+#include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
 #include "ftlpu/software/runtime/planar_input_batch.hpp"
 
@@ -64,6 +67,190 @@ C2cWeightPage timing_page()
         {C2cWeightSegment {kTimingHemisphere, kTimingSlice, kTimingBank,
             200, 0, kTimingDdr4Address, kTimingVectorCount}},
     };
+}
+
+void test_weight_page_partition()
+{
+    // Seven tiles with a five-tile page. Check the 2+1+1+1 split and
+    // the two-tile tail against the existing single-plane byte order.
+    BinaryBinding b;
+    b.layout = BindingLayout::Nmx2Int8WeightKN;
+    b.element_type = BindingElementType::I8;
+    b.hemisphere_mask = 2;
+    b.slices = {2};
+    b.shape = {32, 7 * 32};
+    b.byte_size = 7 * 1024;
+    b.bank = b.address_stride = 1;
+    b.paged_weight = true;
+    b.page_count = 2;
+    b.instruction_count = b.page_rows = 160;
+    b.page_granularity = 32;
+    b.page_bank_count = b.page_role_group_count = 1;
+    b.page_items_per_slice_group = 5;
+    b.page_storage_slices = b.slices;
+    b.page_banks = {1, 1};
+    b.page_slice_group_bases = {0, 0};
+    b.page_base_rows = {0, 0};
+    b.page_slice_group_counts = {1, 1};
+    b.page_row_counts = {160, 64};
+    auto striped = b;
+    striped.page_storage_slices = {2, 3, 4, 5};
+    striped.page_role_group_count = 4;
+    striped.page_items_per_slice_group = 2;
+    striped.page_slice_group_counts = {4, 2};
+    std::vector<std::uint8_t> data(b.byte_size);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 17 + i / 1024);
+    for (unsigned p : {0u, 1u}) {
+        const auto flat = pack_weight_binding_page(b, p, data, {});
+        const auto image = pack_weight_binding_page(striped, p, data, {});
+        const Nmx2Page page(b.page_row_counts[p], 4);
+        require(flat.data == image.data && image.segments.size() == (p ? 2 : 4), "changed payload");
+        unsigned row = 0;
+        for (unsigned i = 0; i < image.segments.size(); ++i) {
+            const auto& s = image.segments[i];
+            require(s.slice == 2 + i && s.hemisphere == 1 && !s.base_row && s.byte_offset == row * 32 &&
+                    s.vector_count == (!p && !i ? 64 : 32), "wrong split");
+            for (unsigned j = 0; j < s.vector_count; j += 32)
+                require(page.slice_for(row + j) == i && page.begin(i) == row, "wrong MEM read");
+            row += s.vector_count;
+        }
+        require(row * 32 == image.data.size(), "incomplete page");
+    }
+    const auto rejects = [&](BinaryBinding malformed) {
+        try { (void)pack_weight_binding_page(malformed, 0, data, {}); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto bad = striped;
+    bad.page_storage_slices.back() = 2;
+    require(rejects(bad), "aliased stripe accepted");
+    bad = striped;
+    bad.page_slice_group_counts[0] = 3;
+    require(rejects(bad), "missing stripe accepted");
+    bad = striped;
+    bad.page_row_counts[0] -= 1;
+    require(rejects(bad), "misaligned tile accepted");
+}
+
+void test_parallel_weight_preloads()
+{
+    if (!AxiProfile::distributed || !hw::config::kDdrBankTiming ||
+        hw::kPhysicalVectorBytes != 32 || hw::kC2cStreamsPerDirection != 8 ||
+        hw::kMemSliceColumns < 8 || hw::kSramDepthRows < 8192)
+        return;
+
+    test_weight_page_partition();
+    // Target and lifetime guards, independent of any model or binding name.
+    WeightPrefetchPlan a, b;
+    a.pre_execution = b.pre_execution = true;
+    auto x = timing_page(), y = x;
+    auto pairable = [&] { return can_pair_weight_preloads(a, x, b, y, 8); };
+    y.segments[0].base_row += 32;
+    require(!pairable(), "same MEM queue must stay ordered even for disjoint rows");
+    --y.segments[0].slice;
+    require(pairable(), "independent preloads cannot share one image");
+    require(!can_pair_weight_preloads(a, x, b, y, 1), "one port accepted two lanes");
+    ++b.release_cycle;
+    require(!pairable(), "different consumer lifetimes paired");
+    --b.release_cycle;
+    b.pre_execution = false;
+    require(!pairable(), "in-program page entered standalone DMA");
+    b.pre_execution = true;
+    y.segments[0].row_index.row_limit = 1;
+    require(!pairable(), "indexed load entered paired DMA");
+    x.segments.assign(4, timing_page().segments.front());
+    y = x;
+    for (unsigned i = 0; i < 4; ++i) {
+        x.segments[i].slice = static_cast<std::uint16_t>(i);
+        y.segments[i].slice = static_cast<std::uint16_t>(4 + i);
+    }
+    require(pairable() && !can_pair_weight_preloads(a, x, b, y, 7), "wrong striped lane budget");
+    y.segments.back().slice = 1;
+    require(!pairable(), "non-leading queue alias accepted");
+
+    BinaryProgram program;
+    a.regions.push_back({1, 2, 3, 0, 7680, false});
+    a.bytes[1] = 7680 * hw::kPhysicalVectorBytes;
+    std::vector<WeightPrefetchPlan> plans{a};
+    schedule_weight_prefetches(program, plans);
+    require(plans.front().pre_execution && plans.front().transfer_end_cycle ==
+                7680 + hw::kMemEastBoundaryStreamRegisterColumn + hw::kTileRows + 1,
+            "single target was costed at full fabric width");
+
+    // Same total payload for all lane counts. Include the first descriptor,
+    // every MEM commit and the final drain, with no host SRAM initialization.
+    constexpr std::size_t total = 7680;
+    constexpr auto side = Hemisphere::West;
+    constexpr auto bytes = total * hw::kPhysicalVectorBytes;
+    for (std::size_t lanes : {1, 2, 3, 4, 8}) {
+        const auto rows = total / lanes;
+        auto system = std::make_unique<C2cDmaSystem>();
+        auto& ddr = system->ddr4();
+        C2cWeightPager pager(*system);
+        C2cWeightPage page{0, 1};
+        const auto payload = [](std::size_t i) {
+            auto result = make_vector(static_cast<std::uint8_t>(i * 19));
+            result.payload[0][0] = static_cast<std::uint8_t>(i >> 8);
+            return result;
+        };
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+            const auto base = lane * rows * hw::kPhysicalVectorBytes;
+            page.segments.push_back({side, static_cast<std::uint16_t>(lane), 1, 0,
+                static_cast<std::uint16_t>(lane), base, static_cast<std::uint32_t>(rows)});
+            for (std::size_t r = 0; r < rows; ++r)
+                ddr.initialize_vector(base + r * hw::kPhysicalVectorBytes, payload(lane * rows + r));
+        }
+        pager.enqueue(page);
+        const auto& streams = pager.stats().rx_streams[hemisphere_index(side)];
+        require(streams.size() == lanes, "wrong active D port count");
+        std::size_t ticks = 0, concurrent = 0, peak = 0;
+        std::array<std::size_t, 8> writes{}, first{}, last{};
+        std::size_t tight = 0;
+        while (!pager.ready() || !system->can_load_program()) {
+            require(++ticks < 16 * total, "parallel load timed out");
+            pager.tick();
+#if FTLPU_DETAILED_DMA
+            tight += ddr.available() < AxiProfile::burst;
+#endif
+            std::size_t issued = 0;
+            for (std::size_t lane = 0; lane < lanes; ++lane) {
+                const auto q = InstructionControlUnit::mem_queue(side, lane, 1);
+                const auto count = system->chip().icu().mem_iq(q).synchronized_issued_count();
+                require(count == writes[lane] || count == writes[lane] + 1, "MEM write rate");
+                if (count != writes[lane]) {
+                    if (!writes[lane]) first[lane] = ticks;
+                    last[lane] = ticks;
+                }
+                issued += count - writes[lane];
+                writes[lane] = count;
+            }
+            concurrent += issued > 1;
+            peak = std::max(peak, issued);
+        }
+        require(ddr.read_bytes_transferred() == bytes && pager.stats().bytes == bytes,
+                "DDR payload size mismatch");
+        require(lanes == 1 || concurrent > 0, "independent MEM writes serialized");
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+            require(streams[lane] == AxiProfile::data_sr(lane) && writes[lane] == rows,
+                    "bad route or MEM count");
+            for (std::size_t r = 0; r < rows; ++r) {
+                const auto expected = payload(lane * rows + r);
+                for (std::size_t t = 0; t < hw::kTileRows; ++t)
+                    for (std::size_t j = 0; j < hw::kLanesPerTile; ++j)
+                        require(system->chip().read_mem_sram_lane_byte(side, lane, 1, t, r, j)
+                                    == expected.payload[t][j], "bad data in destination SRAM");
+            }
+        }
+        const double rate = double(bytes) * ddr.config().lpu_clock_hz / ticks;
+        std::cout << "West lanes=" << lanes << " bytes=" << bytes << " cycles=" << ticks
+                  << " GB/s=" << rate / 1e9 << " DDR%=" << 100 * rate / ddr.config().peak_bandwidth_bytes_per_second
+                  << " concurrent_writes_cycles=" << concurrent << " peak_writes=" << peak
+                  << " below_burst_capacity=" << tight << " first-last=";
+        for (std::size_t lane = 0; lane < lanes; ++lane)
+            std::cout << (lane ? "," : "") << first[lane] << '-' << last[lane];
+        std::cout << '\n';
+        pager.retire();
+    }
 }
 
 BinaryProgram common_paging_program()
@@ -603,6 +790,7 @@ void test_common_paging_linker()
 
 } // namespace
 int main() try {
+    test_parallel_weight_preloads();
     test_planar_input_batch();
     test_distributed_data_routes();
     test_native_overlap_prefix();

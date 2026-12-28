@@ -285,10 +285,6 @@ struct AttentionEmitter {
             auto &s=t.spec;
             s.activation=x;
             s.result=y;
-            // Independent page destinations. Four scale bytes per weight
-            // occupy the opposite bank, separate from all activation edges.
-            s.weight.slice=20+i;
-            s.scale={20+4*i,1-s.weight.bank,0};
             return t;
         };
         OperatorMap local;

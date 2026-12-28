@@ -12,6 +12,8 @@
 #include "ftlpu/compiler/Dialect/Plan/Analysis/resident_matmul.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/moe_matmul.hpp"
 #include "ftlpu/compiler/Target/native_projection.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #endif
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/raw_ostream.h"
@@ -21,6 +23,35 @@ mlir::LogicalResult prepare_native_kernel(mlir::func::FuncOp function);
 namespace {
 namespace fs = std::filesystem;
 using Function = mlir::func::FuncOp;
+
+#if FTLPU_HAS_NMX2_PROJECTION
+// In the resident attention ABI, West 20..47 stores seven FP32 scales.
+// Reserve the opposite bank in disjoint groups, allowing Gate and Up to
+// occupy independent D ports even when both pages are prefetched together.
+void bindAttentionWeightGroups(Function f, mlir::ArrayAttr plans, const target::LPUTargetModel& model) {
+    using namespace plan::resident;
+    bool paged = false, quantized = true;
+    unsigned count = 0;
+    for (auto item : plans) {
+        for (auto attr : mlir::cast<mlir::DictionaryAttr>(item).getAs<mlir::ArrayAttr>("stages")) {
+            auto cfg = mlir::cast<mlir::DictionaryAttr>(attr);
+            quantized &= flag(cfg, "quantized");
+            paged |= number(cfg, "pages") > 1 || number(cfg, "m") > number(cfg, "stripe_rows");
+            ++count;
+        }
+    }
+    constexpr auto width = software::runtime::Nmx2Page::max_slices;
+    const bool striped = paged && quantized && AxiProfile::distributed &&
+        hw::kMemSlicesPerGroup == width && hw::kMemSliceColumns >= 20 + width * count &&
+        model.streams().c2c_streams_per_direction >= 2 * width && AxiProfile::data_ports >= 2 * width;
+    const unsigned slices = striped ? width : 1;
+    mlir::Builder b(f.getContext());
+    llvm::SmallVector<int64_t> bases;
+    for (unsigned i = 0; i < count; ++i) bases.push_back(20 + slices * i);
+    f->setAttr("ftlpu.weight_page_slices", b.getI64IntegerAttr(slices));
+    f->setAttr("ftlpu.weight_slice_bases", b.getDenseI64ArrayAttr(bases));
+}
+#endif
 
 mlir::DictionaryAttr residentMatmuls(Function f, const PlanPassOptions& options) {
 #if FTLPU_HAS_NMX2_PROJECTION
@@ -254,6 +285,7 @@ struct PlanToTensor final : mlir::PassWrapper<PlanToTensor,mlir::OperationPass<F
                     plan::bindNativeFunction(*saved,f);
                     f->setAttr("ftlpu.bound_native_tensor",mlir::UnitAttr::get(ctx));
                     f->setAttr("ftlpu.bound_nmx2_attention",attention);
+                    bindAttentionWeightGroups(f,attention,*model);
                     f->setAttr("ftlpu.nmx2_weight_bank",
                                mlir::Builder(f.getContext()).getI64IntegerAttr(weightBank < 0 ? 0 : weightBank));
                     return;

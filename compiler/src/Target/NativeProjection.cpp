@@ -10,6 +10,8 @@
 #include "ftlpu/compiler/Target/attention_program.hpp"
 #include "ftlpu/compiler/Target/command_binary.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Builders.h"
 

@@ -160,7 +160,7 @@ const auto splitClosingPair=[&](size_t i,I advance) {
   const auto &ddr=s.target.external_memory();
   const auto &mem=s.target.memory();
   const I credits=std::min<I>(ddr.ddr_request_queue_depth,
-      mem.hemispheres*mem.w8a16_weight_slice_count*ddr.dma_fifo_depth_vectors);
+      mem.hemispheres*mem.w8a16_weight_slice_count*fc::plan::projection_transfer::dataRxDepth(ddr));
   const I lead=ddr.ddr_read_latency_cycles+fc::schedule::HoldPageTraffic::prefill(
       credits,mem.bytes_per_word,ddr.lpu_clock_mhz,ddr.ddr_peak_bandwidth_mbytes_per_second);
   const I slack=std::max<I>(0,left.stop-prev.release)+lead;

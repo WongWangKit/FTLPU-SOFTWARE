@@ -2,7 +2,8 @@
 // This advances only the next DMA event. The runtime still derives the RX
 // event from every physical SR and MEM lease, including old-page reads.
 auto prefillSuccessor=[&]() {
-  const I credits=std::min<I>(ddr.ddr_request_queue_depth,channels*ddr.dma_fifo_depth_vectors);
+  const I credits=std::min<I>(ddr.ddr_request_queue_depth,
+      channels*fc::plan::projection_transfer::dataRxDepth(ddr));
   const I lead=Traffic::prefill(credits,word,ddr.lpu_clock_mhz,ddr.ddr_peak_bandwidth_mbytes_per_second);
   if(!lead || mixedWeightSources.empty())return;
   // Only short pages with a full transfer's worth of spare time. After

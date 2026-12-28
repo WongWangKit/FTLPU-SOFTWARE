@@ -1,16 +1,18 @@
 # LPU32 详细 DMA 联调
 
-固定 LPU32 配置的 Qwen2.5、Qwen3、GDN 实测和 DeepSeek 编译限制见 [Prefill 和 Decode 迁移对照](lpu32_dma_regression.zh-CN.md)。
+当前 D 口接收时序与完整指标见 [RX128 修正前后对照](lpu32_dma_rx.zh-CN.md)。初次迁移、旧 FIFO16 模型和 DeepSeek 编译限制见 [Prefill 和 Decode 迁移对照](lpu32_dma_regression.zh-CN.md)。
 
 本次适配从 SOFTWARE `dd48a4f` 开始，配套 CModel 从 `e0a63a7` 开始的 `codex/dma-hz-port` 改动。默认关闭详细 DMA，沿用原有硬件 JSON。编译器、运行时和 CModel 必须使用同一份配置及相同开关重建。启用详细模式后重新生成程序、计划和物理排程。
 
 | 构建选项 | 运行行为 |
 |---|---|
 | `FTLPU_DETAILED_DMA=OFF` | 沿用原 DMA 和装载入口，保留原传输 ABI。`FTLPU_DDR_TIMING` 可按原配置选 FLAT、BANKED 或 AUTO，MAX 也使用此模式。 |
-| `FTLPU_DETAILED_DMA=ON`、`FTLPU_DDR_TIMING=BANKED` | 支持现有 rtl-lpu32 和 lpu32。它们分别有每 Bank 2048 和 8192 行，均为 32 B 向量、500 MHz、51.2 GB/s、256 项和 FIFO16。SOFTWARE 默认选用 lpu32。 |
+| `FTLPU_DETAILED_DMA=ON`、`FTLPU_DDR_TIMING=BANKED` | 支持现有 rtl-lpu32 和 lpu32。它们分别有每 Bank 2048 和 8192 行，均为 32 B 向量、500 MHz、51.2 GB/s、256 个 DDR 请求项。D RX 每口共享 128 格，I RX 与 D TX 各 16 格。SOFTWARE 默认选用 lpu32。 |
 | 详细模式配 FLAT、无法解析为 BANKED 的 AUTO 或 MAX | 配置阶段拒绝。MAX 的 320 B 向量仍沿用主线按条带分配 DDR 地址的逻辑。 |
 
 详细模式下，16 个数据端口和 4 条指令链竞争同一 DDR。每拍控制器最多服务 16 个请求，实际字节数还受通道预算、Bank 和端口状态限制。规划器通过 `projection_transfer.hpp` 的读请求采样估计搬运成本，保留 90% 调度效率字段。控制器直接使用物理带宽，不重复乘效率。
+
+旧配置的 `external_memory.dma_fifo_depth_vectors=16` 保持不变。详细模式下，Plan 的搬运采样、Schedule 的预取估算、运行时的 D 口检查及 CModel 统一按 `AxiProfile` 的 D RX 容量执行。两个读上下文共用同一份预算，不能再叠加 16 格。数据布局、指令格式和外存峰值均未变。重新编译时估算变化可能影响候选选择，比较时应核对实际执行镜像。
 
 ## 编译和验收
 

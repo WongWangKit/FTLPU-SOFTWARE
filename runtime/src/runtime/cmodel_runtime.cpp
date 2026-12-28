@@ -487,7 +487,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
             throw std::invalid_argument("distributed DMA image SRAM depth or clock mismatch");
         if (c2c_system_)
             for (auto side : {Hemisphere::East, Hemisphere::West})
-                if (c2c_system_->dma(side).fifo_depth_vectors() != hw::config::kDmaFifoDepthVectors)
+                if (c2c_system_->dma(side).fifo_depth_vectors() != AxiProfile::data_rx_beats)
                     throw std::invalid_argument("distributed DMA runtime FIFO depth mismatch");
     }
     validate_binary_barriers(program);

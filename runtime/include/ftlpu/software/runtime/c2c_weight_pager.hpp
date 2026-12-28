@@ -56,6 +56,8 @@ struct C2cWeightPageStats {
     std::size_t ready_cycle{0};
     std::size_t vectors{0};
     std::size_t bytes{0};
+    // Distinct routes in the emitted standalone packets, not the candidate pool.
+    std::array<std::vector<std::uint16_t>, hw::kHemispheres> rx_streams{};
 };
 
 IcuLocation queue_sync_location(QueueKind kind, std::size_t index, std::size_t logical_mxms);

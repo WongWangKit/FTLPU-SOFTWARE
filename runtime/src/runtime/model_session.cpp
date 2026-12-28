@@ -16,6 +16,8 @@
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "stored_ddr_binding.hpp"
 #include "weight_ddr_layout.hpp"
+#include "weight_preload.hpp"
+#include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 
 #include <algorithm>
@@ -1716,7 +1718,23 @@ ModelSession::build_executable_weight_pages(
     plans[index] = transfers[index].plan;
   schedule_weight_prefetches(program, plans, runtimeHardware);
   for (std::size_t index = 0; index < plans.size(); ++index) {
-    transfers[index].plan = plans[index];
+    auto& plan = plans[index];
+    if (plan.pre_execution) {
+      // Packed segments now have exact lane assignments. Account for the
+      // busiest route even if several fragments share the same MEM queue.
+      std::array<std::array<std::uint64_t, hw::kC2cStreamsPerDirection>, hw::kHemispheres> loads{};
+      for (const auto& segment : transfers[index].page.segments)
+        loads[hemisphere_index(segment.hemisphere)][segment.stream] += segment.vector_count;
+      std::uint64_t duration = 0;
+      for (const auto& side : loads) {
+        const auto active = std::ranges::count_if(side, [](auto n) { return n != 0; });
+        if (active)
+          duration = std::max(duration, std::ranges::max(side) +
+              hw::kMemEastBoundaryStreamRegisterColumn + hw::kTileRows + active);
+      }
+      plan.transfer_end_cycle = plan.start_cycle + duration;
+    }
+    transfers[index].plan = plan;
     // The compiler-authored MEM_WRITE_SYNC packets and the runtime-authored
     // C2C RX packets must use the same lane-to-West-SR mapping.  Leaving the
     // page at its default contiguous range would make RX drive W24..31 while
@@ -1831,9 +1849,33 @@ void ModelSession::prepare_executable_weight_pages(
 void ModelSession::execute_executable_weight_preloads(const BinaryProgram& program) {
   const auto pageLoads = build_common_page_load_ranges(program);
   CommonPageStorageValidator storageProof(program);
-  for (ExecutableWeightTransfer &transfer : executable_weight_transfers_) {
-    if (!transfer.plan.pre_execution || transfer.ready_before_execution)
+  const auto eligible = [&](const ExecutableWeightTransfer& item) {
+    return !item.ready_before_execution && item.uses.size() == 1 &&
+           is_nmx2_int8(find_binding(program, BindingAccess::Input,
+                                    item.uses.front().binding_index).layout);
+  };
+  auto& transfers = executable_weight_transfers_;
+  for (std::size_t i = 0; i < transfers.size(); ++i) {
+    auto& first = transfers[i];
+    if (!first.plan.pre_execution || first.ready_before_execution)
       continue;
+
+    // Preserve both binding records for residency validation and page stats.
+    // Only the standalone packet image and its physical time interval are shared.
+    auto* next = i + 1 < transfers.size() ? &transfers[i + 1] : nullptr;
+    std::optional<ExecutableWeightTransfer> batch;
+    if (!program.common_barrier_protocol && next && eligible(first) && eligible(*next) &&
+        first.uses.front().binding_index != next->uses.front().binding_index &&
+        can_pair_weight_preloads(first.plan, first.page, next->plan, next->page,
+                                 program.hardware.c2c_streams_per_direction)) {
+      batch.emplace(first);
+      batch->uses.push_back(next->uses.front());
+      batch->page.segments.insert(batch->page.segments.end(),
+          next->page.segments.begin(), next->page.segments.end());
+      for (std::size_t side = 0; side < hw::kHemispheres; ++side)
+        batch->plan.bytes[side] += next->plan.bytes[side];
+    }
+    auto& transfer = batch ? *batch : first;
     if (program.common_barrier_protocol) {
       std::vector<std::uint32_t> ownerBindings;
       std::uint64_t pageRelease = 0;
@@ -1850,7 +1892,8 @@ void ModelSession::execute_executable_weight_preloads(const BinaryProgram& progr
     weight_pager_->enqueue(transfer.page);
     pre_execution_icu_programs_.push_back(
         weight_pager_->last_enqueued_program());
-    ++stats_.weight_page_prefetches;
+    stats_.weight_page_prefetches += batch ? 2 : 1;
+    transfer.fence.rx_streams = weight_pager_->stats().rx_streams;
     std::size_t vectors = 0;
     for (const C2cWeightSegment &segment : transfer.page.segments)
       vectors += segment.vector_count;
@@ -1874,7 +1917,17 @@ void ModelSession::execute_executable_weight_preloads(const BinaryProgram& progr
       verify_c2c_weight_page_residency(*c2c_system_, transfer.page);
     record_weight_page_trace(transfer);
     weight_pager_->retire();
-    transfer.ready_before_execution = true;
+    if (!batch) {
+      first.ready_before_execution = true;
+    } else {
+      for (auto* item : {&first, next}) {
+        item->ready_before_execution = true;
+        item->trace_recorded = transfer.trace_recorded;
+        item->actual_start_cycle = transfer.actual_start_cycle;
+        item->actual_transport_ready_cycle = transfer.actual_transport_ready_cycle;
+        item->actual_ready_cycle = transfer.actual_ready_cycle;
+      }
+    }
   }
 }
 
@@ -2455,7 +2508,7 @@ void ModelSession::record_weight_page_trace(
     if (transfer.plan.bytes[side] == 0)
       continue;
     const char *sideName = side == 0 ? "E" : "W";
-    const auto &streams = transfer.fence.common_stop_cycle
+    const auto &streams = !transfer.fence.rx_streams[side].empty()
         ? transfer.fence.rx_streams[side] : transfer.page.fabric_streams;
     const auto bandwidth = std::uint64_t(streams.empty() ? c2cStreamCount : streams.size())
                            * c2c_bytes_per_stream_per_cycle_;
@@ -2476,6 +2529,8 @@ void ModelSession::record_weight_page_trace(
            << " bytes=" << transfer.plan.bytes[side]
            << " bandwidth=" << bandwidth << "B/cycle"
            << " fabric_streams=" << fabricStreams.str()
+           << " candidate_lanes=" << (transfer.page.fabric_streams.empty()
+                                       ? c2cStreamCount : transfer.page.fabric_streams.size())
            << " consumer_cycle=" << transfer.plan.ready_cycle
            << " transport_ready=" << transportReady
            << " actual_ready=" << *transfer.actual_ready_cycle
@@ -2501,6 +2556,10 @@ void ModelSession::record_weight_page_trace(
     else
       detail << (transfer.fence.scheduled_start_cycle < transfer.plan.ready_cycle
                      ? "overlap" : "serialized");
+    if (transfer.plan.pre_execution && !transfer.inter_invocation_lookahead &&
+        transportReady > *transfer.actual_start_cycle)
+      detail << " payload_bytes_per_cycle=" << double(transfer.plan.bytes[side]) /
+                    double(transportReady - *transfer.actual_start_cycle);
     if (transfer.model_page_index)
       detail << " scope=model invocation_page="
              << *transfer.model_page_index;

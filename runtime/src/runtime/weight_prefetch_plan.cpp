@@ -1,5 +1,5 @@
 #include "ftlpu/software/runtime/c2c_packet_routes.hpp"
-#include "ftlpu/software/runtime/native_projection.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 
 #include <algorithm>
@@ -62,6 +62,14 @@ std::vector<WeightResidencyRegion> binding_regions(
     if (pagePlacement.bank != bank)
         throw std::logic_error(
             "weight-page use bank differs from its physical placement");
+    if (striped_nmx2_page(binding, pagePlacement)) {
+        const auto parts = nmx2_page_partition(binding, pagePlacement);
+        std::vector<WeightResidencyRegion> regions;
+        for (std::uint32_t i = 0; i < parts.size(); ++i)
+            regions.push_back({bank, binding.hemisphere_mask, binding.page_storage_slices[i],
+                0, parts.rows(i), false});
+        return regions;
+    }
     std::vector<std::uint16_t> slices;
     if (!binding.page_storage_slices.empty()) {
         const std::size_t groupWidth = binding.slices.empty()
@@ -552,6 +560,12 @@ void schedule_weight_prefetches(const BinaryProgram& program,
                 native_mem_release_before(program, plan));
         plan.pre_execution = canPreload;
         if (plan.pre_execution) {
+            // A single resident target owns one synchronized MEM queue.
+            // Candidate routes are not parallel ingress into that queue.
+            // Keep the DDR completion time out of the logical ICU calendar.
+            if (plan.regions.size() == 1 && !plan.regions.front().wildcard_slice)
+                durations[index] = (sideBytes + bytesPerLane - 1) / bytesPerLane
+                    + hw::kMemEastBoundaryStreamRegisterColumn + hw::kTileRows + 1;
             plan.transfer_end_cycle = durations[index];
         }
     }

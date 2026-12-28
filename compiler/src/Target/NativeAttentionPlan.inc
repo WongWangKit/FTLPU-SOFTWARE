@@ -166,6 +166,11 @@ DictionaryAttr attentionStreamBindings(func::FuncOp f) {
     SmallVector<int64_t> weights;
     for(auto op:ops)weights.push_back(arg(op.getRhs()));
     config.set("weights",b.getDenseI64ArrayAttr(weights));
+    for (auto name:{"weight_page_slices","weight_slice_bases"}) {
+        auto bound=f->getAttr(std::string("ftlpu.")+name);
+        if (!bound) throw std::invalid_argument("missing attention weight placement");
+        config.set(name,bound);
+    }
     config.set("bias",b.getDenseI32ArrayAttr(p.bias));
     config.set("input",b.getI64IntegerAttr(p.input));
     config.set("heads",b.getI64IntegerAttr(p.heads));
@@ -224,6 +229,11 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
        p.past!=cacheOption(module,"ftlpu.decode_past_len"))
         throw std::invalid_argument("resident Stream KV cache policy mismatch");
     unsigned weightBank=U(f->getAttrOfType<IntegerAttr>("ftlpu.nmx2_weight_bank").getInt());
+    const auto width=config.getAs<IntegerAttr>("weight_page_slices");
+    const auto bases=config.getAs<DenseI64ArrayAttr>("weight_slice_bases");
+    if (!bases || bases.size()!=weights.size() || !width ||
+        (width.getInt()!=1 && width.getInt()!=rt::Nmx2Page::max_slices))
+        throw std::invalid_argument("invalid resident attention weight slice count");
     for (auto item:plans) {
         auto record=cast<DictionaryAttr>(item);
         auto stages=record.getAs<ArrayAttr>("stages");
@@ -235,7 +245,13 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
         for (auto s:stages) {
             const auto index=p.projections.size();
             auto task=decodeStage(cast<DictionaryAttr>(s),streams(record),U(mm::resident_units.unit(1)));
-            task.spec.weight.bank=weightBank;
+            task.spec.page_slices=U(width.getInt());
+            if (task.spec.page_slices>1 && (!task.spec.int8_weight || !AxiProfile::distributed))
+                throw std::invalid_argument("striped attention requires distributed INT8 pages");
+            if (index>=bases.size() || bases[index]!=20+index*task.spec.page_slices)
+                throw std::invalid_argument("invalid resident attention weight group");
+            task.spec.weight={U(bases[index]),weightBank,0};
+            task.spec.scale={20+4*U(index),1-weightBank,0};
             if(index>=weights.size() || weights[index]<0 || weights[index]>=f.getNumArguments())
                 throw std::invalid_argument("invalid attention weight port");
             p.projections.push_back({U(weights[index]),task});

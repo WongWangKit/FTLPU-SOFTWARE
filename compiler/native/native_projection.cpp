@@ -4,6 +4,7 @@
 #include "ftlpu/sxm/config.hpp"
 #include "ftlpu/compiler/Native/native_projection.hpp"
 #include "ftlpu/software/runtime/stream_timing.hpp"
+#include "ftlpu/software/runtime/nmx2_page.hpp"
 #include "ftlpu/software/runtime/vxm_top512_program.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 #include "ftlpu/compiler/Native/matmul_plan.hpp"
@@ -75,7 +76,11 @@ void validate_projection(const NativeProjection& spec, bool paged = false)
         throw std::invalid_argument("NMX2 BF16 direct weights require unit rhs_scale");
     check_placement(x, 2, blocks * m);
     const U physical_rows = static_cast<U>(weights(spec).weight_rows());
-    check_placement(w, weight_bytes, paged ? std::min(depth, physical_rows) : physical_rows);
+    if (!spec.page_slices || spec.page_slices > Nmx2Page::max_slices ||
+        (spec.page_slices > 1 && (!spec.int8_weight || w.row)))
+        throw std::invalid_argument("invalid NMX2 weight slice reservation");
+    const U reserved = std::max(weight_bytes, spec.page_slices);
+    check_placement(w, reserved, paged ? std::min(depth, physical_rows) : physical_rows);
     check_placement(y, bytes, groups * m);
     // Each plane has its own MEM queue. Sharing one would require merging
     // its read and write runs and proving address lifetimes.
@@ -84,11 +89,11 @@ void validate_projection(const NativeProjection& spec, bool paged = false)
     };
     if (spec.int8_weight) {
         check_placement(spec.scale, 4, 1);
-        if (conflict(spec.scale, 4, x, 2) || conflict(spec.scale, 4, w, 1) ||
+        if (conflict(spec.scale, 4, x, 2) || conflict(spec.scale, 4, w, reserved) ||
             conflict(spec.scale, 4, y, bytes))
             throw std::invalid_argument("NMX2 scale aliases a data queue");
     }
-    if (conflict(x, 2, w, weight_bytes) || conflict(x, 2, y, bytes) || conflict(w, weight_bytes, y, bytes))
+    if (conflict(x, 2, w, reserved) || conflict(x, 2, y, bytes) || conflict(w, reserved, y, bytes))
         throw std::invalid_argument("NMX2 projection requires distinct MEM queues");
 }
 
@@ -157,9 +162,17 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
             for (U b = 0; b < weight_bytes; ++b) {
                 const U stream = spec.int8_weight ? mxm.weight_q_stream :
                                  b ? rtl::Config::raw_weight_hi : rtl::Config::raw_weight_lo;
-                emit("weight", w.slice + b, w.bank, MemInstruction::Read(w.row + g * k + block * tile - window.weight_begin,
+                U slice = w.slice + b;
+                U row = g * k + block * tile - window.weight_begin;
+                if (window.weight_end && spec.page_slices > 1) {
+                    const Nmx2Page page(window.weight_end - window.weight_begin, spec.page_slices);
+                    const auto part = page.slice_for(row);
+                    slice += part;
+                    row -= page.begin(part);
+                }
+                emit("weight", slice, w.bank, MemInstruction::Read(w.row + row,
                      StreamId::East(stream)).with_delay3(),
-                     panel.load - distance + (w.slice + b) / hw::kMemSlicesPerGroup, tile, 1);
+                     panel.load - distance + slice / hw::kMemSlicesPerGroup, tile, 1);
             }
             for (U b = 0; b < 2; ++b) {
                 emit("activation", x.slice + b, x.bank, MemInstruction::Read(x.row + block * x_stride + window.row,
@@ -212,15 +225,21 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
         weight.instruction_count = weight.page_rows = page_rows;
         weight.page_count = (rows + page_rows - 1) / page_rows;
         weight.page_granularity = tile;
-        weight.page_role_group_count = weight.page_bank_count = 1;
-        weight.page_items_per_slice_group = page_rows / tile;
+        weight.page_bank_count = 1;
+        weight.page_role_group_count = spec.page_slices;
+        weight.page_items_per_slice_group = Nmx2Page(page_rows, spec.page_slices).rows(0) / tile;
         weight.page_storage_slices = weight.slices;
+        for (U i = 1; i < spec.page_slices; ++i)
+            weight.page_storage_slices.push_back(static_cast<std::uint16_t>(spec.weight.slice + i));
         weight.page_banks.assign(weight.page_count, weight.bank);
         weight.page_slice_group_bases.assign(weight.page_count, 0);
-        weight.page_slice_group_counts.assign(weight.page_count, 1);
         weight.page_base_rows.assign(weight.page_count, 0);
-        for (U base = 0; base < rows; base += page_rows)
-            weight.page_row_counts.push_back(std::min(page_rows, rows - base));
+        for (U base = 0; base < rows; base += page_rows) {
+            const U count = std::min(page_rows, rows - base);
+            weight.page_row_counts.push_back(count);
+            weight.page_slice_group_counts.push_back(
+                static_cast<std::uint16_t>(Nmx2Page(count, spec.page_slices).size()));
+        }
     }
     program.bindings.push_back(std::move(weight));
     if (spec.int8_weight) {

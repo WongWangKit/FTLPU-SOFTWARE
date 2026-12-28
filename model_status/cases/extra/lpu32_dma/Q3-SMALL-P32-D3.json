@@ -1,0 +1,65 @@
+{
+  "sheet": "LPU32 DMA",
+  "order": 12,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-28",
+    "blocker": "",
+    "next_action": "复核单页分片与多路 DMA 的流水证据，本条仅覆盖合成用例。",
+    "reviewer": "",
+    "software": "0a844b2 + dirty (codex/dma-hz-port)",
+    "cmodel": "4bfa3f5 + dirty (codex/dma-hz-port)",
+    "evidence": "docs/lpu32_striped_preload.zh-CN.md · tmp/dma28-p3/verified/final/chain",
+    "icu": "tmp/dma28-p3/verified/final/chain/prefill/result.runtime.ftlpu / tmp/dma28-p3/verified/final/chain/decode1/result.runtime.ftlpu / tmp/dma28-p3/verified/final/chain/decode2/result.runtime.ftlpu / tmp/dma28-p3/verified/final/chain/decode3/result.runtime.ftlpu",
+    "command": "python -X utf8 -B compiler/tests/triton_qwen_cache_device_test.py --target-config $cfg --compile \"$build/compiler/ftlpu-compile.exe\" --runner \"$build/runtime/compiled_stage_file_runner.exe\" --exporter \"$build/runtime/ftlpu_icu_program_export.exe\" --native-only --decode-steps 3 --output-dir \"$out/chain\"",
+    "mac": "0.861292% / 0.946697%"
+  },
+  "data": {
+    "id": "Q3-SMALL-P32-D3",
+    "model": "Qwen3 缩小夹具",
+    "scope": "单会话连续执行 prefill+3decode",
+    "shape": "B1 S32+1+1+1 H128 Q2 KV1 D128 I256 C64",
+    "target": "LPU32 mem-buffered · 8192 行 · BANKED · D RX128",
+    "precision": "合成 W8A16，BF16 激活和 KV，FP32 累加",
+    "result": "设备数值通过，分片优化前后输出和持久状态逐字节一致",
+    "error": 7.549321162514389e-05,
+    "cosine": null,
+    "cycles": 422795,
+    "mxm": "1.042586% / 1.145968%",
+    "vxm": "0.341773% / 0.375663%",
+    "timing": "外存数据等待 37648 拍，iMEM 装载与启动 120270 拍，净窗口扣除启动后 264383 拍，段间回读 494 拍，末次诊断回读另计 62 拍。",
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "总周期 422795 → 422795，数据等待 37648 → 37648。有效槽拍 MXM 8816，VXM 23120。 无 Gate/Up 分页，整段 DDR 利用率 3.92% → 3.92%。",
+    "todo": "官方权重、多层和长上下文另验。",
+    "review": "待独立复核",
+    "detail": "输出最大绝对误差 0.00390625 / 0 / 0 / 0，参考 K/V 全部一致。隐藏值 NRMSE 0.00755% / 0.00000% / 0.00000% / 0.00000%，原参考 K/V 不同字数 0 / 0。",
+    "pipeline": "pipeline.csv",
+    "segments": 72,
+    "step2": null,
+    "step3": null,
+    "trace_scope": "首个输入装载至输出与状态就绪 / 调用区间并集扣除无运算等页。2 个 MXM，16 个 VXM 算术槽。",
+    "idle": null,
+    "total_window": 422795,
+    "net_window": 384653
+  },
+  "meta": {
+    "pipeline": {
+      "url": "http://127.0.0.1:8765/tools/pipeline_viewer/index.html?csv=/tmp/dma28-p3/verified/final/chain/pipeline.csv"
+    },
+    "error": {
+      "format": "0.000000%",
+      "comment": [
+        "隐藏值 NRMSE，连续组取各步最大值。",
+        "Codex"
+      ]
+    },
+    "detail": {
+      "comment": [
+        "证据见 docs/lpu32_striped_preload.zh-CN.md 及 tmp/dma28-p3/verified/comparison.json 的 chain/prefill+3decode。",
+        "Codex"
+      ]
+    }
+  }
+}

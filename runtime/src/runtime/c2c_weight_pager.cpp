@@ -1170,6 +1170,9 @@ void C2cWeightPager::enqueue(const C2cWeightPage& page)
         executable_target_abi(last_enqueued_program_.hardware);
     for (const auto& segment : program.segments) {
         const auto side = hemisphere_index(segment.hemisphere);
+        auto& routes = stats_.rx_streams[side];
+        if (std::ranges::find(routes, segment.fabric_stream) == routes.end())
+            routes.push_back(segment.fabric_stream);
         append_c2c_endpoint(find_or_create_queue(last_enqueued_program_,
             QueueKind::C2cRx, side).commands, segment.rx);
         append_c2c_dma(find_or_create_queue(last_enqueued_program_,
