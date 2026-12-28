@@ -280,7 +280,9 @@ def active_view(book, cases):
     order = {"Qwen4":0, "H3":1, "DeepSeek4.1":2, "DeepSeek4.1 Decode":3}
     book["sheets"] = sorted(sheets, key=lambda x: order.get(x["title"],4 if x["group"] else 5))
     titles = {s["title"] for s in sheets}
+    # Older model families can also have entries in shared compiler sheets.
     selected = [c for c in cases if c["sheet"] in titles and
+                not re.match(r"Qwen[23]\.5\b", str(c["data"].get("model") or "").strip(), re.I) and
                 (c["sheet"] != "H3" or str(c["data"]["target"]).startswith("LPU-MAX"))]
     selected.sort(key=lambda c: order.get(c["sheet"],4))
     for sheet in sheets:
