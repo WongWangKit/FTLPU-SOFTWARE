@@ -13,6 +13,9 @@ std::map<Key,ResidentPin> residentInputs; // logical argument and linear origin
 std::set<Key> consumedResidentInputs;
 std::set<I> retainedInputs;
 std::map<I,I> repeatedInputs;
+// An optional final run may be longer than the prefix groups. Its first
+// row is packed once and stays live for all later rectangular row tiles.
+std::map<I,I> broadcastTailStart;
 std::set<I> consumedRepeats;
 
 void bindResidentInterface(const fs::path &file) {
@@ -71,6 +74,19 @@ void bindResidentInterface(const fs::path &file) {
     I argument=requireNumber(*spec,"argument"),repeat=requireNumber(*spec,"repeat");
     if(repeat<=1 || rows%repeat || !repeatedInputs.emplace(argument,repeat).second)
       throw std::runtime_error("invalid broadcast repetition");
+    if(spec->get("tail_start")) {
+      const I cut=requireNumber(*spec,"tail_start");
+      const I chunk=planner.splitAffineRows?rows/4:rows;
+      // Both descriptors are available for admission during the first
+      // run. Never issue overlapping descriptors on a bank queue.
+      constexpr I budget=ftlpu::hw::kIcuFetchLatencyCycles+
+          ftlpu::hw::kIcuMacroReservoirWords*ftlpu::hw::kIcuMacroImemRequestInitiationIntervalCycles+
+          ftlpu::hw::kIcuMacroAdmissionLookahead;
+      if(cut<=0 || cut>=chunk || cut%repeat || cut<budget ||
+         chunk-cut<budget)
+        throw std::runtime_error("invalid terminal broadcast segment");
+      broadcastTailStart.emplace(argument,cut);
+    }
   }
   if(edge.get("sources"))for(auto &v:array(edge,"sources")) {
     auto spec=v.getAsObject();

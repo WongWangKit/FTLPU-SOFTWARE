@@ -69,6 +69,13 @@ def run(a):
 
         reject("period", "invalid broadcast repetition", lambda j: j["broadcast"][0].update(repeat=3))
         reject("unknown", "unknown resident interface field", lambda j: j.update(single_slot=True))
+        if "tail_start" in json.loads(spec.read_bytes())["broadcast"][0]:
+            reject("partial_segment", "invalid terminal broadcast segment",
+                   lambda j: j["broadcast"][0].update(tail_start=63))
+            reject("missing_segment", "invalid terminal broadcast segment",
+                   lambda j: j["broadcast"][0].update(tail_start=320))
+            reject("different_modalities", "non-uniform affine broadcast",
+                   lambda j: j["broadcast"][0].update(repeat=64))
         reject("unused", "unused resident broadcast argument",
                lambda j: j["broadcast"].append(dict(argument=9999, repeat=16)))
         if name == "msa":

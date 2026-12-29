@@ -114,19 +114,20 @@ void packTerminalColumnFrames() {
       if(col.emit && (col.output!=ftlpu::rtl::Format::Bf16 || !outputs.insert(col.output_pair).second))return;
     }
     if(outputs!=std::set<I>{0,4})return;
-    std::map<I,Op> sampled;
+    std::map<I,std::vector<Op>> sampled;
     std::set<I> result;
     for(auto op:j.ops)if(op!=j.frame) {
       auto m=llvm::cast<MemTransferOp>(op);
       const I side=m.getHemisphere(),sr=m.getPackedStream();
       if(m->hasAttr("delay3") || m->hasAttr("address_binding") || integer(op,"wave_count")<1 ||
          (integer(op,"wave_count")>1 && integer(op,"wave_interval")!=integer(op,"repeat_count")*integer(op,"group_count")) ||
-         integer(op,"repeat_interval")!=1 || integer(op,"repeat_count")*integer(op,"group_count")*integer(op,"wave_count")!=j.rows ||
+         integer(op,"repeat_interval")!=1 || integer(op,"repeat_count")*integer(op,"group_count")*integer(op,"wave_count")>j.rows ||
          (integer(op,"group_count")>1 && integer(op,"group_interval")!=integer(op,"repeat_count")))return;
       if(m.getOpcode()=="read") {
-        if((sr-32)/16!=side || sr<32 || sr>=64 || !sampled.emplace(sr,op).second)return;
+        if((sr-32)/16!=side || sr<32 || sr>=64)return;
+        sampled[sr].push_back(op);
       } else if(m.getOpcode()=="write") {
-        if(sr/2!=(side?0:4) || !result.insert(sr).second)return;
+        if(sr/2!=(side?0:4) || !result.insert(sr).second || endMem(op)-clock(op)!=j.rows)return;
         j.writes.push_back(op);
       } else return;
     }
@@ -143,9 +144,17 @@ void packTerminalColumnFrames() {
       for(I byte=0;byte<2*pairs;++byte) {
         const I sr=32+2*key+byte;
         if(!sampled.count(sr))return;
-        auto op=sampled.at(sr);
+        auto &parts=sampled.at(sr);
+        auto op=parts.front();
+        I next=clock(op);
+        for(auto m:parts) {
+          if(port(m,key/8)!=port(op,key/8) || clock(m)!=next || endMem(m)<=next ||
+             (parts.size()>1 && endMem(m)-clock(m)<refill))return;
+          next=endMem(m);
+          input.reads.push_back(m);
+        }
+        if(next-clock(op)!=j.rows)return;
         ids.push_back(integer(op,"slice"));
-        input.reads.push_back(op);
         sampled.erase(sr);
       }
       auto root=input.reads.front();
@@ -155,10 +164,11 @@ void packTerminalColumnFrames() {
            slices(home)!=ids || field(home,"bank")!=integer(root,"bank") ||
            field(home,"base_row")!=integer(root,"address"))continue;
         if(llvm::all_of(input.reads,[&](Op op){
-             return integer(op,"address")==field(home,"base_row") && integer(op,"bank")==field(home,"bank") &&
-              (integer(op,"repeat_count")-1)*integer(op,"address_stride")+
-              (integer(op,"wave_count")-1)*integer(op,"wave_address_stride")+
-              (integer(op,"group_count")-1)*integer(op,"group_address_stride")<field(home,"instruction_count");
+              const I offset=integer(op,"address")-field(home,"base_row");
+              return offset>=0 && integer(op,"bank")==field(home,"bank") &&
+               offset+(integer(op,"repeat_count")-1)*integer(op,"address_stride")+
+               (integer(op,"wave_count")-1)*integer(op,"wave_address_stride")+
+               (integer(op,"group_count")-1)*integer(op,"group_address_stride")<field(home,"instruction_count");
            }))input.mirrored=true;
       }
       for(auto op:input.reads) {
@@ -230,7 +240,7 @@ void packTerminalColumnFrames() {
       for(auto &in:group[k]->inputs) {
         const I pair=name.at(&in);
         ids[in.key]=pair;
-        for(I byte=0;byte<2*in.pairs;++byte)b.wires[in.reads[byte]]=32+2*pair+byte;
+        for(auto m:in.reads)b.wires[m]=integer(m,"packed_stream")+2*(pair-in.key);
       }
       for(I i=0;i<group[k]->ncol;++i) {
         auto c=group[k]->program.columns[i];
@@ -303,7 +313,7 @@ void packTerminalColumnFrames() {
       auto sr=b.wires.at(op);
       auto queue=port(op,sr>=32?(sr-32)/16:integer(op,"hemisphere"));
       I end=cursor+endMem(op)-j->at;
-      ready[queue]=end+refill;
+      ready[queue]=std::max<I>(ready[queue],end+refill);
       pending=std::max(pending,end);
     }
     cursor+=b.span+refill;

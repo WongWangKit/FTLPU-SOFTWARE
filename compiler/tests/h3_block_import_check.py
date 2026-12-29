@@ -76,11 +76,16 @@ def check_compressed_inputs(folder, info, fixture):
     srcs = load(device / "graph_plan.json")["input_sources"]
     listing = (folder / "launch.txt").read_text().splitlines()
     counts = {}
+    policy = folder / "residency.json"
+    segmented = {x["argument"] for x in load(policy)["broadcast"] if "tail_start" in x} if policy.exists() else set()
     for arg, name in filenames.items():
         element = "<f4" if name.endswith(".f32") else "<u2"
         raw = np.fromfile(fixture / name, dtype=element).reshape(-1, 5376)
-        height = 80 if stage == "res2" else len(raw)
+        height = 80 if stage == "res2" and arg not in segmented else len(raw)
         repeat = (16 if stage == "res2" else 32) if arg >= 2 else 1
+        # This is an independent check against the logical modality map.
+        runs = (32, 32, 256) if arg in segmented else (repeat,) * (height // repeat)
+        require(sum(runs) == height, "incomplete row map")
         covered = set()
         total = 0
         for binding in srcs:
@@ -100,7 +105,7 @@ def check_compressed_inputs(folder, info, fixture):
                 (row, col) not in covered and row % height == 0 and col % 320 == 0
                 and row + height <= len(raw) and col < 5376
                 and binding["dtype"] == ("f32" if element == "<f4" else "bf16")
-                and binding["shape"] == [height // repeat, 320]
+                and binding["shape"] == [len(runs), 320]
                 and listing[i] == source, f"{stage} arg{arg} wrong source view"
             )
             covered.add((row, col))
@@ -112,9 +117,9 @@ def check_compressed_inputs(folder, info, fixture):
                 # matching feature lanes are zero and never reduced.
                 expected[:, live:] = expected[:, live - 1:live]
             image = device / f"input{i}.bin"
-            expected_small = expected[::repeat]
+            expected_small = expected[np.cumsum((0, *runs[:-1]))]
             require(image.read_bytes() == expected_small.tobytes() and
-                    np.repeat(expected_small, repeat, axis=0).tobytes() == expected.tobytes(),
+                    np.repeat(expected_small, runs, axis=0).tobytes() == expected.tobytes(),
                     f"{stage} arg{arg} incorrect replication or padding at {row},{col}")
             if not keep:
                 total += image.stat().st_size

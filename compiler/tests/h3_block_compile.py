@@ -58,7 +58,7 @@ def vector_example(name, base):
     return GatedResidual(), (residual, update, read("gate_" + branch)), edges
 
 
-def resident_peers(root, name, retain_hidden=False):
+def resident_peers(root, name, retain_hidden=False, segment_conditions=False):
     # Coordinate only the graph edges and the period of the conditioning
     # tensors. The compiler reads physical placements from its own output.
     def peer(stage, arg):
@@ -70,7 +70,10 @@ def resident_peers(root, name, retain_hidden=False):
 
     spec = {
         "broadcast": [
-            dict(argument=i, repeat=16 if name == "res2" else 32)
+            # Conditioner rows correspond to the text, audio and video spans.
+            # The compiler verifies every row and builds the hardware domains.
+            (dict(argument=i, repeat=32, tail_start=64) if segment_conditions
+             else dict(argument=i, repeat=16 if name == "res2" else 32))
             for i in ([2, 3] if name in ("msa", "mlp") else [2])
         ]
     }
@@ -209,7 +212,7 @@ def compile_part(a, name):
                 flags.append("--split-affine-rows")
             if what == "package":
                 interface = folder / "residency.json"
-                interface.write_text(json.dumps(resident_peers(a.out, name, a.retain_hidden), indent=2) + "\n")
+                interface.write_text(json.dumps(resident_peers(a.out, name, a.retain_hidden, a.segment_conditions), indent=2) + "\n")
                 flags.extend(["--resident-interface", str(interface)])
         with (folder / "commands.jsonl").open("a", encoding="utf8") as f:
             print(json.dumps(dict(cwd=str(device), argv=cmd + flags)), file=f)
@@ -237,7 +240,10 @@ if __name__ == "__main__":
     cli.add_argument("--parts", nargs="+", choices=STAGES, default=STAGES)
     cli.add_argument("--resident", action="store_true", help="Match column endpoints across raw device images")
     cli.add_argument("--retain-hidden", action="store_true", help="Keep the block input across attention")
+    cli.add_argument("--segment-conditions", action="store_true",
+                     help="Share immutable modulation rows over the three S320 modality spans")
     args = cli.parse_args()
+    require(not args.segment_conditions or args.resident, "segmented conditions require resident edges")
     require(not args.retain_hidden or args.resident, "retained inputs require resident edges")
     require(not any(k.startswith("FTLPU_") for k in os.environ), "run with a clean FTLPU environment")
     require(len(set(args.parts)) == len(args.parts), "duplicate stage")

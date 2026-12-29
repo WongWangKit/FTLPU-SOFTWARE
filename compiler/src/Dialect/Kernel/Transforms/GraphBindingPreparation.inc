@@ -60,6 +60,7 @@
                                    range(4,s.linkerScratchSlice()), "east", 1, 0, 1),
                        "state_zero_word",false,I(planner.nodes.size()))
                      .p;
+    std::map<Key,Static> packedTails;
     for (I ni = 0; ni < I(planner.nodes.size()); ++ni) {
       auto &node = planner.nodes[ni];
       if (!node.module) {
@@ -289,31 +290,69 @@
                                 text(node.in[i], "kind") == "fp16_mxm_activation_planar")));
           auto packedInput=node.inputs[i];
           auto wanted=node.in[i];
-          I repeat=1;
+          I repeat=1,tail=0;
+          std::optional<Static> reuse;
+          Key origin{-1,-1};
           if(auto it=repeatedInputs.find(packedInput.constant);it!=repeatedInputs.end()) {
             if(!node.function->hasAttr("ftlpu.column_affine") || packedInput.dtype!="bf16" ||
                packedInput.shape.size()!=2 || packedInput.shape[1]!=s.target.memory().bytes_per_word ||
-               packedInput.shape[0]%it->second || packedInput.hasUnboundPayload())
+               packedInput.hasUnboundPayload())
               throw GraphSramAllocationFailure("unsupported affine broadcast");
             consumedRepeats.insert(it->first);
             repeat=it->second;
-            const auto pitch=packedInput.shape[1];
+            const I pitch=packedInput.shape[1],rows=packedInput.shape[0];
             const I bytes=pitch*packedInput.bytes();
+            if(auto t=broadcastTailStart.find(it->first);t!=broadcastTailStart.end()) {
+              const I width=finals.front().shape[1],first=packedInput.sourceOffset/width;
+              const I col=packedInput.sourceOffset%width;
+              origin={it->first,col};
+              if(!planner.isArgument(packedInput) || first%rows || first+rows>finals.front().shape[0] ||
+                 col<0 || col%pitch || t->second>=rows)
+                throw GraphSramAllocationFailure("unsupported segmented affine view");
+              if(first==0)tail=t->second;
+              else {
+                auto found=packedTails.find(origin);
+                if(found==packedTails.end())
+                  throw GraphSramAllocationFailure("missing terminal broadcast producer");
+                reuse=found->second;
+                repeat=rows;
+              }
+            }
+            const I prefix=tail?tail:rows;
+            if(prefix%repeat)
+              throw GraphSramAllocationFailure("unsupported affine broadcast");
             V indices;
-            for(I r=0;r<packedInput.shape[0];r+=repeat) {
-              for(I j=1;j<repeat;++j)
+            for(I r=0;r<rows;) {
+              I length=r<prefix?repeat:rows-r;
+              for(I j=1;j<length;++j)
                 if(std::memcmp(packedInput.data.data()+r*bytes,
                                packedInput.data.data()+(r+j)*bytes,bytes))
                   throw GraphSramAllocationFailure("non-uniform affine broadcast: "+node.name);
               for(I k=0;k<pitch;++k)indices.push_back(r*pitch+k);
+              r+=length;
             }
-            packedInput=view(packedInput,indices,{packedInput.shape[0]/repeat,pitch});
-            wanted=s.change(wanted,J{{"instruction_count",packedInput.shape[0]}});
+            const I count=indices.size()/pitch;
+            packedInput=view(packedInput,indices,{count,pitch});
+            wanted=s.change(wanted,J{{"instruction_count",count}});
+            if(reuse) {
+              const auto &source=inputs.at(reuse->index);
+              if(count!=1 || source.constant!=it->first || I(source.data.size())<bytes ||
+                 std::memcmp(source.data.data()+source.data.size()-bytes,packedInput.data.data(),bytes) ||
+                 llvm::any_of(concurrentInputs,[&](auto p){return overlap(p,reuse->p);}))
+                throw GraphSramAllocationFailure("incompatible terminal broadcast reuse: "+node.name);
+              reuse->p=s.change(reuse->p,J{{"base_row",field(reuse->p,"base_row")+
+                      field(reuse->p,"instruction_count")-1},{"instruction_count",1}});
+            }
           }
-          auto prior=input(packedInput, wanted,
+          auto prior=reuse?*reuse:input(packedInput, wanted,
                 node.name + ".input" + std::to_string(i), directIngress,
-                node.ffn ? I(planner.nodes.size()) : ni,
+                node.ffn || tail ? I(planner.nodes.size()) : ni,
                 concurrentInputs,node.projectionSolvePeer>=0,false,false,planarGamma);
+          if(tail) {
+            if(!packedTails.emplace(origin,prior).second)
+              throw GraphSramAllocationFailure("duplicate terminal broadcast origin");
+            prior.p=s.change(prior.p,J{{"broadcast_tail_start",tail}});
+          }
           // Preserve this exact upload binding even if the consumer's copy
           // destination is subsequently relocated. Re-keying input() from a
           // new staging slice would otherwise create another initial upload.

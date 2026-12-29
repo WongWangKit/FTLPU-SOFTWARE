@@ -651,8 +651,13 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
 #endif
         const int64_t rows=types[port].getDimSize(0);
         auto view=in.access.value_or(analysis::PlanarReadPlan{rows,1,0,rows,1,0,rows});
-        if(in.broadcastRowRepeat && (!affine || in.access || rows!=count || in.broadcastRowRepeat<=0 ||
-                count%in.broadcastRowRepeat || in.broadcastHeadBase!=0 || in.broadcastHeadStride!=1))
+        const auto cut=in.broadcastTailStart;
+        const auto prefix=cut?cut:count;
+        if((cut && (!in.broadcastRowRepeat || cut<0 || cut>=count)) ||
+           (in.broadcastRowRepeat && (!affine || in.access || rows!=count || in.broadcastRowRepeat<0 ||
+            prefix%in.broadcastRowRepeat || in.broadcastHeadBase!=0 || in.broadcastHeadStride!=1 ||
+            (cut && (types[port].getElementType().isF32() ||
+                     in.physicalRows!=prefix/in.broadcastRowRepeat+1)))))
             return first.emitError("invalid affine broadcast group");
         if(view.rowChunk<=0 || rows%view.rowChunk || (rows>1 && view.rowStride!=1))
             return first.emitError("NVX2 rows require contiguous groups or a broadcast row");
@@ -664,7 +669,12 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
                 const auto repeat=in.broadcastRowRepeat;
                 direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,
                     slice+(westInput?slices:0),"read",in.base,32+2*streamPair(port)+plane,
-                    repeat,1,0,count/repeat,repeat,1,1,1,0,-1,in.bank);
+                    repeat,1,0,prefix/repeat,repeat,1,1,1,0,-1,in.bank);
+                // Admission of the second descriptor overlaps the long first
+                // read. It starts at the next cycle on exactly the same port.
+                if(cut)direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop+cut,
+                    slice+(westInput?slices:0),"read",in.base+prefix/repeat,32+2*streamPair(port)+plane,
+                    count-cut,1,0,1,1,0,1,1,0,-1,in.bank);
                 continue;
             }
             direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,

@@ -167,6 +167,8 @@ struct Storage {
     int64_t broadcastHeadBase = 0;
     int64_t broadcastHeadStride = 1;
     std::optional<analysis::PlanarReadPlan> access;
+    int64_t broadcastTailStart = 0;
+    int64_t physicalRows = 0;
 };
 
 // A matrix word carries 32 independent value components. Only the row
@@ -194,7 +196,9 @@ Storage storageOf(mlir::DictionaryAttr p)
         p.getAs<mlir::IntegerAttr>("broadcast_row_repeat") ? p.getAs<mlir::IntegerAttr>("broadcast_row_repeat").getInt() : 0,
         p.getAs<mlir::IntegerAttr>("broadcast_head_base") ? p.getAs<mlir::IntegerAttr>("broadcast_head_base").getInt() : 0,
         p.getAs<mlir::IntegerAttr>("broadcast_head_stride") ? p.getAs<mlir::IntegerAttr>("broadcast_head_stride").getInt() : 1,
-        analysis::decodePlanarRead(p)};
+        analysis::decodePlanarRead(p),
+        p.getAs<mlir::IntegerAttr>("broadcast_tail_start") ? p.getAs<mlir::IntegerAttr>("broadcast_tail_start").getInt() : 0,
+        p.getAs<mlir::IntegerAttr>("instruction_count") ? p.getAs<mlir::IntegerAttr>("instruction_count").getInt() : 0};
 }
 
 #include "PlanarAccessEmitter.hpp"
@@ -336,7 +340,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
                 const bool wordPacked=packed && !(rowCoefficient && value==op.getRhs());
                 mlir::NamedAttrList a(placement(r, type, storage.slice, storage.both ? "both" : storage.west ? "west" : "east", storage.bank, wordPacked, wordElements));
                 a.set("base_row", r.getI64IntegerAttr(storage.base));
-                if(storage.broadcastRowRepeat)
+                if(storage.broadcastTailStart)
+                    a.set("instruction_count",r.getI64IntegerAttr(storage.physicalRows));
+                else if(storage.broadcastRowRepeat)
                     a.set("instruction_count",r.getI64IntegerAttr(storage.broadcastHeadBase+
                         (type.getDimSize(0)/storage.broadcastRowRepeat-1)*storage.broadcastHeadStride+1));
                 if(storage.tokenPartition) a.set("kind",r.getStringAttr("token_partition_planar"));
