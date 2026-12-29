@@ -397,13 +397,24 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     });
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
-    for (const QueueProgram& queue : program.queues)
-        queues_.push_back({queue.kind, queue.index});
+    mem_labels_.clear();
+    for (const QueueProgram& queue : program.queues) {
+        queues_.push_back({queue.kind, queue.index, mem_labels_.size()});
+        if (queue.kind == QueueKind::Mem) mem_labels_.emplace_back();
+    }
 }
 
 void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     std::int64_t endCycle, std::string resource, std::string detail,
     std::size_t issueCount, bool mergeOverlaps, std::string issueData)
+{
+    record_labeled(startCycle, endCycle, resource, detail, issueCount, mergeOverlaps,
+        issueData, resource + '\0' + detail);
+}
+
+void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t endCycle,
+    const std::string& resource, const std::string& detail, std::size_t issueCount,
+    bool mergeOverlaps, const std::string& issueData, const std::string& mergeKey)
 {
     startCycle += cycle_offset_;
     endCycle += cycle_offset_;
@@ -413,7 +424,6 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     // One display resource can contain many independently issuing queues.
     // Keep a separate run for each instruction detail so repeated MEM
     // slice/bank issues collapse into actual continuous intervals.
-    const std::string mergeKey = resource + '\0' + detail;
     const auto previous = last_event_by_resource_.find(mergeKey);
     if (previous != last_event_by_resource_.end() &&
         (!details_ || issueData.empty() ||
@@ -444,8 +454,8 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     }
     if (details_) details_->append(sequence_, issueData);
     last_event_by_resource_[mergeKey] = events_.size();
-    events_.push_back(Event {startCycle, endCycle, std::move(resource),
-        std::move(detail), issueCount, 1, 0, 1, 0, sequence_++});
+    events_.push_back(Event {startCycle, endCycle, resource,
+        detail, issueCount, 1, 0, 1, 0, sequence_++});
 }
 
 void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t cycle)
@@ -658,20 +668,26 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 record("VXM.C" + std::to_string(stage), "native arithmetic SL0");
     }
     const auto recordEventWait = [&](const auto& queue,
-                                     std::string location) {
+                                     const char* kind, std::size_t index) {
         const auto action = queue.last_trace().action;
-        if (details_ && in_window(physicalCycle)) {
+        if (action != IcuQueueAction::EventWait &&
+            !(details_ && in_window(physicalCycle) &&
+              (action == IcuQueueAction::SyncWait || action == IcuQueueAction::SynchronizedWait ||
+               action == IcuQueueAction::SynchronizedDelay || action == IcuQueueAction::SyncRelease ||
+               action == IcuQueueAction::EventRelease || action == IcuQueueAction::Notify ||
+               action == IcuQueueAction::Nop))) return false;
+        std::string location = std::string("queue=") + kind + " index=" + std::to_string(index);
+        if (action != IcuQueueAction::EventWait) {
             // Wait samples are state, not repeated instruction launches.
             if (action == IcuQueueAction::SyncWait || action == IcuQueueAction::SynchronizedWait
                 || action == IcuQueueAction::SynchronizedDelay) {
                 record("ICU.ControlWait", with_issue_pc(location + " action=" + icu_action_name(action), queue));
-            } else if (action == IcuQueueAction::SyncRelease || action == IcuQueueAction::EventRelease
-                       || action == IcuQueueAction::Notify || action == IcuQueueAction::Nop) {
+            } else {
                 record("ICU.Control", with_issue_pc(std::string(icu_action_name(action)) + " " + location, queue),
                        1, details_->queue_fields(queue));
             }
+            return false;
         }
-        if (action != IcuQueueAction::EventWait) return false;
         if (queue.last_trace().issue_pc.has_value())
             location += " pc="
                 + std::to_string(*queue.last_trace().issue_pc);
@@ -726,15 +742,30 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             switch (ref.kind) {
             case QueueKind::Mem: {
                 const auto& queue = icu.mem_iq(ref.index);
-                if (recordEventWait(queue,
-                        "queue=mem index=" + std::to_string(ref.index)))
+                if (recordEventWait(queue, "mem", ref.index))
                     break;
                 const auto* instruction = last_issued(queue);
                 if (instruction == nullptr) break;
-                auto [resource, detail] = describe_mem(ref.index,
-                    *instruction, queue.last_trace().action);
-                record(std::move(resource), with_issue_pc(std::move(detail), queue), 1,
-                    details_ ? details_->memory(queue, ref.index, *instruction) : std::string{});
+                auto& label = mem_labels_[ref.label];
+                const auto& trace = queue.last_trace();
+                const bool sync = trace.action == IcuQueueAction::SynchronizedIssue;
+                if (label.key.empty() || label.pc != trace.issue_pc ||
+                    label.opcode != unsigned(instruction->opcode) ||
+                    label.tap != instruction->preserve_stream || label.synchronized != sync ||
+                    label.stream != instruction->stream || label.map_stream != instruction->map_stream) {
+                    auto [resource, detail] = describe_mem(ref.index, *instruction, trace.action);
+                    label.resource = std::move(resource);
+                    label.detail = with_issue_pc(std::move(detail), queue);
+                    label.key = label.resource + '\0' + label.detail;
+                    label.pc = trace.issue_pc;
+                    label.opcode = unsigned(instruction->opcode);
+                    label.tap = instruction->preserve_stream;
+                    label.synchronized = sync;
+                    label.stream = instruction->stream;
+                    label.map_stream = instruction->map_stream;
+                }
+                record_labeled(physicalCycle, physicalCycle + 1, label.resource, label.detail, 1, true,
+                    details_ ? details_->memory(queue, ref.index, *instruction) : std::string{}, label.key);
                 break;
             }
             case QueueKind::MxmLoad:
@@ -743,8 +774,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             throw std::logic_error("MXM trace requires a native image");
             case QueueKind::Vxm: {
                 const auto& queue = icu.vxm_iq(ref.index);
-                if (recordEventWait(queue,
-                        "queue=vxm index=" + std::to_string(ref.index)))
+                if (recordEventWait(queue, "vxm", ref.index))
                     break;
                 const auto* packet = last_issued(queue);
                 if (packet == nullptr) break;
@@ -761,9 +791,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 const auto recordSxm = [&](const auto& queue,
                                            const char* queueName,
                                            const char* unitName) {
-                    if (recordEventWait(queue,
-                            std::string("queue=") + queueName
-                                + " index=" + std::to_string(ref.index)))
+                    if (recordEventWait(queue, queueName, ref.index))
                         return;
                     const auto* issued = last_issued(queue);
                     if (issued == nullptr) return;
@@ -808,7 +836,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             }
             case QueueKind::Routing: {
                 const auto& queue=icu.routing_iq();
-                if(recordEventWait(queue,"queue=routing index=0"))break;
+                if(recordEventWait(queue, "routing", 0))break;
                 if(const auto* instruction=last_issued(queue))
                     record("RCU.Command",with_issue_pc(std::string(routing_opcode_name(instruction->opcode))+" descriptor="+std::to_string(instruction->descriptor)+" instance="+std::to_string(instruction->completion),queue),
                         1, details_ ? details_->queue_fields(queue) : std::string{});

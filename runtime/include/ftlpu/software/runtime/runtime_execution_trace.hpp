@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -61,7 +62,22 @@ private:
     struct QueueRef {
         QueueKind kind{QueueKind::Mem};
         std::size_t index{0};
+        std::size_t label{0};
     };
+
+    // Cache only display fields. Raw parameters and actual timestamps must
+    // still be sampled on every issued edge, even when the label is reused.
+    struct MemLabel {
+        std::optional<std::uint64_t> pc;
+        std::size_t stream{}, map_stream{};
+        unsigned opcode{};
+        bool tap{}, synchronized{};
+        std::string resource, detail, key;
+    };
+    std::vector<MemLabel> mem_labels_;
+    void record_labeled(std::int64_t start, std::int64_t end,
+        const std::string& resource, const std::string& detail,
+        std::size_t count, bool merge, const std::string& data, const std::string& key);
 
     struct Event {
         std::int64_t start_cycle{0};
