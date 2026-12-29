@@ -92,7 +92,10 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("weights","request","out"):
         cli.add_argument("--"+name, type=Path, required=True)
-    cli.add_argument("--reference", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--reference", action="store_true")
+    mode.add_argument("--native-reference", action="store_true",
+                      help="verify native arithmetic on CPU using only the PyTorch inputs and weights")
     cli.add_argument("--opt", type=Path)
     cli.add_argument("--config", type=Path)
     # Optional deployment budgets go to the public row planner. The model
@@ -109,6 +112,18 @@ def main():
     dest.mkdir(parents=True,exist_ok=True)
     if args.reference:
         return reference(model,inputs,dest)
+    if args.native_reference:
+        if not args.config:
+            cli.error("--native-reference needs --config for the target reduction order")
+        from frontend_projected_reference import reference as native_reference
+
+        result = native_reference(model, inputs, json.loads(args.config.read_bytes()))
+        require(result["input_sha256"] == origin["input_sha256"] and
+                result["positions_sha256"] == origin["positions_sha256"], "reference operand mismatch")
+        result.update(model=origin, target_sha256=digest(args.config))
+        (dest / "native.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print("Native CPU reference", result["shape"], result["output"])
+        return
     (dest / "boundary.json").write_text(json.dumps(origin,indent=2))
     if not args.opt or not args.config:
         cli.error("--opt and --config are needed for the Kernel export")

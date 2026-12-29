@@ -90,6 +90,27 @@ python tools/run_saved_hf_bundle.py --bundle "$BUNDLE" --device-build "$BUILD" \
 
 要分机执行，使用相同的程序、输入和同一套目标构建。只按已发出的任务交接权重与程序包。原生任务执行后才能推进其消费者。不要把 CPU 参考伪装成生产者结果。逐次重放可用 `--input-row-program`、`--row-call`、`--row-count` 与 `--row-results`。保留 `binding.json` 和 `row_launch.json`。会话以 `row_batch.json`、`row_session.json` 标记。完成后用 `--assemble-rows` 核对完整依赖与输出。
 
+## 数值复核
+
+运行结果会保留逻辑条带，因而可以分别检查投影、逐头上下文和最终输出。相同的 PyTorch 模型与输入也能直接生成两份 CPU 参考。下面沿用前面导出的 H3 夹具，此时 `BUNDLE="$RUN/bundle"`。
+
+```bash
+python compiler/tests/frontend_h3_video_attention_test.py \
+  --weights "$WEIGHTS" --request "$REQUEST" --out "$CPU_NATIVE" \
+  --native-reference --config "$TARGET"
+python compiler/tests/frontend_h3_video_attention_test.py \
+  --weights "$WEIGHTS" --request "$REQUEST" --out "$CPU_TORCH" --reference
+python compiler/tests/frontend_projected_reference.py \
+  --native "$CPU_NATIVE/native.json" --bundle "$BUNDLE" --device "$DEVICE"
+python compiler/tests/frontend_projected_reference.py \
+  --native "$CPU_NATIVE/native.json" --bundle "$BUNDLE" --device "$DEVICE" \
+  --pytorch "$CPU_TORCH"
+```
+
+原生参考直接从 PyTorch 的量化权重、增益、位置和输入计算，整个归约轴都参与同一个 Softmax。它按硬件字宽记录 Q、K、V、各头上下文和 FP32 输出的指纹。参考计算可以分块，但生产程序只能使用编译器绑定的真实输入。检查时按图的逻辑行号和头号逐段比对，跨调用 K/V 不能截短。部分输出只检查其依赖闭包，结果的 `full` 字段为 `false`。
+
+第一条比对要求原生输出逐位一致。第二条另外执行 H3 W8 的历史 PyTorch 阈值检查。逐元素容差为 `2e-5 + 0.008 × abs(reference)`，相对 L2 上限为 `0.001`，任何一项未满足都返回非零。两项结论分别记录。编译通过、历史运行复用和原生参考对齐，都不能替代 PyTorch 数值结论。
+
 ## 计时与验收
 
 - `execution.json` 中的 `timing.input_to_output_ready` 以首个输入开始装载为起点，第一个程序到最后一个结果就绪之间的所有设备周期均计入。若单独启动多个进程，按已记录的设备时钟顺序拼接，包含中间程序的回读。另报最后一次 `diagnostic_readback`。不包含主机文件、编译和进程启动耗时。

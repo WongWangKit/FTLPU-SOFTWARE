@@ -25,7 +25,77 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def audit_reference_reader(folder):
+    """Synthetic bytes only. No simulator, runner records or device claims."""
+    import numpy as np
+    from frontend_projected_reference import digest as fingerprint, verify_boundaries, compare_pytorch
+
+    folder.mkdir()
+    # Three rows and a partial second stripe. Two heads let the test detect
+    # selecting the adjacent head even when the byte lengths are identical.
+    matrix = np.arange(6, dtype="<f4").reshape(3, 2)
+    x = np.arange(6, dtype="<u2").reshape(3, 2)
+    def sig(a):
+        return [fingerprint(a[:2]), fingerprint(a[2:])]
+
+    gold = dict(format="projected-native-reference-v1", device_execution=False, stripe=2,
+                keys=3, shape=[3, 2, 2, 1], context_stripes=[sig(x[:, i:i+1]) for i in range(2)],
+                projections={"q": sig(x), "out": sig(matrix)}, output=fingerprint(matrix))
+    graph = dict(rows=3, heads=2, width=1, stripe=2, calls=[])
+    assembly = dict(format="logical-row-results-v1", calls=[], rows=3, dtype="f32",
+                    output_stripes=2, output_sha256=gold["output"])
+
+    def add(name, head, first, data, sources):
+        i = len(graph["calls"])
+        graph["calls"].append(dict(kind=name, head=head, row=first, live=len(data),
+                                   links=[[source] for source in sources]))
+        assembly["calls"].append(dict(call=i, output_sha256=fingerprint(data), bytes=data.nbytes))
+        dest = folder/str(i)
+        dest.mkdir()
+        data.tofile(dest/"output0.bin")
+
+    add("q", -1, 0, x, [])
+    add("context", 0, 0, x[:, 0:1], [0])
+    add("context", 1, 0, x[:, 1:2], [0])
+    add("out", -1, 0, matrix[:2], [1, 2])
+    add("out", -1, 2, matrix[2:], [1, 2])
+    matrix.tofile(folder/"full")
+    matrix[2:].tofile(folder/"tail")
+    tail = dict(assembly, format="selected-row-results-v1", rows=1, output_stripes=1,
+                calls=assembly["calls"][:3]+assembly["calls"][4:], output_sha256=fingerprint(matrix[2:]))
+
+    def verify(data, filename):
+        return verify_boundaries(gold, graph, data, folder, folder/filename)
+
+    require(verify(assembly, "full")["checked_output"] == 6, "full check")
+    require(verify(tail, "tail")["checked_output"] == 2, "tail check")
+    for bad in (dict(tail, calls=tail["calls"][1:]), dict(tail, rows=3),
+                dict(tail, format="logical-row-results-v1")):
+        try:
+            verify(bad, "tail")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted incorrect closure")
+    graph["calls"][1]["head"] = 1
+    try:
+        verify(assembly, "full")
+    except ValueError as ex:
+        require("native bit mismatch" in str(ex), str(ex))
+    else:
+        raise AssertionError("accepted a substituted head")
+    graph["calls"][1]["head"] = 0
+    matrix[2, 1] += 1
+    matrix.tofile(folder/"pytorch.f32")
+    (folder/"pytorch.json").write_text(json.dumps(
+        dict(dtype="f32", heads=2, key_length=3, shape=[3, 2], sha256=fingerprint(matrix))))
+    change = compare_pytorch(folder, tail, graph, folder/"tail")
+    require(change["outside_tolerance"] == 1 and not change["passed"] and
+            change["first_mismatch"]["query"] == 2, "wrong global row or tolerance")
+
+
 def exercise(opt, config, folder):
+    audit_reference_reader(folder/"numbers")
     import torch
     from ftlpu_frontend import export_model
     from ftlpu_frontend.block_linear import BlockLinear, direct_silu
@@ -64,6 +134,21 @@ def exercise(opt, config, folder):
     attn = ProjectedAttention([weight(heads*width, hidden) for _ in range(3)] +
                               [weight(hidden, heads*width)], [torch.ones(width), torch.ones(width)],
                               heads=heads, width=width, epsilon=1e-6, frequencies=16, theta=10000.)
+    # CPU-only control. The first input stripe is common to the two cases.
+    # Its Q/K/V must agree, but excluding the last 176 keys changes context.
+    from frontend_projected_reference import reference
+    target = read(config)
+    ref = reference(attn, (pos, x), target)
+    cut = ref["stripe"]
+    require(cut == 320 and cut < rows, "expected the MAX projection fixture")
+    short = reference(attn, (pos[:cut], x[:cut]), target)
+    require(ref["device_execution"] is False and ref["keys"] == rows and
+            all(ref["projections"][name][0] == short["projections"][name][0]
+                for name in ("q", "k", "v")) and
+            all(ref["context_stripes"][h][0] != short["context_stripes"][h][0]
+                for h in range(heads)) and
+            ref["projections"]["out"][0] != short["projections"]["out"][0],
+            "local and full-key attention were not distinguished")
     settings = dict(target_config=config, sxm_architecture="fifo", icu_compression="raw-macro",
                     mxm_execution="ws", row_tile_trials=1)
     y = torch.randn(rows, gate_hidden, generator=generator, dtype=torch.bfloat16)
