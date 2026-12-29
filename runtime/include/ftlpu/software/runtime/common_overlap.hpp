@@ -29,6 +29,7 @@ namespace ftlpu::software::runtime {
 // transport tail have drained. No assumed DDR latency enters this proof.
 class CommonOverlapCalendar {
 public:
+    enum class ResultPorts { Timed, Pinned };
     struct Selection {
         std::uint32_t launch{};
         std::vector<std::uint16_t> streams{};
@@ -74,9 +75,9 @@ public:
                 if (!program.barriers.empty()) validate_mixed_bindings(program);
             }
             if (terminal_stop_ || !mxm_stops_.empty() || !mixed_floors_.empty()) {
-                // Reserve each port for the entire native phase, including
-                // repeat gaps. Keep directionless weight IDs separate from
-                // decoded westbound activations and results, even if aliased.
+                // Reserve each port for the entire native phase unless the HOLD
+                // proof below gives the exact result train. Keep directionless
+                // weight IDs separate from westbound activations and results.
                 std::set<std::size_t> weights;
                 const auto reserve = [&](std::size_t base, std::size_t width, bool weight = false) {
                     if (base >= streams_ || width > streams_ - base)
@@ -94,7 +95,7 @@ public:
                 held_fifo = frozen_ && timed && prove_held_fifos(program, max_issues);
 #endif
                 const bool canTimeColumns = timed && (!frozen_ || held_fifo) && !mixed_floors_.empty();
-                std::vector<IssueCycles> columnUses(streams_);
+                std::vector<IssueCycles> timedUses(streams_);
 #endif
                 for (const auto& image : program.native_compute_images) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
@@ -139,7 +140,7 @@ public:
                                 if (base >= streams_ || width > streams_ - base)
                                     throw std::invalid_argument("invalid native VXM stream range");
                                 for (auto s = base; s < base + width; ++s)
-                                    columnUses[s].add(run.start, lastResult);
+                                    timedUses[s].add(run.start, lastResult);
                             };
                             for (const auto& c : run.command.columns->columns) {
                                 if (!c.active) continue;
@@ -158,8 +159,14 @@ public:
                     reserve(rtl::Config::raw_weight_lo, 1, true);
                     reserve(rtl::Config::raw_weight_hi, 1, true);
                     for (auto stream : p.parameter_streams) reserve(stream, 1, true);
-                    if (p.result_stream >= streams_)
-                        reserve(p.result_stream - streams_, 4);
+                    if (p.result_stream >= streams_) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                        if (held_fifo && canTimeColumns && separate_weight_routes(hw::config::kStreamTopology))
+                            reserve_result_trains(mxm, timedUses);
+                        else
+#endif
+                            reserve(p.result_stream - streams_, 4);
+                    }
                     for (const auto& run : p.runs) if (run.stream == MxmStream::Compute) {
                         const auto stream = rtl::ComputeInstruction::decode(run.word).activation_stream;
                         if (stream >= streams_) reserve(stream - streams_, 2);
@@ -173,11 +180,11 @@ public:
                     timed_leases_ = true;
                     for (std::size_t s = 0; s < streams_; ++s)
                         if (!held_fifo && !mixed_native_streams_.contains(s) && !weights.contains(s) &&
-                            columnUses[s].runs.empty())
+                            timedUses[s].runs.empty())
                             timed_leases_ = false;
                     for (std::size_t s = 0; s < streams_; ++s) {
-                        if (columnUses[s].runs.empty()) continue;
-                        if (timed_leases_) stream_issues_[s] = std::move(columnUses[s]);
+                        if (timedUses[s].runs.empty()) continue;
+                        if (timed_leases_) stream_issues_[s] = std::move(timedUses[s]);
                         else mixed_native_streams_.insert(s);
                     }
                 }
@@ -332,7 +339,8 @@ public:
     }
 
     Selection select(std::uint32_t stop,std::uint64_t earliest,
-                     std::span<const std::size_t> queues) const
+                     std::span<const std::size_t> queues,
+                     ResultPorts results = ResultPorts::Timed) const
     {
         check_native_stop(stop);
         if (!mixed_floors_.empty()) earliest = std::max(earliest, mixed_floors_.at(stop));
@@ -345,6 +353,9 @@ public:
         // Never erase real stream or MEM reservations for a serial lease.
         for (const auto s : mixed_native_streams_)
             available[s] = std::max<std::uint64_t>(available[s], std::uint64_t(stop) + frozen_);
+        if (results == ResultPorts::Pinned)
+            for (const auto s : result_streams_)
+                available[s] = std::max<std::uint64_t>(available[s], std::uint64_t(stop) + 1);
         auto e=*std::min_element(available.begin(),available.end());
         // Losing a DMA lane can turn one contiguous wave into two. For a
         // formerly serial page, wait for a full wave or retain E=C. Never
@@ -364,9 +375,12 @@ public:
         }
         if (e>stop) throw std::invalid_argument("no proved MEM/SR overlap lease before safe stop");
         Selection selected{static_cast<std::uint32_t>(e),{}};
-        // Earliest E, then most lanes, then fixed high-to-low stream order.
-        for (std::size_t s=streams_;s-->0 && selected.streams.size()<routes;)
-            if (available[s]<=e) selected.streams.push_back(static_cast<std::uint16_t>(s));
+        // Keep a dedicated route on ties. Use drained result ports only
+        // when necessary to reach the selected start and lane count.
+        for (bool result : {false, true})
+            for (std::size_t s=streams_;s-->0 && selected.streams.size()<routes;)
+                if (available[s]<=e && result_streams_.contains(s)==result)
+                    selected.streams.push_back(static_cast<std::uint16_t>(s));
         return selected;
     }
     void validate(std::uint32_t launch,std::uint32_t stop,
@@ -585,6 +599,7 @@ private:
     bool timed_leases_{false};
     MixedPageFloors mixed_floors_;
     std::set<std::size_t> mixed_native_streams_;
+    std::set<std::size_t> result_streams_;
     std::set<std::uint64_t> mxm_stops_;
     std::uint64_t native_begin_{}, terminal_stop_{};
     void check_native_stop(std::uint32_t stop) const {
@@ -633,6 +648,36 @@ private:
             runs.resize(size);
         }
     };
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    // A HOLD freezes both the native sequencer and command wave. A backend
+    // launch at t reaches accumulator column c at t + c*result_hop. Without
+    // a result write there is no SR injection (Store/AccStore are local).
+    // Reserve each returning descriptor from enqueue, including its repeat
+    // gaps, through the last column's result. select and validate both add
+    // the normal propagation guard, even if a return spans a stop.
+    void reserve_result_trains(const MxmProgramImage& image, std::vector<IssueCycles>& uses)
+    {
+        const auto& p = image.program;
+        const auto cfg = mxm_program_config(p);
+        const auto base = p.result_stream - streams_;
+        // Keep the entire route, including unused high bytes of BF16.
+        if (base >= streams_ || streams_ - base < 4)
+            throw std::invalid_argument("invalid timed MXM result range");
+        for (unsigned b = 0; b < 4; ++b) result_streams_.insert(base + b);
+        for (const auto& run : p.runs) {
+            if (run.stream != MxmStream::Backend) continue;
+            // Address induction changes only the row, never the operation.
+            const auto op = rtl::BackendInstruction::decode(run.word, cfg).operation;
+            if (op == rtl::BackendOperation::Store || op == rtl::BackendOperation::AccStore)
+                continue;
+            const auto n = std::uint64_t(run.count) * (run.per_token ? image.rows : 1u);
+            const auto last = std::uint64_t(run.start) + (n - 1) * run.interval +
+                (cfg.columns - 1) * rtl::Config::result_hop + rtl::Config::backend_latency;
+            for (unsigned b = 0; b < 4; ++b)
+                uses[base + b].add(run.start - 1, last);
+        }
+    }
+#endif
     static std::uint64_t release(const IssueCycles& issues,
                                  std::uint32_t stop,std::uint64_t guard) {
         const auto next = std::ranges::lower_bound(issues.runs, stop, {}, &Span::first);

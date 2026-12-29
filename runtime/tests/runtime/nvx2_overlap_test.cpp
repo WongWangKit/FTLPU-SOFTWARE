@@ -370,6 +370,53 @@ void test_frozen_fifo()
     bad = full;
     bad.queues.front().index = 1;
     rejects([&] { (void)CommonOverlapCalendar(bad); }, "wrong FIFO hemisphere was accepted");
+    // The valid HOLD timeline contains a full FIFO round trip. These
+    // resource probes place separate return descriptors on that timeline.
+    using B = rtl::BackendOperation;
+    const auto withBackend = [&](unsigned index, B op, unsigned t, bool narrow = false) {
+        auto p = full;
+        auto& image = p.native_compute_images.front();
+        auto decoded = decode_mxm_program_image(image.words);
+        auto& m = decoded.program;
+        decoded.rows = rows;
+        m.result_stream = hw::kWestStreams + index;
+        const auto word = rtl::BackendInstruction{op, 0, narrow}.encode(mxm_program_config(m));
+        m.runs.push_back({MxmStream::Backend, t, repeats, 5, word, 1, true, false});
+        image.words = encode_mxm_program_image(decoded);
+        return p;
+    };
+    const std::array<std::uint16_t,4> port{8, 9, 10, 11};
+    const auto emit = 840u;
+    const auto tail = (rtl::Config{}.columns - 1) * rtl::Config::result_hop +
+                      rtl::Config::backend_latency;
+    const auto released = emit + (rows * repeats - 1) * 5 + tail + common_compute_drain_guard(full.hardware);
+    for (auto op : {B::DirectOut, B::AccOut}) {
+        for (bool narrow : {false, true}) {
+            const CommonOverlapCalendar writes(withBackend(8, op, emit, narrow));
+            writes.validate(0, first, q, port);
+            writes.validate(released, stop, q, port);
+            for (auto sr : port) {
+                const std::array<std::uint16_t,1> one{sr};
+                rejects([&] { writes.validate(released - 1, stop, q, one); },
+                        "lost last MXM backend repeat, column, byte or propagation guard");
+            }
+        }
+        for (auto t : {stop - 2, stop, stop - static_cast<unsigned>(tail)}) {
+            const CommonOverlapCalendar busy(withBackend(8, op, t));
+            rejects([&] { busy.validate(stop, stop, q, port); }, "result in flight at HOLD");
+        }
+        // Enqueue on the first edge after the cut cannot run until resume.
+        CommonOverlapCalendar(withBackend(8, op, stop + 1)).validate(first + 1, stop, q, port);
+    }
+    for (auto op : {B::Store, B::AccStore})
+        CommonOverlapCalendar(withBackend(8, op, stop - 2)).validate(first + 1, stop, q, port);
+    // A later column use of a different byte does not replace the MXM
+    // calendar, and an earlier local store never frees a live VXM operand.
+    const std::array<std::uint16_t,1> vx{30};
+    const CommonOverlapCalendar vxUse(withBackend(28, B::Store, stop - 2));
+    rejects([&] { vxUse.validate(start, stop, q, vx); }, "erased NVX2 use of result SR");
+    const CommonOverlapCalendar both(withBackend(28, B::DirectOut, stop - 2));
+    rejects([&] { both.validate(stop, stop, q, vx); }, "erased backend use of NVX2 SR");
 #endif
 }
 
