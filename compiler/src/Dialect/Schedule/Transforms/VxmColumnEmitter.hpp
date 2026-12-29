@@ -445,7 +445,10 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             if(!placement || op->getOperand(right?1:0).getType()!=z)
                 return op.emitError("missing affine operand placement");
             auto st=storageOf(placement);
-            if(!st.both || st.tokenPartition)return op.emitError("affine requires mirrored input");
+            // The final skip addend is sampled on stream pair 8 (west).
+            // Packing may switch hemispheres only for mirrored operands.
+            if(st.tokenPartition || (!st.both && !(narrow && op==last && st.west)))
+                return op.emitError("inaccessible affine input");
             ports.push_back(st);
             types.push_back(z);
             return mlir::success();

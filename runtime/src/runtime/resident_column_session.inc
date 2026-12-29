@@ -2,14 +2,16 @@
 // describe placements only. No output data or chip state is published.
 void ModelSession::verify_resident_placement(ResidentDescriptors& preview) {
   if (!loaded_ || package_.invocations.size()!=1 || !resident_columns_.empty() ||
-      (resident_imports_.empty() && resident_exports_.empty()))
+      (resident_imports_.empty() && resident_exports_.empty() && retained_inputs_.empty()))
     throw std::invalid_argument("expected a single linked column program");
   const auto& invocation=package_.invocations.front();
   const auto& plan=memory_plan_.invocations.front();
   auto input=materialize_model_executable(package_.executables.at(invocation.executable_index));
   if(input.queue_control_protocol)input=macro_queue_link_input(input);
   const auto program=parameterize_program(package_,invocation,plan,std::move(input));
-  check_resident_columns(program,plan,preview);
+  auto uploads=check_resident_columns(program,plan,preview);
+  preview.merge(uploads);
+  if(!uploads.empty())throw std::logic_error("duplicate resident input");
   for(const auto& [name,ref]:resident_imports_)
     if(ref.last)preview.erase(ref.id);
   for(const auto& out:plan.outputs) {
@@ -45,10 +47,22 @@ void ModelSession::bind_resident_columns(const std::string& value, const std::st
     throw std::invalid_argument("invalid resident import "+value);
 }
 
-void ModelSession::check_resident_columns(const BinaryProgram& program,
+void ModelSession::retain_resident_input(const std::string& value, const std::string& id,
+                                         unsigned mask) {
+  const auto *metadata=find_value_metadata(value);
+  if (!loaded_ || completed_invocation_ || !metadata || !metadata->external_input ||
+      !mask || mask>3 || id.empty() || !c2c_system_ || package_.invocations.size()!=1 ||
+      resident_columns_.contains(id) || resident_imports_.contains(value) ||
+      !host_input_overrides_.contains(value) ||
+      !retained_inputs_.emplace(value,RetainedInput{id,mask}).second)
+    throw std::invalid_argument("invalid retained input "+value);
+}
+
+ModelSession::ResidentDescriptors ModelSession::check_resident_columns(const BinaryProgram& program,
                                          const SessionInvocationPlan& plan,
                                          const ResidentDescriptors& liveValues) {
-  if (liveValues.empty() && resident_exports_.empty() && resident_imports_.empty()) return;
+  if (liveValues.empty() && resident_exports_.empty() && resident_imports_.empty() &&
+      retained_inputs_.empty()) return {};
   if (!c2c_system_ || !runtime_.can_load_program() || !program.native_blocks.empty() ||
       !program.routing_descriptors.empty() || !plan.states.empty() || completed_invocation_ ||
       package_.invocations.size()!=1 || !memory_plan_.resident_tensors.empty() ||
@@ -112,29 +126,79 @@ void ModelSession::check_resident_columns(const BinaryProgram& program,
   if(!resident_exports_.empty() && (produced.empty() || resident_exports_.size()!=1))
     throw std::invalid_argument("unresolved resident export");
 
-  // Check every actual C2C target. A page can arrive before its consumer,
-  // so exclude whole page queues for the length of a skip connection.
+  // A retained upload must be populated by its own C2C segments and
+  // must survive the producer's complete MEM program intact.
+  ResidentDescriptors uploads;
+  Rows forwarded;
+  for (const auto& in:plan.inputs) {
+    auto it=retained_inputs_.find(in.value);
+    if(it==retained_inputs_.end())continue;
+    const auto& [id,mask]=it->second;
+    const auto& b=find_binding(program,BindingAccess::Input,in.binding_index);
+    if(b.paged_weight || b.role=="prefetch.input" || in.transfer!=SessionTransferKind::HostUpload ||
+       !host_input_overrides_.contains(in.value) || resident_imports_.contains(in.value) ||
+       liveValues.contains(id) || !program.weight_page_uses.empty() ||
+       std::any_of(resident_exports_.begin(),resident_exports_.end(),[&](auto& kv){return kv.second==id;}))
+      throw std::invalid_argument("invalid retained input policy "+in.value);
+    auto m=ResidentMatrix::decode(b,hw);
+    for(auto& word:m.words) {
+      if((word.mask&mask)!=mask)throw std::invalid_argument("cannot retain absent input hemisphere");
+      word.mask=mask;
+    }
+    track(retained,m);
+    track(forwarded,m);
+    if(!uploads.emplace(id,ResidentExport{program.target_abi,std::move(m)}).second)
+      throw std::logic_error("duplicate retained input id");
+  }
+  if(uploads.size()!=retained_inputs_.size())throw std::invalid_argument("missing retained input");
+  auto overlap=[](const Rows& use, std::size_t queue, auto first, auto count) {
+    const auto found=use.find(queue);
+    if(found==use.end())return false;
+    const auto row=found->second.lower_bound(first);
+    return row!=found->second.end() && *row<std::int64_t(first)+count;
+  };
+  // No page or unrelated upload may target a retained row. Check
+  // complete page segments across both banks, independent of timing.
   for(const auto &in:plan.inputs) {
-    if(live.empty() || resident_imports_.contains(in.value))continue;
+    if((live.empty() && forwarded.empty()) || resident_imports_.contains(in.value))continue;
     const auto &b=find_binding(program,BindingAccess::Input,in.binding_index);
     if (b.paged_weight && in.transfer==SessionTransferKind::WeightPage) {
       const auto &slices=b.page_storage_slices.empty()?b.slices:b.page_storage_slices;
+      bool shared=false;
       for (auto slice:slices)for(unsigned side=0;side<2;++side)
         for (unsigned bank=0;bank<hw.banks_per_slice;++bank)
-          if (live.contains(qid(side,slice,bank)))
+          shared|=live.contains(qid(side,slice,bank));
+      if(!shared)continue;
+      bool seen=false;
+      for(const auto& use:program.weight_page_uses)if(use.binding_index==in.binding_index) {
+        const auto page=pack_weight_binding_page(b,use.page_index,resolve_value(in.value),hw);
+        if(page.segments.empty() || use.bank>=hw.banks_per_slice)
+          throw std::invalid_argument("invalid shared page descriptor");
+        for(const auto& s:page.segments)
+          if(overlap(live,qid(s.hemisphere,s.slice,use.bank),s.base_row,s.vector_count))
             throw std::invalid_argument("dynamic page overlaps resident queues");
+        seen=true;
+      }
+      if(!seen)throw std::invalid_argument("missing shared page placement");
       continue;
     }
     if(in.transfer!=SessionTransferKind::HostUpload || b.paged_weight || b.role=="prefetch.input")
       throw std::invalid_argument("unsupported load with live resident columns");
     const auto image=pack_binding_image(b,resolve_value(in.value),hw);
+    Rows own;
+    if(auto e=retained_inputs_.find(in.value);e!=retained_inputs_.end())
+      track(own,uploads.at(e->second.id).value);
     for(const auto& s:image.segments) {
-      auto it=live.find(qid(s.hemisphere,s.slice,b.bank));
-      if(it==live.end())continue;
-      auto row=it->second.lower_bound(s.base_row);
-      if(row!=it->second.end() && *row<std::int64_t(s.base_row)+s.vector_count)
+      const auto queue=qid(s.hemisphere,s.slice,b.bank);
+      if(overlap(live,queue,s.base_row,s.vector_count))
         throw std::logic_error("input overwrites a resident column "+in.value);
+      if(!overlap(forwarded,queue,s.base_row,s.vector_count))continue;
+      for(std::int64_t r=s.base_row;r<std::int64_t(s.base_row)+s.vector_count;++r)
+        if(forwarded.at(queue).count(r) && !own[queue].erase(r))
+          throw std::logic_error("input overwrites a retained upload "+in.value);
     }
+    for(const auto& [queue,rows]:own)if(!rows.empty())
+      throw std::logic_error("retained input is missing a C2C row");
   }
   // Last consumers inherit the compiler's original input lifetime.
   // For values live beyond this launch also prove absence of all MEM
@@ -189,4 +253,5 @@ void ModelSession::check_resident_columns(const BinaryProgram& program,
   for(const auto &[index,rows]:produced) if(!rows.empty())
     throw std::logic_error("unwritten resident output on queue "+std::to_string(index)+
                            " row "+std::to_string(*rows.begin()));
+  return uploads;
 }

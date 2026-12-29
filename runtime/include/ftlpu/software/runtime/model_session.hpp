@@ -105,6 +105,9 @@ public:
     void retain_output_in_ddr(const std::string& name);
     // A handle belongs to this drained chip session. A subsequent load
     // may consume a rectangular column view only at the original address.
+    // Publish a specified physical copy of an immutable external input
+    // to later invocations after this program has drained.
+    void retain_resident_input(const std::string& name,const std::string& id,unsigned mask);
     void retain_resident_output(const std::string& name, const std::string& id);
     void bind_resident_columns(const std::string& name,const std::string& id,
                                std::size_t row,std::size_t column,bool last);
@@ -252,7 +255,10 @@ private:
     std::map<std::string,ResidentImport> resident_imports_;
     std::map<std::string,std::string> resident_exports_;
     ResidentDescriptors resident_columns_;
-    void check_resident_columns(const BinaryProgram&, const SessionInvocationPlan&,
+    struct RetainedInput { std::string id; unsigned mask; };
+    std::map<std::string,RetainedInput> retained_inputs_;
+    ResidentDescriptors checked_inputs_;
+    ResidentDescriptors check_resident_columns(const BinaryProgram&, const SessionInvocationPlan&,
                                 const ResidentDescriptors&);
     void upload_binding_through_c2c(
         const BinaryBinding& binding, std::span<const std::uint8_t> data,

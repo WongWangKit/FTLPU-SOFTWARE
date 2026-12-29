@@ -13,7 +13,7 @@ import re
 
 import numpy as np
 
-from h3_block_bindings import bindings, verify_resident_layout
+from h3_block_bindings import bindings, verify_resident_layout, retained_input_layout
 from h3_block_evidence import command_rows, emit_intervals, fields, preprogram, records, window
 from h3_block_link import STAGES, load, require, sha
 
@@ -113,10 +113,38 @@ def replay_memory(folder, timing):
     return first_read, first_write, last_write, preload, dict(macros=counts, issues=issues)
 
 
-def inspect_stage(folder, timing, index, part, history, pending):
+def check_retained_rows(folder, index, skip, rd, wr, last, preload):
+    # Recover the destination of each synchronized C2C store. Conventional
+    # compute writes have already been expanded by their physical PC.
+    page = np.zeros(SHAPE, bool)
+    if index == 1:
+        icu = folder / "task0" / "icu"
+        for file in icu.glob("mem_*.icu.csv"):
+            stem = file.name.removesuffix(".icu.csv")
+            side, sl, bank = re.fullmatch(r"mem_([EW])_slice(\d+)_bank(\d+)", stem).groups()
+            q = int(bank), "EW".index(side), int(sl)
+            for row in command_rows(icu, stem, "execution_transport"):
+                hdr, word = (int(s, 16) for s in row["raw_words"].split(";"))
+                base, n = word >> 17, ((hdr >> 2) & 65535) + 1
+                require(hdr >> 88 == 6 and hdr & 3 == 3 and (hdr >> 50) & 16383 == 1
+                        and base + n <= 2048, "weight WriteSync coverage")
+                page[q][base:base+n] = True
+        require(page.any(), "missing weight stores")
+    for addr in skip:
+        require(preload[addr] == (index == 0) and not page[addr], "invalid skip upload or page overlap")
+        if index < 2:
+            require(last[addr] == -1, f"overwritten retained input {folder.name} {addr}")
+        else:
+            require(rd[addr] < wr[addr], f"missing retained read {addr}")
+
+
+def inspect_stage(folder, timing, index, part, history, pending, skip):
     inputs, out = bindings(folder / "task0" / "actual.runtime.ftlpu")
     references, imported = verify_resident_layout(inputs, out, part, history, index)
     rd, wr, last, preload, info = replay_memory(folder, timing)
+    if skip and index <= 2:
+        check_retained_rows(folder, index, skip, rd, wr, last, preload)
+        info.update(retained_input_rows=len(skip))
     previous = set(pending)
     needed = {source for _, source, _, _, _, _ in references}
     require(needed <= previous, "unavailable producer")
@@ -158,6 +186,11 @@ def audit(run, measured):
             lifetime[edge["source"]["package"]] = i
     require(lifetime == {0: 1, 1: 2, 2: 5, 3: 4, 4: 5}, "skip or stage order")
     history, report = {}, {}
+    skip = {}
+    if "input_reuse" in launch["parts"][2]:
+        source, _ = bindings(run / "msa" / "task0" / "actual.runtime.ftlpu")
+        dest, _ = bindings(run / "res1" / "task0" / "actual.runtime.ftlpu")
+        skip, _ = retained_input_layout(source, dest, launch["parts"][2])
     for i, (name, spec) in enumerate(zip(STAGES, launch["parts"], strict=True)):
         item = measured["packages"][name]
         folder = run / name
@@ -165,7 +198,7 @@ def audit(run, measured):
                 and sha(folder / "task0" / "actual.runtime.ftlpu") == item["runtime_image"],
                 f"wrong device evidence {name}")
         pending = {k: end for k, end in lifetime.items() if k < i <= end}
-        report[name] = stats = inspect_stage(folder, item["timing"], i, spec, history, pending)
+        report[name] = stats = inspect_stage(folder, item["timing"], i, spec, history, pending, skip)
         print(name, "MEM issues", sum(stats["issues"].values()), "resident reads",
               stats["read_before_write"], "protected rows", stats["protected_rows"], flush=True)
     require(sum(s["resident_bindings"] for s in report.values()) == 176

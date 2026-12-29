@@ -29,12 +29,19 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (!line.empty()) paths.push_back(std::move(line));
     }
     std::map<std::string,std::string> inputs;
+    std::map<std::string,unsigned> retained;
     for (const auto& value:package.values) if (value.external_input) {
         const auto& first=package.invocations.front().inputs;
         auto ref=std::find_if(first.begin(),first.end(),[&](const auto& entry){return entry.value==value.name;});
         if (ref==first.end()) throw std::logic_error("missing first-task external input");
+        if(handoff.input_uses.contains({handoff.step,ref->binding_index}))
+            retained.emplace(value.name,ref->binding_index);
         inputs.emplace(value.name,paths.at(ref->binding_index));
     }
+    for(const auto& [key,use]:handoff.input_uses)
+        if(key.first==handoff.step && std::none_of(retained.begin(),retained.end(),
+            [&](const auto& kv){return kv.second==key.second;}))
+            throw std::invalid_argument("missing external input for retention");
     session.enable_execution_trace();
     session.load(std::move(package),handoff.next_address);
     std::ofstream storeTrace;
@@ -48,6 +55,17 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     if(!handoff.resident_export.empty())
         session.retain_resident_output("output0",handoff.resident_export);
     for (const auto& [name,path]:inputs) {
+        if(retained.contains(name) && path.starts_with("@"))
+            throw std::invalid_argument("retained input requires a host upload");
+        if(path.starts_with("@sram-input:")) {
+            const auto from=parse_column_reference(path);
+            const auto& use=handoff.input_uses.at({from.package,from.output});
+            const bool last=use.last==handoff.step;
+            session.bind_resident_columns(name,retained_input_id(from.package,from.output),0,0,last);
+            std::cout<<"resident_input "<<name<<" package="<<from.package<<" binding="<<from.output
+                     <<" mask="<<use.mask<<" last="<<last<<'\n';
+            continue;
+        }
         if(path.starts_with("@sram-columns:")) {
             const auto from=parse_column_reference(path);
             const bool last=handoff.last_resident_use.at(from.package)==handoff.step;
@@ -73,6 +91,10 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (!file) throw std::runtime_error("missing input "+path);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),{});
         session.set_input(name,bytes);
+        if(auto it=retained.find(name);it!=retained.end()) {
+            const auto& use=handoff.input_uses.at({handoff.step,it->second});
+            session.retain_resident_input(name,retained_input_id(handoff.step,it->second),use.mask);
+        }
     }
     if (preview) {
         session.verify_resident_placement(*preview);
@@ -141,7 +163,16 @@ static int runPackages(int argc,char** argv) {
         bool connected=false;
         for (std::string line;std::getline(file,line);) {
             if (!line.empty() && line.back()=='\r') line.pop_back();
-            if (line.starts_with("@sram-columns:")) {
+            if (line.starts_with("@sram-input:")) {
+                const auto from=parse_column_reference(line);
+                if(from.package>=step || !from.first || from.first>3)
+                    throw std::invalid_argument("invalid retained producer or hemisphere");
+                auto& use=handoff.input_uses[{from.package,from.output}];
+                if(use.mask && use.mask!=from.first)
+                    throw std::invalid_argument("inconsistent retained input mask");
+                use={static_cast<unsigned>(from.first),step};
+                connected=true;
+            } else if (line.starts_with("@sram-columns:")) {
                 const auto from=parse_column_reference(line);
                 if(from.package>=step || from.output!=0)
                     throw std::invalid_argument("invalid resident producer");

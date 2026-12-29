@@ -13,6 +13,8 @@ struct HandoffContext {
     std::uint64_t next_address{};
     std::set<std::uint32_t> requested;
     std::map<std::uint32_t,std::size_t> last_resident_use;
+    struct InputUse { unsigned mask; std::uint32_t last; };
+    std::map<std::pair<std::uint32_t,std::uint32_t>,InputUse> input_uses;
     std::string resident_export;
     std::size_t step{};
     using Snapshot = std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>>;
@@ -48,7 +50,8 @@ struct ColumnReference {
 
 inline ColumnReference parse_column_reference(std::string_view text) {
     const bool resident=text.starts_with("@sram-columns:");
-    const std::string_view prefix=resident?"@sram-columns:":"@ddr-columns:";
+    const std::string_view prefix=resident?"@sram-columns:":
+        text.starts_with("@sram-input:")?"@sram-input:":"@ddr-columns:";
     if (!text.starts_with(prefix)) throw std::invalid_argument("expected a DDR column reference");
     text.remove_prefix(prefix.size());
     ColumnReference result;
@@ -64,6 +67,11 @@ inline ColumnReference parse_column_reference(std::string_view text) {
     if(resident)take(result.row,false);
     take(result.first,true);
     return result;
+}
+
+// @sram-input:package:binding:mask names the original C2C input.
+inline std::string retained_input_id(unsigned package, unsigned binding) {
+    return "input:"+std::to_string(package)+":"+std::to_string(binding);
 }
 
 // Publish a new snapshot only when every requested output was stored.

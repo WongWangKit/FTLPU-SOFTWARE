@@ -88,12 +88,20 @@ def check_compressed_inputs(folder, info, fixture):
                 continue
             i = binding["binding_index"]
             row, col = divmod(binding["source_offset"], 5376)
+            source = f"{stage}/input{i}.bin"
+            keep = [ref for ref in info.get("input_reuse", ()) if ref["view"] == binding]
+            if keep:
+                (link,) = keep
+                origin = link["source"]["binding_index"]
+                source = f'@sram-input:0:{origin}:{link["mask"]}'
+                require(sha(device / f"input{i}.bin") == sha(folder.parent / "msa" / "device" / f"input{origin}.bin"),
+                        "different inputs for retained skip")
             require(
                 (row, col) not in covered and row % height == 0 and col % 320 == 0
                 and row + height <= len(raw) and col < 5376
                 and binding["dtype"] == ("f32" if element == "<f4" else "bf16")
                 and binding["shape"] == [height // repeat, 320]
-                and listing[i] == f"{stage}/input{i}.bin", f"{stage} arg{arg} wrong source view"
+                and listing[i] == source, f"{stage} arg{arg} wrong source view"
             )
             covered.add((row, col))
             live = min(320, 5376 - col)
@@ -108,7 +116,8 @@ def check_compressed_inputs(folder, info, fixture):
             require(image.read_bytes() == expected_small.tobytes() and
                     np.repeat(expected_small, repeat, axis=0).tobytes() == expected.tobytes(),
                     f"{stage} arg{arg} incorrect replication or padding at {row},{col}")
-            total += image.stat().st_size
+            if not keep:
+                total += image.stat().st_size
         require(len(covered) == (len(raw) // height) * 17, "missing physical constants")
         counts[name] = total
     return counts
@@ -205,6 +214,11 @@ def audit(compiled, fixture, reference):
             from h3_block_bindings import bindings, verify_resident_layout
             inputs, output = bindings(device / "task0.ftlpu")
             expected, matched = verify_resident_layout(inputs, output, part, layout, ordinal)
+            if "input_reuse" in part:
+                from h3_block_bindings import retained_input_layout
+                old, _ = bindings(compiled / "msa" / "device" / "task0.ftlpu")
+                retained, _ = retained_input_layout(old, inputs, part)
+                require(not set(retained).intersection(matched), "skip aliases O")
             resident[name] = dict(
                 words=len(matched), bindings=len(expected),
                 source_bytes=check_compressed_inputs(folder, part, fixture),

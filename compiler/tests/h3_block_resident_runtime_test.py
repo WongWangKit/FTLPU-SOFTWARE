@@ -20,13 +20,19 @@ def verify(root, runner, out):
     reports = {}
     lines = {k: (root / k / "launch.txt").read_text().splitlines() for k in STAGES}
 
+    inputs = [v for v in lines["res1"] if v.startswith("@sram-input:")]
+    expected = ["18", "18", "1", "2", "2", "0"] if inputs else list("111220")
+    if inputs and len(inputs) != 17:
+        raise AssertionError("incomplete hidden input retention")
+
     def check(name, stage="", producer=None, edit=None, diagnosis=""):
         args = [str(runner), "--verify-resident"]
         for s in STAGES:
             file = root / s / "launch.txt"
             if stage == s:
                 current = lines[s].copy()
-                i = next(i for i, v in enumerate(current) if v.startswith(f"@sram-columns:{producer}:0:"))
+                prefix = "@sram-input:" if producer == "input" else f"@sram-columns:{producer}:0:"
+                i = next(i for i, v in enumerate(current) if v.startswith(prefix))
                 current[i] = edit(current[i])
                 if current[i] == lines[s][i]:
                     raise AssertionError(f"unchanged negative test {name}")
@@ -42,7 +48,8 @@ def verify(root, runner, out):
         if diagnosis:
             if result.returncode == 0 or diagnosis not in text or len(accepted) == len(STAGES):
                 raise AssertionError(f"expected {name}: {diagnosis}: {text[-320:]}")
-        elif (result.returncode or accepted != list(zip("012345", "111220")) or
+        elif (result.returncode or accepted != list(zip("012345", expected)) or
+              text.count("resident_input input") != len(inputs) or
               text.count("resident_columns input") != 176):
             raise AssertionError(text[-500:])
         reports[name] = {"status": result.returncode, "diagnosis": diagnosis, "accepted": len(accepted)}
@@ -59,6 +66,14 @@ def verify(root, runner, out):
     check("wrong_word", "res1", 1,
           lambda t: t.rsplit(":", 1)[0] + ":" + str((int(t.split(":")[-1]) + 640) % 5120),
           "resident input address mismatch")
+    if inputs:
+        check("skip_future", "res1", "input", lambda t: t.replace("input:0:", "input:2:"),
+              "invalid retained producer")
+        check("skip_mask", "res1", "input", lambda t: t[:-1] + "0", "invalid retained producer")
+        check("skip_index", "res1", "input", lambda t: "@sram-input:0:4294967295:2",
+              "missing external input for retention")
+        check("skip_overlap", "res1", "input", lambda t: inputs[1], "resident input address mismatch")
+        check("skip_side", "res1", "input", lambda t: t[:-1] + "1", "resident column overwritten")
     (out / "resident.json").write_text(json.dumps(reports, indent=2) + "\n")
 
 

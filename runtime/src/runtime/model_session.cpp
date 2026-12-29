@@ -863,8 +863,9 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
   // uploads before launch. check_resident_columns already proved that
   // none of these immutable inputs touch a live producer. The old path
   // for DDR views and paged weights remains single-bank.
-  const bool residentOnly = !resident_imports_.empty() && program.weight_page_uses.empty() &&
-                            ddr_inputs_.empty() && !program.common_barrier_protocol;
+  const bool residentOnly = (!resident_imports_.empty() || !retained_inputs_.empty()) &&
+                            program.weight_page_uses.empty() && ddr_inputs_.empty() &&
+                            !program.common_barrier_protocol;
   if (!weight_pager_ || !c2c_system_ || (!program.common_barrier_protocol && !residentOnly) ||
       program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
       !plan.states.empty() || !prefetched_inputs_.empty() ||
@@ -2595,6 +2596,7 @@ void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress)
       !nextPlan.resident_tensors.empty() || !package.states.empty()))
     throw std::logic_error("incompatible package while SRAM columns are live");
   resident_imports_.clear();resident_exports_.clear();
+  retained_inputs_.clear();checked_inputs_.clear();
   memory_plan_=std::move(nextPlan);
   package_ = std::move(package);
   values_.clear();
@@ -2922,7 +2924,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       parameterize_program(package_, invocation, invocation_plan,std::move(compiledInput));
   const bool finalQueueEncoding=queueControlRequested || std::getenv("FTLPU_QUEUE_CONTROL_FINAL_ENCODING")!=nullptr;
   report("program parameterized");
-  check_resident_columns(program,invocation_plan,resident_columns_);
+  checked_inputs_=check_resident_columns(program,invocation_plan,resident_columns_);
 
   const std::size_t stateIngressCyclesBefore = stats_.c2c_ingress_cycles;
   const std::size_t stateIngressBytesBefore = stats_.c2c_ingress_bytes;
@@ -3114,6 +3116,12 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
 }
 
 void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &program) {
+  if(!checked_inputs_.empty()) {
+    if(!completed_invocation_ || !runtime_.can_load_program())
+      throw std::logic_error("cannot publish resident inputs before chip drain");
+    resident_columns_.merge(checked_inputs_);
+    if(!checked_inputs_.empty())throw std::logic_error("duplicate resident input");
+  }
   const auto &invocation = package_.invocations.at(index);
   const auto &invocation_plan = memory_plan_.invocations.at(index);
   const bool validate_fp16 =

@@ -1128,7 +1128,7 @@ def report(root, ref, trace, fused, icu_index=None, diagnostic=None):
             r" host_downloads=(\d+) host_operations=0",
             segment,
         )
-        require(int(aliases) == (len(info["bindings"]) if resident else 0), f"{name} alias count")
+        require(int(aliases) == (len(info["bindings"]) + len(info.get("input_reuse", ())) if resident else 0), f"{name} alias count")
         require(int(runtime) == info["external_files"] and int(downloads) == int(not keep), f"{name} unplanned host transfers")
         traffic = weight_timing(folder, u, segment, timings, origin, info["pages"])
         # Cross-check the logical row, channel word and byte plane using the

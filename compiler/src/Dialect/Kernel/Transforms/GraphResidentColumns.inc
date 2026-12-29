@@ -36,7 +36,7 @@ void bindResidentInterface(const fs::path &file) {
   auto edge=parse(file);
   for(const auto &attr:edge)
     if(attr.first!="destination" && attr.first!="preserve_across" &&
-       attr.first!="sources" && attr.first!="broadcast")
+       attr.first!="sources" && attr.first!="broadcast" && attr.first!="retain_input")
       throw std::runtime_error("unknown resident interface field");
   auto pathOf=[&](const J &o) -> fs::path {
     auto name=o.getString("directory");
@@ -78,6 +78,43 @@ void bindResidentInterface(const fs::path &file) {
     const I argument=requireNumber(*spec,"argument");
     if(repeatedInputs.count(argument))throw std::runtime_error("resident source cannot be broadcast");
     auto p=image(pathOf(*spec));
+    if(spec->get("input_argument")) {
+      // Reuse a skip input uploaded for a preceding column program.
+      // The narrow affine addend reads the west copy. The producer
+      // still needs a mirrored input for its own FIFO and vector reads.
+      const auto from=requireNumber(*spec,"input_argument");
+      if(planner.channelAffine || planner.splitAffineRows ||
+         !retainedInputs.insert(argument).second)
+        throw std::runtime_error("invalid resident input reuse");
+      const auto graph=parse(pathOf(*spec)/"graph_plan.json");
+      I count=0;
+      for(const auto &value:array(graph,"input_sources")) {
+        auto input=value.getAsObject();
+        if(!input || input->getInteger("logical_argument")!=from)continue;
+        const I index=requireNumber(*input,"binding_index");
+        const I c=requireNumber(*input,"source_offset");
+        auto it=std::find_if(p.bindings.begin(),p.bindings.end(),[&](const auto &b) {
+          return b.access==rt::BindingAccess::Input && b.index==index;
+        });
+        if(it==p.bindings.end() || c%word || c>=width || it->paged_weight)
+          throw std::runtime_error("invalid skip input origin");
+        auto matrix=rt::ResidentMatrix::decode(*it,p.hardware);
+        if(matrix.rows!=rows || matrix.columns!=word ||
+           matrix.type!=rt::BindingElementType::BF16 || matrix.at(0,0).mask!=3)
+          throw std::runtime_error("invalid skip input geometry");
+        auto base=matrix.at(0,0);
+        for(I r=0;r<rows;++r) {
+          auto current=base;current.row+=r;
+          if(current!=matrix.at(r,0))throw std::runtime_error("nonlinear skip input");
+        }
+        base.mask=2;
+        if(!residentInputs.emplace(Key{argument,c},getPin(base,rows)).second)
+          throw std::runtime_error("duplicate skip input");
+        ++count;
+      }
+      if(count!=(width+word-1)/word)throw std::runtime_error("incomplete skip input");
+      continue;
+    }
     const rt::BinaryBinding *src=nullptr;
     for(const auto &b:p.bindings)if(b.access==rt::BindingAccess::Output) {
       if(src || b.index)throw std::runtime_error("ambiguous resident output");
@@ -115,6 +152,82 @@ void bindResidentInterface(const fs::path &file) {
         throw std::runtime_error("non-identity resident output view");
     }
   };
+  // Build the union of unavailable rows across the intervening
+  // executable. A read-only west replica can share the unused rows
+  // below a page slot. The session rechecks actual page destinations.
+  const I banks=s.target.memory().banks_per_slice;
+  using Interval=std::pair<I,I>;
+  auto vacancies=[&](const J &graph,bool replica) {
+    std::map<Key,std::vector<Interval>> occupied;
+    std::set<I> paged;
+    for(const auto &v:array(graph,"weight_slot_slices")) {
+      auto id=v.getAsInteger();
+      if(!id || *id<0 || *id>=slicesPerSide)throw std::runtime_error("bad weight slot");
+      I lower=replica?requireNumber(graph,"weight_slot_base_row"):0;
+      if(lower>=depth)throw std::runtime_error("invalid page base");
+      paged.insert(*id);
+      for(I b=0;b<banks;++b)occupied[{b,*id}].push_back({lower,depth});
+    }
+    for(const auto &v:array(graph,"memory_resource_allocations")) {
+      auto a=v.getAsObject();
+      if(!a)throw std::runtime_error("unidentified live interval");
+      if(replica && a->getString("side")=="east")continue;
+      I begin=requireNumber(*a,"base_row"),count=requireNumber(*a,"rows");
+      if(begin>=depth || count>depth-begin)throw std::runtime_error("invalid resident interval");
+      for(auto &bv:array(*a,"banks"))for(auto &sv:array(*a,"slices")) {
+        auto b=bv.getAsInteger(),id=sv.getAsInteger();
+        if(!b || !id || *b<0 || *b>=banks || *id<0 || *id>=slicesPerSide)
+          throw std::runtime_error("invalid resident reservation");
+        occupied[{*b,*id}].push_back({begin,begin+count});
+      }
+    }
+    // The original input is mirrored and lives throughout this
+    // executable. Respect all of its own native scratch, even when
+    // only the west copy needs to survive the next executable.
+    if(replica) {
+      const auto addWorkspaces=[&](const auto &table,I bank) {
+        for(const auto &[loc,uses]:table)
+          for(const auto &u:uses)occupied[{bank,loc.second}].push_back({u.begin,u.end});
+      };
+      addWorkspaces(nativeBank0,0);
+      addWorkspaces(nativeTimed,1);
+      for(const auto &[loc,uses]:native)
+        for(const auto &u:uses)occupied[{1,loc.second}].push_back(u);
+    }
+    std::vector<ResidentPin> choices;
+    for(I b=0;b<banks;++b)for(I first=0;first+2<=slicesPerSide;first+=2) {
+      // A retained result and its multiplicand need distinct queues.
+      if(columnQueueOccupied(b,first,2))continue;
+      std::vector<Interval> spans;
+      for(I id:{first,first+1}) {
+        auto &taken=occupied[{b,id}];
+        spans.insert(spans.end(),taken.begin(),taken.end());
+      }
+      std::sort(spans.begin(),spans.end());
+      spans.emplace_back(depth,depth);
+      I pos=0;
+      for(auto [begin,end]:spans) {
+        while(pos+rows<=begin) {
+          choices.push_back({{first,first+1},b,pos,rows,"both"});
+          pos+=rows;
+        }
+        pos=std::max(pos,end);
+      }
+    }
+    if(replica) {
+      // Spread simultaneous column reads over independent queues.
+      // Prefer slots absent from the intervening result.
+      auto rank=[&](const ResidentPin &v){
+        return std::make_tuple(!paged.count(v.slices.front()),v.row,v.bank,v.slices.front());
+      };
+      std::stable_sort(choices.begin(),choices.end(),[&](const auto &a,const auto &b){
+        return rank(a)<rank(b);
+      });
+    }
+    return choices;
+  };
+  if(edge.get("retain_input") && !edge.get("destination"))
+    throw std::runtime_error("missing skip input interval");
   if(edge.get("destination")) {
     const auto *dst=edge.getObject("destination");
     if(!dst || edge.get("preserve_across"))throw std::runtime_error("ambiguous resident destination");
@@ -145,58 +258,29 @@ void bindResidentInterface(const fs::path &file) {
         pinResult(c+j,getPin(base,rows));
       }
     }
+    if(edge.get("retain_input")) {
+      const auto *spec=edge.getObject("retain_input");
+      if(!spec || !planner.pairedNormInputs)
+        throw std::runtime_error("invalid retained column input");
+      const auto input=requireNumber(*spec,"argument");
+      auto choices=vacancies(graph,true);
+      if(repeatedInputs.count(input) || !retainedInputs.insert(input).second ||
+         I(choices.size())<(width+word-1)/word)
+        throw std::runtime_error("incompatible skip input allocation");
+      for(I c=0;c<width;c+=word)residentInputs.emplace(Key{input,c},choices.at(c/word));
+    }
   } else if(edge.get("preserve_across")) {
     auto next=edge.getObject("preserve_across");
     if(!next)throw std::runtime_error("invalid skip interval");
     const auto dir=pathOf(*next);
     (void)image(dir);
     const auto graph=parse(dir/"graph_plan.json");
-    // Protect both hemispheres, all declared live ranges, upload
-    // reservations and the complete set of dynamic weight queues.
-    const auto banks=s.target.memory().banks_per_slice;
-    using Interval=std::pair<I,I>;
-    std::map<Key,std::vector<Interval>> occupied;
-    for(auto &v:array(graph,"weight_slot_slices")) {
-      auto id=v.getAsInteger();
-      if(!id)throw std::runtime_error("bad weight slot");
-      for(I b=0;b<banks;++b)occupied[{b,*id}].push_back({0,depth});
-    }
-    for(auto &v:array(graph,"memory_resource_allocations")) {
-      auto a=v.getAsObject();
-      if(!a)throw std::runtime_error("unidentified live interval");
-      I begin=requireNumber(*a,"base_row"),count=requireNumber(*a,"rows");
-      if(begin>=depth || count>depth-begin)throw std::runtime_error("invalid resident interval");
-      for(auto &bv:array(*a,"banks"))for(auto &sv:array(*a,"slices")) {
-        auto b=bv.getAsInteger(),id=sv.getAsInteger();
-        if(!b || !id)throw std::runtime_error("invalid resident reservation");
-        occupied[{*b,*id}].push_back({begin,begin+count});
-      }
-    }
-    // Use one bank for the persistent result. Concentrating it in
-    // the fewest free slice pairs leaves more independent vector ports.
+    // Concentrate the mirrored result in a single bank.
+    auto free=vacancies(graph,false);
     I c=0;
     for(I b=0;b<banks && !c;++b) {
       std::vector<ResidentPin> choices;
-      for(I first=0;first+2<=slicesPerSide;first+=2) {
-        // A retained value is written while its multiplicand is
-        // consumed. Different addresses on that queue do not suffice.
-        if(columnQueueOccupied(b,first,2))continue;
-        std::vector<Interval> spans;
-        for(I id:{first,first+1}) {
-          auto &taken=occupied[{b,id}];
-          spans.insert(spans.end(),taken.begin(),taken.end());
-        }
-        std::sort(spans.begin(),spans.end());
-        spans.emplace_back(depth,depth);
-        I pos=0;
-        for(auto [begin,end]:spans) {
-          while(pos+rows<=begin) {
-            choices.push_back({{first,first+1},b,pos,rows,"both"});
-            pos+=rows;
-          }
-          pos=std::max(pos,end);
-        }
-      }
+      for(const auto &p:free)if(p.bank==b)choices.push_back(p);
       if(I(choices.size())*word<width)continue;
       for(auto &home:choices) {
         pinResult(c,home);

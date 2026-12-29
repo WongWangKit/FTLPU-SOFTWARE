@@ -58,7 +58,7 @@ def vector_example(name, base):
     return GatedResidual(), (residual, update, read("gate_" + branch)), edges
 
 
-def resident_peers(root, name):
+def resident_peers(root, name, retain_hidden=False):
     # Coordinate only the graph edges and the period of the conditioning
     # tensors. The compiler reads physical placements from its own output.
     def peer(stage, arg):
@@ -76,8 +76,12 @@ def resident_peers(root, name):
     }
     if name == "msa":
         spec.update(destination=peer("attention", 3))
+        if retain_hidden:
+            spec["retain_input"] = dict(argument=0)
     elif name == "res1":
         spec.update(preserve_across=peer("ffn", None), sources=[peer("attention", 1)])
+        if retain_hidden:
+            spec["sources"].append(dict(peer("msa", 0), input_argument=0))
     elif name == "mlp":
         spec.update(sources=[peer("res1", 0)], destination=peer("ffn", 0))
     elif name == "res2":
@@ -205,7 +209,7 @@ def compile_part(a, name):
                 flags.append("--split-affine-rows")
             if what == "package":
                 interface = folder / "residency.json"
-                interface.write_text(json.dumps(resident_peers(a.out, name), indent=2) + "\n")
+                interface.write_text(json.dumps(resident_peers(a.out, name, a.retain_hidden), indent=2) + "\n")
                 flags.extend(["--resident-interface", str(interface)])
         with (folder / "commands.jsonl").open("a", encoding="utf8") as f:
             print(json.dumps(dict(cwd=str(device), argv=cmd + flags)), file=f)
@@ -232,7 +236,9 @@ if __name__ == "__main__":
         cli.add_argument("--" + k, type=lambda p: Path(p).resolve(), required=True)
     cli.add_argument("--parts", nargs="+", choices=STAGES, default=STAGES)
     cli.add_argument("--resident", action="store_true", help="Match column endpoints across raw device images")
+    cli.add_argument("--retain-hidden", action="store_true", help="Keep the block input across attention")
     args = cli.parse_args()
+    require(not args.retain_hidden or args.resident, "retained inputs require resident edges")
     require(not any(k.startswith("FTLPU_") for k in os.environ), "run with a clean FTLPU environment")
     require(len(set(args.parts)) == len(args.parts), "duplicate stage")
     require(all(not (args.out / stage).exists() for stage in args.parts), "use an unused output location")
@@ -256,6 +262,8 @@ if __name__ == "__main__":
         require(path.read_bytes() == bytes(size), "offline placeholders must be zero")
     failed = []
     order = ("attention", "ffn", "res1", "msa", "mlp", "res2") if args.resident else args.parts
+    if args.retain_hidden:
+        order = ("attention", "ffn", "msa", "res1", "mlp", "res2")
     for stage in order:
         if stage not in args.parts:
             continue

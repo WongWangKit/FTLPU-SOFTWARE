@@ -132,6 +132,36 @@ def output_labels(out, allow_mirrored=False):
 
 
 
+def retained_input_layout(source, inputs, part):
+    """Resolve the input copy that must survive the attention invocation."""
+    rows, expected = {}, set()
+    for edge in part["input_reuse"]:
+        src, dst = edge["source"], edge["view"]
+        si, ti = src["binding_index"], dst["binding_index"]
+        a, b = source[si], inputs[ti]
+        start = src["source_offset"]
+        require(
+            part["name"] == "res1" and edge["package"] == 0 and edge["mask"] == b.mask == 2
+            and dict(dst, binding_index=si) == src and src["shape"] == [320, 320]
+            and src["logical_argument"] == 0 and src["dtype"] == "bf16" and not src["source_contiguous"]
+            and 0 <= start < 5376 and start % 320 == 0 and a.mask == 3
+            and (a.bank, a.slices, a.base) == (b.bank, b.slices, b.base)
+            and a.bank in (0, 1) and len(a.slices) == 2 and 0 <= a.base <= 2048 - 320
+            and all(not p.pieces and p.shape == (320, 320) and p.dtype == 5 and p.layout == 7
+                    and p.size == 204800 and p.stride == 1 and p.count == 320 for p in (a, b)),
+            "invalid retained input binding",
+        )
+        expected.add((ti, 0, si, b.mask, 1))
+        for byte, sl in enumerate(a.slices):
+            for r in range(320):
+                addr = a.bank, 1, sl, a.base + r
+                require(0 <= sl < 44 and addr not in rows, "alias in retained input")
+                rows[addr] = r, start // 320, byte
+    require(len(expected) == len(part["input_reuse"]) == 17 and len(set(rows.values())) == 10880,
+            "incomplete skip input")
+    return rows, expected
+
+
 def verify_resident_layout(inputs, output, info, history, package):
     """Require address identity between actual linked macros, including both
     copies of a mirrored skip and all 80-row slices of the terminal edge."""
@@ -192,9 +222,19 @@ def check_resident_views(folder, segment, info, history, package):
     )
     require(len(expected) == len(observed) == len(info["bindings"])
             and {tuple(map(int, x)) for x in observed} == expected, "runtime SRAM reference mismatch")
+    skip = re.findall(r"^resident_input input(\d+) package=(\d+) binding=(\d+) mask=(\d+) last=([01])$",
+                      segment, re.M)
+    if "input_reuse" in info:
+        source, _ = bindings(folder.parent / "msa" / "task0" / "actual.runtime.ftlpu")
+        kept, active = retained_input_layout(source, inputs, info)
+        require(not matched.intersection(kept) and {tuple(map(int, x)) for x in skip} == active
+                and len(skip) == len(active), "invalid skip input references")
+    else:
+        require(not skip, "unplanned retained input")
     require(not (folder / "actual.ddr_handoff.tsv").exists(), "unexpected DDR fallback")
     return dict(transport="sram", bindings=len(observed), matched_resident_words=len(matched),
-                exported_words=len(labels), load_words=0, store_words=0)
+                exported_words=len(labels), load_words=0, store_words=0,
+                **(dict(retained_inputs=len(skip), retained_planes=len(kept)) if skip else {}))
 
 
 def check_views(folder, segment, info, prior):

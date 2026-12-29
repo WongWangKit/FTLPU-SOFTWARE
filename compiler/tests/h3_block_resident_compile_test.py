@@ -72,6 +72,11 @@ def run(a):
         reject("unused", "unused resident broadcast argument",
                lambda j: j["broadcast"].append(dict(argument=9999, repeat=16)))
         if name == "msa":
+            if "retain_input" in load(spec):
+                reject("skip_no_destination", "missing skip input interval", lambda j: j.pop("destination"))
+                reject("skip_broadcast", "incompatible skip input allocation",
+                       lambda j: j["retain_input"].update(argument=j["broadcast"][0]["argument"]))
+                reject("skip_malformed", "invalid retained column input", lambda j: j.update(retain_input=True))
             reject("destination", "resident destination does not cover the logical matrix",
                    lambda j: j["destination"].update(argument=9999))
             reject("bad_order", "invalid ordered FP32 column additions",
@@ -81,6 +86,11 @@ def run(a):
                    change_plan=lambda t: t.replace("ftlpu.plan.paired_norm_inputs",
                                                    "ftlpu.plan.paired_norm_inputs = false", 1))
         else:
+            if name == "res1" and any("input_argument" in s for s in load(spec)["sources"]):
+                reject("skip_argument", "incomplete skip input",
+                       lambda j: next(s for s in j["sources"] if "input_argument" in s).update(input_argument=9999))
+                reject("skip_duplicate", "invalid resident input reuse",
+                       lambda j: j["sources"].append(next(s for s in j["sources"] if "input_argument" in s)))
             reject("ambiguous", "resident source cannot be broadcast",
                    lambda j: j["sources"][0].update(argument=j["broadcast"][0]["argument"]))
     (a.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")

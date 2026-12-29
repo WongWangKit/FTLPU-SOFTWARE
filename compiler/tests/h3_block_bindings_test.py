@@ -35,6 +35,20 @@ def resident_labels(run, records, logs):
         if not package:
             continue
         inputs, output = abi.bindings(folder / "task0" / "actual.runtime.ftlpu")
+        if "input_reuse" in entry:
+            source, _ = abi.bindings(run / "msa" / "task0" / "actual.runtime.ftlpu")
+            dst = entry["input_reuse"][-1]["view"]["binding_index"]
+            binding = inputs[dst]
+            invalid = (replace(binding, base=binding.base + 1), replace(binding, mask=1),
+                       replace(binding, bank=1 - binding.bank), replace(binding, stride=2),
+                       replace(binding, slices=binding.slices[::-1]))
+            for bad in invalid:
+                rejects("invalid retained input binding", abi.retained_input_layout,
+                        source, {**inputs, dst: bad}, entry)
+            missing = deepcopy(entry)
+            missing["input_reuse"].pop()
+            rejects("incomplete skip input", abi.retained_input_layout, source, inputs, missing)
+            print(f'Verified {stats["retained_planes"]} retained rows and rejected {len(invalid) + 1} bad inputs')
         # The last row uses the real channel tail. On the final residual
         # choose the last 80-row group of each producer independently.
         for key in entry["edges"]:

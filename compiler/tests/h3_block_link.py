@@ -89,7 +89,9 @@ def verify_views(device, sources, arg, dtype, resident=False):
     require(cursor == rows * total, "lost logical columns or excess padding")
 
 
-def prepare(root, bundle, resident=False):
+def prepare(root, bundle, resident=False, retain_hidden=False):
+    require(not retain_hidden or resident, "hidden retention requires resident links")
+    skip = {}
     files = {}
     reference = []
     target = None
@@ -124,6 +126,10 @@ def prepare(root, bundle, resident=False):
         embedded = {rec["binding"] for rec in graph["weight_page_placements"]}
         lines = []
         bindings = []
+        reuse = []
+        if retain_hidden and stage in ("msa", "res1"):
+            verify_views(device, sources, 0, "bf16", True)
+            homes = {entry["name"]: entry for entry in graph["memory_resource_allocations"]}
         for src, path in zip(sources, entries):
             b = src["binding_index"]
             path = Path(path)
@@ -139,10 +145,21 @@ def prepare(root, bundle, resident=False):
                 else:
                     lines.append(f'@ddr-columns:{item["package"]}:{item["output"]}:{src["source_offset"]}')
                 bindings.append(dict(source=item, view=src))
+            elif retain_hidden and stage == "res1" and key == "0":
+                source, digest = skip.pop(src["source_offset"])
+                placement = homes[f"graph.-2:{b}"]
+                mask = {"east": 1, "west": 2, "both": 3}[placement["side"]]
+                require(dict(src, binding_index=source["binding_index"]) == source
+                        and digest == sha(path), "hidden input differs between the two consumers")
+                lines.append(f'@sram-input:0:{source["binding_index"]}:{mask}')
+                reuse.append(dict(package=0, source=source, view=src, mask=mask))
             elif b in embedded:
                 lines.append("@embedded")
             else:
                 filename = f"{stage}/input{b}.bin"
+                if retain_hidden and stage == "msa" and key == "0":
+                    require(src["shape"] == [320, 320], "unexpected hidden tile")
+                    skip[src["source_offset"]] = (src, sha(path))
                 files[filename] = path
                 lines.append(filename)
         require(len(embedded) == lines.count("@embedded"), "unresolved model tensor")
@@ -158,10 +175,13 @@ def prepare(root, bundle, resident=False):
                 bindings=bindings,
                 output_type=output["dtype"],
                 pages=len(embedded),
-                external_files=len(lines) - len(bindings) - len(embedded),
+                external_files=len(lines) - len(bindings) - len(embedded) - len(reuse),
+                **({"input_reuse": reuse} if reuse else {}),
                 stages=load(device / "tasks.json"),
             )
         )
+    require(not skip and (not retain_hidden or len(reference[2].get("input_reuse", [])) == 17),
+            "incomplete hidden input retention")
     manifest = dict(parts=reference, sources={name: sha(p) for name, p in files.items()})
     if resident:
         manifest["transport"] = "sram"
@@ -176,7 +196,7 @@ def prepare(root, bundle, resident=False):
         "Verified",
         len(reference),
         "packages",
-        sum(len(p["bindings"]) for p in reference),
+        sum(len(p["bindings"]) + len(p.get("input_reuse", ())) for p in reference),
         "resident bindings" if resident else "DDR bindings",
         sum(p["external_files"] for p in reference),
         "external files",
@@ -190,5 +210,6 @@ if __name__ == "__main__":
     cli.add_argument("root", type=Path)
     cli.add_argument("--bundle", type=Path)
     cli.add_argument("--resident", action="store_true")
+    cli.add_argument("--retain-hidden", action="store_true")
     a = cli.parse_args()
-    prepare(a.root, a.bundle, a.resident)
+    prepare(a.root, a.bundle, a.resident, a.retain_hidden)
