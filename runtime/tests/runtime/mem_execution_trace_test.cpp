@@ -58,7 +58,11 @@ try {
                 static_cast<std::uint8_t>(0x80 + tile * 8 + lane));
         }
     }
-    runtime.run_cycles(16);
+    // The original 16-edge window ends at tile 13 on a 20-tile MAX.
+    // Keep it on small configurations and include the last transfer on
+    // larger ones. The issue and per-tile commit cycles remain exact.
+    const auto edges = program.max_cycle + hw::kTileRows;
+    runtime.run_cycles(edges > 16 ? edges : 16);
 
     const auto path = std::filesystem::path(argv[1]);
     std::filesystem::create_directories(path.parent_path());
@@ -91,12 +95,18 @@ try {
             && csv.find(",E,4,0,write,0,\"sram\",\"write_commit\",\"Write\",41,E,3,")
                 != std::string::npos,
         "MEM SRAM write commit was not traced");
-    for (std::size_t tile = 0; tile < hw::kTileRows; ++tile)
+    for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
+        const auto commit = "\n" + std::to_string(2 + tile) + ",E,4,0,write," +
+            std::to_string(tile) + ",\"sram\",\"write_commit\",\"Write\",41,E,3,";
+        const auto at = csv.find(commit);
+        require(at != std::string::npos && csv.find(commit, at + 1) == std::string::npos,
+                "expected one MEM write on the exact tile commit edge");
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
             require(system.read_mem_sram_lane_byte(
                         Hemisphere::East, 4, 0, tile, 41, lane)
                     == static_cast<std::uint8_t>(0x10 + tile * 8 + lane),
                 "traced MEM write did not commit the expected SRAM byte");
+    }
 
     std::cout << "mem_execution_trace_test passed: " << path << '\n';
     return 0;
