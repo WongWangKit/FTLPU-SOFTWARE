@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from row_timing import capacity, combined, combined_activity, raw_timing, stage_timing
+from row_timing import capacity, combined, combined_activity, fixed_work_bounds, raw_timing, stage_timing
 
 
 class RowTiming(unittest.TestCase):
@@ -84,6 +84,26 @@ class RowTiming(unittest.TestCase):
             stage_timing([dict(earlier, role="")], self.units)
         with self.assertRaisesRegex(ValueError, "incomplete"):
             stage_timing([earlier, context], self.units)
+
+    def test_bound_keeps_irregular_launch_boundaries(self):
+        def step(role, x, v):
+            return dict(role=role, timing=dict(mxm_slots=x, vxm_slots=v, net=20))
+        # The two independent launches need at least 5 and 4 cycles,
+        # even though pooling their slots would only suggest 5 cycles.
+        a, b = step("k", 9, 1), step("k", 1, 25)
+        c = step("context", 0, 9)
+        limits = fixed_work_bounds([a, b, c], self.units)
+        self.assertEqual(limits["stages"]["k"]["min_cycles"], 9)
+        self.assertEqual(limits["stages"]["context"]["max_net_mxm"], 0)
+        self.assertEqual(limits["aggregate"]["min_cycles"], 11)
+        self.assertEqual(limits["aggregate"]["max_net_mxm"], 10 / 22)
+        self.assertEqual(limits["aggregate"]["max_net_vxm"], 35 / 88)
+        for step_bad in (step("k", 41, 1), step("q", 1, 161), step("v", 0, 0),
+                         step("o", 3, -1), step("", 1, 1), step("k", True, 2)):
+            with self.assertRaises(ValueError):
+                fixed_work_bounds([step_bad], self.units)
+        with self.assertRaises(ValueError):
+            fixed_work_bounds([a], dict(self.units, mxms=0))
 
     def test_repeated_dma_respects_skip_first_and_wait_markers(self):
         self.read(self.task)

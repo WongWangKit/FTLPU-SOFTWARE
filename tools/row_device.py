@@ -218,6 +218,7 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                   timing=row_timing.combined([e["timing"] for e in measured], units),
                   activity=row_timing.combined_activity(measured),
                   stage_timing=row_timing.stage_timing(measured, units),
+                  fixed_work_bounds=row_timing.fixed_work_bounds(measured, units),
                   full_output=complete, row_output_starts=output_starts, dtype=assembly["dtype"],
                   output=str(output), output_sha256=assembly["output_sha256"])
     write_json(out/"execution.json", record)

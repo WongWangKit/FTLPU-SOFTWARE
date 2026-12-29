@@ -148,6 +148,39 @@ def combined_activity(launches):
     return dict(total)
 
 
+def fixed_work_bounds(launches, units):
+    """Optimistic arithmetic limits for these issued slots and serial launches.
+
+    A new division of work can change both counts. Ignore dependencies,
+    issue restrictions and data transfers. Round each launch independently
+    so one launch cannot borrow an idle slot from another.
+    """
+    mxms, vxms = units["mxms"], units["vxm_slots"]
+    require(launches and all(type(n) is int and n > 0 for n in (mxms, vxms)),
+            "expected launches and positive capacities")
+    sums = Counter()
+    groups = {}
+    for item in launches:
+        role, t = item["role"], item["timing"]
+        require(isinstance(role, str) and role, "missing row stage")
+        x, v, cycles = t["mxm_slots"], t["vxm_slots"], t["net"]
+        require(all(type(n) is int and n >= 0 for n in (x, v, cycles))
+                and 0 < x + v and x <= cycles * mxms and v <= cycles * vxms,
+                "invalid slot counts for launch")
+        m, a = (x + mxms - 1) // mxms, (v + vxms - 1) // vxms
+        counts = dict(min_cycles=max(m, a), mxm_slots=x, vxm_slots=v,
+                      mxm_min_cycles=m, vxm_min_cycles=a)
+        groups.setdefault(role, Counter()).update(counts)
+        sums.update(counts)
+
+    def ratios(c):
+        return dict(c, max_net_mxm=c["mxm_slots"] / (mxms * c["min_cycles"]),
+                    max_net_vxm=c["vxm_slots"] / (vxms * c["min_cycles"]))
+
+    return {"scope": "fixed arithmetic slots per serialized launch, ignores all other constraints",
+            "aggregate": ratios(sums), "stages": {role: ratios(c) for role, c in groups.items()}}
+
+
 def stage_timing(launches, units):
     """Assign every serialized cycle to its producer exactly once.
 

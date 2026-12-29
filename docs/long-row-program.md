@@ -124,6 +124,7 @@ python compiler/tests/frontend_projected_reference.py \
 
 - 用各阶段的 `input_to_output_ready.cycles` 定位总时间大头。每阶段的贡献包含本阶段结果交给下游所需的回传，以及在最后一次输出就绪前已经发生的输出下载。各阶段相加等于全窗口，最后一次诊断回读只在全局 `diagnostic_readback` 列出。
 - 逐阶段检查恒等式 `input_and_setup + output_transfers + pure_wait + compute_window.cycles = input_to_output_ready.cycles`。前两项来自调用外的实际时段。会话内子调用之间的回传计入本阶段且只计一次。统计不包含主机进程间的空闲墙钟时间。
+- `fixed_work_bounds` 按每次启动的实发算术槽周期计算理论界限。分别以 MXM 数量和 VXM 槽数为分母向上取整，取两者较大值，再按阶段与全程序相加。`max_net_mxm` 是保留每次启动工作量与串行边界时的理论上限。未计依赖、发令、搬运和排空限制，不能当作实测或硬件通用上限。若目标高于该值，就要重新规划工作量或启动边界。
 - `activity` 将净窗口分为只用 MXM、只用 VXM、两者同拍和无有效算术四类。`dma_in_flight` 是有首拍与就绪标记的预取在途区间并集，与算术可能重叠，不能再加到总周期。若 `unmarked_prefetch_records` 非零，在途统计只覆盖带标记的部分。判断预取有没有降低时延，应同时比较两窗和纯等页。
 - 所有利用率均由本阶段的槽拍和实际分母计算。报告整层结果时重新汇总各阶段的分子与分母。保留独立对照的编译配置、运行器和绑定摘要。
 
