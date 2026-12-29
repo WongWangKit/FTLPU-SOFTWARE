@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ftlpu::software::runtime {
 
@@ -49,6 +50,24 @@ inline void validate_common_page_storage(const BinaryProgram& program,
             std::optional<std::uint32_t> input_binding;
             std::vector<std::int64_t> written_rows;
         };
+        // Index facts, never admission decisions. Multiple references to
+        // one binding are legal. Reject conflicting bindings only when the
+        // same PC actually overlaps this page after this stop, in PC order.
+        struct Input {
+            std::optional<std::uint32_t> binding;
+            bool ambiguous{};
+        };
+        std::vector<Input> inputs(queue.commands.size());
+        for (const auto& relocation : program.address_relocations) {
+            if (relocation.transport_queue || relocation.write_port ||
+                relocation.queue_kind != QueueKind::Mem || relocation.queue_index != queue.index ||
+                relocation.binding_access != BindingAccess::Input ||
+                relocation.command_index >= inputs.size()) continue;
+            auto& input = inputs[relocation.command_index];
+            if (input.binding && *input.binding != relocation.binding_index)
+                input.ambiguous = true;
+            input.binding = relocation.binding_index;
+        }
         std::vector<Access> accesses;
         std::uint64_t cursor = 0;
         bool sawMacro = false, sawNative = false;
@@ -123,22 +142,11 @@ inline void validate_common_page_storage(const BinaryProgram& program,
             if (low < 0 || high >= program.hardware.sram_depth_rows)
                 throw std::invalid_argument("common storage proof MEM address wraps SRAM");
             if (last < stop || high < rowBegin || static_cast<std::uint64_t>(low) >= rowEnd) continue;
-            const bool incomingWeightRead = std::ranges::any_of(program.address_relocations,
-                [&](const auto& relocation) {
-                    return !relocation.transport_queue && !relocation.write_port
-                        && relocation.queue_kind == QueueKind::Mem && relocation.queue_index == queue.index
-                        && relocation.command_index == pc && relocation.binding_access == BindingAccess::Input
-                        && std::ranges::find(weightBindings, relocation.binding_index) != weightBindings.end();
-                });
-            std::optional<std::uint32_t> inputBinding;
-            for (const auto& relocation : program.address_relocations)
-                if (!relocation.transport_queue && !relocation.write_port
-                    && relocation.queue_kind == QueueKind::Mem && relocation.queue_index == queue.index
-                    && relocation.command_index == pc && relocation.binding_access == BindingAccess::Input) {
-                    if (inputBinding && *inputBinding != relocation.binding_index)
-                        throw std::invalid_argument("common storage proof has ambiguous input relocation");
-                    inputBinding = relocation.binding_index;
-                }
+            if (inputs[pc].ambiguous)
+                throw std::invalid_argument("common storage proof has ambiguous input relocation");
+            const auto& inputBinding = inputs[pc].binding;
+            const bool incomingWeightRead = inputBinding &&
+                std::ranges::find(weightBindings, *inputBinding) != weightBindings.end();
             accesses.push_back({low, high, first, last, instruction.opcode == MemOpcode::Write,
                 dense, incomingWeightRead, inputBinding, {}});
             // Sparse writes can jointly replace a page (e.g. the two halves

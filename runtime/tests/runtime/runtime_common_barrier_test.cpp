@@ -2,12 +2,14 @@
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
+#include "ftlpu/software/runtime/common_transport_validation.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -382,6 +384,39 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         rejects([&] { preflightLoad(alias); }, "internal SRAM read was mistaken for the incoming weight page");
         alias.address_relocations.back().binding_access = BindingAccess::Input;
         preflightLoad(alias); // The incoming page's own linked read is legal.
+        {
+            auto multiple = alias;
+            const auto relocation = multiple.address_relocations.back();
+            multiple.address_relocations.push_back(relocation);
+            const std::array<std::uint32_t,1> owners{0};
+            auto check = [&](std::uint32_t stop) {
+                CommonPageStorageValidator proof(multiple);
+                proof.validate(stop, aliasQueue, segment.base_row, 1, owners, 257);
+            };
+            check(256);
+            // Only an input for this exact PC and read port participates.
+            auto other = relocation;
+            other.binding_index = 1;
+            other.command_index = std::numeric_limits<std::uint32_t>::max();
+            multiple.address_relocations.push_back(other);
+            check(256);
+            auto& extra = multiple.address_relocations.back();
+            extra.command_index = 0;
+            extra.write_port = true;
+            check(256);
+            extra.write_port = false;
+            extra.transport_queue = true;
+            check(256);
+            extra.transport_queue = false;
+            check(257);
+            try {
+                check(256);
+                throw std::logic_error("accepted ambiguous input at an overlapping PC");
+            } catch (const std::invalid_argument& error) {
+                require(std::string_view(error.what()).find("ambiguous input relocation") != std::string_view::npos,
+                    "common page proof rejected duplicate inputs for the wrong reason");
+            }
+        }
         // A mixed queue can take the Native compatibility loader. Its first
         // Macro runs at L256, so a following Native read really runs after the
         // page-in; the proof must not mistake it for cursor zero and skip it.
