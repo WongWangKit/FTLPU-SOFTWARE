@@ -381,7 +381,11 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     native_issues_.clear();
     vxm_log_.str({});
     vxm_log_.clear();
-    last_event_by_resource_.clear();
+    // No slot survives a segment boundary, including appended traces.
+    mem_labels_.clear();
+    native_labels_.reset();
+    slots_.clear();
+    last_event_.clear();
     if (!append) {
         events_.clear();
         sequence_ = 0;
@@ -397,7 +401,6 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     });
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
-    mem_labels_.clear();
     for (const QueueProgram& queue : program.queues) {
         queues_.push_back({queue.kind, queue.index, mem_labels_.size()});
         if (queue.kind == QueueKind::Mem) mem_labels_.emplace_back();
@@ -409,12 +412,12 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     std::size_t issueCount, bool mergeOverlaps, std::string issueData)
 {
     record_labeled(startCycle, endCycle, resource, detail, issueCount, mergeOverlaps,
-        issueData, resource + '\0' + detail);
+        issueData, MergeKey{resource + '\0' + detail});
 }
 
 void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t endCycle,
     const std::string& resource, const std::string& detail, std::size_t issueCount,
-    bool mergeOverlaps, const std::string& issueData, const std::string& mergeKey)
+    bool mergeOverlaps, const std::string& issueData, const MergeKey& mergeKey)
 {
     startCycle += cycle_offset_;
     endCycle += cycle_offset_;
@@ -424,12 +427,17 @@ void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t
     // One display resource can contain many independently issuing queues.
     // Keep a separate run for each instruction detail so repeated MEM
     // slice/bank issues collapse into actual continuous intervals.
-    const auto previous = last_event_by_resource_.find(mergeKey);
-    if (previous != last_event_by_resource_.end() &&
+    if (mergeKey.slot == unset) {
+        auto [it, inserted] = slots_.try_emplace(mergeKey.name, last_event_.size());
+        if (inserted) last_event_.push_back(unset);
+        mergeKey.slot = it->second;
+    }
+    auto& previous = last_event_[mergeKey.slot];
+    if (previous != unset &&
         (!details_ || issueData.empty() ||
-         details_->bytes(events_[previous->second].sequence) + 1 + issueData.size()
+         details_->bytes(events_[previous].sequence) + 1 + issueData.size()
              <= InstructionDetails::max_field)) {
-        Event& event = events_[previous->second];
+        Event& event = events_[previous];
         if (mergeOverlaps && event.repeat_count == 1 && startCycle <= event.end_cycle) {
             event.end_cycle = std::max(event.end_cycle, endCycle);
             if (details_) details_->append(event.sequence, issueData);
@@ -453,7 +461,7 @@ void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t
         }
     }
     if (details_) details_->append(sequence_, issueData);
-    last_event_by_resource_[mergeKey] = events_.size();
+    previous = events_.size();
     events_.push_back(Event {startCycle, endCycle, resource,
         detail, issueCount, 1, 0, 1, 0, sequence_++});
 }
@@ -462,11 +470,12 @@ void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t
 // sampling a cycle, collecting parameters, or reporting a native launch.
 struct RuntimeExecutionTrace::NativeLabels {
     struct Label {
-        std::string resource, detail, key;
+        std::string resource, detail;
+        MergeKey key;
 
         Label() = default;
         Label(std::string name, std::string value)
-            : resource(std::move(name)), detail(std::move(value)), key(resource + '\0' + detail) {}
+            : resource(std::move(name)), detail(std::move(value)), key{resource + '\0' + detail} {}
     };
     struct Launch {
         std::optional<std::pair<std::uint64_t,bool>> state;
@@ -485,6 +494,7 @@ struct RuntimeExecutionTrace::NativeLabels {
     Label vxm_busy{"VXM.CommandBusy","native command port unavailable after tick"};
     std::array<Unit, hw::kMxmCount> units;
     std::array<Label, hw::kVxmAluCount> lanes;
+    std::array<std::array<Label,VxmSlice::kTileCount+1>,4> tiles;
     std::size_t per_side;
 
     explicit NativeLabels(std::size_t side) : per_side(side) {
@@ -563,6 +573,12 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
         const auto local = i % hw::kMxmsPerHemisphere;
         if (local >= perSide) continue;
         const auto& core = system.mxm_unit(i).core();
+        // Older cores need the full scan. Instruction details also
+        // consult the backend program independently of visible pulses.
+        if (!details_ && [](const auto& unit) {
+                if constexpr (requires { unit.quiet(); }) return unit.quiet();
+                return false;
+            }(core)) continue;
         const auto& out = core.output();
         auto& unit = labels.units[i];
         const auto& name = unit.prefix;
@@ -574,7 +590,7 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
             const auto count = static_cast<std::size_t>(rows);
             if (unit.mac.size() <= count) unit.mac.resize(count+1);
             auto& label = unit.mac[count];
-            if (label.key.empty())
+            if (label.key.name.empty())
                 label = NativeLabels::Label(name + "MAC", "evidence=derived active_rows=" + std::to_string(rows));
             record_labeled(cycle+1, cycle+1+geometry.columns, label.resource, label.detail,
                            1, false, {}, label.key);
@@ -646,7 +662,10 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const auto& vxm = system.vxm_unit();
     if (capture && vxm.topk().active()) {
         observe("VXM.TopKActive", "evidence=observed");
-    } else if (capture) {
+    } else if (capture && ![](const auto& slice) {
+            if constexpr (requires { slice.tile_trace_quiet(); }) return slice.tile_trace_quiet();
+            return false;
+        }(vxm)) {
         unsigned busy = 0, waiting = 0, consumed = 0, results = 0;
         for (std::size_t t = 0; t < VxmSlice::kTileCount; ++t) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
@@ -668,13 +687,17 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
                         break;
                     }
         }
-        const auto tiles = [&](const char* resource, unsigned count) {
-            if (count) observe(resource, "evidence=observed tiles=" + std::to_string(count));
+        const auto tiles = [&](unsigned kind, const char* resource, unsigned count) {
+            if (!count) return;
+            auto& label = labels.tiles[kind][count];
+            if (label.key.name.empty())
+                label = NativeLabels::Label(resource, "evidence=observed tiles=" + std::to_string(count));
+            one(label);
         };
-        tiles("VXM.TileBusy", busy);
-        tiles("VXM.InputWait", waiting);
-        tiles("VXM.Input", consumed);
-        tiles("VXM.Result", results);
+        tiles(0, "VXM.TileBusy", busy);
+        tiles(1, "VXM.InputWait", waiting);
+        tiles(2, "VXM.Input", consumed);
+        tiles(3, "VXM.Result", results);
     }
 
     // VxmSlice logs the accepted tile inputs after controller handshaking.
@@ -823,14 +846,14 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 auto& label = mem_labels_[ref.label];
                 const auto& trace = queue.last_trace();
                 const bool sync = trace.action == IcuQueueAction::SynchronizedIssue;
-                if (label.key.empty() || label.pc != trace.issue_pc ||
+                if (label.key.name.empty() || label.pc != trace.issue_pc ||
                     label.opcode != unsigned(instruction->opcode) ||
                     label.tap != instruction->preserve_stream || label.synchronized != sync ||
                     label.stream != instruction->stream || label.map_stream != instruction->map_stream) {
                     auto [resource, detail] = describe_mem(ref.index, *instruction, trace.action);
                     label.resource = std::move(resource);
                     label.detail = with_issue_pc(std::move(detail), queue);
-                    label.key = label.resource + '\0' + label.detail;
+                    label.key = MergeKey{label.resource + '\0' + label.detail};
                     label.pc = trace.issue_pc;
                     label.opcode = unsigned(instruction->opcode);
                     label.tap = instruction->preserve_stream;
