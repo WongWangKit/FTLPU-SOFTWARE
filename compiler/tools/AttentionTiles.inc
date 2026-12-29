@@ -389,7 +389,12 @@ static Partition partition(mlir::ModuleOp module,const fc::target::LPUTargetMode
             if(req.count>1) {
                 const auto child=fs::absolute(root)/std::to_string(id);
                 const auto kernel=kernelName(program.tasks[id]);
-                require(fs::create_directories((child/kernel).parent_path()) &&
+                // A call index can equal a tile height. Both subtrees
+                // belong to this freshly created output. A directory that
+                // already holds the stripe templates is not a file clash.
+                const auto parent=(child/kernel).parent_path();
+                fs::create_directories(parent);
+                require(fs::is_directory(fs::symlink_status(parent)) &&
                         fs::copy_file(root/kernel,child/kernel),"cannot stage batch Kernel");
                 io.begin(child);
             }

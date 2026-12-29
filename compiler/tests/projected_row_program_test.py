@@ -82,8 +82,7 @@ def region(rows):
             "\n".join(lines) + f"\n    return {y} : {values[y]}\n  }}\n}}\n")
 
 
-def exercise(cc, config, root):
-    rows = 496
+def exercise(cc, config, root, rows):
     full = root / "source.mlir"
     full.write_text(region(rows))
     flags = [cc, "--input-stage", "kernel", "--target-config", config,
@@ -236,6 +235,11 @@ def exercise(cc, config, root):
     # snapshotted only once. Every backend byte must equal single-call mode.
     grouped=root/"bound-heads"
     invoke(grouped,*replay,*full_args,"--row-call",str(j),"--row-count","2","--row-results",records)
+    if rows == 326:
+        # The first context call shares a directory with the six-row tail.
+        check(j == rows - doc["baseline_group"] and
+              sha(grouped/str(j)/"q.mlir") == sha(archive/"program"/str(j)/"q.mlir"),
+              "batch damaged the pre-existing tile template")
     batch=read(grouped/"row_batch.json")
     check(batch["count"]==2 and batch["first"]==j and not batch["device_execution"] and
           batch["identity"]==doc["identity"] and
@@ -388,5 +392,6 @@ if __name__ == "__main__":
     if (topo["tiles_per_slice"] * topo["lanes_per_tile"] != 320 or
             cfg["sxm"]["transpose_architecture"] != "fifo" or cfg["vxm"]["alus"] != 16):
         raise SystemExit(77)
-    with tempfile.TemporaryDirectory() as folder:
-        exercise(a.compile.resolve(),a.target_config.resolve(),Path(folder))
+    for rows in (496, 326):
+        with tempfile.TemporaryDirectory() as folder:
+            exercise(a.compile.resolve(), a.target_config.resolve(), Path(folder), rows)
