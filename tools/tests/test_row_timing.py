@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from row_timing import capacity, combined, combined_activity, raw_timing
+from row_timing import capacity, combined, combined_activity, raw_timing, stage_timing
 
 
 class RowTiming(unittest.TestCase):
@@ -61,6 +61,29 @@ class RowTiming(unittest.TestCase):
             combined_activity([dict(launch, activity=dict(activity, simultaneous=0))])
         with self.assertRaisesRegex(ValueError, "DMA"):
             combined_activity([dict(launch, activity=dict(activity, dma_in_flight=15))])
+
+    def test_stage_timing_counts_only_the_last_download_as_diagnostic(self):
+        self.read(self.task)
+        activity = {}
+        row = raw_timing(self.root, [self.task], self.units, activity=activity)
+        middle = dict(row, calls=2, terminal=False, internal_download=2)
+        earlier = dict(role="out", timing=row, activity=activity)
+        context = dict(role="context", timing=middle, activity=activity)
+        actual = stage_timing([earlier, context, earlier], self.units)
+        self.assertEqual(set(actual), {"context", "out"})
+        for key, (elapsed, uploads, downloads) in {"out": (41, 6, 5), "context": (23, 1, 7)}.items():
+            stage = actual[key]
+            self.assertEqual(stage["input_to_output_ready"]["cycles"], elapsed)
+            self.assertEqual((stage["input_and_setup"], stage["output_transfers"]), (uploads, downloads))
+            self.assertEqual(stage["compute_window"]["cycles"] + uploads + downloads + stage["pure_wait"],
+                             elapsed)
+            self.assertEqual(stage["activity"]["simultaneous"], 4 * stage["launches"])
+            self.assertEqual(stage["input_to_output_ready"]["mxm"], stage["mxm_slots"] / (2 * elapsed))
+            self.assertEqual(stage["calls"], 2)
+        with self.assertRaisesRegex(ValueError, "missing row stage"):
+            stage_timing([dict(earlier, role="")], self.units)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            stage_timing([earlier, context], self.units)
 
     def test_repeated_dma_respects_skip_first_and_wait_markers(self):
         self.read(self.task)

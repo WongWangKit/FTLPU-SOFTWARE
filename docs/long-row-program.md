@@ -118,6 +118,15 @@ python compiler/tests/frontend_projected_reference.py \
 - 按每个窗口内的实际 MXM Compute 槽拍、VXM 有效算术槽拍分别除以该类单元数和窗口拍数的乘积。排除 Bypass 和 NOP。有效 MAC 使用编译器给出的逻辑因子，排除填充。不要平均各次调用百分比。
 - 保留 `runtime.pipeline.csv`、执行时加载的实际程序和各任务的 `runtime_icu_programs/index.csv`。复核原生参考与 PyTorch 参考要分列。命令导致额外执行、精度位置变化、丢失头或少算跨条带键，均不能验收。
 
+### 定位长序列的瓶颈
+
+`execution.json` 的 `stage_timing` 来自编译器声明的逻辑阶段与对应的实发流水。FFN 用 `ffn` 汇总。Attention 使用 `q`、`k`、`v`、`context` 和 `out`。部分查询只统计选择范围所需的调用。驻留会话的多次内部调用共用一条设备时间轴。
+
+- 用各阶段的 `input_to_output_ready.cycles` 定位总时间大头。每阶段的贡献包含本阶段结果交给下游所需的回传，以及在最后一次输出就绪前已经发生的输出下载。各阶段相加等于全窗口，最后一次诊断回读只在全局 `diagnostic_readback` 列出。
+- 逐阶段检查恒等式 `input_and_setup + output_transfers + pure_wait + compute_window.cycles = input_to_output_ready.cycles`。前两项来自调用外的实际时段。会话内子调用之间的回传计入本阶段且只计一次。统计不包含主机进程间的空闲墙钟时间。
+- `activity` 将净窗口分为只用 MXM、只用 VXM、两者同拍和无有效算术四类。`dma_in_flight` 是有首拍与就绪标记的预取在途区间并集，与算术可能重叠，不能再加到总周期。若 `unmarked_prefetch_records` 非零，在途统计只覆盖带标记的部分。判断预取有没有降低时延，应同时比较两窗和纯等页。
+- 所有利用率均由本阶段的槽拍和实际分母计算。报告整层结果时重新汇总各阶段的分子与分母。保留独立对照的编译配置、运行器和绑定摘要。
+
 ## 快速检查
 
 ```bash

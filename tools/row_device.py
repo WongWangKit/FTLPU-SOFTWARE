@@ -19,29 +19,37 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def groups(manifest, archive):
-    """Replay the declared invocations and exact resident boundaries."""
+def _layout(manifest, archive):
     if manifest["format"] == "ftlpu.row_program.v1":
-        calls = manifest["requests"]
+        roles = ["ffn"] * len(manifest["requests"])
         sessions = []
     else:
         require(manifest["format"] == "projected-row-program-v1", "unsupported row manifest")
         graph = archive / "program/program.json"
         require(digest(graph) == manifest["program_sha256"], "changed logical calls")
         plan = read(graph)
-        calls = plan["calls"]
+        roles = [call["kind"] for call in plan["calls"]]
         sessions = plan.get("sessions", [])
-    require(calls, "row program has no work")
+    require(roles, "row program has no work")
+    return roles, sessions
+
+
+def groups(manifest, archive):
+    """Replay the declared invocations and exact resident boundaries."""
+    return _groups(*_layout(manifest, archive))
+
+
+def _groups(roles, sessions):
     first = 0
     for session in sessions:
         start, count = session["first"], session["count"]
         require(type(start) is int and type(count) is int and 0 <= first <= start
-                and 1 <= count <= 64 and start + count <= len(calls), "invalid row session")
+                and 1 <= count <= 64 and start + count <= len(roles), "invalid row session")
         for i in range(first, start):
             yield i, 1
         yield start, count
         first = start + count
-    for i in range(first, len(calls)):
+    for i in range(first, len(roles)):
         yield i, 1
 
 
@@ -140,8 +148,8 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
         _command(tools, env, out)("compile", *replay_args(bundle, target), *extra,
                                   "--output", out/"selection", log_name="selection")
         selection = read(out/"selection/row_selection.json")
-    dispatch = list(selected_groups(groups(manifest, bundle/"row_program.json.d"),
-                                    selection, manifest["identity"]))
+    roles, sessions = _layout(manifest, bundle/"row_program.json.d")
+    dispatch = list(selected_groups(_groups(roles, sessions), selection, manifest["identity"]))
     run_id = row_checkpoint.begin(out, previous, bundle, target, tools, dispatch, output_starts)
     hardware = read(target)
     label = hardware["target"]["name"]
@@ -185,6 +193,8 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
             row_checkpoint.finish(stage, results, tasks, signature, measured[-1], restored)
             # Keep the v1 checkpoint stable. Recompute this breakdown from
             # the authenticated pipeline even when replaying an old result.
+            kinds = set(roles[first:first+count])
+            measured[-1]["role"] = roles[first] if len(kinds) == 1 else "mixed"
             measured[-1]["activity"] = activity
             measured[-1]["execution_source"] = "cmodel" if restored is None else "checked_archive"
     final = out/"assembled"
@@ -207,6 +217,7 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                   identity=manifest["identity"], launches=measured, rows=assembly["rows"],
                   timing=row_timing.combined([e["timing"] for e in measured], units),
                   activity=row_timing.combined_activity(measured),
+                  stage_timing=row_timing.stage_timing(measured, units),
                   full_output=complete, row_output_starts=output_starts, dtype=assembly["dtype"],
                   output=str(output), output_sha256=assembly["output_sha256"])
     write_json(out/"execution.json", record)

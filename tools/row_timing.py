@@ -103,6 +103,13 @@ def raw_timing(root, calls, units, *, activity=None):
                 all_mxm=stats["all_mxms_compute_cycles"], mxm_vxm=stats["mxm_vxm_compute_cycles"])
 
 
+def _window(total, units, cycles):
+    require(cycles > 0, "empty row execution window")
+    return dict(cycles=cycles, mxm=total["mxm_slots"]/(units["mxms"]*cycles),
+                vxm=total["vxm_slots"]/(units["vxm_slots"]*cycles),
+                useful_mac=total["logical_macs"]/(units["mxms"]*units["macs_per_mxm_cycle"]*cycles))
+
+
 def combined(samples, units):
     """Combine slot counts, never average percentages of unequal windows."""
     require(samples and samples[-1]["terminal"], "incomplete row execution")
@@ -115,18 +122,12 @@ def combined(samples, units):
     intermediate = sum(s["trailing_download"] for s in samples if not s["terminal"])
     previous = total["trailing_download"] - diagnostic - intermediate
 
-    def window(cycles):
-        require(cycles > 0, "empty row execution window")
-        return dict(cycles=cycles, mxm=total["mxm_slots"]/(units["mxms"]*cycles),
-                    vxm=total["vxm_slots"]/(units["vxm_slots"]*cycles),
-                    useful_mac=total["logical_macs"]/(units["mxms"]*units["macs_per_mxm_cycle"]*cycles))
-
     return dict(source="runtime.pipeline.csv", clock="serialized device cycles, excludes host wall time",
                 units=units, counts=dict(total), required_tail_handoffs=intermediate,
                 terminal_downloads_before_last=previous, diagnostic_readback=diagnostic,
-                input_to_output_ready=window(total["elapsed"] + intermediate + previous),
-                independent_stripes=window(total["elapsed"] + intermediate),
-                compute_window=window(total["net"]))
+                input_to_output_ready=_window(total, units, total["elapsed"] + intermediate + previous),
+                independent_stripes=_window(total, units, total["elapsed"] + intermediate),
+                compute_window=_window(total, units, total["net"]))
 
 
 def combined_activity(launches):
@@ -145,3 +146,43 @@ def combined_activity(launches):
                 a["dma_with_neither_net"] <= a["neither_net"], "invalid DMA overlap")
         total.update(a)
     return dict(total)
+
+
+def stage_timing(launches, units):
+    """Assign every serialized cycle to its producer exactly once.
+
+    A launch may hold several resident calls. Its internal output transfers
+    are already inside elapsed. Charge all *trailing* transfers to the
+    producer except the final diagnostic readback. Never add the observed
+    DMA intervals, which can overlap any of the three partitions.
+    """
+    samples = [item["timing"] for item in launches]
+    expected = combined(samples, units)
+    buckets = {}
+    for i, item in enumerate(launches):
+        role = item["role"]
+        require(isinstance(role, str) and role, "missing row stage")
+        buckets.setdefault(role, []).append((i, item))
+    result = {}
+    for role, group in buckets.items():
+        counts = Counter()
+        for i, item in group:
+            t = item["timing"]
+            counts.update({k: v for k, v in t.items() if k not in ("start", "ready", "terminal")})
+            if i + 1 < len(samples):
+                counts["handoff_after_ready"] += t["trailing_download"]
+        span = counts["elapsed"] + counts["handoff_after_ready"]
+        result[role] = dict(
+            launches=counts["launches"], calls=counts["calls"],
+            input_and_setup=counts["outside_calls"] - counts["internal_download"],
+            output_transfers=counts["internal_download"] + counts["handoff_after_ready"],
+            pure_wait=counts["pure_wait"], logical_macs=counts["logical_macs"],
+            mxm_slots=counts["mxm_slots"], vxm_slots=counts["vxm_slots"],
+            all_mxm=counts["all_mxm"],
+            activity=combined_activity([item for _, item in group]),
+            input_to_output_ready=_window(counts, units, span),
+            compute_window=_window(counts, units, counts["net"]))
+    for key in ("input_to_output_ready", "compute_window"):
+        require(sum(s[key]["cycles"] for s in result.values()) == expected[key]["cycles"],
+                "stage totals differ from the global window")
+    return result
