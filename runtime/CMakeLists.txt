@@ -21,6 +21,8 @@ add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
     "${FTLPU_CMODEL_DIR}/src/system/stream_topology_builder.cpp")
+find_package(Threads REQUIRED)
+target_link_libraries(ftlpu_cmodel_static PUBLIC Threads::Threads)
 
 add_executable(gdn_vector32_solve_system_test tests/runtime/gdn_vector32_solve_system_test.cpp)
 add_executable(gdn_native_chunkwise_test tests/runtime/gdn_native_chunkwise_test.cpp)
