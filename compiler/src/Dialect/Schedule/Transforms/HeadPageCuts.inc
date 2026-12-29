@@ -149,5 +149,6 @@ void compactHeadPageCuts(bool allowFold=true) {
           (*obj)[field]=map(at);
         }
   s.cursor=map(s.cursor);
+  #include "IndependentWeightReceivers.inc"
 #endif
 }

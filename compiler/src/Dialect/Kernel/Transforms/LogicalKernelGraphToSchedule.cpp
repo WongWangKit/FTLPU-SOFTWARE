@@ -4224,6 +4224,11 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     return selected;
   }();
   if(ingressPolicy)policies.set("ftlpu.projection_paging",ingressPolicy);
+  // Earlier Plans explicitly retain their original all-of rendezvous.
+  const bool staggerReceivers=saved.select("ftlpu.plan.stagger_page_receivers",
+      ingressPolicy && ingressPolicy.getValue()=="bandwidth",
+      "invalid independent weight receiver policy");
+  if(staggerReceivers)policies.set("ftlpu.stagger_page_receivers",mlir::UnitAttr::get(&context));
   planner.mxmBufferOverlap=weightPolicy.overlap && target->throughput().mxm_weight_buffers>=2;
   bool hasWeightDemand=false;
   function.walk([&](fc::kernel::BlockFp8ProjectionOp) { hasWeightDemand = true; });
@@ -4313,6 +4318,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   planner.kernelHandoffPlan=mlir::ModuleOp::create(function.getLoc());
   if(ingressPolicy)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.projection_paging",ingressPolicy);
+  if(staggerReceivers)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.stagger_page_receivers",mlir::UnitAttr::get(&context));
   if(planner.gateReturn)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_gate_return",mlir::UnitAttr::get(&context));
   if(planner.simpleSwiGlu)
@@ -4471,6 +4478,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   }
   auto selectedPlan = suppliedPlan ? suppliedPlan : *planner.kernelHandoffPlan;
   const SavedGraphChoices savedChoices{selectedPlan};
+  savedChoices.verify("ftlpu.plan.stagger_page_receivers",staggerReceivers,
+                      "invalid independent weight receiver policy");
   savedChoices.verify("ftlpu.plan.vxm_gate_return",planner.gateReturn,
                       "incompatible Gate return routing");
   savedChoices.verify("ftlpu.plan.vxm_simple_swiglu",planner.simpleSwiGlu,
