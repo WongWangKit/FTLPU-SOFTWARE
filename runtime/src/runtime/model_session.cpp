@@ -863,9 +863,12 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
   // uploads before launch. check_resident_columns already proved that
   // none of these immutable inputs touch a live producer. The old path
   // for DDR views and paged weights remains single-bank.
+  // A stateless producer can carry the common protocol even without a
+  // single weight page. A validated retained input then allows disjoint
+  // bank batches before program load. Each batch still fully drains.
   const bool residentOnly = (!resident_imports_.empty() || !retained_inputs_.empty()) &&
                             program.weight_page_uses.empty() && ddr_inputs_.empty() &&
-                            !program.common_barrier_protocol;
+                            (!program.common_barrier_protocol || !checked_inputs_.empty());
   if (!weight_pager_ || !c2c_system_ || (!program.common_barrier_protocol && !residentOnly) ||
       program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
       !plan.states.empty() || !prefetched_inputs_.empty() ||
