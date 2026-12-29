@@ -39,6 +39,8 @@ public:
 #include "ProjectionCapturePipeline.inc"
 #include "ElasticPageCuts.inc"
 #include "TerminalActivationOverlap.inc"
+#include "ParallelRowReductions.inc"
+#include "TerminalColumnFrames.inc"
 #include "ScheduleStreamRegions.inc"
 };
 } // namespace

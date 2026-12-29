@@ -61,6 +61,59 @@ def check_weight(bundle, kernel, record, name, k, n, reference):
     return dict(bytes=raw.size, scales=values.size, stripes=len(hashes), digest=digest)
 
 
+def check_compressed_inputs(folder, info, fixture):
+    """Prove the constant row groups including all final partial words."""
+    stage = info["name"]
+    filenames = {
+        "msa": {0: "hidden.bf16", 1: "norm1.f32", 2: "one_plus_scale_msa.bf16", 3: "shift_msa.bf16"},
+        "res1": {0: "hidden.bf16", 2: "gate_msa.bf16"},
+        "mlp": {1: "norm2.f32", 2: "one_plus_scale_mlp.bf16", 3: "shift_mlp.bf16"},
+        "res2": {2: "gate_mlp.bf16"},
+    }.get(stage)
+    if not filenames:
+        return {}
+    device = folder / "device"
+    srcs = load(device / "graph_plan.json")["input_sources"]
+    listing = (folder / "launch.txt").read_text().splitlines()
+    counts = {}
+    for arg, name in filenames.items():
+        element = "<f4" if name.endswith(".f32") else "<u2"
+        raw = np.fromfile(fixture / name, dtype=element).reshape(-1, 5376)
+        height = 80 if stage == "res2" else len(raw)
+        repeat = (16 if stage == "res2" else 32) if arg >= 2 else 1
+        covered = set()
+        total = 0
+        for binding in srcs:
+            if binding["logical_argument"] != arg:
+                continue
+            i = binding["binding_index"]
+            row, col = divmod(binding["source_offset"], 5376)
+            require(
+                (row, col) not in covered and row % height == 0 and col % 320 == 0
+                and row + height <= len(raw) and col < 5376
+                and binding["dtype"] == ("f32" if element == "<f4" else "bf16")
+                and binding["shape"] == [height // repeat, 320]
+                and listing[i] == f"{stage}/input{i}.bin", f"{stage} arg{arg} wrong source view"
+            )
+            covered.add((row, col))
+            live = min(320, 5376 - col)
+            expected = np.zeros((height, 320), dtype=element)
+            expected[:, :live] = raw[row:row + height, col:col + live]
+            if height == 1:
+                # The gain view repeats its last logical element. Its
+                # matching feature lanes are zero and never reduced.
+                expected[:, live:] = expected[:, live - 1:live]
+            image = device / f"input{i}.bin"
+            expected_small = expected[::repeat]
+            require(image.read_bytes() == expected_small.tobytes() and
+                    np.repeat(expected_small, repeat, axis=0).tobytes() == expected.tobytes(),
+                    f"{stage} arg{arg} incorrect replication or padding at {row},{col}")
+            total += image.stat().st_size
+        require(len(covered) == (len(raw) // height) * 17, "missing physical constants")
+        counts[name] = total
+    return counts
+
+
 def audit(compiled, fixture, reference):
     manifest = load(fixture / "manifest.json")
     cpu = load(reference / "reference.json")
@@ -93,6 +146,7 @@ def audit(compiled, fixture, reference):
         "res2": [None, None, "gate_mlp.bf16"],
     }
     report = {}
+    layout, resident = {}, {}
     for ordinal, part in enumerate(launch["parts"]):
         name = part["name"]
         folder = compiled / name
@@ -147,7 +201,16 @@ def audit(compiled, fixture, reference):
         require(sha(folder / "launch.txt") == launch["sources"][name + "/launch.txt"], name + " input list")
         for file in ("task0.ftlpu", "model.ftlpum", "graph_plan.json", "tasks.json"):
             require(sha(device / file) == launch["sources"][name + "/" + file], name + " " + file)
+        if launch.get("transport") == "sram":
+            from h3_block_bindings import bindings, verify_resident_layout
+            inputs, output = bindings(device / "task0.ftlpu")
+            expected, matched = verify_resident_layout(inputs, output, part, layout, ordinal)
+            resident[name] = dict(
+                words=len(matched), bindings=len(expected),
+                source_bytes=check_compressed_inputs(folder, part, fixture),
+            )
     return dict(
+        **({"resident": resident} if resident else {}),
         revision=manifest["revision"],
         launch=sha(compiled / "launch.json"),
         fixture=sha(fixture / "manifest.json"),

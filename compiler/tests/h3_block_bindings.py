@@ -81,7 +81,7 @@ def bindings(file):
     return inputs, output
 
 
-def output_labels(out):
+def output_labels(out, allow_mirrored=False):
     """Key every physical byte plane by logical row and channel word."""
     require(out.shape == (320, 5376) and out.pieces and out.dtype in (4, 5), "block output ABI")
     planes = 4 if out.dtype == 4 else 2
@@ -108,25 +108,93 @@ def output_labels(out):
         else:
             require(
                 p.layout == (30 if planes == 4 else 7)
-                and p.mask in (1, 2)
+                and (p.mask in (1, 2) or allow_mirrored and p.mask == 3)
                 and p.count == (p.shape[1] + 319) // 320,
                 "output descriptor",
             )
         for j in range((p.shape[1] + 319) // 320):
-            side = j if paired else p.mask - 1
+            sides = [j] if paired else [side for side in (0, 1) if p.mask & (1 << side)]
             physical_row = p.base if paired else p.base + j * p.stride
             require(0 <= physical_row < 2048 and p.bank in (0, 1), "output SRAM range")
             for plane, s in enumerate(p.slices):
-                addr = p.bank, side, s, physical_row
-                require(addr not in addresses and 0 <= s < 44, "output alias")
-                addresses[addr] = (row, col // 320 + j, plane)
+                for side in sides:
+                    addr = p.bank, side, s, physical_row
+                    require(addr not in addresses and 0 <= s < 44, "output alias")
+                    addresses[addr] = (row, col // 320 + j, plane)
         offset += p.shape[1]
     require(
         offset * planes == out.size == 320 * 5376 * planes
-        and len(addresses) == len(set(addresses.values())) == 320 * 17 * planes,
+        and len(set(addresses.values())) == 320 * 17 * planes
+        and (allow_mirrored or len(addresses) == 320 * 17 * planes),
         "logical coverage",
     )
     return addresses
+
+
+
+def verify_resident_layout(inputs, output, info, history, package):
+    """Require address identity between actual linked macros, including both
+    copies of a mirrored skip and all 80-row slices of the terminal edge."""
+    require(output.dtype == (4 if info["name"] == "attention" else 5), "output precision")
+    labels = output_labels(output, allow_mirrored=True)
+    history[package] = labels
+    expected = set()
+    covered = {int(k): set() for k in info["edges"]}
+    matched = set()
+    for edge in info["bindings"]:
+        v, src = edge["view"], edge["source"]
+        index = v["binding_index"]
+        b = inputs[index]
+        planes = 4 if v["dtype"] == "f32" else 2
+        start, column = divmod(v["source_offset"], 5376)
+        height, width = v["shape"]
+        extent = ddr_column_extent(column, width) // 320
+        producer = src["package"]
+        arg = v["logical_argument"]
+        require(
+            src == info["edges"][str(arg)] and src["output"] == 0 and producer < package
+            and v["dtype"] == ("f32" if producer == 1 else "bf16")
+            and not v["source_contiguous"]
+            and height in (320, 80) and start % height == 0 and start + height <= 320
+            and b.shape == (height, width) and b.size == height * width * planes
+            and b.mask in (1, 2, 3) and not b.pieces and b.bank in (0, 1)
+            and b.stride == 1 and b.count == extent * height
+            and len(b.slices) == planes
+            and (b.dtype, b.layout) == ((4, 30) if planes == 4 else (5, 7)),
+            "invalid resident matrix view",
+        )
+        expected.add((index, producer, 0, start, column, int(producer != 2 or package == 5)))
+        prior = history[producer]
+        for word in range(extent):
+            for r in range(height):
+                logical = (start + r, column // 320 + word)
+                require(logical not in covered[arg], "duplicated logical row or column")
+                covered[arg].add(logical)
+                for byte, s in enumerate(b.slices):
+                    for side in range(2):
+                        if not b.mask & (1 << side):
+                            continue
+                        key = b.bank, side, s, b.base + word * height + r
+                        require(key not in matched and prior.get(key) == (*logical, byte),
+                                f"SRAM identity mismatch {info['name']} {arg} {logical} {key}")
+                        matched.add(key)
+    require(all(len(s) == 320 * 17 for s in covered.values()), "incomplete resident coverage")
+    return expected, matched
+
+
+def check_resident_views(folder, segment, info, history, package):
+    inputs, output = bindings(folder / "task0" / "actual.runtime.ftlpu")
+    expected, matched = verify_resident_layout(inputs, output, info, history, package)
+    labels = history[package]
+    observed = re.findall(
+        r"^resident_columns input(\d+) package=(\d+) output=(\d+) row=(\d+) first=(\d+) last=([01])$",
+        segment, re.M,
+    )
+    require(len(expected) == len(observed) == len(info["bindings"])
+            and {tuple(map(int, x)) for x in observed} == expected, "runtime SRAM reference mismatch")
+    require(not (folder / "actual.ddr_handoff.tsv").exists(), "unexpected DDR fallback")
+    return dict(transport="sram", bindings=len(observed), matched_resident_words=len(matched),
+                exported_words=len(labels), load_words=0, store_words=0)
 
 
 def check_views(folder, segment, info, prior):

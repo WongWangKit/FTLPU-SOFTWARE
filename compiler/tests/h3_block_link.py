@@ -46,7 +46,7 @@ def ddr_column_extent(first, width):
     return physical
 
 
-def verify_views(device, sources, arg, dtype):
+def verify_views(device, sources, arg, dtype, resident=False):
     entries = [s for s in sources if s["logical_argument"] == arg]
     rows, total = 320, 5376
     # Reject transposes, permutations, or repeated logical columns with
@@ -59,34 +59,37 @@ def verify_views(device, sources, arg, dtype):
         require(view is not None, "missing external view")
         views.append(view[1])
     require(entries and len(views) == len(entries), "missing physical binding views")
+    height = entries[0]["shape"][0]
+    require(height == rows or (resident and height == 80), "unsupported column slice")
     cursor = 0
     for src in sorted(entries, key=lambda s: s["source_offset"]):
         offset = src["source_offset"]
         count = src["shape"][1]
+        row, column = divmod(offset, total)
         require(
             set(src)
             == {"binding_index", "logical_argument", "shape", "dtype", "source_contiguous", "source_offset"}
-            and src["shape"] == [rows, count]
+            and src["shape"] == [height, count]
             and src["dtype"] == dtype
             and count > 0
             and offset == cursor
             and not src["source_contiguous"]
-            and offset < total,
+            and row % height == 0 and row + height <= rows,
             "unrecognized dynamic binding",
         )
-        ddr_column_extent(offset, count)
-        basic = f"/columns@0:{total},{offset},{count}"
+        ddr_column_extent(column, count)
+        basic = f"/columns@{row * total}:{total},{column},{count}"
         padded = (total + 319) // 320 * 320
         chained = (
             f"/columns@0:{total},0,{padded}/columns@0:{padded},{offset},{count}"
             f"/indices@{offset}:0,1,{rows*count}"
         )
-        require(views.count(basic) + views.count(chained) == 1, ("unknown compiler input view", src))
-        cursor += count
-    require(cursor in (total, padded), "lost logical columns or excess padding")
+        require(views.count(basic) + (views.count(chained) if height == rows else 0) == 1, ("unknown compiler input view", src))
+        cursor = (row + height) * total if column + count >= total else cursor + count
+    require(cursor == rows * total, "lost logical columns or excess padding")
 
 
-def prepare(root, bundle):
+def prepare(root, bundle, resident=False):
     files = {}
     reference = []
     target = None
@@ -117,7 +120,7 @@ def prepare(root, bundle):
         require({int(k): v["package"] for k, v in edges.items()} == EXPECTED[i], "broken data flow")
         for a, edge in edges.items():
             require(edge["output"] == 0 and 0 <= edge["package"] < i, "invalid data edge")
-            verify_views(device, sources, int(a), reference[edge["package"]]["output_type"])
+            verify_views(device, sources, int(a), reference[edge["package"]]["output_type"], resident)
         embedded = {rec["binding"] for rec in graph["weight_page_placements"]}
         lines = []
         bindings = []
@@ -130,7 +133,11 @@ def prepare(root, bundle):
                     b not in embedded and not any(path.read_bytes()), "activation must be a shape-only input"
                 )
                 item = edges[key]
-                lines.append(f'@ddr-columns:{item["package"]}:{item["output"]}:{src["source_offset"]}')
+                if resident:
+                    row, col = divmod(src["source_offset"], 5376)
+                    lines.append(f'@sram-columns:{item["package"]}:{item["output"]}:{row}:{col}')
+                else:
+                    lines.append(f'@ddr-columns:{item["package"]}:{item["output"]}:{src["source_offset"]}')
                 bindings.append(dict(source=item, view=src))
             elif b in embedded:
                 lines.append("@embedded")
@@ -156,6 +163,8 @@ def prepare(root, bundle):
             )
         )
     manifest = dict(parts=reference, sources={name: sha(p) for name, p in files.items()})
+    if resident:
+        manifest["transport"] = "sram"
     path = root / "launch.json"
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
     files["launch.json"] = path
@@ -168,7 +177,7 @@ def prepare(root, bundle):
         len(reference),
         "packages",
         sum(len(p["bindings"]) for p in reference),
-        "DDR bindings",
+        "resident bindings" if resident else "DDR bindings",
         sum(p["external_files"] for p in reference),
         "external files",
     )
@@ -180,5 +189,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
     cli.add_argument("--bundle", type=Path)
+    cli.add_argument("--resident", action="store_true")
     a = cli.parse_args()
-    prepare(a.root, a.bundle)
+    prepare(a.root, a.bundle, a.resident)

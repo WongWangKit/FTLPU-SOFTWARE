@@ -225,6 +225,10 @@ if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
     add_test(NAME nvx2_overlap_test COMMAND $<TARGET_FILE:nvx2_overlap_test>)
 endif()
 
+add_executable(resident_column_map_test tests/runtime/resident_column_map_test.cpp)
+target_link_libraries(resident_column_map_test PRIVATE ftlpu_software)
+add_test(NAME resident_column_map_test COMMAND $<TARGET_FILE:resident_column_map_test>)
+
 add_executable(native_compute_image_test tests/runtime/native_compute_image_test.cpp)
 target_link_libraries(native_compute_image_test PRIVATE ftlpu_software)
 add_test(NAME native_compute_image_test COMMAND $<TARGET_FILE:native_compute_image_test>)

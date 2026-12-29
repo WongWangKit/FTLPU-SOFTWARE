@@ -363,7 +363,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
     if (op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows")) {
         if(!packed || packedColumns!=1) return op.emitError("NVX2 row geometry");
         bool products=op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
-        if(products) {
+        if(products || op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_adds")) {
             for(auto stage:chain.drop_front()) {
                 for(auto [port,v]:llvm::enumerate(stage->getOperands())) {
                     if(!llvm::isa<mlir::BlockArgument>(v))continue;
@@ -588,10 +588,19 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     for (auto op : ops)
         for (auto value : {op.getLhs(), op.getRhs()}) {
             if (!llvm::isa<mlir::BlockArgument>(value) || storage.contains(value)) continue;
-            if (inputSlot >= 4) return op.emitError("vector graph currently supports at most four external inputs");
+            // A fifth argument of a normalized affine chain or ordered sum
+            // has its own bank and its own pair of input streams. The
+            // normal scratch search below excludes that occupied bank.
+            const bool fifth=inputSlot==4 && packed && target.memory().banks_per_slice>1 &&
+                (function->hasAttrOfType<mlir::UnitAttr>("ftlpu.channel_affine") ||
+                 function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_adds")) &&
+                function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows") &&
+                function.getNumArguments()==5 && value==function.getArgument(4);
+            if (inputSlot >= 4 && !fifth)
+                return op.emitError("vector graph currently supports at most four external inputs");
             storage[value] = ops.size() == 1
                 ? Storage{inputSlot == 0 ? 0 : 8, 0, false}
-                : Storage{4 * inputSlot, 0, true};
+                : fifth ? Storage{0,1,true} : Storage{4 * inputSlot, 0, true};
             ++inputSlot;
         }
     auto previousResult=function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_vector_result");

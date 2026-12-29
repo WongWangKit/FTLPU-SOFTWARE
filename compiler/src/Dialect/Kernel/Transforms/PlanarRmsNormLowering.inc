@@ -18,7 +18,8 @@ bool exposeValueProjection=false,streamValueProjection=false;
 Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args,
                       bool affine=false,bool narrowInput=false,bool productFirst=true) {
   const bool parallel=args.size()==4;
-  if(!parallel && args.size()!=3)throw std::runtime_error("invalid column product inputs");
+  const bool normalize=args.size()==5 && affine && !narrowInput;
+  if(!parallel && !normalize && args.size()!=3)throw std::runtime_error("invalid column product inputs");
   Tensor result;
   result.shape=args.front().shape;
   result.dtype="bf16";
@@ -33,6 +34,7 @@ Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args,
   for(auto attr:{"ftlpu.tight_serial_schedule","ftlpu.column_rows","ftlpu.column_products"})
     fn->setAttr(attr,b.getUnitAttr());
   if(affine)fn->setAttr("ftlpu.column_affine",b.getUnitAttr());
+  if(normalize)fn->setAttr("ftlpu.channel_affine",b.getUnitAttr());
   m->push_back(fn);
   b.setInsertionPointToStart(fn.addEntryBlock());
   auto alu=[&](llvm::StringRef kind,mlir::Value a,mlir::Value c,bool narrow) {
@@ -49,7 +51,12 @@ Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args,
   };
   auto a=fn.getArgument(0),other=fn.getArgument(1),c=fn.getArgument(2);
   auto x=narrowInput?alu("cast",a,a,true):mlir::Value(a);
-  x=narrowInput?alu("multiply",other,x,true):alu("multiply",x,other,parallel||affine);
+  x=narrowInput?alu("multiply",other,x,true):alu("multiply",x,other,parallel||(affine&&!normalize));
+  if(normalize) {
+    x=alu("multiply",x,c,true);
+    x=alu("multiply",x,fn.getArgument(3),true);
+    c=fn.getArgument(4);
+  }
   if(affine)
     x=productFirst?alu("add",x,c,true):alu("add",c,x,true);
   else if(parallel) {
@@ -60,6 +67,50 @@ Tensor columnProducts(const std::string &label,const std::vector<Tensor> &args,
   std::string source;llvm::raw_string_ostream os(source);m->print(os);
   return markColumnRows(add(label,source,args,{result})[0]);
 }
+// Keep the left fold visible in the Kernel. A full group consists of
+// two independent pairs of partials and the previous FP32 accumulator.
+Tensor columnRowSum(const std::string &label, const std::vector<Tensor> &terms) {
+  if (terms.size() == 2)
+    return markColumnRows(planarAlu(label,terms[0],terms[1],"add"));
+  Tensor result;
+  result.shape = {1, target.memory().bytes_per_word};
+  result.dtype = "f32";
+  if (terms.size() < 3 || terms.size() > 5 ||
+      !llvm::all_of(terms,[&](const auto &v) {
+        return v.shape == result.shape && v.dtype == result.dtype;
+      }))
+    throw std::runtime_error("invalid ordered row sum");
+  mlir::OpBuilder b(&context);
+  const auto loc = b.getUnknownLoc();
+  auto ty = type(&context,result);
+  llvm::SmallVector<mlir::Type> types(terms.size(),ty);
+  mlir::OwningOpRef<mlir::ModuleOp> m = mlir::ModuleOp::create(loc);
+  auto fn = mlir::func::FuncOp::create(loc,"ordered_add",b.getFunctionType(types,{ty}));
+  fn->setAttr("ftlpu.vector_bf16_spill",b.getBoolAttr(true));
+  fn->setAttr("ftlpu.vector_independent_ports",b.getBoolAttr(true));
+  for (auto key : {"ftlpu.tight_serial_schedule","ftlpu.column_rows","ftlpu.column_adds"})
+    fn->setAttr(key,b.getUnitAttr());
+  m->push_back(fn);
+  b.setInsertionPointToStart(fn.addEntryBlock());
+  mlir::Value sum = fn.getArgument(0);
+  for (unsigned i = 1; i < terms.size(); ++i) {
+    mlir::OperationState op(loc,fc::kernel::VectorAluOp::getOperationName());
+    op.addOperands({sum,fn.getArgument(i)});
+    op.addTypes(ty);
+    op.addAttribute("kind",b.getStringAttr("add"));
+    op.addAttribute("use_immediate",b.getBoolAttr(false));
+    op.addAttribute("immediate",b.getF32FloatAttr(0.f));
+    op.addAttribute("reduce",b.getBoolAttr(false));
+    op.addAttribute("ftlpu.vector_require_fp32",b.getUnitAttr());
+    sum = b.create(op)->getResult(0);
+  }
+  b.create<mlir::func::ReturnOp>(loc,sum);
+  std::string source;
+  llvm::raw_string_ostream os(source);
+  m->print(os);
+  return markColumnRows(add(label,source,terms,{result})[0]);
+}
+
 Tensor markColumnRows(Tensor t) {
   nodes.back().function->setAttr("ftlpu.column_rows",mlir::UnitAttr::get(&context));
   if (columnAffine || (columnQK && splitMxmResults))
@@ -152,7 +203,8 @@ Tensor residentRmsFactor(const std::string &prefix,const Tensor &sum,I hidden,fl
 
 // Reduce in word order. Only token lanes may be repeated. The last
 // channel block contributes its actual length to the sum of squares.
-Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gain,float epsilon) {
+Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gain,float epsilon,
+                       const Tensor *scale=nullptr,const Tensor *shift=nullptr,bool productFirst=true) {
   const I word=target.memory().bytes_per_word,hidden=x.shape[1],live=x.shape[0];
   if(live<=0 || live>word || hidden<=0 || gain.size()!=hidden || !gain.external() ||
      gain.dtype!="f32" || x.dtype!="bf16")
@@ -166,21 +218,65 @@ Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gai
     if(x.external()) {
       auto full=join(sliceColumns(x,c,word,true),label+".input",true);
       part=sliceColumns(full,0,n);
-      inputWords.push_back(part);
+      inputWords.push_back(scale?full:part);
     }
     blocks.push_back(planarGatherTranspose(label+".features",part,word,true));
-    auto &block=blocks.back();
-    auto partial=planarProductSum(label+".partial",block,block,true);
-    if(columnAffine)partial=markColumnRows(std::move(partial));
-    sum=c?planarAlu(label+".sum",sum,partial,"add"):partial;
-    if(columnAffine && c)sum=markColumnRows(std::move(sum));
+    if(!pairedNormInputs) {
+      auto &block=blocks.back();
+      auto partial=planarProductSum(label+".partial",block,block,true);
+      if(columnAffine)partial=markColumnRows(std::move(partial));
+      sum=c?planarAlu(label+".sum",sum,partial,"add"):partial;
+      if(columnAffine && c)sum=markColumnRows(std::move(sum));
+    }
   }
-  if(x.external()) {
+  if(pairedNormInputs) {
+    // First expose the two independent FIFO pipelines. Only partials
+    // are independent. Preserve the ordered FP32 additions across words.
+    const I group=orderedColumnAdds?4:2;
+    for(I i=0;i<I(blocks.size());i+=group) {
+      std::vector<Tensor> partial;
+      for(I j=i;j<std::min<I>(i+group,blocks.size());++j) {
+        auto label=name+".c"+std::to_string(j*word);
+        partial.push_back(markColumnRows(planarProductSum(label+".partial",blocks[j],blocks[j],true)));
+      }
+      if(orderedColumnAdds) {
+        const auto label=name+".c"+std::to_string((i+partial.size()-1)*word)+".sum";
+        if(i)partial.insert(partial.begin(),sum);
+        sum=columnRowSum(label,partial);
+        continue;
+      }
+      for(I j=i;j<i+I(partial.size());++j) {
+        auto label=name+".c"+std::to_string(j*word);
+        sum=j?markColumnRows(planarAlu(label+".sum",sum,partial[j-i],"add")):partial[j-i];
+      }
+    }
+  }
+  if(x.external() && !scale) {
     const V key=bf16InputKey(x);
     if(!key.empty()) residentBf16Inputs.emplace(key,concat(inputWords,1));
   }
   auto factor=columnAffine?columnRmsFactor(name,sum,hidden,epsilon):
                            residentRmsFactor(name,sum,hidden,epsilon);
+  // Leave the first operand in token order. Transpose the one factor
+  // vector once, replicating each value across a complete destination word.
+  if(scale) {
+    if(!shift || live!=word || !columnAffine || !channelAffine || !x.external())
+      throw std::runtime_error("incompatible token-major affine normalization");
+    V broadcast;
+    for(I r=0;r<word;++r)broadcast.insert(broadcast.end(),word,r);
+    auto table=join(view(factor,broadcast,{word,word}),name+".factor_rows",true);
+    for(I c=0;c<hidden;c+=word) {
+      const I n=std::min(word,hidden-c);
+      V channels;
+      for(I j=0;j<word;++j)channels.push_back(c+std::min(j,n-1));
+      auto gamma=view(gain,channels,{1,word});
+      auto result=columnProducts(name+".affine"+std::to_string(c),{
+          inputWords.at(c/word),gamma,table,sliceColumns(*scale,c,word,true),
+          sliceColumns(*shift,c,word,true)},true,false,productFirst);
+      columns.push_back(sliceColumns(result,0,n));
+    }
+    return concat(columns,1);
+  }
   for(I c=0;c<hidden;c+=word) {
     const I n=std::min(word,hidden-c);
     const auto label=name+".c"+std::to_string(c);

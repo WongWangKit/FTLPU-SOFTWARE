@@ -6,6 +6,7 @@
 #include "ftlpu/software/runtime/session_memory_planner.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 #include "ftlpu/software/runtime/row_table_input.hpp"
+#include "ftlpu/software/runtime/resident_column_map.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -102,6 +103,18 @@ public:
     void load(ModelPackage package, std::uint64_t first_free_ddr_address);
     std::uint64_t first_free_ddr_address() const { return executable_ddr4_address_; }
     void retain_output_in_ddr(const std::string& name);
+    // A handle belongs to this drained chip session. A subsequent load
+    // may consume a rectangular column view only at the original address.
+    void retain_resident_output(const std::string& name, const std::string& id);
+    void bind_resident_columns(const std::string& name,const std::string& id,
+                               std::size_t row,std::size_t column,bool last);
+    bool has_resident_columns() const { return !resident_columns_.empty(); }
+
+    // An offline check can carry descriptors between packages. Its result
+    // cannot be imported into the runtime's live set.
+    struct ResidentExport { std::uint64_t abi; ResidentMatrix value; };
+    using ResidentDescriptors = std::map<std::string, ResidentExport>;
+    void verify_resident_placement(ResidentDescriptors& preview);
     // Opt in only for a linked invocation chain with immutable column views.
     void enable_column_transfer_batching(bool enabled) noexcept { batch_columns_ = enabled; }
     std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
@@ -235,6 +248,12 @@ private:
         const ExecutableHardwareConfig& hardware) const;
     void submit_input_page(const C2cWeightPage&, const std::string& resource, std::string detail);
     bool try_batch_planar_inputs(const BinaryProgram&, const SessionInvocationPlan&);
+    struct ResidentImport { std::string id; std::size_t row,first; bool last; };
+    std::map<std::string,ResidentImport> resident_imports_;
+    std::map<std::string,std::string> resident_exports_;
+    ResidentDescriptors resident_columns_;
+    void check_resident_columns(const BinaryProgram&, const SessionInvocationPlan&,
+                                const ResidentDescriptors&);
     void upload_binding_through_c2c(
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,

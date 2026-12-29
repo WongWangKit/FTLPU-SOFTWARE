@@ -1,7 +1,8 @@
 // Recognise a closed, row-wise BF16 product followed by a BF16 add.
 // Keep both narrow edges, including any FP32 -> BF16 cast before the
 // product. There must be no extra observer of an on-column value.
-bool columnAffine = false;
+bool columnAffine = false,channelAffine=false,splitAffineRows=false,pairedNormInputs=false;
+bool orderedColumnAdds=false;
 
 struct AffineColumns {
   mlir::Value data, gain, multiplier, addend;
@@ -81,16 +82,25 @@ Tensor lowerAffineColumns(const std::string &name,mlir::func::FuncOp fn,
   const I word=target.memory().bytes_per_word, width=get(a.data).shape[1];
   // The physical tail may have padding. Never include those lanes in
   // the norm denominator, the reduction or the public output.
+  if(channelAffine && a.norm)
+    return residentRowNorm(name+".norm",get(a.data),get(a.gain),
+        a.norm.getEpsilon().convertToFloat(),&get(a.multiplier),&get(a.addend),a.productFirst);
   auto input=a.norm?residentRowNorm(name+".norm",get(a.data),get(a.gain),
                                        a.norm.getEpsilon().convertToFloat()):get(a.data);
   std::vector<Tensor> result;
   for(I c=0;c<width;c+=word) {
-    auto tile=name+".affine"+std::to_string(c);
-    auto lhs=sliceColumns(input,c,word,true);
-    auto rhs=sliceColumns(get(a.multiplier),c,word,true);
-    auto bias=sliceColumns(get(a.addend),c,word,true);
-    auto y=columnProducts(tile,{lhs,rhs,bias},true,a.cast,a.productFirst);
-    result.push_back(sliceColumns(y,0,std::min(word,width-c)));
+    const I rows=splitAffineRows?word/4:word;
+    std::vector<Tensor> bands;
+    for(I row=0;row<word;row+=rows) {
+      auto tile=name+".affine"+std::to_string(c)+(splitAffineRows?".r"+std::to_string(row):"");
+      const auto block=[&](const Tensor &v) {
+        return sliceColumns(splitAffineRows?sliceRows(v,row,rows):v,c,word,true);
+      };
+      auto y=columnProducts(tile,{block(input),block(get(a.multiplier)),block(get(a.addend))},
+                            true,a.cast,a.productFirst);
+      bands.push_back(sliceColumns(y,0,std::min(word,width-c)));
+    }
+    result.push_back(splitAffineRows?concat(bands,0):bands.front());
   }
   return concat(result,1);
 }

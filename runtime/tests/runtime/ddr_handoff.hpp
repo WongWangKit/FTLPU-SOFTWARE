@@ -12,6 +12,9 @@ struct HandoffContext {
     std::unique_ptr<ftlpu::C2cDmaSystem> dma;
     std::uint64_t next_address{};
     std::set<std::uint32_t> requested;
+    std::map<std::uint32_t,std::size_t> last_resident_use;
+    std::string resident_export;
+    std::size_t step{};
     using Snapshot = std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>>;
     Snapshot stored;
     std::map<std::uint32_t, Snapshot> history;
@@ -40,11 +43,12 @@ inline std::pair<std::uint32_t,std::uint64_t> parse_ddr_reference(std::string_vi
 struct ColumnReference {
     std::uint32_t package{};
     std::uint32_t output{};
-    std::uint64_t first{};
+    std::uint64_t first{},row{};
 };
 
 inline ColumnReference parse_column_reference(std::string_view text) {
-    constexpr std::string_view prefix="@ddr-columns:";
+    const bool resident=text.starts_with("@sram-columns:");
+    const std::string_view prefix=resident?"@sram-columns:":"@ddr-columns:";
     if (!text.starts_with(prefix)) throw std::invalid_argument("expected a DDR column reference");
     text.remove_prefix(prefix.size());
     ColumnReference result;
@@ -57,6 +61,7 @@ inline ColumnReference parse_column_reference(std::string_view text) {
     };
     take(result.package,false);
     take(result.output,false);
+    if(resident)take(result.row,false);
     take(result.first,true);
     return result;
 }

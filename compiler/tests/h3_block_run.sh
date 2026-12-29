@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Execute one batch, one time point, one block. The C++ launcher owns all
-# intermediate DDR routing and all computation is from the six raw programs.
+# intermediate routing and all computation is from the six raw programs.
 set -euo pipefail
 ulimit -s 65536
 export FTLPU_SESSION_PROGRESS=1 FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=fifo FTLPU_WEIGHT_DDR_LAYOUT=AUTO
@@ -34,6 +34,7 @@ for part in "${parts[@]}"; do
         "$bins/ftlpu_icu_program_export" "$d/actual.runtime.ftlpu" "$d/icu" \
            --pre-execution-dir "$d/actual.pre_execution" --compute-imem-segments > "$d/export.log" 2>&1
     done
-    sha256sum "$folder"/output*.bin "$folder"/runtime.pipeline.csv
+    if test -f "$folder/output0.bin"; then sha256sum "$folder"/output*.bin; fi
+    sha256sum "$folder"/runtime.pipeline.csv
 done
 grep -E 'completed task|epochs=' "$result"/run.log

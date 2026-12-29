@@ -1,7 +1,7 @@
-"""Measure one *executed* six-package H3 S320 block, including DDR handoffs.
+"""Measure one *executed* six-package H3 S320 block with DDR or resident edges.
 
 All coordinates come from a single ordered call to resident_stage_pair_runner.
-A per-package trace restarts at zero, immediately after the preceding DMA.Store.
+A per-package trace restarts at zero, immediately after the previous package.
 The final output store alone is diagnostic. No compiler duration is substituted.
 """
 
@@ -18,7 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from lpu32_trace_utilization import measure_trace, vxm_bypass
 from h3_block_link import require, load, sha, STAGES, EXPECTED, ddr_column_extent
-from h3_block_bindings import check_views
+from h3_block_bindings import check_views, check_resident_views
 from h3_ffn_mixed_evidence import read_columns
 
 MXM = ["MXM." + u + ".Compute" for u in ("E0", "E1", "W0", "W1")]
@@ -67,7 +67,11 @@ def window(folder):
         if key in HOST | {"Session.Invocation", "C2C.HostOutput"}:
             marks[key].extend(emit_intervals(e))
     ((lo, hi),) = marks["Session.Invocation"]
-    ((store, end),) = marks["C2C.HostOutput"]
+    if (folder / "resident.output").exists():
+        require(not marks["C2C.HostOutput"], "unexpected host output on a resident edge")
+        store = end = hi
+    else:
+        ((store, end),) = marks["C2C.HostOutput"]
     require(store == hi, "unexpected post-compute gap or overlap")
     cursor = 0
     for a, b in sorted(marks["C2C.HostInput"] + marks["C2C.StatePageIn"]):
@@ -132,7 +136,134 @@ def window(folder):
     return timing, {k: a[net] for k, a in signals.items()}
 
 
-def inspect_program(name, icu, real, stage, fused):
+def check_rms_program(icu, cmds, by_pc, first_affine, real):
+    """Check each channel reduction and the last FP32 inverse RMS operation."""
+    partials, adds, independent = [], 0, 0
+    inverse = first_affine - 1
+    require(inverse > 0, "missing norm reduction")
+    for pc in range(inverse):
+        row = cmds[pc]
+        count = int(row["repeat"])
+        parts = by_pc[pc]
+        require(int(row["interval"]) == 1 and all(c["output_format"] == "FP32" for c in parts),
+                f"bad RMS FP32 command {pc}")
+        if count == 1:
+            degree = len(parts) - 1
+            require(1 <= degree <= 4 and len(partials) - adds > degree
+                    and [c["operation"] for c in parts] == ["Add"] * degree + ["Bypass"]
+                    and [c["emit"] for c in parts] == ["0"] * (degree - 1) + ["1", "1"]
+                    and [c["output_pair"] for c in parts[-2:]] == ["0", "4"],
+                    f"missing ordered FP32 addition {pc}")
+            for i, c in enumerate(parts):
+                require(c["lhs_format"] == "FP32"
+                        and c["lhs_source"] == ("Column" if i else "Stream")
+                        and int(c["lhs_index"]) == (i - 1 if i else 0), "RMS accumulator source")
+                if i < degree:
+                    require(c["rhs_format"] == "FP32" and c["rhs_source"] == "Stream"
+                            and int(c["rhs_index"]) == (2, 6, 10, 12)[i], f"FP32 addend {i}")
+            adds += degree
+            continue
+        require(len(parts) in (4, 8), "RMS reduction size")
+        independent += int(len(parts) == 8)
+        for i in range(0, len(parts), 4):
+            x, one, a, b = parts[i:i + 4]
+            require([c["operation"] for c in (x, one, a, b)] == ["Multiply"] * 2 + ["Add"] * 2
+                    and [c["emit"] for c in (x, one, a, b)] == ["0", "0", "1", "1"]
+                    and x["lhs_source"] == x["rhs_source"] == "Stream"
+                    and x["lhs_format"] == x["rhs_format"] == "BF16"
+                    and x["lhs_index"] == x["rhs_index"] == str(i // 4)
+                    and one["lhs_source"] == "Column" and one["lhs_index"] == str(i)
+                    and one["rhs_source"] == "Immediate" and int(one["rhs_bits"]) == 0x3f800000,
+                    f"squared input {pc} {i}")
+            for c, pair in ((a, 0), (b, 4)):
+                require(c["lhs_source"] == c["rhs_source"] == "Column"
+                        and c["lhs_index"] == str(i + 1) and c["rhs_index"] == c["column"]
+                        and int(c["output_pair"]) == pair + i // 2, "RMS feedback or mirror")
+            partials.append(count)
+    require(partials == [N] * (H // N) + [H % N] and adds == len(partials) - 1,
+            "RMS channel coverage")
+    inv = by_pc[inverse]
+    require(int(cmds[inverse]["repeat"]) == int(cmds[inverse]["interval"]) == 1
+            and [c["operation"] for c in inv] == (
+                ["Multiply", "Add", "Rsqrt", "Multiply", "Add"] + ["Multiply"] * 4
+                + ["Add"] + ["Multiply"] * 3 + ["Bypass"])
+            and all(c["output_format"] == "FP32" for c in inv)
+            and [c["emit"] for c in inv] == ["0"] * 12 + ["1", "1"], "RMS correction chain")
+    expected = [(None, 1/H), (0, 1.e-5), (1, None), (None, 1/H), (3, 1.e-5),
+                (2, 4), (2, 1.), (5, 6), (7, -.5), (8, 1.5), (6, 1.), (10, 1.), (9, 11), (12, None)]
+    for pc, (c, operands) in enumerate(zip(inv, expected)):
+        for side, source in zip(("lhs", "rhs"), operands):
+            if source is None:
+                require(c[side + "_source"] == ("Stream" if side == "lhs" else "None"), "RMS input")
+            elif isinstance(source, int):
+                require(c[side + "_source"] == "Column" and int(c[side + "_index"]) == source,
+                        f"RMS dependency {pc}")
+            else:
+                require(c[side + "_source"] == "Immediate"
+                        and int(c[side + "_bits"]) == int(np.float32(source).view(np.uint32)),
+                        f"RMS constant {pc}")
+    transposes = 0
+    for side in ("E", "W"):
+        signal = real[f"SXM.{side}.Transpose"]
+        occupancy = np.zeros_like(signal)
+        prior = -N
+        for op in command_rows(icu, "sxm_transpose_" + side, "execution"):
+            issue = int(op["start_cycle"])
+            offset = int(fields(op["details"])["output_offset"])
+            end = issue + offset + N + 19  # MAX has 20 superlanes
+            require(op["opcode"] == "SXM_FIFO_TRANSPOSE" and offset == N + 1
+                    and int(op["expanded_fu_issues"]) == 1 and issue >= prior + N
+                    and end <= len(signal), "norm FIFO bounds")
+            occupancy[issue:end] = True
+            prior = issue
+            transposes += 1
+        require(np.array_equal(signal, occupancy), f"{side} FIFO trace mismatch")
+    require(transposes in (len(partials) + 2, len(partials) + 4), "factor broadcast")
+    return dict(fifo_commands=transposes, reduction_words=len(partials), paired_reductions=independent, ordered_adds=adds,
+                last_word=partials[-1], inverse_columns=len(inv))
+
+
+def check_terminal_columns(name, cmds, by_pc):
+    """Read the arithmetic and rounding chain of every output word.
+    Several independent train results may share an NVX2 command."""
+    norm = name in ("msa", "mlp")
+    ops = ["Multiply", "Add", "Bypass"]
+    if norm:
+        ops = ["Multiply", "Multiply"] + ops
+    if name == "res1":
+        ops = ["Bypass"] + ops
+    formats = ["FP32"] * int(norm) + ["BF16"] * (len(ops) - int(norm))
+    left = 17 * N
+    seen = Counter()
+    for pc in reversed(range(len(cmds))):
+        if not left:
+            break
+        command, parts = cmds[pc], by_pc[pc]
+        active = int(command["repeat"])
+        require(active in (N, N // 4) and int(command["interval"]) == 1
+                and 0 < len(parts) <= 16 and len(parts) % len(ops) == 0, "affine command size")
+        for pos in range(0, len(parts), len(ops)):
+            chain = parts[pos:pos+len(ops)]
+            require([c["operation"] for c in chain] == ops and [c["output_format"] for c in chain] == formats
+                    and [int(c["emit"]) for c in chain] == [0] * (len(ops) - 2) + [1, 1],
+                    f"affine RNE boundary {name} {pc}")
+            if name == "res1":
+                require(chain[0]["lhs_format"] == "FP32", "O input type")
+            for i in range(1, len(chain)):
+                dependencies = [side for side in ("lhs", "rhs") if chain[i][side + "_source"] == "Column"]
+                require(len(dependencies) == 1, "independent affine chains")
+                p = dependencies[0]
+                require(chain[i][p + "_index"] == chain[i-1]["column"]
+                        and chain[i][p + "_format"] == formats[i-1], "affine operand round")
+            require(chain[-2][("lhs" if norm else "rhs") + "_source"] == "Column",
+                    "reordered affine add")
+            left -= active
+        seen[len(parts) // len(ops)] += 1
+    require(left == 0 and (norm or sum(seen.values()) == len(cmds)), "affine coverage")
+    return dict(groups=dict(seen), terminal_frames=sum(seen.values()), word_rows=17*N)
+
+
+def inspect_program(name, icu, real, stage, fused, resident=False):
     length = len(real["VXM.Command"])
     expected = np.zeros((4, length), dtype=np.uint8)
     path = icu / "native_mxm_runs.csv"
@@ -188,7 +319,7 @@ def inspect_program(name, icu, real, stage, fused):
             n, step = int(c["repeat"]), int(c["interval"])
             require(n > 0 and step > 0 and 0 <= t <= t + (n - 1) * step < length, "VXM bounds")
             arithmetic[int(c["column"]), t : t + n * step : step] += 1
-        if name not in MAC and fused and pc >= len(cmds) - 17:
+        if not resident and name not in MAC and fused and pc >= len(cmds) - 17:
             expected_ops = (["Bypass"] if name == "res1" else []) + ["Multiply", "Add", "Bypass"]
             require(
                 [c["operation"] for c in chain] == expected_ops
@@ -218,9 +349,17 @@ def inspect_program(name, icu, real, stage, fused):
         require((arithmetic[i] <= real[key]).all(), f"{name} missing NVX2 {key}")
         if not isa["NVX1"]:
             require(np.array_equal(arithmetic[i], real[key]), f"{name} extra {key} issue")
-    if fused and name not in MAC:
+    extra = {}
+    if resident and name not in MAC:
+        require(fused and len(cmds) == isa["NVX2"], "unfused resident command")
+        extra["column_packing"] = check_terminal_columns(name, cmds, columns)
+        if name in ("msa", "mlp"):
+            extra["rms"] = check_rms_program(
+                icu, cmds, columns, len(cmds) - extra["column_packing"]["terminal_frames"], real)
+    elif fused and name not in MAC:
         require(len(cmds) == (68 if name in ("msa", "mlp") else 17) == isa["NVX2"], "unfused affine")
     return dict(
+        **extra,
         mxm_runs=compute,
         mxm_slots=expected.sum(axis=1).tolist(),
         vxm_frames=len(cmds),
@@ -249,6 +388,52 @@ def decode_dma(words, side, write):
         require(stride == 320, "non-unit DMA word stride")
         packets.append((tail & ((1 << 64) - 1), count, head >> 4 & 7))
     return packets
+
+
+def check_diagnostic_image(task, diagnostic, pages, exported):
+    """A diagnostic download allocates DDR space for previously resident words.
+
+    The only admissible relocation is the exact number of bytes already
+    downloaded. Locate the actual raw-macro queues via their decoded PCs and
+    require byte identity for all other fields, including opcodes and flags.
+    """
+    name = "actual.runtime.ftlpu"
+    timed = (task / name).read_bytes()
+    original = diagnostic / name
+    other = bytearray(original.read_bytes())
+    require(len(timed) == len(other), "different diagnostic image sizes")
+    offset = exported * 320 if pages else 0
+    checked = 0
+    if pages:
+        for side, label in enumerate("EW"):
+            def dma(folder):
+                rows = list(command_rows(folder / "icu", "c2c_dma_" + label, "execution"))
+                require([int(x["pc_word"]) for x in rows] == list(range(len(rows))), "DMA PC order")
+                return [int(x["raw_words"], 16) for x in rows]
+
+            left, right = dma(task), dma(diagnostic)
+            a, b = decode_dma(left, side, False), decode_dma(right, side, False)
+            require(len(left) == len(right) and len(a) == len(b) == pages * 8 and
+                    [(addr + offset, n, lane) for addr, n, lane in a] == b,
+                    "unexpected diagnostic page relocation")
+            # In FTLPUB01 v43 each raw ICU word has a 5-byte wrapper.
+            first = next(i for i, x in enumerate(left) if x >> 95)
+            signature = left[first].to_bytes(12, "little")
+            require(timed.count(signature) == 1, "ambiguous DMA queue")
+            start = timed.index(signature) - 17 * first
+            require(0 <= start < len(timed), "DMA queue origin")
+            for i, (x, y) in enumerate(zip(left, right, strict=True)):
+                pos = start + 17 * i
+                require(timed[pos:pos + 12] == x.to_bytes(12, "little") and
+                        other[pos:pos + 12] == y.to_bytes(12, "little"), "DMA PC not present in image")
+                if x >> 95:
+                    require(y == x + offset, "changed DMA continuation")
+                    other[pos:pos + 8] = timed[pos:pos + 8]
+                    checked += 1
+                else:
+                    require(x == y, "modified DMA command")
+    require(timed == other, "diagnostic image changed outside weight DMA address")
+    return dict(image=sha(original), ddr_relocation_bytes=offset, addresses=checked)
 
 
 def fields(detail):
@@ -885,10 +1070,18 @@ def ranges(evidence):
     return views
 
 
-def report(root, ref, trace, fused, icu_index=None):
+def report(root, ref, trace, fused, icu_index=None, diagnostic=None):
     hardware_index = []
     prog = provenance(root)
     launch = load(root.parent / "launch.json")
+    resident = launch.get("transport") == "sram"
+    if resident:
+        require(diagnostic and diagnostic != root and (diagnostic / "finish.utc").is_file(), "need an independent diagnostic run")
+        other = provenance(diagnostic)
+        require(all(other[k] == prog[k] for k in ("runner", "exporter", "manifest")), "diagnostic provenance")
+        dlog = (diagnostic / "run.log").read_text()
+        require(len(re.findall(r"completed task 0 .*host_downloads=1 host_operations=0", dlog)) == len(STAGES),
+                "missing isolated diagnostics")
     reference = load(ref / "reference.json")
     log = (root / "run.log").read_text()
     require(
@@ -910,26 +1103,44 @@ def report(root, ref, trace, fused, icu_index=None):
         execution = folder / "task0"
         u = execution / "icu"
         marks[name] = origin
-        result = compare_output(folder, ref, reference)
+        keep = resident and ix + 1 < len(STAGES)
+        if resident:
+            require((folder / "resident.output").is_file() == keep, "unexpected retention marker")
+            if keep:
+                require((folder / "resident.output").read_text().strip() == str(ix)
+                        and not (folder / "output0.bin").exists(), "timed intermediate download")
+            comparison = check_diagnostic_image(
+                execution, diagnostic / name / "task0", info["pages"], sum(map(len, labels.values()))
+            )
+            diagnostic_result = compare_output(diagnostic / name, ref, reference)
+        result = diagnostic_result if keep else compare_output(folder, ref, reference)
+        if resident:
+            require(result["sha256"] == diagnostic_result["sha256"], "divergent diagnostic output")
+            result["readback"] = "separate" if keep else "final"
         timings, signals = window(folder)
         (stage,) = info["stages"]
         require(stage["weight_page_uses"] == info["pages"], "executable weight mapping")
-        program = inspect_program(name, u, signals, stage, fused)
+        program = inspect_program(name, u, signals, stage, fused, resident)
         program.update(image_inventory(u, name, stage, hardware_index))
-        links = check_edges(folder, u, info, history, timings, origin)
         segment = sessions[ix]
-        (runtime,) = re.findall(
-            r"completed task 0 device_aliases=0 device_copies=0 host_uploads=(\d+)"
-            r" host_downloads=1 host_operations=0",
+        ((aliases, runtime, downloads),) = re.findall(
+            r"completed task 0 device_aliases=(\d+) device_copies=0 host_uploads=(\d+)"
+            r" host_downloads=(\d+) host_operations=0",
             segment,
         )
-        require(int(runtime) == info["external_files"], f"{name} unplanned host inputs")
+        require(int(aliases) == (len(info["bindings"]) if resident else 0), f"{name} alias count")
+        require(int(runtime) == info["external_files"] and int(downloads) == int(not keep), f"{name} unplanned host transfers")
         traffic = weight_timing(folder, u, segment, timings, origin, info["pages"])
         # Cross-check the logical row, channel word and byte plane using the
         # linked binary descriptors, independently of the C++ layout packer.
-        views = check_views(folder, segment, info, labels)
-        require(links["load_words"] == views["matched_loads"], "delivery count mismatch")
-        links.update(views)
+        if resident:
+            require(not timings["ddr_load"] and (not keep or not timings["store"]), "unexpected staging")
+            links = check_resident_views(folder, segment, info, labels, ix)
+        else:
+            links = check_edges(folder, u, info, history, timings, origin)
+            views = check_views(folder, segment, info, labels)
+            require(links["load_words"] == views["matched_loads"], "delivery count mismatch")
+            links.update(views)
         # The last transfer is for diagnosis only. Earlier stores are all
         # required by later DMA.Load instructions, including the residual fanout.
         wall = timings["end"] if ix + 1 < len(STAGES) else timings["ready"]
@@ -946,8 +1157,10 @@ def report(root, ref, trace, fused, icu_index=None):
             host_uploads=int(runtime),
             nominal_task=launch["sources"][name + "/task0.ftlpu"],
             runtime_image=sha(execution / "actual.runtime.ftlpu"),
+            **({"diagnostic_comparison": comparison} if resident else {}),
             trace=sha(folder / "runtime.pipeline.csv"),
             linked_batch="batched planar inputs and DDR columns" in segment,
+            **({"host_batch": "batched planar host inputs" in segment, "aliases": int(aliases)} if resident else {}),
             total=utilization(wall, *counts),
             net=utilization(timings["net"], *counts),
         )
@@ -962,12 +1175,13 @@ def report(root, ref, trace, fused, icu_index=None):
     final_readback = stages["res2"]["timing"]["store"]
     interim = number("store") - final_readback
     require(total == net + number("pure_wait") + number("input") + interim, "unexplained device cycles")
-    require(sum(q["transfers"]["bindings"] for q in stages.values()) == 74, "DDR view count")
+    require(sum(q["transfers"]["bindings"] for q in stages.values()) == (176 if resident else 74), "view count")
     require(sum(q["pages"] for q in stages.values()) == 169, "weight pages")
-    require(
-        sum(q["icu"]["vxm_frames"] for q in stages.values()) == (775 if fused else 1078),
-        "full block frame count",
-    )
+    if resident:
+        require(not interim and number("ddr_load") == 0, "unplanned intermediate DMA")
+    else:
+        require(sum(q["icu"]["vxm_frames"] for q in stages.values()) == (775 if fused else 1078),
+                "full block frame count")
     require(reference["thresholds"] == dict(atol=2.0e-5, rtol=0.008, relative_l2=0.001), "error gate changed")
     board_gate = {
         key: metrics["outside"] == 0 and metrics["relative_l2"] <= 0.001
@@ -998,6 +1212,8 @@ def report(root, ref, trace, fused, icu_index=None):
         end_to_end_threshold_pass=board_gate,
         native_bit_differences=0,
     )
+    if resident:
+        evidence.update(transport="sram", diagnostic_execution=other)
     if icu_index:
         write_index(icu_index, hardware_index)
         evidence["icu_index_sha256"] = sha(icu_index)
@@ -1023,8 +1239,9 @@ if __name__ == "__main__":
     cli.add_argument("--trace", type=Path, help="full Pipeline Viewer trace for this call")
     cli.add_argument("--icu-index", type=Path, help="combined queue index with per-file checksums")
     cli.add_argument("--ranges", type=Path, help="stage intervals for the offline viewer")
+    cli.add_argument("--diagnostic", type=Path, help="same six-image run with readback for every resident output")
     a = cli.parse_args()
-    info = report(a.run, a.ref, a.trace, not a.unfused, a.icu_index)
+    info = report(a.run, a.ref, a.trace, not a.unfused, a.icu_index, a.diagnostic)
     if a.ranges:
         a.ranges.write_text(json.dumps(ranges(info), indent=2, ensure_ascii=False) + "\n", encoding="utf8")
     a.out.write_text(json.dumps(info, indent=2) + "\n", encoding="utf8")

@@ -9,6 +9,8 @@
            bool tryPeerReceive = false) {
     if (prototype)
       hemisphere = text(prototype, "hemisphere");
+    const auto *fixed=columnHome(key);
+    if(fixed)hemisphere=fixed->side;
     if (packed < 0)
       packed = t.shape.back() % s.target.memory().bytes_per_word == 0;
     I rows = prototype ? field(prototype, "instruction_count")
@@ -756,7 +758,90 @@
         key.second<=-760 && key.second>=-762 && rows*2==pageSumRows();
     if(compactBand)
       std::stable_partition(homes.begin(),homes.end(),[](Key h){return h.first==0;});
+    if(planner.pairedNormInputs && key.first>=0 && key.second==0 && !fixed &&
+       key.first<I(planner.nodes.size())) {
+      const auto &n=planner.nodes[key.first];
+      // A pair of captures is launched on independent hemispheres.
+      // Rotate the destinations across two groups of adjacent pairs so
+      // later captures can be written while an earlier row is reduced.
+      const I limit=s.target.memory().slices_per_hemisphere;
+      if(n.gatheredFifo && planes==2 && bankFallback && limit>=8*planes) {
+        const I lane=std::count_if(planner.nodes.begin(),planner.nodes.begin()+key.first,
+                         [](const auto &entry){return entry.gatheredFifo;})%8;
+        const I first=limit-(lane+1)*planes;
+        std::stable_partition(homes.begin(),homes.end(),[&](Key x){return x==Key{0,first};});
+      }
+      if(planes==4 && rows==1) {
+        const auto partial=[&](const auto &node) {
+          if(!node.function || node.inputs.empty() || node.inputs[0].refs.empty())return false;
+          const I producer=node.inputs[0].refs.front().node;
+          return producer>=0 && producer<key.first && planner.nodes[producer].gatheredFifo;
+        };
+        // Keep the reduction data away from the transpose queues. A pair
+        // of partials is live simultaneously with a previous partial sum.
+        std::set<I> blocked;
+        for(const auto &[id,home]:cache)if(home &&
+            (id.first<0 || (id.first<key.first && planner.nodes[id.first].gatheredFifo)))
+          for(I slice:slices(home))blocked.insert(slice);
+        V starts;
+        for(I first=(limit/planes-1)*planes;first>=0;first-=planes)
+          if(llvm::none_of(range(planes,first),[&](I i){return blocked.count(i);}))
+            starts.push_back(first);
+        if(starts.size()>=3) {
+          I slot=partial(n)?I(key.first>0 && partial(planner.nodes[key.first-1])):2;
+          std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){
+            auto rank=[&](Key h) {
+              auto ix=std::find(starts.begin(),starts.end(),h.second);
+              if(ix==starts.end())return I(3);
+              if(h.first!=1)return I(2);
+              return I(h.second!=starts[slot]);
+            };
+            return rank(a)<rank(b);
+          });
+        }
+      }
+    }
+    // A mirrored gate has two independent read ports. Use different
+    // pairs for alternating groups so a frame can accept up to four
+    // independent words. Keep output ports separate from the gate tables.
+    if(planner.columnAffine && !planner.channelAffine && !repeatedInputs.empty() &&
+       !fixed && planes==2 && hemisphere=="both" &&
+       ((key.first==-2 && repeatedInputs.count(t.constant)) ||
+        (planner.splitAffineRows && key.first>=0 && key.second==0))) {
+      const bool gate=key.first==-2;
+      const I width=s.target.memory().bytes_per_word;
+      I previous=0;
+      std::set<Key> used;
+      for(const auto &[id,home]:cache)
+        if(home && id.first==-2 && id.second>=0 && id.second<I(inputs.size()) &&
+           repeatedInputs.count(inputs[id.second].constant)) {
+          previous+=inputs[id.second].constant==t.constant;
+          for(I p:slices(home))used.insert({field(home,"bank"),p});
+        }
+      std::vector<Key> choices;
+      for(auto h:homes) {
+        if(h.second%planes || columnQueueOccupied(h.first,h.second,planes) ||
+           (!gate && (used.count(h) || used.count({h.first,h.second+1}))))continue;
+        if(std::find(choices.begin(),choices.end(),h)==choices.end())choices.push_back(h);
+      }
+      std::sort(choices.begin(),choices.end());
+      const I routes=gate?2:4;
+      if(I(choices.size())>=routes && width%4==0) {
+        const auto preferred=choices[(gate?previous:key.first)%routes];
+        std::stable_partition(homes.begin(),homes.end(),[&](Key h){return h==preferred;});
+      }
+    }
+    if(fixed) {
+      // Constrain a legal planar route, never install a placement by hand.
+      if(fixed->rows!=rows || fixed->slices!=range(planes,fixed->slices.front()) ||
+          !packed || fixed->row<0 || fixed->row+rows>depth || weightPingPong)
+        throw GraphSramAllocationFailure("invalid cross-program column geometry: "+request.name);
+      homes={{fixed->bank,fixed->slices.front()}};
+      request.search_rows=false;
+      request.row_candidates.clear();
+    }
     for (auto [allocationBank,first] : homes) {
+      if(!fixed && columnQueueOccupied(allocationBank,first,planes))continue;
       if (key.second<=-760 && key.second>=-762 && usedProjectionBands) {
         if((!compactBand && allocationBank!=0) || planes!=4 || first%s.group)continue;
         bool reserved=false;
@@ -800,6 +885,7 @@
                                         : projection ? 2048
                                                      : 0);
       if(s.planarTransport())lower=0;
+      if(fixed)lower=fixed->row;
       V banks{allocationBank};
       if(prototype && field(prototype,"bank_tile_rows"))
         for(I bank=0;bank<s.target.memory().banks_per_slice;++bank)if(bank!=allocationBank)banks.push_back(bank);
@@ -853,6 +939,12 @@
       request.candidates.insert(request.candidates.end(),single.begin(),single.end());
     }
     auto result=selectOutputBinding(resources,request,key,prototype,stats);
+    if(fixed && (!result || result->slices!=fixed->slices || result->banks!=V{fixed->bank} ||
+        result->base_row!=fixed->row || result->rows!=fixed->rows ||
+        result->hemispheres!=fc::analysis::memoryHemisphereMask(fixed->side)))
+      throw GraphSramAllocationFailure("incompatible resident address for "+request.name+
+        " at slice "+std::to_string(fixed->slices.front())+" bank "+std::to_string(fixed->bank)+
+        " row "+std::to_string(fixed->row)+" blocked by "+stats.blocking_region);
     if(result && seedProbe && result->banks.size()==1 && result->slices.size()==4) {
       auto extended=*result;
       extended.rows=2*rows;

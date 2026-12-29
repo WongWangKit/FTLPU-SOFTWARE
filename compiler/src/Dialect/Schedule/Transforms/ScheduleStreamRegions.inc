@@ -1366,6 +1366,8 @@
           ++it;
     }
     finishGraphRegion();
+    parallelRowReductions();
+    packTerminalColumnFrames();
     s.consumerMulticast=false;
     transportNode=planner.nodes.size();
     for(I i:externalOutputs) {

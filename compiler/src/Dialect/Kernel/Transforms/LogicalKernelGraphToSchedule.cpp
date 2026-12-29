@@ -1,4 +1,5 @@
 #include "BlockFp8ActivationLowering.hpp"
+#include "ftlpu/software/runtime/resident_column_map.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/kernel_regions.hpp"
@@ -3331,6 +3332,7 @@ class Linker final : public PhysicalContext {
 public:
 
   mlir::OwningOpRef<mlir::ModuleOp> exportedPlan;
+  #include "GraphResidentColumns.inc"
   #include "GraphOutputBinding.inc"
   Linker(Planner &p, std::vector<Tensor> out, fs::path dir,bool tightFit,
          const fs::path &planOnly,mlir::ModuleOp suppliedPlan)
@@ -4125,6 +4127,24 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   const SavedGraphChoices saved{suppliedPlan};
   planner.columnAffine=saved.select("ftlpu.plan.vxm_affine",allowNativeVideo &&
       planner.matchAffineColumns(function).has_value(),"incompatible VXM affine region");
+  const auto affine=planner.columnAffine ? planner.matchAffineColumns(function) : std::nullopt;
+  planner.channelAffine=saved.select("ftlpu.plan.channel_affine",
+      affine && affine->norm && target->memory().bytes_per_word<=target->memory().words_per_bank,
+      "invalid channel affine strategy");
+  planner.pairedNormInputs=saved.select("ftlpu.plan.paired_norm_inputs",
+      planner.channelAffine && target->streams().streams_per_direction==32 &&
+      target->memory().words_per_bank>=2*target->memory().bytes_per_word,
+      "invalid paired normalization strategy");
+  planner.orderedColumnAdds=saved.select("ftlpu.plan.ordered_column_adds",
+      planner.pairedNormInputs && target->memory().banks_per_slice>1 &&
+      target->throughput().vxm_alus>=5,
+      "invalid ordered FP32 column additions");
+  const bool splitRows=(suppliedPlan ? suppliedPlan->hasAttr("ftlpu.plan.split_affine_rows") :
+                        module->hasAttr("ftlpu.split_affine_rows"));
+  planner.splitAffineRows=saved.select("ftlpu.plan.split_affine_rows",splitRows &&
+      affine && !affine->norm && !affine->cast && target->memory().bytes_per_word%4==0,
+      "invalid split row affine strategy");
+  if(splitRows && !planner.splitAffineRows)throw std::runtime_error("unsupported split affine rows");
   const bool striped=allowNativeVideo && saved.requested("ftlpu.plan.striped_biased_attention") &&
       patterns.matchesBiasedAttention(function,true);
   planner.stripedBiasedAttention=saved.select("ftlpu.plan.striped_biased_attention",
@@ -4309,6 +4329,14 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qkv_overlap",mlir::UnitAttr::get(&context));
   if(planner.columnAffine)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_affine",mlir::UnitAttr::get(&context));
+  if(planner.splitAffineRows)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.split_affine_rows",mlir::UnitAttr::get(&context));
+  if(planner.orderedColumnAdds)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.ordered_column_adds",mlir::UnitAttr::get(&context));
+  if(planner.pairedNormInputs)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_norm_inputs",mlir::UnitAttr::get(&context));
+  if(planner.channelAffine)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.channel_affine",mlir::UnitAttr::get(&context));
   if(planner.fuseColumnProducts)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.vxm_qk_products",mlir::UnitAttr::get(&context));
   if(planner.splitMxmResults)
@@ -4458,6 +4486,11 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   savedChoices.verify("ftlpu.plan.vxm_qkv_overlap",planner.streamValueProjection,
                       "incompatible saved QKV overlap policy");
   savedChoices.verify("ftlpu.plan.vxm_affine",planner.columnAffine,"invalid VXM affine selection");
+  savedChoices.verify("ftlpu.plan.split_affine_rows",planner.splitAffineRows,"invalid affine row split");
+  savedChoices.verify("ftlpu.plan.channel_affine",planner.channelAffine,"invalid channel affine strategy");
+  savedChoices.verify("ftlpu.plan.ordered_column_adds",planner.orderedColumnAdds,
+                      "invalid ordered FP32 column additions");
+  savedChoices.verify("ftlpu.plan.paired_norm_inputs",planner.pairedNormInputs,"invalid paired normalization strategy");
   savedChoices.verify("ftlpu.plan.vxm_qk_products",planner.fuseColumnProducts,
                       "incompatible saved Q/K product policy");
   savedChoices.verify("ftlpu.plan.vxm_split_results",planner.splitMxmResults,
@@ -4851,6 +4884,8 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     throw std::runtime_error("saved Plan contains unused native tile decisions");
   Linker linker(planner,std::move(finals),directory,tightFitMemory,planOnlyOutput,suppliedPlan);
   if (!suppliedPlan) return std::move(linker.exportedPlan);
+  if(auto file=module->getAttrOfType<mlir::StringAttr>("ftlpu.resident_interface"))
+    linker.bindResidentInterface(file.getValue().str());
   plannedConvOverlap=llvm::any_of(planner.nodes,[](const Node& node){
     return node.projectionConvGroup>=0 && !node.projectionVectorMember;
   });
@@ -4863,6 +4898,10 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   mlir::OwningOpRef<mlir::ModuleOp> tensor;
   try {
     tensor=linker.build();
+    if(linker.consumedResidentInputs.size()!=linker.residentInputs.size())
+      throw std::runtime_error("incomplete resident input binding");
+    if(linker.consumedRepeats.size()!=linker.repeatedInputs.size())
+      throw std::runtime_error("unused resident broadcast argument");
   } catch(const GraphSramAllocationFailure &error) {
     if(linker.usedProjectionBands) {
 

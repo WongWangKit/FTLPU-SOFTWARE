@@ -114,6 +114,8 @@ struct Args {
     bool emit_plan{false};
     bool require_resolved_handoffs{false};
     std::filesystem::path input_plan;
+    std::filesystem::path resident_interface;
+    bool split_affine_rows=false;
     ftlpu::compiler::TritonKernelOptions triton;
 };
 
@@ -140,6 +142,8 @@ Args parse_args(int argc, char** argv)
         if (argument == "--input") args.input = next();
         else if (argument == "--output") args.output = next();
         else if (argument == "--input-plan") args.input_plan = next();
+        else if (argument == "--resident-interface") args.resident_interface = next();
+        else if (argument == "--split-affine-rows") args.split_affine_rows = true;
         else if (argument == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
         else if (argument == "--emit-operator-map") args.emit_operator_map = true;
         else if (argument == "--emit-plan") args.emit_plan = true;
@@ -292,6 +296,10 @@ Args parse_args(int argc, char** argv)
             "(package row-independent Kernel tiles, preserve one-word net MXM by default)] "
             "[--device-task-inputs inputs.txt (also build a model package with SRAM handoffs)] "
             "[--input-plan plan.mlir (bind an existing Plan to the Kernel input)] "
+            "[--resident-interface edges.json (pin planar views with --input-plan)] "
+            "[--split-affine-rows (allow quarter rows during --emit-plan)] "
+            "[--split-affine-rows (plan independent quarter-row affine operands)] "
+            "[--resident-interface edges.json (constrain physical planar inputs and outputs)] "
             "[--emit-operator-map] [--target-config target.json] [--weight-bank 0|1] "
             "[--sxm-architecture fifo] "
             "[--kv-cache-capacity tokens] "
@@ -308,6 +316,9 @@ Args parse_args(int argc, char** argv)
             "[--triton-attention-projections q|k|v|qkv|qkvo] "
             "[--triton-loop-order mnk [--triton-reuse-weights]] [--triton-tuning table.json]]");
     const bool acceptsPlan=args.input_stage==InputStage::Kernel;
+    if ((!args.resident_interface.empty() && (args.input_plan.empty() || args.emit_plan)) ||
+        (args.split_affine_rows && !args.emit_plan))
+        throw std::runtime_error("resident interfaces require a supplied Plan; split affine rows is a Plan choice");
     if (!args.input_plan.empty() && (!acceptsPlan || args.emit_plan))
         throw std::runtime_error("--input-plan requires a Kernel input and executable output");
     if (args.require_resolved_handoffs && !acceptsPlan)
@@ -484,6 +495,11 @@ try {
         args.input.string(), &context);
     if (!module) return 1;
     if (!args.logical_inputs.empty()) bind_logical_inputs(*module, args);
+    if (!args.resident_interface.empty())
+        (*module)->setAttr("ftlpu.resident_interface",mlir::StringAttr::get(&context,
+            std::filesystem::absolute(args.resident_interface).string()));
+    if(args.split_affine_rows)
+        (*module)->setAttr("ftlpu.split_affine_rows",mlir::UnitAttr::get(&context));
     if (args.emitRowProgram) return emitRowProgram(*module,args,load_target(args.target_config));
     auto funcs = module->getOps<mlir::func::FuncOp>();
     const bool connectedKernel = args.input_stage == InputStage::Kernel && !args.emit_plan &&
@@ -498,6 +514,7 @@ try {
         const auto outputs = connected_outputs(args, dir);
         protect_connected_input(args.input, outputs);
         if (!args.input_plan.empty()) protect_connected_input(args.input_plan, outputs);
+        if (!args.resident_interface.empty()) protect_connected_input(args.resident_interface, outputs);
         if (auto bindings=(*funcs.begin())->getAttrOfType<mlir::ArrayAttr>("ftlpu.logical_inputs"))
         for (auto binding : bindings) {
             auto file = mlir::dyn_cast<mlir::StringAttr>(binding);
@@ -654,6 +671,7 @@ try {
             ftlpu::compiler::create_plan_to_tensor_pass(args.input_plan.string(),args.weight_bank,planningOptions));
         if (mlir::failed(passes.run(loweringModule)))
             throw std::runtime_error("Kernel planning or Tensor allocation failed");
+        loweringModule->removeAttr("ftlpu.resident_interface");
         passes.clear();
         // NMX2 accepts INT8 weights with BF16 activations. The historical
         // integer dot product has no equivalent integer accumulator path.

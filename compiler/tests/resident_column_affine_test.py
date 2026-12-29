@@ -1,0 +1,148 @@
+"""Variable-width tests for planar NVX2 reductions, modulation and row batches.
+
+Run with a MAX FIFO32 NVX2 build. Python supplies the same semantic arguments
+to the frontend and reference. Only the C++ compiler positions rows or ports.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import torch
+
+from column_affine_test import Affine
+from connected_tensor_handoff_test import check_disk_replay
+from frontend_stage_replay_test import artifacts, digest
+from ftlpu_frontend import export_model
+from ftlpu_frontend.pipeline import backend_arguments
+from resident_multi_axis_norm_test import native_norm
+
+
+class NormAffine(torch.nn.Module):
+    def forward(self, x, gain, scale, shift):
+        norm = torch.nn.functional.rms_norm(x.float(), (x.shape[1],), gain, 1.e-5)
+        scaled = (norm.bfloat16().float() * scale.float()).bfloat16()
+        return (scaled.float() + shift.float()).bfloat16()
+
+
+def example(normalize):
+    rows, width = 320, 1472 if normalize else 896
+
+    def random():
+        return torch.randn(rows, width).bfloat16()
+
+    def repeat():
+        return torch.randn(rows // 16, width).bfloat16().repeat_interleave(16, dim=0)
+
+    x, shift = random(), repeat()
+    if normalize:
+        gain, scale = torch.randn(width), repeat()
+        normalized = native_norm(x.float().numpy(), gain.numpy(), 1.e-5, rows)
+        value = torch.from_numpy(normalized).bfloat16().float()
+        product = (value * scale.float()).bfloat16().float()
+        golden = (product + shift.float()).bfloat16()
+        return NormAffine(), (x, gain, scale, shift), [2, 3], golden
+    # Use a broadcast addend, as opposed to the gate in a gated residual.
+    scale = random()
+    product = (x.float() * scale.float()).bfloat16().float()
+    return Affine(), (x, scale, shift), [2], (product + shift.float()).bfloat16()
+
+
+def test_case(a, normalize):
+    torch.manual_seed(483)
+    name = "norm" if normalize else "quarter"
+    root = a.out / name
+    root.mkdir(parents=True)
+    prog, bundle = root / "device", root / "bundle"
+    suffix = ".exe" if os.name == "nt" else ""
+    cc = a.build / "compiler" / ("ftlpu-compile" + suffix)
+    opt = cc.with_name("ftlpu_opt" + suffix)
+    settings = dict(target_config=a.target, icu_compression="raw-macro", sxm_architecture="fifo", mxm_execution="ws")
+    module, operands, arguments, golden = example(normalize)
+    export_model(module, bundle, example_inputs=operands, backend_pipeline="ftlpu-kernel-to-plan",
+                 backend_tool=opt, backend_options=settings, verify_numerics=True, atol=0, rtol=0)
+    kernel = bundle / "bound.kernel.mlir"
+    (root / "golden.bin").write_bytes(golden.contiguous().view(torch.uint8).numpy().tobytes())
+    prog.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FTLPU_")}
+    base = [str(cc), "--input-stage", "kernel", "--input", str(kernel), *backend_arguments(cc, settings),
+            "--require-resolved-handoffs"]
+    flags = [] if normalize else ["--split-affine-rows"]
+
+    def build(folder, operation, extra, diagnostic=None):
+        log = folder / (operation + ".log")
+        args = base + extra
+        with (root / "commands.jsonl").open("a", encoding="utf8") as f:
+            print(json.dumps(dict(cwd=str(folder), argv=args)), file=f)
+        with log.open("wb") as out:
+            rc = subprocess.run(args, cwd=folder, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+        if diagnostic:
+            if rc != 1 or diagnostic not in log.read_bytes() or any(folder.glob("*.ftlpu*")) or (folder / "tasks.json").exists():
+                raise ValueError(f"missing rejection in {log}")
+        elif rc:
+            raise ValueError(f"compiler rejected {name} at {log}")
+
+    build(prog, "plan", ["--emit-plan", "--output", "plan.mlir", *flags])
+    plan = prog / "plan.mlir"
+    attr = "ordered_column_adds" if normalize else "split_affine_rows"
+    if "ftlpu.plan." + attr not in plan.read_text(encoding="utf8"):
+        raise ValueError(f"{name} did not select {attr}")
+
+    def bind(folder, period, error=None):
+        spec = {"broadcast": [dict(argument=i, repeat=period) for i in arguments]}
+        cfg = folder / "inputs.json"
+        cfg.write_text(json.dumps(spec), encoding="utf8")
+        build(folder, "bind", ["--input-plan", str(plan), "--resident-interface", str(cfg),
+                               "--emit-device-tasks", "--verify-icu-issues", "--device-task-inputs",
+                               "inputs.txt", "--output", "tasks.json"], error)
+        return cfg
+
+    descriptor = bind(prog, 16)
+    bad = root / "nonuniform"
+    bad.mkdir()
+    # Forty rows divide both a full word and a quarter. Reject the
+    # conflicting values, independently of the local divisibility guard.
+    bind(bad, 40, b"non-uniform affine broadcast")
+    if not normalize:
+        split = root / "cross_group"
+        split.mkdir()
+        bind(split, 32, b"unsupported affine broadcast")
+    replay = root / "replay"
+    replay.mkdir()
+    (replay / "kernel.mlir").write_bytes(kernel.read_bytes())
+    report = check_disk_replay(opt, a.target, plan, replay, env, None, None, resident_interface=descriptor)
+    if digest(replay / "paired.graph_plan.json") != digest(prog / "graph_plan.json"):
+        raise ValueError("direct and independent bindings differ")
+    (task,) = artifacts(prog)["tasks"]
+    count = task["vxm_commands"]
+    # With five distinct channel words the first four must pair into
+    # two independent sums of squares. The partial width remains separate.
+    max_frames = 11 if normalize else 6
+    if not 0 < count <= max_frames or task["weight_page_uses"]:
+        raise ValueError(f"{name} failed to pack the column programs, got {count}")
+    result = dict(width=golden.shape[1], frames=count, native_reference=digest(root / "golden.bin"),
+                  image=digest(prog / "task0.ftlpu"), compiler=digest(cc), replay=report, checked=False)
+    if a.run:
+        runner = a.build / "runtime" / ("resident_stage_pair_runner" + suffix)
+        observed = root / "actual"
+        with (root / "run.log").open("wb") as out:
+            subprocess.run([runner, "--package", prog / "model.ftlpum", prog / "inputs.txt", observed],
+                           check=True, env=dict(env, FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo"),
+                           stdout=out, stderr=subprocess.STDOUT)
+        if digest(observed / "output0.bin") != result["native_reference"]:
+            raise ValueError(f"device mismatch in {name}")
+        result.update(checked=True, runner=digest(runner))
+    (root / "review.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
+    print(name, "passed", count, "frames", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("build", "target", "out"):
+        parser.add_argument("--" + key, type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument("--run", action="store_true")
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    for apply_norm in (True, False):
+        test_case(args, apply_norm)

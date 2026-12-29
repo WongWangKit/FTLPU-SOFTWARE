@@ -2,7 +2,8 @@
 
 All operands use torch.export and the common Kernel importer. A zero file
 supplies only the type and geometry of each dynamic edge during compilation.
-At launch the corresponding argument is bound to the producer's DDR store.
+At launch an edge uses the producer's retained planar rows in resident mode.
+The control run transfers the same data through the device DDR interface.
 """
 
 import argparse
@@ -57,6 +58,35 @@ def vector_example(name, base):
     return GatedResidual(), (residual, update, read("gate_" + branch)), edges
 
 
+def resident_peers(root, name):
+    # Coordinate only the graph edges and the period of the conditioning
+    # tensors. The compiler reads physical placements from its own output.
+    def peer(stage, arg):
+        directory = os.path.relpath(root / stage / "device", root / name)
+        spec = dict(directory=Path(directory).as_posix())
+        if arg is not None:
+            spec["argument"] = arg
+        return spec
+
+    spec = {
+        "broadcast": [
+            dict(argument=i, repeat=16 if name == "res2" else 32)
+            for i in ([2, 3] if name in ("msa", "mlp") else [2])
+        ]
+    }
+    if name == "msa":
+        spec.update(destination=peer("attention", 3))
+    elif name == "res1":
+        spec.update(preserve_across=peer("ffn", None), sources=[peer("attention", 1)])
+    elif name == "mlp":
+        spec.update(sources=[peer("res1", 0)], destination=peer("ffn", 0))
+    elif name == "res2":
+        spec.update(sources=[peer("res1", 0), peer("ffn", 1)])
+    else:
+        raise ValueError(name)
+    return spec
+
+
 def compile_part(a, name):
     folder = a.out / name
     device = folder / "device"
@@ -77,7 +107,7 @@ def compile_part(a, name):
         revision=REVISION,
         layer=0,
         rows=320,
-        external="runtime DDR edges",
+        external="runtime resident edges" if a.resident else "runtime DDR edges",
         example="shape-only zero placeholders for dynamic edges",
     )
     projection = name in ("attention", "ffn")
@@ -170,6 +200,13 @@ def compile_part(a, name):
             ],
         ),
     ):
+        if a.resident and not projection:
+            if what == "plan" and name == "res2":
+                flags.append("--split-affine-rows")
+            if what == "package":
+                interface = folder / "residency.json"
+                interface.write_text(json.dumps(resident_peers(a.out, name), indent=2) + "\n")
+                flags.extend(["--resident-interface", str(interface)])
         with (folder / "commands.jsonl").open("a", encoding="utf8") as f:
             print(json.dumps(dict(cwd=str(device), argv=cmd + flags)), file=f)
         with (folder / (what + ".log")).open("wb") as log:
@@ -194,6 +231,7 @@ if __name__ == "__main__":
     for k in ("weights", "fixture", "target", "out", "build"):
         cli.add_argument("--" + k, type=lambda p: Path(p).resolve(), required=True)
     cli.add_argument("--parts", nargs="+", choices=STAGES, default=STAGES)
+    cli.add_argument("--resident", action="store_true", help="Match column endpoints across raw device images")
     args = cli.parse_args()
     require(not any(k.startswith("FTLPU_") for k in os.environ), "run with a clean FTLPU environment")
     require(len(set(args.parts)) == len(args.parts), "duplicate stage")
@@ -217,7 +255,10 @@ if __name__ == "__main__":
             path.write_bytes(bytes(size))
         require(path.read_bytes() == bytes(size), "offline placeholders must be zero")
     failed = []
-    for stage in args.parts:
+    order = ("attention", "ffn", "res1", "msa", "mlp", "res2") if args.resident else args.parts
+    for stage in order:
+        if stage not in args.parts:
+            continue
         try:
             compile_part(args, stage)
         except Exception:

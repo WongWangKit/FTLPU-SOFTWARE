@@ -257,7 +257,15 @@
             });
           // Concurrent fixed-port operands need independent MEM ICU queues,
           // even when the C2C allocator could place them in disjoint rows.
-          if(binaryFp32 || !node.function.getOps<fc::kernel::ScaledMatvecOp>().empty())
+          if(node.function->hasAttr("ftlpu.channel_affine")) {
+            for(I j=0;j<I(node.inputs.size());++j) {
+              if(node.inputs[j].refs.empty())continue;
+              const auto &ref=node.inputs[j].refs.front();
+              if(auto p=cache.find({ref.node,ref.output});p!=cache.end())concurrentInputs.push_back(p->second);
+            }
+          }
+          if(binaryFp32 || node.function->hasAttr("ftlpu.channel_affine") ||
+              !node.function.getOps<fc::kernel::ScaledMatvecOp>().empty())
             for(I earlier=0;earlier<i;++earlier)
               concurrentInputs.push_back(externalVectorHomes.count({ni,earlier})
                   ? externalVectorHomes.at({ni,earlier}) : node.in[earlier]);
@@ -279,13 +287,45 @@
                         && (text(node.in[i], "kind") == "fp16_mxm_distributed_16"
                             || (node.ffn && i == 0 &&
                                 text(node.in[i], "kind") == "fp16_mxm_activation_planar")));
-          auto prior=input(node.inputs[i], node.in[i],
+          auto packedInput=node.inputs[i];
+          auto wanted=node.in[i];
+          I repeat=1;
+          if(auto it=repeatedInputs.find(packedInput.constant);it!=repeatedInputs.end()) {
+            if(!node.function->hasAttr("ftlpu.column_affine") || packedInput.dtype!="bf16" ||
+               packedInput.shape.size()!=2 || packedInput.shape[1]!=s.target.memory().bytes_per_word ||
+               packedInput.shape[0]%it->second || packedInput.hasUnboundPayload())
+              throw GraphSramAllocationFailure("unsupported affine broadcast");
+            consumedRepeats.insert(it->first);
+            repeat=it->second;
+            const auto pitch=packedInput.shape[1];
+            const I bytes=pitch*packedInput.bytes();
+            V indices;
+            for(I r=0;r<packedInput.shape[0];r+=repeat) {
+              for(I j=1;j<repeat;++j)
+                if(std::memcmp(packedInput.data.data()+r*bytes,
+                               packedInput.data.data()+(r+j)*bytes,bytes))
+                  throw GraphSramAllocationFailure("non-uniform affine broadcast: "+node.name);
+              for(I k=0;k<pitch;++k)indices.push_back(r*pitch+k);
+            }
+            packedInput=view(packedInput,indices,{packedInput.shape[0]/repeat,pitch});
+            wanted=s.change(wanted,J{{"instruction_count",packedInput.shape[0]}});
+          }
+          auto prior=input(packedInput, wanted,
                 node.name + ".input" + std::to_string(i), directIngress,
                 node.ffn ? I(planner.nodes.size()) : ni,
                 concurrentInputs,node.projectionSolvePeer>=0,false,false,planarGamma);
           // Preserve this exact upload binding even if the consumer's copy
           // destination is subsequently relocated. Re-keying input() from a
           // new staging slice would otherwise create another initial upload.
+          if(repeat>1) {
+            if(field(prior.p,"instruction_count")!=packedInput.shape[0] ||
+               text(prior.p,"kind")!="fp16_pair_planar" || text(prior.p,"hemisphere")!="both")
+              throw GraphSramAllocationFailure("broadcast lost its packed home");
+            prior.p=s.change(prior.p,J{{"broadcast_row_repeat",repeat},{"broadcast_head_base",0},
+                                           {"broadcast_head_stride",1}});
+          }
+          if(retainedInputs.count(packedInput.constant) || repeat>1)
+            externalVectorHomes[{ni,i}]=prior.p;
           overlapExternalBindings[{ni,i}]=prior;
           if (directIngress && (text(prior.p,"kind")=="fp16_pair_planar" ||
                                 text(prior.p,"kind")=="fp32_quad_planar"))

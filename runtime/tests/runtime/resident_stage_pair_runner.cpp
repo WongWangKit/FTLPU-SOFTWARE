@@ -12,13 +12,13 @@ using namespace ftlpu::software::runtime::test;
 namespace fs = std::filesystem;
 
 static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::path& executable,
-                       const fs::path& inputList,const fs::path& dir) {
+                       const fs::path& inputList,const fs::path& dir,ModelSession::ResidentDescriptors* preview) {
     const std::string_view architecture=ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered";
     if (const auto* requested=std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
         requested && *requested && architecture!=requested)
         throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
     std::cout<<"sxm_architecture="<<architecture<<'\n';
-    fs::create_directories(dir);
+    if(!preview)fs::create_directories(dir);
     auto package=read_model_package(executable);
     if (package.executables.empty()) throw std::invalid_argument("empty model package");
     const auto count=package.invocations.size();
@@ -45,7 +45,17 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     }
     for (const auto index : handoff.requested)
         session.retain_output_in_ddr("output"+std::to_string(index));
+    if(!handoff.resident_export.empty())
+        session.retain_resident_output("output0",handoff.resident_export);
     for (const auto& [name,path]:inputs) {
+        if(path.starts_with("@sram-columns:")) {
+            const auto from=parse_column_reference(path);
+            const bool last=handoff.last_resident_use.at(from.package)==handoff.step;
+            session.bind_resident_columns(name,std::to_string(from.package),from.row,from.first,last);
+            std::cout<<"resident_columns "<<name<<" package="<<from.package<<" output="<<from.output
+                     <<" row="<<from.row<<" first="<<from.first<<" last="<<last<<'\n';
+            continue;
+        }
         if (path.starts_with("@ddr-columns:")) {
             const auto from=parse_column_reference(path);
             const auto& source=handoff.history.at(from.package).at(from.output);
@@ -63,6 +73,11 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (!file) throw std::runtime_error("missing input "+path);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),{});
         session.set_input(name,bytes);
+    }
+    if (preview) {
+        session.verify_resident_placement(*preview);
+        std::cout<<"verified resident placement "<<handoff.step<<" live="<<preview->size()<<std::endl;
+        return;
     }
     for (size_t i=0;i<count;++i) {
         auto stage=dir/("task"+std::to_string(i));
@@ -90,7 +105,12 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     // after each image makes large resident runs quadratic in trace I/O.
     // On failure the catch above still publishes the partial trace.
     session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
-    for (const auto& v:session.package().values) if (v.external_output) {
+    if(!handoff.resident_export.empty() && !std::getenv("FTLPU_SESSION_DIAGNOSE_RESIDENT") &&
+       !std::getenv("FTLPU_SESSION_VALIDATE_FP16")) {
+        if(totals.host_downloads)throw std::logic_error("resident export downloaded");
+        std::ofstream marker(dir/"resident.output");
+        marker<<handoff.resident_export<<'\n';
+    } else for (const auto& v:session.package().values) if (v.external_output) {
         auto& data=session.value(v.name);
         std::ofstream out(dir/(v.name+".bin"),std::ios::binary);
         out.exceptions(std::ios::badbit|std::ios::failbit);
@@ -103,6 +123,8 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
 static int runPackages(int argc,char** argv) {
     if (argc<5 || (argc-2)%3)
         throw std::invalid_argument("--package expects one or more package, input list, directory triples");
+    const bool check=std::string_view(argv[1])=="--verify-resident";
+    ModelSession::ResidentDescriptors preview;
     HandoffContext handoff;
     handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
         ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
@@ -119,7 +141,13 @@ static int runPackages(int argc,char** argv) {
         bool connected=false;
         for (std::string line;std::getline(file,line);) {
             if (!line.empty() && line.back()=='\r') line.pop_back();
-            if (line.starts_with("@ddr-columns:")) {
+            if (line.starts_with("@sram-columns:")) {
+                const auto from=parse_column_reference(line);
+                if(from.package>=step || from.output!=0)
+                    throw std::invalid_argument("invalid resident producer");
+                handoff.last_resident_use[from.package]=step;
+                connected=true;
+            } else if (line.starts_with("@ddr-columns:")) {
                 columnChain=true;
                 const auto from=parse_column_reference(line);
                 if (from.package>=step) throw std::invalid_argument("forward DDR column edge");
@@ -139,14 +167,21 @@ static int runPackages(int argc,char** argv) {
         !std::getenv("FTLPU_DISABLE_DDR_HANDOFF_BATCH"));
     for (std::uint32_t step=0;step<count;++step) {
         handoff.requested=requests[step];
+        handoff.step=step;
+        handoff.resident_export=handoff.last_resident_use.contains(step)?std::to_string(step):"";
+        if(!handoff.resident_export.empty() && !requests[step].empty())
+            throw std::invalid_argument("mixed resident and DDR export");
         const auto i=2+3*step;
-        runPackage(session,handoff,argv[i],argv[i+1],argv[i+2]);
+        if(check && !handoff.requested.empty())throw std::invalid_argument("unexpected DDR handoff");
+        runPackage(session,handoff,argv[i],argv[i+1],argv[i+2],check?&preview:nullptr);
         if (!handoff.requested.empty()) handoff.history.emplace(step,handoff.stored);
+        if(!handoff.last_resident_use.empty())handoff.next_address=session.first_free_ddr_address();
         for (auto it=handoff.history.begin();it!=handoff.history.end();) {
             if (lastUse[it->first]<=step) it=handoff.history.erase(it);
             else ++it;
         }
     }
+    if(!preview.empty() || session.has_resident_columns())throw std::logic_error("resident values retained past chain");
     return 0;
 }
 
@@ -168,7 +203,7 @@ int main(int argc, char** argv) try {
         std::cout << "resident launch probe cycles=" << cycles << '\n';
         return 0;
     }
-    if (argc>=2 && std::string_view(argv[1])=="--package") return runPackages(argc,argv);
+    if (argc>=2 && (std::string_view(argv[1])=="--package" || std::string_view(argv[1])=="--verify-resident")) return runPackages(argc,argv);
     if (argc != 6) throw std::invalid_argument("expected producer consumer x y result-directory");
     ModelPackage package;
     package.model_name = "resident_pair";

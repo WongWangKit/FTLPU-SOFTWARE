@@ -148,6 +148,18 @@
         if (node.inputs[0].external()) live[{ni,0}] = cache.at({ni,0});
         else if(node.mirroredJoin) {
           auto otherQueues=mirroredJoinQueues(ni);
+          if(planner.channelAffine && factorWordExpansion(node)) {
+            for(auto consumer:consumersByValue.at({ni,0})) {
+              const auto &use=planner.nodes[consumer];
+              for(I j=0;j<I(use.inputs.size());++j) {
+                if(auto it=externalVectorHomes.find({consumer,j});it!=externalVectorHomes.end())
+                  otherQueues.push_back(it->second);
+                if(use.inputs[j].refs.empty())continue;
+                auto r=use.inputs[j].refs.front();
+                if(auto p=cache.find({r.node,r.output});p!=cache.end())otherQueues.push_back(p->second);
+              }
+            }
+          }
           if(windowOwner.count(ni)) {
             const auto &window=pairedWindows.at(windowOwner.at(ni));
             for(auto home:windowHomes.at(window.cast))otherQueues.push_back(home);
@@ -1437,6 +1449,13 @@
         busy.insert(busy.end(),concurrentQueues.begin(),concurrentQueues.end());
         for (I other = 0; other < I(node.in.size()); ++other)
           if (other != idx) busy.push_back(node.in[other]);
+        if(planner.channelAffine && node.function->hasAttr("ftlpu.channel_affine") && node.stagedInputs[idx]) {
+          std::string detail;llvm::raw_string_ostream os(detail);
+          for(auto home:node.in)os<<" in="<<home;
+          for(auto scratch:node.workspaces)os<<" scratch="<<scratch;
+          throw GraphSramAllocationFailure("concurrent affine queues at "+node.name+" operand "+
+              std::to_string(idx)+os.str());
+        }
         // A direct read's extent belongs to the producer. Once the alias
         // is dropped the copy writes the full native consumer operand.
         if (tightFitConflict && node.stagedInputs[idx] && p.get("planar_read")) {

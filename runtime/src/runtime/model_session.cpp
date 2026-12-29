@@ -15,6 +15,7 @@
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "stored_ddr_binding.hpp"
+#include "ftlpu/software/runtime/issue_inspector.hpp"
 #include "weight_ddr_layout.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 
@@ -855,8 +856,16 @@ void ModelSession::submit_input_page(const C2cWeightPage& page, const std::strin
   weight_pager_->retire();
 }
 
+#include "resident_column_session.inc"
+
 bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const SessionInvocationPlan& plan) {
-  if (!weight_pager_ || !c2c_system_ || !program.common_barrier_protocol ||
+  // A controller with no page rendezvous may still batch standalone
+  // uploads before launch. check_resident_columns already proved that
+  // none of these immutable inputs touch a live producer. The old path
+  // for DDR views and paged weights remains single-bank.
+  const bool residentOnly = !resident_imports_.empty() && program.weight_page_uses.empty() &&
+                            ddr_inputs_.empty() && !program.common_barrier_protocol;
+  if (!weight_pager_ || !c2c_system_ || (!program.common_barrier_protocol && !residentOnly) ||
       program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
       !plan.states.empty() || !prefetched_inputs_.empty() ||
       std::getenv("FTLPU_DISABLE_PLANAR_INPUT_BATCH")) return false;
@@ -866,12 +875,14 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
   std::optional<std::uint16_t> bank;
   for (const auto& input : plan.inputs) {
     const auto& b = find_binding(program, BindingAccess::Input, input.binding_index);
+    // These destinations have already been checked against every host load.
+    if (resident_imports_.contains(input.value)) continue;
     if (table_inputs_.contains(input.value) ||
         indexed_weights_.contains(input.value) || b.role == "prefetch.input") return false;
     if (input.transfer == SessionTransferKind::WeightPage && b.paged_weight) continue;
     if (input.transfer != SessionTransferKind::HostUpload || b.paged_weight ||
         (b.layout != BindingLayout::Fp16PairPlanar && b.layout != BindingLayout::Fp32QuadPlanar &&
-         b.layout != BindingLayout::Fp32ScalarBroadcastPlanar) || (bank && *bank != b.bank))
+         b.layout != BindingLayout::Fp32ScalarBroadcastPlanar) || (!residentOnly && bank && *bank != b.bank))
       return false;
     bank = b.bank;
     if (const auto src = ddr_inputs_.find(input.value); src != ddr_inputs_.end()) {
@@ -882,22 +893,42 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
     }
   }
   if (hosts.size() < 2) return false;
-  std::vector<PackedWeightImage> images;
-  std::string ids;
+  struct HostGroup {
+    std::vector<PackedWeightImage> images;
+    std::string ids;
+    PlanarInputBatch plan;
+    std::optional<WeightDdrLayout> placement;
+    std::uint64_t start{};
+  };
+  std::map<std::uint16_t, HostGroup> groups;
   for (const auto* input : hosts) {
     const auto& b = find_binding(program, BindingAccess::Input, input->binding_index);
-    images.push_back(pack_binding_image(b, resolve_value(input->value), program.hardware));
-    if (!ids.empty()) ids += '+';
-    ids += std::to_string(b.index);
+    auto& group = groups[b.bank];
+    group.images.push_back(pack_binding_image(b, resolve_value(input->value), program.hardware));
+    if (!group.ids.empty()) group.ids += '+';
+    group.ids += std::to_string(b.index);
   }
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   constexpr bool allowInputWaves = true;
 #else
   constexpr bool allowInputWaves = false;
 #endif
-  auto batch = plan_planar_input_batch(images, *bank, program.hardware,
-                                       executable_ddr4_address_, allowInputWaves);
-  if (!batch) return false;
+  // Validate every bank and reserve disjoint DDR extents before the
+  // first byte of any batch is written. Each page drains independently.
+  const char *layout = std::getenv("FTLPU_WEIGHT_DDR_LAYOUT");
+  const bool spread = uses_banked_ddr(c2c_system_->ddr4().config()) &&
+                      (!layout || std::string_view(layout) == "AUTO");
+  auto next = executable_ddr4_address_;
+  for (auto& [id, group] : groups) {
+    auto batch = plan_planar_input_batch(group.images, id, program.hardware, next, allowInputWaves);
+    if (!batch) return false;
+    group.start = next;
+    group.plan = std::move(*batch);
+    if (spread)
+      group.placement = spread_planar_input_wave(next, group.plan,
+          encodableC2cRoutes(program.hardware.c2c_streams_per_direction));
+    next = group.placement ? group.placement->end : next + group.plan.bytes;
+  }
 
   std::vector<ColumnLoad> loads;
   for (const auto* input : columns) {
@@ -908,35 +939,36 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
     for (std::size_t i = 0; i < resolved.placements.size(); ++i)
       loads.push_back({b.index, resolved.placements[i], resolved.addresses.at(i)});
   }
-  auto transfers = plan_column_loads(loads, *batch, *bank, program.hardware,
-      executable_ddr4_address_, columns.size());
+  if (!columns.empty() && groups.size() != 1) return false;
+  auto transfers = plan_column_loads(loads, groups.begin()->second.plan, *bank, program.hardware,
+                                     executable_ddr4_address_, columns.size());
   if (!transfers) return false;
 
-  auto address = executable_ddr4_address_;
-  const char *layout = std::getenv("FTLPU_WEIGHT_DDR_LAYOUT");
-  std::optional<WeightDdrLayout> placement;
-  if (uses_banked_ddr(c2c_system_->ddr4().config()) &&
-      (!layout || std::string_view(layout) == "AUTO"))
-    placement = spread_planar_input_wave(address, *batch,
-        encodableC2cRoutes(program.hardware.c2c_streams_per_direction));
-  for (std::size_t i = 0; i < batch->fragments.size(); ++i) {
-    if (placement) address = placement->addresses[i];
-    const auto data = batch->fragments[i];
-    for (std::size_t offset = 0; offset < data.size(); offset += hw::kPhysicalVectorBytes) {
-      C2cVector payload;
-      for (std::size_t byte = 0; byte < hw::kPhysicalVectorBytes; ++byte)
-        payload.payload[byte / hw::kLanesPerTile][byte % hw::kLanesPerTile] = data[offset + byte];
-      c2c_system_->ddr4().initialize_vector(address, payload);
-      address += hw::kPhysicalVectorBytes;
+  std::size_t wave = 0;
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    auto address = group.start;
+    for (std::size_t i = 0; i < group.plan.fragments.size(); ++i) {
+      if (group.placement) address = group.placement->addresses[i];
+      const auto data = group.plan.fragments[i];
+      for (std::size_t offset = 0; offset < data.size(); offset += hw::kPhysicalVectorBytes) {
+        C2cVector payload;
+        for (std::size_t byte = 0; byte < hw::kPhysicalVectorBytes; ++byte)
+          payload.payload[byte / hw::kLanesPerTile][byte % hw::kLanesPerTile] = data[offset + byte];
+        c2c_system_->ddr4().initialize_vector(address, payload);
+        address += hw::kPhysicalVectorBytes;
+      }
     }
   }
-  executable_ddr4_address_ = placement ? placement->end : address;
-  std::size_t wave = 0;
-  for (const auto& page : batch->pages) {
-    std::size_t bytes = 0;
-    for (const auto& s : page.segments) bytes += s.vector_count * hw::kPhysicalVectorBytes;
-    submit_input_page(page, "C2C.HostInput", "bindings=" + ids + " wave=" +
-        std::to_string(wave++) + " physical_bytes=" + std::to_string(bytes));
+  executable_ddr4_address_ = next;
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    for (const auto& page : group.plan.pages) {
+      std::size_t bytes = 0;
+      for (const auto& s : page.segments) bytes += s.vector_count * hw::kPhysicalVectorBytes;
+      submit_input_page(page, "C2C.HostInput", "bindings=" + group.ids + " wave=" +
+          std::to_string(wave++) + " physical_bytes=" + std::to_string(bytes));
+    }
   }
   stats_.host_uploads += hosts.size();
   wave = 0;
@@ -2558,7 +2590,12 @@ void ModelSession::load(ModelPackage package) {
 
 void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress) {
   validate_model_package(package);
-  memory_plan_ = SessionMemoryPlanner::plan(package);
+  auto nextPlan=SessionMemoryPlanner::plan(package);
+  if(!resident_columns_.empty() && (!runtime_.can_load_program() || package.invocations.size()!=1 ||
+      !nextPlan.resident_tensors.empty() || !package.states.empty()))
+    throw std::logic_error("incompatible package while SRAM columns are live");
+  resident_imports_.clear();resident_exports_.clear();
+  memory_plan_=std::move(nextPlan);
   package_ = std::move(package);
   values_.clear();
   recurrent_io_.clear();
@@ -2885,6 +2922,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
       parameterize_program(package_, invocation, invocation_plan,std::move(compiledInput));
   const bool finalQueueEncoding=queueControlRequested || std::getenv("FTLPU_QUEUE_CONTROL_FINAL_ENCODING")!=nullptr;
   report("program parameterized");
+  check_resident_columns(program,invocation_plan,resident_columns_);
 
   const std::size_t stateIngressCyclesBefore = stats_.c2c_ingress_cycles;
   const std::size_t stateIngressBytesBefore = stats_.c2c_ingress_bytes;
@@ -2918,6 +2956,10 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   const bool batchedInputs = try_batch_planar_inputs(program, invocation_plan);
   if (batchedInputs) report(ddr_inputs_.empty() ? "batched planar host inputs" : "batched planar inputs and DDR columns");
   for (const SessionInputPlan &input : invocation_plan.inputs) {
+    if (resident_imports_.contains(input.value)) {
+      ++stats_.device_aliases;
+      continue;
+    }
     if (batchedInputs && input.transfer == SessionTransferKind::HostUpload) continue;
     const auto& destinationBinding = find_binding(program, BindingAccess::Input, input.binding_index);
     if (const auto stored = ddr_inputs_.find(input.value); stored != ddr_inputs_.end()) {
@@ -3080,6 +3122,13 @@ void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &progr
     const BinaryBinding &binding =
         find_binding(program, BindingAccess::Output, output.binding_index);
     std::optional<std::vector<std::uint8_t>> hostData;
+    if (auto e=resident_exports_.find(output.value);e!=resident_exports_.end()) {
+      if(!completed_invocation_ || !runtime_.can_load_program() ||
+         !resident_columns_.emplace(e->second,ResidentExport{program.target_abi,
+             ResidentMatrix::decode(binding,program.hardware)}).second)
+        throw std::logic_error("cannot publish resident columns before chip drain");
+      if(!validate_fp16 && !std::getenv("FTLPU_SESSION_DIAGNOSE_RESIDENT"))continue;
+    }
     if (auto request = ddr_outputs_.find(output.value); request != ddr_outputs_.end()) {
       // Publish a fresh snapshot only after all DMA stores have completed.
       // A diagnostic host download must reuse the same transfer.
@@ -3530,6 +3579,8 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
 
   const std::size_t egressBefore = stats_.c2c_egress_cycles;
   resolve_outputs(index, program);
+  for (const auto &[name,edge]:resident_imports_)
+    if(edge.last)resident_columns_.erase(edge.id);
   const std::size_t outputTransferCycles =
       stats_.c2c_egress_cycles - egressBefore;
   report("outputs resolved");

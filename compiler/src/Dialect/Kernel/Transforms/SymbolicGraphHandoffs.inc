@@ -827,8 +827,23 @@ llvm::StringRef serialMatrixJoin(const Node &node) const {
   }
   return "gather_compact_mirrored_region";
 }
+// One FP32 factor per token. This is an exact transpose of a single
+// physical row with lane replication, not a generic matrix gather.
+bool factorWordExpansion(const Node &n) const {
+  const I w=s.target.memory().bytes_per_word;
+  if(!planner.channelAffine || !n.mirroredJoin || n.module || n.gatheredFifo ||
+     n.inputs.size()!=1 || n.outputs.size()!=1 || n.inputs[0].dtype!="f32" ||
+     n.inputs[0].shape!=V{w,w} || n.outputs[0].shape!=V{w,w} ||
+     n.inputs[0].refs.empty() || n.inputs[0].refs.producers().size()!=1) return false;
+  const auto &v=n.inputs[0];
+  const auto r=v.refs.front();
+  if(r.node<0 || r.output!=0 || planner.nodes.at(r.node).outputs.at(0).shape!=V{1,w})
+    return false;
+  for(I i=0;i<w*w;++i) if(v.refs[i].index!=i/w)return false;
+  return true;
+}
 bool plannedMirroredMatrix(const Node &node) const {
-  return needsMirroredAssembly(node) || !serialMatrixJoin(node).empty();
+  return needsMirroredAssembly(node) || !serialMatrixJoin(node).empty() || factorWordExpansion(node);
 }
 JoinHomes plannedJoinHomes() const {
   JoinHomes homes;
@@ -842,7 +857,7 @@ JoinHomes plannedJoinHomes() const {
     }
     if (plannedMirroredMatrix(n)) {
       homes.emplace(Key{ni,0},std::make_pair(n.partitionQueryIngress ?
-          "token_partition_east_first_planar":"fp16_pair_planar","both"));
+          "token_partition_east_first_planar":factorWordExpansion(n)?"fp32_quad_planar":"fp16_pair_planar","both"));
       continue;
     }
     if (!materializesRegion(n)) continue;
@@ -1149,7 +1164,7 @@ llvm::StringRef graphNativeReadPort(const Node &node, I input) const {
       return pairedFifoRows(node)?"gather_paired_fifo_rows":"gather_mirrored_fifo_tiles";
     return "gather_mirrored_word_matrix";
   }
-  if (materializesRegion(node)) return "gather_logical_region";
+  if (materializesRegion(node) || factorWordExpansion(node)) return "gather_logical_region";
   // The rotary kernel reads each complete BF16 word from the producer at its
   // saved relative offset. Its second port reads the shared coefficient table.
   if (node.planarRotaryDim)
@@ -1424,7 +1439,10 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
         if(probability(id))++ordinal;
       return ordinal%2==1;
     }();
-    const bool west=westProbability || (mirrorKey && preferWestKeyCapture(planner,n) &&
+    const bool otherNormSide=mirrorKey && planner.pairedNormInputs && capture.mirroredJoin &&
+        (std::count_if(planner.nodes.begin(),planner.nodes.begin()+n,
+                       [](const auto &entry){return entry.gatheredFifo;})%2);
+    const bool west=otherNormSide || westProbability || (mirrorKey && preferWestKeyCapture(planner,n) &&
                                       fifoReadSide(capture.inputs[1],1)==1);
     const auto side=fifoReadSide(capture.inputs[i],west?1:0);
     return side<0?"gather_fifo_capture_words":side?"read_fifo_west_words":"read_fifo_east_words";
@@ -1455,6 +1473,14 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
   // A mirrored FIFO capture or a materialized word has already written
   // both hemispheres. Exact elementwise consumers preserve even a short
   // final word: no padding lane can flow into a live result lane.
+  if(node.function->hasAttr("ftlpu.channel_affine") &&
+     (i==0 || i==2) && source.mirroredJoin && r.index==0 && r.output==0 &&
+     value.refs.isWholeProducer(r,value.size()) && shape==value.shape &&
+     text(node.in[i],"hemisphere")=="both" &&
+     ((i==2 && wanted=="fp32_quad_planar" && factorWordExpansion(source)) ||
+      (i==0 && wanted=="fp16_pair_planar" && !source.module && source.inputs.size()==1 &&
+       source.inputs[0].external() && source.outputs[0].dtype=="bf16")))
+    return "read_serial_identity";
   const bool gate=node.inputs.size()==1 &&
       llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op).getKind()=="silu";
   const bool product=(i==1 && node.function->hasAttr("ftlpu.resident_narrow_product")) ||
@@ -2584,7 +2610,7 @@ VerifiedOperands verifyTilePlanCoverage(mlir::ModuleOp module) {
     if (bool(rowRule)!=localNorm || (rowRule && rowRule.getValue()!="opposite_local_sxm_reader"))
       throw std::runtime_error("invalid saved normalization result ownership at "+buffer.getProducer().str());
     const bool mirrored=planner.nodes[key.first].gatheredFifo || plannedMirroredMatrix(planner.nodes[key.first]);
-    if (mirrored && (paired || localNorm || (required->has_value() && **required!="fp16_pair_planar")))
+    if (mirrored && (paired || localNorm || (required->has_value() && **required!=joins.at(key).first)))
       throw std::runtime_error("incompatible reader of a mirrored word matrix at "+buffer.getProducer().str());
     const bool pinned=!mirrored && !paired && !affine && !localNorm && required->has_value();
     if (buffer->hasAttr("reader_constrained")!=pinned)

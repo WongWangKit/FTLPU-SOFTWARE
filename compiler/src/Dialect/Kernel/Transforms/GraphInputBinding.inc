@@ -176,7 +176,16 @@
     }
     auto p = original;
     I index = inputs.size();
-    if (sharedActivation) {
+    if (retainedInputs.count(t.constant)) {
+      const Key origin{t.constant,t.sourceOffset};
+      auto it=residentInputs.find(origin);
+      if(it==residentInputs.end() || t.shape!=V{it->second.rows,s.target.memory().bytes_per_word} ||
+         t.bytes()!=I(it->second.slices.size()) || !consumedResidentInputs.insert(origin).second ||
+         !residentPins.emplace(Key{-2,index},it->second).second)
+        throw GraphSramAllocationFailure("incompatible resident source: "+name);
+      last[{-2,index}]=I(planner.nodes.size());
+      p=allocate({-2,index},t,it->second.side,1,{},forbiddenQueues);
+    } else if (sharedActivation) {
       last[{-2,index}] = activationLastUse;
       auto prototype = s.change(activationPrototype,J{{"hemisphere","east"},
           {"bank",1},{"base_row",0}});
