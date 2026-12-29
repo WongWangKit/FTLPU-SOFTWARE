@@ -1,6 +1,8 @@
 #include "ftlpu/compiler/Native/resident_ffn_schedule.hpp"
 #include "ftlpu/compiler/Native/resident_matmul_ports.hpp"
+#include "ftlpu/compiler/Native/mxm_run_compression.hpp"
 #include <iostream>
+#include <tuple>
 
 using namespace ftlpu;
 namespace mm = ftlpu::compiler::matmul;
@@ -19,8 +21,79 @@ template<class F> void reject(F fn)
     throw std::runtime_error("invalid MatMul accepted");
 }
 
+static auto issues(const MxmProgram& p, unsigned rows, bool buf)
+{
+    std::vector<std::tuple<unsigned, MxmStream, unsigned>> result;
+    for (const auto& r : p.runs)
+        for (unsigned i=0; i<mxm_issue_count(r,rows); ++i)
+            result.emplace_back(mxm_issue_edge(r,i,rows), r.stream,
+                                mxm_run_word(r,i,buf,mxm_program_config(p),rows));
+    std::sort(result.begin(),result.end());
+    return result;
+}
+
+static void test_compression()
+{
+    using S = MxmStream;
+    MxmProgram p;
+    const auto acc = rtl::BackendInstruction{Op::AccStore, 10, false}.encode({});
+    for (unsigned i=0; i<7; ++i) {
+        auto t = 9+i*32;
+        p.runs.push_back({S::Load,t,1,1,0});
+        p.runs.push_back({S::Dequant,t,32,1,0});
+        p.runs.push_back({S::Parameter,t,1,1,2});
+        p.runs.push_back({S::Compute,t+37,1,1,16});
+        p.runs.push_back({S::Backend,t+60,1,1,acc,1});
+    }
+    const auto original = p;
+    auto ids = mm::compress_mxm_runs(p);
+    check(p.runs.size()==5 && ids[34]==4 && p.runs[1].count==224 &&
+          p.runs[4].interval==32 && !p.runs[4].address_step, "cross-tile compression");
+    auto encoded = encode_mxm_program_image({p,1,false});
+    auto decoded = decode_mxm_program_image(encoded);
+    check(issues(original,1,false)==issues(decoded.program,1,false), "round trip issues");
+    mm::compress_mxm_runs(p);
+    check(encoded==encode_mxm_program_image({p,1,false}), "unstable compression");
+    p.runs = {{S::Load,1,1,1,0},{S::Load,3,1,1,2},{S::Load,5,1,1,0},
+              {S::Backend,10,2,1,acc,-1},{S::Backend,12,2,1,acc,-1},
+              {S::Compute,20,1,2,16,0,true,true},{S::Compute,30,1,2,16,0,true,true},
+              {S::Dequant,42,4,1,0},{S::Dequant,47,4,1,0}};
+    const auto before=p;
+    mm::compress_mxm_runs(p);
+    check(p.runs.size()==5 && p.runs[0].outer_buffer_toggle && p.runs[0].outer_count==3 &&
+          p.runs[1].outer_count==2 && p.runs[1].outer_address_step==0 &&
+          p.runs[2].per_token && p.runs[3].per_token && p.runs[4].outer_interval==5 &&
+          issues(p,3,true)==issues(before,3,true),
+          "buffer alternation, row binding, gaps or address reset lost");
+    p.runs.clear();
+    for (unsigned i=0; i<7; ++i) {
+        p.runs.push_back({S::Compute,10+i*33,8,2,16+(i%2)});
+        p.runs.push_back({S::Backend,90+i*33,8,2,acc+4*i,-1});
+    }
+    const auto tiled=p;
+    const auto map=mm::compress_mxm_runs(p);
+    check(p.runs.size()==2 && map.at(12)==0 && map.at(13)==1 &&
+          p.runs[0].outer_buffer_toggle && p.runs[0].outer_count==7 &&
+          p.runs[1].outer_address_step==1 && p.runs[1].outer_interval==33 &&
+          issues(p,1,false)==issues(tiled,1,false),"cross-tile outer induction");
+    const auto packed=encode_mxm_program_image({p,1,false});
+    mm::compress_mxm_runs(p);
+    check(packed==encode_mxm_program_image({p,1,false}),"unstable outer compression");
+    p.runs={{S::Compute,1,3,1,16},{S::Compute,9,3,1,19},{S::Compute,17,3,1,18,0,false,true}};
+    mm::compress_mxm_runs(p);
+    check(p.runs.size()==3,"different activation or task binding folded");
+    p.runs={{S::Backend,10,2,1,acc,-1},{S::Backend,12,2,1,acc-8,-1}};
+    mm::compress_mxm_runs(p);
+    check(p.runs.size()==1 && p.runs[0].count==4 && p.runs[0].address_step==-1,
+          "signed induction");
+    reject([&]{p.runs={{S::Dequant,5,3,2,0},{S::Dequant,6,2,2,0}}; mm::compress_mxm_runs(p);});
+    reject([&]{p.runs={{S::Load,1,1,1,0,1}}; mm::compress_mxm_runs(p);});
+    reject([&]{p.runs={{S::Compute,UINT32_MAX,2,1,16}}; mm::compress_mxm_runs(p);});
+}
+
 int main() try
 {
+    test_compression();
     constexpr auto w = mm::tile;
     using Ports = compiler::native::ResidentMxmPorts;
     Ports::choose(false).verify(20,false);

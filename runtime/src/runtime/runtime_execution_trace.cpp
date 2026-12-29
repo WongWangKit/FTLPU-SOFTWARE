@@ -239,19 +239,20 @@ struct RuntimeExecutionTrace::InstructionDetails {
         const auto rows = t ? t->task.valid_rows : (mxm_rows.contains(unit) ? mxm_rows.at(unit) : 1);
         for (std::size_t i = 0; i < program.runs.size(); ++i) {
             const auto& r = program.runs[i];
-            if (r.stream != MxmStream::Backend || edge < r.start || (edge-r.start) % r.interval) continue;
-            const auto n = (edge-r.start) / r.interval;
-            if (n >= r.count * (r.per_token ? rows : 1)) continue;
+            std::uint32_t n;
+            if (r.stream != MxmStream::Backend || !mxm_issue_index(r, edge, rows, n)) continue;
             const auto config = mxm_program_config(program);
-            const auto word = mxm_run_word(r, static_cast<unsigned>(n), false, config);
+            const auto word = mxm_run_word(r, n, false, config, rows);
             const auto b = rtl::BackendInstruction::decode(word, config);
             constexpr const char* ops[] = {"DirectOut", "Store", "AccStore", "AccOut"};
             std::ostringstream out;
             out << "params=template run=" << i << " iteration=" << n << " word=" << word
                 << " op=" << ops[unsigned(b.operation)] << " acc=" << b.address << " bf16=" << b.bf16
                 << " result_stream=" << stream_name(StreamId::from_packed(program.result_stream))
-                << " run_count=" << r.count * (r.per_token ? rows : 1)
-                << " run_interval=" << r.interval << " acc_step=" << r.address_step;
+                << " run_count=" << mxm_issue_count(r, rows)
+                << " run_interval=" << r.interval << " acc_step=" << r.address_step
+                << " outer_count=" << r.outer_count << " outer_interval=" << r.outer_interval
+                << " outer_acc_step=" << r.outer_address_step;
             return out.str();
         }
         return "params=unmatched";

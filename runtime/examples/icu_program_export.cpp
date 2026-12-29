@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/sxm_timing.hpp"
+#include "ftlpu/software/runtime/physical_mem_image.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
@@ -636,8 +637,9 @@ try {
     }
     if (vxmImage) {
         const auto& [resident, taskRows] = *vxmImage;
-        const auto& words = *vxmWords;
-        if (ftlpu::encode_vxm_program_image(resident, taskRows) != words)
+        const auto words = ftlpu::encode_plain_vxm_image(resident, taskRows);
+        const bool compact = ((*vxmWords)[2] & ftlpu::kVxmDictionary) != 0;
+        if ((compact ? ftlpu::encode_vxm_program_image(resident, taskRows) : words) != *vxmWords)
             throw std::logic_error("native VXM image failed exact round trip");
         constexpr std::size_t headerWords = 3, wordsPerRun = 25;
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
@@ -754,61 +756,67 @@ try {
         native.exceptions(std::ios::badbit | std::ios::failbit);
         native << "unit,run,stream,start,count,interval,command_word,address_step,per_token,"
                   "task_weight_buffer,rows,weight_buffer,result_stream,weight_q_stream,"
-                  "effective_weight_buffer,activation_stream,parameter_buffer,backend_op,acc_base_row\n";
+                  "effective_weight_buffer,activation_stream,parameter_buffer,backend_op,acc_base_row,"
+                  "outer_index,outer_count,outer_interval,outer_address_step,outer_buffer_toggle\n";
         for (const auto& image : mxmImages) {
             const auto& p = image.program;
             const auto config = ftlpu::mxm_program_config(p);
             for (std::size_t i = 0; i < p.runs.size(); ++i) {
                 const auto& r = p.runs[i];
-                // The image flag is only used for task-relative operands.
-                // Resolve the first issue through the same decoder as the ICU.
-                const auto word = ftlpu::mxm_run_word(r, 0, image.weight_buffer, config);
-                const auto byte = static_cast<std::uint8_t>(word);
-                const char* stream = nullptr;
-                std::string buffer, activation, param, operation, address;
-                switch (r.stream) {
-                case ftlpu::MxmStream::Parameter:
-                    stream = "parameter";
-                    param = std::to_string(ftlpu::rtl::ParamLoadInstruction::decode(byte).parameter_buffer);
-                    break;
-                case ftlpu::MxmStream::Load:
-                    stream = "load";
-                    buffer = std::to_string(ftlpu::rtl::LoadInstruction::decode(byte).weight_buffer);
-                    break;
-                case ftlpu::MxmStream::Dequant: {
-                    stream = "dequant";
-                    const auto d = ftlpu::rtl::DequantInstruction::decode(byte);
-                    if (d.format != ftlpu::rtl::WeightFormat::Bf16Direct)
-                        param = std::to_string(d.parameter_buffer);
-                    break;
-                }
-                case ftlpu::MxmStream::Compute: {
-                    stream = "compute";
-                    const auto c = ftlpu::rtl::ComputeInstruction::decode(byte);
-                    buffer = std::to_string(c.weight_buffer);
-                    activation = std::to_string(c.activation_stream);
-                    break;
-                }
-                case ftlpu::MxmStream::Backend: {
-                    stream = "backend";
-                    using Op = ftlpu::rtl::BackendOperation;
-                    const auto b = ftlpu::rtl::BackendInstruction::decode(word, config);
-                    switch (b.operation) {
-                    case Op::DirectOut: operation = "DirectOut"; break;
-                    case Op::Store: operation = "Store"; break;
-                    case Op::AccStore: operation = "AccStore"; break;
-                    case Op::AccOut: operation = "AccOut"; break;
+                // One timeline row per inner sequence, sharing a physical run ID.
+                for (unsigned j = 0; j < r.outer_count; ++j) {
+                    const auto first = static_cast<unsigned>(j * ftlpu::mxm_inner_count(r, image.rows));
+                    const auto word = ftlpu::mxm_run_word(r, first, image.weight_buffer, config, image.rows);
+                    const auto byte = static_cast<std::uint8_t>(word);
+                    const char* stream = nullptr;
+                    std::string buffer, activation, param, operation, address;
+                    switch (r.stream) {
+                    case ftlpu::MxmStream::Parameter:
+                        stream = "parameter";
+                        param = std::to_string(ftlpu::rtl::ParamLoadInstruction::decode(byte).parameter_buffer);
+                        break;
+                    case ftlpu::MxmStream::Load:
+                        stream = "load";
+                        buffer = std::to_string(ftlpu::rtl::LoadInstruction::decode(byte).weight_buffer);
+                        break;
+                    case ftlpu::MxmStream::Dequant: {
+                        stream = "dequant";
+                        const auto d = ftlpu::rtl::DequantInstruction::decode(byte);
+                        if (d.format != ftlpu::rtl::WeightFormat::Bf16Direct)
+                            param = std::to_string(d.parameter_buffer);
+                        break;
                     }
-                    if (b.operation != Op::DirectOut) address = std::to_string(b.address);
-                    break;
+                    case ftlpu::MxmStream::Compute: {
+                        stream = "compute";
+                        const auto c = ftlpu::rtl::ComputeInstruction::decode(byte);
+                        buffer = std::to_string(c.weight_buffer);
+                        activation = std::to_string(c.activation_stream);
+                        break;
+                    }
+                    case ftlpu::MxmStream::Backend: {
+                        stream = "backend";
+                        using Op = ftlpu::rtl::BackendOperation;
+                        const auto b = ftlpu::rtl::BackendInstruction::decode(word, config);
+                        switch (b.operation) {
+                        case Op::DirectOut: operation = "DirectOut"; break;
+                        case Op::Store: operation = "Store"; break;
+                        case Op::AccStore: operation = "AccStore"; break;
+                        case Op::AccOut: operation = "AccOut"; break;
+                        }
+                        if (b.operation != Op::DirectOut) address = std::to_string(b.address);
+                        break;
+                    }
+                    default: throw std::logic_error("unrecognized native MXM stream");
+                    }
+                    native << p.unit << ',' << i << ',' << stream << ','
+                           << ftlpu::mxm_issue_edge(r, first, image.rows) << ',' << r.count
+                           << ',' << r.interval << ',' << (j ? word : r.word) << ',' << r.address_step << ','
+                           << r.per_token << ',' << r.task_weight_buffer << ',' << image.rows << ','
+                           << image.weight_buffer << ',' << p.result_stream << ',' << p.weight_q_stream << ','
+                           << buffer << ',' << activation << ',' << param << ',' << operation << ',' << address
+                           << ',' << j << ',' << r.outer_count << ',' << r.outer_interval
+                           << ',' << r.outer_address_step << ',' << r.outer_buffer_toggle << '\n';
                 }
-                default: throw std::logic_error("unrecognized native MXM stream");
-                }
-                native << p.unit << ',' << i << ',' << stream << ',' << r.start << ',' << r.count
-                       << ',' << r.interval << ',' << r.word << ',' << r.address_step << ','
-                       << r.per_token << ',' << r.task_weight_buffer << ',' << image.rows << ','
-                       << image.weight_buffer << ',' << p.result_stream << ',' << p.weight_q_stream << ','
-                       << buffer << ',' << activation << ',' << param << ',' << operation << ',' << address << '\n';
             }
         }
         native.close();
@@ -910,9 +918,51 @@ try {
                                      const std::string& suffix) -> std::size_t {
             using namespace ftlpu::software::runtime;
             if (queue.commands.empty()) return 0;
-            const auto images = prepare_program_images({queue}, 0, program.hardware.mxms_per_hemisphere);
+            const auto images = prepare_program_images({queue}, 0, program.hardware.mxms_per_hemisphere,
+                !program.routing_descriptors.empty());
             if (images.size() != 1) throw std::logic_error("one ICU queue must produce one physical image");
             const auto& bytes = images.front().bytes;
+            if (queue.kind == QueueKind::Mem && !decodedRows.empty() && decodedRows[0].packed_macro) {
+                const auto physical = pack_mem_macro_imem(physical_mem_image(queue, !program.routing_descriptors.empty()));
+                if (physical.bytes != bytes) throw std::logic_error("physical MEM export mismatch");
+                decodedRows = decode_queue(decode_mem_macro_imem(physical,queue.index));
+            }
+            if ((queue.kind == QueueKind::SxmTranspose || queue.kind == QueueKind::SxmPermute)
+                && !decodedRows.empty() && !decodedRows[0].packed_macro && bytes.size()/12 < queue.commands.size()) {
+                decodedRows.clear();
+                std::size_t cursor = 0;
+                for (std::size_t off=0; off<bytes.size(); off+=12) {
+                    ftlpu::isa::SxmImemWord word;
+                    for (unsigned j=0; j<12; ++j)
+                        word.lanes[j/4] |= std::uint32_t(bytes.at(off+j)) << (8*(j%4));
+                    InstructionRow row;
+                    row.ordinal = row.pc = off/12;
+                    row.words = 1;
+                    row.raw = "0x"+hex32(word.lanes[2])+hex32(word.lanes[1])+hex32(word.lanes[0]);
+                    row.loop.start_cycle = cursor;
+                    if ((word.lanes[0]&3u) == 1) {
+                        row.opcode = "NOP";
+                        const auto n = word.lanes[0]>>2;
+                        row.details = "nop_cycles="+std::to_string(n);
+                        cursor += n;
+                    } else if (word.lanes[0] & ftlpu::isa::kSxmLoop) {
+                        const auto [op,d] = ftlpu::isa::decode_sxm_loop(word);
+                        row.opcode = "SXM_LOOP";
+                        row.loop.counts = {d.inner,d.outer,1};
+                        row.loop.cycle_strides = {d.ii,d.period,1};
+                        row.expanded = d.inner*d.outer;
+                        row.details = "operand="+std::to_string(word.lanes[1])+
+                            " rotation_modulus="+std::to_string(d.modulus)+" rotation_step="+std::to_string(d.step);
+                        cursor += (d.inner-1)*d.ii + (d.outer-1)*d.period + 1;
+                    } else {
+                        row.opcode = "INSTRUCTION";
+                        row.expanded = 1;
+                        ++cursor;
+                    }
+                    row.end_cycle = cursor-1;
+                    decodedRows.push_back(std::move(row));
+                }
+            }
             const auto name=spec.filename+suffix+".imem.bin";
             std::ofstream image(outputDirectory/name,std::ios::binary|std::ios::trunc);
             if(!image)throw std::runtime_error("cannot write physical iMEM image");

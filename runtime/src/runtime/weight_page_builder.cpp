@@ -205,6 +205,17 @@ std::vector<std::uint8_t> pack_rope_projection_data(
     return packed;
 }
 
+std::size_t nmx2_page_offset(const BinaryBinding& b, std::size_t page) {
+    if (double_buffered_nmx2(b) && !b.page_row_counts.empty() && b.page_row_counts.front() < b.page_rows) {
+        const auto prefix = b.page_row_counts.front();
+        if (!prefix || prefix % hw::kMxmRows || b.page_count < 3)
+            throw std::invalid_argument("invalid NMX2 cold DMA fragment");
+        if (page == 1) return prefix;
+        if (page) --page;
+    }
+    return page * b.page_rows;
+}
+
 BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width,
                                  std::uint32_t page)
 {
@@ -227,11 +238,12 @@ BinaryBinding nmx2_weight_planes(const BinaryBinding& binding, std::size_t width
     auto physical = binding;
     if (binding.paged_weight) {
         const auto placement = resolve_weight_page_placement(binding, page);
-        const auto first = std::size_t(page) * binding.page_rows;
+        const auto first = nmx2_page_offset(binding, page);
         if (!binding.page_rows || binding.page_rows % width ||
             binding.page_rows != binding.instruction_count || first >= rows ||
-            binding.page_count != (rows + binding.page_rows - 1) / binding.page_rows ||
-            placement.row_count != std::min<std::size_t>(rows - first, binding.page_rows) ||
+            placement.row_count != std::min<std::size_t>(rows, nmx2_page_offset(binding, page+1)) - first ||
+            nmx2_page_offset(binding, binding.page_count) < rows ||
+            nmx2_page_offset(binding, binding.page_count-1) >= rows ||
             placement.bank >= hw::kMemBanksPerSlice || placement.base_row >= hw::kSramDepthRows)
             throw std::invalid_argument("invalid NMX2 weight page");
         rows = placement.row_count;
@@ -265,7 +277,7 @@ std::vector<std::uint8_t> convert_nmx2_weights(const BinaryBinding& binding,
     // The load shift register consumes the last output column first.
     // Unused columns in the final N panel must be zero on every upload.
     // Walk only the requested physical rows, even if the page cuts K.
-    const auto first = std::size_t(page) * binding.page_rows;
+    const auto first = nmx2_page_offset(binding, page);
     const auto padded_k = (k + tile - 1) / tile * tile;
     for (std::size_t row = 0; row < physical.instruction_count; ++row) {
         const auto global = first + row;
@@ -1480,7 +1492,7 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
         image.data = std::move(dataPage);
         for (std::uint32_t i = 0; i < parts.size(); ++i)
             image.segments.push_back({std::uint64_t(parts.begin(i)) * hardware.bytes_per_word,
-                static_cast<std::uint16_t>(Hemisphere::West), binding.page_storage_slices[i],
+                static_cast<std::uint16_t>(Hemisphere::West), binding.page_storage_slices[placement.slice_group_base + i],
                 0, parts.rows(i)});
         return image;
     }

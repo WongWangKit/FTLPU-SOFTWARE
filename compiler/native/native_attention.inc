@@ -161,6 +161,7 @@ struct AttentionFrame {
     void finish(BinaryProgram &parent) {
         for (auto &queue:sx.encode_queues())
             if (!queue.commands.empty()) block.queues.push_back(std::move(queue));
+        if (!mx.runs.empty()) compress_mxm(context,mx);
         finish_block(parent,block,cursor,mx,vx);
     }
     // QK writes [key, query]. In PV both operands are transposed tiles.

@@ -651,7 +651,8 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
         system_.configure_vxm_output_block_destination(3, Hemisphere::East);
     instruction_prefill_cycles_=0;
     if(!timed) {
-        load_queue_programs_into_icu(initialQueues,system_.icu(),program.hardware.mxms_per_hemisphere,nullptr,false);
+        load_queue_programs_into_icu(initialQueues,system_.icu(),program.hardware.mxms_per_hemisphere,
+            nullptr,false,!program.routing_descriptors.empty());
         for(const auto& image:images) {
             for(std::size_t word=0;word<image.descriptor.word_count();++word)
                 system_.icu().write_program_word(image.descriptor,word,image.bytes.data()+word*image.descriptor.word_bytes());
@@ -2470,7 +2471,8 @@ void CModelRuntime::reload_drained_compute_imem()
     }
     ++compute_imem_segment_;
     const auto& part=compute_imem_segments_[compute_imem_segment_];
-    instruction_prefill_cycles_+=load_queue_programs_into_icu(part.queues,icu,loaded_mxms_per_hemisphere_);
+    instruction_prefill_cycles_+=load_queue_programs_into_icu(part.queues,icu,loaded_mxms_per_hemisphere_,
+        nullptr,true,!part.routing_descriptors.empty());
     compute_imem_boundary_+=part.max_cycle;
 }
 

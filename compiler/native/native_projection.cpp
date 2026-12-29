@@ -93,6 +93,14 @@ void validate_projection(const NativeProjection& spec, bool paged = false)
             conflict(spec.scale, 4, y, bytes))
             throw std::invalid_argument("NMX2 scale aliases a data queue");
     }
+    if (spec.alternate_slice) {
+        const ProjectionPlacement alt{*spec.alternate_slice, w.bank, 0};
+        check_placement(alt, reserved, std::min(depth, physical_rows));
+        if (!paged || spec.page_slices < 2 || spec.streams.result + 4 > ResidentMxmPorts::overlap_streams ||
+            conflict(alt, reserved, w, reserved) || conflict(alt, reserved, x, 2) ||
+            conflict(alt, reserved, y, bytes) || conflict(alt, reserved, spec.scale, 4))
+            throw std::invalid_argument("invalid NMX2 prefetch queue or stream reservation");
+    }
     if (conflict(x, 2, w, reserved) || conflict(x, 2, y, bytes) || conflict(w, reserved, y, bytes))
         throw std::invalid_argument("NMX2 projection requires distinct MEM queues");
 }
@@ -101,6 +109,7 @@ struct ProjectionWindow {
     U row = 0, rows = 0;
     U weight_begin = 0, weight_end = 0;
     U input_stride = 0, output_stride = 0;
+    U page_index = 0;
 };
 
 U append_projection(OperatorContext ctx, const char *name, BinaryProgram& program, MxmProgram& mxm, const NativeProjection& spec,
@@ -167,6 +176,8 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
                 if (window.weight_end && spec.page_slices > 1) {
                     const Nmx2Page page(window.weight_end - window.weight_begin, spec.page_slices);
                     const auto part = page.slice_for(row);
+                    if ((window.page_index & 1) && spec.alternate_slice)
+                        slice = *spec.alternate_slice;
                     slice += part;
                     row -= page.begin(part);
                 }
@@ -207,6 +218,25 @@ U append_projection(OperatorContext ctx, const char *name, BinaryProgram& progra
     return load;
 }
 
+// The binding, MEM addresses and MXM reduction must use identical cuts.
+// Only the first logical page can have an internal launch boundary.
+struct ProjectionPages {
+    U rows, capacity, prefix;
+    ProjectionPages(const NativeProjection& spec, U page_rows)
+        : rows(U(weights(spec).weight_rows())), capacity(page_rows),
+          prefix(spec.alternate_slice ? spec.dma_prefix_rows : 0) {
+        if (prefix && (prefix >= capacity || prefix % tile || rows <= capacity ||
+                       (capacity >= spec.k && prefix % spec.k)))
+            throw std::invalid_argument("invalid NMX2 cold page boundary");
+    }
+    U size() const { return (rows + capacity - 1) / capacity + (prefix != 0); }
+    U begin(U i) const {
+        if (!i) return 0;
+        if (prefix && i == 1) return prefix;
+        return std::min(rows, (i - (prefix != 0)) * capacity);
+    }
+};
+
 void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
                  const char* name, const char* scale_name, U page_rows = 0)
 {
@@ -223,7 +253,8 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
     if (page_rows) {
         weight.paged_weight = true;
         weight.instruction_count = weight.page_rows = page_rows;
-        weight.page_count = (rows + page_rows - 1) / page_rows;
+        const ProjectionPages windows(spec, page_rows);
+        weight.page_count = windows.size();
         weight.page_granularity = tile;
         weight.page_bank_count = 1;
         weight.page_role_group_count = spec.page_slices;
@@ -233,9 +264,15 @@ void bind_weight(BinaryProgram& program, const NativeProjection& spec, U index,
             weight.page_storage_slices.push_back(static_cast<std::uint16_t>(spec.weight.slice + i));
         weight.page_banks.assign(weight.page_count, weight.bank);
         weight.page_slice_group_bases.assign(weight.page_count, 0);
+        if (spec.alternate_slice && weight.page_count > 1) {
+            for (U i = 0; i < spec.page_slices; ++i)
+                weight.page_storage_slices.push_back(static_cast<std::uint16_t>(*spec.alternate_slice + i));
+            for (U i = 1; i < weight.page_count; i += 2)
+                weight.page_slice_group_bases[i] = static_cast<std::uint16_t>(spec.page_slices);
+        }
         weight.page_base_rows.assign(weight.page_count, 0);
-        for (U base = 0; base < rows; base += page_rows) {
-            const U count = std::min(page_rows, rows - base);
+        for (U i = 0; i < windows.size(); ++i) {
+            const U count = windows.begin(i + 1) - windows.begin(i);
             weight.page_row_counts.push_back(count);
             weight.page_slice_group_counts.push_back(
                 static_cast<std::uint16_t>(Nmx2Page(count, spec.page_slices).size()));
@@ -427,14 +464,17 @@ void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index
     const auto* up = ffn ? &ffn->up.spec : nullptr;
     // A tail scratch window can have fewer tokens than the original plan.
     const U stripe = static_cast<U>(plan.row_capacity);
+    const ProjectionPages windows(p, U(plan.page_rows));
+    if (up && ProjectionPages(*up, U(plan.page_rows)).prefix != windows.prefix)
+        throw std::invalid_argument("paired weight windows disagree");
     for (U row = 0; row < m; row += stripe) {
-        for (U page = 0; page < plan.page_count(); ++page) {
-            const auto span = plan.page(page);
-            const U begin = static_cast<U>(span.begin), end = static_cast<U>(span.end);
+        for (U page = 0; page < windows.size(); ++page) {
+            const U begin = windows.begin(page), end = windows.begin(page + 1);
+            const matmul::Page span{begin,end,plan.layout.panel_rows(),tile};
             // The input and final output retain their full M stride. Gate,
             // Up and SwiGLU are packed into the current scratch window.
             const ProjectionWindow window{row, std::min(m - row, stripe), begin, end,
-                                          index == 3 ? m : external_m, index == 3 ? external_m : m};
+                                          index == 3 ? m : external_m, index == 3 ? external_m : m, page};
             BinaryProgram block;
             MxmProgram mxm;
             mxm.unit = unit;
@@ -447,6 +487,7 @@ void projection_blocks(BinaryProgram& parent, const NativeProjection& p, U index
             const U cycle = ffn
                 ? emit_gate_up(ctx,block,mxm,vxm,*ffn,64,first,limit,window)
                 : append_projection(ctx,name,block,mxm,p,64,first,limit-first,window);
+            compress_mxm(ctx, mxm);
             finish_block(parent, block, cycle, mxm, vxm);
         }
     }
@@ -512,6 +553,7 @@ static BinaryProgram emit_single(const NativeProjection& spec, const matmul::Phy
                                   spec, cycle, 0, groups, window);
     }
     program.max_cycle = cycle;
+    compress_mxm(ctx, mxm);
     program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
                                              encode_mxm_program_image({mxm, 1, false})});
 
@@ -590,6 +632,7 @@ BinaryProgram emit_ffn(const FfnTask& task, OperatorMap *map)
         VxmProgram vxm;
         const U cycle=emit_gate_up({map},program,mxm,vxm,task,64,0,groups,{});
         program.max_cycle = append_projection({map}, "Down", program, mxm, down, cycle, 0, static_cast<U>(weights(down).shape.n_tiles()));
+        compress_mxm({map}, mxm);
         program.native_compute_images.push_back({NativeComputeImage::Kind::Mxm, mxm.unit,
                                                  encode_mxm_program_image({mxm, 1, false})});
         program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,

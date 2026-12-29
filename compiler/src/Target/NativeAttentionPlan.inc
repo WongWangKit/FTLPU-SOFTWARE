@@ -166,7 +166,7 @@ DictionaryAttr attentionStreamBindings(func::FuncOp f) {
     SmallVector<int64_t> weights;
     for(auto op:ops)weights.push_back(arg(op.getRhs()));
     config.set("weights",b.getDenseI64ArrayAttr(weights));
-    for (auto name:{"weight_page_slices","weight_slice_bases"}) {
+    for (auto name:{"weight_page_slices","weight_slice_bases","weight_alternate_bases"}) {
         auto bound=f->getAttr(std::string("ftlpu.")+name);
         if (!bound) throw std::invalid_argument("missing attention weight placement");
         config.set(name,bound);
@@ -231,7 +231,8 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
     unsigned weightBank=U(f->getAttrOfType<IntegerAttr>("ftlpu.nmx2_weight_bank").getInt());
     const auto width=config.getAs<IntegerAttr>("weight_page_slices");
     const auto bases=config.getAs<DenseI64ArrayAttr>("weight_slice_bases");
-    if (!bases || bases.size()!=weights.size() || !width ||
+    const auto alt=config.getAs<DenseI64ArrayAttr>("weight_alternate_bases");
+    if (!alt || alt.size()!=weights.size() || !bases || bases.size()!=weights.size() || !width ||
         (width.getInt()!=1 && width.getInt()!=rt::Nmx2Page::max_slices))
         throw std::invalid_argument("invalid resident attention weight slice count");
     for (auto item:plans) {
@@ -251,11 +252,32 @@ rt::BinaryProgram emitAttentionProgram(func::FuncOp f,ArrayAttr plans,rt::Operat
             if (index>=bases.size() || bases[index]!=20+index*task.spec.page_slices)
                 throw std::invalid_argument("invalid resident attention weight group");
             task.spec.weight={U(bases[index]),weightBank,0};
+            if (alt[index] != -1) {
+                if (task.plan.page_count() < 2 || !llvm::is_contained(bases.asArrayRef(),alt[index]))
+                    throw std::invalid_argument("invalid alternate attention weight group");
+                task.spec.alternate_slice=U(alt[index]);
+            }
             task.spec.scale={20+4*U(index),1-weightBank,0};
             if(index>=weights.size() || weights[index]<0 || weights[index]>=f.getNumArguments())
                 throw std::invalid_argument("invalid attention weight port");
             p.projections.push_back({U(weights[index]),task});
         }
+    }
+    // A borrowed group must itself be paged and dead throughout the
+    // borrowing region. Recheck this on independently replayed Stream IR.
+    unsigned regionStart=0;
+    for (auto item:plans) {
+        auto stages=cast<DictionaryAttr>(item).getAs<ArrayAttr>("stages");
+        const auto end=regionStart+stages.size();
+        for (unsigned i=regionStart; i<end; ++i) {
+            if (alt[i]==-1) continue;
+            const auto j=std::distance(bases.asArrayRef().begin(),
+                llvm::find(bases.asArrayRef(),alt[i]));
+            if ((j>=regionStart && j<end) || p.projections.at(j).task.plan.page_count()<2 ||
+                llvm::count(alt.asArrayRef().slice(regionStart,stages.size()),alt[i])!=1)
+                throw std::invalid_argument("invalid resident attention weight buffer lifetime");
+        }
+        regionStart=unsigned(end);
     }
     if(weights.size()!=p.projections.size() || (weights.size()!=4 && weights.size()!=7))
         throw std::invalid_argument("incomplete resident attention projections");

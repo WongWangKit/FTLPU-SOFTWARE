@@ -1,16 +1,16 @@
 # ICU Macro ISA（当前实现）
 
-更新：2026-11-13。本文描述当前编译器与 CModel 的正式执行路径。
+本文记录通用 Macro 机制。当前 LPU32 的 MXM 另走原生 [NMX2 二维描述符](../../docs/lpu32_mxm_2d.zh-CN.md)，VXM 使用 NVX1。SXM 的转置入口按目标选择。
 
 ## 指令与队列
 
 | ICU 队列 | 当前编码 | 物理 iMEM word | LPU32 Macro context |
 | --- | --- | --- | --- |
 | MEM，每 slice / bank 独立 | packed Macro + 同步/传输控制 | 96 bit | 256 bit |
-| MXM Load / Compute / Dequant，彼此独立 | packed Macro | 128 bit | 256 bit |
-| SXM Transpose | packed Macro | 96 bit | 256 bit |
-| SXM Permute，与 Transpose 独立 | packed Macro | 96 bit | 384 bit |
-| VXM C0…C7 | 顺序 CONFIG，一字一条 | 96 bit | 不使用 Macro context |
+| MXM Load / Compute / Parameter / Dequant / Backend | NMX2 | 32 bit | 每流 40 个上下文 |
+| SXM Transpose | MEM 缓冲模式使用原生单次或循环，FIFO 模式另支持 packed Macro | 96 bit | 原生循环独占队列 |
+| SXM Permute，与 Transpose 独立 | 原生单次或模旋转循环 | 96 bit | 原生循环独占队列 |
+| VXM | NVX1 逐条配置或镜像内模板调用 | 32 bit | resident controller |
 | C2C 与 common barrier | 原有传输/同步控制 | 96 bit | 不使用计算 Macro |
 
 已移除独立的 Repeat2D、MEM/MXM 2D/3D 短包及长包、MEM WRITE_READ_2D、
@@ -33,20 +33,15 @@ Macro 包含 FU 模板、起始周期、inner/outer 次数与周期步长，以�
 
 默认 `--icu-compression raw-macro`，`macro` 为同义参数。
 `none`、`control` 和旧 `--mem-slice-program` 模式不再支持。
-VXM 保持顺序 CONFIG，不再套用通用循环包。
+## MEM、SXM 和 VXM 的物理压缩
 
-## SXM Macro
+MEM 在最终重定位后可对相邻同模板的线性或二维地址序列合并描述符。带运行时专家参数绑定的程序保留描述符编号。普通紧凑头仍为 11 位，对角访问和 delay3 可使用 16 位扩展紧凑头，长模板保留。
 
-两个独立 decoder 分别只产生 Transpose 或 Permute FU 指令。
-LPU32 Transpose FU 模板为 16 bit（源/目标 stream base 与输入 row selector）；
-Permute 模板为 179 bit（另含输出 selector 与完整 32-lane map）。
-保留既有 wide transpose / local transpose / broadcast 的 FU 语义和合法 stream 范围。
-Macro 不隐式旋转 permute map：map 变化由编译器生成不同模板，必须计入取指与解析开销。
+在 MEM 缓冲模式下，SXM 的 T/P 队列分别发出 LocalTranspose 和 VectorRotate。一个循环在一个 96 位原生字内记录固定端口、内外层计数、内层间隔、外层周期以及可选的旋转步长和模数。外层每次重置到初始位移。循环内部不插入别的指令。FIFO 转置的 packed Macro 仍经原有的有界前端。
 
-SXM 使用与 MEM/MXM 相同的有界前端：固定 3-word reservoir、64-bit decode window、
-8-entry DDB，按 target 中既定 fetch latency / request II 取指。
-LPU32 SXM iMEM 每队列 2048 × 96 bit，context slot 数仍为 4；没有扩大容量或提高取指带宽。
-更宽 target 的 Permute context 按既有几何上限检查。
+NVX1 可按镜像复用除起拍外全部字段一致的 24 字配置。模板调用可对相同配置的等间隔起拍作循环编码，每次调用都保持原有 resident 命令边界。物理存储按实际写入的模板、调用和镜像头计费。模板调用和原生 SXM 循环都要求配套解码器。
+
+实现、计时和回归数据见 [LPU32 指令压缩](../../docs/lpu32_icu_compression.zh-CN.md)。
 
 ## 排程与同步约束
 

@@ -31,7 +31,8 @@ void verify_projection(const native::NativeProjection &spec, const std::filesyst
     check(plan.page_count() == 1 && plan.row_tiles() == 1, "expected one resident page");
     const auto unit = static_cast<unsigned>(mm::resident_units.unit(1));
     auto standalone = native::emit_projection({spec, plan, unit});
-    const auto embedded = native::build_embedded_projection(spec);
+    rt::OperatorMap trace;
+    const auto embedded = native::build_embedded_projection(spec, {&trace});
     check(!standalone.bindings.empty() && embedded.bindings.empty(), "projection IO ownership");
     if (!dir.empty()) {
         const std::string prefix = spec.int8_weight ? "w8_" : "bf16_";
@@ -48,19 +49,45 @@ void verify_projection(const native::NativeProjection &spec, const std::filesyst
     const auto &image = embedded.native_compute_images.front();
     check(image.unit == unit && image.kind == rt::NativeComputeImage::Kind::Mxm, "wrong MXM port");
     auto decoded = decode_mxm_program_image(image.words);
-    unsigned panels = 0, loads = 0;
+    std::vector<unsigned> covered(decoded.program.runs.size());
+    for (const auto& tile : trace.runs) {
+        const auto& run = decoded.program.runs.at(tile.run);
+        unsigned index{};
+        check(mxm_issue_index(run, tile.start, decoded.rows, index) &&
+              index == covered[tile.run] &&
+              (tile.count == 1 || tile.interval == run.interval),
+              "tile provenance lost across compressed run");
+        covered[tile.run] += tile.count;
+    }
+    for (unsigned i=0; i<covered.size(); ++i)
+        check(covered[i] == mxm_issue_count(decoded.program.runs[i],decoded.rows), "missing tile in operator map");
+    unsigned panels = 0, loads = 0, load_runs = 0;
     unsigned first_compute = 0, second_load = 0;
     for (const auto &run : decoded.program.runs) {
-        if (run.stream == MxmStream::Load && ++loads == 2) second_load = run.start;
+        if (run.stream == MxmStream::Load) {
+            ++load_runs;
+            for (unsigned i=0; i<mxm_issue_count(run,decoded.rows); ++i) {
+                const auto cmd = rtl::LoadInstruction::decode(mxm_run_word(run,i,false,{}));
+                check(cmd.weight_buffer == (spec.ping_pong && loads % 2 == 1), "load buffer choice lost");
+                if (++loads == 2) second_load = mxm_issue_edge(run,i,decoded.rows);
+            }
+        }
         if (run.stream != MxmStream::Compute) continue;
         if (!panels) first_compute = run.start;
         check(run.count == spec.m && run.interval == 1, "non-contiguous projection input");
-        const auto op = rtl::ComputeInstruction::decode(run.word);
-        check(op.weight_buffer == (spec.ping_pong && panels % 2 == 1), "weight buffer choice lost");
-        ++panels;
+        for (unsigned j=0; j<run.outer_count; ++j) {
+            const auto op = rtl::ComputeInstruction::decode(mxm_run_word(run,j*run.count,false,{}));
+            check(op.weight_buffer == (spec.ping_pong && panels % 2 == 1), "weight buffer choice lost");
+            ++panels;
+        }
     }
     check(panels == 4 && loads == 4, "wrong K/N panel count");
-    check(spec.ping_pong ? second_load <= first_compute : second_load >= first_compute + spec.m,
+    check(load_runs < loads, "load run compression");
+    // Compare at the array, where the new weights arrive after the
+    // direct/dequant pipeline, on the first edge after the last bank read.
+    const auto format = spec.int8_weight ? rtl::WeightFormat::Int8 : rtl::WeightFormat::Bf16Direct;
+    const auto first_write = second_load + mm::panel_lead(format) - mm::tile;
+    check(spec.ping_pong ? first_write == first_compute : first_write == first_compute + spec.m,
           "wrong weight buffer lifetime");
 }
 } // namespace

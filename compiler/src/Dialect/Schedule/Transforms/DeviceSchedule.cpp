@@ -18,6 +18,7 @@
 #include "ftlpu/compiler/Target/mxm_execution_strategy.hpp"
 #if FTLPU_HAS_NMX2_PROJECTION
 #include "ftlpu/compiler/Target/native_projection.hpp"
+#include "ftlpu/software/runtime/nmx2_lookahead.hpp"
 #endif
 #include "ftlpu/compiler/Transforms/passes.hpp"
 #include "ftlpu/compiler/Transforms/triton_kernels.hpp"
@@ -229,8 +230,32 @@ struct Calendar {
 
   void append(const rt::BinaryProgram &p, llvm::StringRef role) {
     if (!p.native_blocks.empty()) {
-      for (const auto &block : p.native_blocks)
+      for (auto [i, block] : llvm::enumerate(p.native_blocks)) {
         append(block, role);
+#if FTLPU_HAS_NMX2_PROJECTION
+        if (i + 1 == p.native_blocks.size()) continue;
+        auto fragments = rt::nmx2_lookahead(p.bindings, block, p.native_blocks[i+1]);
+        if (fragments.empty()) continue;
+        auto routes = rt::nmx2_prefetch_routes(block.hardware.c2c_streams_per_direction);
+        llvm::SmallVector<mlir::Attribute> writes;
+        llvm::SmallVector<int64_t> loads(routes.size(), 0);
+        for (const auto &f : fragments) {
+          auto lane = std::min_element(loads.begin(), loads.end());
+          const auto sr = routes[std::distance(loads.begin(), lane)];
+          *lane += f.rows;
+          const auto field = [&](llvm::StringRef name, int64_t value) {
+            return b.getNamedAttr(name, b.getI64IntegerAttr(value));
+          };
+          writes.push_back(b.getDictionaryAttr({
+              field("binding", f.binding), field("page", f.page), field("rows", f.rows),
+              field("west_sr", sr), field("slice", f.slice), field("bank", f.bank),
+              field("consumer_launch", i+1)}));
+        }
+        mlir::NamedAttrList launch(mlir::cast<mlir::DictionaryAttr>(launches.back()));
+        launch.set("dma_lookahead", b.getArrayAttr(writes));
+        launches.back() = launch.getDictionary(b.getContext());
+#endif
+      }
       return;
     }
     llvm::SmallVector<mlir::Attribute> queues, compute, windows;

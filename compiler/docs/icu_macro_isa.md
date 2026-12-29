@@ -1,15 +1,15 @@
 # Current ICU Macro ISA
 
-Updated 2026-11-13. See [the detailed Chinese specification](icu_macro_isa.zh-CN.md).
+See [the detailed Chinese specification](icu_macro_isa.zh-CN.md).
 
 ## Execution formats
 
-MEM and all three independent MXM queues use packed Macro streams. SXM Transpose
-and Permute now use the same bounded packed Macro frontend on **separate queues**.
-MEM/SXM iMEM words remain 96 bits; MXM words remain 128 bits. LPU32 active context
-limits are 256 bits for MEM, MXM and SXM Transpose, and 384 bits for SXM Permute.
-VXM remains a single-word 96-bit sequential CONFIG ISA. Synchronization and C2C
-transport controls retain their semantics.
+LPU32 uses 32-bit [NMX2 storage words](../../docs/lpu32_mxm_2d.zh-CN.md)
+for five MXM streams with 40 contexts per stream. One-dimensional runs take
+2–5 words. Two-dimensional runs take 4–8 words and can reset or advance
+the accumulator base or alternate the Load and Compute buffers across tiles.
+MEM uses packed Macro streams. The SXM transpose path depends on the target.
+Baseline VXM uses NVX1. Synchronization and C2C transport controls retain their semantics.
 
 Repeat2D, FU-specific 2-D/3-D packets (including short forms), WRITE_READ_2D,
 STREAM_ND, MEM slice programs, SXM tile programs and SXM/VXM RUN_2D/RUN_3D are
@@ -33,12 +33,20 @@ the old mem-slice-program option are rejected.
 
 ## SXM and scheduling limits
 
-LPU32 SXM templates contain 16 native bits for transpose and 179 for permute,
-including the complete lane map. Wide/local/broadcast FU behavior is preserved.
-Changing a permute map requires a different template; there is no implicit map
-rotation. Transpose/Permute retain 2048-word iMEMs and four bounded context slots.
-The shared frontend uses the existing 3-word reservoir, 64-bit decode window,
-8-entry DDB and target fetch timing. No capacities or bandwidths were increased.
+After relocation, MEM folds adjacent affine records when the resulting
+image is smaller. Runtime expert bindings retain their record indices.
+Diagonal operations and delay3 have a compact 16-bit template header.
+
+On the MEM-buffered target, a native 96-bit SXM word can encode an entire
+timed loop over LocalTranspose or VectorRotate. A rotation can advance by
+a constant step modulo the encoded width and resets on each outer iteration.
+The FIFO transpose Macro path retains its bounded decoder.
+
+NVX1 can store repeated 24-word configurations once per image. A call
+specifies its start, template index and repetition count, plus a period
+for repeated acceptances. Each acceptance keeps the original resident
+boundaries. These formats require the matching CModel decoder.
+See [LPU32 image measurements](../../docs/lpu32_icu_compression.zh-CN.md).
 
 Only one Macro executes per ICU queue. A later Macro's first issue must follow
 the previous Macro's final issue. Buffered lookahead contexts cannot interleave

@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from native_icu_export_check import check_native_exports
+from native_icu_export_check import check_native_exports, expand_vxm_templates
 
 
 class NativeExportTest(unittest.TestCase):
@@ -25,6 +25,21 @@ class NativeExportTest(unittest.TestCase):
             [2, 1, "backend", 9, 3, 2, 33, -1, 1, 1, 3, 1, 48, 0],
         ]
 
+    def test_vxm_template_outer_and_tail(self):
+        payload = struct.pack("<24I", 0, 4625, 15, 32, 1, 3, 5, 32, 3, 64, 25, *([0]*13))
+        header = struct.pack("<4s3I", b"NVX1", 1, 0x80000004, 1)
+        def image(tag, period):
+            return header + payload + struct.pack("<5I", 468, tag, period, 3000, 0)
+        good = image(2 << 12, 829)
+        expected = struct.pack("<4sII", b"NVX1", 1, 4)
+        for start in (468, 1297, 2126, 3000):
+            expected += struct.pack("<I", start) + payload
+        self.assertEqual(expand_vxm_templates(good), expected)
+        for invalid in (good[:-4], good + bytes(4), image(8193, 829),
+                        image(2 << 12, 0), image(4 << 12, 829), image(2 << 12, 2000)):
+            with self.assertRaises((ValueError, struct.error)):
+                expand_vxm_templates(invalid)
+
     def audit(self):
         size = len(self.raw) // 4
         self.image.write_bytes(struct.pack("<III", 1, 2, size) + self.raw)
@@ -36,8 +51,11 @@ class NativeExportTest(unittest.TestCase):
             f"mxm.bin,NMX2,2,{size},{len(self.raw)},runs.csv\n")
         with (self.root / "runs.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow("unit run stream start count interval command_word address_step "
-                            "per_token task_weight_buffer rows weight_buffer result_stream weight_q_stream".split())
+            columns = ("unit run stream start count interval command_word address_step "
+                       "per_token task_weight_buffer rows weight_buffer result_stream weight_q_stream").split()
+            if self.rows and len(self.rows[0]) > len(columns):
+                columns += "outer_index outer_count outer_interval outer_address_step outer_buffer_toggle".split()
+            writer.writerow(columns)
             writer.writerows(self.rows)
         return check_native_exports(self.image, self.root, {"NMX2"}, task=self.task)
 
@@ -71,6 +89,21 @@ class NativeExportTest(unittest.TestCase):
 
     def test_signed_step_and_defaults(self):
         self.assertEqual(self.audit(), 1)
+
+    def test_outer_runs(self):
+        self.raw = self.raw[:48] + struct.pack("<10I", 0x80001000, 5, 0x80000002, 16,
+            0x80002124, 9, 3, 0x40000002, 16, 0xffffffff)
+        self.rows = [
+            [2, 0, "compute", 5+16*j, 1, 1, 16+j, 0, 0, 0, 3, 1, 48, 0, j, 2, 16, 0, 1]
+            for j in range(2)] + [
+            [2, 1, "backend", 9+16*j, 3, 1, 33-4*j, 0, 0, 0, 3, 1, 48, 0, j, 2, 16, -1, 0]
+            for j in range(2)]
+        self.assertEqual(self.audit(), 1)
+        for column in (3, 6, 14, 15, 16, 17, 18):
+            self.rows[1][column] += 1
+            with self.assertRaises(ValueError):
+                self.audit()
+            self.rows[1][column] -= 1
 
     def test_changed_column(self):
         for column, original in enumerate(self.rows[1]):

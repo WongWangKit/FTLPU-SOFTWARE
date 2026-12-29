@@ -44,7 +44,7 @@ const PipelineLevels = (() => {
   function parse(map, instances) {
     if (!["ftlpu.operator-map.v1","ftlpu.operator-map.v2","ftlpu.operator-map.v3"].includes(map?.schema) || !Array.isArray(map.runs) || !map.runs.length)
       throw Error("文件缺少 v1/v2/v3 原生算子映射");
-    const scopes = new Map(), keys = new Set();
+    const scopes = new Map(), keys = new Set(), descriptors = new Map();
     for (const r of map.runs) {
       if (!r || !["task","page","router","block"].includes(r.scope) ||
           !["Router","Matmul","Restore","Gate","Up","SwiGLU","Down"].includes(r.op) ||
@@ -53,10 +53,23 @@ const PipelineLevels = (() => {
           !positive(r.count) || !positive(r.interval)) throw Error("映射字段无效");
       const scope = r.scope + "/" + r.block;
       const key = scope + "/" + r.resource.split(".").slice(0,-1).join(".") + "/" + r.run;
-      if (keys.has(key)) throw Error("映射包含重复的指令编号");
+      if (!descriptors.has(key)) descriptors.set(key, []);
+      descriptors.get(key).push(r);
       keys.add(key);
       if (!scopes.has(scope)) scopes.set(scope, []);
       scopes.get(scope).push(r);
+    }
+    // A compressed MXM descriptor can have several static tile owners.
+    // Only disjoint subranges on the same physical stream may share an ID.
+    for (const tiles of descriptors.values()) {
+      if (tiles.length === 1) continue;
+      tiles.sort((a,b) => a.start-b.start);
+      let last = -1;
+      for (const r of tiles) {
+        if (!r.resource.startsWith("MXM.") || r.resource !== tiles[0].resource ||
+            r.per_token || r.start <= last) throw Error("指令编号对应的分块重叠或队列不一致");
+        last = r.start+(r.count-1)*r.interval;
+      }
     }
     scopes.bindings = new Map();
     scopes.templates = new Map();

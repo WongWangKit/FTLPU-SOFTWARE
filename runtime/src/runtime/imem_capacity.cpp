@@ -1,4 +1,6 @@
+#include "ftlpu/software/runtime/physical_mem_image.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
+#include "ftlpu/software/runtime/sxm_run_compression.hpp"
 #include "ftlpu/software/runtime/raw_macro_layout.hpp"
 
 #include <algorithm>
@@ -220,7 +222,7 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
         if (physical.slot_bits == 0)
             throw std::invalid_argument("target i-MEM slot width must be non-zero");
         if (rawMem) {
-            const auto image = encode_mem_macro_bitstream(queue);
+            const auto image = physical_mem_image(queue, !program.routing_descriptors.empty());
             const auto packed = pack_mem_macro_imem(image);
             physical.mem_delta_rle = true;
             physical.macro_codec = image.stats;
@@ -238,7 +240,8 @@ PhysicalImemReport analyze_physical_imem(const BinaryProgram& program)
         } else {
             if (std::ranges::any_of(queue.commands,is_macro_schedule_command))
                 throw std::invalid_argument("Macro queue must use the packed physical encoding");
-            physical.physical_slots=queue.commands.size();
+            const auto packed = compact_sxm_queue(queue, !program.routing_descriptors.empty());
+            physical.physical_slots = packed.empty() ? queue.commands.size() : packed.size();
             physical.physical_bits=std::uint64_t(physical.physical_slots)*physical.slot_bits;
 
         }

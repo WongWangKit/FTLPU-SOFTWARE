@@ -185,15 +185,30 @@ def check_panel_batch(args, work):
     np.testing.assert_array_equal(*results)
 
 
-def check_paged(args, work, spec, strategy, bank, blocks, pages):
+def check_paged(args, work, spec, strategy, bank, blocks, pages, trace=None, split_down=False):
     expected = fixture(work, *spec)
     binary = compile_case(args, work, spec, strategy, bank)
     plan = json.loads(Path(str(binary) + ".resource_plan.json").read_text())
+    if split_down:
+        # The distributed plan splits only Down's first K page. Require the
+        # exact extra launch and page when the cut is present in the Plan.
+        saved = work / "down.plan.mlir"
+        subprocess.run([args.compile, "--input-stage", "kernel", "--input", work / "ffn.mlir",
+                        "--target-config", args.target_config, "--ffn-schedule", strategy,
+                        "--weight-bank", str(bank), "--emit-plan", "--output", saved], check=True)
+        text = saved.read_text(encoding="utf8")
+        if "dma_prefix_rows" in text:
+            assert "dma_prefix_rows = 4096 " in text
+            blocks += 1
+            pages += 1
     assert plan["strategy"] == "native_paged_ffn" and plan["native_blocks"] == blocks, plan
     data = binary.read_bytes()
     assert int.from_bytes(data[8:12], "little") == 44
     prefix = work / "paged"
-    run = subprocess.run([args.runner, binary, work / "inputs.txt", prefix],
+    command = [args.runner, binary, work / "inputs.txt", prefix]
+    if trace is not None:
+        command.append(trace)
+    run = subprocess.run(command,
                          stdout=subprocess.PIPE, text=True, check=True)
     print(run.stdout, flush=True)
     stats = dict(token.split("=", 1) for token in run.stdout.split() if "=" in token)
@@ -250,7 +265,7 @@ def main():
         check_paged(args, work, (1, 8224, 32, 35, "bf16", "f32", "f32", (1.0,) * 3),
                     "tail", 0, 6, 5)
         check_paged(args, work, (1, 32, 8224, 33, "i8", "f32", "f32", scales),
-                    "tail", 1, 5, 7)
+                    "tail", 1, 5, 7, split_down=True)
         # 2080 products once needed 4160 commands. output_each now fits
         # this shape in one program for both panel-wise and batched chains.
         spec = (32, 32, 2080, 32, "i8", "f32", "bf16", scales)

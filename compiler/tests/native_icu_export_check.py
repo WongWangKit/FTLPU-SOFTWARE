@@ -15,10 +15,11 @@ def _check_mxm_runs(raw, unit, runs):
     if len(raw) < layout.size or len(raw) % 4:
         raise ValueError(f"NMX2 unit {unit}: incomplete image")
     magic, rows, bank, owner, result, weight, count = layout.unpack_from(raw)
-    if magic != b"NMX2" or unit != owner or not count or len(runs) != count:
+    if magic != b"NMX2" or unit != owner or not count or len(runs) < count:
         raise ValueError(f"NMX2 unit {unit}: image and CSV run counts or owner disagree")
     words = (value for value, in struct.iter_unpack("<I", memoryview(raw)[layout.size:]))
-    for index, run in enumerate(runs):
+    records = iter(runs)
+    for index in range(count):
         try:
             header, start = next(words), next(words)
             repeat = next(words) if header & 32 else 1
@@ -26,17 +27,40 @@ def _check_mxm_runs(raw, unit, runs):
             step = next(words) if header & 128 else 0
             if step >= 1 << 31:
                 step -= 1 << 32
-            expected = dict(unit=unit, run=index, stream=streams[header & 7], start=start,
-                            count=repeat, interval=interval, command_word=header >> 8,
+            outer, period, stride, toggle = 1, 0, 0, 0
+            if header >> 31:
+                ext, period = next(words), next(words)
+                outer, toggle = ext & 0x3fffffff, ext >> 31
+                if ext & 0x40000000:
+                    stride = next(words)
+                    if stride >= 1 << 31:
+                        stride -= 1 << 32
+                if outer < 2 or not period or (toggle and (header & 7) > 1):
+                    raise ValueError("invalid NMX2 outer fields")
+            expected = dict(unit=unit, run=index, stream=streams[header & 7],
+                            count=repeat, interval=interval,
                             address_step=step, per_token=(header >> 3) & 1,
                             task_weight_buffer=(header >> 4) & 1, rows=rows,
                             weight_buffer=bank, result_stream=result, weight_q_stream=weight)
         except (IndexError, StopIteration) as exc:
             raise ValueError(f"NMX2 unit {unit}: invalid run {index}") from exc
-        for field, value in expected.items():
-            if run.get(field) != str(value):
-                raise ValueError(f"NMX2 unit {unit} run {index}: {field} does not match image")
-    if next(words, None) is not None:
+        for tile in range(outer):
+            run = next(records, None)
+            if run is None:
+                raise ValueError(f"NMX2 unit {unit}: missing tile")
+            command = (header & 0x7fffffff) >> 8
+            if tile and header & 16:
+                bit = header & 7
+                command = (command & ~(1 << bit)) | bank << bit
+            command ^= (toggle & tile) << (header & 7)
+            expected.update(start=start+tile*period, command_word=command+4*tile*stride)
+            if outer > 1 or 'outer_index' in run:
+                expected.update(outer_index=tile, outer_count=outer, outer_interval=period,
+                                outer_address_step=stride, outer_buffer_toggle=toggle)
+            for field, value in expected.items():
+                if run.get(field) != str(value):
+                    raise ValueError(f"NMX2 unit {unit} run {index}: {field} does not match image")
+    if next(records, None) is not None or next(words, None) is not None:
         raise ValueError(f"NMX2 unit {unit}: unexpected trailing words")
 
 
@@ -122,16 +146,21 @@ def check_native_exports(binary, directory, required, *, task=None):
                 mxm_files[path] = grouped
             runs = mxm_files[path].pop(unit, [])
             _check_mxm_runs(raw, unit, runs)
-            mxm_counts[str(unit)] = len(runs)
+            mxm_counts[str(unit)] = sum(int(r.get("outer_index", 0)) == 0 for r in runs)
         else:
             with path.open(newline="") as f:
                 runs = list(csv.DictReader(f))
             rows, count = struct.unpack_from("<II", raw, 4)
+            compact = bool(count >> 31)
+            count &= 0x7fffffff
             vxm_count += count
             assert count == len(runs)
             if columns:
                 _check_column_runs(raw, rows, runs, directory)
                 continue
+            if compact:
+                raw = expand_vxm_templates(raw)
+                size = len(raw) // 4
             assert size == 3 + 25 * count
             for i, run in enumerate(runs):
                 assert int(run["pc"]) == i and int(run["task_rows"]) == rows
@@ -144,6 +173,38 @@ def check_native_exports(binary, directory, required, *, task=None):
                              vxm_count != task["vxm_commands"]):
         raise ValueError("linked native instruction counts differ from the device task manifest")
     return len(stores)
+
+
+def expand_vxm_templates(raw):
+    """Independently reconstruct logical commands from physical NVX1 words."""
+    magic, rows, marked, k = struct.unpack_from("<4I", raw)
+    n = marked & 0x7fffffff
+    if magic != 0x3158564e or not marked >> 31 or not (1 <= k <= n <= 4096 and 1 <= rows <= 32):
+        raise ValueError("NVX1 dictionary header")
+    cursor = 16 + k*96
+    result = bytearray(struct.pack("<III", magic, rows, n))
+    seen, last = 0, -1
+    while seen < n:
+        start, tag = struct.unpack_from("<II", raw, cursor)
+        cursor += 8
+        index, count = tag & 4095, (tag >> 12) + 1
+        if index >= k or seen + count > n or start <= last:
+            raise ValueError("NVX1 template call")
+        period = 0
+        if count > 1:
+            period, = struct.unpack_from("<I", raw, cursor)
+            cursor += 4
+            if not period:
+                raise ValueError("NVX1 outer period")
+        payload = raw[16+96*index:16+96*(index+1)]
+        for j in range(count):
+            last = start + j*period
+            result.extend(struct.pack("<I", last))
+            result.extend(payload)
+        seen += count
+    if cursor != len(raw):
+        raise ValueError("trailing NVX1 words")
+    return bytes(result)
 
 
 def check_raw_macro_target(compiler, kernel, target, folder):

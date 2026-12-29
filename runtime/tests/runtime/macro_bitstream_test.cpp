@@ -3,6 +3,8 @@
 #include "ftlpu/software/runtime/imem_capacity.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 
+#include "ftlpu/software/runtime/physical_mem_image.hpp"
+#include "ftlpu/software/runtime/sxm_run_compression.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -218,8 +220,8 @@ try {
         ftlpu::MemInstruction::Write(90, 6),
         {5000000, 4097, 3, 0, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}));
 
-    // Native MXM inputs propagate by three SL clocks. This flag is only
-    // present in extended templates, and must start a distinct run.
+    // Native MXM inputs propagate by three SL clocks. This flag must
+    // start a distinct run even when the payload has compact geometry.
     queue.commands.push_back(macro(ftlpu::MemInstruction::Read(100, 2),
         {5020000, 1, 1, 0, 1, 1, 0, ftlpu::IcuInductionTarget::MemAddress}));
     queue.commands.push_back(macro(ftlpu::MemInstruction::Read(100, 2).with_delay3(),
@@ -238,6 +240,31 @@ try {
     expect(image.stats.wide_escaped_transitions != 0,
            "wide delta escape was not exercised");
 
+    rt::QueueProgram diagonals{rt::QueueKind::Mem,0};
+    diagonals.commands.push_back(macro(ftlpu::MemInstruction::DiagonalRead(3,ftlpu::StreamId::East(2)),
+        {16,3,1,-1,1,1,0,ftlpu::IcuInductionTarget::MemAddress}));
+    diagonals.commands.push_back(macro(ftlpu::MemInstruction::DiagonalWrite(0,ftlpu::StreamId::West(5)).with_delay3(),
+        {50,4,1,1,1,1,0,ftlpu::IcuInductionTarget::MemAddress}));
+    auto compact = rt::encode_mem_macro_bitstream(diagonals);
+    expect(compact.stats.compact_template_runs == 2, "diagonal compact codec missing");
+    auto restored = rt::decode_mem_macro_bitstream(compact,0);
+    for (unsigned i=0;i<2;++i) compare(diagonals.commands[i],restored.commands[i]);
+    expect_throw([]{(void)ftlpu::isa::decode_mem_compact_header(0x8085);},"illegal diagonal tap");
+    rt::QueueProgram repeated{rt::QueueKind::Mem,0};
+    for (unsigned i=0;i<96;++i)
+        repeated.commands.push_back(macro(ftlpu::MemInstruction::Read(32*(i%48),2),
+            {64+i*32,32,1,1,1,1,0,ftlpu::IcuInductionTarget::MemAddress}));
+    expect(rt::physical_mem_image(repeated,true).command_count == 96,
+        "runtime binding indices changed");
+    auto folded = rt::physical_mem_image(repeated);
+    expect(folded.command_count == 1 && rt::pack_mem_macro_imem(folded).word_count()==3,
+        "MEM two-dimensional folding missing");
+    using namespace ftlpu;
+    const auto rotation = SxmInstruction::VectorRotate({0},{32},0);
+    auto run = isa::encode_sxm_loop(rotation,{4,1,8,37,4,3});
+    expect(isa::decode_sxm_loop(run).second.outer==8,"SXM outer loop");
+    expect_throw([&]{(void)isa::encode_sxm_loop(rotation,{4,1,8,3,4,3});},"overlapping SXM groups");
+    expect_throw([&]{(void)isa::encode_sxm_loop(rotation,{4,1,8,37,4,4});},"invalid SXM rotation");
     rt::QueueProgram oversizedContext{rt::QueueKind::Mem, 0, {}};
     oversizedContext.commands.push_back(macro(
         ftlpu::MemInstruction::Read(0, 0),

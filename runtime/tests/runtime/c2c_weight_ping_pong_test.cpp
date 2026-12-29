@@ -130,13 +130,39 @@ void test_weight_page_partition()
     bad = striped;
     bad.page_row_counts[0] -= 1;
     require(rejects(bad), "misaligned tile accepted");
+    // Split the first logical page into independently consumable windows.
+    // The short tail reuses A, after B has consumed the remaining tiles.
+    auto ping = striped;
+    ping.page_storage_slices = {2,3,4,5,6,7,8,9};
+    ping.page_count = 3;
+    ping.page_banks = {1,1,1};
+    ping.page_base_rows = {0,0,0};
+    ping.page_row_counts = {64,96,64};
+    ping.page_slice_group_bases = {0,4,0};
+    ping.page_slice_group_counts = {2,3,2};
+    std::vector<std::uint8_t> packed;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto part = pack_weight_binding_page(ping, i, data, {});
+        require(part.segments.front().slice == (i == 1 ? 6 : 2), "wrong ping-pong slice");
+        packed.insert(packed.end(), part.data.begin(), part.data.end());
+    }
+    auto reference = pack_weight_binding_page(b, 0, data, {}).data;
+    auto tail = pack_weight_binding_page(b, 1, data, {}).data;
+    reference.insert(reference.end(), tail.begin(), tail.end());
+    require(packed == reference, "cold prefix changed the packed bytes");
+    bad = ping;
+    bad.page_slice_group_bases[1] = 0;
+    require(rejects(bad), "missing buffer rotation");
+    bad = ping;
+    bad.page_storage_slices[4] = 3;
+    require(rejects(bad), "overlapping ping-pong groups");
 }
 
 void test_parallel_weight_preloads()
 {
     if (!AxiProfile::distributed || !hw::config::kDdrBankTiming ||
         hw::kPhysicalVectorBytes != 32 || hw::kC2cStreamsPerDirection != 8 ||
-        hw::kMemSliceColumns < 8 || hw::kSramDepthRows < 8192)
+        hw::kMemSliceColumns < 10 || hw::kSramDepthRows < 8192)
         return;
 
     test_weight_page_partition();

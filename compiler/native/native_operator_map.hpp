@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ftlpu/compiler/Native/mxm_run_compression.hpp"
+
 #include "ftlpu/software/runtime/operator_map.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
@@ -20,6 +22,16 @@ inline const char *stream_name(MxmStream stream) {
     case MxmStream::Backend: return "Backend";
     }
     throw std::invalid_argument("unmapped native MXM stream");
+}
+
+inline void compress_mxm(OperatorContext ctx, MxmProgram& program) {
+    const auto index = matmul::compress_mxm_runs(program);
+    if (!ctx.map) return;
+    const std::string_view unit = program.unit ? "MXM.W0" : "MXM.E0";
+    // Keep logical subranges (start/count/tile), remap only the descriptor ID.
+    for (auto& r : ctx.map->runs)
+        if (r.block == ctx.block && std::string_view(r.scope) == ctx.scope && r.unit == unit)
+            r.run = index.at(r.run);
 }
 
 inline void record_runs(OperatorContext ctx, const char *op, unsigned panel,

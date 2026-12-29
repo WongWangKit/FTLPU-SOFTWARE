@@ -32,9 +32,13 @@ void bindAttentionWeightGroups(Function f, mlir::ArrayAttr plans, const target::
     using namespace plan::resident;
     bool paged = false, quantized = true;
     unsigned count = 0;
-    for (auto item : plans) {
+    llvm::SmallVector<unsigned> regions;
+    llvm::SmallVector<bool> multiPage;
+    for (auto [region,item] : llvm::enumerate(plans)) {
         for (auto attr : mlir::cast<mlir::DictionaryAttr>(item).getAs<mlir::ArrayAttr>("stages")) {
             auto cfg = mlir::cast<mlir::DictionaryAttr>(attr);
+            regions.push_back(static_cast<unsigned>(region));
+            multiPage.push_back(number(cfg, "pages") > 1);
             quantized &= flag(cfg, "quantized");
             paged |= number(cfg, "pages") > 1 || number(cfg, "m") > number(cfg, "stripe_rows");
             ++count;
@@ -48,6 +52,23 @@ void bindAttentionWeightGroups(Function f, mlir::ArrayAttr plans, const target::
     mlir::Builder b(f.getContext());
     llvm::SmallVector<int64_t> bases;
     for (unsigned i = 0; i < count; ++i) bases.push_back(20 + slices * i);
+    // Distinct regions execute serially. Only borrow the queue group of a
+    // paged weight, never an eagerly resident input, scale or cache plane.
+    llvm::SmallVector<int64_t> alternates(count, -1);
+    if (striped && software::runtime::nmx2_prefetch_routes(
+            model.streams().c2c_streams_per_direction).size() == width) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (!multiPage[i]) continue;
+            for (unsigned j = 0; j < count; ++j) {
+                if (!multiPage[j] || regions[i] == regions[j]) continue;
+                bool available = true;
+                for (unsigned k = 0; k < i; ++k)
+                    if (regions[k] == regions[i] && alternates[k] == bases[j]) available = false;
+                if (available) { alternates[i] = bases[j]; break; }
+            }
+        }
+    }
+    f->setAttr("ftlpu.weight_alternate_bases", b.getDenseI64ArrayAttr(alternates));
     f->setAttr("ftlpu.weight_page_slices", b.getI64IntegerAttr(slices));
     f->setAttr("ftlpu.weight_slice_bases", b.getDenseI64ArrayAttr(bases));
 }

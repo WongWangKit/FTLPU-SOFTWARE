@@ -66,6 +66,15 @@ async function main() {
     runs:(name,a,b) => name !== "MXM.W0.Compute" ? [] : starts.filter(x => x >= a && x < b)
       .map(start => ({start,end:start+1}))};
   assert.equal(layers.match(blockMap,sequence,model.fields).events.length,2);
+  const tiled = {schema:map.schema, runs:[0,1].flatMap(block => [0,1].map(panel => ({
+    scope:"block",block,op:block ? "Down" : "Gate",panel,resource:"MXM.W0.Compute",
+    run:0,start:112+32*panel,count:1,interval:1,per_token:false})))};
+  assert.equal(layers.match(layers.parse(tiled),sequence,model.fields).events.length,4);
+  for (const change of [{start:112},{resource:"MXM.W0.Load"},{per_token:true}]) {
+    const invalid = structuredClone(tiled);
+    Object.assign(invalid.runs[1],change);
+    assert.throws(() => layers.parse(invalid));
+  }
   starts.pop();
   assert.equal(layers.match(blockMap,sequence,model.fields).events.length,0);
   const all = patterns.concat(mapped.events, data.expand(data.tasks[0]));

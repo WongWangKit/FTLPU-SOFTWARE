@@ -1,3 +1,4 @@
+#include "ftlpu/software/runtime/physical_mem_image.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <tuple>
 
 namespace ftlpu::software::runtime {
 namespace {
@@ -168,7 +170,6 @@ bool same_template(const MacroRecord& a, const MacroRecord& b)
         a.instruction.opcode != b.instruction.opcode ||
         a.instruction.stream != b.instruction.stream ||
         a.instruction.map_stream != b.instruction.map_stream ||
-        a.instruction.delay3 != b.instruction.delay3 ||
         a.instruction.preserve_stream != b.instruction.preserve_stream ||
         a.instruction.delay3 != b.instruction.delay3 ||
         a.schedule.induction_target != b.schedule.induction_target)
@@ -211,8 +212,9 @@ bool compact_template(const MacroRecord& record)
     const auto& instruction = record.instruction;
     const auto& schedule = record.schedule;
     if ((instruction.opcode != MemOpcode::Read &&
-         instruction.opcode != MemOpcode::Write) ||
-        instruction.stream > 63 || instruction.map_stream != 0 || instruction.delay3 ||
+         instruction.opcode != MemOpcode::Write &&
+         !is_diagonal_mem_access(instruction.opcode)) ||
+        instruction.stream > 63 || instruction.map_stream != 0 ||
         schedule.induction_target != IcuInductionTarget::MemAddress)
         return false;
     return compact_schedule(schedule);
@@ -240,11 +242,17 @@ void write_template(BitWriter& writer, const MacroRecord& record,
         return;
     }
 
-    writer.bit(false);
     const auto shape = shape_of(record.schedule);
+    const bool diagonal = is_diagonal_mem_access(record.instruction.opcode);
+    const bool special = diagonal || record.instruction.delay3;
+    writer.bit(special);
+    if (special) writer.bits(isa::kMemCompactEscape, 3);
     writer.bits(static_cast<std::uint8_t>(shape), 2);
-    writer.bit(record.instruction.opcode == MemOpcode::Write);
+    writer.bit(record.instruction.opcode == MemOpcode::Write ||
+               record.instruction.opcode == MemOpcode::DiagonalWrite);
+    if (special) writer.bit(diagonal);
     writer.bits(record.instruction.stream, 6);
+    if (special) writer.bit(record.instruction.delay3);
     writer.bit(record.instruction.preserve_stream);
     if (shape == Shape::Inner1D || shape == Shape::Full2D) {
         writer.bits(record.schedule.inner_count - 1, 11);
@@ -264,8 +272,10 @@ void write_template(BitWriter& writer, const MacroRecord& record,
 MacroRecord read_template(BitReader& reader)
 {
     MacroRecord result;
-    if (reader.bit()) {
-        result.instruction = isa::decode_mem_instruction(reader.bits(32));
+    const bool escape = reader.bit();
+    const auto op = escape ? reader.bits(3) : 0;
+    if (escape && op != isa::kMemCompactEscape) {
+        result.instruction = isa::decode_mem_instruction(op | (reader.bits(29) << 3));
         result.schedule.inner_count = reader.bits(32);
         result.schedule.inner_interval = reader.bits(32);
         result.schedule.inner_stride =
@@ -280,13 +290,17 @@ MacroRecord read_template(BitReader& reader)
     }
 
     const auto shape = static_cast<Shape>(reader.bits(2));
-    const auto opcode = reader.bit() ? MemOpcode::Write : MemOpcode::Read;
-    const auto stream = static_cast<std::size_t>(reader.bits(6));
-    const bool preserve = reader.bit();
-    result.instruction = opcode == MemOpcode::Write
-                             ? (preserve ? MemInstruction::WriteTap(0, stream)
-                                         : MemInstruction::Write(0, stream))
-                             : MemInstruction::Read(0, stream);
+    if (escape) {
+        result.instruction = isa::decode_mem_compact_header(
+            1u | (unsigned(op) << 1) | (unsigned(shape) << 4) | (unsigned(reader.bits(10)) << 6));
+    } else {
+        const bool write = reader.bit();
+        const auto stream = static_cast<std::size_t>(reader.bits(6));
+        const bool preserve = reader.bit();
+        result.instruction = write
+            ? (preserve ? MemInstruction::WriteTap(0, stream) : MemInstruction::Write(0, stream))
+            : MemInstruction::Read(0, stream);
+    }
     result.schedule =
         IcuMacroSchedule{0, 1, 1, 0, 1, 1, 0, IcuInductionTarget::MemAddress};
     if (shape == Shape::Inner1D || shape == Shape::Full2D) {
@@ -712,6 +726,67 @@ MemMacroBitstream encode_mem_macro_bitstream(const QueueProgram& queue)
     image.stats.stream_bits = image.bit_count;
     image.bytes = writer.take();
     return image;
+}
+
+// Do not fold across operations or different streams. A candidate must
+// improve the complete queue image after dictionary and word rounding.
+MemMacroBitstream physical_mem_image(const QueueProgram& queue, bool preserve_record_indices)
+{
+    auto best = encode_mem_macro_bitstream(queue);
+    if (preserve_record_indices || queue.commands.size() < 2) return best;
+    auto cost = [](const MemMacroBitstream& image) {
+        const auto words = 1 + (image.stats.physical_bits()+95)/96;
+        return std::tuple{(words*12+31)/32, words, image.command_count};
+    };
+    auto fold = [](const QueueProgram& input, bool flatten) {
+        QueueProgram result{QueueKind::Mem,input.index};
+        for (std::size_t i = 0; i < input.commands.size();) {
+            auto first = decode_record(input.commands[i]);
+            auto& s = first.schedule;
+            auto end = i+1;
+            if (s.outer_count == 1 && compact_template(first) &&
+                !is_diagonal_mem_access(first.instruction.opcode) && end < input.commands.size()) {
+                const auto second = decode_record(input.commands[end]);
+                const auto dt = second.schedule.start_cycle - s.start_cycle;
+                const auto da = std::int64_t(second.instruction.address)-first.instruction.address;
+                const auto n = s.inner_count;
+                const bool linear = dt == n*s.inner_interval && da == std::int64_t(n)*s.inner_stride;
+                const auto limit = flatten ? 2048/n : 512;
+                if (!flatten || linear) {
+                    while (end < input.commands.size() && end-i < limit) {
+                        const auto current = decode_record(input.commands[end]);
+                        if (!same_template(first,current) ||
+                            current.schedule.start_cycle-s.start_cycle != (end-i)*dt ||
+                            std::int64_t(current.instruction.address)-first.instruction.address
+                                != std::int64_t(end-i)*da) break;
+                        ++end;
+                    }
+                }
+                if (end > i+1) {
+                    if (flatten) s.inner_count *= end-i;
+                    else {
+                        s.outer_count = end-i;
+                        s.outer_interval = dt;
+                        s.outer_stride = da;
+                    }
+                    if (!compact_schedule(s)) end = i+1;
+                }
+            }
+            result.commands.push_back(end == i+1 ? input.commands[i] : make_command(first));
+            i = end;
+        }
+        return result;
+    };
+    const auto consider = [&](const QueueProgram& candidate) {
+        if (candidate.commands.size() >= queue.commands.size()) return;
+        auto encoded = encode_mem_macro_bitstream(candidate);
+        if (cost(encoded) < cost(best)) best = std::move(encoded);
+    };
+    const auto flat = fold(queue,true);
+    consider(flat);
+    consider(fold(queue,false));
+    if (flat.commands.size() < queue.commands.size()) consider(fold(flat,false));
+    return best;
 }
 
 QueueProgram decode_mem_macro_bitstream(const MemMacroBitstream& image,

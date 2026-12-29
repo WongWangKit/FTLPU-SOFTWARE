@@ -219,7 +219,7 @@ static void score(Trial &t,const Problem &p,const Target &target,I rows,I width,
         auto mxm=ftlpu::decode_mxm_program_image(image.words);
         for (const auto &run:mxm.program.runs) {
             if (run.stream!=ftlpu::MxmStream::Compute) continue;
-            const auto count=std::uint64_t(run.count)*(run.per_token?mxm.rows:1u);
+            const auto count=ftlpu::mxm_issue_count(run,mxm.rows);
             check(count && run.interval && count<=std::uint64_t(INT64_MAX-t.slots),
                   "invalid native Compute extent");
             t.slots+=I(count);

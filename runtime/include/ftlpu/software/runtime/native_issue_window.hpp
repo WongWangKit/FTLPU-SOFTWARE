@@ -35,8 +35,9 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
         case NativeComputeImage::Kind::Mxm: {
             const auto mxm = decode_mxm_program_image(image.words);
             for (const auto& run : mxm.program.runs)
-                reserve("NMX2", run.start, std::uint64_t(run.count) * (run.per_token ? mxm.rows : 1),
-                        run.interval, 1);
+                for (unsigned j = 0; j < run.outer_count; ++j)
+                    reserve("NMX2", run.start + std::uint64_t(j) * run.outer_interval,
+                            mxm_inner_count(run, mxm.rows), run.interval, 1);
             break;
         }
         case NativeComputeImage::Kind::Vxm: {

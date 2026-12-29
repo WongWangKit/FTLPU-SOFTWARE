@@ -1,7 +1,9 @@
+#include "ftlpu/software/runtime/physical_mem_image.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "synchronized_mem_opcode.hpp"
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
+#include "ftlpu/software/runtime/sxm_run_compression.hpp"
 #include "ftlpu/software/runtime/macro_bitstream.hpp"
 
 #include <algorithm>
@@ -209,7 +211,7 @@ RawWord raw_imem_word(
 
 bool load_raw_macro_queue(const QueueProgram& queue,
                           InstructionControlUnit& icu,
-                          std::size_t logical_mxms_per_hemisphere)
+                          std::size_t logical_mxms_per_hemisphere, bool preserve_record_indices)
 {
     if (!is_all_macro_queue(queue)) {
         if (queue.requires_raw_macro && !queue.commands.empty())
@@ -242,7 +244,7 @@ bool load_raw_macro_queue(const QueueProgram& queue,
     const PackedMacroImemImage* image = nullptr;
     if (queue.kind == QueueKind::Mem) {
         generatedImage =
-            pack_mem_macro_imem(encode_mem_macro_bitstream(queue));
+            pack_mem_macro_imem(physical_mem_image(queue, preserve_record_indices));
         image = &generatedImage;
     } else {
         generatedImage =
@@ -985,12 +987,12 @@ void append_u32(std::vector<std::uint8_t>& bytes,std::uint32_t value) {
 }
 std::vector<ProgramQueueImage> prepare_program_images(
     const std::vector<QueueProgram>& queues, std::uint64_t source_base,
-    std::size_t logical_mxms_per_hemisphere)
+    std::size_t logical_mxms_per_hemisphere, bool preserve_record_indices)
 {
     // The direct writer is also the physicalizer. This off-device ICU holds
     // only encoded words; it never ticks hardware or contributes simulated time.
     auto encoded=std::make_unique<InstructionControlUnit>();
-    load_queue_programs_into_icu(queues,*encoded,logical_mxms_per_hemisphere,nullptr,false);
+    load_queue_programs_into_icu(queues,*encoded,logical_mxms_per_hemisphere,nullptr,false,preserve_record_indices);
     std::vector<ProgramQueueImage> result;
     for(const auto& queue:queues) {
         if(queue.commands.empty() && !queue.packed_macro_imem && !queue.requires_raw_macro) continue;
@@ -1016,7 +1018,37 @@ std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& progr
         validate_distributed_ports(program);
     if (!include_imem)
         for (const auto& queue : program.queues) validate_compute_queue_format(queue);
-    auto result=include_imem?prepare_program_images(program.queues,source_base,program.hardware.mxms_per_hemisphere):std::vector<ProgramQueueImage>{};
+    auto result=include_imem?prepare_program_images(program.queues,source_base,program.hardware.mxms_per_hemisphere,
+        !program.routing_descriptors.empty()):std::vector<ProgramQueueImage>{};
+#if FTLPU_DETAILED_DMA
+    // Only reorder independent iMEM destinations, never the transport,
+    // control, native compute or event partitions. Issue long chains early
+    // and interleave by the cumulative load on each physical write port.
+    if (result.size() > 4 && source_base % hw::kPhysicalVectorBytes == 0 &&
+        std::ranges::none_of(result, [](const auto& x){return x.descriptor.wait_for_previous;})) {
+        std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b){
+            return a.descriptor.word_count() > b.descriptor.word_count();
+        });
+        std::array<std::size_t,4> work{};
+        std::vector<std::pair<std::size_t,std::size_t>> order;
+        for (std::size_t i=0; i<result.size(); ++i) {
+            const auto& d = result[i].descriptor;
+            auto& load = work.at(ProgramLoader::owner(d));
+            order.emplace_back(load,i);
+            load += d.word_count() + hw::config::kProgramLoadImemWriteCommitLatencyCycles;
+        }
+        std::sort(order.begin(),order.end());
+        auto original = std::move(result);
+        result.clear();
+        auto address = source_base;
+        for (auto [priority,i] : order) {
+            auto& item = original[i];
+            item.descriptor.source_address = address;
+            address += item.descriptor.vector_count()*hw::kPhysicalVectorBytes;
+            result.push_back(std::move(item));
+        }
+    }
+#endif
     if(!result.empty()) {const auto& last=result.back().descriptor;source_base=last.source_address+last.vector_count()*hw::kPhysicalVectorBytes;}
     auto encoded=std::make_unique<InstructionControlUnit>();
     if(include_imem) load_transport_queue_programs_into_icu(program.transport_queues,*encoded);
@@ -1084,8 +1116,10 @@ std::vector<ProgramQueueImage> prepare_program_images(const BinaryProgram& progr
 std::size_t load_queue_programs_into_icu(
     const std::vector<QueueProgram>& queues,
     InstructionControlUnit& icu,
-    std::size_t logical_mxms_per_hemisphere, const BinaryProgram* control_program, bool prime_frontends)
+    std::size_t logical_mxms_per_hemisphere, const BinaryProgram* control_program, bool prime_frontends,
+    bool preserve_record_indices)
 {
+    preserve_record_indices |= control_program && !control_program->routing_descriptors.empty();
     for (const auto& source_queue : queues) {
         validate_compute_queue_format(source_queue);
         // Independent Macro QueueMode: runtime writes the physical 96/128-bit
@@ -1093,7 +1127,7 @@ std::size_t load_queue_programs_into_icu(
         // Packed .ftlpu images are reused bit-for-bit unless relocation has
         // invalidated the cached image.
         if (load_raw_macro_queue(
-                source_queue, icu, logical_mxms_per_hemisphere))
+                source_queue, icu, logical_mxms_per_hemisphere, preserve_record_indices))
             continue;
 
         const auto& queue = source_queue;
@@ -1102,6 +1136,15 @@ std::size_t load_queue_programs_into_icu(
         const std::size_t queue_index = physical_queue_index(
             queue.kind, queue.index, logical_mxms_per_hemisphere);
         validate_queue_index(queue.kind, queue_index);
+        if (const auto packed = compact_sxm_queue(queue, preserve_record_indices); !packed.empty()) {
+            const auto side = static_cast<Hemisphere>(queue_index);
+            for (const auto& word : packed) {
+                if (queue.kind == QueueKind::SxmTranspose)
+                    icu.sxm_transpose_iq(side).append_program(word);
+                else icu.sxm_permute_iq(side).append_program(word);
+            }
+            continue;
+        }
         for (std::size_t command_index = 0;
              command_index < queue.commands.size(); ++command_index) {
             const auto& command = queue.commands[command_index];

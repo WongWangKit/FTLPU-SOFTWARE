@@ -171,7 +171,10 @@ private:
     void execute_invocation(std::size_t index, std::size_t drain_cycles, bool await_quiescence);
     enum class LaunchKind { Standalone, IntermediateBlock, FinalBlock };
     void execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
-                        std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding);
+                        std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding,
+                        BinaryProgram* linkedBlock = nullptr, const BinaryProgram* nextBlock = nullptr);
+    void prepare_block_lookahead(std::size_t index, const BinaryProgram& current,
+                                 const BinaryProgram& next);
     struct DeviceValue {
         BinaryBinding binding{};
         std::uint64_t target_abi{0};
@@ -195,6 +198,7 @@ private:
         bool trace_recorded{false};
         bool ready_before_execution{false};
         bool inter_invocation_lookahead{false};
+        bool block_lookahead{false};
         std::optional<std::uint32_t> model_page_index{};
     };
 

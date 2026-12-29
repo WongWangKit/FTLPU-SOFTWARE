@@ -66,7 +66,7 @@ std::vector<WeightResidencyRegion> binding_regions(
         const auto parts = nmx2_page_partition(binding, pagePlacement);
         std::vector<WeightResidencyRegion> regions;
         for (std::uint32_t i = 0; i < parts.size(); ++i)
-            regions.push_back({bank, binding.hemisphere_mask, binding.page_storage_slices[i],
+            regions.push_back({bank, binding.hemisphere_mask, binding.page_storage_slices[pagePlacement.slice_group_base + i],
                 0, parts.rows(i), false});
         return regions;
     }

@@ -54,6 +54,8 @@ native::ProjectionTask decodeStage(DictionaryAttr cfg, native::ResidentMxmPorts 
     }
     p.int8_weight=flag(cfg,"quantized");
     p.ping_pong=number(cfg,"weight_buffers")==2;
+    if (auto cold=cfg.getAs<IntegerAttr>("dma_prefix_rows"))
+        p.dma_prefix_rows=U(cold.getInt());
     p.rhs_transposed=cfg.getAs<StringAttr>("weight_layout").getValue()=="nk";
     p.bf16_output=flag(cfg,"bf16_output");
     p.rhs_scale=cfg.getAs<FloatAttr>("rhs_scale").getValue().convertToFloat();
@@ -76,7 +78,20 @@ native::ProjectionTask decode(device::TaskView op) {
     auto result=decodeStage(cfg,streams(cast<DictionaryAttr>(op.getRoutes()[0])),U(number(cfg,"unit")));
     auto &p=result.spec;
     p.activation=placement(cast<ArrayAttr>(op.getInputPorts()[0]));
-    p.weight=placement(cast<ArrayAttr>(op.getInputPorts()[1]));
+    auto rhs=cast<ArrayAttr>(op.getInputPorts()[1]);
+    p.weight=placement(rhs);
+    if (auto width=cfg.getAs<IntegerAttr>("weight_page_slices")) {
+        const auto slices=cast<DictionaryAttr>(rhs[0]).getAs<DictionaryAttr>("placement")
+            .getAs<DenseI64ArrayAttr>("slices");
+        if (!slices || width.getInt()!=rt::Nmx2Page::max_slices ||
+            slices.size()!=2*width.getInt() || result.plan.page_count()<2 || !AxiProfile::distributed)
+            throw std::invalid_argument("invalid resident MatMul DMA buffers");
+        for (unsigned i=0;i<slices.size();++i)
+            if (slices[i]!=p.weight.slice+i)
+                throw std::invalid_argument("non-contiguous resident MatMul buffers");
+        p.page_slices=U(width.getInt());
+        p.alternate_slice=p.weight.slice+p.page_slices;
+    }
     p.result=placement(op.getOutputPorts());
     if (p.int8_weight) p.scale=placement(cfg.getAs<ArrayAttr>("scale"));
     return result;

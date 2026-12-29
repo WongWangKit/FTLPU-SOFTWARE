@@ -5,6 +5,7 @@
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/ffn_graph.hpp"
 #include "ftlpu/compiler/Target/native_projection.hpp"
 #include "mlir/IR/Builders.h"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 
 namespace ftlpu::compiler::plan {
@@ -167,6 +168,14 @@ mlir::DictionaryAttr planResidentMatmuls(mlir::func::FuncOp f, const PlanPassOpt
         auto field=[&](StringRef k,int64_t v){stage.set(k,b.getI64IntegerAttr(v));};
         field("m",op.getMAttr().getInt()); field("k",op.getKAttr().getInt()); field("n",op.getNAttr().getInt());
         field("page_rows",plan.page_rows); field("pages",plan.page_count());
+        // For long chains, overlap the back of the cold page with its front.
+        // Preserve full N panels unless the existing plan owns a split-K ACC.
+        // A two-page chain already has just one lookahead, avoid an extra load.
+        if (quant && AxiProfile::distributed && plan.page_count() > 2) {
+            const auto unit=plan.split_k ? int64_t(mm::tile) : layout.panel_rows();
+            const auto prefix=plan.page_rows/(2*unit)*unit;
+            if (prefix) field("dma_prefix_rows",prefix);
+        }
         field("stripe_rows",plan.row_capacity); field("k_tiles_per_page",plan.k_tiles_per_page);
         field("local_units",plan.local_units);
         const auto panels=plan.page_rows/mm::tile;
@@ -292,6 +301,12 @@ LogicalResult verifyResidentMatmuls(ModuleOp module, Attribute attr) {
             if (!quant && scale.getValueAsDouble()!=1.0)
                 return module.emitError("NMX2 BF16 direct weights require unit rhs_scale");
             const mm::WeightLayout layout({m,k,n,mm::tile});
+            if (auto cold=stage.getAs<IntegerAttr>("dma_prefix_rows")) {
+                const auto unit=split ? int64_t(mm::tile) : layout.panel_rows();
+                if (!quant || !AxiProfile::distributed || unit<=0 || cold.getInt()<=0 ||
+                    cold.getInt()>=page || cold.getInt()%unit || number(stage,"pages")<=2)
+                    return module.emitError("invalid resident DMA prefix");
+            }
             if (buffers<1 || buffers>2 || scratch>m || (!ffn && scratch!=m) || number(stage,"local_units")!=1 ||
                 (quant && k%mm::tile) || page<=0 || page%mm::tile || page>layout.weight_rows() ||
                 number(stage,"pages")!=1+(layout.weight_rows()-1)/page ||

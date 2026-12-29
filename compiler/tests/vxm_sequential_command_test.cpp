@@ -28,6 +28,29 @@ int main() try
     if (rows != 1 || decoded.runs.size() != 2 || encode_vxm_program_image(decoded, rows) != words ||
         decoded.runs[1].start != 1024 || decoded.runs[0].command.resident.count != 32)
         throw std::runtime_error("NVX1 launch or repeat changed");
+    if (!(words[2] & kVxmDictionary) || words.size() != 31)
+        throw std::runtime_error("expected one shared template and an outer run");
+    const auto plain = encode_plain_vxm_image(program);
+    if (plain.size() != 53 || encode_plain_vxm_image(decode_vxm_program_image(plain).first) != plain)
+        throw std::runtime_error("legacy NVX1 changed");
+    VxmProgramQueue queue;
+    queue.install_image(words);
+    queue.launch();
+    for (unsigned i=0; i<=1024; ++i) {
+        const auto op = queue.tick(true);
+        if (bool(op) != (i==32 || i==1024) ||
+            (op && (!op->resident.accumulate || op->resident.count != 32)))
+            throw std::runtime_error("VXM outer reduction boundary changed");
+    }
+    if (!queue.done()) throw std::runtime_error("outer call did not retire");
+    for (auto period : {0u, 496u, UINT32_MAX}) {
+        auto invalid = words;
+        invalid.back() = period;
+        rejects([&] { queue.install_image(invalid); });
+    }
+    auto wrongId = words;
+    wrongId[29] |= 1u;
+    rejects([&] { queue.install_image(wrongId); });
     auto bad = words;
     bad.pop_back();
     rejects([&] { (void)decode_vxm_program_image(bad); });

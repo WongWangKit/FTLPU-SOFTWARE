@@ -85,7 +85,7 @@ inline void validate_expert_template_program(const BinaryProgram &p) {
           }
           auto icu = std::make_unique<InstructionControlUnit>();
           load_queue_programs_into_icu(
-              {*program}, *icu, p.hardware.mxms_per_hemisphere, nullptr, false);
+              {*program}, *icu, p.hardware.mxms_per_hemisphere, nullptr, false, true);
           icu->visit_program_queue(
               static_cast<IcuMacroQueueKind>(target.kind), target.index, false,
               [&](auto &q) {

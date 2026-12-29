@@ -1,5 +1,6 @@
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/device_schedule.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_mxm_programs.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
 #include "ftlpu/compiler/Transforms/passes.hpp"
 
@@ -363,6 +364,15 @@ public:
         }
         if(getOperation()->hasAttr("ftlpu.device_schedule")){
             if(mlir::failed(device::verify(getOperation())))signalPassFailure();
+            return;
+        }
+        try {
+            llvm::SmallVector<schedule::NativeW8TileOp> tiles;
+            getOperation().walk([&](schedule::NativeW8TileOp op) { tiles.push_back(op); });
+            (void)schedule::native_mxm_programs(tiles);
+        } catch (const std::exception& e) {
+            getOperation().emitError("NMX2 Schedule validation failed: ") << e.what();
+            signalPassFailure();
             return;
         }
         ScheduleVerifier verifier(getOperation());

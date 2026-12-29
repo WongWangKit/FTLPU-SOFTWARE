@@ -1750,37 +1750,32 @@ def matrix_result_routes(path, icu):
     elif assignment not in ((44, 40, 44, 40), (44, 40, 44, 32)):
         raise ValueError("invalid MAX result routes")
 
-    counts, backends, issued = Counter(), Counter(), Counter()
-    for run in rows(icu/"native_mxm_runs.csv"):
+    from native_icu_export_check import _check_mxm_runs
+    backends, issued = Counter(), Counter()
+    records = list(rows(icu/"native_mxm_runs.csv"))
+    for u, count in capacities.items():
+        start = cursors[u]
+        cursor = start
+        for _ in range(count):
+            header, = struct.unpack_from("<I", image, cursor)
+            cursor += 8 + 4*((header >> 5) & 7).bit_count()
+            if header >> 31:
+                ext, = struct.unpack_from("<I", image, cursor)
+                cursor += 8 + 4*((ext >> 30) & 1)
+        _check_mxm_runs(image[start-48:cursor], u, [r for r in records if int(r["unit"]) == u])
+    for run in records:
         u = int(run["unit"])
         if (routes.get(u) != int(run["result_stream"]) or int(run["weight_q_stream"]) != 24+2*(u%2)
                 or (int(run["rows"]), int(run["weight_buffer"])) != (1, 0)):
             raise ValueError("MXM result route differs from NMX2")
-        # Read the native macro itself. The task-level buffer flag is not
-        # the per-run bank selector carried in Load and Compute.
-        cursor = cursors[u]
-        word, launch = struct.unpack_from("<II", image, cursor)
-        cursor += 8
-        stream = ("compute", "load", "parameter", "dequant", "backend").index(run["stream"])
-        if (counts[u] != int(run["run"]) or (word & 31) != stream or word >> 8 != int(run["command_word"])
-                or launch != int(run["start"]) or int(run["task_weight_buffer"]) or int(run["per_token"])):
-            raise ValueError("MXM command differs from native image")
-        for flag, key, default in ((32, "count", 1), (64, "interval", 1), (128, "address_step", 0)):
-            value = default
-            if word & flag:
-                value, = struct.unpack_from("<i" if flag == 128 else "<I", image, cursor)
-                cursor += 4
-            if value != int(run[key]):
-                raise ValueError("MXM macro repetition differs from native image")
-        cursors[u] = cursor
-        counts[u] += 1
+        if int(run["task_weight_buffer"]) or int(run["per_token"]):
+            raise ValueError("unexpected task-relative MXM command")
+        launch = int(run["start"])
         if run["stream"] in ("load", "compute"):
             issued[u, run["stream"], launch, int(run["effective_weight_buffer"])] += 1
         if run["stream"] == "backend":
             backends[u, int(run["start"]), int(run["count"]), run["backend_op"],
                      bool(int(run["command_word"]) & 8192)] += 1
-    if counts != capacities:
-        raise ValueError("incomplete NMX2 ICU export")
     for line in text_file(path/"decoder_layer.schedule.mlir").splitlines():
         if "ftlpu.schedule.native_w8_tile {" not in line:
             continue

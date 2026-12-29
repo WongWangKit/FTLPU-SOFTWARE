@@ -33,6 +33,9 @@ struct NativeProjection {
     std::uint32_t k_panels = 0;
     // Number of adjacent West slices reserved for a paged INT8 plane.
     std::uint32_t page_slices = 1;
+    // Same bank, a separate group of MEM queues. One entry per odd page.
+    std::optional<std::uint32_t> alternate_slice{};
+    std::uint32_t dma_prefix_rows = 0;
 };
 
 // Embedded pages (e.g. CSA2) already have resident operands and own their IO.

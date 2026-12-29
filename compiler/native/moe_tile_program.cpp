@@ -393,6 +393,8 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
     projection(1, 4, 48, 0, down, group, true);
     load = down + span;
   }
+  compress_mxm(ctx, east);
+  compress_mxm(ctx, west);
   descriptor.mxm_programs = {std::move(east), std::move(west)};
   descriptor.vxm_program = std::move(vxm);
 }

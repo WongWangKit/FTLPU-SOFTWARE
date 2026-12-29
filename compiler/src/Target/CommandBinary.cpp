@@ -458,8 +458,7 @@ StreamReleaseSummary stream_release_cycles(
         const auto config = mxm_program_config(p);
         for (const auto& run : p.runs) {
             if (lastPagedConsumer && run.start >= *lastPagedConsumer) continue;
-            const int64_t count = int64_t(run.count) * (run.per_token ? image.rows : 1);
-            const int64_t end = run.start + (count - 1) * run.interval;
+            const int64_t end = mxm_run_end(run, image.rows);
             switch (run.stream) {
             case MxmStream::Compute:
                 markRange(rtl::ComputeInstruction::decode(run.word).activation_stream, 2, end);

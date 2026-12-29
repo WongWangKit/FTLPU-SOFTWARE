@@ -27,11 +27,14 @@ def verify(args, root):
                     subprocess.run([args.exporter, root / f"{name}.ftlpu", case / "icu"], check=True)
                     with (case / "icu/native_mxm_runs.csv").open(newline="") as stream:
                         runs = list(csv.DictReader(stream))
-                    for kind in ("load", "compute"):
-                        ids = [int(r["effective_weight_buffer"]) for r in runs if r["stream"] == kind]
-                        assert ids == [i % buffers for i in range(4)], (name, kind, ids)
-                    ops = [r["backend_op"] for r in runs if r["stream"] == "backend"]
-                    assert ops == ["Store", "AccOut"] * 2, (name, ops)
+                    def expand(kind, field):
+                        return [r[field] for r in runs if r["stream"] == kind
+                                for _ in range(int(r["count"]))]
+                    for kind, rows in (("load", 1), ("compute", 3)):
+                        ids = list(map(int, expand(kind, "effective_weight_buffer")))
+                        assert ids == [i % buffers for i in range(4) for _ in range(rows)], (name, kind, ids)
+                    ops = expand("backend", "backend_op")
+                    assert ops == (["Store"] * 3 + ["AccOut"] * 3) * 2, (name, ops)
                 print(f"PASS {name} width={width}", flush=True)
 
 

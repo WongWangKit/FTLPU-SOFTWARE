@@ -7,6 +7,7 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/IR/PatternMatch.h"
 #include <numeric>
+#include "ftlpu/software/runtime/nmx2_page.hpp"
 
 namespace ftlpu::compiler::tensor {
 using namespace mlir;
@@ -107,13 +108,20 @@ void bindResidentMatmuls(mlir::func::FuncOp f,mlir::DictionaryAttr selected,int6
         const auto index=cast<BlockArgument>(op.getRhs()).getArgNumber()-1;
         auto stage=cast<DictionaryAttr>(stages[index]);
         const auto role=stage.getAs<StringAttr>("role").getValue();
-        auto w=ports.allocate((role+"_weight").str(),flag(stage,"quantized")?1:2,
-            number(stage,"page_rows"),weightStart+2*index,std::max<int64_t>(weightBank,0),false,true);
+        constexpr auto width=software::runtime::Nmx2Page::max_slices;
+        const bool buffered=number(stage,"pages")>1 && flag(stage,"quantized") &&
+            mem.banks_per_slice>=2 &&
+            mem.slices_per_hemisphere-weightStart>=int64_t(2*width*count) &&
+            software::runtime::nmx2_prefetch_routes(model->streams().c2c_streams_per_direction).size()==width;
+        const auto bank=std::max<int64_t>(weightBank,0);
+        auto w=ports.allocate((role+"_weight").str(),buffered?2*width:flag(stage,"quantized")?1:2,
+            number(stage,"page_rows"),weightStart+(buffered?2*width:2)*index,bank,false,true);
         NamedAttrList config(stage);
+        if (buffered) config.set("weight_page_slices",b.getI64IntegerAttr(width));
         config.set("mxm_streams",selected.get("mxm_streams"));
         if (flag(stage,"quantized"))
             config.set("scale",ports.allocate((role+"_scale").str(),4,1,
-                weightStart+(ffn?2*(count+1)+4*index:2),0,false,true));
+                weightStart+(ffn?2*(count+1)+4*index:2),buffered?1-bank:0,false,true));
         config.set("unit",b.getI64IntegerAttr(mm::UnitMap{hw::kMxmsPerHemisphere,
             number(stage,"local_units")}.unit(1)));
         b.setInsertionPoint(op);

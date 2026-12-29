@@ -25,7 +25,8 @@ def native_images(icu, rows, trace, frames):
     streams = ("compute", "load", "parameter", "dequant", "backend")
     trains = defaultdict(list)
     for op in rows(icu/"native_mxm_runs.csv"):
-        trains[int(op["unit"])].append(op)
+        if not int(op.get("outer_index", 0)):
+            trains[int(op["unit"])].append(op)
     require(set(trains) == set(range(4)), "missing NMX2 unit")
     images = []
     for u in range(4):
@@ -42,11 +43,19 @@ def native_images(icu, rows, trace, frames):
             if op["stream"] == "backend":
                 require(op["backend_op"] == ("DirectOut", "Store", "AccStore", "AccOut")[cmd & 3],
                         "incorrect Backend type")
-            words.extend((stream | (32 if n > 1 else 0) | (128 if step else 0) | cmd << 8, int(op["start"])))
+            outer = int(op.get("outer_count", 1))
+            words.extend((stream | (32 if n > 1 else 0) | (128 if step else 0) |
+                          cmd << 8 | (outer > 1) << 31, int(op["start"])))
             if n > 1:
                 words.append(n)
             if step:
-                words.append(step)
+                words.append(step & 0xffffffff)
+            if outer > 1:
+                stride = int(op["outer_address_step"])
+                words.extend((outer | (stride != 0) << 30 | int(op["outer_buffer_toggle"]) << 31,
+                              int(op["outer_interval"])))
+                if stride:
+                    words.append(stride & 0xffffffff)
         raw = struct.pack(f"<{len(words)}I", *words)
         require(raw == (icu/f"NMX2_{u}.bin").read_bytes(), "NMX2 export differs from raw runs")
         images.append(struct.pack("<III", 1, u, len(words))+raw)

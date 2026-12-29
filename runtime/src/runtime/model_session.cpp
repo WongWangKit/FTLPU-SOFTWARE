@@ -17,7 +17,7 @@
 #include "stored_ddr_binding.hpp"
 #include "weight_ddr_layout.hpp"
 #include "weight_preload.hpp"
-#include "ftlpu/software/runtime/native_projection.hpp"
+#include "ftlpu/software/runtime/nmx2_lookahead.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 
 #include <algorithm>
@@ -1778,6 +1778,18 @@ void ModelSession::prepare_executable_weight_pages(
     lookahead_model_weight_transfer_.reset();
     for (ExecutableWeightTransfer &transfer :
          executable_weight_transfers_) {
+      if (transfer.block_lookahead) {
+        if (!transfer.ready_before_execution || !transfer.actual_ready_cycle ||
+            !std::ranges::equal(transfer.uses, program.weight_page_uses,
+                [](const auto& a, const auto& b) {
+                  return a.binding_index == b.binding_index && a.page_index == b.page_index &&
+                         a.bank == b.bank && a.release_cycle == b.release_cycle;
+                }))
+          throw std::logic_error("native prefetch consumer does not match committed pages");
+        // The fence refers to the preceding ICU generation, never rearm it.
+        transfer.launch_event_tag = 0;
+        stats_.weight_page_hidden_prefetches += transfer.uses.size() - 1;
+      }
       transfer.inter_invocation_lookahead = false;
       if (transfer.plan.pre_execution && transfer.ready_before_execution)
         ++stats_.weight_page_hidden_prefetches;
@@ -1929,6 +1941,55 @@ void ModelSession::execute_executable_weight_preloads(const BinaryProgram& progr
       }
     }
   }
+}
+
+// Disjoint MEM queues can run alongside the current Macro. The compiler
+// bound two alternating groups and the previous generation has drained.
+void ModelSession::prepare_block_lookahead(std::size_t index, const BinaryProgram& current,
+                                           const BinaryProgram& next) {
+  const auto fragments = nmx2_lookahead(current.bindings, current, next);
+  if (fragments.empty() || has_compiler_mem_sync(current)) return;
+  const auto& invocation = package_.invocations.at(index);
+  for (const auto& use : next.weight_page_uses)
+    if (indexed_weights_.contains(find_input_ref(invocation, use.binding_index).value)) return;
+  BinaryProgram consumer = next;
+  consumer.bindings = current.bindings;
+  auto transfers = build_executable_weight_pages(consumer, invocation);
+  if (transfers.empty()) throw std::logic_error("missing native prefetch destinations");
+  auto batch = std::move(transfers.front());
+  for (std::size_t i = 1; i < transfers.size(); ++i) {
+    const auto& part = transfers[i];
+    if (!part.plan.pre_execution || part.plan.page_index != batch.plan.page_index ||
+        part.plan.bank != batch.plan.bank)
+      throw std::logic_error("incompatible native page batch");
+    batch.uses.insert(batch.uses.end(), part.uses.begin(), part.uses.end());
+    batch.page.segments.insert(batch.page.segments.end(), part.page.segments.begin(), part.page.segments.end());
+    for (std::size_t side = 0; side < hw::kHemispheres; ++side)
+      batch.plan.bytes[side] += part.plan.bytes[side];
+  }
+  if (!batch.plan.pre_execution || batch.uses.size() != next.weight_page_uses.size() ||
+      batch.page.segments.size() != fragments.size())
+    throw std::logic_error("native prefetch does not match the bound fragments");
+  auto packed = std::move(batch.page.segments);
+  batch.page.segments.clear();
+  std::uint64_t reservation = 0;
+  for (const auto& f : fragments) {
+    const auto it = std::ranges::find_if(packed, [&](const auto& s) {
+      return s.hemisphere == Hemisphere::West && s.slice == f.slice &&
+             s.bank == f.bank && s.vector_count == f.rows && !s.base_row;
+    });
+    if (it == packed.end()) throw std::logic_error("missing native prefetch fragment");
+    batch.page.segments.push_back(*it);
+    reservation = std::max<std::uint64_t>(reservation, f.rows);
+  }
+  // Count MEM issue slots only. The fence checks real synchronized writes.
+  batch.page.fabric_streams = nmx2_prefetch_routes(current.hardware.c2c_streams_per_direction);
+  batch.plan.start_cycle = 0;
+  batch.plan.transfer_end_cycle = reservation;
+  batch.inter_invocation_lookahead = true;
+  batch.block_lookahead = true;
+  lookahead_executable_weight_transfers_.push_back(std::move(batch));
+  lookahead_invocation_index_ = index;
 }
 
 void ModelSession::prepare_executable_weight_lookahead(
@@ -2150,7 +2211,7 @@ void ModelSession::schedule_executable_weight_pages(BinaryProgram &program) {
     transfer.plan.start_cycle = transfer.fence.scheduled_start_cycle;
     transfer.plan.transfer_end_cycle =
         transfer.fence.scheduled_end_cycle;
-    ++stats_.weight_page_prefetches;
+    stats_.weight_page_prefetches += transfer.block_lookahead ? transfer.uses.size() : 1;
     for (const C2cWeightSegment &segment : transfer.page.segments)
       stats_.weight_page_prefetch_bytes +=
           static_cast<std::size_t>(segment.vector_count) *
@@ -2535,7 +2596,9 @@ void ModelSession::record_weight_page_trace(
            << " transport_ready=" << transportReady
            << " actual_ready=" << *transfer.actual_ready_cycle
            << " phase=";
-    if (transfer.inter_invocation_lookahead)
+    if (transfer.block_lookahead)
+      detail << "block_lookahead";
+    else if (transfer.inter_invocation_lookahead)
       detail << "inter_invocation_lookahead";
     else if (transfer.plan.pre_execution)
       detail << "pre_execution";
@@ -2556,7 +2619,7 @@ void ModelSession::record_weight_page_trace(
     else
       detail << (transfer.fence.scheduled_start_cycle < transfer.plan.ready_cycle
                      ? "overlap" : "serialized");
-    if (transfer.plan.pre_execution && !transfer.inter_invocation_lookahead &&
+    if (transfer.plan.pre_execution && (transfer.block_lookahead || !transfer.inter_invocation_lookahead) &&
         transportReady > *transfer.actual_start_cycle)
       detail << " payload_bytes_per_cycle=" << double(transfer.plan.bytes[side]) /
                     double(transportReady - *transfer.actual_start_cycle);
@@ -3146,7 +3209,7 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     throw std::invalid_argument("native blocks require C2C and complete native launches");
   validate_native_blocks(program);
   last_linked_program_ = std::move(program);
-  const auto& blocks = last_linked_program_->native_blocks;
+  auto& blocks = last_linked_program_->native_blocks;
   if (const char *path = std::getenv("FTLPU_SESSION_DIAGNOSTIC_PROGRAM"))
     write_last_linked_program(path);
   if (std::getenv("FTLPU_SESSION_LINK_ONLY")) return;
@@ -3156,7 +3219,8 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
     const bool last = i + 1 == blocks.size();
     execute_launch(index, std::move(block),
                    last ? LaunchKind::FinalBlock : LaunchKind::IntermediateBlock,
-                   last ? drain_cycles : 0, !last || await_quiescence, false);
+                   last ? drain_cycles : 0, !last || await_quiescence, false,
+                   &blocks[i], last ? nullptr : &blocks[i+1]);
   }
 }
 
@@ -3277,7 +3341,8 @@ std::uint64_t ModelSession::instruction_image_base(const BinaryProgram& program)
 }
 
 void ModelSession::execute_launch(std::size_t index, BinaryProgram program, LaunchKind kind,
-                                  std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding) {
+                                  std::size_t drain_cycles, bool await_quiescence, bool finalQueueEncoding,
+                                  BinaryProgram* linkedBlock, const BinaryProgram* nextBlock) {
   const bool blocked = kind != LaunchKind::Standalone;
   const auto &invocation = package_.invocations[index];
   const auto &invocation_plan = memory_plan_.invocations.at(index);
@@ -3300,8 +3365,15 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
     runtime_.configure_execution_trace_segment(traceOrigin,
                                                execution_trace_has_segment_);
   if (weight_pager_) {
+    if (nextBlock) prepare_block_lookahead(index, program, *nextBlock);
     if (!blocked) prepare_executable_weight_lookahead(index, program);
     schedule_executable_weight_pages(program);
+    if (linkedBlock && !lookahead_executable_weight_transfers_.empty()) {
+      if (program.max_cycle != linkedBlock->max_cycle)
+        throw std::logic_error("native prefetch exceeds scheduled block");
+      // Keep the actual linked MEM, DMA and RX queues in the ICU export.
+      linkedBlock->queues = program.queues;
+    }
     if (program.common_barrier_protocol) {
       // All run-time barriers and future SRAM replacement instances must be
       // known and validated before even the initial weight DMA may start.
@@ -3584,6 +3656,27 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
       if (instructionLoadCycles)
         runtime_.record_execution_trace_interval(0, instructionLoadCycles, "ICU.ProgramLoad",
             "bytes=" + std::to_string(load.dma_bytes));
+#if FTLPU_DETAILED_DMA
+      // All timestamps are offsets from the same request, not additive stalls.
+      for (const auto& im : load.images) {
+        if (!im.first_ddr_request || !im.image_committed) continue;
+        const auto offset = [&](const auto& stamp) {
+          return stamp ? std::to_string(*stamp - *load.request_accepted) : "-";
+        };
+        std::ostringstream detail;
+        detail << "chain=" << im.chain << " storage=" << unsigned(im.image.storage)
+               << " kind=" << unsigned(im.image.kind) << " queue=" << im.image.queue_index
+               << " bytes=" << im.dma_bytes << " words=" << im.written_words
+               << " request=" << offset(im.first_ddr_request)
+               << " first_data=" << offset(im.first_data_return)
+               << " source_done=" << offset(im.source_done)
+               << " first_write=" << offset(im.first_write_accepted)
+               << " last_write=" << offset(im.last_write_accepted)
+               << " commit=" << offset(im.image_committed);
+        runtime_.record_execution_trace_interval(*im.first_ddr_request - *load.request_accepted,
+            *im.image_committed - *load.request_accepted, "ICU.ImageLoad", detail.str());
+      }
+#endif
       if (instructionStartupCycles > instructionLoadCycles)
         runtime_.record_execution_trace_interval(instructionLoadCycles, instructionStartupCycles,
             "ICU.ProgramStart", "prime_cycles=" + std::to_string(runtime_.instruction_prefill_cycles()));
