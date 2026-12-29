@@ -85,5 +85,7 @@ add_subdirectory(runtime)
 add_subdirectory(compiler/native)
 option(FTLPU_BUILD_COMPILER "Build the LLVM/MLIR compiler" ON)
 if(FTLPU_BUILD_COMPILER)
+    # LLVM's platform checks compile C probes even for the C++ MLIR backend.
+    enable_language(C)
     add_subdirectory(compiler)
 endif()
