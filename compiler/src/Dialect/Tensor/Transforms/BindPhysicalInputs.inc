@@ -28,6 +28,11 @@ void savePhysicalInputs(mlir::func::FuncOp fn, mlir::DictionaryAttr zero,
     image.fields.set("argument", image.pack(t.constant));
     image.fields.set("offset", image.pack(t.sourceOffset));
     image.fields.set("contiguous", image.pack(t.sourceContiguous));
+    // Preserve a compact, explicit column binding across Stream replay.
+    // Keep the field optional for previously exported physical graphs.
+    if(!t.sourceContiguous && t.sourceView.size()<=128 &&
+       t.sourceView.rfind("/columns@",0)==0)
+      image.fields.set("column_view",s.b.getStringAttr(t.sourceView));
     image.fields.set("payload", s.b.getStringAttr(llvm::StringRef(
                                     reinterpret_cast<const char *>(t.data.data()), t.data.size())));
     images.push_back(image.dict());

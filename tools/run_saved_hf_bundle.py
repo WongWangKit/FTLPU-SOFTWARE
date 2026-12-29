@@ -63,8 +63,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--device-build", type=Path, help="execute compiled row calls on CModel")
+    parser.add_argument("--target-config", type=Path)
+    parser.add_argument("--output", type=Path, help="new device evidence directory")
+    parser.add_argument("--row-output-starts", help="select exact output stripe starts, e.g. 0,14720")
+    parser.add_argument("--reuse-row-executions", type=Path, metavar="PREVIOUS_OUTPUT",
+                        help="verify and reuse complete calls from a trusted local run, execute missing calls")
     args = parser.parse_args()
-    result = run_saved_bundle(args.bundle)
+    if args.reuse_row_executions is not None and not args.device_build:
+        parser.error("--reuse-row-executions requires --device-build")
+    if args.row_output_starts is not None and not args.device_build:
+        parser.error("--row-output-starts requires --device-build")
+    device = (args.device_build, args.target_config, args.output)
+    if any(device) and not all(device):
+        parser.error("--device-build, --target-config and --output are required together")
+    if args.report is not None and args.report.exists():
+        parser.error("choose a new --report path")
+    if args.device_build:
+        from row_device import run_row_bundle
+        result = run_row_bundle(args.bundle, *device, output_starts=args.row_output_starts,
+                                previous=args.reuse_row_executions)
+    else:
+        result = run_saved_bundle(args.bundle)
     if args.report is not None:
         if args.report.exists():
             raise ValueError(f"Refusing to overwrite existing reuse report: {args.report}")

@@ -2,6 +2,7 @@
 
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/common_page_range.hpp"
+#include "ftlpu/software/runtime/dma_row_index.hpp"
 #include "ftlpu/software/runtime/icu_program.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
 #include "ftlpu/software/runtime/queue_transport_order.hpp"
@@ -249,7 +250,8 @@ private:
 // by SRAM row/count alone is insufficient for repeated loads into ping-pong
 // storage: the tag and launch domain identify the actual transport instance.
 inline std::map<std::pair<std::size_t, std::size_t>, std::uint32_t>
-validate_common_transport_packet_links(const BinaryProgram& program)
+validate_common_transport_packet_links(const BinaryProgram& program,
+                                       std::set<std::uint32_t>* indexedLaunches = nullptr)
 {
     using Location = std::pair<std::size_t, std::size_t>;
     std::map<Location, std::uint32_t> result;
@@ -398,6 +400,11 @@ validate_common_transport_packet_links(const BinaryProgram& program)
                 ++pc;
             } else {
                 const auto dma = C2cIcuPacketCodec::decode_dma(decode_c2c_dma_icu_packet(queue, pc));
+                // A row table can be attached to the same W8 layout as a
+                // direct read. Classify the whole launch from its packets.
+                const auto index = dma_row_index(dma);
+                if (indexedLaunches && (index.address || index.row_limit))
+                    indexedLaunches->insert(*launch);
                 if (hemisphere_index(dma.endpoint_hemisphere) != queue.index
                     || dma.lane >= program.hardware.c2c_streams_per_direction
                     || dma.direction != C2cDmaDirection::Ddr4ToC2c

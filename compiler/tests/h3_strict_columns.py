@@ -154,7 +154,7 @@ def memory_trains(icu, rows):
             edge = int(x["start_cycle"]) + (sl//4+1)*(1 if read else -1)
             if read and x["expanded_fu_issues"] == "1":
                 key = ("EW".index(side), sl, bank, int(x["start_cycle"]),
-                       int(detail["address_base"]), 32+int(sr[1:]))
+                       int(detail["address_base"]), 32+x.get(("mem","wire"), int(sr[1:])))
                 detail["ordinary_scalar"] = key in ordinary
             trains[read, side, int(sr[1:]), edge].append((sl, bank, x, detail))
     return trains, writes
@@ -362,7 +362,9 @@ def audit(icu, rows, programs, columns, names, shared=None):
                         0 <= idx < 16 and 0 <= bits < 2**32 and (source == "Immediate" or bits == 0),
                         "invalid NVX2 operand")
                 require(delay == 0, "nonzero strict NVX2 delay")
-                packed |= (SOURCES.index(source) | (idx << 2) | (int(typ == "BF16") << 6)) << shift
+                role, wire = c.get((arm, "wire"), (idx, idx))
+                require(role == idx, "wrong routed NVX2 input")
+                packed |= (SOURCES.index(source) | (wire << 2) | (int(typ == "BF16") << 6)) << shift
                 origin = c[arm+"_source_offset"]
                 if source in ("Immediate", "None"):
                     require(not origin and not idx and not hops and typ == "FP32", "invalid NVX2 literal")

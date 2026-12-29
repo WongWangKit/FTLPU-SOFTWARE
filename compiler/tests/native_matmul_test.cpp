@@ -72,6 +72,17 @@ int main() try
           band.keep_acc && band.band_columns == 4*w && band.k_tiles_per_page == 6,
           "paired K bands");
     reject([&] { band.page(0); });
+    reject([&] { band.planar_page_columns(chip.bank_rows); });
+    // One K tile allows more N panels than a full-M FP32 plane can
+    // drain to one bank. Half M needs no such split.
+    const auto wide = mm::plan(mm::WeightLayout({w,w,17*w,w},8),chip,graph);
+    const auto smallM = mm::plan(mm::WeightLayout({w/2,w,17*w,w},8),chip,graph);
+    check(!wide.split_k && !smallM.split_k &&
+          wide.columns_per_page==24*w && wide.planar_page_columns(chip.bank_rows)==12*w &&
+          smallM.planar_page_columns(chip.bank_rows)==24*w &&
+          wide.planar_page_columns(chip.bank_rows-1)==10*w &&
+          wide.planar_page_columns(w)==2*w, "N pages limited by a single planar bank");
+    reject([&] { wide.planar_page_columns(w-1); });
     chip.bank_rows = 3*w;
     check(mm::plan(striped, chip, graph).k_tiles_per_page == 3, "activation pressure");
     graph.segmented_input = true;
@@ -118,14 +129,31 @@ int main() try
                 k == 1, mm::Reduction{k == 0, k == 2}.backend(), 2, k == 2, format,
                 raw ? mm::Scale::None : mm::Scale::TileBf16});
             const auto& runs = program.runs;
-            check(runs.size() == first + (raw ? 4 : 5), "incorrect run budget");
-            if (!raw) {
-                const auto param = rtl::ParamLoadInstruction::decode(runs[first].word);
-                check(runs[first].stream == MxmStream::Parameter && param.parameter_buffer == (k == 1)
-                      && param.scale_mode == rtl::WeightScaleMode::Bf16, "scale slot");
+            // FP8 refreshes the BF16 scale for every 32 columns. The
+            // next panel follows the last group, even on wider targets.
+            const bool grouped = format == Format::Fp8E4M3Fn && w > 32;
+            const unsigned groups = grouped ? w/32 : 1;
+            const unsigned width = w/groups;
+            check(runs.size() == first + (raw ? 4 : 3 + 2*groups), "incorrect run budget");
+            const auto& load = runs[first + (!raw && !grouped)];
+            check(load.stream == MxmStream::Load && load.start == at+1 && load.count == 1,
+                  "one matrix panel per load");
+            for (unsigned g = 0; g < groups; ++g) {
+                const bool bank = !raw && ((k*groups+g)%2 != 0);
+                if (!raw) {
+                    const auto& scale = runs[grouped ? first+1+g*2 : first];
+                    const auto param = rtl::ParamLoadInstruction::decode(scale.word);
+                    check(scale.stream == MxmStream::Parameter && scale.count == 1 &&
+                          scale.start == at+g*width && param.parameter_buffer == bank &&
+                          param.scale_mode == rtl::WeightScaleMode::Bf16, "scale slot");
+                }
+                const auto& dq = runs[grouped ? first+2+g*2 : first+(raw ? 1 : 2)];
+                const auto formatWord = rtl::DequantInstruction::decode(dq.word);
+                check(dq.stream == MxmStream::Dequant && dq.start == at+1+g*width &&
+                      dq.count == width && dq.interval == 1 &&
+                      formatWord.format == format && formatWord.parameter_buffer == bank,
+                      "weight sweep");
             }
-            const auto& dq = runs[runs.size()-3];
-            check(dq.count == w && rtl::DequantInstruction::decode(dq.word).format == format, "weight sweep");
             const auto& out = runs.back();
             const auto b = rtl::BackendInstruction::decode(mxm_run_word(out, 2, false, {}), {});
             check(out.start == result.compute + mm::backend_offset() && b.address == 4 &&

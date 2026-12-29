@@ -117,6 +117,30 @@ class EntryPointTests(unittest.TestCase):
             issues = entry.check_environment(self.args,['qwen2_5_1_5b'],check_binaries=False)
         self.assertTrue(any('build=52, requested=48' in issue for issue in issues), issues)
 
+    def test_header_replays_only_supported_ddr_timing_modes(self):
+        build = self.args.build_dir
+        build.mkdir(exist_ok=True)
+        generator = self.root/'cmake/FTLPUHardwareConfig.cmake'
+        generator.parent.mkdir(exist_ok=True)
+        generator.touch()
+        cache = build/'CMakeCache.txt'
+        base = f'FTLPU_CMODEL_DIR:PATH={self.root}\nCMAKE_COMMAND:FILEPATH=cmake\n'
+
+        def invoke(argv, **kwargs):
+            flag, = [x for x in argv if x.startswith('-DFTLPU_CHECK_HEADER=')]
+            options = [x for x in argv if x.startswith('-DFTLPU_DDR_TIMING=')]
+            Path(flag.split('=', 1)[1]).write_text(' '.join(options))
+            return entry.subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(entry.subprocess, 'run', side_effect=invoke):
+            for mode in ('AUTO', 'BANKED', 'FLAT', None):
+                cache.write_text(base + (f'FTLPU_DDR_TIMING:STRING={mode}\n' if mode else ''))
+                self.assertEqual(entry.render_hardware_header(self.target, build),
+                                 '-DFTLPU_DDR_TIMING='+mode if mode else '')
+            cache.write_text(base + 'FTLPU_DDR_TIMING:STRING=UNKNOWN\n')
+            with self.assertRaisesRegex(ValueError, 'FTLPU_DDR_TIMING'):
+                entry.render_hardware_header(self.target, build)
+
     def test_doctor_allows_software_layout_changes_with_same_physical_header(self):
         header = self.args.build_dir/'generated/include/ftlpu/core/hardware_config.hpp'
         header.parent.mkdir(parents=True)

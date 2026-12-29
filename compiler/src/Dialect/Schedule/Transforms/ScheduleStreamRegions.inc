@@ -663,10 +663,25 @@
                 if(savedKv!=flashKvPreparation.end() && savedKv->second>=0 && !reusedFlashInput)
                   throw GraphSramAllocationFailure("saved Flash K/V tile lost its resident port at "+node.name+
                       " input "+std::to_string(idx)+"; return to Kernel planning");
-                if ((!projectionInput || !reusedProjectionInput) && !reusedFlashInput && !reuseHead)
+                if ((!projectionInput || !reusedProjectionInput) && !reusedFlashInput && !reuseHead) {
+                  // One inward read feeds the local tap and the peer. Free
+                  // both SR directions for the next page as soon as possible.
+                  // move() still proves format, full words and disjoint ports.
+                  llvm::SaveAndRestore<bool> restoreMulticast(s.consumerMulticast);
+#ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
+                  if (splitHead && node.inputs.size()==1 && !multicast &&
+                      weightPingPong && graphScheduleEnabled && graphScheduleBoundary.empty() &&
+                      s.target.streams().streams_per_direction==32 &&
+                      !s.deferTransportDrains && !s.pendingTransportDrain &&
+                      s.concurrentTransportStreams.empty()) {
+                    const auto paging=planner.policies.getAs<mlir::StringAttr>("ftlpu.projection_paging");
+                    s.consumerMulticast |= paging && paging.getValue()=="bandwidth";
+                  }
+#endif
                   materialize(a, p, projectionInput && node.parallel < 0 &&
                       node.projectionSolvePeer < 0 && !node.projectionConvReady &&
                       node.function->hasAttr("ftlpu.imem_drain_after"),{ni,idx});
+                }
                 if(splitHead && node.inputs.size()==1)
                   stagedHead=StagedVectorInput{a,p,&s.function.front().back(),ni,idx};
                 if(flashInput && (!reusedFlashInput || savedKv!=flashKvPreparation.end()))
@@ -1447,6 +1462,10 @@
     }
     pipelineLoadedPanels();
     foldColumnReductions();
+    auto panelColumnPairs=pairPanelColumns();
+    std::set<I> pairedCaptures;
+    pipePanelFifo(pairedCaptures);
+    auto panelQueryPlacements=pipelinePanelQueries(pairedCaptures);
     packProjectionCaptures();
     pruneSingleSideHeadReturns();
     const bool groupedIngress=pairPageIngress(true);
@@ -1467,6 +1486,8 @@
     }
     advanceTerminalPageSums(ReductionPlacement::BalanceReceivers);
     compactTerminalReductionTail();
+    recolorColumnInputs();
+    routePageBridges();
     s.b.create<mlir::func::ReturnOp>(s.loc);
     (*s.module)->setAttr("ftlpu.graph_lowering",
                          s.b.getStringAttr("native_cpp"));
@@ -1489,6 +1510,12 @@
       inputSourceReport.push_back(J{{"binding_index",i},{"logical_argument",input.constant},
           {"source_offset",input.sourceOffset},{"source_contiguous",input.sourceContiguous},
           {"shape",s.array(input.shape)},{"dtype",input.dtype}});
+      // A non-contiguous input may be a gather, a reshape or a padded
+      // column band. Only the last of these admits the shared row binder.
+      // Preserve the producer's exact typed view for that proof.
+      if(!input.sourceContiguous && input.sourceView.size()<=128 &&
+         input.sourceView.rfind("/columns@",0)==0)
+        (*inputSourceReport.back().getAsObject())["column_view"]=input.sourceView;
       if(mixedWeightSources.count(i))
         (*inputSourceReport.back().getAsObject())["panel_sources"]=std::move(mixedWeightSources.at(i));
     }
@@ -1497,6 +1524,8 @@
           {"physical_schedule",J{{"enabled",graphScheduleEnabled},
                                  {"boundary",graphScheduleBoundary},
                                  {"last_prefetch_consumer",lastPrefetchConsumer},
+                                 {"query_pipeline",std::move(panelQueryPlacements)},
+                                 {"panel_column_pairs",std::move(panelColumnPairs)},
                                  {"advanced_regions",advancedRegionCount},
                                  {"overlapping_regions",overlappingRegionCount},
                                  {"private_stream_allocations",std::move(privateStreamAllocations)},

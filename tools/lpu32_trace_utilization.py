@@ -230,12 +230,19 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
         count=sum((bits & live).bit_count() for name,bits in issue_bits.items() if name.startswith(key))
         compute_window[key.lower()+"_slot_cycles"]=count
         compute_window[key.lower()]=count/(capacity*duration) if duration else None
+    mxm_busy = vxm_busy = 0
+    for name, bits in issue_bits.items():
+        if name.startswith("MXM."):
+            mxm_busy |= bits
+        else:
+            vxm_busy |= bits
     simultaneous = issue_bits[mxms[0]]
     for name in mxms[1:]:
         simultaneous &= issue_bits[name]
     return dict(period_cycles=limit, active=active, vxm_issue_runs=vxm_runs, compute_window=compute_window,
                 input_to_output_ready=occupancy_window(active,first_input,limit),
                 all_mxms_compute_cycles=simultaneous.bit_count(),
+                mxm_vxm_compute_cycles=(mxm_busy & vxm_busy & in_session).bit_count(),
                 mxm=sum(v for k,v in active.items() if k.startswith("MXM"))/(len(mxms)*limit),
                 vxm=sum(v for k,v in active.items() if k.startswith("VXM"))/(vxm_slots*limit))
 

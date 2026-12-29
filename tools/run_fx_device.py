@@ -61,22 +61,51 @@ def _run_tasks(run, out, tools, env, package, listing, target_name):
     return _check_tasks(log, out, out, tools, env, target_name)
 
 
+def task_programs(log, out, tools, env, target_name, *, task_count=None, session=None,
+                  single_result=False):
+    """Validate observed handoffs, then export each actual device program."""
+    completed = [line.split() for line in log.splitlines() if line.startswith("completed task ")]
+    require = proof.require
+    if session is not None:
+        require(session["format"] == "row-session-v1" and len(session["calls"]) == task_count
+                and task_count > 1, "invalid invocation count")
+    require(completed and (task_count is None or len(completed) == task_count),
+            "incomplete package execution")
+    images = []
+    for i, row in enumerate(completed):
+        require(len(row) >= 6 and row[2] == str(i), f"invalid task execution {i}")
+        counters = {}
+        for field in row[3:]:
+            key, _, value = field.partition("=")
+            require(key and key not in counters and value.isdecimal(), "invalid execution counters")
+            counters[key] = int(value)
+        require(counters.get("host_operations") == counters.get("device_copies") == 0,
+                f"unexpected operation in task {i}")
+        if session is not None:
+            # All counters are cumulative in ModelSession. A held input must
+            # appear exactly once as an alias, never as a second host upload.
+            uploads = sum(x["image"] <= i for x in session["uploads"])
+            aliases = sum(x["to"] <= i for x in session["reuses"])
+            require(counters.get("device_aliases") == aliases and counters.get("host_uploads") == uploads
+                    and counters.get("host_downloads") == i+1, f"resident handoff mismatch at task {i}")
+        elif i+1 < len(completed):
+            require(counters.get("host_downloads") == 0, "host transfer before final task")
+        elif single_result:
+            require(counters.get("host_downloads") == 1, "missing terminal row result")
+        stage = out/f"task{i}"
+        executed = proof.checked_file(stage/"actual.runtime.ftlpu")
+        export_programs(_command(tools, env, stage), stage, executed, 0, target_name)
+        images.append((executed, stage/"runtime_icu_programs/index.csv"))
+    return images
+
+
 def _check_tasks(log, src, out, tools, env, target_name):
     tasks = json.loads((src/"tasks.json").read_bytes())
     proof.require(tasks, "missing device tasks")
-    completed = [line.split() for line in log.splitlines() if line.startswith("completed task ")]
-    proof.require(len(completed) == len(tasks), "incomplete package execution")
+    evidence = task_programs(log, out, tools, env, target_name, task_count=len(tasks))
     images = []
-    for i, (task, row) in enumerate(zip(tasks, completed)):
-        proof.require(row[2] == str(i) and {"host_operations=0", "device_copies=0"} <= set(row),
-                      f"invalid task execution {i}")
-        if i+1 < len(tasks):
-            proof.require("host_downloads=0" in row, "host transfer before final task")
-        stage = out/f"task{i}"
-        executed = proof.checked_file(stage/"actual.runtime.ftlpu")
-        # Each task is a separate launch with its own ingress and linked ICU program.
-        export_programs(_command(tools, env, stage), stage, executed, 0, target_name)
-        images.extend((src/task["image"], executed, stage/"runtime_icu_programs/index.csv"))
+    for task, programs in zip(tasks, evidence, strict=True):
+        images.extend((src/task["image"], *programs))
     return log, len(tasks), [src/"tasks.json", *images]
 
 

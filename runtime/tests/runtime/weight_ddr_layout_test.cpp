@@ -1,6 +1,7 @@
 // Address and packet checks only. No system, session, DMA or DDR ticks.
 #include "../../src/runtime/weight_ddr_layout.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
+#include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,12 @@ void check(bool ok, const char* what) {
 }
 
 void boundaries() {
+    const auto lanes=encodableC2cRoutes(hw::kC2cStreamsPerDirection);
+    constexpr auto demand=1000ULL*100*word;
+    check(lanes>0 && lanes<=hw::kC2cStreamsPerDirection &&
+          c2cOutputLanes(lanes,demand-1,1000,word)==1 &&
+          c2cOutputLanes(lanes,demand,1000,word)==lanes &&
+          c2cOutputLanes(0,demand-1,1000,word)==0, "TX route threshold");
     std::vector<PackedWeightSegment> seg;
     for (unsigned i = 0; i < 16; ++i)
         seg.push_back({i * 480ull * word, std::uint16_t(i / 8),

@@ -48,6 +48,39 @@ Choice best(Problem p, I rows) {
 } // namespace
 
 int main() {
+    {
+        using Clocks = ftlpu::compiler::plan::RowOutputTraffic;
+        Clocks output;
+        output.record(0,0,4,63);
+        output.record(0,0,4,2);
+        output.record(0,1,5,64);
+        require(output.batches(8,32)==3,"a single queue cannot use three TX lanes");
+        for(I slice=6;slice<=13;++slice)output.record(0,1,slice,1);
+        require(output.batches(3,32)==4,"each nonempty lane tail needs one FIFO burst");
+        output.record(1,0,4,33);
+        require(output.batches(3,32)==6 && output.batches(1,32)==12,
+                "disjoint sides, serial banks and narrow fabric");
+        rejects<std::invalid_argument>([&]{output.batches(0,32);},"no TX lane");
+        rejects<std::invalid_argument>([&]{output.batches(1,0);},"no FIFO");
+        rejects<std::invalid_argument>([&]{output.record(0,2,4,1);},"third side");
+        rejects<std::overflow_error>([&]{output.record(0,0,4,std::numeric_limits<I>::max());},
+                                    "segment accumulation overflow");
+    }
+    using Traffic = ftlpu::compiler::plan::RowSessionTraffic;
+    for (I calls=1;calls<=128;++calls) {
+        for (I group=1;group<=std::min<I>(64,calls);++group) {
+            const auto hits=Traffic::counts(calls,group);
+            I cost=0;
+            for (I i=0;i<calls;++i)
+                cost+=i%group==0 ? 17 : i==calls-1 ? 7 : 4;
+            require(hits.charge(17*calls,13,10)==cost,"warm cost at a session boundary");
+        }
+    }
+    rejects<std::invalid_argument>([]{Traffic::counts(9,0);},"zero session");
+    rejects<std::invalid_argument>([]{Traffic::counts(8,9);},"oversize session");
+    rejects<std::invalid_argument>([]{Traffic::counts(8,4).charge(15,3,1);},"negative cost");
+    rejects<std::invalid_argument>([]{Traffic::counts(4,4).charge(15,INT64_MAX,0);},"overflowed credit");
+
     // Padded H3 weights: 17 input words, 45 independently quantized words
     // per half, and the reverse projection. Two ACC contexts share 1280 rows.
     constexpr I tiles = 3 * 17 * 45;

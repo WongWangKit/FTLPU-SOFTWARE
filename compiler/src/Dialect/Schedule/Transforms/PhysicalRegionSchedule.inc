@@ -11,7 +11,8 @@ I physicalTapWait() const {
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
                                       bool anchoredWeightPage=false,bool knownPlanarRoutes=false,
-                                      bool localFifo=false) {
+                                      bool localFifo=false,bool fixedPanel=false,I panelBank=-1,
+                                      I panelRowQuantum=0) {
   PhysicalRegion region;
   const auto &topology=s.target.streams();
   const auto &units=s.target.throughput();
@@ -32,7 +33,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
   const bool productWindow=activeActivationPage>=0 && llvm::any_of(operations,[](auto *op){
     return llvm::isa<fc::schedule::NativeVxmFramesOp>(op);
   });
-  const bool nativeResident=(resident || productWindow || anchoredWeightPage) && llvm::any_of(operations,[](mlir::Operation *op){
+  const bool nativeResident=(resident || productWindow || anchoredWeightPage || fixedPanel) && llvm::any_of(operations,[](mlir::Operation *op){
     return llvm::isa<fc::schedule::NativeW8TileOp,fc::schedule::NativeVxmFramesOp>(op);
   });
   // A byte stream may be forwarded across the hemisphere boundary. Folding
@@ -82,10 +83,13 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         return fmt && fmt.getValue()=="raw_bf16" && !integer(op,"load_offset") &&
                integer(op,"tokens")==units.mxm_rows;
       });
-  // All regions sharing a calendar must use one partition of the bank.
+  // The row partition is common to every participant of a calendar.
+  // A closed panel train also knows the output word height of its dot
+  // product. Include that stride when an extent crosses a superlane
+  // group boundary. Port, queue, delay3 and flight reservations stay whole.
   const PhysicalRegion::MemoryTiming timing{
       refill,(3-1)*(I(units.tile_rows)-1),I(s.target.memory().sram_depth_rows),
-      std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum)),!pairedWindows.empty()};
+      ResourceCalendar::rowStep(units.tile_rows,physicalRowQuantum,panelRowQuantum),!pairedWindows.empty()};
   const auto mem=[&](I side,I slice,I bank,I start,I end,I lo,I hi,
                      bool reading,bool writing,bool delayed=false) {
     const bool prefetched=tiledWs && reading && !writing && end-start>=4*units.mxm_rows;
@@ -151,7 +155,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       const bool read=transfer.getOpcode()=="read";
       auto direct=op->getAttrOfType<mlir::BoolAttr>("delay3");
       mem(transfer.getHemisphere(),transfer.getSlice(),transfer.getBank().value_or(0),
-          start,end,lo,hi,read,!read,anchoredWeightPage && direct && direct.getValue());
+          start,end,lo,hi,read,!read,(anchoredWeightPage || fixedPanel) && direct && direct.getValue());
       // A local weight-stationary train retires these SR bytes at its
       // MXM input. Require every group to line up with a matching capture
       // on this hemisphere. Keep the full fabric flight for other routes.
@@ -255,7 +259,8 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
       const I tail=units.mxm_pipeline_rows+std::max(units.mxm0_accumulator_latency,units.mxm1_accumulator_latency);
       end=compute+tokens+tail;
       const auto unit=std::to_string(integer(op,"unit_id"));
-      const bool ws=resident && !pairedWindows.empty() && integer(op,"load_offset")==0 &&
+      const bool pinnedBank=fixedPanel && panelBank>=0 && panelBank<=1;
+      const bool ws=((resident && !pairedWindows.empty()) || pinnedBank) && integer(op,"load_offset")==0 &&
         fmt && fmt.getValue()=="raw_bf16" && tokens==units.mxm_rows &&
         units.mxm_weight_buffers>=2 && s.target.supports_mxm_weight_activation_overlap();
       // Dequant stages are downstream of the load issue port. Keep
@@ -266,18 +271,30 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         // Reusing the same buffer still serializes its load with the prior
         // read. Only the other buffer may be filled during computation.
         auto buffer=op->getAttrOfType<mlir::BoolAttr>("buffer");
-        region.reserveUnit("mxm.buffer."+unit+(buffer && buffer.getValue()?".1":".0"),
+        const bool slot=pinnedBank?bool(panelBank):buffer && buffer.getValue();
+        region.reserveUnit("mxm.buffer."+unit+(slot?".1":".0"),
                        start,compute+tokens);
         // Input SR flight is reserved at the MEM read. At the MXM this is a sink.
         for(I b=0;b<2;++b) {
           auto sink=[&](I id,I at,I last) {
             region.reserveStream(id+b,at,last);
           };
-          sink(integer(op,"weight_stream"),start,tiledWs?start+tokens:compute);
-          sink(integer(op,"activation_stream"),compute,compute+tokens);
+          if(pinnedBank) {
+            const I sr=b?ftlpu::rtl::Config::raw_weight_hi:ftlpu::rtl::Config::raw_weight_lo;
+            stream(sr,start,compute,Direction::Forward);
+            stream(integer(op,"activation_stream")+b,compute,compute+tokens,Direction::Forward);
+          } else {
+            sink(integer(op,"weight_stream"),start,tiledWs?start+tokens:compute);
+            sink(integer(op,"activation_stream"),compute,compute+tokens);
+          }
         }
       } else {
-        streamRange(integer(op,"weight_stream"),2,start,compute,Direction::Forward);
+        // BF16-direct operands arrive on their dedicated SR pair,
+        // irrespective of the encoded W8 parameter base.
+        if(fixedPanel && fmt && fmt.getValue()=="raw_bf16") {
+          stream(ftlpu::rtl::Config::raw_weight_lo,start,compute,Direction::Forward);
+          stream(ftlpu::rtl::Config::raw_weight_hi,start,compute,Direction::Forward);
+        } else streamRange(integer(op,"weight_stream"),2,start,compute,Direction::Forward);
         streamRange(integer(op,"activation_stream"),2,compute,compute+tokens,Direction::Forward);
       }
       // Store and AccStore retire into the local accumulator. They own the
@@ -302,6 +319,11 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         // The corresponding MEM writes carry their own reservations.
         using Timing=fc::target::NativeProjectionTiming;
         I first=compute;
+        if(pinnedBank && ws && width==4 && backend &&
+           backend.getValue()=="direct_out" && Timing::fits(s.target)) {
+          first+=Timing::resultOffset();
+          release=std::max<I>(release,first+tokens);
+        }
         if(anchoredWeightPage && !fmt && width==2 && backend &&
            backend.getValue()=="acc_out" && Timing::fits(s.target) &&
            integer(op,"load_offset")==Timing::loadOffset &&

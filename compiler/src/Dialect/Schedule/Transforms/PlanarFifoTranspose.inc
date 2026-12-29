@@ -229,8 +229,55 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
     if(free>=s.target.streams().c2c_streams_per_direction)
       rotaryPort=other;
   }
-  const I port=rotary?rotaryPort:longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
-  const I inputPort=rotary?rotaryPort:activation?22:concurrentInput?capturePort:16;
+  // A full column result feeds this FIFO while the following independent
+  // column reads its FP32 operands. The default return pair 4/5 aliases
+  // the second operand at the VXM bridge. Keep the 16/17 request, tap
+  // and forward on a separate pair. No launch or reservation is removed:
+  // the ordinary physical calendar still owns both SR directions, MEM
+  // ports and row lifetimes, as well as the SXM and VXM issue windows.
+  const bool panelReturn=[&] {
+    if(!planner.panelFifoOverlap || !planner.panelSoftmaxColumns ||
+       planner.columnQK || planner.splitMxmResults || weightPingPong ||
+       !graphScheduleEnabled || !graphScheduleBoundary.empty() ||
+       !graphRegion || graphRegion->node!=ni || !graphRegion->barrier.empty() ||
+       activeActivationPage>=0 || inResidentAttention || ni<1 ||
+       ni+1>=I(planner.nodes.size()) || streams!=32 || sourceSide ||
+       !node.gatheredFifo || !node.mirroredJoin || node.fifoPanelRows ||
+       node.activationWindow>=0 || node.deviceTaskDrain || node.drainedFifoTile ||
+       node.parallel>=0 || !node.in.empty() || node.inputs.size()!=1 ||
+       node.out.size()!=1 || rows!=word || cols!=word || value.dtype!="bf16" ||
+       value.external() || value.refs.empty() || runs.size()!=1 ||
+       runs.front().stride!=1 || runs.front().count!=word)return false;
+    const auto ref=value.refs.front();
+    if(ref.node!=ni-1 || ref.output || ref.index ||
+       !value.refs.isWholeProducer(ref,word*word))return false;
+    for(auto home:{runs.front().home,node.out.front()})
+      if(!home || text(home,"kind")!="fp16_pair_planar" ||
+         text(home,"hemisphere")!="both" || field(home,"bank_tile_rows") ||
+         slices(home).size()!=2 || home.get("planar_read"))return false;
+    for(I id:{ni-1,ni+1}) {
+      auto &v=planner.nodes[id];
+      if(!v.function || !v.function->hasAttr("ftlpu.column_rows") ||
+         v.function->hasAttr("ftlpu.imem_drain_after") || v.deviceTaskDrain ||
+         v.activationWindow>=0 || !independentRegion(v) || v.inputs.size()!=2 ||
+         v.outputs.size()!=1 || v.outputs.front().dtype!="bf16")return false;
+      for(const auto &operand:v.inputs) {
+        if(operand.dtype!="f32")return false;
+        for(auto producer:operand.refs.producers())if(producer.first>=ni-1)return false;
+      }
+    }
+    return true;
+  }();
+  // Opposite raw input words use disjoint forward and return pairs.
+  // Keep the SR at each tap and at the passive bridge on the common
+  // calendar, including the receiving side's write and route flight.
+  const bool otherIngress=planner.panelQueryPipeline && sourceSide &&
+      streams==32 && !activation && !rotary && !panelReturn &&
+      !longFrame && !concurrentInput && !weightPingPong &&
+      node.inputs.size()==1 && node.in.empty() &&
+      node.inputs.front().shape[1]<word && !node.fifoPanelRows && !node.deviceTaskDrain;
+  const I port=otherIngress?12:panelReturn?20:rotary?rotaryPort:longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
+  const I inputPort=otherIngress?18:rotary?rotaryPort:activation?22:concurrentInput?capturePort:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});

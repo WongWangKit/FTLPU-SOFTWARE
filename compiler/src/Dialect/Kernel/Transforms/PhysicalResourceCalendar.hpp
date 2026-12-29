@@ -5,7 +5,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <set>
 #include <string>
 #include <utility>
@@ -18,6 +20,19 @@ class PhysicalResourceCalendar {
 public:
   using Cycle = std::int64_t;
   using Window = std::pair<Cycle, Cycle>;
+
+  // A calendar covers one unbroken physical domain. Select the port model
+  // once so a committed access and a candidate cannot disagree on sharing.
+  enum class MemoryPorts { SharedSlice, IndependentBanks };
+  // Keep adjacent stripes distinct, including partial dot products.
+  // Zero strides do not constrain the partition. This affects address
+  // hazards only, never the hardware port, issue rate or drain time.
+  static constexpr Cycle rowStep(Cycle tileRows, Cycle fifoRows,
+                                 Cycle productRows = 0) {
+    return std::max<Cycle>(1, std::gcd(tileRows, std::gcd(fifoRows, productRows)));
+  }
+  PhysicalResourceCalendar() = default;
+  explicit PhysicalResourceCalendar(MemoryPorts ports) : memoryPorts(ports) {}
 
 private:
   using Intervals = std::map<Cycle, Cycle>;
@@ -34,7 +49,7 @@ private:
   }
 
   static std::string sr(Cycle id) { return "sr." + std::to_string(id); }
-  enum class Ordering { Fixed, Memory, Stream, Vxm };
+  enum class Ordering { Fixed, Memory, SharedPort, Stream, Vxm };
   struct Reservation {
     Ordering order;
     Window envelope;
@@ -70,6 +85,7 @@ public:
     friend class PhysicalResourceCalendar;
     std::map<std::string, Reservation> windows;
     std::map<Bucket, Touches> rows;
+    std::optional<Window> partition;
     std::set<Cycle> memorySlices;
 
     void reserve(const std::string &key, Cycle from, Cycle until,
@@ -115,6 +131,10 @@ public:
                        Cycle bank, Cycle begin, Cycle until, Cycle firstRow,
                        Cycle lastRow, bool reading, bool writing,
                        bool prefetched, bool delayed) {
+      const Window grid{timing.depth, timing.bucket};
+      if (timing.bucket < 1 || timing.depth < 1 || (partition && *partition != grid))
+        throw std::invalid_argument("inconsistent SRAM partition in region");
+      partition = grid;
       const auto port =
           "mem." + std::to_string(side) + "." + std::to_string(slice);
       const auto queue = port + ".bank" + std::to_string(bank);
@@ -125,7 +145,7 @@ public:
       reserve(queue, begin,
               std::max(release, prefetched ? until : until + timing.refill),
               Ordering::Memory);
-      reserve(port + ".port", begin, release, Ordering::Memory);
+      reserve(port + ".port", begin, release, Ordering::SharedPort);
       if (timing.paired && timing.skew > 0)
         reserve(queue + ".drain", prefetched ? until : begin,
                 prefetched ? until + timing.skew : until, Ordering::Memory);
@@ -157,6 +177,7 @@ public:
     fence = std::max(fence, end);
     calendar.clear();
     rowRelease.clear();
+    partition.reset();
   }
 
   // Placement is side-effect free. Only a chosen translation is committed.
@@ -165,6 +186,7 @@ public:
       limiter = region.fenceReason.empty() ? "empty" : region.fenceReason;
       return 0;
     }
+    checkPartition(region);
     Cycle delta = std::max(floor, fence) - region.first;
     limiter = "region_floor";
     const auto require = [&](Cycle after, const std::string &reason) {
@@ -225,7 +247,16 @@ public:
       reset(region.end + delta);
       return;
     }
+    checkPartition(region);
+    if (region.partition)
+      partition = region.partition;
     for (const auto &[key, r] : region.windows) {
+      // The queue already holds this bank through its last use, delay
+      // and refill. Keep the additional slice interlock unless every
+      // instruction in this calendar targets a dedicated bank ICU.
+      if (r.order == Ordering::SharedPort &&
+          memoryPorts == MemoryPorts::IndependentBanks)
+        continue;
       auto &prior = calendar[key];
       const Cycle end = r.envelope.second + delta;
       prior.release = std::max(prior.release, end);
@@ -252,6 +283,12 @@ private:
   };
   std::map<std::string, History> calendar;
   std::map<Bucket, Window> rowRelease;
+  std::optional<Window> partition;
+  void checkPartition(const Region &region) const {
+    if (region.partition && partition && *partition != *region.partition)
+      throw std::invalid_argument("inconsistent SRAM partition in calendar");
+  }
+  MemoryPorts memoryPorts = MemoryPorts::SharedSlice;
   Cycle fence = 0;
 };
 } // namespace ftlpu::compiler::analysis

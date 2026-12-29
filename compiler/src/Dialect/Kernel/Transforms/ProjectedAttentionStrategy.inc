@@ -135,6 +135,99 @@ static void selectGraphColumns(mlir::func::FuncOp function, Planner &planner,
       planner.residentHeadRotary && planner.residentProjectionWidth>0 && !planner.columnFlash &&
       planner.target.memory().bytes_per_word%2==0,
       "invalid paired softmax rows");
+  // A single key-major score word has independent queries in its lanes.
+  // Query lanes are independent. Each KV reduction and the max/sum trees
+  // between panels must retain their existing FP32 association.
+  bool panelColumns=false,paddedKeys=false;
+#if defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS) && defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL) && defined(FTLPU_EXPERIMENTAL_VXM_FP32_IO)
+  auto attention=function.getOps<fc::kernel::FlashAttentionOp>();
+  if(!legacy && !directColumns && !planner.columnFlash && !planner.pairSoftmaxRows &&
+     llvm::hasSingleElement(attention) && function.getNumArguments()==3 &&
+     function.getNumResults()==1) {
+    auto op=*attention.begin();
+    const auto q=op.getQuery().getType(),k=op.getKey().getType();
+    const auto precision=op->getAttrOfType<mlir::StringAttr>("operand_precision");
+    const auto &target=planner.target;
+    const auto &m=target.memory();
+    const I word=m.bytes_per_word,bank=std::min(m.words_per_bank,m.sram_depth_rows);
+    if(precision && precision.getValue()=="bf16_qkp" && !op.getCausal() &&
+       !op.getQueryPosition() && op.getScale().convertToFloat()!=1.f &&
+       ftlpu::kVxmColumnMaxDelay==0 && word<=ftlpu::kVxmResidentMaxCount && q.getRank()==4 && k.getRank()==4 &&
+       q.getElementType().isBF16() && k.getElementType().isBF16() &&
+       op.getValue().getType()==k && op->getResult(0).getType()==q &&
+       llvm::isa<mlir::BlockArgument>(op.getQuery()) &&
+       llvm::isa<mlir::BlockArgument>(op.getKey()) &&
+       llvm::isa<mlir::BlockArgument>(op.getValue()) &&
+       llvm::hasSingleElement(function.front().without_terminator()) &&
+       word>0 && bank>=word && target.throughput().vxm_alus==16 &&
+       target.streams().streams_per_direction==32 &&
+       target.throughput().mxm_rows==word && target.icu_memory().common_barrier_capacity>0 &&
+       target.icu_memory().common_barrier_encoding_version==1 &&
+       q.getDimSize(0)==1 && q.getDimSize(1)>0 && q.getDimSize(2)==1 &&
+       q.getDimSize(1)<=word*fc::plan::panelQueryWords(target,k.getDimSize(1),q.getDimSize(3),true) &&
+       (q.getDimSize(1)==word || fc::target::NativeProjectionTiming::fits(target)) &&
+       q.getDimSize(3)>0 && q.getDimSize(3)<=word && k.getDimSize(0)==1 &&
+       k.getDimSize(2)==1 && k.getDimSize(3)==q.getDimSize(3) &&
+       k.getDimSize(1)>word && k.getDimSize(1)<=m.slices_per_hemisphere*m.banks_per_slice*bank/8)
+    {
+      panelColumns=true;
+      // A separate external K can be packed into complete reduction words
+      // by the binding stage. Keep the FIFO form for all resident producers.
+      paddedKeys=k.getDimSize(3)<word && op.getKey()!=op.getQuery() &&
+                 op.getKey()!=op.getValue();
+    }
+  }
+#endif
+  planner.panelSoftmaxColumns=saved.select("ftlpu.plan.panel_softmax_columns",panelColumns,
+      "invalid multi-panel softmax columns");
+  planner.paddedPanelKeyWords=saved.select("ftlpu.plan.padded_panel_key_words",
+      planner.panelSoftmaxColumns && paddedKeys,
+      "zero-padded key words require distinct external single-head BF16 panel keys");
+  planner.foldPanelReductions=saved.select("ftlpu.plan.fold_panel_reductions",
+      planner.panelSoftmaxColumns,"panel reduction requires NVX2 panel softmax");
+  planner.panelFifoOverlap=saved.select("ftlpu.plan.panel_fifo_overlap",
+      planner.panelSoftmaxColumns && planner.target.streams().streams_per_direction==32,
+      "panel FIFO overlap requires a resident NVX2 softmax panel graph");
+  planner.panelDirectFifo=saved.select("ftlpu.plan.panel_direct_fifo",
+      planner.panelFifoOverlap && planner.paddedPanelKeyWords && planner.foldPanelReductions,
+      "panel FIFO forwarding requires the native panel route and reduction plan");
+  const auto overlapPolicy=llvm::dyn_cast_if_present<mlir::BoolAttr>(policies.get("ftlpu.graph_schedule_overlap"));
+  planner.panelQueryPipeline=saved.select("ftlpu.plan.panel_query_pipeline",
+      planner.panelDirectFifo && (!overlapPolicy || overlapPolicy.getValue()) &&
+      planner.target.memory().hemispheres==2 &&
+      planner.target.throughput().mxms_per_hemisphere==2 &&
+      planner.target.throughput().mxm_weight_buffers==2 &&
+      fc::target::NativeProjectionTiming::fits(planner.target),
+      "panel query pipeline requires the physical FIFO route and paired native MXMs");
+  planner.panelBankedColumns=saved.select("ftlpu.plan.panel_banked_columns",
+      planner.panelQueryPipeline && planner.target.memory().banks_per_slice==2 &&
+      ftlpu::hw::kMemBanksPerSlice==2,
+      "panel banked columns require two independent bank queues and the query pipeline");
+  planner.panelFifoQueues=saved.select("ftlpu.plan.panel_fifo_queues",
+      planner.panelBankedColumns && planner.panelDirectFifo && planner.panelFifoOverlap,
+      "independent FIFO queues require banked columns and direct panel forwarding");
+  planner.panelOperandRows=saved.select("ftlpu.plan.panel_operand_rows",
+      planner.panelFifoQueues,"panel operand geometry requires independent FIFO queues");
+  planner.panelPairedFifo=saved.select("ftlpu.plan.panel_paired_fifo",
+      planner.panelOperandRows && planner.foldPanelReductions,
+      "paired FIFO captures require panel operand geometry and folded reductions");
+  // Only a closed, independently replayable Q,K,V image can request an
+  // immutable K/V lifetime. It is a physical candidate, not a semantic
+  // flag. A supplied Plan retains its original decision.
+  bool hold=false;
+  if (planner.panelFifoQueues && function.getNumArguments()==3 &&
+      (suppliedPlan || function->getParentOfType<mlir::ModuleOp>()->hasAttrOfType<mlir::UnitAttr>(
+          "ftlpu.row_probe_residency"))) {
+    auto op=*function.getOps<fc::kernel::FlashAttentionOp>().begin();
+    hold=op.getQuery()==function.getArgument(0) && op.getKey()==function.getArgument(1) &&
+         op.getValue()==function.getArgument(2) &&
+         op.getQuery().getType().getDimSize(1)<=planner.target.memory().bytes_per_word;
+  }
+  planner.panelHoldInputs=saved.select("ftlpu.plan.panel_hold_inputs",hold,
+      "immutable panels require a closed, single-word Q,K,V FIFO query");
+  planner.panelFeedbackFold=saved.select("ftlpu.plan.panel_feedback_fold",
+      planner.panelQueryPipeline && planner.foldPanelReductions,
+      "panel feedback requires ordered FP32 panel reductions");
   // Keep the physical list scheduler for shallow banks. Splitting a
   // score wave in SSA keeps a second generation of probability and
   // score words live. If two full waves do not fit, it can also prevent

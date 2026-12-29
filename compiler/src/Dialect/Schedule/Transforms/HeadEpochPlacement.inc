@@ -92,9 +92,44 @@ auto placeBeforeTail=[&]() {
       }
     }
   }
+  // Price each legal prefix on its actual issue queues before choosing
+  // an order. Pinning a newly ready job can postpone the next receive wave,
+  // even when the associated matrix load and the command queue both fit.
+  const auto ingress=pageReceipts(priorStop);
+  std::map<I,ReceivePorts> initialPorts;
+  for(const auto &[stop,epoch]:ingress)
+    if(stop<=priorStop)initialPorts.emplace(stop,epoch.resources());
+  receiveEpochs=I(initialPorts.size());
+  const auto transportGuard=fc::schedule::commonBarrierDrainCycles(s.target);
+  auto charge=[&](auto &ports,const Job &job,I start,CaptureRoute route) -> I {
+    auto pos=ports.upper_bound(start);
+    if(pos==ports.end())return 0;
+    const auto &w=ingress.at(pos->first);
+    if(start<w.origin-1)return 0;
+    auto &r=pos->second;
+    const I before=w.cost(r);
+    for(auto op:job.ops) {
+      const I at=start+integer(op,"cycle")-job.at-w.origin;
+      if(auto m=llvm::dyn_cast<MemTransferOp>(op)) {
+        const I last=at+(I(m.getRepeatCount())-1)*I(m.getRepeatInterval());
+        if(integer(op,"bank")==w.bank && llvm::is_contained(w.queues,integer(op,"slice")))
+          r.usePort(last,sl,op->hasAttr("delay3"));
+        I sr=m.getPackedStream();
+        if(job.unit==4)sr+=m.getOpcode()=="read"?route.input-16:route.output-4;
+        if(sr>=32 && sr<64)r.use(uint32_t(1)<<(sr-32),last+transportGuard);
+      } else if(llvm::isa<NativeVxmFramesOp>(op)) {
+        r.use(columnPortMask(op),at+integer(op,"frame_interval")-sl-1+transportGuard);
+      } else if(llvm::isa<SxmOp>(op) && route.output>=0 && route.output<=30)
+        r.use(uint32_t(3)<<route.output,at+ftlpu::sxm_fifo::execution_cycles-1+transportGuard);
+    }
+    return w.cost(r)-before;
+  };
   // Keep independent calendars. Context-first prioritizes draining PV.
   // Score-first may free a later page for a complete softmax chain.
-  for(bool scoreFirst:{false,true}) {
+  for(bool protect:{false,true})for(bool scoreFirst:{false,true}) {
+    if(protect && initialPorts.empty())continue;
+    auto wave=initialPorts;
+    I cost=0;
     V priority(size,1);
     for(I i=0;i<size;++i) {
       if(i<sweep)priority[i]=2;
@@ -251,6 +286,15 @@ auto placeBeforeTail=[&]() {
           }
           if(best==limit)continue;
           const I start=best;
+          if(!wave.empty()) {
+            auto it=wave.upper_bound(start);
+            if(it!=wave.end()) {
+              auto original=it->second;
+              I delta=charge(wave,j,start,selected);
+              if(protect && delta>0){it->second=original;continue;}
+              cost+=delta;
+            }
+          }
           if(isScore && j.id<root+2)scoreFloor=start+1;
           if(j.unit==4)routes.emplace(i,selected);
           for(auto x:winner) {
@@ -263,6 +307,9 @@ auto placeBeforeTail=[&]() {
         }
       }
       if(!admitted.empty() && !llvm::is_contained(reservations,admitted)) {
+        receivePenalty.push_back(cost);
+        if(!initialPorts.empty() && std::getenv("FTLPU_GRAPH_PROGRESS"))
+          llvm::errs()<<"receive pressure "<<cost<<" protected="<<protect<<" jobs="<<admitted.size()<<"\n";
         reservations.push_back(admitted);
         windowRoutes.push_back(routes);
         alternateWeights.push_back(alternate);

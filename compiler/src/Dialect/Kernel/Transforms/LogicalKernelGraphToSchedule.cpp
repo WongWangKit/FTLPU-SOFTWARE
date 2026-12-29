@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Plan/Analysis/panel_query_plan.hpp"
 #include "BlockFp8ActivationLowering.hpp"
 #include "ftlpu/compiler/Dialect/Kernel/Analysis/matmul_epilogue.hpp"
 #include "ftlpu/compiler/Transforms/logical_kernel_graph.hpp"
@@ -12,6 +13,14 @@
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/column_program.hpp"
 #endif
+
+bool ftlpu::compiler::plan::supportsPanelQueryWords() {
+#if defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS) && defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL) && defined(FTLPU_EXPERIMENTAL_VXM_FP32_IO)
+  return ftlpu::kVxmColumnMaxDelay==0;
+#else
+  return false;
+#endif
+}
 
 namespace {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
@@ -1798,7 +1807,7 @@ Tensor pairedRowView(const Tensor &value) {
           !op.getCausal() && (op.getAxis()==1 || op.getAxis()==-1) &&
           target.memory().bytes_per_word>=32) {
         if (mlir::failed(op.verify())) throw std::runtime_error("invalid row softmax");
-        return {lowerPlanarRowSoftmax(name,input[0],op.getScale().convertToFloat())};
+        return {lowerPlanarRowSoftmax(name,&input[0],op.getScale().convertToFloat())};
       }
       // A complete token tile can consume a scalar from each token in one
       // VXM word. Keep that layout between equal-shape pointwise operations
@@ -4295,6 +4304,30 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.grouped_output_pipeline",mlir::UnitAttr::get(&context));
   if(planner.groupedHeadPipeline)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.grouped_head_pipeline",mlir::UnitAttr::get(&context));
+  if(planner.paddedPanelKeyWords)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.padded_panel_key_words",mlir::UnitAttr::get(&context));
+  if(planner.foldPanelReductions)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.fold_panel_reductions",mlir::UnitAttr::get(&context));
+  if(planner.panelFeedbackFold)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_feedback_fold",mlir::UnitAttr::get(&context));
+  if(planner.panelOperandRows)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_operand_rows",mlir::UnitAttr::get(&context));
+  if(planner.panelPairedFifo)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_paired_fifo",mlir::UnitAttr::get(&context));
+  if(planner.panelHoldInputs)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_hold_inputs",mlir::UnitAttr::get(&context));
+  if(planner.panelFifoQueues)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_fifo_queues",mlir::UnitAttr::get(&context));
+  if(planner.panelBankedColumns)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_banked_columns",mlir::UnitAttr::get(&context));
+  if(planner.panelQueryPipeline)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_query_pipeline",mlir::UnitAttr::get(&context));
+  if(planner.panelDirectFifo)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_direct_fifo",mlir::UnitAttr::get(&context));
+  if(planner.panelFifoOverlap)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_fifo_overlap",mlir::UnitAttr::get(&context));
+  if(planner.panelSoftmaxColumns)
+    (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.panel_softmax_columns",mlir::UnitAttr::get(&context));
   if(planner.pairSoftmaxRows)
     (*planner.kernelHandoffPlan)->setAttr("ftlpu.plan.paired_softmax_rows",mlir::UnitAttr::get(&context));
   if(planner.shareStripeGains)

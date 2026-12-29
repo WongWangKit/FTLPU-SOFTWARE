@@ -381,6 +381,21 @@ target_link_libraries(ftlpu_link_attention_ingress PRIVATE ftlpu_software)
 set_target_properties(ftlpu_compile PROPERTIES OUTPUT_NAME "ftlpu-compile")
 target_link_libraries(ftlpu_compile PRIVATE ftlpu_compiler)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME projected_row_program_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/projected_row_program_test.py
+            --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
+    set_tests_properties(projected_row_program_test PROPERTIES SKIP_RETURN_CODE 77)
+    if(FTLPU_EXPERIMENTAL_VXM_COLUMNS AND FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+            AND FTLPU_EXPERIMENTAL_VXM_FP32_IO)
+        add_test(NAME panel_fifo_pairing_test
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/panel_fifo_pairing_test.py
+                --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
+        set_tests_properties(panel_fifo_pairing_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_test(NAME frontend_row_program_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_row_program_test.py
+            --opt $<TARGET_FILE:ftlpu_opt> --target-config ${FTLPU_HARDWARE_CONFIG})
+    set_tests_properties(frontend_row_program_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME kernel_frontend_test
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel_frontend_test.py
             --opt $<TARGET_FILE:ftlpu_opt> --compile $<TARGET_FILE:ftlpu_compile>
@@ -522,7 +537,25 @@ target_include_directories(hold_page_traffic_test PRIVATE ${CMAKE_CURRENT_SOURCE
 add_test(NAME hold_page_traffic_test COMMAND $<TARGET_FILE:hold_page_traffic_test>)
 add_executable(row_tile_plan_test tests/row_tile_plan_test.cpp)
 target_include_directories(row_tile_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(MSVC)
+  target_compile_options(row_tile_plan_test PRIVATE /EHsc)
+endif()
 add_test(NAME row_tile_plan_test COMMAND $<TARGET_FILE:row_tile_plan_test>)
+add_executable(panel_query_plan_test tests/panel_query_plan_test.cpp)
+target_include_directories(panel_query_plan_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/include ${FTLPU_CMODEL_DIR}/include)
+if(MSVC)
+  target_compile_options(panel_query_plan_test PRIVATE /EHsc)
+endif()
+add_test(NAME panel_query_plan_test COMMAND $<TARGET_FILE:panel_query_plan_test>)
+add_executable(row_residency_test tests/row_residency_test.cpp)
+target_include_directories(row_residency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(row_residency_test PRIVATE ftlpu_software)
+if(MSVC)
+  target_compile_options(row_residency_test PRIVATE /EHsc)
+endif()
+add_test(NAME row_residency_test COMMAND $<TARGET_FILE:row_residency_test>)
 
 # Use the compiler's JSON reader to consume physical input bindings. The
 # standalone runtime variant can also consume the resulting TSV sidecar.

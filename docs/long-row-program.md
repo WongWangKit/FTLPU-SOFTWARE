@@ -1,0 +1,108 @@
+# 长序列的行级编译与验证
+
+行程序把一次 PyTorch 导入得到的计算图分成可独立装载的设备调用。分块单位是逻辑 token 行。MEM 的字宽、分片和地址由目标与后端决定。**只有无依赖的查询行能独立分块，非因果 Attention 每次都使用完整 K 和 V。**
+
+## 支持范围
+
+| 图 | 行间依赖 | 边界和约束 |
+| --- | --- | --- |
+| 打包的门控 FFN | 各 token 独立 | 输入、输出均为 BF16。保留权重量化块、K 归约和门控链已有的舍入位置。最后一块仅提交有效行。 |
+| 投影型联合 Attention | 全局依赖 K/V，各头独立，O 横跨所有头 | 静态非因果 BSHD，包含 W8 投影、头归一化、多轴 RoPE、BF16 Q/K/V、FP32 归约、BF16 概率、PV 和 FP32 输出投影。每一条输出带必须拿到每一头的相应上下文。 |
+
+两者都要求无跨请求持久状态。当前长 Attention 性能验收面向 MAX、FIFO、实验性 NVX2 与 BANKED DDR。LPU32 使用自己的目标与验证结果。遇到动态形状、未支持语义、资源不足或不合法的旧计划，按阶段查看编译器诊断。不能把行级执行用于近似局部注意力，也不能以补零的 key 改变 Softmax 分母。
+
+## 各阶段的输入与输出
+
+```text
+torch.export → Kernel IR
+  └─ 行程序识别与选择
+       ├─ FFN 各行块
+       └─ Q/K/V 投影 → 分头全长上下文 → 行内拼头 → O 投影
+                  ↓
+        共用 Kernel → Plan → Tensor → Stream → Schedule
+                  ↓
+        硬件资源检查 → 原生 ICU 镜像与真实物理输入
+                  ↓
+        单次调用或连接的 ModelSession → 校验依赖 → 组装输出
+```
+
+| 责任 | 主要实现 | 交付物及检查 |
+| --- | --- | --- |
+| 导入 | `ftlpu_frontend/pipeline.py` | PyTorch 和可信归档复用导入器。导出 Kernel、逻辑输入、来源与参数。模型夹具只创建输入、权重和参考。 |
+| 候选与代价 | `row_tile_plan.hpp`、`RowTileProgram.inc`、`ProjectedRowProgram.inc` | 同一组目标参数。保留单字对照，按候选预算做真实 Plan 发射、独立重放和 ICU 发令检查。记录不可用的原因。 |
+| 访问与活期 | `row_program.hpp`、`projected_attention_program.hpp`、`row_view.hpp`、`row_slots.hpp` | 检查生产者、源行距、目的偏移、逻辑头号、末次使用和覆盖范围。支持整行结果与选中输出行的依赖闭包。 |
+| 片上流水 | `PanelQueryPipeline.inc`、`PanelColumnPairs.inc`、`PanelFifoPairing.inc`、`PhysicalResourceCalendar.hpp` | 物理端核对 MEM 行与 bank、ICU、SR 方向、FIFO、反馈、发令和传播时刻。任何无法证明的重叠保留原排程。 |
+| 传输与链接 | `row_residency.hpp`、`RowSession.inc`、`planar_input_footprint.hpp` | 从真实镜像解出写区间。只有相同来源、字节、目标 ABI、布局和位置，且在交接点未被覆盖，才允许驻留。 |
+| 文件执行 | `RowLaunch.inc`、`RowResults.inc`、`tools/row_device.py` | C++ 生成实际调用、组装并检查所有结果。驱动按已声明的顺序执行，留下流水、ICU、实发请求和计时。 |
+
+外部逻辑槽位的字节预算约束中间张量与访问顺序。实际设备的 SRAM 容量另由物理规划检查。文件模式会保留各调用的结果和证据，磁盘占用可能高于槽位预算。当前 `direct_ddr=false`，跨包需要搬运的中间值要计费。
+
+### 守住算术顺序
+
+- QK 的独立完整波可以交替选择两套权重缓冲。后一个独立查询的 QK 与前一个查询的缩放和最大值归约可并发。PV 的各 K 段按原次序接续累加器。
+- 归约可直接取得生产列的 FP32 结果。共享广播与私有数据条件成立时，两个独立乘法可以按同一采样时刻发令，各自保持原 BF16 转换。转置必须保留所需的实际读者与终端写入。
+- 不同头需要分开的 Softmax 归约和状态。允许重排独立调用，禁止跨头合并归约。当前实现没有把同一查询的全局最大值改成运行最大值。
+- 物理交接检查与代价估计分离。未知宏、动态页、隐式写入或缺少相同物理绑定时不能据此跳过输入。C2C 权重页仍受公共屏障和排空约束。保留地址与预取是不同机制。
+
+### 解读成本
+
+`--row-tile-trials` 限制额外编译候选数。预筛用的估计只用于排列候选。最终比较使用实际生成的镜像、有效计算工作量和传输估价。默认保留净计算利用率保护。FFN 和 Attention 共用以下规则。
+
+1. 按实际物理字、镜像副本、尾块和量化分片记账。连接调用只扣除有物理证据的部分。按真实处理器编码器限制 C2C 可用通道数，低带宽时遵循运行时单通道限制。
+2. 回传按 bank 分开，两个半球取较慢的一侧。每侧的最少批数取两项最大值，即同一 MEM 队列需要的 FIFO 轮次，以及所有队列的突发总数除以可用通道数后上取整。间隙、实际争用和 DDR 行冲突还可能增加用时。
+3. 已知部署端有效服务率才指定 `--row-bandwidth-mbps`、`--row-ingress-mbps` 或 `--row-egress-mbps`。单位是十进制 MB/s。分方向的实测速率包含启动与同步代价，避免重复加价。覆盖参数只用于选型，不授权增加硬件通路。
+4. Attention 选择记录中的周期以单头上下文为单位，计入交给 O 的结果。它不包含 Q/K/V/O 投影。FFN 末段输出就绪后的下载单列。所有候选价格和静态周期都不能代替执行流水。
+
+## 使用公共入口
+
+下列命令在 SOFTWARE 根目录执行。构建目录应含同一目标的编译器、文件执行器和 ICU 导出工具。示例中的 `$OPT` 与 `$CC` 分别指向同目录中的 `ftlpu_opt` 和 `ftlpu-compile`。目标 JSON 必须与构建时生成的硬件头一致。不要在两种硬件配置之间共用构建目录或程序。
+
+已有可信 Attention 归档可用下列命令重放。FFN 不传 Attention 精度参数和 Attention 的会话存储预算。
+
+```bash
+python tools/export_hf.py --input-pt2 "$PT2" --backend-tool "$OPT" \
+  --backend-pipeline ftlpu-row-program --target-config "$TARGET" \
+  --sxm-architecture fifo --mxm-execution ws --icu-compression raw-macro \
+  --attention-precision bf16_qkp --row-storage-bytes 1073741824 \
+  --row-tile-trials 2 --output "$BUNDLE"
+```
+
+要从 H3 的权重和统一输入开始，仓库测试夹具可调用同一 `export_model` API。输入目录要有原始请求、对应的激活和来源文件。下例中 `$WEIGHTS` 指向 transformer 权重目录。
+
+```bash
+python compiler/tests/frontend_h3_video_attention_test.py \
+  --weights "$WEIGHTS" --request "$REQUEST" --out "$RUN" \
+  --opt "$OPT" --config "$TARGET" --row-storage-bytes 1073741824 --row-tile-trials 2
+```
+
+导出后先检查 `report.json`、`row_program.json`。Attention 还要检查 `row_program.json.d/program/program.json` 的调用、边和会话。**导出成功只代表编译通过。** 运行目录必须是新目录。
+
+```bash
+python tools/run_saved_hf_bundle.py --bundle "$BUNDLE" --device-build "$BUILD" \
+  --target-config "$TARGET" --output "$DEVICE"
+```
+
+任务中断后，在相同命令中将 `--output` 指向新目录，追加 `--reuse-row-executions "$OLD_DEVICE"`。只使用可信的本地目录。工具会核对目标、工具、图、分块和选择范围，再用 C++ 重建每次物理请求。仅已完整记录的独立调用或整段驻留会话可以复用。运行日志、输入程序、执行镜像、实际流水和完整输出须通过摘要校验，并重新导出 ICU、重算时间窗。缺少完成标记时重新执行这一整段。若已记录的请求或证据不一致，命令会终止，以免混用基线。原目录保持只读。
+
+`execution.json` 的 `new_device_launches` 和 `verified_archived_launches` 分别记录本次新启动和复核的次数。全部复用时 `device_execution` 为假。归档记录可以还原此前的设备周期，不代表这次又做了硬件仿真。数值验收仍要单独比对参考输出。
+
+只验证首尾输出可追加 `--row-output-starts 0,14720`。这两个起点仅适用于本例的 14,896 行与 320 行输出条带。部分会话不能沿用原连接会话的驻留收益。C++ 会重新求所需的精确调用集合，输出为 `assembled/selected.bin`。完整模式输出 `assembled/output0.bin`。两者都要检查 `assembly.json` 和 `execution.json`，并对输出另做独立数值验证。
+
+要分机执行，使用相同的程序、输入和同一套目标构建。只按已发出的任务交接权重与程序包。原生任务执行后才能推进其消费者。不要把 CPU 参考伪装成生产者结果。逐次重放可用 `--input-row-program`、`--row-call`、`--row-count` 与 `--row-results`。保留 `binding.json` 和 `row_launch.json`。会话以 `row_batch.json`、`row_session.json` 标记。完成后用 `--assemble-rows` 核对完整依赖与输出。
+
+## 计时与验收
+
+- `execution.json` 中的 `timing.input_to_output_ready` 以首个输入开始装载为起点，第一个程序到最后一个结果就绪之间的所有设备周期均计入。若单独启动多个进程，按已记录的设备时钟顺序拼接，包含中间程序的回读。另报最后一次 `diagnostic_readback`。不包含主机文件、编译和进程启动耗时。
+- `compute_window` 按实际调用区间并集扣除有明确页等待且两类算术都空闲的周期。保留片上等待、未用槽位和传输重叠。独立条带汇总 `independent_stripes` 排除所有最终结果条带的诊断下载，不能用作整段分母。
+- 按每个窗口内的实际 MXM Compute 槽拍、VXM 有效算术槽拍分别除以该类单元数和窗口拍数的乘积。排除 Bypass 和 NOP。有效 MAC 使用编译器给出的逻辑因子，排除填充。不要平均各次调用百分比。
+- 保留 `runtime.pipeline.csv`、执行时加载的实际程序和各任务的 `runtime_icu_programs/index.csv`。复核原生参考与 PyTorch 参考要分列。命令导致额外执行、精度位置变化、丢失头或少算跨条带键，均不能验收。
+
+## 快速检查
+
+```bash
+ctest --test-dir "$BUILD" -R 'row_tile_plan_test|panel_query_plan_test|projected_row_program_test|panel_fifo_pairing_test|row_stripe_io_test|row_residency_test|ftlpu_physical_resource_calendar_test|weight_ddr_layout_test' --output-on-failure
+python -B compiler/tests/frontend_row_program_test.py --opt "$OPT" --target-config "$TARGET"
+python -B -m unittest discover -s tools/tests -p test_row_timing.py
+```
+
+S320 继续承担快速回归。长序列还要分别检查完整键轴、最后非整字、跨阶段逻辑行距、物理地址重放、目标开关、低内存预算、数值和端到端计时。不能由某一个头或部分查询的通过推断全图已通过。

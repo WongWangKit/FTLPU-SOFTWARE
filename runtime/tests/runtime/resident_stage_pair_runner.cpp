@@ -1,4 +1,5 @@
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "row_session_inputs.hpp"
 #include "ddr_handoff.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -28,7 +29,8 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (!line.empty()) paths.push_back(std::move(line));
     }
     std::map<std::string,std::string> inputs;
-    for (const auto& value:package.values) if (value.external_input) {
+    const bool rowSession=ftlpu::software::runtime::test::row_session_inputs(package,paths,inputs);
+    if (!rowSession) for (const auto& value:package.values) if (value.external_input) {
         const auto& first=package.invocations.front().inputs;
         auto ref=std::find_if(first.begin(),first.end(),[&](const auto& entry){return entry.value==value.name;});
         if (ref==first.end()) throw std::logic_error("missing first-task external input");
@@ -71,7 +73,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         std::cout<<"completed task "<<i<<" device_aliases="<<stats.device_aliases
                  <<" device_copies="<<stats.device_copies<<" host_uploads="<<stats.host_uploads
                  <<" host_downloads="<<stats.host_downloads<<" host_operations="<<stats.host_operations<<std::endl;
-        if (stats.device_copies || stats.host_operations || (i+1<count && stats.host_downloads))
+        if (stats.device_copies || stats.host_operations || (rowSession ? stats.host_downloads!=i+1 : (i+1<count && stats.host_downloads)))
             throw std::runtime_error("unexpected data transfer or host operation");
     }
     const auto& totals=session.stats();

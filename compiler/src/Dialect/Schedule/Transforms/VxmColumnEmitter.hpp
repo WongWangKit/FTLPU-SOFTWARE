@@ -350,7 +350,16 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // A unary full-word FP32 column samples only E, never its mirror.
     const bool eastScore=!binary && !lhs.west && !lhs.access && count==word &&
                          x.getElementType().isF32() && ops.size()==1 && first.getUseImmediate();
-    if((!lhs.both && !eastScore) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
+    // A score panel may be owned by either native MXM hemisphere.
+    // Every byte travels on that side's local MEM-to-column route.
+    const bool singleScore=first->getParentOfType<mlir::func::FuncOp>()
+        ->hasAttrOfType<mlir::UnitAttr>("ftlpu.single_score_input");
+    if(singleScore && (ops.size()!=1 || binary || lhs.both || lhs.access || lhs.broadcastRowRepeat ||
+       count>word || first.getReduce() || !first.getUseImmediate() || first.getKind()!="multiply" ||
+       first.getLhs()!=first.getRhs() || !x.getElementType().isF32() || x!=z))
+        return first.emitError("invalid NVX2 single-owner score input");
+    const bool westScore=singleScore && lhs.west;
+    if((!lhs.both && !eastScore && !singleScore) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
        (binary && (!rhs.both || rhs.tokenPartition || !(y.getElementType().isF32() || y.getElementType().isBF16()) ||
            y.getDimSize(1)!=word || (y.getDimSize(0)!=1 && y.getDimSize(0)!=count))) ||
        !(x.getElementType().isF32() || x.getElementType().isBF16()) || x.getDimSize(1)!=word || count<1 ||
@@ -402,7 +411,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // replica. It has a separate queue and samples on its own issue edge.
     bool mirrorNormInput=false;
     const auto streamPair=[&](unsigned port)->unsigned {
-        if(mirrorNormInput && port==1)return 8;
+        if((westScore && port==0) || (mirrorNormInput && port==1))return 8;
         return port<2 ? 2*port : 8+2*(port-2);
     };
     // As with resident streams, keep a complete macro refill before
@@ -430,7 +439,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // tick later for both rounded products to meet at the adder.
     chain.sampleAtIssue=true;
 #endif
-    const Input a{S::Stream,0,x.getElementType().isF32()?F::Fp32:F::Bf16};
+    const Input a{S::Stream,streamPair(0),x.getElementType().isF32()?F::Fp32:F::Bf16};
     const Input b{S::Stream,2,y.getElementType().isF32()?F::Fp32:F::Bf16};
     llvm::DenseMap<mlir::Value,Input> available;
     unsigned col=0;
@@ -534,7 +543,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         for(int plane=0;plane<(types[port].getElementType().isF32()?4:2);++plane) {
             auto slice=in.slice+plane;
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,slice).value();
-            const bool westInput=port>=2 || (mirrorNormInput && port==1);
+            const bool westInput=streamPair(port)>=8;
             direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,
                 slice+(westInput?slices:0),
                 "read",in.base+view.offset,32+2*streamPair(port)+plane,rows==1?count:view.rowChunk,

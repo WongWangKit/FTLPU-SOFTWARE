@@ -165,11 +165,11 @@ bool pairPageIngress(bool prefix,bool packed=false) {
     I advance=q.stop-std::max(p.quiet,p.release+1);
     const Page *owner=&p;
     std::vector<Op> rephase;
-    bool closingPair=false;
+    bool closingPair=false,openingPair=false;
     if(joins.count(p.line)) {
       if(!finishProjectionChain(i,advance,rephase))continue;
       owner=&pages[i-2];
-    } else if(!pairOpeningIngress(i,advance) && !(closingPair=pairOutputIngress(i,advance))) {
+    } else if(!(openingPair=pairOpeningIngress(i,advance)) && !(closingPair=pairOutputIngress(i,advance))) {
     if(i+1==pages.size())continue;
     std::map<I,Op> held;
     std::set<I> started,continued;
@@ -279,10 +279,15 @@ bool pairPageIngress(bool prefix,bool packed=false) {
       }
     }
     if(advance<=0)continue;
-    // The first closing pair can retire context captures. Later pure
-    // projection pairs have no such dependency. Keep both original cuts
-    // when receiving the right page during the left train wins.
-    if(packed && closingPair && i>closingWave+1 && paging &&
+    if(packed && openingPair && paging && paging.getValue()=="bandwidth" &&
+       splitOpeningPair(p,q,advance)) {
+      ++i;
+      continue;
+    }
+    // A closing pair may retain its original individual stops when
+    // receiving the second page during the first train wins. At the
+    // front of the wave this also keeps the FIFO captures before it.
+    if(packed && closingPair && i>=closingWave+1 && paging &&
        paging.getValue()=="bandwidth" && splitClosingPair(i,advance)) {
       ++i;
       continue;

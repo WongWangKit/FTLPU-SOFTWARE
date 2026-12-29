@@ -1,0 +1,126 @@
+"""Audit row launches using logical extents from C++ and actual device clocks.
+
+Each runner invocation owns a local clock. Concatenate these clocks in issue
+order. A read needed by the next package is inside the end-to-end window.
+Only the final download after the last public result is diagnostic there.
+Also report the sum excluding all terminal stripe diagnostics for comparison
+with experiments that measured individual stripes in separate processes.
+"""
+from collections import Counter
+import csv
+import re
+from math import prod
+
+from lpu32_trace_utilization import measure_trace, vxm_bypass
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def capacity(config):
+    topology = config["topology"]
+    word = topology["lanes_per_tile"] * topology["tiles_per_slice"]
+    per_side = config["throughput"]["mxms_per_hemisphere"]
+    columns = config["vxm"]["alus"]
+    require(topology["hemispheres"] == 2 and min(word, per_side, columns) > 0, "row target")
+    return {"mxms": 2 * per_side, "macs_per_mxm_cycle": word * word, "vxm_slots": columns}
+
+
+def raw_timing(root, calls, units):
+    """Check one measured session including any intermediate host downloads."""
+    require(calls and len({t["call"] for t in calls}) == len(calls), "missing or duplicate row call")
+    logical = 0
+    for task in calls:
+        factors = task["logical_mac_factors"]
+        require(len(factors) == 4 and all(type(n) is int and n > 0 for n in factors)
+                and type(task["terminal_output"]) is bool, "invalid row work receipt")
+        logical += prod(factors)
+    calls_issued, reads = [], []
+    last_active = 0
+    with (root / "runtime.pipeline.csv").open(encoding="utf-8-sig", newline="") as stream:
+        for r in csv.DictReader(stream):
+            resource = r["resource"]
+            if resource not in ("Session.Invocation", "C2C.HostOutput"):
+                if re.fullmatch(r"MXM\.[EW]\d+\.Compute|VXM\.C\d+", resource) and not (
+                        resource.startswith("VXM.") and vxm_bypass(r["detail"])):
+                    # measure_trace intentionally clips a trace to a requested
+                    # interval. A complete launch must also prove no arithmetic
+                    # was clipped, including the last iteration of a Macro.
+                    lo, hi = int(r["start"]), int(r["end"])
+                    n, m = int(r["inner_count"]), int(r["outer_count"])
+                    di, do = int(r["inner_interval"]), int(r["outer_interval"])
+                    skip = int(r["skip_first"])
+                    require(0 <= lo < hi and n > 0 and m > 0 and di >= 0 and do >= 0
+                            and skip in (0, 1), "invalid issued operation")
+                    if n * m > skip:
+                        last_active = max(last_active, hi + (n - 1) * di + (m - 1) * do)
+                continue
+            require(int(r["inner_count"]) == int(r["outer_count"]) == 1
+                    and not int(r["skip_first"]), "expected a single session interval")
+            lo, hi = int(r["start"]), int(r["end"])
+            require(0 <= lo < hi, "invalid session interval")
+            if resource == "Session.Invocation":
+                calls_issued.append((lo, hi))
+            else:
+                reads.append((lo, hi))
+    calls_issued.sort()
+    reads.sort()
+    require(len(calls_issued) >= len(calls) and len(reads) >= len(calls),
+            "missing device invocation or output")
+    first, last = calls_issued[0][0], calls_issued[-1][1]
+    events = sorted(calls_issued + reads)
+    require(reads[0][0] >= first and reads[-1][0] >= last and
+            all(b <= c for (_, b), (c, _) in zip(events, events[1:])), "overlapping invocation or output")
+    require(0 < last_active <= last, "missing arithmetic or operation outside call")
+    stats = measure_trace(root, last, mxms_per_hemisphere=units["mxms"] // 2,
+                          vxm_slots=units["vxm_slots"])
+    wall, net = stats["input_to_output_ready"], stats["compute_window"]
+    require(wall["start_cycle"] <= first and wall["end_cycle_exclusive"] == last
+            and net["cycles"] > 0, "missing invocation or incorrect time origin")
+    for name in ("mxm", "vxm"):
+        slot_count = sum(v for k, v in stats["active"].items() if k.startswith(name.upper()+"."))
+        require(slot_count == net[name+"_slot_cycles"], "arithmetic outside call")
+    require(logical <= units["macs_per_mxm_cycle"] * net["mxm_slot_cycles"],
+            "useful MACs exceed issued capacity")
+    # Early output downloads already belong to the ready window. Count their
+    # time once. A row launch never mixes terminal and intermediate outputs.
+    terminal = calls[-1]["terminal_output"]
+    require(all(t["terminal_output"] == terminal for t in calls), "inconsistent row outputs")
+    early = sum(b - a for a, b in reads if b <= last)
+    external = wall["cycles"] - net["invocation_cycles"]
+    require(0 <= early <= external and all(b <= last or a >= last for a, b in reads),
+            "invalid output handoff")
+    return dict(launches=1, calls=len(calls), logical_macs=logical,
+                start=wall["start_cycle"], ready=last, elapsed=wall["cycles"],
+                outside_calls=external, internal_download=early, terminal=terminal,
+                trailing_download=reads[-1][1]-last, pure_wait=net["idle_page_wait_cycles"],
+                net=net["cycles"], mxm_slots=net["mxm_slot_cycles"], vxm_slots=net["vxm_slot_cycles"],
+                all_mxm=stats["all_mxms_compute_cycles"], mxm_vxm=stats["mxm_vxm_compute_cycles"])
+
+
+def combined(samples, units):
+    """Combine slot counts, never average percentages of unequal windows."""
+    require(samples and samples[-1]["terminal"], "incomplete row execution")
+    total = Counter()
+    for record in samples:
+        require(record["elapsed"] == record["outside_calls"] + record["pure_wait"] + record["net"]
+                and record["elapsed"] == record["ready"] - record["start"], "inconsistent clocks")
+        total.update({k: v for k, v in record.items() if k not in ("start", "ready", "terminal")})
+    diagnostic = samples[-1]["trailing_download"]
+    intermediate = sum(s["trailing_download"] for s in samples if not s["terminal"])
+    previous = total["trailing_download"] - diagnostic - intermediate
+
+    def window(cycles):
+        require(cycles > 0, "empty row execution window")
+        return dict(cycles=cycles, mxm=total["mxm_slots"]/(units["mxms"]*cycles),
+                    vxm=total["vxm_slots"]/(units["vxm_slots"]*cycles),
+                    useful_mac=total["logical_macs"]/(units["mxms"]*units["macs_per_mxm_cycle"]*cycles))
+
+    return dict(source="runtime.pipeline.csv", clock="serialized device cycles, excludes host wall time",
+                units=units, counts=dict(total), required_tail_handoffs=intermediate,
+                terminal_downloads_before_last=previous, diagnostic_readback=diagnostic,
+                input_to_output_ready=window(total["elapsed"] + intermediate + previous),
+                independent_stripes=window(total["elapsed"] + intermediate),
+                compute_window=window(total["net"]))

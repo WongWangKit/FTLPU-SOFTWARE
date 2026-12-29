@@ -14,12 +14,15 @@ import h3_qk_static_trace as audit
 
 
 def check(root, require_triple=False, require_opening=False, require_qkv_pattern=None,
-          require_output_split=False):
+          require_output_split=False, require_first_close=False, require_opening_split=False):
+    if require_opening_split and (require_opening or require_first_close):
+        raise ValueError("independent opening conflicts with a required opening rendezvous")
     icu = root / "icu"
     schedule = root / "decoder_layer.schedule.mlir"
     text = audit.text_file(schedule)
     windows = audit.page_windows(text)
-    geometry = audit.projection_pages(audit.graph_plan(root), windows)
+    graph = audit.graph_plan(root)
+    geometry = audit.projection_pages(graph, windows)
     if audit.page_guard() == 1:
         import h3_page_hold as hold
         with patch.object(hold, "verify_weight_epoch", wraps=hold.verify_weight_epoch) as weight_audit:
@@ -52,6 +55,19 @@ def check(root, require_triple=False, require_opening=False, require_qkv_pattern
     if require_output_split and (audit.page_guard() != 1 or len(closing_cuts) != 2
                                  or any(i in group or i-1 in group for i in closing_cuts for group in groups)):
         raise AssertionError("missing independent output closing stops")
+    def check_first_close(candidate):
+        # The opening order proves that the first two full closing pages
+        # belong to different N stripes. Keep the opening rendezvous and
+        # require two independent, nonempty closing epochs.
+        if audit.page_guard() != 1 or not audit.narrow_opening(geometry):
+            raise ValueError("expected PAGE_HOLD narrow opening")
+        opening = next(i for i, page in enumerate(geometry) if page[0] == "out")
+        close = next(i for i, page in enumerate(geometry) if page[0] == "out" and page[2])
+        if (candidate[opening][:2] != candidate[opening+1][:2] or
+                any(candidate[i][1] >= candidate[i+1][0] for i in range(close-1, close+2))):
+            raise ValueError("missing independent first closing stops")
+        return close
+
     rejected = 0
 
     def reject(run, error):
@@ -64,6 +80,61 @@ def check(root, require_triple=False, require_opening=False, require_qkv_pattern
             rejected += 1
             return
         raise AssertionError("invalid shared page accepted")
+
+    if require_first_close:
+        close = check_first_close(windows)
+        p = deepcopy(windows)
+        p[close+1][:2] = p[close][:2]
+        reject(lambda: check_first_close(p), "missing independent first closing stops")
+
+    split_right = None
+    if require_opening_split:
+        if audit.page_guard() != 1 or not audit.narrow_opening(geometry):
+            raise ValueError("expected PAGE_HOLD narrow opening")
+        left = next(i for i, page in enumerate(geometry) if page[0] == "out")
+        split_right = left+1
+
+        def check_split(candidate):
+            # Both K0 stripes must own a nonempty epoch, including at the
+            # QKV boundary. Never infer independence from binding IDs.
+            if not left or any(candidate[i][1] >= candidate[i+1][0]
+                               for i in range(left-1, split_right+1)):
+                raise ValueError("missing independent output opening stops")
+            a, b = geometry[left][-1], geometry[split_right][-1]
+            if (a["bank"] == b["bank"] or a["slices"] != b["slices"] or
+                    b["release_before_node"] > a["consumer_node"] or
+                    any(t["rows"] != 960 or t["base_row"] != 1024 or
+                        t["last_consumer_node"] != t["consumer_node"] for t in (a, b))):
+                raise ValueError("invalid independent opening lease")
+
+        check_split(windows)
+        merged = deepcopy(windows)
+        merged[split_right][:2] = merged[left][:2]
+        reject(lambda: check_split(merged), "missing independent output opening stops")
+        with patch.dict(geometry[split_right][-1], bank=geometry[left][-1]["bank"]):
+            reject(lambda: check_split(windows), "invalid independent opening lease")
+
+        # Reconstruct the K0 wave from the NMX2 ICU queues. This checks
+        # the actual Load/Compute/Backend trains, ACC ownership, any PV
+        # preload, and that each independent region ends at the next cut.
+        wave = [r for r in graph["physical_schedule"]["regions"]
+                if r.get("role") == "output_accumulation_epoch"]
+        issued = audit.head_operands(icu, read=audit.operand_rows(icu, graph, audit.rows))[3]
+        trains = audit.physical_trains(icu, windows)
+
+        def verify_wave():
+            data = {"tracks": {"分页保护": windows}, "stats": {"shared_page_guards": proof}}
+            audit.check_output_wave(data, root, icu, graph, geometry, wave, issued)
+
+        with patch.object(audit, "physical_trains", return_value=trains):
+            verify_wave()
+            member = next(r for r in wave if r["node"] == geometry[left][-1]["consumer_node"])
+            with patch.dict(member, end=member["end"]+1):
+                reject(verify_wave, "incorrect grouped output page or activation boundary")
+            backend = next(be for _, page, _, _, be in trains
+                           if page == split_right and be["backend_op"] == "Store")
+            with patch.dict(backend, acc_base_row="0"):
+                reject(verify_wave, "incorrect grouped output accumulator")
 
     # Force the real guard layout onto a different K chain. Repeated
     # stops alone cannot establish a shared binding or a valid alias.
@@ -137,7 +208,7 @@ def check(root, require_triple=False, require_opening=False, require_qkv_pattern
         # Moving the stop to the exact drain edge is legal. One cycle
         # earlier would leave the preceding MEM wave in flight.
         for i in range(1, len(windows)):
-            if i in closing_cuts:
+            if i in closing_cuts or i == split_right:
                 merged = deepcopy(windows)
                 merged[i][:2] = merged[i-1][:2]
                 reject(lambda: audit.audit_shared_pages(root, icu, merged), "shared stops do not match")
@@ -195,7 +266,6 @@ def check(root, require_triple=False, require_opening=False, require_qkv_pattern
     for opening in openings:
         first, second = opening["bindings"]
         right = next(j for j, row in enumerate(geometry) if row[-1]["binding"] == second)
-        graph = audit.graph_plan(root)
         regions = graph["physical_schedule"]["regions"]
         member, = [r for r in regions if r.get("role") == "output_accumulation_epoch"
                    and r["node"] == geometry[right][-1]["consumer_node"]]
@@ -256,11 +326,17 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--require-triple", action="store_true")
     parser.add_argument("--require-opening", action="store_true")
+    parser.add_argument("--require-opening-split", action="store_true",
+                        help="require independent PAGE_HOLD stops for both full K0 opening stripes")
+    parser.add_argument("--require-first-close", action="store_true",
+                        help="require the opening rendezvous and independent first closing pair")
     parser.add_argument("--require-output-split", action="store_true",
                         help="require both final output pairs to use independent PAGE_HOLD stops")
     parser.add_argument("--require-qkv-pattern", choices=("3", "2+1", "1+2", "1+1+1"),
                         help="require at least one complete 6+6+5 Q/K/V chain with this stop pattern")
     parser.add_argument("--page-hold", action="store_true")
     args = parser.parse_args()
+    if args.require_opening_split and (args.require_opening or args.require_first_close):
+        parser.error("--require-opening-split conflicts with --require-opening and --require-first-close")
     check(args.root, args.require_triple, args.require_opening, args.require_qkv_pattern,
-          args.require_output_split)
+          args.require_output_split, args.require_first_close, args.require_opening_split)
