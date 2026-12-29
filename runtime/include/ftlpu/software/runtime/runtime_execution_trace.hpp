@@ -57,6 +57,9 @@ public:
     bool empty() const noexcept { return events_.empty(); }
 
 private:
+    // One instance per trace. Only immutable display fields are reused.
+    struct NativeLabels;
+    std::shared_ptr<NativeLabels> native_labels_;
     struct InstructionDetails;
     std::shared_ptr<InstructionDetails> details_;
     struct QueueRef {

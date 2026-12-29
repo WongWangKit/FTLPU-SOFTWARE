@@ -458,6 +458,56 @@ void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t
         detail, issueCount, 1, 0, 1, 0, sequence_++});
 }
 
+// Reuse frequent labels and their exact merge keys. A hit must never skip
+// sampling a cycle, collecting parameters, or reporting a native launch.
+struct RuntimeExecutionTrace::NativeLabels {
+    struct Label {
+        std::string resource, detail, key;
+
+        Label() = default;
+        Label(std::string name, std::string value)
+            : resource(std::move(name)), detail(std::move(value)), key(resource + '\0' + detail) {}
+    };
+    struct Launch {
+        std::optional<std::pair<std::uint64_t,bool>> state;
+        NativeIssue event;
+        Label label;
+    };
+    struct Unit {
+        std::string prefix;
+        Label busy, weight, result;
+        std::vector<Label> mac;
+        Launch compute, load, parameter, dequant;
+    };
+    Label sampled;
+    Label hold{"ICU.ComputeHold","evidence=observed"};
+    Label frozen{"ICU.ComputeFrozen","evidence=observed"};
+    Label vxm_busy{"VXM.CommandBusy","native command port unavailable after tick"};
+    std::array<Unit, hw::kMxmCount> units;
+    std::array<Label, hw::kVxmAluCount> lanes;
+    std::size_t per_side;
+
+    explicit NativeLabels(std::size_t side) : per_side(side) {
+        const rtl::Config geometry;
+        sampled = Label("Trace.Sampled", "mxms_per_side=" + std::to_string(side)
+            + " rows=" + std::to_string(geometry.rows)
+            + " columns=" + std::to_string(geometry.columns)
+            + " terms=" + std::to_string(geometry.terms)
+            + " outputs=" + std::to_string(geometry.outputs)
+            + " vxm_tiles=" + std::to_string(VxmSlice::kTileCount));
+        for (std::size_t i=0; i<units.size(); ++i) {
+            auto& unit = units[i];
+            unit.prefix = std::string(i < hw::kMxmsPerHemisphere ? "MXM.E" : "MXM.W")
+                + std::to_string(i % hw::kMxmsPerHemisphere) + ".";
+            unit.busy = Label(unit.prefix + "Busy", "evidence=observed");
+            unit.weight = Label(unit.prefix + "WeightIngress", "evidence=observed");
+            unit.result = Label(unit.prefix + "Result", "evidence=observed");
+        }
+        for (std::size_t i=0; i<lanes.size(); ++i)
+            lanes[i] = Label("VXM.C"+std::to_string(i), "native arithmetic SL0");
+    }
+};
+
 void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t cycle)
 {
     // Read post-edge SL0, once per launch. Other rows are propagation of
@@ -474,18 +524,19 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const rtl::Config geometry;
     const auto perSide = system.hardware_configuration().mxms_per_hemisphere;
     const bool capture = in_window(cycle);
+    if (!native_labels_ || native_labels_->per_side != perSide)
+        native_labels_ = std::make_shared<NativeLabels>(perSide);
+    auto& labels = *native_labels_;
+    const auto one = [&](const NativeLabels::Label& label, const std::string& fields = {}) {
+        record_labeled(cycle, cycle+1, label.resource, label.detail, 1, true, fields, label.key);
+    };
     const auto observe = [&](std::string resource, std::string detail) {
         record_interval(cycle, cycle + 1, std::move(resource), std::move(detail));
     };
     if (capture) {
-        observe("Trace.Sampled", "mxms_per_side=" + std::to_string(perSide)
-            + " rows=" + std::to_string(geometry.rows)
-            + " columns=" + std::to_string(geometry.columns)
-            + " terms=" + std::to_string(geometry.terms)
-            + " outputs=" + std::to_string(geometry.outputs)
-            + " vxm_tiles=" + std::to_string(VxmSlice::kTileCount));
+        one(labels.sampled);
         if (!system.icu().compute_enabled() && !system.icu().program_loading())
-            observe("ICU.ComputeHold", "evidence=observed");
+            one(labels.hold);
         const auto& dispatch = system.expert_tasks();
         const auto& weights = system.expert_weights();
         if (!dispatch.idle()) {
@@ -504,7 +555,7 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
     // A held latch retains its valid bit but produces no new edge.
     if (system.compute_frozen()) {
-        if (capture) observe("ICU.ComputeFrozen", "evidence=observed");
+        if (capture) one(labels.frozen);
         return;
     }
 #endif
@@ -513,28 +564,35 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
         if (local >= perSide) continue;
         const auto& core = system.mxm_unit(i).core();
         const auto& out = core.output();
-        const auto name = std::string(i < hw::kMxmsPerHemisphere ? "MXM.E" : "MXM.W")
-            + std::to_string(local) + ".";
+        auto& unit = labels.units[i];
+        const auto& name = unit.prefix;
         // Each post-edge row pulse enters column zero on the next edge
         // and propagates one column per cycle (native_core.hpp). Preserve
         // overlapping waves so the analyzer can sum active supercells.
         const auto rows = std::ranges::count_if(out.compute, [](const auto& c) { return bool(c); });
-        if (rows)
-            record_interval(cycle + 1, cycle + 1 + geometry.columns, name + "MAC",
-                "evidence=derived active_rows=" + std::to_string(rows), 1, false);
+        if (rows) {
+            const auto count = static_cast<std::size_t>(rows);
+            if (unit.mac.size() <= count) unit.mac.resize(count+1);
+            auto& label = unit.mac[count];
+            if (label.key.empty())
+                label = NativeLabels::Label(name + "MAC", "evidence=derived active_rows=" + std::to_string(rows));
+            record_labeled(cycle+1, cycle+1+geometry.columns, label.resource, label.detail,
+                           1, false, {}, label.key);
+        }
         if (capture && !core.idle()) {
-            observe(name + "Busy", "evidence=observed");
+            one(unit.busy);
             if (std::ranges::any_of(out.weight_consume, [](const auto& streams) {
                     return std::ranges::any_of(streams, [](auto mask) { return mask != 0; });
                 }))
-                observe(name + "WeightIngress", "evidence=observed");
+                one(unit.weight);
             if (std::ranges::any_of(out.result, [](const auto& r) { return bool(r.values); }))
-                observe(name + "Result", "evidence=observed");
+                one(unit.result);
         }
         // SL0 shows the commands entering the four row pipelines on this edge.
         // The backend is not exposed on the core output. Mark its decoded
         // program events separately, never as observed queue pops.
-        const auto launch = [&](const char* queue, const char* opcode, const auto& command,
+        const auto launch = [&](NativeLabels::Launch& last, const char* queue,
+                                const char* opcode, const auto& command,
                                 const char* port, bool buffer) {
             std::string fields;
             if (details_ && capture) {
@@ -557,17 +615,26 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
                 }
                 fields = os.str();
             }
-            emit(name + queue, "launch", opcode, "evidence=observed sl=0 word="
-                + std::to_string(command.encode()) + " " + port + "=" + std::to_string(buffer), std::move(fields));
+            const auto word = command.encode();
+            const auto state = std::pair<std::uint64_t,bool>{word,buffer};
+            if (!last.state || *last.state != state) {
+                last.event = {name + queue, "launch", opcode, "evidence=observed sl=0 word="
+                    + std::to_string(word) + " " + port + "=" + std::to_string(buffer)};
+                last.label = NativeLabels::Label(last.event.resource,
+                    last.event.opcode + " stage=launch " + last.event.detail);
+                last.state = state;
+            }
+            one(last.label, fields);
+            native_issues_.push_back(last.event);
         };
         if (const auto& c = out.compute.front(); c)
-            launch("Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
+            launch(unit.compute, "Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
         if (const auto& c = out.load.front(); c)
-            launch("Load", "NMX2_LOAD", *c, "buffer", c->weight_buffer);
+            launch(unit.load, "Load", "NMX2_LOAD", *c, "buffer", c->weight_buffer);
         if (const auto& c = out.parameter.front(); c)
-            launch("Parameter", "NMX2_PARAMETER", *c, "parameter_buffer", c->parameter_buffer);
+            launch(unit.parameter, "Parameter", "NMX2_PARAMETER", *c, "parameter_buffer", c->parameter_buffer);
         if (const auto& c = out.dequant.front(); c)
-            launch("Dequant", "NMX2_DEQUANT", *c, "parameter_buffer", c->parameter_buffer);
+            launch(unit.dequant, "Dequant", "NMX2_DEQUANT", *c, "parameter_buffer", c->parameter_buffer);
         if (details_ && capture && system.icu().compute_enabled()) {
             auto fields = details_->backend(system, unsigned(i));
             if (fields != "params=unmatched")
@@ -660,12 +727,19 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
         && !system.compute_frozen()
 #endif
     ) {
-        if (!system.vxm_unit().command_ready())
-            record("VXM.CommandBusy", "native command port unavailable after tick");
+        const auto active = [&](const NativeLabels::Label& label) {
+            record_labeled(physicalCycle, physicalCycle+1, label.resource, label.detail,
+                           1, true, {}, label.key);
+        };
+        // A pre-window sample may not yet have initialized the cache.
+        if (!native_labels_)
+            native_labels_ = std::make_shared<NativeLabels>(
+                system.hardware_configuration().mxms_per_hemisphere);
+        if (!system.vxm_unit().command_ready()) active(native_labels_->vxm_busy);
         const auto arithmetic = system.vxm_unit().arithmetic_stages(0);
         for (unsigned stage = 0; stage < hw::kVxmAluCount; ++stage)
             if (arithmetic & (1u << stage))
-                record("VXM.C" + std::to_string(stage), "native arithmetic SL0");
+                active(native_labels_->lanes[stage]);
     }
     const auto recordEventWait = [&](const auto& queue,
                                      const char* kind, std::size_t index) {
