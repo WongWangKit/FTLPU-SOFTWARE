@@ -1,14 +1,27 @@
 // canUseResidentHeadRotary already proved the closed W8 -> BF16 cast ->
-// RMSNorm -> multi-axis RoPE paths, common activation, unmasked BF16 QKP,
-// and the FP32 output projection. Keep target eligibility independent of
-// model names, logical operation labels and the order of function arguments.
+// RMSNorm -> multi-axis RoPE paths. A projected head can also terminate
+// here: the caller may have partitioned the query axis while K/V remain
+// global. Do not infer a Flash, V or O window from a unary projection.
 static bool canPipelineProjectedAttention(mlir::func::FuncOp function, Planner &planner,
                                           const fc::target::GraphWeightPaging &paging,
                                           const mlir::NamedAttrList &policies) {
 #if defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS) && defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL) && defined(FTLPU_EXPERIMENTAL_VXM_FP32_IO)
   if(!planner.residentHeadRotary || planner.residentProjectionWidth<=0 ||
-     function.getOps<fc::kernel::FlashAttentionOp>().empty() ||
      !paging.overlap || !planner.nativeW8SiblingPorts())return false;
+  if(function.getOps<fc::kernel::FlashAttentionOp>().empty()) {
+    auto rotations=function.getOps<fc::kernel::MultiAxisRopeOp>();
+    if(!llvm::hasSingleElement(rotations) ||
+       !llvm::hasSingleElement(function.getOps<fc::kernel::RmsNormOp>()) ||
+       !llvm::hasSingleElement(function.getOps<fc::kernel::MatmulOp>()) ||
+       function.getNumResults()!=1 || planner.target.streams().streams_per_direction!=32)
+      return false;
+    auto rotary=*rotations.begin();
+    auto *ret=function.front().getTerminator();
+    if(ret->getNumOperands()!=1 || ret->getOperand(0)!=rotary->getResult(0) ||
+       !rotary->getResult(0).hasOneUse() ||
+       rotary.getInput().getType().getDimSize(0)!=planner.target.memory().bytes_per_word)
+      return false;
+  }
   const auto &target=planner.target;
   const auto &hw=target.throughput();
   const auto &mem=target.memory();
@@ -79,8 +92,9 @@ static void selectGraphColumns(mlir::func::FuncOp function, Planner &planner,
     const bool columns=saved.select("ftlpu.plan.column_qk",
         canPipelineProjectedAttention(function,planner,paging,policies),
         "projected attention Plan requires a compatible graph, target and weight reservation");
-    planner.columnQK=planner.columnFlash=columns;
-    planner.splitMxmResults=planner.fuseColumnProducts=planner.streamValueProjection=columns;
+    planner.columnQK=planner.splitMxmResults=planner.fuseColumnProducts=columns;
+    planner.columnFlash=planner.streamValueProjection=
+        columns && !function.getOps<fc::kernel::FlashAttentionOp>().empty();
   } else {
     if(function->hasAttr("ftlpu.experimental_vxm_qk")) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS

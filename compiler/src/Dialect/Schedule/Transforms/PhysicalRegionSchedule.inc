@@ -51,7 +51,12 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
     // the native regions reserve the reverse SR separately. A tap can
     // still be forwarding when the next local MEM read starts.
     if(!separatePlanarStreamDirections && !residentStreams &&
-       activeActivationPage<0 && !anchoredWeightPage) {reserve(0);return;}
+       activeActivationPage<0 && !anchoredWeightPage) {
+      // A folded interval may be followed or preceded by a resident
+      // consumer which owns the reverse lane separately. Preserve both
+      // aliases through the last passive hop in this shared calendar.
+      reserve(0);reserve(1);return;
+    }
     // Both fabrics remain reserved for every region without a proved
     // endpoint direction. Local MEM/WS and the mirrored add use packed SRs.
     if((!knownPlanarRoutes && !nativeResident) || route!=Direction::Reverse)reserve(0);

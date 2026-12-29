@@ -391,6 +391,10 @@ if(Python3_Interpreter_FOUND)
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/panel_fifo_pairing_test.py
                 --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
         set_tests_properties(panel_fifo_pairing_test PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME projected_head_columns_test
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/projected_head_columns_test.py
+                --compile $<TARGET_FILE:ftlpu_compile> --target-config ${FTLPU_HARDWARE_CONFIG})
+        set_tests_properties(projected_head_columns_test PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     add_test(NAME frontend_row_program_test
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend_row_program_test.py
