@@ -49,6 +49,21 @@ public:
     void write(std::uint16_t hemisphere, std::uint16_t slice,
         std::uint32_t row, std::uint32_t column, std::uint8_t value)
     {
+        checked_row(hemisphere, slice, row, column)[column] = value;
+    }
+
+    // All pointers remain valid through finish(). Check a vector's last
+    // column once before writing a complete, contiguous physical word.
+    std::uint8_t* complete_row(std::uint16_t hemisphere, std::uint16_t slice,
+        std::uint32_t row)
+    {
+        return checked_row(hemisphere, slice, row, hardware_.bytes_per_word - 1);
+    }
+
+private:
+    std::uint8_t* checked_row(std::uint16_t hemisphere, std::uint16_t slice,
+        std::uint32_t row, std::uint32_t column)
+    {
         if (hemisphere >= hardware_.hemispheres
             || slice >= hardware_.slices_per_hemisphere
             || row >= hardware_.sram_depth_rows
@@ -62,17 +77,22 @@ public:
         Plane& plane = planes_[static_cast<std::size_t>(hemisphere)
                 * hardware_.slices_per_hemisphere + slice];
         if (plane.rows.empty()) {
-            plane.rows.resize(hardware_.sram_depth_rows,
-                std::vector<std::uint8_t>(hardware_.bytes_per_word));
+            plane.rows.resize(static_cast<std::size_t>(hardware_.sram_depth_rows)
+                * hardware_.bytes_per_word);
             plane.touched.resize(hardware_.sram_depth_rows);
         }
-        plane.rows[row][column] = value;
-        plane.touched[row] = true;
+        if (!plane.touched[row]) {
+            plane.touched[row] = true;
+            ++words_;
+        }
+        return plane.rows.data() + static_cast<std::size_t>(row) * hardware_.bytes_per_word;
     }
 
+public:
     PackedWeightImage finish() const
     {
         PackedWeightImage result;
+        result.data.reserve(words_ * hardware_.bytes_per_word);
         for (std::uint16_t hemisphere = 0;
              hemisphere < hardware_.hemispheres; ++hemisphere) {
             for (std::uint16_t slice = 0;
@@ -81,23 +101,18 @@ public:
                     static_cast<std::size_t>(hemisphere)
                         * hardware_.slices_per_hemisphere + slice];
                 if (plane.rows.empty()) continue;
-            std::uint32_t row = 0;
-            while (row < plane.rows.size()) {
-                while (row < plane.rows.size() && !plane.touched[row])
-                    ++row;
-                if (row == plane.rows.size()) break;
-                const std::uint32_t base = row;
-                std::uint32_t count = 0;
-                const std::uint64_t offset = result.data.size();
-                while (row < plane.rows.size() && plane.touched[row]) {
-                    result.data.insert(result.data.end(),
-                        plane.rows[row].begin(), plane.rows[row].end());
-                    ++count;
-                    ++row;
+                std::uint32_t row = 0;
+                while (row < plane.touched.size()) {
+                    while (row < plane.touched.size() && !plane.touched[row]) ++row;
+                    if (row == plane.touched.size()) break;
+                    const std::uint32_t base = row;
+                    while (row < plane.touched.size() && plane.touched[row]) ++row;
+                    const std::size_t width = hardware_.bytes_per_word;
+                    result.segments.push_back(PackedWeightSegment {
+                        result.data.size(), hemisphere, slice, base, row-base});
+                    result.data.insert(result.data.end(), plane.rows.data()+base*width,
+                        plane.rows.data()+row*width);
                 }
-                result.segments.push_back(PackedWeightSegment {
-                    offset, hemisphere, slice, base, count});
-            }
             }
         }
         return result;
@@ -105,11 +120,12 @@ public:
 
 private:
     struct Plane {
-        std::vector<std::vector<std::uint8_t>> rows{};
+        std::vector<std::uint8_t> rows{};
         std::vector<bool> touched{};
     };
     const ExecutableHardwareConfig& hardware_;
     std::vector<Plane> planes_{};
+    std::size_t words_{};
 };
 
 std::uint32_t invocation_layer(
@@ -1708,8 +1724,15 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
         const std::size_t slotRows = reductionWidth / stripes;
         const std::size_t rowsPerItem = attention ? 2 * slotRows
             : denseStriped ? slotRows : rowsPerLoad;
-        for (std::size_t k = 0; k < rows; ++k) {
-            const std::size_t reduction = k / reductionWidth;
+        // The ICU destination of a column is invariant across all lanes
+        // of one K block. Preserve slice/row validation and the original
+        // order for every byte, including overlapping logical columns.
+        if (columns && rows > data.size() / columns)
+            throw std::invalid_argument("truncated paged Vector-MXM weights");
+        std::vector<std::uint8_t*> destinations;
+        for (std::size_t reduction = 0; reduction < reductionBlocks; ++reduction) {
+            destinations.clear();
+            std::size_t first = columns;
             for (std::size_t n = 0; n < columns; ++n) {
                 const std::size_t item = n / itemColumns;
                 const std::size_t logicalPage =
@@ -1742,12 +1765,21 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
                     + ((paired ? 0 : localItem * reductionBlocks) + reduction)
                         * rowsPerItem
                     + slot * (attention ? slotRows : rowsPerLoad) + pulse;
-                image.write(hemisphere,
-                    binding.page_storage_slices[
-                        sliceGroup * loadSlices + stream],
-                    physicalRow(address),
-                    static_cast<std::uint32_t>(k % reductionWidth),
-                    data[k * columns + n]);
+                if (destinations.empty()) first = n;
+                destinations.push_back(image.complete_row(hemisphere,
+                    binding.page_storage_slices[sliceGroup * loadSlices + stream],
+                    physicalRow(address)));
+            }
+            // Monotonically numbered items make a page one contiguous
+            // interval in N. Tile the transpose to keep destination words hot.
+            for (std::size_t i = 0; i < destinations.size(); i += 64) {
+                const std::size_t count = std::min<std::size_t>(64, destinations.size()-i);
+                for (std::size_t lane = 0; lane < reductionWidth; ++lane) {
+                    const auto* src = data.data()
+                        + (reduction * reductionWidth + lane) * columns + first + i;
+                    for (std::size_t j = 0; j < count; ++j)
+                        destinations[i+j][lane] = src[j];
+                }
             }
         }
         return image.finish();
