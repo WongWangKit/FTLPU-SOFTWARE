@@ -1,4 +1,5 @@
 #include "hemisphere_pair_layout.hpp"
+#include "dense_planar_words.hpp"
 #include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
@@ -431,6 +432,25 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
     if (hardware.bytes_per_word != hw::kPhysicalVectorBytes)
         throw std::invalid_argument(
             "weight packing currently requires 32-byte physical SRAM rows");
+
+    PackedWeightImage packed;
+    if (detail::visit_dense_planar_words(binding, hardware,
+        [&](auto word, auto offset, auto live, auto bytes, auto size) {
+            if (packed.data.empty()) packed.data.resize(size); // zero inactive lanes
+            auto* lanes = packed.data.data() + word.byte_offset;
+            for (std::size_t i = 0; i < live; ++i)
+                lanes[i] = data[offset + i * bytes];
+            if (!packed.segments.empty()) {
+                auto& last = packed.segments.back();
+                if (last.hemisphere == word.hemisphere && last.slice == word.slice &&
+                    last.base_row + last.vector_count == word.base_row) {
+                    ++last.vector_count;
+                    return;
+                }
+            }
+            packed.segments.push_back(word);
+        }))
+        return packed;
 
     ImageWriter image(hardware);
     const std::size_t rows = binding.shape.size() == 1

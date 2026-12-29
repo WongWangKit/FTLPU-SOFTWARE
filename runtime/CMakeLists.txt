@@ -677,6 +677,7 @@ add_executable(resident_stage_pair_runner tests/runtime/resident_stage_pair_runn
 target_link_libraries(resident_stage_pair_runner PRIVATE ftlpu_software)
 add_executable(planar_ddr_link_test tests/runtime/planar_ddr_link_test.cpp)
 target_link_libraries(planar_ddr_link_test PRIVATE ftlpu_software)
+add_test(NAME planar_ddr_word_order COMMAND planar_ddr_link_test --word-order)
 add_executable(model_session_row_table_test tests/runtime/model_session_row_table_test.cpp)
 target_link_libraries(model_session_row_table_test PRIVATE ftlpu_software)
 add_test(NAME model_session_row_table_test COMMAND model_session_row_table_test)
