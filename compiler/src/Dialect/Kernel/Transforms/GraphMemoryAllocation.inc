@@ -769,7 +769,12 @@
         const I lane=std::count_if(planner.nodes.begin(),planner.nodes.begin()+key.first,
                          [](const auto &entry){return entry.gatheredFifo;})%8;
         const I first=limit-(lane+1)*planes;
-        std::stable_partition(homes.begin(),homes.end(),[&](Key x){return x==Key{0,first};});
+        // Keep the rotation even when a persistent operand occupies the
+        // preferred bank. A new queue still has to pass the ICU calendar.
+        if(!residentInputs.empty() && columnQueueOccupied(0,first,planes))
+          std::stable_partition(homes.begin(),homes.end(),[&](Key x){return x==Key{1,first};});
+        else
+          std::stable_partition(homes.begin(),homes.end(),[&](Key x){return x==Key{0,first};});
       }
       if(planes==4 && rows==1) {
         const auto partial=[&](const auto &node) {
@@ -779,15 +784,46 @@
         };
         // Keep the reduction data away from the transpose queues. A pair
         // of partials is live simultaneously with a previous partial sum.
-        std::set<I> blocked;
+        std::set<I> blocked,fifo;
+        std::set<Key> queues;
         for(const auto &[id,home]:cache)if(home &&
             (id.first<0 || (id.first<key.first && planner.nodes[id.first].gatheredFifo)))
-          for(I slice:slices(home))blocked.insert(slice);
+          for(I slice:slices(home)) {
+            blocked.insert(slice);
+            if(id.first>=0)fifo.insert(slice);
+            queues.insert({field(home,"bank"),slice});
+          }
         V starts;
         for(I first=(limit/planes-1)*planes;first>=0;first-=planes)
           if(llvm::none_of(range(planes,first),[&](I i){return blocked.count(i);}))
             starts.push_back(first);
-        if(starts.size()>=3) {
+        // Permanent column inputs can occupy most groups, including the
+        // opposite bank of an otherwise free port. For the reduction,
+        // rank complete groups by vacant queue before reusing a queue
+        // from one of the still active FIFO writes.
+        if(starts.size()<3 && bankFallback && !residentInputs.empty()) {
+          std::vector<Key> choices;
+          for(I first=(limit/planes-1)*planes;first>=0;first-=planes)
+            for(I bank:{I(1),I(0)}) {
+              auto h=Key{bank,first};
+              if(columnQueueOccupied(bank,first,planes) ||
+                 std::find(homes.begin(),homes.end(),h)==homes.end() ||
+                 llvm::any_of(range(planes,first),[&](I i){return fifo.count(i) || queues.count({bank,i});}))continue;
+              choices.push_back(h);
+              break;
+            }
+          if(choices.size()>=3) {
+            I slot=partial(n)?I(key.first>0 && partial(planner.nodes[key.first-1])):2;
+            const auto preferred=choices.at(slot);
+            std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){
+              auto rank=[&](Key h){
+                if(h==preferred)return 0;
+                return llvm::is_contained(choices,h)?1:2;
+              };
+              return rank(a)<rank(b);
+            });
+          }
+        } else if(starts.size()>=3) {
           I slot=partial(n)?I(key.first>0 && partial(planner.nodes[key.first-1])):2;
           std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){
             auto rank=[&](Key h) {
@@ -825,7 +861,13 @@
         if(std::find(choices.begin(),choices.end(),h)==choices.end())choices.push_back(h);
       }
       std::sort(choices.begin(),choices.end());
-      const I routes=gate?2:4;
+      // A single-sided skip occupies one inbound pair per result on
+      // the same hemisphere. Give four simultaneous gates the option of
+      // four independent reads on the other side.
+      const bool skip=gate && llvm::any_of(residentInputs,[](const auto &item){
+        return item.second.slices.size()==2 && item.second.side!="both";
+      });
+      const I routes=gate && (!skip || choices.size()<4)?2:4;
       if(I(choices.size())>=routes && width%4==0) {
         const auto preferred=choices[(gate?previous:key.first)%routes];
         std::stable_partition(homes.begin(),homes.end(),[&](Key h){return h==preferred;});
