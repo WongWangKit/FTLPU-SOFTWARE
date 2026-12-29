@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -76,16 +77,20 @@ private:
                 + " column=" + std::to_string(column));
         Plane& plane = planes_[static_cast<std::size_t>(hemisphere)
                 * hardware_.slices_per_hemisphere + slice];
-        if (plane.rows.empty()) {
-            plane.rows.resize(static_cast<std::size_t>(hardware_.sram_depth_rows)
-                * hardware_.bytes_per_word);
+        // A scatter binding can contain thousands of fragments that each
+        // touch a single word in a deep bank. Allocate zeroed pages lazily
+        // while retaining stable pointers for the complete-row writer.
+        if (plane.pages.empty()) {
+            plane.pages.resize(1 + (hardware_.sram_depth_rows - 1) / page_rows);
             plane.touched.resize(hardware_.sram_depth_rows);
         }
+        auto& page = plane.pages[row / page_rows];
+        if (!page) page = std::make_unique<std::uint8_t[]>(page_rows * hardware_.bytes_per_word);
         if (!plane.touched[row]) {
             plane.touched[row] = true;
             ++words_;
         }
-        return plane.rows.data() + static_cast<std::size_t>(row) * hardware_.bytes_per_word;
+        return page.get() + (row % page_rows) * hardware_.bytes_per_word;
     }
 
 public:
@@ -100,7 +105,7 @@ public:
                 const Plane& plane = planes_[
                     static_cast<std::size_t>(hemisphere)
                         * hardware_.slices_per_hemisphere + slice];
-                if (plane.rows.empty()) continue;
+                if (plane.pages.empty()) continue;
                 std::uint32_t row = 0;
                 while (row < plane.touched.size()) {
                     while (row < plane.touched.size() && !plane.touched[row]) ++row;
@@ -110,8 +115,14 @@ public:
                     const std::size_t width = hardware_.bytes_per_word;
                     result.segments.push_back(PackedWeightSegment {
                         result.data.size(), hemisphere, slice, base, row-base});
-                    result.data.insert(result.data.end(), plane.rows.data()+base*width,
-                        plane.rows.data()+row*width);
+                    // A contiguous physical segment need not be contiguous
+                    // in the host allocator. Preserve its original DMA order.
+                    for (auto at = base; at < row;) {
+                        const auto count = std::min<std::size_t>(row-at, page_rows-(at%page_rows));
+                        const auto* first = plane.pages[at/page_rows].get() + (at%page_rows)*width;
+                        result.data.insert(result.data.end(), first, first + count*width);
+                        at += count;
+                    }
                 }
             }
         }
@@ -119,8 +130,9 @@ public:
     }
 
 private:
+    static constexpr std::size_t page_rows = 16;
     struct Plane {
-        std::vector<std::uint8_t> rows{};
+        std::vector<std::unique_ptr<std::uint8_t[]>> pages{};
         std::vector<bool> touched{};
     };
     const ExecutableHardwareConfig& hardware_;
