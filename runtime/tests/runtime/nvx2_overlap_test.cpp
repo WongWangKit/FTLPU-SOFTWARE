@@ -415,6 +415,37 @@ void test_frozen_fifo()
     const std::array<std::uint16_t,1> vx{30};
     const CommonOverlapCalendar vxUse(withBackend(28, B::Store, stop - 2));
     rejects([&] { vxUse.validate(start, stop, q, vx); }, "erased NVX2 use of result SR");
+    // The column result is forward on the certified FIFO path. Its
+    // numerical SRs remain unavailable if a reverse input or a real
+    // MXM return needs either of them.
+    const std::array<std::uint16_t, 2> forward{14, 15};
+    calendar.validate(first + 1, stop, q, forward);
+    for (const bool shared : {false, true}) {
+        auto p = full;
+        auto& image = p.native_compute_images.back();
+        auto [v, n] = decode_vxm_program_image(image.words);
+        auto& cols = v.runs.back().command.columns->columns;
+        cols[4].output = rtl::Format::Fp32;
+        cols[4].output_pair = 4;
+        if (shared) cols[2].lhs = {VxmColumnSource::Stream, 4, rtl::Format::Fp32};
+        image.words = encode_vxm_program_image(v, n);
+        const CommonOverlapCalendar test(p);
+        if (!shared) {
+            test.validate(first + 1, stop, q, port);
+            continue;
+        }
+        const auto last = start + vxm_column_last_result(*v.runs.back().command.columns,
+            rows * repeats, interval) + common_compute_drain_guard(p.hardware);
+        test.validate(last, stop, q, port);
+        for (const auto sr : port) {
+            const std::array<std::uint16_t, 1> lane{sr};
+            rejects([&] { test.validate(last - 1, stop, q, lane); },
+                    "a forward FP32 result freed a live reverse operand");
+        }
+    }
+    auto withSharedReturn = withBackend(12, B::DirectOut, stop - 2);
+    rejects([&] { CommonOverlapCalendar(withSharedReturn).validate(stop, stop, q, forward); },
+            "forward BF16 result freed a live reverse MXM return");
     const CommonOverlapCalendar both(withBackend(28, B::DirectOut, stop - 2));
     rejects([&] { both.validate(stop, stop, q, vx); }, "erased backend use of NVX2 SR");
 #endif

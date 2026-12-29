@@ -95,6 +95,8 @@ public:
                 held_fifo = frozen_ && timed && prove_held_fifos(program, max_issues);
 #endif
                 const bool canTimeColumns = timed && (!frozen_ || held_fifo) && !mixed_floors_.empty();
+                const bool forwardResults = held_fifo && canTimeColumns &&
+                    separate_column_results(hw::config::kStreamTopology);
                 std::vector<IssueCycles> timedUses(streams_);
 #endif
                 for (const auto& image : program.native_compute_images) {
@@ -135,10 +137,11 @@ public:
                                 vxm_column_last_result(*run.command.columns,
                                     resident.count * (run.per_token ? decoded.second : 1u),
                                     resident.interval) : 0;
-                            const auto column = [&](std::size_t base, std::size_t width) {
+                            const auto column = [&](std::size_t base, std::size_t width, bool result = false) {
                                 if (!canTimeColumns) return reserve(base, width);
                                 if (base >= streams_ || width > streams_ - base)
                                     throw std::invalid_argument("invalid native VXM stream range");
+                                if (result && forwardResults) return;
                                 for (auto s = base; s < base + width; ++s)
                                     timedUses[s].add(run.start, lastResult);
                             };
@@ -147,7 +150,7 @@ public:
                                 for (const auto* arg : {&c.lhs, &c.rhs})
                                     if (arg->source == VxmColumnSource::Stream)
                                         column(2 * arg->index, 2 * vxm_column_pairs(arg->format));
-                                if (c.emit) column(2 * c.output_pair, 2 * vxm_column_pairs(c.output));
+                                if (c.emit) column(2 * c.output_pair, 2 * vxm_column_pairs(c.output), true);
                             }
                         }
                     }
@@ -593,6 +596,18 @@ private:
             reverse[r.source_column] = true;
         }
         return std::all_of(reverse.begin() + 1, reverse.end(), [](bool b) { return b; });
+    }
+
+    // On the validated HOLD path a column emits into the forward bank
+    // at the bridge. RX uses only the reverse bank. The linked page's
+    // consuming WRITE at group + 1 prevents the RX value from reaching
+    // the bridge. This does not free any input, MEM, FIFO or backend
+    // reservation, even when one has the same numerical SR index.
+    static bool separate_column_results(const ftlpu::target::StreamTopologyDescriptor& t) {
+        using namespace ftlpu::target;
+        return separate_weight_routes(t) &&
+            t.vxm.output.flow == StreamFlow::Forward && t.vxm.output.column == 0 &&
+            t.vxm.input.flow == StreamFlow::Reverse && t.vxm.input.column == 0;
     }
 
     bool frozen_{false};
