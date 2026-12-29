@@ -497,8 +497,8 @@ void test_planar_transport(bool includeKernel = true)
                     require(image.data[segment.byte_offset + row * width + lane]
                         == system->read_mem_sram_lane_byte(
                             static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                            segment.slice, b.bank, lane / 8,
-                            segment.base_row + row, lane % 8),
+                            segment.slice, b.bank, lane / ftlpu::hw::kLanesPerTile,
+                            segment.base_row + row, lane % ftlpu::hw::kLanesPerTile),
                         "planar C2C packing differs from native upload");
         if (!kernel)
             require(unpack_binding_image(b, image, p.hardware) == bytes,
@@ -798,10 +798,58 @@ void test_distributed_activation_target_width()
                             + row * program.hardware.bytes_per_word + lane]
                     == system->read_mem_sram_lane_byte(
                         static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                        segment.slice, activation.bank, lane / 8,
-                        segment.base_row + row, lane % 8),
+                        segment.slice, activation.bank, lane / ftlpu::hw::kLanesPerTile,
+                        segment.base_row + row, lane % ftlpu::hw::kLanesPerTile),
                     "native activation C2C image differs from direct upload");
   }
+}
+
+void test_planar_tail_spans()
+{
+    const ExecutableHardwareConfig hw;
+    const std::size_t width = hw.bytes_per_word;
+    for (const auto bytes : {2u, 4u}) {
+        for (bool scalar : {false, true}) {
+            BinaryBinding b;
+            b.access = BindingAccess::Input;
+            b.element_type = bytes == 2 ? BindingElementType::BF16 : BindingElementType::F32;
+            b.layout = scalar ? (bytes == 2 ? BindingLayout::Fp16ScalarBroadcastPlanar
+                                           : BindingLayout::Fp32ScalarBroadcastPlanar)
+                              : (bytes == 2 ? BindingLayout::Fp16PairPlanar
+                                            : BindingLayout::Fp32QuadPlanar);
+            const auto cols = scalar ? 3 : width + 3;
+            b.shape = {2, cols};
+            b.byte_size = 2 * cols * bytes;
+            b.address_stride = 3;
+            b.hemisphere_mask = 1;
+            b.bank = 1;
+            b.base_row = 8;
+            for (unsigned i = 0; i < bytes; ++i) b.slices.push_back(2 + i);
+            std::vector<std::uint8_t> logical(b.byte_size);
+            for (std::size_t i = 0; i < logical.size(); ++i)
+                logical[i] = static_cast<std::uint8_t>(1 + (i * 3) % 251);
+            auto image = pack_binding_image(b, logical, hw);
+            require(unpack_binding_image(b, image, hw) == logical, "planar tail roundtrip");
+            const unsigned words = scalar ? 6 : 4;
+            require(image.segments.size() == bytes * words, "unexpected strided segments");
+            for (const auto& seg : image.segments) {
+                const auto n = (seg.base_row - b.base_row) / 3;
+                const auto plane = seg.slice - 2;
+                for (std::size_t lane = 0; lane < width; ++lane) {
+                    const auto col = (n / 2) * width + lane;
+                    auto expected = scalar ? logical[n * bytes + plane]
+                        : col < cols ? logical[((n % 2) * cols + col) * bytes + plane] : 0;
+                    require(image.data.at(seg.byte_offset + lane) == expected, "plane mapping/pad");
+                }
+            }
+            // Only one lane is read for a scalar, three for the last partial word.
+            image.data.resize(image.segments.back().byte_offset + (scalar ? 0 : 2));
+            bool rejected = false;
+            try { (void)unpack_binding_image(b, image, hw); }
+            catch (const std::out_of_range&) { rejected = true; }
+            require(rejected, "truncated planar tail accepted");
+        }
+    }
 }
 
 void test_token_partition_planar(bool columns = false, bool eastFirst = false)
@@ -1062,6 +1110,7 @@ void test_partial_rope_bias()
 
 int main(int argc, char** argv)
 try {
+    test_planar_tail_spans();
     test_native_pair_direct_binding();
     if (argc==2 && std::string(argv[1])=="--native-pair-direct") {
         std::cout << "Native pair direct SRAM addresses and readback passed\n";

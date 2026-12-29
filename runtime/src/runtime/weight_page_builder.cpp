@@ -531,20 +531,31 @@ PackedWeightImage pack_binding_image(const BinaryBinding& binding,
         const auto halfColumns = (columns + 1) / 2;
         if (columnPartition && (binding.hemisphere_mask != 3 || columns % (2 * width)))
             throw std::invalid_argument("column partition requires two aligned column halves");
+        if (rows && columns > data.size() / bytes / rows)
+            throw std::invalid_argument("planar binding exceeds input payload");
+        // A partition boundary is word aligned. Resolve its SRAM row once,
+        // including the final partial word. Broadcast uses a row per scalar.
+        const auto step = scalarPlanar ? std::size_t{1} : width;
         for (std::size_t row = 0; row < rows; ++row)
-            for (std::size_t column = 0; column < columns; ++column) {
-                const auto word = columnPartition ? ((column % halfColumns) / width) * rows + row : tokenPartition ? (column / width) * half + row % half : scalarPlanar ? row * columns + column
-                    : (column / width) * rows + row;
+            for (std::size_t column = 0; column < columns; column += step) {
+                const auto count = std::min(step, columns - column);
+                const auto word = columnPartition ? ((column % halfColumns) / width) * rows + row
+                    : tokenPartition ? (column / width) * half + row % half
+                    : scalarPlanar ? row * columns + column : (column / width) * rows + row;
                 const auto address = base + static_cast<std::uint32_t>(word) * stride;
                 const auto offset = (row * columns + column) * bytes;
                 for_each_hemisphere(binding, [&](std::uint16_t hemisphere) {
                     if (tokenPartition && hemisphere != ((row < half) != eastFirst ? 1 : 0)) return;
                     if (columnPartition && hemisphere != (column < halfColumns ? 0 : 1)) return;
-                    for (std::size_t byte = 0; byte < bytes; ++byte)
-                        for (std::size_t lane = scalarPlanar ? 0 : column % width;
-                             lane < (scalarPlanar ? width : column % width + 1); ++lane)
-                            image.write(hemisphere, binding.slices[byte], address,
-                                static_cast<std::uint32_t>(lane), data[offset + byte]);
+                    for (std::size_t byte = 0; byte < bytes; ++byte) {
+                        auto* plane = image.complete_row(hemisphere, binding.slices[byte], address);
+                        if (scalarPlanar) {
+                            std::fill_n(plane, width, data[offset + byte]);
+                        } else {
+                            for (std::size_t lane = 0; lane < count; ++lane)
+                                plane[lane] = data[offset + lane * bytes + byte];
+                        }
+                    }
                 });
             }
         return image.finish();
@@ -1125,10 +1136,10 @@ std::vector<std::uint8_t> unpack_binding_image(
         || hardware.bytes_per_word != hw::kPhysicalVectorBytes)
         throw std::invalid_argument(
             "binding unpacking requires a valid physical matrix binding");
-    const auto read = [&](std::uint16_t hemisphere, std::uint16_t slice,
-                          std::uint32_t row,
-                          std::uint32_t column) -> std::uint8_t {
-        if (column >= hardware.bytes_per_word)
+    const auto read_span = [&](std::uint16_t hemisphere, std::uint16_t slice,
+                               std::uint32_t row, std::uint32_t column,
+                               std::size_t count) -> const std::uint8_t* {
+        if (column >= hardware.bytes_per_word || count > hardware.bytes_per_word - column)
             throw std::out_of_range(
                 "binding image column is outside one SRAM row");
         for (const PackedWeightSegment& segment : image.segments) {
@@ -1140,13 +1151,17 @@ std::vector<std::uint8_t> unpack_binding_image(
                 + static_cast<std::uint64_t>(row - segment.base_row)
                     * hardware.bytes_per_word
                 + column;
-            if (offset >= image.data.size())
+            if (offset >= image.data.size() || count > image.data.size() - offset)
                 throw std::out_of_range(
                     "binding image segment exceeds its payload");
-            return image.data[static_cast<std::size_t>(offset)];
+            return image.data.data() + static_cast<std::size_t>(offset);
         }
         throw std::out_of_range(
             "binding image does not contain a required SRAM row");
+    };
+    const auto read = [&](std::uint16_t hemisphere, std::uint16_t slice,
+                          std::uint32_t row, std::uint32_t column) {
+        return *read_span(hemisphere, slice, row, column, 1);
     };
 
     const std::size_t rows = singleVector ? 1 : checked_dimension(binding, 0);
@@ -1237,15 +1252,27 @@ std::vector<std::uint8_t> unpack_binding_image(
         const auto halfColumns = (columns + 1) / 2;
         if (columnPartition && (binding.hemisphere_mask != 3 || columns % (2 * width)))
             throw std::invalid_argument("column partition requires two aligned column halves");
+        if (rows && columns > result.size() / bytes / rows)
+            throw std::invalid_argument("planar binding exceeds output payload");
+        // A partition boundary is word aligned. Resolve its SRAM row once,
+        // including the final partial word. Broadcast uses a row per scalar.
+        const auto step = scalarPlanar ? std::size_t{1} : width;
         for (std::size_t row = 0; row < rows; ++row)
-            for (std::size_t column = 0; column < columns; ++column) {
-                const auto word = columnPartition ? ((column % halfColumns) / width) * rows + row : tokenPartition ? (column / width) * half + row % half : scalarPlanar ? row * columns + column
-                    : (column / width) * rows + row;
+            for (std::size_t column = 0; column < columns; column += step) {
+                const auto count = std::min(step, columns - column);
+                const auto word = columnPartition ? ((column % halfColumns) / width) * rows + row
+                    : tokenPartition ? (column / width) * half + row % half
+                    : scalarPlanar ? row * columns + column : (column / width) * rows + row;
                 const auto address = static_cast<std::uint32_t>(binding.base_row)
                     + static_cast<std::uint32_t>(word) * static_cast<std::uint32_t>(binding.address_stride);
-                for (std::size_t byte = 0; byte < bytes; ++byte)
-                    result[(row * columns + column) * bytes + byte] = read(columnPartition ? (column < halfColumns ? 0 : 1) : tokenPartition ? ((row < half) != eastFirst ? 1 : 0) : hemisphere,
-                        binding.slices[byte], address, scalarPlanar ? 0 : static_cast<std::uint32_t>(column % width));
+                const auto side = columnPartition ? (column < halfColumns ? 0 : 1)
+                    : tokenPartition ? ((row < half) != eastFirst ? 1 : 0) : hemisphere;
+                const auto offset = (row * columns + column) * bytes;
+                for (std::size_t byte = 0; byte < bytes; ++byte) {
+                    const auto* plane = read_span(side, binding.slices[byte], address, 0, count);
+                    for (std::size_t lane = 0; lane < count; ++lane)
+                        result[offset + lane * bytes + byte] = plane[lane];
+                }
             }
         return result;
     }
