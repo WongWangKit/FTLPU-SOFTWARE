@@ -176,12 +176,16 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                     shutil.copyfile(src/"binding.json", dst/"binding.json")
                 shutil.copyfile(src/"row_launch.json", dst/"row_launch.json")
                 output.rename(dst/"output0.bin")
+            activity = {}
             measured.append({"first": first, "count": count, "package_sha256": digest(package),
-                             "timing": row_timing.raw_timing(stage, tasks, units),
+                             "timing": row_timing.raw_timing(stage, tasks, units, activity=activity),
                              "pipeline": str((stage/"runtime.pipeline.csv").relative_to(out)),
                              "tasks": [{"runtime_sha256": digest(image), "icu_index_sha256": digest(index),
                                         "icu": str(index.relative_to(out))} for image, index in evidence]})
             row_checkpoint.finish(stage, results, tasks, signature, measured[-1], restored)
+            # Keep the v1 checkpoint stable. Recompute this breakdown from
+            # the authenticated pipeline even when replaying an old result.
+            measured[-1]["activity"] = activity
             measured[-1]["execution_source"] = "cmodel" if restored is None else "checked_archive"
     final = out/"assembled"
     _command(tools, env, out)("compile", *flags, *extra, "--assemble-rows", "--output", final)
@@ -202,6 +206,7 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                   numerical_verification="not_requested",
                   identity=manifest["identity"], launches=measured, rows=assembly["rows"],
                   timing=row_timing.combined([e["timing"] for e in measured], units),
+                  activity=row_timing.combined_activity(measured),
                   full_output=complete, row_output_starts=output_starts, dtype=assembly["dtype"],
                   output=str(output), output_sha256=assembly["output_sha256"])
     write_json(out/"execution.json", record)

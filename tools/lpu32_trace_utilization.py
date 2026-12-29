@@ -123,7 +123,7 @@ def aggregate(stages, trace_end, ready_interval=None):
 
 
 def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration=False,
-                  trace_name="runtime.pipeline.csv"):
+                  trace_name="runtime.pipeline.csv",collect_activity=False):
     input_markers = {"C2C.HostInput", "C2C.TableLookup", "C2C.StatePageIn"}
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
@@ -148,6 +148,13 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
     invocation = bytearray(limit)
     page_wait = bytearray(limit)
     masks = {**units, "Session.Invocation":invocation, "ICU.PageReadyWait":page_wait}
+    prefetch_names = {"C2C.E.Prefetch", "C2C.W.Prefetch"}
+    if collect_activity:
+        dma = bytearray(limit)
+        # A striped page or a second in-flight request may cover the same
+        # physical ticks. Union intervals, even across hemispheres.
+        masks.update({name: dma for name in prefetch_names})
+        observed = missing = 0
     first_input = None
     with (folder / trace_name).open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
@@ -160,6 +167,21 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
                     raise ValueError(f"Compute resource outside configured topology: {name}")
                 continue
             start, end = int(row["start"]), int(row["end"])
+            if collect_activity and name in prefetch_names:
+                if start >= limit:
+                    continue
+                # Reservation start and first DMA issue may differ. A stitched
+                # trace can also have a different origin from the runtime.
+                fields = dict(t.split("=", 1) for t in row["detail"].split() if "=" in t)
+                if "first_dma_cycle" not in fields:
+                    missing += 1
+                    continue
+                issue = int(fields["first_dma_cycle"])
+                ready = int(fields.get("transport_ready", "-1"))
+                if not 0 <= issue < ready or ready-issue > end:
+                    raise ValueError("invalid physical DMA interval")
+                start = end - (ready-issue)
+                observed += 1
             if start >= limit:
                 continue
             if name.startswith("VXM") and vxm_bypass(row["detail"]):
@@ -190,7 +212,8 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
         # Stage summaries store elapsed cold cycles, while the trace uses
         # absolute coordinates. Most stage traces start at cycle zero.
         result = measure_trace(folder,first_input+limit,mxms_per_hemisphere=mxms_per_hemisphere,
-                               vxm_slots=vxm_slots,trace_name=trace_name)
+                               vxm_slots=vxm_slots,trace_name=trace_name,
+                               collect_activity=collect_activity)
         wall = result["input_to_output_ready"]
         result.update(period_cycles=limit,mxm=wall["mxm"],vxm=wall["vxm"])
         result["compute_window"]["outside_invocation_cycles"] -= first_input
@@ -239,7 +262,23 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=8,cold_duration
     simultaneous = issue_bits[mxms[0]]
     for name in mxms[1:]:
         simultaneous &= issue_bits[name]
-    return dict(period_cycles=limit, active=active, vxm_issue_runs=vxm_runs, compute_window=compute_window,
+    extra = {}
+    if collect_activity:
+        # In-flight intervals include internal stalls. They describe overlap
+        # with recorded DMA, not bus occupancy or theoretical bandwidth.
+        pending = int.from_bytes(dma, "little") & in_session
+        extra["activity"] = dict(
+            mxm_only=(mxm_busy & ~vxm_busy & live).bit_count(),
+            vxm_only=(vxm_busy & ~mxm_busy & live).bit_count(),
+            simultaneous=(mxm_busy & vxm_busy & live).bit_count(),
+            neither_net=(live & ~any_fu).bit_count(),
+            pure_wait=idle_page_wait.bit_count(),
+            observed_prefetch_records=observed, unmarked_prefetch_records=missing,
+            dma_in_flight=pending.bit_count(),
+            dma_with_arithmetic=(pending & any_fu).bit_count(),
+            dma_with_pure_wait=(pending & idle_page_wait).bit_count(),
+            dma_with_neither_net=(pending & live & ~any_fu).bit_count())
+    return dict(period_cycles=limit, active=active, vxm_issue_runs=vxm_runs, compute_window=compute_window, **extra,
                 input_to_output_ready=occupancy_window(active,first_input,limit),
                 all_mxms_compute_cycles=simultaneous.bit_count(),
                 mxm_vxm_compute_cycles=(mxm_busy & vxm_busy & in_session).bit_count(),

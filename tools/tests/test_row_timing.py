@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from row_timing import capacity, combined, raw_timing
+from row_timing import capacity, combined, combined_activity, raw_timing
 
 
 class RowTiming(unittest.TestCase):
@@ -36,6 +36,57 @@ class RowTiming(unittest.TestCase):
             for event in self.events:
                 rows.writerow([*event, 1, 1, 0, 0, 0])
         return raw_timing(self.root, tasks, self.units)
+
+    def test_activity_keeps_banks_and_windows_separate(self):
+        # DMA detail uses a different origin. The two 8-cycle transfers
+        # cover [11,19) and [16,24), with the first also reported on West.
+        a = "first_dma_cycle=105 transport_ready=113"
+        b = "first_dma_cycle=110 transport_ready=118"
+        self.events.extend([("C2C.E.Prefetch", 12, 19, a),
+                            ("C2C.W.Prefetch", 12, 19, a),
+                            ("C2C.W.Prefetch", 17, 24, b),
+                            ("C2C.E.Prefetch", 10, 25, "transport_ready=119")])
+        previous = self.read(self.task)
+        activity = {}
+        now = raw_timing(self.root, [self.task], self.units, activity=activity)
+        self.assertEqual(previous, now)
+        self.assertEqual(activity, dict(mxm_only=2, vxm_only=3, simultaneous=4,
+                                        neither_net=3, pure_wait=3,
+                                        observed_prefetch_records=3, unmarked_prefetch_records=1,
+                                        dma_in_flight=13, dma_with_arithmetic=9,
+                                        dma_with_pure_wait=3, dma_with_neither_net=1))
+        launch = dict(activity=activity, timing=now)
+        self.assertEqual(combined_activity([launch, launch]), {k: 2*v for k, v in activity.items()})
+        with self.assertRaisesRegex(ValueError, "activity"):
+            combined_activity([dict(launch, activity=dict(activity, simultaneous=0))])
+        with self.assertRaisesRegex(ValueError, "DMA"):
+            combined_activity([dict(launch, activity=dict(activity, dma_in_flight=15))])
+
+    def test_repeated_dma_respects_skip_first_and_wait_markers(self):
+        self.read(self.task)
+        with (self.root / "runtime.pipeline.csv").open("a", newline="") as f:
+            csv.writer(f).writerow(["C2C.E.Prefetch", 10, 12,
+                                    "first_dma_cycle=50 transport_ready=52", 2, 2, 3, 8, 1])
+        counts = {}
+        raw_timing(self.root, [self.task], self.units, activity=counts)
+        # [13,15), [18,20) and [21,23) after skipping the first interval.
+        self.assertEqual((counts["dma_in_flight"], counts["dma_with_arithmetic"],
+                          counts["dma_with_pure_wait"]), (6, 4, 2))
+        self.assertEqual(counts["observed_prefetch_records"], 1)
+
+    def test_missing_or_invalid_dma_evidence(self):
+        self.read(self.task)
+        counts = {}
+        raw_timing(self.root, [self.task], self.units, activity=counts)
+        self.assertEqual(counts["dma_in_flight"], 0)
+        self.assertEqual(counts["pure_wait"], 3)
+        for detail in ("first_dma_cycle=20", "first_dma_cycle=20 transport_ready=17",
+                       "first_dma_cycle=0 transport_ready=99"):
+            self.events.append(("C2C.E.Prefetch", 11, 18, detail))
+            self.read(self.task)
+            with self.assertRaisesRegex(ValueError, "DMA"):
+                raw_timing(self.root, [self.task], self.units, activity={})
+            self.events.pop()
 
     def test_bypass_and_overlapping_wait(self):
         row = self.read(self.task)

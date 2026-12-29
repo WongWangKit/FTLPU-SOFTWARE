@@ -28,7 +28,7 @@ def capacity(config):
     return {"mxms": 2 * per_side, "macs_per_mxm_cycle": word * word, "vxm_slots": columns}
 
 
-def raw_timing(root, calls, units):
+def raw_timing(root, calls, units, *, activity=None):
     """Check one measured session including any intermediate host downloads."""
     require(calls and len({t["call"] for t in calls}) == len(calls), "missing or duplicate row call")
     logical = 0
@@ -75,7 +75,7 @@ def raw_timing(root, calls, units):
             all(b <= c for (_, b), (c, _) in zip(events, events[1:])), "overlapping invocation or output")
     require(0 < last_active <= last, "missing arithmetic or operation outside call")
     stats = measure_trace(root, last, mxms_per_hemisphere=units["mxms"] // 2,
-                          vxm_slots=units["vxm_slots"])
+                          vxm_slots=units["vxm_slots"], collect_activity=activity is not None)
     wall, net = stats["input_to_output_ready"], stats["compute_window"]
     require(wall["start_cycle"] <= first and wall["end_cycle_exclusive"] == last
             and net["cycles"] > 0, "missing invocation or incorrect time origin")
@@ -92,6 +92,9 @@ def raw_timing(root, calls, units):
     external = wall["cycles"] - net["invocation_cycles"]
     require(0 <= early <= external and all(b <= last or a >= last for a, b in reads),
             "invalid output handoff")
+    if activity is not None:
+        require(not activity, "expected fresh activity counters")
+        activity.update(stats["activity"])
     return dict(launches=1, calls=len(calls), logical_macs=logical,
                 start=wall["start_cycle"], ready=last, elapsed=wall["cycles"],
                 outside_calls=external, internal_download=early, terminal=terminal,
@@ -124,3 +127,21 @@ def combined(samples, units):
                 input_to_output_ready=window(total["elapsed"] + intermediate + previous),
                 independent_stripes=window(total["elapsed"] + intermediate),
                 compute_window=window(total["net"]))
+
+
+def combined_activity(launches):
+    """Disjoint physical cycle totals from the same evidence as the two windows."""
+    total = Counter()
+    require(launches, "empty activity report")
+    for launch in launches:
+        a, t = launch["activity"], launch["timing"]
+        require(all(type(v) is int and v >= 0 for v in a.values()) and
+                a["mxm_only"] + a["vxm_only"] + a["simultaneous"] + a["neither_net"] == t["net"] and
+                a["simultaneous"] == t["mxm_vxm"] and a["pure_wait"] == t["pure_wait"],
+                "activity differs from the device windows")
+        require(a["dma_with_arithmetic"] + a["dma_with_pure_wait"] + a["dma_with_neither_net"]
+                == a["dma_in_flight"] and a["dma_with_pure_wait"] <= a["pure_wait"] and
+                a["dma_with_arithmetic"] <= t["net"] - a["neither_net"] and
+                a["dma_with_neither_net"] <= a["neither_net"], "invalid DMA overlap")
+        total.update(a)
+    return dict(total)
