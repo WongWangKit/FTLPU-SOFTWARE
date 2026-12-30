@@ -98,17 +98,55 @@ bool prepareFifoPair(ColumnFifoPacket &a,ColumnFifoPacket &b) {
     ftlpu::validate_vxm_columns(graph,word,1);
     code=ftlpu::encode_vxm_program_image(image);
   } catch(const std::invalid_argument &){return false;}
-  std::set<std::tuple<I,I,I>> ports;
-  auto add=[&](Op op,bool flip=false) {
-    return ports.emplace(integer(op,"hemisphere")^I(flip),integer(op,"slice"),integer(op,"bank")).second;
+  // Each FIFO return follows a complete transpose. A score read may
+  // already have released its bank by then. Keep the two simultaneous
+  // reads, capture writes, broadcast, and both mirrored returns exclusive
+  // within their own phases. Never reverse a queue between the two words.
+  using Port=std::tuple<I,I,I>;
+  const auto key=[&](Op op,bool flip=false) {
+    return Port{integer(op,"hemisphere")^I(flip),integer(op,"slice"),integer(op,"bank")};
   };
-  for(I i=0;i<4;++i)
-    if(!add(a.io.at(32+i)) || !add(a.io.at(36+i)) || !add(b.io.at(32+i)))return false;
-  for(I j=0;j<2;++j) {
-    if(!add(a.io.at(8+j)) || !add(b.io.at(j)))return false;
-    for(I sr:{20,52})
-      if(!add(a.out.at(sr+j)) || !add(b.out.at(sr+j),true))return false;
+  std::set<Port> occupied,stores;
+  std::map<Port,std::pair<Op,bool>> loads;
+  auto load=[&](Op op,bool second) {
+    auto port=key(op);
+    if(!occupied.insert(port).second)return false;
+    loads.emplace(port,std::make_pair(op,second));
+    return true;
+  };
+  for(I i=0;i<4;++i) {
+    if(!load(a.io.at(32+i),false) || !load(b.io.at(32+i),true) ||
+       !occupied.insert(key(a.io.at(36+i))).second)return false;
   }
+  auto store=[&](Op op,bool second) {
+    const auto port=key(op,second);
+    if(!stores.insert(port).second)return false;
+    if(!occupied.count(port))return true;
+    auto it=loads.find(port);
+    if(!planner.panelFifoQueues || it==loads.end())return false;
+    auto [read,later]=it->second;
+    if(later && !second)return false;
+    if(integer(read,"address_stride")!=1 || integer(op,"address_stride")!=1)
+      return false;
+    // The original emitter checked both single-word bursts. Apply all
+    // offsets before comparing the last SL and ICU refill on this bank.
+    const I start=integer(read,"cycle")-(later?b.start:a.start);
+    const I arrival=integer(op,"cycle")-
+        (second?b.start+b.advance+offset:a.start+a.advance);
+    const I x=integer(read,"address"),y=integer(op,"address");
+    // Equal-address ownership already changes from the source read to
+    // this FIFO result in the original schedule. The only other reader
+    // in this pair is on a different queue. Require the entire read,
+    // including its last SL, to retire before changing ownership.
+    return ResourceCalendar::drainedRowHandoff(
+        s.target.memory().sram_depth_rows,word,x,y,start,arrival,refill,
+        s.target.throughput().tile_rows);
+  };
+  for(I j=0;j<2;++j)
+    if(!occupied.insert(key(a.io.at(8+j))).second ||
+       !occupied.insert(key(b.io.at(j))).second)return false;
+  for(I j=0;j<2;++j)for(I sr:{20,52})
+    if(!store(a.out.at(sr+j),false) || !store(b.out.at(sr+j),true))return false;
   for(I j=0;j<2;++j) {
     a.skip.insert(a.io.at(j));
     b.skip.insert(b.io.at(8+j));

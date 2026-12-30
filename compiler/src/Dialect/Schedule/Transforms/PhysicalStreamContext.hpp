@@ -2099,10 +2099,6 @@ struct PhysicalContext {
     bool direct;
   };
   std::map<I, WideProductLane> wideProductLanes;
-  I wideWaveStart = 0;
-  using WidePort = std::pair<I, I>; // physical hemisphere and MEM slice
-  using WideAccess = std::tuple<WidePort, I, I>;
-  std::vector<WideAccess> wideWaveAccess;
 
   struct OutputHome {
     mlir::DictionaryAttr placement;

@@ -50,14 +50,14 @@ def check(compiler, config, root):
     paired = "ftlpu.plan.panel_paired_fifo"
     require(plan.count(paired) == 1, "missing or duplicate paired policy")
 
-    def replay(label, text, invalid=False):
+    def replay(label, text, diagnostic=None):
         directory = root / label
         directory.mkdir()
         (directory / "plan.mlir").write_text(text)
         run(directory, "--input-plan", "plan.mlir", "--emit-device-tasks", "--verify-icu-issues",
             "--device-task-inputs", "inputs.txt", "--output", "tasks.json",
-            message="paired FIFO captures require" if invalid else None)
-        if invalid:
+            message=diagnostic)
+        if diagnostic:
             return
         tasks = json.loads((directory / "tasks.json").read_bytes())
         graph = json.loads((directory / "graph_plan.json").read_bytes())
@@ -82,8 +82,18 @@ def check(compiler, config, root):
     require(current > 0 and not previous and frames + current == old_frames,
             (current, previous, frames, old_frames))
     require(bindings == old_bindings, "pairing changed a physical input")
-    replay("bad-type", plan.replace(paired, paired + " = false"), True)
-    replay("missing-proof", plan.replace("ftlpu.plan.panel_operand_rows, ", ""), True)
+    replay("bad-type", plan.replace(paired, paired + " = false"), "paired FIFO captures require")
+    # A paired return may follow an earlier read on the same queue only
+    # when every level of the recorded physical policy is still present.
+    dependencies = {
+        "panel_operand_rows": "paired FIFO captures require",
+        "panel_fifo_queues": "panel operand geometry requires independent FIFO queues",
+        "panel_banked_columns": "independent FIFO queues require banked columns",
+    }
+    for attribute, error in dependencies.items():
+        spelling = f"ftlpu.plan.{attribute}, "
+        require(plan.count(spelling) == 1, attribute)
+        replay("missing-" + attribute, plan.replace(spelling, ""), error)
     print("Verified paired FIFO", current, "frames saved,", len(bindings), "unchanged inputs")
 
 

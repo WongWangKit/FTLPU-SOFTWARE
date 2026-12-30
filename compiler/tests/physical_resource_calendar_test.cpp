@@ -148,6 +148,33 @@ void adjacentRanges() {
   check(placed(c, stale) == 1132);
 }
 
+void burstHandoffs() {
+  using Ports = Calendar::MemoryPorts;
+  for (Cycle a : {-1, 0, 1, 2}) {
+    for (Cycle b : {-1, 0, 1, 2}) {
+      check(!Calendar::independentQueues(Ports::SharedSlice, 2, a, b));
+      check(!Calendar::independentQueues(Ports::IndependentBanks, 1, a, b));
+      check(Calendar::independentQueues(Ports::IndependentBanks, 2, a, b) ==
+            ((a == 0 && b == 1) || (a == 1 && b == 0)));
+    }
+  }
+  const auto fits = [](Cycle dst, Cycle at, Cycle refill, Cycle flight) {
+    return Calendar::drainedRowHandoff(2048, 320, 640, dst, 8, at, refill, flight);
+  };
+  check(fits(640, 348, 12, 20));
+  check(!fits(640, 347, 12, 20)); // last superlane
+  check(fits(320, 366, 38, 20));
+  check(!fits(320, 365, 38, 20)); // ICU refill
+  check(fits(960, 348, 12, 20));
+  for (Cycle dst : {-1, 321, 639, 641, 959, 1729})
+    check(!fits(dst, 4096, 12, 20));
+  check(fits(1728, 348, 20, 20));
+  check(!Calendar::drainedRowHandoff(100, 20, 0, 0, -1, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 0, 0, 0, 0, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 20, 90, 0, 0, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 20, 20, 0, 43, 42, 2, 2));
+}
+
 void state() {
   Calendar c;
   auto vxm = region(150, 160);
@@ -174,5 +201,6 @@ int main() {
   streams();
   memory();
   adjacentRanges();
+  burstHandoffs();
   state();
 }

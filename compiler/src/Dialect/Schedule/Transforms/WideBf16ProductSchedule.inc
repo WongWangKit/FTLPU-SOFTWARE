@@ -124,6 +124,23 @@ I panelContextOwner(I ni) const {
   return primary>I(ftlpu::kMxmProgramMaxRuns)?prior%2:0;
 }
 
+// Wave reservations belong to the scheduler. Only certified planar
+// result writes can use a bank-specific port. A read, unknown mapping or
+// fabric resource still conflicts with every owner of the same port.
+I wideWaveStart = 0;
+using WidePort = std::pair<I, I>;
+struct WideAccess {
+  WidePort port;
+  I start, end;
+  I resultBank = -1;
+  bool conflicts(const WideAccess &other,I banks) const {
+    using Ports=ResourceCalendar::MemoryPorts;
+    return port==other.port && !ResourceCalendar::independentQueues(
+        Ports::IndependentBanks,banks,resultBank,other.resultBank);
+  }
+};
+std::vector<WideAccess> wideWaveAccess;
+
 void emitWideBf16Product(I ni) {
   using Timing=fc::target::NativeProjectionTiming;
   using RawConfig=ftlpu::rtl::Config;
@@ -272,8 +289,8 @@ void emitWideBf16Product(I ni) {
       // First local lane has no previous port on this hemisphere.
       // Check the actual reservation instead of assuming its load time.
       const auto owns=[&](const WideAccess &a) {
-        const auto &[port,lo,hi]=a;
-        return port==WidePort{side,-1} && lo==load && hi==load+fc::matmul::tile;
+        return a.port==WidePort{side,-1} && a.start==load &&
+               a.end==load+fc::matmul::tile;
       };
       sharedPanel=other.size()==2 && peer.outputs.front().dtype=="f32" &&
           peer.inputs.at(1).shape==node.inputs.at(1).shape &&
@@ -286,7 +303,6 @@ void emitWideBf16Product(I ni) {
     }
     if (wave) {
       // Plan complete READ3D/WRITE3D bursts before issuing any domain.
-      // Even different banks of one slice conservatively share its port.
       const I refill=mixed?physicalIcuRefill():0;
       std::vector<WideAccess> access;
       const auto reserveReads=[&](const WideWordReads &runs,E port,I at) {
@@ -314,16 +330,32 @@ void emitWideBf16Product(I ni) {
           access.emplace_back(WidePort{side,-4},first,first+rows+physicalStreamFlight());
         }
       }
+      // The direct score siblings have disjoint FP32 result buses. Permit
+      // simultaneous stores only on the two physical bank queues already
+      // validated by the Stream contract. The common calendar continues to
+      // reserve both write bursts, their SRs and each row's lifetime.
+      I resultBank=-1;
+      if(panelRoute && planner.panelBankedColumns && graphScheduleEnabled &&
+         !sharedReturn && lane.direct && blocks==1 && rows==s.target.memory().bytes_per_word &&
+         node.outputs.front().dtype=="f32" && text(dest,"kind")=="fp32_quad_planar" &&
+         !field(dest,"bank_tile_rows") && slices(dest).size()==4 &&
+         s.target.memory().banks_per_slice==2 && drainSide==side) {
+        if(auto bank=dest.getAs<mlir::IntegerAttr>("bank");
+           bank && (bank.getInt()==0 || bank.getInt()==1))
+          resultBank=bank.getInt();
+      }
       if (k+1==blocks) for (I id:slices(dest)) {
         const I wr=compute+writeDelay(id);
-        access.emplace_back(WidePort{drainSide,id},wr,wr+rows+refill);
+        access.emplace_back(WidePort{drainSide,id},wr,wr+rows+refill,resultBank);
       }
       I delay=0, previous;
       do {
         previous=delay;
-        for (const auto &[port,lo,hi]:access)
-          for (const auto &[used,start,end]:wideWaveAccess)
-            if (port==used && lo+delay<end && start<hi+delay) delay=end-lo;
+        for (const auto &a:access)
+          for (const auto &b:wideWaveAccess)
+            if (a.conflicts(b,s.target.memory().banks_per_slice) &&
+                a.start+delay<b.end && b.start<a.end+delay)
+              delay=b.end-a.start;
       } while (previous!=delay);
       if (multicast && delay)
         throw std::runtime_error("overlapping native multicast ports at "+node.name);
@@ -331,7 +363,8 @@ void emitWideBf16Product(I ni) {
       // is busy. The shared weight sample remains on the original edge.
       if (!sharedPanel) {load+=delay; begin+=delay;}
       compute+=delay;
-      for (const auto &[port,lo,hi]:access) wideWaveAccess.emplace_back(port,lo+delay,hi+delay);
+      for (const auto &[port,lo,hi,bank]:access)
+        wideWaveAccess.emplace_back(port,lo+delay,hi+delay,bank);
     }
     if (!sharedPanel) read(b,E::MxmWeight,load,weight);
     if (!multicast || !local) read(a,E::MxmActivation,compute,activation);

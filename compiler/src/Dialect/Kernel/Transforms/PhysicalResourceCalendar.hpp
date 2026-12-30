@@ -24,6 +24,31 @@ public:
   // A calendar covers one unbroken physical domain. Select the port model
   // once so a committed access and a candidate cannot disagree on sharing.
   enum class MemoryPorts { SharedSlice, IndependentBanks };
+  // A negative bank means the reservation covers the entire slice. Only
+  // explicitly mapped accesses may use the target's independent bank ports.
+  static constexpr bool independentQueues(MemoryPorts policy, Cycle banks,
+                                          Cycle left, Cycle right) {
+    return policy == MemoryPorts::IndependentBanks && left >= 0 &&
+           left < banks && right >= 0 && right < banks && left != right;
+  }
+
+  // Prove a handoff within a rigid region before placing the region.
+  // Both commands must already describe one ascending unit-stride burst on
+  // the same queue. Drop partial overlaps even if the queue would be free:
+  // an in-place handoff must transfer the entire original row range.
+  static constexpr bool drainedRowHandoff(Cycle depth, Cycle rows,
+                                          Cycle source, Cycle destination,
+                                          Cycle read, Cycle write,
+                                          Cycle refill, Cycle flight) {
+    if (rows <= 0 || rows > depth || source < 0 || destination < 0 ||
+        source > depth - rows || destination > depth - rows || read < 0 ||
+        write < read || refill < 0 || flight < 0 || write - read < rows)
+      return false;
+    return write - read - rows >= std::max(refill, flight) &&
+           (source == destination || source + rows <= destination ||
+            destination + rows <= source);
+  }
+
   // Keep adjacent stripes distinct, including partial dot products.
   // Zero strides do not constrain the partition. This affects address
   // hazards only, never the hardware port, issue rate or drain time.
