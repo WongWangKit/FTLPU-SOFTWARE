@@ -92,15 +92,41 @@ auto placeBeforeTail=[&]() {
       }
     }
   }
+  // Prefer a unique recurrent vacancy, inferred from the issued
+  // projection programs. Do not infer an idle core from the shape.
+  I spare=-1;
+  if(planner.policies.get("ftlpu.head_slot_priority")) {
+    const I count=2*s.target.throughput().mxms_per_hemisphere;
+    I occurrences=0;
+    for(const auto &[stamp,w]:windows) {
+      if((stamp!=priorStop && !w.enabled) || I(w.units.size())!=count-1)continue;
+      I unit=0;
+      while(unit<count && w.units.count(unit))++unit;
+      if(unit==count || (spare>=0 && unit!=spare)) {
+        spare=-1;
+        break;
+      }
+      spare=unit;
+      ++occurrences;
+    }
+    if(occurrences<2)spare=-1;
+  }
   // Keep independent calendars. Context-first prioritizes draining PV.
   // Score-first may free a later page for a complete softmax chain.
-  for(bool scoreFirst:{false,true}) {
+  for(I scheme=0;scheme<(spare<0?2:4);++scheme) {
+    const bool scoreFirst=scheme%2;
     V priority(size,1);
     for(I i=0;i<size;++i) {
       if(i<sweep)priority[i]=2;
       else if(jobs[i].unit<4 && planner.nodes[jobs[i].id].outputs.front().dtype==
               (scoreFirst?"f32":"bf16"))priority[i]=0;
     }
+    // A train with just one possible engine cannot move into a full
+    // projection. Let its dependencies claim the thin epochs first.
+    // The calendar still checks the actual unit, both buffers, both
+    // streams and every access to the shared MEM queues.
+    if(scheme>=2)for(I i=sweep;i<size;++i)
+      if(jobs[i].unit==spare)priority[i]=-1;
     auto candidate=windows;
     std::map<I,CaptureRoute> routes;
     std::map<I,I> admitted;
