@@ -64,25 +64,35 @@ void check_words(const BinaryBinding& b, const ExecutableHardwareConfig& h)
 {
     const std::size_t w = h.bytes_per_word;
     const auto rows = b.shape[0], cols = b.shape[1];
-    const auto per_plane = rows * ((cols + w - 1) / w);
+    const bool split = b.layout == BindingLayout::Fp16HemispherePairPlanar ||
+                       b.layout == BindingLayout::Fp32HemispherePairPlanar;
+    const auto groups = (cols + w - 1) / w;
+    const auto east = rows * (split ? (groups + 1) / 2 : groups);
+    const auto west = rows * (split ? groups / 2 : groups);
     const auto bytes = b.slices.size();
-    const auto total = per_plane * bytes * (b.hemisphere_mask == 3 ? 2 : 1);
+    const auto east_words = (b.hemisphere_mask & 1) ? east * bytes : 0;
+    const auto west_words = (b.hemisphere_mask & 2) ? west * bytes : 0;
+    const auto total = east_words + west_words;
+    const auto spans = bytes * ((east_words != 0) + (west_words != 0));
     const std::uint64_t begin = 0x102fff1u;
     std::vector<std::uint8_t> data(b.byte_size);
     for (std::size_t i = 0; i < data.size(); ++i)
         data[i] = static_cast<std::uint8_t>((i * 37) % 251 + 1);
     const auto packed = pack_binding_image(b, data, h);
     if (packed.data.size() != total * w ||
-        packed.segments.size() != (b.address_stride == 1 ? total / per_plane : total))
+        packed.segments.size() != (b.address_stride == 1 ? spans : total))
         throw std::logic_error("planar image size or segment count");
     std::size_t pos = 0;
     visit_ddr_binding_words(b, h, begin, [&](auto word, const auto& labels) {
-        const auto n = pos % per_plane;
-        const auto plane = (pos / per_plane) % bytes;
+        const unsigned side = pos >= east_words;
+        const auto local = side ? pos - east_words : pos;
+        const auto per_plane = side ? west : east;
+        const auto n = local % per_plane;
+        const auto plane = local / per_plane;
         const auto byte = bytes - 1 - plane; // fixture stores planes in reverse
-        const auto side = b.hemisphere_mask == 2 ? 1 : pos / per_plane / bytes;
+        const auto span = plane + (side && east_words ? bytes : 0);
         const auto row = b.base_row + n * b.address_stride;
-        const auto& segment = packed.segments.at(b.address_stride == 1 ? pos / per_plane : pos);
+        const auto& segment = packed.segments.at(b.address_stride == 1 ? span : pos);
         const auto j = b.address_stride == 1 ? n : 0;
         if (word.byte_offset != pos * w || word.hemisphere != side ||
             word.slice != b.slices[byte] || word.base_row != row || word.vector_count != 1 ||
@@ -91,7 +101,8 @@ void check_words(const BinaryBinding& b, const ExecutableHardwareConfig& h)
             segment.vector_count != (b.address_stride == 1 ? per_plane : 1))
             throw std::logic_error("physical word order");
         for (std::size_t k = 0; k < w; ++k) {
-            const auto col = (n / rows) * w + k;
+            const auto group = split ? 2 * (n / rows) + side : n / rows;
+            const auto col = group * w + k;
             const auto i = ((n % rows) * cols + col) * bytes + byte;
             if (labels[k] != (col < cols ? begin + i + 1 : 0) ||
                 packed.data.at(pos * w + k) != (col < cols ? data.at(i) : 0))
@@ -136,6 +147,32 @@ void test_words()
         invalid.base_row = h.sram_depth_rows - 1;
         reject("invalid row",[&]{ visit_ddr_binding_words(invalid,h,0,noop); });
         reject("label overflow",[&]{ visit_ddr_binding_words(b,h,0xffffffffu,noop); });
+
+        auto pair = b;
+        pair.layout = bytes == 2 ? BindingLayout::Fp16HemispherePairPlanar
+                                 : BindingLayout::Fp32HemispherePairPlanar;
+        pair.hemisphere_mask = 3;
+        for (int stride : {1,3}) for (std::uint64_t rows : {1,3})
+            for (auto columns : {w - 1, w, w + 1, 2 * w, 3 * w, 3 * w + 1, 4 * w + 3}) {
+                pair.shape = {rows,columns};
+                pair.byte_size = rows * columns * bytes;
+                pair.address_stride = stride;
+                check_words(pair, h);
+                ++checks;
+            }
+        pair.shape = {1, 2 * w};
+        pair.byte_size = 2 * w * bytes;
+        pair.base_row = h.sram_depth_rows - 1;
+        pair.address_stride = w;
+        check_words(pair,h); // one word at the last address on each side
+        ++checks;
+        invalid = pair;
+        invalid.hemisphere_mask = 1;
+        reject("missing side",[&]{ visit_ddr_binding_words(invalid,h,0,noop); });
+        invalid = pair;
+        ++invalid.shape[1];
+        invalid.byte_size += bytes;
+        reject("split row overflow",[&]{ visit_ddr_binding_words(invalid,h,0,noop); });
 
         if (type == BindingElementType::F16) continue;
         b.shape = {3,2 * w + 5};
