@@ -837,6 +837,31 @@
         }
       }
     }
+    // The gain and the modulation operands of neighbouring column trains
+    // can be read together. Spread the packed tables over the least used
+    // aligned pairs, leaving all existing allocator exclusions in effect.
+    if(planner.channelAffine && !fixed && key.first==-2 && planes==2 &&
+       hemisphere=="both" && !repeatedInputs.empty() &&
+       (repeatedInputs.count(t.constant) || rows==1) &&
+       !planner.nodes.empty() && planner.nodes.back().function &&
+       planner.nodes.back().function->hasAttr("ftlpu.channel_affine") &&
+       planner.nodes.back().inputs.size()==5 && planner.nodes.back().inputs[1].dtype=="bf16") {
+      std::map<Key,I> load;
+      for(auto &[id,home]:cache)
+        if(home && id.first==-2 && id.second>=0 && id.second<I(inputs.size()) &&
+           inputs[id.second].dtype=="bf16" && slices(home).size()==2)
+          ++load[{field(home,"bank"),slices(home).front()}];
+      auto usage=[&](Key h) {
+        auto it=load.find(h);
+        return it==load.end()?I(0):it->second;
+      };
+      std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){
+        // Keep a bank available for the FP32 factor consumed by every
+        // train. Its four queues must be free on all paired operands.
+        if(a.first!=b.first)return a.first>b.first;
+        return usage(a)<usage(b);
+      });
+    }
     // A mirrored gate has two independent read ports. Use different
     // pairs for alternating groups so a frame can accept up to four
     // independent words. Keep output ports separate from the gate tables.

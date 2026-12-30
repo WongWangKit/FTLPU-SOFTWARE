@@ -50,7 +50,7 @@ std::optional<AffineColumns> matchAffineColumns(mlir::func::FuncOp f) const {
   } else if(auto norm=mul.getLhs().getDefiningOp<fc::kernel::RmsNormOp>()) {
     auto gain=norm.getWeight().getType();
     if(norm.getInput().getType()!=type || !norm.getResult().hasOneUse() ||
-       !gain.getElementType().isF32() || gain.getRank()!=1 ||
+       !(gain.getElementType().isF32() || gain.getElementType().isBF16()) || gain.getRank()!=1 ||
        gain.getDimSize(0)!=type.getDimSize(1) ||
        (norm.getAxis()!=-1 && norm.getAxis()!=1) ||
        !(norm.getEpsilon().convertToFloat()>0.f))return {};

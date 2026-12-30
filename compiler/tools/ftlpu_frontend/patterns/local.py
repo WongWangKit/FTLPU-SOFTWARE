@@ -67,6 +67,11 @@ def _rounded_matrices():
     # two observable RNE boundaries, even when kept in one device frame.
     x = op("to.dtype", Var("x"), torch.float32)
     y = op("to.dtype", Var("y"), torch.float32)
+    # An explicit widening on a BF16 scale is independent of the widening
+    # on the input. Retain the scale's storage type through the Kernel ABI.
+    gain = op("to.dtype", Var("weight"), torch.float32)
+    expanded = op("rms_norm.default", x, Var("dims"), gain, Var("epsilon"))
+    yield "widened_scale_rms_norm", op("to.dtype", expanded, torch.bfloat16)
     norm = op("rms_norm.default", x, Var("dims"), Var("weight"), Var("epsilon"))
     yield "rounded_rms_norm", op("to.dtype", norm, torch.bfloat16)
     for kind, target in (("rounded_multiply", "mul.Tensor"), ("rounded_add", "add.Tensor")):
@@ -121,7 +126,13 @@ def regions(nodes):
                         or any(type(v) not in (int, float) or not math.isfinite(v) for v in (eps, scale))
                         or eps <= 0 or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
                     continue
-            if kind in ("rounded_rms_norm", "rounded_add", "rounded_multiply"):
+            if kind in ("widened_scale_rms_norm", "rounded_rms_norm", "rounded_add", "rounded_multiply"):
+                widened = kind == "widened_scale_rms_norm"
+                if widened:
+                    weight = captured["weight"]
+                    if not isinstance(weight, torch.fx.Node) or weight.meta["val"].dtype != torch.bfloat16:
+                        continue
+                    kind = "rounded_rms_norm"
                 out = node.meta["val"]
                 operands = ("x",) if kind == "rounded_rms_norm" else ("x", "y")
                 if (out.ndim != 2 or out.dtype != torch.bfloat16
@@ -131,7 +142,8 @@ def regions(nodes):
                         or any(n.meta["val"].dtype != torch.float32 for n in members - {node})):
                     continue
                 if kind == "rounded_rms_norm":
-                    rounded_attention.validate("head_rms_norm", captured, node.args[0].meta["val"])
+                    rounded_attention.validate("widened_scale_rms_norm" if widened else "head_rms_norm",
+                                               captured, node.args[0].meta["val"])
             if kind == "head_rms_norm":
                 # Drop only the exact BF16 widening of a matrix. Other ranks
                 # and dtypes retain the regular ATen RMSNorm lowering.

@@ -396,7 +396,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     } else if(normalized) {
         if(!affine || !products || !binary || reduce || narrow || ops.size()!=4 ||
            function.getNumArguments()!=5 || x!=z || !z.getElementType().isBF16() ||
-           !y.getElementType().isF32() || y.getDimSize(0)!=1 ||
+           !(y.getElementType().isF32() || y.getElementType().isBF16()) || y.getDimSize(0)!=1 ||
            function.getArgument(0)!=first.getLhs() || function.getArgument(1)!=first.getRhs())
             return first.emitError("invalid normalized column signature");
         for(unsigned j=0;j<ops.size();++j) {
@@ -511,6 +511,15 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
             hw::kIcuMacroAdmissionLookahead;
         arrival=4;
+        // Give channels with a narrow gain a common sample edge. This lets
+        // the frame packer share the FP32 factor across independent columns.
+        if(normalized && y.getElementType().isBF16()) {
+            for(int64_t slice=0;slice<slices;++slice) {
+                const auto hop=target.transport_latency(target::StreamEndpoint::Mem,
+                    target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
+                if(hop)arrival=std::max<int64_t>(arrival,refill+*hop);
+            }
+        }
         for(unsigned port=0;port<ports.size();++port) {
             const int planes=types[port].getElementType().isF32()?4:2;
             for(int i=0;i<planes;++i) {

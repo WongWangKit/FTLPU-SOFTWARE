@@ -7,6 +7,7 @@ The control run transfers the same data through the device DDR interface.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ def rounded(op, x, y):
 
 class PreNorm(torch.nn.Module):
     def forward(self, residual, gain, one_plus_scale, shift):
+        if gain.dtype == torch.bfloat16:
+            gain = gain.float()
         norm = torch.nn.functional.rms_norm(residual.float(), (residual.shape[-1],), gain, 1e-5)
         product = rounded(torch.mul, norm.bfloat16(), one_plus_scale)
         return rounded(torch.add, product, shift)
@@ -41,7 +44,7 @@ class GatedResidual(torch.nn.Module):
         return rounded(torch.add, residual, rounded(torch.mul, gate, update))
 
 
-def vector_example(name, base):
+def vector_example(name, base, checkpoint_gain=False):
     def read(key, shape=SHAPE, dtype=torch.bfloat16):
         path = base / (key + (".bf16" if dtype == torch.bfloat16 else ".f32"))
         return torch.frombuffer(bytearray(path.read_bytes()), dtype=dtype).reshape(shape)
@@ -52,6 +55,17 @@ def vector_example(name, base):
     edges = {} if first else {0: "res1"}
     if name in ("msa", "mlp"):
         gain = read("norm1" if first else "norm2", (SHAPE[-1],), torch.float32)
+        if checkpoint_gain:
+            # Recover the checkpoint bytes and make the exact widening part
+            # of the captured graph. Never round an arbitrary FP32 weight.
+            narrow = gain.bfloat16()
+            require(torch.equal(narrow.float().view(torch.int32), gain.view(torch.int32)),
+                    "RMSNorm gain is not an exact BF16 expansion")
+            key = "transformer_blocks.0." + ("norm1" if first else "norm2") + ".weight"
+            expected = json.loads((base / "manifest.json").read_bytes())["checkpoint"][key]
+            require(hashlib.sha256(narrow.view(torch.uint8).numpy().tobytes()).hexdigest() == expected,
+                    "RMSNorm gain differs from checkpoint")
+            gain = narrow
         return PreNorm(), (residual, gain, read("one_plus_scale_" + branch), read("shift_" + branch)), edges
     update = read("dynamic", dtype=torch.float32 if first else torch.bfloat16)
     edges[1] = "attention" if first else "ffn"
@@ -119,7 +133,9 @@ def compile_part(a, name):
     )
     projection = name in ("attention", "ffn")
     if not projection:
-        model, example, edges = vector_example(name, base)
+        model, example, edges = vector_example(name, base, a.checkpoint_gain)
+        if a.checkpoint_gain and name in ("msa", "mlp"):
+            origin["gain"] = "BF16 checkpoint expanded to FP32 before arithmetic"
     if projection:
         zero = torch.zeros(SHAPE, dtype=torch.bfloat16)
         if name == "attention":
@@ -242,7 +258,10 @@ if __name__ == "__main__":
     cli.add_argument("--retain-hidden", action="store_true", help="Keep the block input across attention")
     cli.add_argument("--segment-conditions", action="store_true",
                      help="Share immutable modulation rows over the three S320 modality spans")
+    cli.add_argument("--checkpoint-gain", action="store_true",
+                     help="Keep the verified BF16 representation of each RMSNorm scale")
     args = cli.parse_args()
+    require(not args.checkpoint_gain or args.resident, "checkpoint gains require resident columns")
     require(not args.segment_conditions or args.resident, "segmented conditions require resident edges")
     require(not args.retain_hidden or args.resident, "retained inputs require resident edges")
     require(not any(k.startswith("FTLPU_") for k in os.environ), "run with a clean FTLPU environment")

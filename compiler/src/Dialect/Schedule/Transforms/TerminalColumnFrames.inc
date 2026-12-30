@@ -66,7 +66,16 @@ void packTerminalColumnFrames() {
   for(auto &item:s.function.front()) {
     Op op=&item;
     if(!op->hasAttr("cycle")) {
-      if(op->hasAttr("end") && integer(op,"end")>cursor)return;
+      if(op->hasAttr("end") && integer(op,"end")>cursor) {
+        // A prefix copy may drain after the first affine command is
+        // issued. Wait for its entire tail before forming a new batch.
+        // Do not move a command across a synchronization or page stop.
+        auto name=op->getAttrOfType<mlir::StringAttr>("name");
+        if(!llvm::isa<TimelineOp>(op) || !name ||
+           !name.getValue().starts_with("mem_materialize.") ||
+           !op->hasAttr("start") || integer(op,"start")>=cursor)return;
+        prefixEnd=std::max(prefixEnd,integer(op,"end")+refill);
+      }
       continue;
     }
     if(clock(op)<cursor) {
@@ -190,6 +199,7 @@ void packTerminalColumnFrames() {
     std::vector<Train*> members;
     C program;
     std::map<Op,I> wires;
+    std::set<Op> duplicateReads;
     I span=0;
     mlir::DenseI32ArrayAttr image;
   };
@@ -200,6 +210,23 @@ void packTerminalColumnFrames() {
     I offset=0;
     std::set<Port> reserved;
     std::vector<const Train::Input*> inputs;
+    std::map<const Train::Input*,const Train::Input*> shared;
+    // Multiple chains may sample the same stream on the same edge. Only
+    // issue one read if every byte of the entire mirrored train agrees.
+    // Both the incoming command and the remapped program pass NVX2's
+    // simultaneous sample, width and column timing validation.
+    auto sameRead=[&](const Train::Input &a,const Train::Input &b,I delta) {
+      if(!a.mirrored || !b.mirrored || a.pairs!=2 || b.pairs!=2 ||
+         a.key!=b.key || a.reads.empty() || a.reads.size()!=b.reads.size())return false;
+      for(size_t i=0;i<a.reads.size();++i) {
+        auto x=a.reads[i],y=b.reads[i];
+        if(clock(x)+delta!=clock(y) || x->getName()!=y->getName() ||
+           x->getAttrs().size()!=y->getAttrs().size())return false;
+        for(auto a:x->getAttrs())if(a.getName().getValue()!="cycle" &&
+           y->getAttr(a.getName())!=a.getValue())return false;
+      }
+      return true;
+    };
     for(I k=0;k<I(group.size());++k) {
       auto job=group[k];
       offset+=job->ncol;
@@ -209,7 +236,23 @@ void packTerminalColumnFrames() {
         if(!reserved.insert(port(op,integer(op,"hemisphere"))).second)return std::nullopt;
         b.wires[op]=integer(op,"packed_stream")+2*k;
       }
-      for(auto &in:job->inputs)inputs.push_back(&in);
+      auto &node=planner.nodes[job->id];
+      const bool narrowGain=node.function->hasAttr("ftlpu.channel_affine") &&
+          node.inputs.size()==5 && node.inputs[1].dtype=="bf16";
+      for(auto &in:job->inputs) {
+        if(k && narrowGain) {
+          auto &other=group.front()->inputs;
+          auto src=llvm::find_if(other,[&](auto &x) {
+            return sameRead(x,in,job->at-group.front()->at);
+          });
+          if(src!=other.end()) {
+            shared[&in]=&*src;
+            b.duplicateReads.insert(in.reads.begin(),in.reads.end());
+            continue;
+          }
+        }
+        inputs.push_back(&in);
+      }
     }
     // Assign an entire operand to one hemisphere. Allocate FP32 pairs
     // first, then fill the remaining BF16 ports without splitting a word.
@@ -238,6 +281,10 @@ void packTerminalColumnFrames() {
     for(I k=0;k<I(group.size());++k) {
       std::map<I,I> ids;
       for(auto &in:group[k]->inputs) {
+        if(auto alias=shared.find(&in);alias!=shared.end()) {
+          ids[in.key]=name.at(alias->second);
+          continue;
+        }
         const I pair=name.at(&in);
         ids[in.key]=pair;
         for(auto m:in.reads)b.wires[m]=integer(m,"packed_stream")+2*(pair-in.key);
@@ -303,13 +350,13 @@ void packTerminalColumnFrames() {
   std::map<Port,I> ready;
   I pending=0;
   for(auto &b:batches) {
-    for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame) {
+    for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame && !b.duplicateReads.count(op)) {
       auto sr=b.wires.at(op);
       auto queue=port(op,sr>=32?(sr-32)/16:integer(op,"hemisphere"));
       cursor=std::max(cursor,ready[queue]-(clock(op)-j->at));
     }
     starts.push_back(cursor);
-    for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame) {
+    for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame && !b.duplicateReads.count(op)) {
       auto sr=b.wires.at(op);
       auto queue=port(op,sr>=32?(sr-32)/16:integer(op,"hemisphere"));
       I end=cursor+endMem(op)-j->at;
@@ -332,7 +379,7 @@ void packTerminalColumnFrames() {
     s.set(frame,"frame_interval",b.span);
     for(auto j:b.members) {
       for(auto op:j->ops) {
-        if(op==j->frame && op!=frame)continue;
+        if((op==j->frame && op!=frame) || b.duplicateReads.count(op))continue;
         s.set(op,"cycle",clock(op)-j->at+at);
         if(op!=frame) {
           auto sr=b.wires.at(op);
@@ -350,11 +397,14 @@ void packTerminalColumnFrames() {
     }
   }
   for(auto &b:batches)for(auto j:b.members)for(auto op:j->ops)
-    if(op!=j->frame || j==b.members.front()) {
+    if((op!=j->frame || j==b.members.front()) && !b.duplicateReads.count(op)) {
       if(op!=anchor)op->moveAfter(anchor);
       anchor=op;
     }
-  for(auto &b:batches)for(auto j:b.members)if(j!=b.members.front())j->frame->erase();
+  for(auto &b:batches) {
+    for(auto j:b.members)if(j!=b.members.front())j->frame->erase();
+    for(auto op:b.duplicateReads)op->erase();
+  }
   s.cursor=std::max(pending+sl,cursor-refill);
   fencePhysicalRegions(s.cursor);
 #endif

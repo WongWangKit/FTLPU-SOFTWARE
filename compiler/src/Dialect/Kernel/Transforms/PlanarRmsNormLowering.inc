@@ -207,7 +207,7 @@ Tensor residentRowNorm(const std::string &name,const Tensor &x,const Tensor &gai
                        const Tensor *scale=nullptr,const Tensor *shift=nullptr,bool productFirst=true) {
   const I word=target.memory().bytes_per_word,hidden=x.shape[1],live=x.shape[0];
   if(live<=0 || live>word || hidden<=0 || gain.size()!=hidden || !gain.external() ||
-     gain.dtype!="f32" || x.dtype!="bf16")
+      (gain.dtype!="f32" && !(gain.dtype=="bf16" && scale && shift && channelAffine)) || x.dtype!="bf16")
     throw std::runtime_error("invalid resident row norm");
   std::vector<Tensor> blocks,columns,inputWords;
   Tensor sum;

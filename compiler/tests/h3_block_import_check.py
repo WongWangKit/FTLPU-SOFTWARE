@@ -81,6 +81,11 @@ def check_compressed_inputs(folder, info, fixture):
     for arg, name in filenames.items():
         element = "<f4" if name.endswith(".f32") else "<u2"
         raw = np.fromfile(fixture / name, dtype=element).reshape(-1, 5376)
+        if element == "<f4" and (folder / "bundle" / f"runtime_arg{arg}.bin").stat().st_size == 2 * raw.size:
+            element = "<u2"
+            words = raw.view("<u4")
+            require(not np.any(words & 65535), "lossy gain conversion")
+            raw = (words >> 16).astype(element)
         height = 80 if stage == "res2" and arg not in segmented else len(raw)
         repeat = (16 if stage == "res2" else 32) if arg >= 2 else 1
         # This is an independent check against the logical modality map.
@@ -183,7 +188,13 @@ def audit(compiled, fixture, reference):
             name + " operand manifest",
         )
         for i, item in enumerate(pinned[name]):
-            if item:
+            if item in ("norm1.f32", "norm2.f32") and records[i]["type"] == "tensor<5376xbf16>":
+                key = f"transformer_blocks.0.{item.split('.')[0]}.weight"
+                file = bundle / f"runtime_arg{i}.bin"
+                values = np.fromfile(file, "<u2").astype("<u4") << 16
+                require(sha(file) == manifest["checkpoint"][key] and
+                        values.tobytes() == (fixture / item).read_bytes(), f"{name} gain not lossless")
+            elif item:
                 require(
                     sha(bundle / f"runtime_arg{i}.bin") == manifest["files"][item]["sha256"],
                     f"{name} arg{i} is not the original {item}",
