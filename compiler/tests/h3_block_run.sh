@@ -3,10 +3,17 @@
 # intermediate routing and all computation is from the six raw programs.
 set -euo pipefail
 ulimit -s 65536
+# Numeric checks can omit the large traces. The performance evidence
+# script below requires full tracing, including actual linked images.
+export FTLPU_SIM_MXM_THREADS=${FTLPU_SIM_MXM_THREADS:-4}
+export FTLPU_PACKAGE_TRACE=${FTLPU_PACKAGE_TRACE:-full} FTLPU_PACKAGE_TIMING=1
+case "$FTLPU_PACKAGE_TRACE" in full|off) ;; *) echo "Expected full or off" >&2; exit 2;; esac
 export FTLPU_SESSION_PROGRESS=1 FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=fifo FTLPU_WEIGHT_DDR_LAYOUT=AUTO
 bins=$(cd "$1" && pwd)
 result=$2
 mkdir "$result"
+printf 'trace=%s threads=%s sxm=%s ddr=%s\n' "$FTLPU_PACKAGE_TRACE" "$FTLPU_SIM_MXM_THREADS" \
+  "$FTLPU_FILE_RUNNER_SXM_ARCHITECTURE" "$FTLPU_WEIGHT_DDR_LAYOUT" > "$result/settings.txt"
 parts=(msa attention res1 mlp ffn res2)
 python3 - <<'PY'
 import json,hashlib
@@ -30,6 +37,11 @@ stdbuf -oL -eL "$bins/resident_stage_pair_runner" --package "${args[@]}" >"$resu
 date -u >"$result/finish.utc"
 for part in "${parts[@]}"; do
     folder="$result/$part"
+    if test "$FTLPU_PACKAGE_TRACE" = off; then
+        test ! -e "$folder/runtime.pipeline.csv"
+        if test -f "$folder/output0.bin"; then sha256sum "$folder"/output*.bin; fi
+        continue
+    fi
     for d in "$folder"/task*; do
         "$bins/ftlpu_icu_program_export" "$d/actual.runtime.ftlpu" "$d/icu" \
            --pre-execution-dir "$d/actual.pre_execution" --compute-imem-segments > "$d/export.log" 2>&1
