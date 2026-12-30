@@ -766,9 +766,19 @@
       // later captures can be written while an earlier row is reduced.
       const I limit=s.target.memory().slices_per_hemisphere;
       if(n.gatheredFifo && planes==2 && bankFallback && limit>=8*planes) {
-        const I lane=std::count_if(planner.nodes.begin(),planner.nodes.begin()+key.first,
-                         [](const auto &entry){return entry.gatheredFifo;})%8;
-        const I first=limit-(lane+1)*planes;
+        const I ordinal=std::count_if(planner.nodes.begin(),planner.nodes.begin()+key.first,
+                         [](const auto &entry){return entry.gatheredFifo;});
+        I first=limit-(ordinal%8+1)*planes;
+        // A write to the other bank can still block the next capture
+        // on the same slice. Rotate around pinned input ports when the
+        // remaining ring can hold three pairs of concurrent captures.
+        if(!residentInputs.empty()) {
+          V available;
+          for(I p=limit-planes;p>=limit-8*planes;p-=planes)
+            if(!columnQueueOccupied(0,p,planes) && !columnQueueOccupied(1,p,planes))
+              available.push_back(p);
+          if(available.size()>=6)first=available[ordinal%available.size()];
+        }
         // Keep the rotation even when a persistent operand occupies the
         // preferred bank. A new queue still has to pass the ICU calendar.
         if(!residentInputs.empty() && columnQueueOccupied(0,first,planes))

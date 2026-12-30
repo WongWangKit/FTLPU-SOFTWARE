@@ -6,6 +6,7 @@ to the frontend and reference. Only the C++ compiler positions rows or ports.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -51,6 +52,42 @@ def example(normalize, narrow=False):
     scale = random()
     product = (x.float() * scale.float()).bfloat16().float()
     return Affine(), (x, scale, shift), [2], (product + shift.float()).bfloat16()
+
+
+def check_packed_trains(case, graph, schedule):
+    """Check actual launch positions and retain the gap at each new frame."""
+    packs = {}
+    for r in graph["physical_schedule"]["regions"]:
+        if "parallel_columns" in r:
+            packs.setdefault(r["frame_owner"], []).append(r)
+    if not packs:
+        if case != "norm":
+            raise ValueError(f"{case} did not pack terminal columns")
+        return
+    launches = {}
+    for line in schedule.splitlines():
+        if "ftlpu.schedule.native_vxm_frames" in line:
+            fields = dict(re.findall(r"\b(cycle|frame_interval) = (\d+) :", line))
+            start = int(fields["cycle"])
+            if start in launches:
+                raise ValueError("duplicate VXM issue")
+            launches[start] = int(fields["frame_interval"])
+    groups = sorted(packs.values(), key=lambda group: group[0]["start"])
+    previous = None
+    for group in groups:
+        meta = {(r["start"], r["end"], r["parallel_columns"], r.get("column_issue_advance", 0))
+                for r in group}
+        if len(meta) != 1:
+            raise ValueError("inconsistent packed frame")
+        start, end, count, advance = meta.pop()
+        if not (count == len(group) and 0 < count <= 4 and end - start == launches.get(start)):
+            raise ValueError("terminal region does not match its command")
+        if previous is None:
+            if advance != 0:
+                raise ValueError("standalone prefix advanced")
+        elif start - previous < 12 or not 0 < advance <= 12:
+            raise ValueError("terminal refill was lost or charged twice")
+        previous = end
 
 
 def test_case(a, normalize, narrow=False):
@@ -125,8 +162,9 @@ def test_case(a, normalize, narrow=False):
     max_frames = 17 if narrow else (11 if normalize else 6)
     if not 0 < count <= max_frames or task["weight_page_uses"]:
         raise ValueError(f"{name} failed to pack the column programs, got {count}")
+    graph = json.loads((prog / "graph_plan.json").read_bytes())
+    check_packed_trains(name, graph, (prog / "decoder_layer.schedule.mlir").read_text(encoding="utf8"))
     if narrow:
-        graph = json.loads((prog / "graph_plan.json").read_bytes())
         groups = [r["parallel_columns"] for r in graph["physical_schedule"]["regions"]
                   if "parallel_columns" in r and r["frame_owner"] == r["node"]]
         if not groups or max(groups) != 3 or sum(groups) != (golden.shape[1] + 319) // 320:

@@ -200,7 +200,7 @@ void packTerminalColumnFrames() {
     C program;
     std::map<Op,I> wires;
     std::set<Op> duplicateReads;
-    I span=0;
+    I span=0,lead=0;
     mlir::DenseI32ArrayAttr image;
   };
   auto pack=[&](std::vector<Train*> group)->std::optional<Bundle> {
@@ -342,7 +342,66 @@ void packTerminalColumnFrames() {
       batches.push_back(std::move(*single));
     }
   }
+  // A repeated broadcast can strand two underfilled frames on the
+  // same input queue. Try one complete earlier group as an exchange.
+  // At most eight trains are repacked, with all original port checks.
+  if(batches.size()>=3) {
+    const auto last=batches.size()-1;
+    if(batches[last].members.size()+batches[last-1].members.size()<=4) {
+      for(size_t pos=last-1;pos>0 && pos+8>=last;--pos) {
+        std::vector<Train*> part=batches[pos-1].members;
+        for(auto j:{last-1,last})
+          part.insert(part.end(),batches[j].members.begin(),batches[j].members.end());
+        const unsigned end=1u<<part.size();
+        bool saved=false;
+        for(unsigned mask=1;mask+1<end;mask+=2) {
+          std::vector<Train*> a,b;
+          for(unsigned i=0;i<part.size();++i)
+            (mask&(1u<<i)?a:b).push_back(part[i]);
+          if(a.size()>4 || b.size()>4)continue;
+          auto x=pack(std::move(a));
+          if(!x)continue;
+          auto y=pack(std::move(b));
+          if(!y)continue;
+          batches[pos-1]=std::move(*x);
+          batches[last-1]=std::move(*y);
+          batches.pop_back();
+          saved=true;
+          break;
+        }
+        if(saved)break;
+      }
+    }
+  }
   if(batches.size()>=trains.size())return;
+  // The ordinary standalone emitter reserves a macro refill ahead
+  // of its first MEM read. Here the entire prior train has drained
+  // and the next issue already includes a refill. Use this gap once.
+  // Shift the whole data path together including both return streams.
+  for(size_t i=1;i<batches.size();++i) {
+    auto &b=batches[i];
+    I lead=refill;
+    for(auto j:b.members)
+      for(auto op:j->ops)if(op!=j->frame && !b.duplicateReads.count(op))
+        lead=std::min(lead,clock(op)-j->at);
+    for(auto &c:b.program.columns)if(c.active)
+      lead=std::min(lead,I(c.issue)-3);
+    if(lead<=0 || lead>=b.span)continue;
+    auto shifted=b.program;
+    for(auto &col:shifted.columns)if(col.active)col.issue-=lead;
+    try {
+      auto image=decode(b.members.front()->frame);
+      image.runs.front().command.columns=shifted;
+      ftlpu::validate_vxm_columns(shifted,b.members.front()->rows,1);
+      if(I(ftlpu::vxm_column_last_result(shifted,b.members.front()->rows,1))+sl+1>b.span-lead)
+        continue;
+      auto raw=ftlpu::encode_vxm_program_image(image);
+      b.image=s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
+          reinterpret_cast<const int32_t*>(raw.data()),raw.size()));
+      b.lead=lead;
+      b.span-=lead;
+    } catch(const std::invalid_argument &) {continue;}
+  }
   cursor=std::max(cursor,prefixEnd);
   // Respect the complete prior frame on every SL and the native ICU
   // refill interval. Same-side routes have identical propagation lengths.
@@ -350,16 +409,17 @@ void packTerminalColumnFrames() {
   std::map<Port,I> ready;
   I pending=0;
   for(auto &b:batches) {
+    if(b.lead)cursor=std::max(cursor,pending+sl-1);
     for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame && !b.duplicateReads.count(op)) {
       auto sr=b.wires.at(op);
       auto queue=port(op,sr>=32?(sr-32)/16:integer(op,"hemisphere"));
-      cursor=std::max(cursor,ready[queue]-(clock(op)-j->at));
+      cursor=std::max(cursor,ready[queue]-(clock(op)-j->at-b.lead));
     }
     starts.push_back(cursor);
     for(auto j:b.members)for(auto op:j->ops)if(op!=j->frame && !b.duplicateReads.count(op)) {
       auto sr=b.wires.at(op);
       auto queue=port(op,sr>=32?(sr-32)/16:integer(op,"hemisphere"));
-      I end=cursor+endMem(op)-j->at;
+      I end=cursor+endMem(op)-j->at-b.lead;
       ready[queue]=std::max<I>(ready[queue],end+refill);
       pending=std::max(pending,end);
     }
@@ -380,7 +440,7 @@ void packTerminalColumnFrames() {
     for(auto j:b.members) {
       for(auto op:j->ops) {
         if((op==j->frame && op!=frame) || b.duplicateReads.count(op))continue;
-        s.set(op,"cycle",clock(op)-j->at+at);
+        s.set(op,"cycle",clock(op)-j->at+at-(op==frame?0:b.lead));
         if(op!=frame) {
           auto sr=b.wires.at(op);
           s.set(op,"packed_stream",sr);
@@ -389,6 +449,7 @@ void packTerminalColumnFrames() {
       }
       auto &r=*regions.at(j->id);
       r["start"]=at;r["end"]=at+b.span;
+      if(b.lead)r["column_issue_advance"]=b.lead;
       r["advanced_by"]=*r.getInteger("serial_start")-at;
       r["frame_owner"]=b.members.front()->id;
       r["parallel_columns"]=I(b.members.size());
