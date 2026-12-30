@@ -13,7 +13,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run_case(case, runtime, root):
+def run_case(case, runtime, root, *, fast_only=False, profile_host=False):
     if not case["name"] or Path(case["name"]).name != case["name"] or case["name"] == "..":
         raise ValueError("expected a case name without directory components")
     folder = root / case["name"]
@@ -33,11 +33,13 @@ def run_case(case, runtime, root):
     result = dict(case, program_sha256=digest(program), runner_sha256=digest(runner))
     if case.get("program_sha256", result["program_sha256"]) != result["program_sha256"]:
         raise ValueError("compiled program differs from regression manifest")
-    for mode in ("fast", "full"):
+    for mode in (("fast",) if fast_only else ("fast", "full")):
         out = folder / mode
         out.mkdir()
         stats = out / "stats.json"
         command = [str(runner), "--sim-mode", mode, "--stats-json", str(stats)]
+        if profile_host:
+            command.append("--profile-host")
         if case.get("logical_macs") is not None:
             command += ["--logical-macs", str(case["logical_macs"])]
         command += [*source, case["inputs"], str(out if package else out / "actual")]
@@ -66,7 +68,8 @@ def run_case(case, runtime, root):
                 current = report if key == "device" else images
                 if result[key] != current:
                     raise ValueError(f"{key} differs, compare {folder}/full and fast")
-    result["speedup"] = result["full_ns"] / result["fast_ns"]
+    if not fast_only:
+        result["speedup"] = result["full_ns"] / result["fast_ns"]
     (folder / "summary.json").write_text(json.dumps(result, indent=2), encoding="utf8")
     return result
 

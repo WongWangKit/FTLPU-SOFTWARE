@@ -20,6 +20,10 @@ python tools/run_model_tests.py simulate --build-dir out/dma29o --program $progr
 - 使用 `compiled_stage_file_runner --check-fast FILE` 或 `--check-fast --package FILE` 只读取镜像。兼容时输出 JSON，拒绝时返回非零并输出原因。运行时自动调用 [require_fast_compatible](../include/ftlpu/software/runtime/fast_compatibility.hpp)，检查目标 ABI、硬件配置、原生镜像、分页子块、普通队列、传输队列、重链接源与路由事件。模型包逐个检查可执行文件，包括惰性加载镜像。拒绝动态 Routing、TopK、设备索引和需要主机算子的路径。静态预检无法验证输入文件、外部索引绑定、执行期端口冲突或运行中才出现的数据依赖。运行失败时不得复用旧报告，无 Full 自动回退。
 - 硬件执行仍走真实 raw-macro MEM/SXM、NMX2、NVX1、ICU、SR、DDR/C2C、DMA 和屏障。NVX2 仅适用于显式启用且目标配套的实验配置。激活量化时序在 CModel 接口验证，Software 尚无对应队列编码。未加入模型专用计算、调整 FU 延迟、改变容量或新增指令格式。动态 MoE、数据相关 LUT 端口共享、数值异常检查与快照不属于 Fast 验收范围。
 
+[P10 传输事件与独立空闲时钟](fast_transfer_events.zh-CN.md)记录 40 组 P9、P10、Full 三模式验收和复测方法。
+
+[P9 性能剖析与回归](fast_optimizations.zh-CN.md)记录同一批静态程序在两版 Fast 上的执行耗时和剩余热点。
+
 ## P8 实测
 
 基线为 SOFTWARE 6ba7ba4 与 CMODEL 641f35b 上的本次工作树。Windows x64、MSVC Release、LPU32、500 MHz、mem-buffered SXM、详细 DMA 开、NVX2 关。40 份不同 SHA-256 的设备产物包括 38 个程序和 2 个包，部分来自相同图的不同编译版本。历史库存按目标和输入筛选，13 份旧镜像解码失败，未计为通过。候选中选择小图、KV 不同窗口、完整单层和编译版本组合，未穷举所有历史产物。没有重新部署完整多层模型。
