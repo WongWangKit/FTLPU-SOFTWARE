@@ -43,6 +43,7 @@ torch.export → Kernel IR
 - 归约可直接取得生产列的 FP32 结果。共享广播与私有数据条件成立时，两个独立乘法可以按同一采样时刻发令，各自保持原 BF16 转换。转置必须保留所需的实际读者与终端写入。
 - 不同头需要分开的 Softmax 归约和状态。允许重排独立调用，禁止跨头合并归约。当前实现没有把同一查询的全局最大值改成运行最大值。
 - 物理交接检查与代价估计分离。未知宏、动态页、隐式写入或缺少相同物理绑定时不能据此跳过输入。C2C 权重页仍受公共屏障和排空约束。保留地址与预取是不同机制。
+- 在正反向权重通路独立的 NVX2 混合程序上，资源日历先保留已有接收通路。只有对应反向 SR 在整个程序都未被向量、激活、结果、MEM、映射或 SXM 使用，且同一发起拍能补齐全部目标队列，才追加通路。编译和运行时使用同一校验。旧的窄传输仍可重放。
 
 ### 解读成本
 
@@ -128,12 +129,25 @@ python compiler/tests/frontend_projected_reference.py \
 - `activity` 将净窗口分为只用 MXM、只用 VXM、两者同拍和无有效算术四类。`dma_in_flight` 是有首拍与就绪标记的预取在途区间并集，与算术可能重叠，不能再加到总周期。若 `unmarked_prefetch_records` 非零，在途统计只覆盖带标记的部分。判断预取有没有降低时延，应同时比较两窗和纯等页。
 - 所有利用率均由本阶段的槽拍和实际分母计算。报告整层结果时重新汇总各阶段的分子与分母。保留独立对照的编译配置、运行器和绑定摘要。
 
+## 用实发算术量检查目标
+
+```bash
+python -B tools/row_budget.py "$DEVICE/execution.json" --target-mxm-percent 85
+```
+
+`--target-mxm-percent` 是要检查的百分比。脚本从逐次启动的记录重新汇总两个窗口、各阶段、DMA 活动和算术下界，与原报告核对。它只分析已有记录，不发起仿真。输出中的利用率以 0 到 1 的比例表示。
+
+- `allowed_cycles` 将固定的 MXM 有效槽拍换算为达到目标时允许的最长计时窗口，向下取整。`full_cycles_to_recover` 和 `net_cycles_to_recover` 给出两种窗口各自要省的拍数。`full_mxm_no_pure_wait` 只扣纯等页，仍然包含装载和交接。
+- `min_vxm_slots_to_eliminate_net` 给出在现有串行启动边界下达到目标至少要减少的 VXM 有效算术槽拍。先给每次启动留足 MXM 所需的最少拍数，把同次 VXM 填入这些拍，再优先把剩余预算用在可填满 VXM 的拍上。每次最后一拍的未用槽不能借给其他调用。脚本忽略全部端口、传播和依赖约束，所以零只表示算术量允许，不能保证达到目标。
+- `min_vxm_slots_with_overhead_fixed` 还固定装载、交接和纯等页开销。`null` 表示只考虑 MXM 工作量与保留的开销，目标已不可达。两项估算都要求 MXM 工作量和启动边界保持不变。它们不授权跳过算术或更改精度。
+- 分阶段结果用本阶段的计数。`whole_net_mxm_if_only_this_stage_ideal` 单独回答一个整段问题。若这一阶段达到其算术下界，其他阶段耗时不动，整段的净 MXM 利用率最多能到多少。
+
 ## 快速检查
 
 ```bash
 ctest --test-dir "$BUILD" -R 'row_tile_plan_test|panel_query_plan_test|projected_row_program_test|panel_fifo_pairing_test|row_stripe_io_test|row_residency_test|ftlpu_physical_resource_calendar_test|weight_ddr_layout_test' --output-on-failure
 python -B compiler/tests/frontend_row_program_test.py --opt "$OPT" --target-config "$TARGET"
-python -B -m unittest discover -s tools/tests -p test_row_timing.py
+python -B -m unittest discover -s tools/tests -p 'test_row*.py'
 ```
 
 S320 继续承担快速回归。长序列还要分别检查完整键轴、最后非整字、跨阶段逻辑行距、物理地址重放、目标开关、低内存预算、数值和端到端计时。不能由某一个头或部分查询的通过推断全图已通过。
