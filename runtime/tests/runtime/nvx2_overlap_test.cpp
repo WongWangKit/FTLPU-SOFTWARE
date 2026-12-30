@@ -373,6 +373,77 @@ void test_frozen_fifo()
 #endif
 }
 
+void test_reverse_routes_at_fixed_launch()
+{
+    if constexpr (hw::kPhysicalVectorBytes != 320 || !hw::config::kSxmUseFifo) return;
+    auto p = candidate(false);
+    p.transport_overlap_protocol = true;
+    const auto width = encodableC2cRoutes(p.hardware.c2c_streams_per_direction);
+    if (width != 8 || p.hardware.streams_per_direction != 32) return;
+    auto& image = p.native_compute_images.back();
+    auto [program, tokens] = decode_vxm_program_image(image.words);
+    for (auto& run : program.runs) {
+        auto& graph = run.command.columns.emplace();
+        constexpr unsigned rhs[] = {7, 10, 11, 12};
+        for (unsigned i = 0; i < 4; ++i)
+            graph.columns[i] = {true, rtl::VxmOperation::Add,
+                {VxmColumnSource::Stream, 3 + i, rtl::Format::Bf16},
+                {VxmColumnSource::Stream, rhs[i], rtl::Format::Bf16},
+                rtl::Format::Bf16, true, issue, 3 + i};
+    }
+    image.words = encode_vxm_program_image(program, tokens);
+    const CommonOverlapCalendar calendar(p);
+    std::vector<std::size_t> queues;
+    for (unsigned i = 0; i < width; ++i)
+        for (auto h : {Hemisphere::East, Hemisphere::West})
+            queues.push_back(InstructionControlUnit::mem_queue(h, i, 0));
+    const auto wave = calendar.select(stop, 0, queues);
+    require(wave.streams.size() == width && wave.launch == first + 1,
+            "opposite-direction weight IDs did not complete a receive wave");
+    calendar.validate(wave.launch, stop, queues, wave.streams);
+    const auto six = std::span(queues).first(12);
+    const auto prior = calendar.select(stop, 0, six);
+    require(prior.launch == wave.launch && prior.streams.size() == 6 &&
+            std::equal(prior.streams.begin(), prior.streams.end(), wave.streams.begin()),
+            "changed original six routes or their issue time");
+    calendar.validate(prior.launch, stop, queues, prior.streams);
+    auto invalid = wave.streams;
+    invalid.pop_back();
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "unnecessary partial extension of an old lease");
+    invalid = wave.streams;
+    invalid.back() = invalid.front();
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "duplicate endpoint in an extended lease");
+    invalid = wave.streams;
+    invalid.back() = 6;
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "dual-use vector and weight ID was recycled");
+    invalid.back() = 16;
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "recycled a result port");
+    // Any reverse user excludes this ID even in an earlier epoch. Moving
+    // the transfer into an apparent issue gap is outside this proof.
+    const auto conflict = wave.streams.back();
+    const auto bits = isa::encode_mem_instruction(MemInstruction::Read(4, StreamId::West(conflict)));
+    QueueCommand read;
+    read.command = static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
+    read.instruction_kind = InstructionKind::Mem;
+    read.word_count = 2;
+    read.words[0] = static_cast<std::uint32_t>(bits);
+    read.words[1] = static_cast<std::uint32_t>(bits >> 32);
+    p.queues.push_back({QueueKind::Mem, queues.front(), {encode_macro_schedule_command(read,
+        IcuMacroSchedule{128, 1, 1, 0, 1, 1, 0, IcuInductionTarget::None})}});
+    const CommonOverlapCalendar competing(p);
+    auto other = competing.select(stop, 0, queues);
+    require(other.launch == wave.launch && other.streams.size() == width &&
+            std::ranges::find(other.streams, conflict) == other.streams.end(),
+            "stale reverse route or changed opening");
+    competing.validate(other.launch, stop, queues, other.streams);
+    rejects([&]{ competing.validate(wave.launch, stop, queues, wave.streams); },
+            "accepted route assigned to another physical reader");
+}
+
 void test_timed_drained_leases()
 {
     auto p = candidate(false);
@@ -612,6 +683,7 @@ int main(int argc, char** argv) try {
     test_frozen_leases();
     test_frozen_fifo();
     test_timed_drained_leases();
+    test_reverse_routes_at_fixed_launch();
     test_full_width_frozen_lease();
     std::cout << "NVX2 mixed overlap proof passed\n";
     return 0;
