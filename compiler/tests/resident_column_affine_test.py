@@ -21,13 +21,15 @@ from resident_multi_axis_norm_test import native_norm
 
 class NormAffine(torch.nn.Module):
     def forward(self, x, gain, scale, shift):
+        if gain.dtype == torch.bfloat16:
+            gain = gain.float()
         norm = torch.nn.functional.rms_norm(x.float(), (x.shape[1],), gain, 1.e-5)
         scaled = (norm.bfloat16().float() * scale.float()).bfloat16()
         return (scaled.float() + shift.float()).bfloat16()
 
 
-def example(normalize):
-    rows, width = 320, 1472 if normalize else 896
+def example(normalize, narrow=False):
+    rows, width = 320, 2688 if narrow else (1472 if normalize else 896)
 
     def random():
         return torch.randn(rows, width).bfloat16()
@@ -38,7 +40,9 @@ def example(normalize):
     x, shift = random(), repeat()
     if normalize:
         gain, scale = torch.randn(width), repeat()
-        normalized = native_norm(x.float().numpy(), gain.numpy(), 1.e-5, rows)
+        if narrow:
+            gain = gain.bfloat16()
+        normalized = native_norm(x.float().numpy(), gain.float().numpy(), 1.e-5, rows)
         value = torch.from_numpy(normalized).bfloat16().float()
         product = (value * scale.float()).bfloat16().float()
         golden = (product + shift.float()).bfloat16()
@@ -49,9 +53,9 @@ def example(normalize):
     return Affine(), (x, scale, shift), [2], (product + shift.float()).bfloat16()
 
 
-def test_case(a, normalize):
+def test_case(a, normalize, narrow=False):
     torch.manual_seed(483)
-    name = "norm" if normalize else "quarter"
+    name = "narrow" if narrow else ("norm" if normalize else "quarter")
     root = a.out / name
     root.mkdir(parents=True)
     prog, bundle = root / "device", root / "bundle"
@@ -59,7 +63,7 @@ def test_case(a, normalize):
     cc = a.build / "compiler" / ("ftlpu-compile" + suffix)
     opt = cc.with_name("ftlpu_opt" + suffix)
     settings = dict(target_config=a.target, icu_compression="raw-macro", sxm_architecture="fifo", mxm_execution="ws")
-    module, operands, arguments, golden = example(normalize)
+    module, operands, arguments, golden = example(normalize, narrow)
     export_model(module, bundle, example_inputs=operands, backend_pipeline="ftlpu-kernel-to-plan",
                  backend_tool=opt, backend_options=settings, verify_numerics=True, atol=0, rtol=0)
     kernel = bundle / "bound.kernel.mlir"
@@ -118,9 +122,15 @@ def test_case(a, normalize):
     count = task["vxm_commands"]
     # With five distinct channel words the first four must pair into
     # two independent sums of squares. The partial width remains separate.
-    max_frames = 11 if normalize else 6
+    max_frames = 17 if narrow else (11 if normalize else 6)
     if not 0 < count <= max_frames or task["weight_page_uses"]:
         raise ValueError(f"{name} failed to pack the column programs, got {count}")
+    if narrow:
+        graph = json.loads((prog / "graph_plan.json").read_bytes())
+        groups = [r["parallel_columns"] for r in graph["physical_schedule"]["regions"]
+                  if "parallel_columns" in r and r["frame_owner"] == r["node"]]
+        if not groups or max(groups) != 3 or sum(groups) != (golden.shape[1] + 319) // 320:
+            raise ValueError(f"expected at least one three-word affine frame, got {groups}")
     result = dict(width=golden.shape[1], frames=count, native_reference=digest(root / "golden.bin"),
                   image=digest(prog / "task0.ftlpu"), compiler=digest(cc), replay=report, checked=False)
     if a.run:
@@ -142,7 +152,9 @@ if __name__ == "__main__":
     for key in ("build", "target", "out"):
         parser.add_argument("--" + key, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--run", action="store_true")
+    parser.add_argument("--case", choices=("norm", "quarter", "narrow", "all"), default="all")
     args = parser.parse_args()
     torch.set_num_threads(1)
-    for apply_norm in (True, False):
-        test_case(args, apply_norm)
+    for case in ("norm", "quarter", "narrow"):
+        if args.case in ("all", case):
+            test_case(args, case != "quarter", case == "narrow")

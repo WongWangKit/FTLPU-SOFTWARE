@@ -56,6 +56,13 @@ void parallelRowReductions() {
   if(join<0 || captures<2 || operations!=2*captures)return;
   const I oldTail=jobs.back().end;
   ResourceCalendar calendar;
+  // A pair of adjacent captured words may start at an unaligned row
+  // after a small broadcast table. Track actual SRAM rows in this
+  // private calendar so two disjoint words do not alias the same
+  // boundary bucket. Queue occupancy and refill still cover each macro.
+  auto describe=[&](llvm::ArrayRef<Op> ops) {
+    return describePhysicalRegion(ops,false,false,false,/*exactRows=*/true);
+  };
   std::vector<Op> fifo,tail;
   I count=0,frames=0;
   for(auto &item:s.function.front()) {
@@ -67,7 +74,7 @@ void parallelRowReductions() {
     if(auto t=llvm::dyn_cast<TimelineOp>(op)) {
       if(physicalTimelineFence(t.getName()))return;
       if(frames==0) {
-        auto r=describePhysicalRegion(fifo);
+        auto r=describe(fifo);
         if(!r.fenceReason.empty() || r.empty())return;
         r.closed=true;
         calendar.commit(r,0);
@@ -201,7 +208,7 @@ void parallelRowReductions() {
         s.set(a.issue,"frame_interval",span);
       } catch(const std::invalid_argument &){return;}
     }
-    auto plan=describePhysicalRegion(ops);
+    auto plan=describe(ops);
     if(plan.empty() || !plan.fenceReason.empty() || plan.first!=anchor || plan.end!=anchor+span)return;
     plan.closed=true;
     std::string reason;

@@ -11,7 +11,7 @@ I physicalTapWait() const {
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
                                       bool anchoredWeightPage=false,bool knownPlanarRoutes=false,
-                                      bool localFifo=false) {
+                                      bool localFifo=false,bool exactRows=false) {
   PhysicalRegion region;
   const auto &topology=s.target.streams();
   const auto &units=s.target.throughput();
@@ -85,7 +85,7 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
   // All regions sharing a calendar must use one partition of the bank.
   const PhysicalRegion::MemoryTiming timing{
       refill,(3-1)*(I(units.tile_rows)-1),I(s.target.memory().sram_depth_rows),
-      std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum)),!pairedWindows.empty()};
+      exactRows?I(1):std::max<I>(1,std::gcd<I,I>(units.tile_rows,physicalRowQuantum)),!pairedWindows.empty()};
   const auto mem=[&](I side,I slice,I bank,I start,I end,I lo,I hi,
                      bool reading,bool writing,bool delayed=false) {
     const bool prefetched=tiledWs && reading && !writing && end-start>=4*units.mxm_rows;

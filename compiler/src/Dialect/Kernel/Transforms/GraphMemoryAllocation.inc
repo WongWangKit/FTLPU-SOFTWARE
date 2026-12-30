@@ -840,12 +840,11 @@
     // The gain and the modulation operands of neighbouring column trains
     // can be read together. Spread the packed tables over the least used
     // aligned pairs, leaving all existing allocator exclusions in effect.
-    if(planner.channelAffine && !fixed && key.first==-2 && planes==2 &&
-       hemisphere=="both" && !repeatedInputs.empty() &&
-       (repeatedInputs.count(t.constant) || rows==1) &&
-       !planner.nodes.empty() && planner.nodes.back().function &&
-       planner.nodes.back().function->hasAttr("ftlpu.channel_affine") &&
-       planner.nodes.back().inputs.size()==5 && planner.nodes.back().inputs[1].dtype=="bf16") {
+    const bool narrowChannels=planner.channelAffine && !fixed && planes==2 &&
+       hemisphere=="both" && !repeatedInputs.empty() && !planner.nodes.empty() &&
+       planner.nodes.back().function && planner.nodes.back().function->hasAttr("ftlpu.channel_affine") &&
+       planner.nodes.back().inputs.size()==5 && planner.nodes.back().inputs[1].dtype=="bf16";
+    if(narrowChannels && key.first==-2 && (repeatedInputs.count(t.constant) || rows==1)) {
       std::map<Key,I> load;
       for(auto &[id,home]:cache)
         if(home && id.first==-2 && id.second>=0 && id.second<I(inputs.size()) &&
@@ -860,6 +859,30 @@
         // train. Its four queues must be free on all paired operands.
         if(a.first!=b.first)return a.first>b.first;
         return usage(a)<usage(b);
+      });
+    }
+    // A three-word affine batch issues one complete output on each of
+    // three distinct mirrored queue pairs. For unbound exports, balance
+    // the writes within each bank. Pinned interfaces retain their exact
+    // addresses and every trial still goes through normal allocation.
+    if(narrowChannels && key.first>=0 && key.second==0 && !weightPingPong &&
+       key.first<I(planner.nodes.size()) && planner.nodes[key.first].function &&
+       planner.nodes[key.first].function->hasAttr("ftlpu.channel_affine")) {
+      std::map<Key,I> writes;
+      for(auto &[id,home]:cache)
+        if(home && id.first>=0 && id.first<key.first && id.second==0 &&
+           planner.nodes[id.first].function &&
+           planner.nodes[id.first].function->hasAttr("ftlpu.channel_affine"))
+          for(I plane:slices(home))++writes[{field(home,"bank"),plane}];
+      auto pressure=[&](Key h) {
+        I load=0;
+        for(I plane=h.second;plane<h.second+planes;++plane)
+          if(auto found=writes.find({h.first,plane});found!=writes.end())load+=found->second;
+        return load;
+      };
+      std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b) {
+        if(a.first!=b.first)return a.first>b.first;
+        return pressure(a)<pressure(b);
       });
     }
     // A mirrored gate has two independent read ports. Use different
