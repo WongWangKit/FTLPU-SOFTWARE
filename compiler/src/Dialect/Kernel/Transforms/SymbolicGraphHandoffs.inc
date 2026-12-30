@@ -639,7 +639,7 @@ bool needsMirroredAssembly(const Node &n) const {
           if (reader.function->hasAttr("ftlpu.resident_narrow_product")) return true;
           // A word-aligned gate bypasses FIFO realignment. Like the product's
           // up operand, both native SiLU heads need the striped word.
-          auto ops=reader.function.getOps<fc::kernel::VectorAluOp>();
+          auto ops=reader.function.template getOps<fc::kernel::VectorAluOp>();
           return llvm::hasSingleElement(ops) && (*ops.begin()).getKind()=="silu" &&
               (*ops.begin()).getResult().getType().getElementType().isF32();
         }) && llvm::all_of(v.refs.producers(),[&](Key producer) {

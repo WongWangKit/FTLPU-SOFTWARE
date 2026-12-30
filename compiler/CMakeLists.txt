@@ -350,7 +350,10 @@ target_include_directories(ftlpu_compiler
         ${CMAKE_CURRENT_BINARY_DIR}
         ${LLVM_INCLUDE_DIRS}
         ${MLIR_INCLUDE_DIRS})
-target_compile_definitions(ftlpu_compiler PRIVATE ${LLVM_DEFINITIONS})
+# HandleLLVMOptions exports a command line. Passing it as a single
+# definition made later -D flags part of the first macro's value.
+separate_arguments(FTLPU_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+target_compile_definitions(ftlpu_compiler PRIVATE ${FTLPU_LLVM_DEFINITIONS})
 target_link_libraries(ftlpu_compiler
     PUBLIC
         MLIRIR
