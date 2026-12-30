@@ -713,9 +713,56 @@ def run_case(a, model):
     return report
 
 
+def simulate(a):
+    """Time a compiler image without publishing a numerical acceptance result."""
+    if not a.program or a.program.suffix not in ('.ftlpu', '.ftlpum'):
+        raise ValueError('simulate requires --program FILE.ftlpu or FILE.ftlpum')
+    package = a.program.suffix == '.ftlpum'
+    key = 'package' if package else 'stage'
+    if a.build and not a.dry_run:
+        subprocess.run(['cmake', '--build', str(a.build_dir), '--config', a.config,
+                        '--target', BUILD_TARGETS[key]], check=True)
+    tool = executable(a.build_dir, a.config, key)
+    source = [*(['--package'] if package else []), str(a.program)]
+    if a.check_fast and a.dry_run:
+        print(subprocess.list2cmdline([str(tool), '--check-fast', *source]))
+        return 0
+    if a.check_fast:
+        return subprocess.run([tool, '--check-fast', *source]).returncode
+    if not a.inputs or not a.output_root:
+        raise ValueError('simulate requires --inputs LIST and --output-root DIR')
+    if a.kv_prefix and package:
+        raise ValueError('--kv-prefix applies to a single program')
+    env = os.environ.copy()
+    env['FTLPU_FILE_RUNNER_MODEL_SESSION'] = '1'
+    env.pop('FTLPU_FILE_RUNNER_KV_PREFIX', None)
+    if a.kv_prefix:
+        env['FTLPU_FILE_RUNNER_KV_PREFIX'] = str(a.kv_prefix)
+    out = a.output_root / a.sim_mode
+    stats = out / 'stats.json'
+    cmd = [str(tool), '--sim-mode', a.sim_mode, '--stats-json', str(stats)]
+    if a.logical_macs is not None:
+        cmd += ['--logical-macs', str(a.logical_macs)]
+    cmd += [*source, str(a.inputs), str(out if package else out / 'actual')]
+    if a.dry_run:
+        print(subprocess.list2cmdline(cmd))
+        return 0
+    out.mkdir(parents=True, exist_ok=True)
+    subprocess.run(cmd, env=env, check=True)
+    print(stats.read_text(encoding='utf8'))
+    return 0
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action',choices=('list','doctor','run'))
+    parser.add_argument('action',choices=('list','doctor','run','simulate'))
+    simulation = parser.add_argument_group('simulation of compiled programs')
+    simulation.add_argument('--sim-mode', choices=('full', 'fast'), default='full')
+    simulation.add_argument('--program', type=Path)
+    simulation.add_argument('--inputs', type=Path)
+    simulation.add_argument('--kv-prefix', type=Path)
+    simulation.add_argument('--logical-macs', type=int)
+    simulation.add_argument('--check-fast', action='store_true')
     selection=parser.add_mutually_exclusive_group()
     selection.add_argument('--model',nargs='+',help='Model IDs from list; default qwen2_5_1_5b')
     selection.add_argument('--all',action='store_true',help='Select all models supporting this suite')
@@ -739,6 +786,14 @@ def main(argv=None):
     parser.add_argument('--dry-run',action='store_true',help='Print commands without building, downloading or writing results')
     parser.add_argument('--build',action='store_true',help='Build required targets in an already configured build directory')
     a=parser.parse_args(argv)
+    if a.action == 'simulate':
+        try:
+            return simulate(a)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print('ERROR: ' + str(exc), file=sys.stderr)
+            return 2
+    if a.sim_mode == 'fast' or a.program or a.inputs or a.kv_prefix or a.check_fast or a.logical_macs is not None:
+        parser.error('use simulate --program IMAGE for timing. Numerical suites require Full')
     if a.action=='list':
         for name,spec in CATALOG.items(): print(f'{name:22} {",".join(spec["suites"]) or "UNSUPPORTED":32} {spec["scope"]}')
         print('prefill/official/decode are layer-level numerical tests; compile never executes CModel.\nsmoke is the synthetic mini Qwen3.5 linear-attention test. No whole-model generation claim.')

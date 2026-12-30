@@ -61,6 +61,13 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'DDR store bounds'):
             timeline(self.path, store)
 
+    def test_program_geometry_changes_capacity_not_slot_count(self):
+        _, wall, net = timeline(self.path, mxms_per_hemisphere=2)
+        self.assertEqual(net["mxm_slot_cycles"], 2)
+        self.assertEqual(wall["mxm"], 2 / (4 * 41))
+        self.assertEqual(net["mxm"], 2 / (4 * 19))
+        self.assertEqual(net["vxm"], 3 / (16 * 19))
+
     def test_reject_missing_launch_evidence(self):
         self.path.write_text(self.path.read_text().replace('ICU.ProgramStart', 'removed'))
         with self.assertRaisesRegex(ValueError, 'image load'):

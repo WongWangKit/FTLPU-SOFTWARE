@@ -1,4 +1,5 @@
 #include "hemisphere_pair_layout.hpp"
+#include "ftlpu/software/runtime/fast_compatibility.hpp"
 #include "ftlpu/kernels/native.hpp"
 #include "ftlpu/software/runtime/native_projection.hpp"
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
@@ -227,6 +228,10 @@ void validate_cmodel_hardware_config(const BinaryProgram& program)
         REQUIRE_EXACT(common_transport_overlap_version);
 #undef REQUIRE_EXACT
 
+    if constexpr (AxiProfile::distributed) {
+        require_exact("sram_depth_rows", requested.sram_depth_rows, hw::kSramDepthRows);
+        require_exact("lpu_clock_mhz", requested.lpu_clock_mhz, hw::config::axi::lpu_clock_mhz);
+    }
     require_capacity("sram_depth_rows", requested.sram_depth_rows,
         physical.sram_depth_rows);
     require_capacity("words_per_bank", requested.words_per_bank,
@@ -396,6 +401,31 @@ void write_16bit_element(TspSliceSystem& system,
 
 } // namespace
 
+void require_fast_compatible(const BinaryProgram& program, const std::string& location)
+{
+    auto reject = [&](const std::string& reason) {
+        throw std::invalid_argument("Fast incompatible at " + location + " (" + reason + ")");
+    };
+    if (!program.routing_descriptors.empty()) reject("routing descriptors");
+    for (const auto& event : program.queue_sync_plan.events)
+        if (event.source == QueueEventSource::Routing) reject("routing event");
+    for (const auto* queues : {&program.queues, &program.transport_queues,
+                               &program.queue_link_source.queues}) {
+        for (const auto& queue : *queues) {
+            if (queue.kind == QueueKind::Routing) reject("routing queue");
+            if (queue.kind == QueueKind::Vxm) reject("dynamic VXM TopK queue");
+        }
+    }
+    try {
+        validate_cmodel_hardware_config(program);
+        validate_native_compute_images(program);
+    } catch (const std::exception& e) {
+        reject(e.what());
+    }
+    for (std::size_t i = 0; i < program.native_blocks.size(); ++i)
+        require_fast_compatible(program.native_blocks[i], location + "/block " + std::to_string(i));
+}
+
 CModelRuntime::CModelRuntime(TspSliceSystem& system)
     : system_(system)
     , tick_([&system](TspSliceSystem::LogSinks sinks) {
@@ -453,6 +483,7 @@ void CModelRuntime::load_timed_resident(const BinaryProgram& program, std::uint6
     // Preserve the SRAM already initialized before the session's C2C preloads.
     load_impl(program, true, image_base, false);
     uploaded_inputs_ = std::move(ready);
+    resident_inputs_ready_ = true;
 }
 
 bool CModelRuntime::all_images_committed() const
@@ -468,6 +499,8 @@ void CModelRuntime::print_program_load_performance(std::ostream& os) const
 { program_load_statistics().print(os); }
 bool CModelRuntime::inputs_ready() const
 {
+    // load_timed_resident verified every required binding for this image.
+    if (resident_inputs_ready_) return true;
     return std::all_of(bindings_.begin(), bindings_.end(), [&](const auto& binding) {
         return binding.access != BindingAccess::Input || uploaded_inputs_.contains(binding.index);
     });
@@ -478,13 +511,15 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
 {
     if (!program.native_blocks.empty())
         throw std::invalid_argument("paged native blocks require ModelSession with C2C");
+    if (system_.fast_timing()) {
+        if (execution_trace_enabled_ || mem_execution_trace_enabled_)
+            throw std::invalid_argument("Fast does not produce detailed traces");
+        require_fast_compatible(program);
+    }
     if (!can_load_program())
         throw std::logic_error("cannot replace a program before all execution and transport resources drain");
     validate_cmodel_hardware_config(program);
     if constexpr (AxiProfile::distributed) {
-        if (program.hardware.sram_depth_rows != hw::kSramDepthRows ||
-            program.hardware.lpu_clock_mhz != hw::config::axi::lpu_clock_mhz)
-            throw std::invalid_argument("distributed DMA image SRAM depth or clock mismatch");
         if (c2c_system_)
             for (auto side : {Hemisphere::East, Hemisphere::West})
                 if (c2c_system_->dma(side).fifo_depth_vectors() != AxiProfile::data_rx_beats)
@@ -612,8 +647,12 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     imem_reload_cycles_=imem_reload_count_=imem_reload_bytes_=0;
     queue_control_protocol_ = program.queue_control_protocol;
     queue_progress_.clear();
-    if(queue_control_protocol_)
-        for(const auto& queue:program.queues) queue_progress_.push_back({queue.kind,queue.index});
+    pending_progress_.clear();
+    if (queue_control_protocol_)
+        for (const auto& queue : program.queues) {
+            pending_progress_.push_back(queue_progress_.size());
+            queue_progress_.push_back({queue.kind,queue.index});
+        }
     common_barrier_protocol_ = program.common_barrier_protocol;
     transport_overlap_protocol_ = program.transport_overlap_protocol;
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
@@ -684,6 +723,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     loaded_mxms_per_hemisphere_ = program.hardware.mxms_per_hemisphere;
     loaded_vxm_alus_ = program.hardware.vxm_alus;
     datapath_performance_.reset();
+    resident_inputs_ready_ = false;
     bindings_ = program.bindings;
     hardware_ = program.hardware;
     // Common-protocol pages become visible only through actual MEM commits.
@@ -703,6 +743,7 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     physical_cycles_ = system_.cycle();
     loaded_physical_cycle_=physical_cycles_;
     timed_program_load_ = timed;
+    allow_load_jump_ = allow_execution_jump_ = false;
     task_loaded_=true;direct_done_cycle_.reset();
     if(!timed) {
         system_.icu().set_program_loading(false);
@@ -715,7 +756,8 @@ void CModelRuntime::load_impl(const BinaryProgram& program, bool timed, std::uin
     uploaded_inputs_.clear();
     system_.icu().set_program_issue_enabled(!timed);
     paging_overlap_ = {};
-    if (execution_trace_enabled_)
+    counters_ = {};
+    if (execution_trace_enabled_ || collect_stats_)
         execution_trace_.begin_segment(program,
             execution_trace_cycle_offset_, execution_trace_append_on_load_);
     if (mem_execution_trace_enabled_)
@@ -2312,8 +2354,10 @@ bool CModelRuntime::common_transport_committed(std::uint32_t launch) const
 
 void CModelRuntime::sample_queue_progress()
 {
-    for(auto& progress:queue_progress_) {
-        if(progress.done) continue;
+    // A retired queue keeps its first completion edge for the entire image.
+    std::size_t remaining = 0;
+    for (const auto index : pending_progress_) {
+        auto& progress = queue_progress_[index];
         const auto sample=[&](const auto& queue) {
             progress.local_cycle=queue.raw_macro_mode();
             progress.queue_cycle=queue.cycle();
@@ -2329,7 +2373,9 @@ void CModelRuntime::sample_queue_progress()
             + progress.index%loaded_mxms_per_hemisphere_ : progress.index;
         auto& icu=system_.icu();
         switch(progress.kind) {
-        case QueueKind::Mem: sample(icu.mem_iq(i));break;
+        // A deferred MEM span cannot issue, retire or wait for an event.
+        // Inspect its last action without waking it on every observer edge.
+        case QueueKind::Mem: sample(static_cast<const InstructionControlUnit&>(icu).mem_iq(i));break;
         case QueueKind::MxmLoad:
         case QueueKind::MxmCompute:
         case QueueKind::MxmDequant:
@@ -2342,7 +2388,9 @@ void CModelRuntime::sample_queue_progress()
         case QueueKind::C2cRx: sample(icu.c2c_rx_iq(static_cast<Hemisphere>(i)));break;
         case QueueKind::Routing:sample(icu.routing_iq());break;
         }
+        if (!progress.done) pending_progress_[remaining++] = index;
     }
+    pending_progress_.resize(remaining);
 }
 
 bool CModelRuntime::queue_release_complete(std::uint32_t event) const
@@ -2354,6 +2402,7 @@ bool CModelRuntime::queue_release_complete(std::uint32_t event) const
 void CModelRuntime::advance_queue_releases()
 {
     for (auto& epoch:queue_releases_) {
+        if (epoch.released) continue;
         if (!system_.icu().queue_completion_ready(epoch.event_tag)) continue;
         if (!epoch.actual_ready_cycle) epoch.actual_ready_cycle=static_cast<std::int64_t>(physical_cycles_);
         release_queue_phase(epoch,system_.icu(),static_cast<std::int64_t>(physical_cycles_));
@@ -2490,7 +2539,7 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
         // The linked BARR or QCTL WAIT gates the consumer, including at L=0.
         // Its page-in queue is part of this same image and cannot run until
         // the loader starts. Only external dependencies can gate that start.
-        const bool initialPagesReady = AxiProfile::distributed ||
+        const bool initialPagesReady = loader.started() || AxiProfile::distributed ||
             std::all_of(common_transports_.begin(), common_transports_.end(),
                 [](const auto& page) { return page.stop_cycle != 0 || page.committed; });
         const bool dependenciesReady = inputReady && (loader.started()
@@ -2575,6 +2624,8 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
 #endif
                     +" mem_commit="+std::to_string(commits));
     }
+    if (collect_stats_)
+        execution_trace_.count_edge(system_, enabled, counters_);
     if (execution_trace_enabled_)
         execution_trace_.sample(
             system_, physical_cycles_-loaded_physical_cycle_, enabled, nullptr);
@@ -2586,8 +2637,8 @@ bool CModelRuntime::step_physical(TspSliceSystem::LogSinks sinks)
     advance_common_transport();
     if(queue_control_protocol_ && (!timed_program_load_ || c2c_system_->program_loader().started())) advance_queue_releases();
     if(enabled) ++executed_cycles_;
-    if(task_loaded_ && !direct_done_cycle_ && system_.can_load_program()
-        && (!c2c_system_ || c2c_system_->kernel_done())) direct_done_cycle_=system_.cycle();
+    if(task_loaded_ && !direct_done_cycle_ && (!c2c_system_ || c2c_system_->kernel_done())
+        && system_.can_load_program()) direct_done_cycle_=system_.cycle();
     return enabled;
 }
 void CModelRuntime::run_logical_cycles(std::size_t cycles,TspSliceSystem::LogSinks sinks)
@@ -2595,7 +2646,50 @@ void CModelRuntime::run_logical_cycles(std::size_t cycles,TspSliceSystem::LogSin
     const auto count=cycles==0?loaded_max_cycle_+1:cycles;
     if(!timed_program_load_) system_.icu().set_program_issue_enabled(true);
     std::size_t held=0;
+    const bool batch = count > 1 && system_.fast_timing() && timed_program_load_ &&
+        !program_start_dependency_checker_ && !execution_trace_enabled_ && !mem_execution_trace_enabled_ &&
+        !sinks.system && !sinks.icu && !sinks.mem && !sinks.vxm && !sinks.mxm && !sinks.sxm && !sinks.capture_mem_trace;
+    const bool jump = batch && allow_load_jump_;
+    struct DispatchWindow {
+        InstructionControlUnit* icu;
+        std::vector<QueueExecutionProgress>& progress;
+        ~DispatchWindow() {
+            if (!icu) return;
+            icu->end_dispatch_window();
+            // Completed records retain the actual retirement edge. Refresh
+            // local clocks of still-running queues before returning control.
+            for (auto& q : progress)
+                if (q.kind == QueueKind::Mem && !q.done)
+                    q.queue_cycle = icu->mem_iq(q.index).cycle();
+        }
+    } window{batch ? &system_.icu() : nullptr, queue_progress_};
+    if (window.icu) window.icu->begin_dispatch_window();
+    const bool runJump = jump && allow_execution_jump_ && compute_imem_segments_.empty() &&
+        queue_releases_.empty() && common_transports_.empty() && weight_page_uses_.empty() && inputs_ready();
     for(std::size_t advanced=0;advanced<count;) {
+        if (runJump && advanced && !held) {
+            if (auto n = c2c_system_->fast_forward_execution(count - advanced)) {
+                executed_cycles_ += n;
+                physical_cycles_ += n;
+                advanced += n;
+                datapath_performance_.skip_idle(n);
+                if (queue_control_protocol_) {
+                    --physical_cycles_; // progress is sampled immediately before the final increment
+                    sample_queue_progress();
+                    ++physical_cycles_;
+                }
+                continue;
+            }
+        }
+        if (jump && held && inputs_ready()) {
+            if (auto n = c2c_system_->fast_forward_load(10'000'000 - held)) {
+                // Program loading contributes no compute slots or page waits.
+                physical_cycles_ += n;
+                datapath_performance_.skip_idle(n);
+                held += n;
+                continue;
+            }
+        }
         if(step_physical(sinks)) {++advanced;held=0;}
         else if(++held>10'000'000) throw std::runtime_error("physical wait timed out");
     }

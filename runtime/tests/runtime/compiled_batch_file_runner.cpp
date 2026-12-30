@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ftlpu/software/runtime/imem_capacity.hpp"
+#include "simulation_options.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,10 @@
 // and compiler-declared next-invocation input prefetches.
 int main(int argc, char** argv) try {
     using namespace ftlpu::software::runtime;
+    using namespace ftlpu::software::runtime::test;
+    if (check_fast_only(argc, argv)) return 0;
+    auto options = parse_simulation_options(argc, argv);
+    SessionReport timing(options);
     if (argc != 4 && argc != 7) throw std::runtime_error(
         "usage: compiled_batch_file_runner program.ftlpu fixture-directory batch [bank1-terminal bank0-prefetch bank1-prefetch]");
     const auto program = read_binary_program(argv[1]);
@@ -34,6 +39,7 @@ int main(int argc, char** argv) try {
     std::map<std::string, std::string> sharedTensors;
     if (prefetch)
         for (int i=4;i<7;++i) package.executables.push_back({"variant"+std::to_string(i),read_binary_program(argv[i])});
+    if (options.fast) require_fast_compatible(package);
     for (std::size_t request = 0; request < batch; ++request) {
         ModelInvocation invocation;
         invocation.name = "request" + std::to_string(request);
@@ -96,9 +102,10 @@ int main(int argc, char** argv) try {
     std::cout << "sxm_architecture="
               << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
     auto dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
-        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{},
+        ftlpu::ProgramLoadConfig{}, options.fast);
     ModelSession session(*dma);
-    session.enable_execution_trace();
+    timing.configure(session, *dma);
     session.load(std::move(package));
     for (const auto& [name, bytes] : externalInputs) session.set_input(name, bytes);
     // All external values are fixed before prefetch starts. Updating an input
@@ -119,14 +126,14 @@ int main(int argc, char** argv) try {
     std::size_t computeSegments = 0;
     for (std::size_t request = 0; request < batch; ++request) {
         const auto requestDir = directory / ("request" + std::to_string(request));
-        session.run_invocation(request, 128);
+        timing.execute([&]{ session.run_invocation(request, 128); });
         session.write_last_linked_program(directory / "invocation_programs" / ("invocation"+std::to_string(request)+".ftlpu"));
         const auto segments = plan_compute_imem_segments(session.last_linked_program());
         computeSegments += segments.size();
         for (std::size_t segment = 0; segment < segments.size(); ++segment)
             write_binary_program(segments[segment], directory / "invocation_programs" /
                 ("invocation"+std::to_string(request)+".compute_segment"+std::to_string(segment)+".ftlpu"));
-        for (const auto& output : session.package().invocations[request].outputs) {
+        if (!options.fast) for (const auto& output : session.package().invocations[request].outputs) {
             const auto& bytes = session.value(output.value);
             std::ofstream file(requestDir / ("actual." + std::to_string(output.binding_index) + ".bin"), std::ios::binary);
             file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -134,7 +141,7 @@ int main(int argc, char** argv) try {
         }
         std::cout << "completed_request=" << request << std::endl;
     }
-    session.write_execution_trace_csv(directory / "runtime.pipeline.csv");
+    timing.finish(session, *dma, directory / "runtime.pipeline.csv");
     session.write_last_linked_program(directory / "actual.runtime.ftlpu");
     session.write_pre_execution_icu_programs(directory / "actual.pre_execution");
     const auto& stats = session.stats();

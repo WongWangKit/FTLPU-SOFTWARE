@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include "simulation_options.hpp"
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -54,6 +55,9 @@ static RowTableInput read_linked_input(std::istream& ingress, const BinaryBindin
 }
 
 int main(int argc,char** argv) try {
+    if (test::check_fast_only(argc, argv)) return 0;
+    auto options = test::parse_simulation_options(argc, argv);
+    test::SessionReport timing(options);
     const bool readbackControl=argc==3 && std::string_view(argv[2])=="--index-readback-control";
     const bool shared=argc==3 && std::string_view(argv[2])=="--shared-prefill";
     const bool captureScores=argc==3 && std::string_view(argv[2])=="--capture-index-scores";
@@ -83,6 +87,8 @@ int main(int argc,char** argv) try {
         throw std::runtime_error("ingress strategy does not match request");
     const bool fixed=mode=="static" && !readbackControl;
     const bool indirect=mode=="dynamic" && !readbackControl;
+    if (!options.path.empty() && (!fixed || captureScores))
+        throw std::invalid_argument("online simulation requires static KV ingress without index readback");
     if(captureScores && !indirect)throw std::runtime_error("score diagnostics require indexed DMA");
     if(shared && (!fixed || position || windowRows!=tokens || globalRows!=tokens/ratio))
         throw std::runtime_error("shared prefill requires a cold fully visible cache");
@@ -137,9 +143,11 @@ int main(int argc,char** argv) try {
         shared?root/"program.ftlpu":root/("core"+std::to_string(lengths[t]))/"program.ftlpu",false,t);
     if(tableNames.size()!=coreCalls)throw std::runtime_error("compiler must provide one complete key ingress per invocation");
     auto dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},ftlpu::hw::config::kDmaFifoDepthVectors,
-        ftlpu::SystemHardwareConfiguration{});
+        ftlpu::SystemHardwareConfiguration{}, ftlpu::ProgramLoadConfig{}, options.fast);
     std::clog<<"initializing staged ModelSession"<<std::endl;
-    ModelSession session(*dma);session.enable_execution_trace();session.load(std::move(package));
+    ModelSession session(*dma);
+    timing.configure(session, *dma);
+    session.load(std::move(package));
     for(const auto& [n,b]:inputs)session.set_input(n,b);
     if(captureScores) {
         if(!hasScoreBinding)throw std::runtime_error("missing diagnostic score binding");
@@ -181,7 +189,7 @@ int main(int argc,char** argv) try {
     std::filesystem::create_directories(root/"invocation_programs");
     auto save=[&](std::size_t i) {
         session.write_last_linked_program(root/"invocation_programs"/("invocation"+std::to_string(i)+".ftlpu"));
-        session.write_execution_trace_csv(root/"runtime.pipeline.csv");
+        if (options.path.empty()) session.write_execution_trace_csv(root/"runtime.pipeline.csv");
     };
     const auto slots=std::min(keep,globalRows);
     std::vector<std::uint8_t> indices;
@@ -193,7 +201,8 @@ int main(int argc,char** argv) try {
         return cycles;
     };
     if(produceGlobal) {
-        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
+        timing.execute([&]{ session.run_invocation_to_completion(computeIndex++); });
+        save(exportIndex++);
         std::ifstream pages(root/"global_store.list");
         std::string file;
         const auto archive=root/"executed_global_stores";
@@ -245,13 +254,14 @@ int main(int argc,char** argv) try {
         for(std::size_t s=0;s<table.indices.size() && (!indirect || table.indices[s]<windowRows);++s)
             addresses<<t<<','<<s<<','<<table.indices[s]<<','<<table.ddr_base+table.indices[s]*table.row_stride_bytes<<'\n';
         session.set_table_input(tableNames[t],table);
-        session.run_invocation_to_completion(computeIndex++);save(exportIndex++);
-        write(shared?root/"actual.0.bin":root/("actual.context"+std::to_string(t)+".bin"),session.value("query"+std::to_string(t)+".out0"));
+        timing.execute([&]{ session.run_invocation_to_completion(computeIndex++); });
+        save(exportIndex++);
+        if (!options.fast) write(shared?root/"actual.0.bin":root/("actual.context"+std::to_string(t)+".bin"),session.value("query"+std::to_string(t)+".out0"));
         std::cout<<"completed_query="<<t<<std::endl;
     }
     // Post-run oracle only: dump the persistent DDR image after the last query.
     // No byte from this inspection is used to issue an address or as an input.
-    if(produceGlobal) {
+    if(produceGlobal && !options.fast) {
         std::ofstream observed(root/"observed_global_halves.bin",std::ios::binary);
         observed.exceptions(std::ios::failbit|std::ios::badbit);
         const auto base=cacheBase+windowRows*width*2;
@@ -261,6 +271,7 @@ int main(int argc,char** argv) try {
         }
     }
     session.write_pre_execution_icu_programs(root/"actual.pre_execution");
+    if (!options.path.empty()) timing.finish(session, *dma, root/"runtime.pipeline.csv");
     const auto& s=session.stats();std::ofstream report(root/"execution.json");
     report<<"{\"queries\":"<<tokens<<",\"host_operations\":"<<s.host_operations
         <<",\"global_store_cycles\":"<<globalStoreCycles<<",\"index_store_cycles\":"<<indexStoreCycles<<",\"index_readback_cycles\":"<<indexReadCycles<<",\"index_readback_logical_bytes\":"<<indices.size()

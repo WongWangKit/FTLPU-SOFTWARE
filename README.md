@@ -1,5 +1,7 @@
 # FTLPU-SOFTWARE
 
+See [Fast simulation](runtime/docs/fast_compatibility.zh-CN.md) for static program checks, usage and Full comparisons.
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 Software stack for the FTLPU project.

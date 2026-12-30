@@ -35,7 +35,7 @@ def sha(path):
     return digest.hexdigest()
 
 
-def timeline(trace, handoff=None):
+def timeline(trace, handoff=None, *, mxms_per_hemisphere=1):
     intervals = {key: [] for key in RESOURCES}
     for row in read_csv(trace):
         key = row['resource']
@@ -70,7 +70,8 @@ def timeline(trace, handoff=None):
                   program_start=duration(primes), startup=duration(startup),
                   internal_readback=duration(intersect(output, [(0, ready)])) - duration(stored),
                   diagnostic_readback=output[-1][1] - ready)
-    usage = measure_trace(trace.parent, ready, trace_name=trace.name)
+    usage = measure_trace(trace.parent, ready, trace_name=trace.name,
+                          mxms_per_hemisphere=mxms_per_hemisphere)
     full, net = usage['input_to_output_ready'], usage['compute_window']
     check(ingress[0][0] == full['start_cycle'], 'input start mismatch')
     check(net['invocation_cycles'] == duration(inv), 'invocation mismatch')

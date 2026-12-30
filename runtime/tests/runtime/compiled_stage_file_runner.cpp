@@ -5,6 +5,7 @@
 #include "table_input_fixture.hpp"
 #include "ddr_store_replay.hpp"
 #include <algorithm>
+#include "simulation_options.hpp"
 #include "ddr_handoff.hpp"
 #include <cstdlib>
 #include <cmath>
@@ -17,10 +18,32 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace ftlpu::software::runtime;
 
 using namespace ftlpu::software::runtime::test;
+
+
+// Device state is request-local. The process may retain only clean SR
+// allocations, partitioned by simulation mode, and immutable compiled wiring.
+struct Resident {
+    ftlpu::TspSliceSystem::StreamWorkspace workspace;
+    std::unique_ptr<ftlpu::C2cDmaSystem> device;
+};
+
+static std::vector<std::uint8_t> read_tensor(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("cannot read input: " + path);
+    const std::streamoff size = file.tellg();
+    if (size < 0) throw std::runtime_error("cannot size input: " + path);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    file.seekg(0);
+    if (!file || (size && !file.read(reinterpret_cast<char*>(bytes.data()), size)))
+        throw std::runtime_error("incomplete input: " + path);
+    return bytes;
+}
+
 
 // A single package owns the cache throughout a prefix and its continuation.
 // The compiler specializes each launch for its valid window. The immutable
@@ -94,15 +117,19 @@ static void save_cache_step(ModelSession& session, const std::string& prefix) {
 
 // Generic harness: no model arithmetic, shape transforms or reference outputs.
 // Each compiled stage executes its actual ICU program against C2C-uploaded bindings.
-static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0) {
+static int run_stage(int argc, char** argv, HandoffContext* handoff, const ReportOptions& report, int steps=0) {
+    const auto stageBegin = HostClock::now();
     using namespace ftlpu::software::runtime;
     constexpr auto sxmArchitecture = ftlpu::kDefaultSxmArchitecture;
     if (const char* value = std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
         value && *value && std::string_view(value) != (ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered"))
         throw std::invalid_argument("requested SXM architecture differs from the compiled hardware target");
-    std::cout << "sxm_architecture="
+    auto& diagnostics = report.resident ? std::clog : std::cout;
+    diagnostics << "sxm_architecture="
               << (sxmArchitecture == ftlpu::SxmTransposeArchitecture::Fifo ? "fifo" : "mem-buffered") << '\n';
-    if (argc != 4 && argc != 5) throw std::runtime_error("usage: compiled_stage_file_runner program.ftlpu inputs.txt output-prefix [runtime-pipeline.csv]");
+    if (argc != 4 && argc != 5) throw std::runtime_error(
+        "usage: compiled_stage_file_runner [--sim-mode full|fast] [--stats-json PATH [--profile-host] [--logical-macs COUNT]] "
+        "program.ftlpu inputs.txt output-prefix [runtime-pipeline.csv]");
 #ifdef FTLPU_FILE_RUNNER_LINK_CHECK
 #ifdef _WIN32
     _putenv_s("FTLPU_SESSION_LINK_ONLY", "1");
@@ -111,6 +138,15 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
 #endif
 #endif
     const auto program = read_binary_program(argv[1]);
+    if (report.fast) require_fast_compatible(program);
+    const bool online = !report.path.empty();
+    const bool trace = argc == 5 && std::string_view(argv[4]) != "-";
+    if (report.fast && (trace || std::getenv("FTLPU_SESSION_VALIDATE_FP16") ||
+        std::getenv("FTLPU_FILE_RUNNER_DEBUG_OUTPUT") || std::getenv("FTLPU_FILE_RUNNER_DEBUG_SRAM") ||
+        std::getenv("FTLPU_FILE_RUNNER_FAILURE_SNAPSHOT")))
+        throw std::invalid_argument("Fast requires a session without trace, validation or snapshots");
+    if (online && (std::getenv("FTLPU_SESSION_LINK_ONLY") || std::getenv("FTLPU_SESSION_STOP_CYCLE")))
+        throw std::invalid_argument("online stats require a complete execution");
     if (steps && program.native_blocks.empty()) throw std::invalid_argument("expected a native KV prefix");
     const auto capacity = analyze_physical_imem(program);
     for (const auto& queue : capacity.queues)
@@ -118,7 +154,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
             std::cerr << "iMEM overflow kind=" << static_cast<int>(queue.kind)
                       << " queue=" << queue.index << " slots=" << queue.physical_slots
                       << " depth=" << queue.depth << '\n';
-    if (handoff || !program.native_blocks.empty() || !program.weight_page_uses.empty()
+    if (online || handoff || !program.native_blocks.empty() || !program.weight_page_uses.empty()
         || std::getenv("FTLPU_FILE_RUNNER_MODEL_SESSION") != nullptr) {
         // Use the generic executable session for paging, or explicitly for
         // C2C I/O of a resident program. Paged compiler images already carry
@@ -169,9 +205,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
                 invocation.inputs.push_back({index++,name});
                 continue;
             }
-            std::ifstream file(path, std::ios::binary);
-            if (!file) throw std::runtime_error("cannot read input: " + path);
-            std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+            auto bytes = read_tensor(path);
             const auto name = "input" + std::to_string(index);
             if (binding->paged_weight || scale.has_value()) {
                 package.tensors.push_back({name, binding->element_type, binding->shape, std::move(bytes)});
@@ -213,11 +247,14 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
         package.invocations.push_back(invocation);
         if (steps) append_decode_steps(package, steps, argv+5, initialInputs);
         std::unique_ptr<ftlpu::C2cDmaSystem> localDma;
-        auto& dma = handoff ? handoff->dma : localDma;
+        auto& dma = report.resident ? report.resident->device : handoff ? handoff->dma : localDma;
         if (!dma) dma = std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
-            ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
+            ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{},
+            ftlpu::ProgramLoadConfig{}, report.fast,
+            report.resident ? &report.resident->workspace : nullptr);
         ModelSession session(*dma);
-        if (argc == 5) session.enable_execution_trace();
+        if (trace) session.enable_execution_trace();
+        if (online) session.enable_online_stats();
         session.load(std::move(package), handoff ? handoff->next_address : 0);
         std::ofstream storeImem;
         if (handoff) {
@@ -232,16 +269,16 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
                 session.bind_ddr_input(name,handoff->stored.at(ref.first),ref.second);
         }
         for (const auto& [name,bytes] : initialInputs) session.set_input(name,bytes);
-        const auto* prefix=std::getenv("FTLPU_FILE_RUNNER_KV_PREFIX");
+        const auto* prefix = report.resident
+            ? (report.kv_prefix.empty() ? nullptr : report.kv_prefix.c_str())
+            : std::getenv("FTLPU_FILE_RUNNER_KV_PREFIX");
         if (!prefix && !cacheNames.empty() && std::ranges::any_of(program.bindings, [](const auto& b) {
                 return b.role=="activation" && b.access==BindingAccess::Input && b.shape.at(0)==1;
             }))
             throw std::runtime_error("cached Decode requires FTLPU_FILE_RUNNER_KV_PREFIX");
         if (prefix) {
             for (const auto& name:cacheNames) {
-                std::ifstream in(std::string(prefix)+"."+name+".bin",std::ios::binary);
-                if (!in) throw std::runtime_error("missing state input "+name);
-                std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),{});
+                auto data = read_tensor(std::string(prefix)+"."+name+".bin");
                 session.set_state(name,data);
             }
         }
@@ -273,7 +310,16 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
                                 dump.put(static_cast<char>(value));
                             }
         };
-        try { session.run_invocation_to_completion(0); }
+        HostClock::duration execution{}, csv{};
+        const auto execute = [&](int step) {
+            const auto start = HostClock::now();
+            session.run_invocation_to_completion(step);
+            execution += HostClock::now() - start;
+        };
+        dma->chip().enable_host_profile(report.profile);
+        if (online) dma->chip().start_unit_activity();
+        const auto prepared = HostClock::now();
+        try { execute(0); }
         catch (...) {
             // Explicit debug snapshots also work after STOP_CYCLE, where the
             // ordinary output C2C path correctly refuses an undrained program.
@@ -291,7 +337,7 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
             try {
                 session.write_last_linked_program(std::string(argv[3]) + ".runtime.ftlpu");
                 session.write_pre_execution_icu_programs(std::string(argv[3]) + ".pre_execution");
-                if (argc == 5) session.write_execution_trace_csv(argv[4]);
+                if (trace) session.write_execution_trace_csv(argv[4]);
                 if (std::getenv("FTLPU_FILE_RUNNER_FAILURE_SNAPSHOT") != nullptr) {
                     // Debug only: preserve raw final SRAM values if external
                     // transport fails. These are never validation outputs.
@@ -307,11 +353,12 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
             } catch (...) {}
             throw;
         }
-        save_cache_step(session,argv[3]);
+        if (report.fast) session.write_last_linked_program(std::string(argv[3]) + ".runtime.ftlpu");
+        else save_cache_step(session,argv[3]);
         session.write_pre_execution_icu_programs(std::string(argv[3]) + ".pre_execution");
-        if (argc == 5) session.write_execution_trace_csv(argv[4]);
         dumpDiagnosticSram();
         if (std::getenv("FTLPU_SESSION_LINK_ONLY") != nullptr) {
+            if (trace) session.write_execution_trace_csv(argv[4]);
             std::cout << "linked_only=1 arithmetic_executed=0\n";
             return 0;
         }
@@ -338,12 +385,17 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
         }
         for (const auto& b : program.bindings) {
             if (b.access != BindingAccess::Output) continue;
+            if (report.fast) continue;
             const auto& bytes = session.value("output" + std::to_string(b.index));
             std::ofstream file(std::string(argv[3]) + "." + std::to_string(b.index) + ".bin", std::ios::binary);
             file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
         for (int i=1;i<=steps;++i) {
-            session.run_invocation_to_completion(i);
+            execute(i);
+            if (report.fast) {
+                session.write_last_linked_program(std::string(argv[4+3*i]) + ".runtime.ftlpu");
+                continue;
+            }
             const auto& output=session.package().invocations.at(i).outputs.front();
             const auto& bytes=session.value(output.value);
             const std::string base=argv[4+3*i];
@@ -352,15 +404,22 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
             out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
             if (!out) throw std::runtime_error("cannot write Decode output");
         }
-        if (steps) session.write_execution_trace_csv(argv[4]);
+        if (trace) {
+            const auto start = HostClock::now();
+            session.write_execution_trace_csv(argv[4]);
+            csv = HostClock::now() - start;
+        }
         if (handoff) {
             save_handoff(session,*handoff,std::string(argv[3]) + ".ddr_handoff.tsv");
         }
         const auto& stats = session.stats();
+        if (online) write_report(report, stats, program.hardware, *dma,
+                                 dma->chip().ready_activity(), trace, prepared - stageBegin, execution,
+                                 HostClock::now() - prepared - execution - csv, csv);
         const auto& ddr = dma->ddr4().config();
-        std::cout << "ddr_peak_bytes_per_second=" << ddr.peak_bandwidth_bytes_per_second
+        diagnostics << "ddr_peak_bytes_per_second=" << ddr.peak_bandwidth_bytes_per_second
                   << " lpu_clock_hz=" << ddr.lpu_clock_hz << '\n';
-        std::cout << "cycles=" << stats.main_physical_cycles
+        diagnostics << "cycles=" << stats.main_physical_cycles
                   << " outputs=" << invocation.outputs.size()
                   << " execution_epochs=" << stats.execution_epochs
                   << " weight_page_prefetches=" << stats.weight_page_prefetches
@@ -378,6 +437,8 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
                   << " table_address_plan_us=" << stats.table_address_plan_us << '\n';
         return 0;
     }
+    if (online)
+        throw std::invalid_argument("online statistics require ModelSession (FTLPU_FILE_RUNNER_MODEL_SESSION=1)");
     auto system = std::make_unique<ftlpu::TspSliceSystem>(
         ftlpu::SystemHardwareConfiguration{});
     CModelRuntime runtime(*system);
@@ -430,17 +491,28 @@ static int run_stage(int argc, char** argv, HandoffContext* handoff, int steps=0
     return 0;
 }
 
-int main(int argc, char** argv) try {
+static int run_command(int argc, char** argv, Resident* resident = nullptr) {
+    if (!resident && check_fast_only(argc, argv)) return 0;
+    auto report = parse_simulation_options(argc, argv, resident);
+    if (resident) {
+        if ((argc != 4 && argc != 5) || report.path.empty() ||
+            std::string_view(argv[1]).starts_with("--"))
+            throw std::invalid_argument("resident requests require --stats-json PATH program inputs output [trace]");
+        return run_stage(argc, argv, nullptr, report);
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "--kv-chain") {
         if (argc<9 || (argc-6)%3)
             throw std::invalid_argument("--kv-chain prefill inputs result trace [decode token result]...");
-        return run_stage(5,argv+1,nullptr,(argc-6)/3);
+        return run_stage(5,argv+1,nullptr,report,(argc-6)/3);
     }
-    if (argc >= 2 && std::string_view(argv[1]) == "--replay-ddr-store")
+    if (argc >= 2 && std::string_view(argv[1]) == "--replay-ddr-store") {
+        if (!report.path.empty()) throw std::invalid_argument("store replay has no compute window");
         return replay_ddr_store(argc,argv);
-    if (argc < 2 || std::string_view(argv[1]) != "--handoff") return run_stage(argc,argv,nullptr);
+    }
+    if (argc < 2 || std::string_view(argv[1]) != "--handoff") return run_stage(argc,argv,nullptr,report);
     if (argc != 10)
         throw std::invalid_argument("--handoff requires program inputs output-prefix pipeline.csv for each of two stages");
+    if (report.fast) require_fast_compatible(read_binary_program(argv[6]), "handoff consumer");
     HandoffContext handoff;
     std::ifstream listing(argv[7]);
     if (!listing) throw std::runtime_error("cannot open second-stage input list");
@@ -449,9 +521,69 @@ int main(int argc, char** argv) try {
         if (line.starts_with("@ddr:")) handoff.requested.insert(parse_ddr_reference(line).first);
     }
     if (handoff.requested.empty()) throw std::runtime_error("handoff requires at least one stored DDR reference");
-    if (const auto rc = run_stage(5,argv+1,&handoff)) return rc;
+    auto producer = report;
+    if (report.macs) throw std::invalid_argument("handoff requires per-stage MAC counts");
+    if (!producer.path.empty()) producer.path += ".producer.json";
+    if (const auto rc = run_stage(5,argv+1,&handoff,producer)) return rc;
     handoff.requested.clear();
-    return run_stage(5,argv+5,&handoff);
+    return run_stage(5,argv+5,&handoff,report);
+}
+
+// One request per line, tab-separated argv (no shell or quoting). A reply
+// is sent only after the session, output streams and device are destroyed.
+// EOF cleanly shuts down the server. Errors never publish a success reply.
+static int serve() {
+    Resident state;
+    std::cin.tie(nullptr);
+    std::cout << "READY 1\n" << std::flush;
+    for (std::string line; std::getline(std::cin, line); ) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        try {
+            if (line.empty() || line.find('\0') != std::string::npos)
+                throw std::invalid_argument("invalid request");
+            char name[] = "resident";
+            std::vector<char*> args{name, line.data()};
+            for (auto& ch : line) {
+                if (ch != '\t') continue;
+                ch = '\0';
+                args.push_back(&ch + 1);
+            }
+            for (auto* arg : args)
+                if (!*arg) throw std::invalid_argument("empty request field");
+            const auto count = static_cast<int>(args.size());
+            args.push_back(nullptr);
+            const auto before = state.workspace.hits(false) + state.workspace.hits(true);
+            if (run_command(count, args.data(), &state) || !state.device)
+                throw std::runtime_error("incomplete resident request");
+            const bool fast = state.device->chip().fast_timing();
+            const auto after = state.workspace.hits(false) + state.workspace.hits(true);
+            std::move(state.device->chip()).recycle_streams(state.workspace);
+            state.device.reset();
+            std::cout << "OK " << (fast ? "fast" : "full") << ' ' << (after - before) << '\n';
+        } catch (const std::exception& error) {
+            state.device.reset();
+            std::cerr << "resident request failed: " << error.what() << '\n';
+            std::cout << "ERROR\n";
+        }
+        if (!(std::cout << std::flush)) return 1;
+    }
+    return std::cin.bad() ? 1 : 0;
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--serve") return serve();
+    if (argc < 2 || std::string_view(argv[1]) != "--batch")
+        return run_command(argc, argv);
+    int begin = 2;
+    for (int i = begin; i <= argc; ++i) {
+        if (i != argc && std::string_view(argv[i]) != "--next") continue;
+        if (begin == i || std::string_view(argv[begin]) == "--batch")
+            throw std::invalid_argument("expected --batch COMMAND [--next COMMAND ...]");
+        // The separator occupies argv[0] for this invocation.
+        if (const int rc = run_command(i - begin + 1, argv + begin - 1)) return rc;
+        begin = i + 1;
+    }
+    return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -19,6 +19,18 @@ class TspSliceSystem;
 
 namespace ftlpu::software::runtime {
 
+// Additive counts for one physical launch. Each slot contributes at most
+// once per edge, even when multiple queues report the same page stall.
+struct ComputeCounters {
+    std::uint64_t mxm_slots{}, vxm_slots{}, page_wait{}, idle_page_wait{};
+    void add_edge(unsigned mxm, unsigned vxm, bool waiting) noexcept {
+        mxm_slots += mxm;
+        vxm_slots += vxm;
+        page_wait += waiting;
+        idle_page_wait += waiting && !mxm && !vxm;
+    }
+};
+
 // Records instructions that were actually issued by the modeled ICUs. This
 // is deliberately separate from the static binary schedule trace: runtime
 // stalls, DDR jitter, and event releases are represented in physical cycles.
@@ -43,6 +55,7 @@ public:
     std::ostringstream& vxm_log() noexcept { return vxm_log_; }
     const std::vector<NativeIssue>& native_issues() const noexcept { return native_issues_; }
     void reset(const BinaryProgram& program);
+    void count_edge(TspSliceSystem& system, bool enabled, ComputeCounters& counts) const;
     void begin_segment(const BinaryProgram& program,
         std::int64_t cycle_offset, bool append);
     void sample(TspSliceSystem& system, std::uint64_t physical_cycle,
@@ -77,6 +90,9 @@ private:
     };
 
     bool native_vxm_{};
+    bool has_page_events_{};
+    unsigned arithmetic_mask(TspSliceSystem& system) const;
+    bool waiting_for_page(TspSliceSystem& system, bool enabled) const;
     void sample_native(TspSliceSystem& system, std::int64_t cycle);
     std::int64_t window_begin_{0};
     std::int64_t window_end_{std::numeric_limits<std::int64_t>::max()};
@@ -88,6 +104,12 @@ private:
         std::uint32_t tag;
         QueueEventSource source;
     };
+    template<class Queue>
+    const WaitSource* wait_source(const Queue& queue) const {
+        for (const auto& event : wait_sources_)
+            if (queue.blocked_on_event(event.tag)) return &event;
+        return nullptr;
+    }
     std::vector<WaitSource> wait_sources_{};
     std::vector<Event> events_{};
     std::unordered_map<std::string, std::size_t> last_event_by_resource_{};

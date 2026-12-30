@@ -102,8 +102,10 @@ def _runtime(build, target, out, names, expected_sxm):
 
 
 def run_device(module, inputs, *, build, target, out, state=None, attention_precision=None,
-               connected=False, device_tasks=False, expected_sxm="fifo"):
-    """Return actual output files in ABI order. The caller must check numerical results."""
+               connected=False, device_tasks=False, expected_sxm="fifo", sim_mode="full"):
+    """Full returns ABI output files. Fast returns device statistics without numerical outputs."""
+    if sim_mode not in ("full", "fast"):
+        raise ValueError("expected sim_mode full or fast")
     out = Path(out).resolve()
     target = Path(target).resolve()
     config = json.loads(target.read_text(encoding="utf-8-sig"))
@@ -127,6 +129,23 @@ def run_device(module, inputs, *, build, target, out, state=None, attention_prec
         options.extend(["--emit-device-tasks", "--device-task-inputs", listing])
     run("compile", "--input", source, "--input-stage", "kernel", "--output", out/"tasks.json" if device_tasks else binary,
         "--target-config", target, "--icu-compression", "raw-macro", "--verify-icu-issues", *options)
+    if sim_mode == "fast":
+        stats = out / "stats.json"
+        flags = ["--sim-mode", sim_mode, "--stats-json", stats]
+        if device_tasks:
+            log = run("package", *flags, "--package", binary, listing, out,
+                      log_name="resident_stage_pair_runner")
+            _check_tasks(log, out, out, tools, env, config["target"]["name"])
+        else:
+            log = run("stage", *flags, binary, listing, out/"actual", log_name="compiled_stage_file_runner")
+            executed = proof.checked_file(out/"actual.runtime.ftlpu")
+            plan = json.loads((out / "program.ftlpu.resource_plan.json").read_bytes())
+            export_programs(run, out, executed, plan["native_blocks"], config["target"]["name"])
+        proof.require("host_operations=0" in log.split(), "missing device-only execution evidence")
+        report = json.loads(proof.checked_file(stats).read_bytes())
+        proof.require(report["mode"] == "fast" and not report["numerical_validation"]
+                      and report["units"], "missing Fast timing evidence")
+        return report
     trace = out/"runtime.pipeline.csv"
     if device_tasks:
         log, launches, programs = _run_tasks(run, out, tools, env, binary, listing, config["target"]["name"])

@@ -1,5 +1,7 @@
 # FTLPU-SOFTWARE
 
+[Fast 静态时序仿真](runtime/docs/fast_compatibility.zh-CN.md)介绍兼容性预检、统一开关和 Full 对照结果。
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 FTLPU 项目的软件栈。

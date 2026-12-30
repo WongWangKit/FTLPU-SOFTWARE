@@ -1,5 +1,6 @@
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ddr_handoff.hpp"
+#include "simulation_options.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,7 +13,8 @@ using namespace ftlpu::software::runtime::test;
 namespace fs = std::filesystem;
 
 static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::path& executable,
-                       const fs::path& inputList,const fs::path& dir) {
+                       const fs::path& inputList,const fs::path& dir, const ReportOptions& options) {
+    SessionReport timing(options);
     const std::string_view architecture=ftlpu::hw::config::kSxmUseFifo ? "fifo" : "mem-buffered";
     if (const auto* requested=std::getenv("FTLPU_FILE_RUNNER_SXM_ARCHITECTURE");
         requested && *requested && architecture!=requested)
@@ -20,6 +22,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     std::cout<<"sxm_architecture="<<architecture<<'\n';
     auto package=read_model_package(executable);
     if (package.executables.empty()) throw std::invalid_argument("empty model package");
+    if (options.fast) require_fast_compatible(package);
     const auto count=package.invocations.size();
     std::vector<std::string> paths;
     std::ifstream listing(inputList);
@@ -34,7 +37,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (ref==first.end()) throw std::logic_error("missing first-task external input");
         inputs.emplace(value.name,paths.at(ref->binding_index));
     }
-    session.enable_execution_trace();
+    timing.configure(session, *handoff.dma);
     session.load(std::move(package),handoff.next_address);
     std::ofstream storeTrace;
     if (!handoff.requested.empty()) {
@@ -59,10 +62,10 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         auto stage=dir/("task"+std::to_string(i));
         fs::create_directories(stage);
         std::cout<<"starting task "<<i<<std::endl;
-        try { session.run_invocation_to_completion(i); }
+        try { timing.execute([&]{ session.run_invocation_to_completion(i); }); }
         catch (const std::exception& e) {
             std::cerr<<"task "<<i<<" failed: "<<e.what()<<std::endl;
-            session.write_execution_trace_csv(dir/"partial.pipeline.csv");
+            if (options.path.empty()) session.write_execution_trace_csv(dir/"partial.pipeline.csv");
             throw;
         }
         session.write_last_linked_program(stage/"actual.runtime.ftlpu");
@@ -80,8 +83,8 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     // This trace contains all invocations. Rewriting every previous event
     // after each image makes large resident runs quadratic in trace I/O.
     // On failure the catch above still publishes the partial trace.
-    session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
-    for (const auto& v:session.package().values) if (v.external_output) {
+    timing.finish(session, *handoff.dma, dir/"runtime.pipeline.csv");
+    for (const auto& v:session.package().values) if (v.external_output && !options.fast) {
         auto& data=session.value(v.name);
         std::ofstream out(dir/(v.name+".bin"),std::ios::binary);
         out.exceptions(std::ios::badbit|std::ios::failbit);
@@ -91,12 +94,17 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         save_handoff(session,handoff,dir/"actual.ddr_handoff.tsv");
 }
 
-static int runPackages(int argc,char** argv) {
+static int runPackages(int argc,char** argv, const ReportOptions& options) {
     if (argc<5 || (argc-2)%3)
         throw std::invalid_argument("--package expects one or more package, input list, directory triples");
+    if (argc > 5 && options.macs)
+        throw std::invalid_argument("logical MAC count requires a single package");
+    if (options.fast && argc > 5)
+        for (int i=2;i<argc;i+=3) require_fast_compatible(read_model_package(argv[i]));
     HandoffContext handoff;
     handoff.dma=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
-        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{},
+        ftlpu::ProgramLoadConfig{}, options.fast);
     ModelSession session(*handoff.dma);
     for (int i=2;i<argc;i+=3) {
         handoff.requested.clear();
@@ -108,7 +116,10 @@ static int runPackages(int argc,char** argv) {
             }
             if (handoff.requested.empty()) throw std::invalid_argument("missing next package state references");
         }
-        runPackage(session,handoff,argv[i],argv[i+1],argv[i+2]);
+        auto stage = options;
+        if (!stage.path.empty() && i+3 < argc)
+            stage.path += ".stage" + std::to_string((i-2)/3) + ".json";
+        runPackage(session,handoff,argv[i],argv[i+1],argv[i+2],stage);
     }
     return 0;
 }
@@ -116,7 +127,10 @@ static int runPackages(int argc,char** argv) {
 // Regression for f(x) -> g(f(x), y). Both functions run on the same physical
 // chip. Only the public inputs and final result may pass through the host.
 int main(int argc, char** argv) try {
+    if (check_fast_only(argc, argv)) return 0;
+    auto options = parse_simulation_options(argc, argv);
     if (argc == 4 && std::string_view(argv[1]) == "--probe-launch") {
+        if (!options.path.empty()) throw std::invalid_argument("launch probe has no complete timing window");
         const auto program = read_binary_program(argv[2]);
         if (!program.weight_page_uses.empty())
             throw std::invalid_argument("a standalone launch probe requires a resident image");
@@ -131,7 +145,8 @@ int main(int argc, char** argv) try {
         std::cout << "resident launch probe cycles=" << cycles << '\n';
         return 0;
     }
-    if (argc>=2 && std::string_view(argv[1])=="--package") return runPackages(argc,argv);
+    if (argc>=2 && std::string_view(argv[1])=="--package") return runPackages(argc,argv,options);
+    SessionReport timing(options);
     if (argc != 6) throw std::invalid_argument("expected producer consumer x y result-directory");
     ModelPackage package;
     package.model_name = "resident_pair";
@@ -150,13 +165,15 @@ int main(int argc, char** argv) try {
             package.values.push_back({ref.value,b.element_type,b.shape,input,ref.value=="out"});
         }
     }
+    if (options.fast) require_fast_compatible(package);
     const fs::path dir(argv[5]);
     fs::create_directories(dir);
     write_model_package(package,dir/"pair.ftlpum");
     auto chip=std::make_unique<ftlpu::C2cDmaSystem>(ftlpu::Ddr4Config{},
-        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{});
+        ftlpu::hw::config::kDmaFifoDepthVectors, ftlpu::SystemHardwareConfiguration{},
+        ftlpu::ProgramLoadConfig{}, options.fast);
     ModelSession session(*chip);
-    session.enable_execution_trace();
+    timing.configure(session, *chip);
     session.load(read_model_package(dir/"pair.ftlpum"));
     const auto& link=session.memory_plan().invocations.at(1).inputs.at(0);
     if (link.transfer!=SessionTransferKind::DeviceAlias)
@@ -168,7 +185,7 @@ int main(int argc, char** argv) try {
         session.set_input(name,data);
     }
     for (unsigned i=0;i<2;++i) {
-        session.run_invocation_to_completion(i);
+        timing.execute([&]{ session.run_invocation_to_completion(i); });
         auto stage=dir/(i==0?"producer":"consumer");
         fs::create_directories(stage);
         session.write_last_linked_program(stage/"actual.runtime.ftlpu");
@@ -176,10 +193,11 @@ int main(int argc, char** argv) try {
         if (i==0 && session.stats().host_downloads!=0)
             throw std::logic_error("intermediate value downloaded");
     }
-    session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
+    timing.finish(session, *chip, dir/"runtime.pipeline.csv");
     const auto& s=session.stats();
     if (s.host_uploads!=2 || s.host_downloads!=1 || s.device_aliases!=1 ||
         s.device_copies || s.host_operations) throw std::logic_error("unexpected handoff transfers");
+    if (options.fast) return 0;
     const auto& bytes=session.value("out");
     std::ofstream out(dir/"actual.0.bin",std::ios::binary);
     out.exceptions(std::ios::badbit|std::ios::failbit);

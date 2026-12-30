@@ -22,6 +22,7 @@ void print_runtime_performance(
 class DatapathPerformanceMonitor {
 public:
     void reset();
+    void skip_idle(std::size_t cycles) noexcept { sampled_cycles_ += cycles; }
     void sample(const TspSliceSystem& system,
         std::size_t mxms_per_hemisphere, std::size_t vxm_alus);
     void print(const TspSliceSystem& system,

@@ -3,6 +3,7 @@
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 #include <fstream>
+#include "simulation_options.hpp"
 #include <iostream>
 #include <map>
 
@@ -33,6 +34,11 @@ static void install_vector(C2cDmaSystem& system,std::uint64_t address,std::span<
     system.ddr4().initialize_vector(address,word);
 }
 int main(int argc,char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--check-fast")
+        throw std::invalid_argument("Fast incompatible with device-indexed weights");
+    auto options = ftlpu::software::runtime::test::parse_simulation_options(argc, argv);
+    if (!options.path.empty())
+        throw std::invalid_argument("online simulation requires a static execution path");
     if(argc!=5 && argc!=6)throw std::invalid_argument(
         "usage: indexed_weight_file_runner fixture ids.u32 index-position output-dir [consumer-input-dir]");
     const fs::path root=argv[1], out=argv[4];

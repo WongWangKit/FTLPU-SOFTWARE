@@ -13,6 +13,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <bit>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -61,13 +62,16 @@ public:
                 + " column=" + std::to_string(column));
         Plane& plane = planes_[static_cast<std::size_t>(hemisphere)
                 * hardware_.slices_per_hemisphere + slice];
-        if (plane.rows.empty()) {
-            plane.rows.resize(hardware_.sram_depth_rows,
-                std::vector<std::uint8_t>(hardware_.bytes_per_word));
-            plane.touched.resize(hardware_.sram_depth_rows);
-        }
-        plane.rows[row][column] = value;
-        plane.touched[row] = true;
+        // Do not allocate every SRAM row just to materialize a short page.
+        // A block is host storage only. DMA segments still follow exact,
+        // contiguous runs of touched physical rows, even across blocks.
+        const auto index = row / block_rows;
+        if (plane.blocks.size() <= index) plane.blocks.resize(index + 1);
+        auto& block = plane.blocks[index];
+        if (block.data.empty()) block.data.resize(block_rows * hardware_.bytes_per_word);
+        const auto local = row % block_rows;
+        block.data[local * hardware_.bytes_per_word + column] = value;
+        block.touched |= std::uint64_t{1} << local;
     }
 
     PackedWeightImage finish() const
@@ -80,33 +84,34 @@ public:
                 const Plane& plane = planes_[
                     static_cast<std::size_t>(hemisphere)
                         * hardware_.slices_per_hemisphere + slice];
-                if (plane.rows.empty()) continue;
-            std::uint32_t row = 0;
-            while (row < plane.rows.size()) {
-                while (row < plane.rows.size() && !plane.touched[row])
-                    ++row;
-                if (row == plane.rows.size()) break;
-                const std::uint32_t base = row;
-                std::uint32_t count = 0;
-                const std::uint64_t offset = result.data.size();
-                while (row < plane.rows.size() && plane.touched[row]) {
-                    result.data.insert(result.data.end(),
-                        plane.rows[row].begin(), plane.rows[row].end());
-                    ++count;
-                    ++row;
+                std::size_t next = SIZE_MAX;
+                for (std::size_t i = 0; i < plane.blocks.size(); ++i) {
+                    const auto& block = plane.blocks[i];
+                    for (auto mask = block.touched; mask; mask &= mask - 1) {
+                        const auto lane = std::countr_zero(mask);
+                        const auto row = i * block_rows + lane;
+                        if (row != next)
+                            result.segments.push_back(PackedWeightSegment{
+                                result.data.size(), hemisphere, slice, static_cast<std::uint32_t>(row), 0});
+                        ++result.segments.back().vector_count;
+                        const auto first = block.data.begin() + lane * hardware_.bytes_per_word;
+                        result.data.insert(result.data.end(), first, first + hardware_.bytes_per_word);
+                        next = row + 1;
+                    }
                 }
-                result.segments.push_back(PackedWeightSegment {
-                    offset, hemisphere, slice, base, count});
-            }
             }
         }
         return result;
     }
 
 private:
+    static constexpr std::size_t block_rows = 64;
+    struct Block {
+        std::vector<std::uint8_t> data;
+        std::uint64_t touched{};
+    };
     struct Plane {
-        std::vector<std::vector<std::uint8_t>> rows{};
-        std::vector<bool> touched{};
+        std::vector<Block> blocks;
     };
     const ExecutableHardwareConfig& hardware_;
     std::vector<Plane> planes_{};

@@ -78,6 +78,14 @@ std::size_t ModelSession::run_ddr_store(const BinaryProgram& program) {
 
 void ModelSession::set_table_input(std::string name, RowTableInput table) {
     if (!loaded_ || !c2c_system_) throw std::logic_error("table input requires a loaded C2C session");
+    if (c2c_system_->chip().fast_timing()) {
+        if (table.index_ddr_base)
+            throw std::invalid_argument("Fast incompatible with device-indexed row tables");
+        for (const auto& page : table.linked_pages)
+            for (const auto& segment : page.segments)
+                if (segment.row_index.row_limit)
+                    throw std::invalid_argument("Fast incompatible with indexed DMA");
+    }
     const auto* metadata=find_value_metadata(name);
     if(!metadata || !metadata->external_input || metadata->element_type!=BindingElementType::BF16)
         throw std::invalid_argument("table input must name an external BF16 value");
@@ -104,6 +112,7 @@ void ModelSession::upload_table_input(const BinaryBinding& binding, const RowTab
         for(const auto& segment:page.segments)vectors+=segment.vector_count;
         const bool indexed=std::ranges::any_of(page.segments,[](const auto& s){return s.row_index.row_limit!=0;});
         const auto elapsed=wait_for_standalone_weight_page(std::max<std::size_t>(4096,vectors*256),indexed);
+        if (collect_stats_ && elapsed) stats_.online.mark_input(execution_trace_cycle_cursor_ - elapsed);
         if(execution_trace_enabled_ && elapsed)runtime_.record_execution_trace_interval(
             0,std::int64_t(elapsed),"C2C.TableLookup","binding="+std::to_string(binding.index)+
             " segments="+std::to_string(page.segments.size())+" bytes="+std::to_string(vectors*hw::kPhysicalVectorBytes));

@@ -1,4 +1,5 @@
 #include "native_program_fixture.hpp"
+#include "ftlpu/software/runtime/fast_compatibility.hpp"
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
@@ -298,9 +299,11 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
     CModelRuntime* current = nullptr;
     bool checked_resumption = false;
     std::size_t peakRx = 0;
+    std::size_t observedPageWait = 0;
     CModelRuntime runtime(*system, [&](TspSliceSystem::LogSinks sinks) {
         system->tick(sinks);
         auto& icu = system->chip().icu();
+        observedPageWait += !icu.compute_enabled() && !icu.program_loading();
         for (std::size_t lane = 0; lane < hw::kC2cStreamsPerDirection; ++lane)
             peakRx = std::max(peakRx, system->dma(Hemisphere::East).receive_queue_size(lane));
         if (icu.compute_enabled() && current->logical_cycles() >= (cycleZero ? 0 : kStop) && !checked_resumption) {
@@ -319,6 +322,7 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         }
     });
     current = &runtime;
+    runtime.enable_online_stats();
     // Loading advances the generation. An unfinished task cannot be replaced,
     // and a stale completion must not release the current task's event.
     const auto old_generation = runtime.execution_generation();
@@ -347,6 +351,11 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
 #endif
     }
     require(checked_resumption, "test never resumed computation after its common stop");
+    // This transport fixture uses no arithmetic. Every page hold is idle,
+    // while instruction loading must remain in the invocation denominator.
+    const auto& counts = runtime.compute_counters();
+    require(counts.page_wait == observedPageWait && counts.idle_page_wait == observedPageWait
+            && !counts.mxm_slots && !counts.vxm_slots, "online page-wait classification differs");
     require(runtime.logical_cycles() == kBudget, "physical waiting consumed the requested logical budget");
     if (!overlap || latency >= 128) require(runtime.physical_cycles() > runtime.logical_cycles(), "stale completion released the new task or real transport never waited");
     require(system->chip().icu().mem_iq(macro_queue()).done(), "Macro context did not finish across the stop");
@@ -692,6 +701,29 @@ int main(int argc,char** argv)
 try {
     const bool calendarsOnly=argc==2 && std::string_view(argv[1])=="--calendars-only";
     if(argc!=1 && !calendarsOnly)throw std::invalid_argument("expected [--calendars-only]");
+    BinaryProgram fixed;
+    require_fast_compatible(fixed);
+    auto bad = fixed;
+    bad.queue_link_source.queues.push_back({QueueKind::Vxm, 0});
+    rejects([&] { require_fast_compatible(bad); }, "relink TopK accepted");
+    bad = fixed;
+    bad.transport_queues.push_back({QueueKind::Routing, 0});
+    rejects([&] { require_fast_compatible(bad); }, "routing transport accepted");
+    bad = fixed;
+    bad.queue_sync_plan.events.push_back({1, QueueEventSource::Routing});
+    rejects([&] { require_fast_compatible(bad); }, "routing event accepted");
+    auto paged = fixed;
+    paged.native_blocks.push_back(bad);
+    rejects([&] { require_fast_compatible(paged); }, "dynamic block accepted");
+    ModelPackage mixed;
+    mixed.executables = {{"static", fixed}, {"dynamic", paged}};
+    rejects([&] { require_fast_compatible(mixed); }, "dynamic package accepted");
+    mixed.executables.pop_back();
+    mixed.host_lm_heads.emplace_back();
+    rejects([&] { require_fast_compatible(mixed); }, "host LM head accepted");
+    bad = fixed;
+    bad.target_abi ^= 1;
+    rejects([&] { require_fast_compatible(bad); }, "incompatible target accepted");
     mem_macro_calendar_matches_pointwise();
     reject_distributed_compute();
     if(calendarsOnly) {

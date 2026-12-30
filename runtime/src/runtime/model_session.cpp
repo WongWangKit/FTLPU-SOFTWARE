@@ -3,6 +3,7 @@
 #include "ftlpu/software/runtime/planar_input_batch.hpp"
 #include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
+#include "ftlpu/software/runtime/fast_compatibility.hpp"
 #include "ftlpu/software/runtime/moe_tile_execution.hpp"
 #include "ftlpu/software/runtime/macro_queue_link.hpp"
 
@@ -761,6 +762,37 @@ ExecutableHardwareConfig ModelSession::effective_external_transport(
   return effective;
 }
 
+void ModelSession::enable_online_stats(bool enabled) {
+  if (loaded_) throw std::logic_error("select online statistics before session load");
+  collect_stats_ = enabled;
+  runtime_.enable_online_stats(enabled);
+}
+
+void OnlinePerformance::add_launch(std::uint64_t begin, std::uint64_t cycles,
+                                   const ComputeCounters& counts,
+                                   const ExecutableHardwareConfig& hardware) {
+  const auto units = hardware.hemispheres * hardware.mxms_per_hemisphere;
+  if (!units || !hardware.vxm_alus ||
+      (launches && (units != mxm_units || hardware.vxm_alus != vxm_units)))
+    throw std::logic_error("online statistics require a consistent compute topology");
+  // ModelSession launches are serialized, although the transfers they
+  // initiate may overlap. Do not sum intersecting invocation intervals.
+  if (begin < end || counts.idle_page_wait > counts.page_wait ||
+      counts.page_wait > cycles || counts.mxm_slots > units * cycles ||
+      counts.vxm_slots > hardware.vxm_alus * cycles)
+    throw std::logic_error("inconsistent online launch interval or slot counts");
+  mark_input(begin);
+  ++launches;
+  mxm_units = units;
+  vxm_units = hardware.vxm_alus;
+  invocation_cycles += cycles;
+  compute.mxm_slots += counts.mxm_slots;
+  compute.vxm_slots += counts.vxm_slots;
+  compute.page_wait += counts.page_wait;
+  compute.idle_page_wait += counts.idle_page_wait;
+  end = ready = begin + cycles;
+}
+
 void ModelSession::enable_execution_trace(bool enabled) noexcept {
   execution_trace_enabled_ = enabled;
   execution_trace_has_segment_ = false;
@@ -868,6 +900,9 @@ void ModelSession::submit_input_page(const C2cWeightPage& page, const std::strin
     vectors += segment.vector_count;
   const std::size_t transferCycles = wait_for_standalone_weight_page(
       std::max<std::size_t>(4096, vectors * 64));
+  if (collect_stats_ && transferCycles &&
+      (traceResource == "C2C.HostInput" || traceResource == "C2C.StatePageIn"))
+    stats_.online.mark_input(execution_trace_cycle_cursor_ - transferCycles);
   if (execution_trace_enabled_ && transferCycles != 0) {
     runtime_.record_execution_trace_interval(
         0, static_cast<std::int64_t>(transferCycles),
@@ -1355,6 +1390,7 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
     const std::size_t maxCycles = std::max<std::size_t>(
         4096, batchVectors * 256 + runtimeHardware.ddr_write_latency_cycles +
                   runtimeHardware.ddr_write_latency_jitter_cycles);
+    InstructionControlUnit::DispatchWindow window(c2c_system_->chip().icu());
     for (std::size_t cycle = 0; cycle < maxCycles; ++cycle) {
       c2c_system_->tick();
       ready = c2c_system_->ddr4().idle();
@@ -1497,6 +1533,7 @@ std::size_t ModelSession::wait_for_standalone_weight_page(
   // A final MEM commit can precede the last SR beat draining from the chip.
   // The next standalone packet image is installed only after the loader
   // accepts a program replacement. Charge these clocks to the same transfer.
+  InstructionControlUnit::DispatchWindow window(c2c_system_->chip().icu());
   while (elapsed < maxCycles && !(weight_pager_->ready() && c2c_system_->can_load_program())) {
     weight_pager_->tick();
     if (tracing) runtime_.sample_external_execution_trace_cycle(elapsed);
@@ -1508,7 +1545,8 @@ std::size_t ModelSession::wait_for_standalone_weight_page(
         std::to_string(weight_pager_->ready()) + " queues_done=" +
         std::to_string(c2c_system_->chip().icu().program_queues_done()) + " resources_drained=" +
         std::to_string(c2c_system_->chip().program_resources_drained()));
-  if (tracing) execution_trace_cycle_cursor_ += static_cast<std::int64_t>(elapsed);
+  if (tracing || collect_stats_)
+    execution_trace_cycle_cursor_ += static_cast<std::int64_t>(elapsed);
   return elapsed;
 }
 
@@ -2264,13 +2302,17 @@ void ModelSession::release_due_executable_weight_pages() {
     return;
   }
   std::vector<ExecutableWeightTransfer *> launchOrder;
+  const auto pending = [&](const ExecutableWeightTransfer& t) {
+    // A released transfer is still a fence for the next launch until the
+    // post-commit observer has seen its actual transport completion.
+    return t.launch_event_tag && !(c2c_system_->chip().fast_timing() &&
+        t.launch_released && t.actual_transport_ready_cycle);
+  };
   for (ExecutableWeightTransfer &transfer : executable_weight_transfers_)
-    if (transfer.launch_event_tag != 0)
-      launchOrder.push_back(&transfer);
+    if (pending(transfer)) launchOrder.push_back(&transfer);
   for (ExecutableWeightTransfer &transfer :
        lookahead_executable_weight_transfers_)
-    if (transfer.launch_event_tag != 0)
-      launchOrder.push_back(&transfer);
+    if (pending(transfer)) launchOrder.push_back(&transfer);
   if (lookahead_model_weight_transfer_ &&
       lookahead_model_weight_transfer_->launch_event_tag != 0)
     launchOrder.push_back(&*lookahead_model_weight_transfer_);
@@ -2476,6 +2518,7 @@ std::size_t ModelSession::settle_executable_weight_lookahead() {
       return weight_pager_->ready(transfer->fence);
     });
   };
+  InstructionControlUnit::DispatchWindow window(c2c_system_->chip().icu());
   while (!allReady() && waited < maximumCycles) {
     // Use the same half-open [tick, tick + 1) interval as the runtime callback.
     // This direct tick advances the shared device clock before we inspect it.
@@ -2540,6 +2583,12 @@ void ModelSession::record_weight_page_trace(
   if (transfer.trace_recorded || !transfer.actual_start_cycle ||
       !transfer.actual_ready_cycle)
     return;
+  // Transfer completion is also consumed by page scheduling. Only the
+  // descriptive strings and trace intervals are optional.
+  if (!execution_trace_enabled_ && !std::getenv("FTLPU_SESSION_PROGRESS")) {
+    transfer.trace_recorded = true;
+    return;
+  }
   const std::int64_t transportReady =
       transfer.actual_transport_ready_cycle.value_or(
           *transfer.actual_ready_cycle);
@@ -2688,6 +2737,17 @@ void ModelSession::ensure_weight_page(std::uint32_t page_index) {
   weight_pager_->retire();
 }
 
+void require_fast_compatible(const ModelPackage& package) {
+  if (!package.embedding_lookups.empty() || !package.host_lm_heads.empty())
+    throw std::invalid_argument("Fast incompatible with host embedding or LM head");
+  for (const auto& executable : package.executables) {
+    if (executable.serialized_program.empty())
+      require_fast_compatible(executable.program, executable.name);
+    else
+      require_fast_compatible(materialize_model_executable(executable), executable.name);
+  }
+}
+
 void ModelSession::load(ModelPackage package) {
   load(std::move(package), 0);
 }
@@ -2696,6 +2756,7 @@ void ModelSession::load(ModelPackage package, std::uint64_t firstFreeDdrAddress)
   if (AxiProfile::distributed && firstFreeDdrAddress % AxiProfile::beat)
     throw std::invalid_argument("C2C D transfers require a beat-aligned DDR base");
   validate_model_package(package);
+  if (c2c_system_ && c2c_system_->chip().fast_timing()) require_fast_compatible(package);
   // Validate the full packed range before initializing any page. The cursor
   // after the last vector must still be representable for later allocations.
   auto pageBudget = (UINT64_MAX - firstFreeDdrAddress) / hw::kPhysicalVectorBytes;
@@ -2936,6 +2997,8 @@ ModelSession::find_value_metadata(const std::string &name) const {
 }
 
 void ModelSession::set_indexed_weight(std::string name, IndexedWeightSource source) {
+  if (c2c_system_ && c2c_system_->chip().fast_timing())
+    throw std::invalid_argument("Fast incompatible with device-indexed weight pages");
   if (!loaded_ || !c2c_system_ || completed_invocation_ || source.page_bases.empty() ||
       !source.table_rows || source.table_rows >= (1u<<31) || source.index_address%4 ||
       source.index_address/4 >= (1ULL<<40))
@@ -2962,6 +3025,8 @@ void ModelSession::set_moe_observer(std::shared_ptr<const MoeTileObserver> obser
 }
 
 void ModelSession::set_moe_operands(std::size_t index, std::filesystem::path file) {
+  if (c2c_system_ && c2c_system_->chip().fast_timing())
+    throw std::invalid_argument("Fast incompatible with grouped MoE");
   if (!loaded_ || index >= package_.invocations.size())
     throw std::invalid_argument("MoE operands require a loaded invocation");
   if (!c2c_system_ || file.empty())
@@ -3145,6 +3210,8 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
   });
   const auto source = moe_operands_.find(index);
   if (grouped || source != moe_operands_.end()) {
+    if (collect_stats_)
+      throw std::invalid_argument("online statistics do not yet support dynamic MoE launches");
     if (!c2c_system_ || source == moe_operands_.end())
       throw std::invalid_argument("grouped MoE requires C2C and set_moe_operands");
     if (!invocation_plan.states.empty() || invocation.weight_page != 0xffffffffu ||
@@ -3225,6 +3292,8 @@ void ModelSession::execute_invocation(std::size_t index, std::size_t drain_cycle
 }
 
 void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &program) {
+  const auto outputBegin = stats_.c2c_egress_cycles;
+  if (collect_stats_ && c2c_system_) c2c_system_->chip().mark_output_ready();
   const auto &invocation = package_.invocations.at(index);
   const auto &invocation_plan = memory_plan_.invocations.at(index);
   const bool validate_fp16 =
@@ -3240,8 +3309,14 @@ void ModelSession::resolve_outputs(std::size_t index, const BinaryProgram &progr
       snapshot->binding = binding;
       snapshot->hardware = program.hardware;
       snapshot->system = c2c_system_;
+      const auto before = stats_.c2c_egress_cycles;
       hostData = download_binding_through_c2c(binding, program.hardware, nullptr,
                                               snapshot.get());
+      if (collect_stats_) {
+        c2c_system_->chip().mark_output_ready();
+        stats_.online.retained_cycles += stats_.c2c_egress_cycles - before;
+        stats_.online.ready = stats_.online.end + stats_.c2c_egress_cycles - outputBegin;
+      }
       request->second = std::move(snapshot);
     } else if (validate_fp16 || output.download_to_host) {
       hostData = download_binding_through_c2c(binding, program.hardware);
@@ -3473,6 +3548,11 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
       residentInputs.push_back(input.binding_index);
     runtime_.load_timed_resident(runtimeProgram, instruction_image_base(runtimeProgram),
                                  residentInputs);
+    runtime_.allow_load_jump_ = !runtime_.common_barrier_protocol() &&
+        !inflight_weight_page_ && !weight_pager_->active();
+    runtime_.allow_execution_jump_ = runtime_.allow_load_jump_ &&
+        executable_weight_transfers_.empty() && lookahead_executable_weight_transfers_.empty() &&
+        !lookahead_model_weight_transfer_ && execution_epochs_.empty();
   } else {
     runtime_.load(runtimeProgram, weight_pager_ == nullptr);
   }
@@ -3745,6 +3825,9 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
         "index=" + std::to_string(index) + " name=" + invocation.name);
   executable_clock_active_ = false;
   completed_invocation_ = true;
+  if (collect_stats_)
+    stats_.online.add_launch(traceOrigin, invocationPhysicalCycles,
+                             runtime_.compute_counters(), program.hardware);
   if (kind == LaunchKind::IntermediateBlock) {
     execution_trace_cycle_cursor_ = traceOrigin + static_cast<std::int64_t>(invocationPhysicalCycles);
     execution_trace_has_segment_ = true;
@@ -3829,6 +3912,10 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
             " bytes=" + std::to_string(statePageOutBytes));
 
   const std::size_t egressBefore = stats_.c2c_egress_cycles;
+  if (collect_stats_) {
+    stats_.online.end += lookaheadBoundaryCycles + statePageOutCycles;
+    if (statePageOutCycles) stats_.online.ready = stats_.online.end;
+  }
   resolve_outputs(index, program);
   const std::size_t outputTransferCycles =
       stats_.c2c_egress_cycles - egressBefore;
@@ -3846,6 +3933,7 @@ void ModelSession::execute_launch(std::size_t index, BinaryProgram program, Laun
       static_cast<std::int64_t>(lookaheadBoundaryCycles) +
       static_cast<std::int64_t>(statePageOutCycles) +
       static_cast<std::int64_t>(outputTransferCycles);
+  if (collect_stats_) stats_.online.end = execution_trace_cycle_cursor_;
   execution_trace_has_segment_ = true;
   report("complete");
   if (!blocked && !runtimeProgram.queue_control_protocol) last_linked_program_ = std::move(program);

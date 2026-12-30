@@ -1065,10 +1065,11 @@ bool C2cWeightPager::transport_ready(
                 fence.mem_writes_issued_cycle.reset();
                 return false;
             }
+    const auto& icu = chip.icu();
     for (std::size_t queue = 0;
          queue < fence.completed_mem_writes.size(); ++queue)
-        if (((fence.transport_queue || chip.icu().queue_control_transport_enabled(queue)) ? chip.icu().mem_transport_iq(queue)
-                                 : chip.icu().mem_iq(queue)).synchronized_issued_count()
+        if (fence.completed_mem_writes[queue] && ((fence.transport_queue || chip.icu().queue_control_transport_enabled(queue)) ? icu.mem_transport_iq(queue)
+                                 : icu.mem_iq(queue)).synchronized_issued_count()
             < fence.completed_mem_writes[queue]) {
             fence.mem_writes_issued_cycle.reset();
             return false;
@@ -1100,10 +1101,11 @@ bool C2cWeightPager::ready(const C2cWeightPageFence& fence) const
 
     auto& chip = system_.chip();
 
+    const auto& icu = chip.icu();
     for (std::size_t queue = 0;
          queue < fence.completed_mem_reservations.size(); ++queue)
-        if (((fence.transport_queue || chip.icu().queue_control_transport_enabled(queue)) ? chip.icu().mem_transport_iq(queue)
-                                 : chip.icu().mem_iq(queue)).synchronized_completed_count()
+        if (fence.completed_mem_reservations[queue] && ((fence.transport_queue || chip.icu().queue_control_transport_enabled(queue)) ? icu.mem_transport_iq(queue)
+                                 : icu.mem_iq(queue)).synchronized_completed_count()
             < fence.completed_mem_reservations[queue])
             return false;
     return true;
@@ -1267,6 +1269,7 @@ void C2cWeightPager::observe_tick()
 
 void C2cWeightPager::wait(std::size_t max_cycles)
 {
+    InstructionControlUnit::DispatchWindow window(system_.chip().icu());
     for (std::size_t cycle = 0; cycle < max_cycles && !ready(); ++cycle)
         tick();
     if (!ready())

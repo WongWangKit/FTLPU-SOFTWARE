@@ -6,6 +6,7 @@
 
 #include "ftlpu/sxm/native_packet.hpp"
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -379,6 +380,9 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     wait_sources_.clear();
     for (const auto& event : program.queue_sync_plan.events)
         wait_sources_.push_back({event.event_id, event.source});
+    has_page_events_ = std::ranges::any_of(wait_sources_, [](const auto& e) {
+        return e.source == QueueEventSource::PageCommit;
+    });
     native_issues_.clear();
     vxm_log_.str({});
     vxm_log_.clear();
@@ -625,6 +629,52 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     if (!log.empty()) vxm_log_.str({});
 }
 
+unsigned RuntimeExecutionTrace::arithmetic_mask(TspSliceSystem& system) const
+{
+    return native_vxm_ && !system.compute_frozen()
+        ? system.vxm_unit().arithmetic_stages(0) : 0;
+}
+
+bool RuntimeExecutionTrace::waiting_for_page(TspSliceSystem& system, bool enabled) const
+{
+    auto& icu = system.icu();
+    if (!enabled) return !icu.program_loading();
+    if (!has_page_events_) return false;
+    const auto waiting = [&](const auto& queue) {
+        if (queue.last_trace().action != IcuQueueAction::EventWait) return false;
+        const auto* event = wait_source(queue);
+        return event && event->source == QueueEventSource::PageCommit;
+    };
+    for (const auto& ref : queues_) {
+        const auto side = static_cast<Hemisphere>(ref.index);
+        switch (ref.kind) {
+        case QueueKind::Mem:
+            if (waiting(static_cast<const InstructionControlUnit&>(icu).mem_iq(ref.index))) return true;
+            break;
+        case QueueKind::Vxm: if (waiting(icu.vxm_iq(ref.index))) return true; break;
+        case QueueKind::SxmTranspose: if (waiting(icu.sxm_transpose_iq(side))) return true; break;
+        case QueueKind::SxmPermute: if (waiting(icu.sxm_permute_iq(side))) return true; break;
+        case QueueKind::Routing: if (waiting(icu.routing_iq())) return true; break;
+        default: break;
+        }
+    }
+    return false;
+}
+
+void RuntimeExecutionTrace::count_edge(TspSliceSystem& system, bool enabled,
+                                       ComputeCounters& counts) const
+{
+    unsigned mxm = 0;
+    if (!system.compute_frozen()) {
+        for (std::size_t side = 0; side < hw::kHemispheres; ++side)
+            for (std::size_t local = 0; local < mxms_per_hemisphere_; ++local) {
+                const auto unit = side * hw::kMxmsPerHemisphere + local;
+                mxm += bool(system.mxm_unit(unit).core().output().compute.front());
+            }
+    }
+    counts.add_edge(mxm, std::popcount(arithmetic_mask(system)), waiting_for_page(system, enabled));
+}
+
 void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     std::uint64_t physicalCycle, bool programIssueEnabled,
     const BinaryWeightPageUse* waitingPage)
@@ -653,7 +703,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     ) {
         if (!system.vxm_unit().command_ready())
             record("VXM.CommandBusy", "native command port unavailable after tick");
-        const auto arithmetic = system.vxm_unit().arithmetic_stages(0);
+        const auto arithmetic = arithmetic_mask(system);
         for (unsigned stage = 0; stage < hw::kVxmAluCount; ++stage)
             if (arithmetic & (1u << stage))
                 record("VXM.C" + std::to_string(stage), "native arithmetic SL0");
@@ -680,14 +730,12 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
         // events must not make an otherwise idle cycle disappear from
         // the compute window. A global page hold is recorded separately.
         const char* resource = "ICU.EventWait";
-        for (const auto& event : wait_sources_) {
-            if (!queue.blocked_on_event(event.tag)) continue;
-            location += " event=" + std::to_string(event.tag);
-            if (event.source == QueueEventSource::Routing)
+        if (const auto* event = wait_source(queue)) {
+            location += " event=" + std::to_string(event->tag);
+            if (event->source == QueueEventSource::Routing)
                 resource = "ICU.RoutingWait";
-            else if (event.source == QueueEventSource::PageCommit)
+            else if (event->source == QueueEventSource::PageCommit)
                 resource = "ICU.PageReadyWait";
-            break;
         }
         record(resource, std::move(location));
         return true;

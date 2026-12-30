@@ -3,6 +3,7 @@
 #include "ftlpu/software/runtime/routing_program.hpp"
 #include "ftlpu/system/c2c_dma_system.hpp"
 #include <fstream>
+#include "simulation_options.hpp"
 #include <iostream>
 
 using namespace ftlpu;
@@ -41,6 +42,11 @@ static void transfer(TspSliceSystem& chip,const RoutingTensorView& view,const fs
 }
 
 int main(int argc,char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--check-fast")
+        throw std::invalid_argument("Fast incompatible with dynamic routing");
+    auto options = ftlpu::software::runtime::test::parse_simulation_options(argc, argv);
+    if (!options.path.empty())
+        throw std::invalid_argument("online simulation requires a static execution path");
     if(argc!=7) throw std::invalid_argument("usage: routing_select_file_runner T E K choice.f32 raw.f32 output_directory");
     const unsigned t=std::stoul(argv[1]),e=std::stoul(argv[2]),k=std::stoul(argv[3]);
     RouteSelectDescriptor selection;

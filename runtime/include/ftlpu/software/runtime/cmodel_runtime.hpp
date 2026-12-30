@@ -71,6 +71,8 @@ public:
     void copy_binding(
         const BinaryBinding& source, const BinaryBinding& destination);
     void enable_execution_trace(bool enabled = true) noexcept;
+    void enable_online_stats(bool enabled = true) noexcept { collect_stats_ = enabled; }
+    const ComputeCounters& compute_counters() const noexcept { return counters_; }
     void enable_instruction_details(bool enabled = true) {
         execution_trace_.enable_instruction_details(enabled);
     }
@@ -154,6 +156,7 @@ private:
     void advance_queue_releases();
     void sample_queue_progress();
     std::vector<QueueExecutionProgress> queue_progress_{};
+    std::vector<std::size_t> pending_progress_{};
     struct QueueRelease {
         IcuLocation location;
         std::size_t phase_offset{0};
@@ -209,10 +212,16 @@ private:
     bool task_loaded_{false};
     std::optional<std::size_t> direct_done_cycle_{};
     bool timed_program_load_{false};
+    // Only ModelSession knows whether its tick callback can miss a load edge.
+    friend class ModelSession;
+    bool allow_load_jump_{}, allow_execution_jump_{};
     std::function<bool()> program_start_dependency_checker_{};
     std::unordered_set<std::size_t> uploaded_inputs_{};
+    bool resident_inputs_ready_{};
     DatapathPerformanceMonitor datapath_performance_{};
     RuntimeExecutionTrace execution_trace_{};
+    bool collect_stats_{};
+    ComputeCounters counters_{};
     MemExecutionTrace mem_execution_trace_{};
     bool execution_trace_enabled_{false};
     bool mem_execution_trace_enabled_{false};

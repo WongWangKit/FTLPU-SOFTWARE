@@ -39,7 +39,22 @@ struct IndexedWeightSource {
     std::vector<std::uint64_t> page_bases;
 };
 
+struct OnlinePerformance {
+    ComputeCounters compute{};
+    std::uint64_t mxm_units{}, vxm_units{}, launches{}, invocation_cycles{};
+    std::optional<std::uint64_t> start;
+    std::uint64_t ready{}, end{}, retained_cycles{};
+    void mark_input(std::uint64_t cycle) {
+        if (!start) start = cycle;
+    }
+    void add_launch(std::uint64_t begin, std::uint64_t cycles, const ComputeCounters& counts,
+                    const ExecutableHardwareConfig& hardware);
+    std::uint64_t total_cycles() const { return ready - start.value(); }
+    std::uint64_t net_cycles() const { return invocation_cycles - compute.idle_page_wait; }
+};
+
 struct ModelSessionStats {
+    OnlinePerformance online{};
     std::size_t moe_groups{}, moe_operand_bytes{}, moe_c2c_bytes{}, moe_weight_hits{};
     std::size_t table_input_rows{0}, table_input_cycles{0}, table_input_physical_bytes{0};
     std::size_t table_address_plan_us{0};
@@ -135,6 +150,9 @@ public:
     void run_invocation(std::size_t index, std::size_t drain_cycles = 64);
     // Return outputs once the ICU, functional units, and transport are drained.
     void run_invocation_to_completion(std::size_t index);
+    // Select before load(). Counts follow the session's launch sequence,
+    // independently of CSV capture or its optional diagnostic window.
+    void enable_online_stats(bool enabled = true);
     void enable_execution_trace(bool enabled = true) noexcept;
     void enable_instruction_details(bool enabled = true) {
         runtime_.enable_instruction_details(enabled);
@@ -255,6 +273,7 @@ private:
         const BinaryProgram* compiler_program = nullptr, StoredDdrBinding* retained = nullptr);
 
     CModelRuntime runtime_;
+    bool collect_stats_{};
     C2cDmaSystem* c2c_system_{nullptr};
     std::unique_ptr<C2cWeightPager> weight_pager_{};
     std::vector<C2cWeightPage> c2c_pages_{};

@@ -184,6 +184,7 @@ public:
     bool ready(const C2cWeightPageFence& fence) const;
     bool busy() const noexcept;
     bool ready() const;
+    bool active() const noexcept { return active_; }
     void retire();
     void tick();
     void observe_tick();

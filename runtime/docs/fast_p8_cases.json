@@ -1,0 +1,313 @@
+[
+  {
+    "name": "pair",
+    "program": "results/timing_p01/fixtures/pair/task0.ftlpu",
+    "inputs": "results/timing_p01/fixtures/pair/inputs.txt",
+    "kv_prefix": null,
+    "logical_macs": 1572864,
+    "program_sha256": "6451f4b25cbbd3f640c4864161997bf8aea14b2dcb9b85204f94afa4dc0c7264"
+  },
+  {
+    "name": "ragged",
+    "program": "results/timing_p01/fixtures/ragged/projection.ftlpu",
+    "inputs": "results/timing_p01/fixtures/ragged/inputs.txt",
+    "kv_prefix": null,
+    "logical_macs": 271360,
+    "program_sha256": "0b7a0b4d860504c07f7dcf53da30daea68e1e95c30e8a6d2f4229c27551f53a0"
+  },
+  {
+    "name": "ffn",
+    "program": "results/timing_p01/fixtures/ffn/fused.ftlpu",
+    "inputs": "results/timing_p01/fixtures/ffn/inputs.txt",
+    "kv_prefix": null,
+    "logical_macs": 830400,
+    "program_sha256": "7bb20a262eea56c66f77c89ec34767d2e7e69353b5d193cdff4d55d60c0151e8"
+  },
+  {
+    "name": "decode",
+    "program": "results/timing_p01/fixtures/decode/device.ftlpu",
+    "inputs": "results/timing_p01/fixtures/decode/inputs.txt",
+    "kv_prefix": "results/timing_p01/fixtures/decode/cache",
+    "logical_macs": 213504,
+    "program_sha256": "215467e6b55b5ea81bedf5b7425fbb8820b399401fe92f6a13b2d4b187d65ef9"
+  },
+  {
+    "name": "gdn",
+    "program": "results/timing_p01/fixtures/gdn/program.ftlpu",
+    "inputs": "results/timing_p01/fixtures/gdn/inputs.txt",
+    "kv_prefix": null,
+    "logical_macs": null,
+    "program_sha256": "7caf8ea803ede7e0bc871e29d019e5de8ef651373dd230ed90355bd178d86d48"
+  },
+  {
+    "name": "dma-p7-operator-split-k",
+    "program": "tmp/dma-p7/operator/split-k/projection.ftlpu",
+    "inputs": "tmp/dma-p7/operator/split-k/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "67716d1f217dc5b13fce9c54ef105dac7f39498d19d0fbbb8b6222ca0e81f145",
+    "logical_macs": 534560
+  },
+  {
+    "name": "p7-run-recurrence-t1",
+    "program": "results/lpu32_dma/p7-run/final/recurrence/t1/program.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/recurrence/t1/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "3e85d6bcfd3658b4a00f03f0111a144158406f5c3f632a3991f82d012f028547"
+  },
+  {
+    "name": "p7-run-history-t1",
+    "program": "results/lpu32_dma/p7-run/final/history/t1/program.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/history/t1/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "bcf3a2e3af25346316dc6a4d63ef16a776e4c9b395ed06afd1e9a875522cdd35"
+  },
+  {
+    "name": "p7-run-history-t32",
+    "program": "results/lpu32_dma/p7-run/final/history/t32/program.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/history/t32/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "4b3738917795fedb38b23ea4083cc2dad6e8d5b67b5afcddc14832f2447be224"
+  },
+  {
+    "name": "dma-p7-dma-p7-bound-fresh",
+    "program": "tmp/dma-p7/bound-fresh/model.ftlpum",
+    "inputs": "tmp/dma-p7/bound-fresh/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "8ebbde6d64e7573e0a674425bb58611bb691b14a02a5a0f8b3088edfef4fc5da"
+  },
+  {
+    "name": "dma-p6-operator-split-k",
+    "program": "tmp/dma-p6/operator/split-k/projection.ftlpu",
+    "inputs": "tmp/dma-p6/operator/split-k/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "0d15b3d478e186d98816d7a9467e41e2db12a22183ec81eb2124c887cfaf7b68",
+    "logical_macs": 534560
+  },
+  {
+    "name": "dma29-p4-dma29-p4-nk1",
+    "program": "tmp/dma29-p4/nk1/projection.ftlpu",
+    "inputs": "tmp/dma29-p4/nk1/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "c234a3bea6b35d1c4f3cd4a2094defc650683b100ec181456669a23b2356ef4e",
+    "logical_macs": 271360
+  },
+  {
+    "name": "dma-p5-operator-split-k",
+    "program": "tmp/dma-p5/operator/split-k/projection.ftlpu",
+    "inputs": "tmp/dma-p5/operator/split-k/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "2202a5042b5f995d0d23ffdf5a32730cf01ef68512815f3e8f758a90751b5656",
+    "logical_macs": 534560
+  },
+  {
+    "name": "dma-p6-operator-ffn",
+    "program": "tmp/dma-p6/operator/ffn/fused.ftlpu",
+    "inputs": "tmp/dma-p6/operator/ffn/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "9ca28a7fbc8e126fb4de98a9d79bb26155747f31bffccdff85a8285d6aebbd52",
+    "logical_macs": 830400
+  },
+  {
+    "name": "p5-recurrence-t1",
+    "program": "results/lpu32_dma/p5/final/recurrence/t1/program.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/recurrence/t1/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "d58d08c1c9b010b777b1249632e7caa029be3de9894c66519d5aa84356a3a546"
+  },
+  {
+    "name": "dma-p5-operator-ffn",
+    "program": "tmp/dma-p5/operator/ffn/fused.ftlpu",
+    "inputs": "tmp/dma-p5/operator/ffn/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "1514e526b63a8291ccec45dc58c198521927bb4fb97b9ba985a1cd9eaaf86601",
+    "logical_macs": 830400
+  },
+  {
+    "name": "dma29-p4-coverage-split-k",
+    "program": "tmp/dma29-p4/coverage/split-k/projection.ftlpu",
+    "inputs": "tmp/dma29-p4/coverage/split-k/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "50e49a63644a617ac89c7112aa29f35edd27824f836219e86da8b4d56cdd206a",
+    "logical_macs": 534560
+  },
+  {
+    "name": "dma29-p4-coverage-ffn",
+    "program": "tmp/dma29-p4/coverage/ffn/fused.ftlpu",
+    "inputs": "tmp/dma29-p4/coverage/ffn/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "87977e6852014cbf16fe505ec9f0409a5ac05210a9112b1188269162f7622734",
+    "logical_macs": 830400
+  },
+  {
+    "name": "p5-history-t1",
+    "program": "results/lpu32_dma/p5/final/history/t1/program.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/history/t1/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "4e49d2f30c55dffbce96b6d1ca6bc60852799c9346be7458ed99b94601702125"
+  },
+  {
+    "name": "p5-recurrence-t32",
+    "program": "results/lpu32_dma/p5/final/recurrence/t32/program.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/recurrence/t32/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "4b75d32ba1aaf6acd8a9b31367c10dd85766312e0d4b5335b22dca379ba846be"
+  },
+  {
+    "name": "p5-history-t32",
+    "program": "results/lpu32_dma/p5/final/history/t32/program.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/history/t32/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "98fcd450f65a62a2aa00a75663173ac8274bd141a7f32d8d0fe4a23ea783cbb0"
+  },
+  {
+    "name": "dma-p5-dma-p5-bound",
+    "program": "tmp/dma-p5/bound/model.ftlpum",
+    "inputs": "tmp/dma-p5/bound/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "1a526304f31734e67c81372e746ae64c5296935899ab8e889fb5173707f87061"
+  },
+  {
+    "name": "p7-run-chain-prefill",
+    "program": "results/lpu32_dma/p7-run/final/chain/prefill/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/chain/prefill/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "03e20fa7891ba85c51f218228c63206af10781dc16525ed7a68c8b7033aa7fdf",
+    "logical_macs": 6815744
+  },
+  {
+    "name": "p7-run-chain-decode2",
+    "program": "results/lpu32_dma/p7-run/final/chain/decode2/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/chain/decode2/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p7-run/final/chain/decode1/result",
+    "program_sha256": "85d509d3af685e7984aae3eae075234846bb7563fad409cfbd6c86f7be319947",
+    "logical_macs": 214016
+  },
+  {
+    "name": "p7-run-chain-decode3",
+    "program": "results/lpu32_dma/p7-run/final/chain/decode3/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/chain/decode3/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p7-run/final/chain/decode2/result",
+    "program_sha256": "3a96975fc67daf45f57fc96e57263f32b7e0c1fdd6717956234cd530d6b90fc6",
+    "logical_macs": 214528
+  },
+  {
+    "name": "p6-chain-prefill",
+    "program": "results/lpu32_dma/p6/final/chain/prefill/device.ftlpu",
+    "inputs": "results/lpu32_dma/p6/final/chain/prefill/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "98e13615fcdbd4cecfd3c722add4e8bb5005c24512b562e002dcd2d94fff16e8",
+    "logical_macs": 6815744
+  },
+  {
+    "name": "p5-chain-prefill",
+    "program": "results/lpu32_dma/p5/final/chain/prefill/device.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/chain/prefill/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "4ed69fe7247bc750f1f505dd3ed101ad5bd3f4b53737a4670e73fb34f32cef6b",
+    "logical_macs": 6815744
+  },
+  {
+    "name": "dma29-p4-chain-prefill",
+    "program": "tmp/dma29-p4/verified/final/chain/prefill/device.ftlpu",
+    "inputs": "tmp/dma29-p4/verified/final/chain/prefill/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "561a123cfad85784b2764440b4dd2b85093b7db371e554b21bd5e0e02cf001f3",
+    "logical_macs": 6815744
+  },
+  {
+    "name": "p6-chain-decode1",
+    "program": "results/lpu32_dma/p6/final/chain/decode1/device.ftlpu",
+    "inputs": "results/lpu32_dma/p6/final/chain/decode1/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p6/final/chain/prefill/result",
+    "program_sha256": "428e2b056a2d22b5ec864169933803719b1b538b35cfb27d3fd125606f5b7a78",
+    "logical_macs": 213504
+  },
+  {
+    "name": "p6-chain-decode2",
+    "program": "results/lpu32_dma/p6/final/chain/decode2/device.ftlpu",
+    "inputs": "results/lpu32_dma/p6/final/chain/decode2/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p6/final/chain/decode1/result",
+    "program_sha256": "2bfbe3d5a0bbe3fd5ce8fe7aded9a230e0f43acaf183080199f181286ee9dfc2",
+    "logical_macs": 214016
+  },
+  {
+    "name": "p6-chain-decode3",
+    "program": "results/lpu32_dma/p6/final/chain/decode3/device.ftlpu",
+    "inputs": "results/lpu32_dma/p6/final/chain/decode3/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p6/final/chain/decode2/result",
+    "program_sha256": "29944d0a16f5e46dfec385ffbcbf321a01b36450f8585f51547d6d5ba5271cfb",
+    "logical_macs": 214528
+  },
+  {
+    "name": "p5-chain-decode1",
+    "program": "results/lpu32_dma/p5/final/chain/decode1/device.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/chain/decode1/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p5/final/chain/prefill/result",
+    "program_sha256": "c3f280f34720ce498078097a2a0b6e09ad409ffb21466b898cc0cbbed7b755a9",
+    "logical_macs": 213504
+  },
+  {
+    "name": "p5-chain-decode2",
+    "program": "results/lpu32_dma/p5/final/chain/decode2/device.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/chain/decode2/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p5/final/chain/decode1/result",
+    "program_sha256": "d1ec266bf629440b1da79bdc9501227c922f29e0b1e07a925b06dfe5ddedd423",
+    "logical_macs": 214016
+  },
+  {
+    "name": "p5-chain-decode3",
+    "program": "results/lpu32_dma/p5/final/chain/decode3/device.ftlpu",
+    "inputs": "results/lpu32_dma/p5/final/chain/decode3/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p5/final/chain/decode2/result",
+    "program_sha256": "76b41be6198178f65fa96f28c11334cf2ac2257f61344dcf248e044598f845e5",
+    "logical_macs": 214528
+  },
+  {
+    "name": "dma29-p4-chain-decode1",
+    "program": "tmp/dma29-p4/verified/final/chain/decode1/device.ftlpu",
+    "inputs": "tmp/dma29-p4/verified/final/chain/decode1/inputs.txt",
+    "kv_prefix": "tmp/dma29-p4/verified/final/chain/prefill/result",
+    "program_sha256": "f00a89d3c578d6fdd70c34533cc7bd22038cd024e97113156f41581f0e1e6e9e",
+    "logical_macs": 213504
+  },
+  {
+    "name": "dma29-p4-chain-decode2",
+    "program": "tmp/dma29-p4/verified/final/chain/decode2/device.ftlpu",
+    "inputs": "tmp/dma29-p4/verified/final/chain/decode2/inputs.txt",
+    "kv_prefix": "tmp/dma29-p4/verified/final/chain/decode1/result",
+    "program_sha256": "e97591614d09d1b8d69336a28898841547fe0c1e2f9f2ff61cf73f6e2cf66d5b",
+    "logical_macs": 214016
+  },
+  {
+    "name": "dma29-p4-chain-decode3",
+    "program": "tmp/dma29-p4/verified/final/chain/decode3/device.ftlpu",
+    "inputs": "tmp/dma29-p4/verified/final/chain/decode3/inputs.txt",
+    "kv_prefix": "tmp/dma29-p4/verified/final/chain/decode2/result",
+    "program_sha256": "dd09f80811251c69b723e0dfd46b3b3f7e36bb0ca9f2e3bb01c1d90d9f3fa5d2",
+    "logical_macs": 214528
+  },
+  {
+    "name": "p7-run-q3full-decode1",
+    "program": "results/lpu32_dma/p7-run/final/q3full/decode1/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/q3full/decode1/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p7-run/final/q3full/cache32/result",
+    "program_sha256": "1616d74c891ed404d822c76bdb193aa878f54973a8c217d1554a3e0c37b7b8cf",
+    "logical_macs": 15863808
+  },
+  {
+    "name": "p7-run-q3full-cache32",
+    "program": "results/lpu32_dma/p7-run/final/q3full/cache32/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/q3full/cache32/inputs.txt",
+    "kv_prefix": null,
+    "program_sha256": "84c760acd2b3f3186788803b4e4bda9e44836461bc60d05a38c2c8edccf7400c",
+    "logical_macs": 507510784
+  },
+  {
+    "name": "p7-run-q25-decode",
+    "program": "results/lpu32_dma/p7-run/final/q25/decode/device.ftlpu",
+    "inputs": "results/lpu32_dma/p7-run/final/q25/decode/inputs.txt",
+    "kv_prefix": "results/lpu32_dma/p7-run/final/q25/prefill/result",
+    "program_sha256": "b4e7e7fb3fd968e185df9237dd9e45f31ace4378aebd435255f5a812265cdd4e",
+    "logical_macs": 46894080
+  }
+]

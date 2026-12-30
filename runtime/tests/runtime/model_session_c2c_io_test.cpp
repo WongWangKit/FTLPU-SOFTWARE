@@ -168,6 +168,7 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     auto system = std::make_unique<C2cDmaSystem>();
     ModelSession session(*system);
     constexpr std::uint64_t dataBase = 0x100000000ULL;
+    session.enable_online_stats();
     session.load(std::move(package), dataBase);
     session.set_input("input", input);
     const auto beginCycle = system->cycle();
@@ -195,6 +196,9 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     const auto elapsed = system->cycle() - beginCycle;
     if (stats.c2c_ingress_cycles + stats.main_physical_cycles + stats.c2c_egress_cycles != elapsed)
         throw std::runtime_error("planar invocation elapsed cycles do not match its physical intervals");
+    if (stats.online.end != elapsed || stats.online.total_cycles() != elapsed - stats.c2c_egress_cycles ||
+        stats.online.net_cycles() != stats.main_physical_cycles || stats.online.retained_cycles)
+        throw std::runtime_error("online stats charged diagnostic output to the device window");
     if (session.stats().c2c_ingress_cycles + session.stats().c2c_egress_cycles > elapsed)
         throw std::runtime_error("C2C I/O accounting added absolute clocks instead of elapsed cycles");
     session.bind_recurrent_io("input","output");
@@ -203,6 +207,10 @@ void test_planar_output(BindingElementType type, BindingLayout layout,
     session.set_input("input",zero);
     for (int step=0;step<2;++step) {
         session.run();
+        const auto& current = session.stats();
+        if (current.online.launches != 1 || current.online.ready != current.online.end ||
+            !current.online.retained_cycles || current.online.retained_cycles != current.c2c_egress_cycles)
+            throw std::runtime_error("online stats missed retained DDR state or counted a previous run");
         if (session.ddr_input_segments().empty() || session.value("output")!=input)
             throw std::runtime_error("recurrent DMA did not preserve the previous step");
     }
