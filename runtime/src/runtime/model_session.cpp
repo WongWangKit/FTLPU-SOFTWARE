@@ -924,7 +924,8 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
                       (!layout || std::string_view(layout) == "AUTO");
   auto next = executable_ddr4_address_;
   for (auto& [id, group] : groups) {
-    auto batch = plan_planar_input_batch(group.images, id, program.hardware, next, allowInputWaves);
+    auto batch = plan_planar_input_batch(group.images, id, program.hardware, next,
+                                         allowInputWaves, residentOnly && spread);
     if (!batch) return false;
     group.start = next;
     group.plan = std::move(*batch);

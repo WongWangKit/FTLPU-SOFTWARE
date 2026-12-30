@@ -49,4 +49,30 @@ for part in "${parts[@]}"; do
     if test -f "$folder/output0.bin"; then sha256sum "$folder"/output*.bin; fi
     sha256sum "$folder"/runtime.pipeline.csv
 done
+# A missing directory entry on a shared filesystem could otherwise silently
+# drop an input image during export. Verify every host upload by its address
+# in the load sequence. No intermediate activation is downloaded here.
+if [[ $FTLPU_PACKAGE_TRACE == full ]]; then
+    python3 - "$result" <<'PY'
+import csv, json, sys
+from pathlib import Path
+
+plan = json.loads(Path("launch.json").read_bytes())
+if plan.get("transport") == "sram":
+    for p in plan["parts"]:
+        folder = Path(sys.argv[1]) / p["name"]
+        with (folder / "runtime.pipeline.csv").open(newline="") as f:
+            count = sum(row["resource"] == "C2C.HostInput" for row in csv.DictReader(f))
+        task = folder / "task0"
+        for i in range(count):
+            name = f"pre_execution_{i}"
+            image = task / "actual.pre_execution" / (name + ".ftlpu")
+            if not image.is_file() or not any(
+                    (task / "icu" / f"c2c_dma_{side}.icu.csv.{name}.imem.bin").is_file()
+                    for side in ("E", "W")):
+                raise RuntimeError(f"missing upload image {image}")
+        if (task / "actual.pre_execution" / f"pre_execution_{count}.ftlpu").exists():
+            raise RuntimeError(f"unexpected extra uploads in {folder}")
+PY
+fi
 grep -E 'completed task|epochs=' "$result"/run.log

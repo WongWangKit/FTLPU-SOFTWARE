@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -56,11 +57,63 @@ struct PlanarInputBatch {
     std::uint64_t bytes{};
 };
 
+// Each page drains at its slowest receiver. Within one validated immutable
+// bank, fill lanes with long runs first. Leave DDR fragments and the address
+// of each transfer untouched. Separate runs of one MEM queue stay on
+// different pages, even when that leaves a shorter wave underfilled.
+inline void balance_planar_input_waves(std::vector<C2cWeightPage>& pages,
+                                       std::size_t lanes)
+{
+    if (pages.size() < 2 || !lanes) return;
+    const auto cost = [](const auto& sequence) {
+        std::uint64_t sum = 0;
+        for (const auto& page : sequence) {
+            std::uint32_t peak = 0;
+            for (const auto& s : page.segments)
+                peak = std::max(peak, s.vector_count);
+            // A short queue already fits in the initial credits. Do not
+            // perturb its DDR access order to save a few vectors.
+            constexpr std::uint64_t depth = hw::config::kDmaFifoDepthVectors;
+            static_assert(depth > 0);
+            sum += (std::uint64_t(peak) + depth - 1) / depth;
+        }
+        return sum;
+    };
+    std::vector<C2cWeightSegment> work;
+    for (const auto& page : pages) {
+        if (page.bank != pages.front().bank || page.layer || page.fabric_stream_base ||
+            !page.fabric_streams.empty()) return;
+        work.insert(work.end(), page.segments.begin(), page.segments.end());
+    }
+    std::ranges::stable_sort(work, std::ranges::greater{}, &C2cWeightSegment::vector_count);
+    std::vector<C2cWeightPage> candidate;
+    for (auto& s : work) {
+        auto p = std::ranges::find_if(candidate, [&](const auto& page) {
+            std::size_t count = 0;
+            for (const auto& other : page.segments) {
+                if (other.hemisphere != s.hemisphere) continue;
+                if (other.slice == s.slice || ++count >= lanes) return false;
+            }
+            return true;
+        });
+        if (p == candidate.end()) {
+            if (candidate.size() == pages.size()) return;
+            candidate.emplace_back().bank = s.bank;
+            p = std::prev(candidate.end());
+        }
+        const auto count = std::ranges::count(p->segments, s.hemisphere, &C2cWeightSegment::hemisphere);
+        s.stream = static_cast<std::uint16_t>(count);
+        p->segments.push_back(s);
+    }
+    if (cost(candidate) < cost(pages)) pages = std::move(candidate);
+}
+
 // One descriptor per physical MEM queue per page. Adjacent row ranges share
 // a descriptor, holes start another page. Refuse aliases before touching DDR.
 inline std::optional<PlanarInputBatch> plan_planar_input_batch(
     std::span<const PackedWeightImage> images, std::uint16_t bank,
-    const ExecutableHardwareConfig& hardware, std::uint64_t ddr, bool allowWaves = false)
+    const ExecutableHardwareConfig& hardware, std::uint64_t ddr, bool allowWaves = false,
+    bool balance = false)
 {
     const auto lanes = encodableC2cRoutes(hardware.c2c_streams_per_direction);
     if (images.size() < 2 || bank >= hardware.banks_per_slice || !lanes ||
@@ -130,6 +183,7 @@ inline std::optional<PlanarInputBatch> plan_planar_input_batch(
         result.bytes += part.bytes.size();
         previous = &s;
     }
+    if (allowWaves && balance) balance_planar_input_waves(result.pages, lanes);
     if (result.pages.size() >= images.size()) return std::nullopt;
     // Each active DMA queue ends with one completion SYNC. Each page
     // is submitted and drained separately, with at most one packet per RX.

@@ -22,10 +22,11 @@ cmp cm/config/ftlpu-max-fifo32.json "$pkg/ftlpu-max-fifo32.json"
 find cm -type f -print0 | sort -z | xargs -0 sha256sum > cm.lock
 
 # Keep the accelerated simulator, execution trace, DDR and validation code.
-# Only the column residency, certified lease and launch interfaces are added.
-for path in include/ftlpu/software/runtime/{common_overlap.hpp,model_session.hpp,resident_column_map.hpp} \
+# Overlay the resident routes, certified leases and disjoint upload planner.
+for path in include/ftlpu/software/runtime/{common_overlap.hpp,model_session.hpp,planar_input_batch.hpp,resident_column_map.hpp} \
             src/runtime/{c2c_weight_pager.cpp,model_session.cpp,resident_column_session.inc} \
-            tests/runtime/{ddr_handoff.hpp,nvx2_overlap_test.cpp,resident_column_map_test.cpp,resident_stage_pair_runner.cpp}; do
+            tests/runtime/{c2c_weight_ping_pong_test.cpp,ddr_handoff.hpp,nvx2_overlap_test.cpp} \
+            tests/runtime/{resident_column_map_test.cpp,resident_stage_pair_runner.cpp}; do
     tr -d '\r' < "$sw/runtime/$path" > "rt/runtime/$path"
 done
 # Preserve the release's thread dependency and its DDR word order regression.
