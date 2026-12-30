@@ -62,8 +62,23 @@ public:
         return checked_row(hemisphere, slice, row, hardware_.bytes_per_word - 1);
     }
 
+    // Complete words need no intermediate backing pages. The returned
+    // token belongs to this writer, and resolves to a byte offset in
+    // finish(). A repeated address intentionally shares the same token.
+    const std::size_t* plan_word(std::uint16_t hemisphere, std::uint16_t slice,
+        std::uint32_t row)
+    {
+        auto& plane = check_address(hemisphere, slice, row, hardware_.bytes_per_word - 1);
+        if (plane.offsets.empty()) {
+            if (!plane.pages.empty()) throw std::logic_error("mixed packed word writers");
+            plane.offsets.resize(hardware_.sram_depth_rows);
+        }
+        return &plane.offsets[row];
+    }
+
 private:
-    std::uint8_t* checked_row(std::uint16_t hemisphere, std::uint16_t slice,
+    struct Plane;
+    Plane& check_address(std::uint16_t hemisphere, std::uint16_t slice,
         std::uint32_t row, std::uint32_t column)
     {
         if (hemisphere >= hardware_.hemispheres
@@ -78,24 +93,31 @@ private:
                 + " column=" + std::to_string(column));
         Plane& plane = planes_[static_cast<std::size_t>(hemisphere)
                 * hardware_.slices_per_hemisphere + slice];
-        // A scatter binding can contain thousands of fragments that each
-        // touch a single word in a deep bank. Allocate zeroed pages lazily
-        // while retaining stable pointers for the complete-row writer.
-        if (plane.pages.empty()) {
-            plane.pages.resize(1 + (hardware_.sram_depth_rows - 1) / page_rows);
-            plane.touched.resize(hardware_.sram_depth_rows);
-        }
-        auto& page = plane.pages[row / page_rows];
-        if (!page) page = std::make_unique<std::uint8_t[]>(page_rows * hardware_.bytes_per_word);
+        if (plane.touched.empty()) plane.touched.resize(hardware_.sram_depth_rows);
         if (!plane.touched[row]) {
             plane.touched[row] = true;
             ++words_;
         }
+        return plane;
+    }
+    std::uint8_t* checked_row(std::uint16_t hemisphere, std::uint16_t slice,
+        std::uint32_t row, std::uint32_t column)
+    {
+        auto& plane = check_address(hemisphere, slice, row, column);
+        // A scatter binding can contain thousands of fragments that each
+        // touch a single word in a deep bank. Allocate zeroed pages lazily
+        // while retaining stable pointers for the complete-row writer.
+        if (plane.pages.empty()) {
+            if (!plane.offsets.empty()) throw std::logic_error("mixed packed word writers");
+            plane.pages.resize(1 + (hardware_.sram_depth_rows - 1) / page_rows);
+        }
+        auto& page = plane.pages[row / page_rows];
+        if (!page) page = std::make_unique<std::uint8_t[]>(page_rows * hardware_.bytes_per_word);
         return page.get() + (row % page_rows) * hardware_.bytes_per_word;
     }
 
 public:
-    PackedWeightImage finish() const
+    PackedWeightImage finish()
     {
         PackedWeightImage result;
         result.data.reserve(words_ * hardware_.bytes_per_word);
@@ -103,10 +125,10 @@ public:
              hemisphere < hardware_.hemispheres; ++hemisphere) {
             for (std::uint16_t slice = 0;
                  slice < hardware_.slices_per_hemisphere; ++slice) {
-                const Plane& plane = planes_[
+                Plane& plane = planes_[
                     static_cast<std::size_t>(hemisphere)
                         * hardware_.slices_per_hemisphere + slice];
-                if (plane.pages.empty()) continue;
+                if (plane.touched.empty()) continue;
                 std::uint32_t row = 0;
                 while (row < plane.touched.size()) {
                     while (row < plane.touched.size() && !plane.touched[row]) ++row;
@@ -116,6 +138,13 @@ public:
                     const std::size_t width = hardware_.bytes_per_word;
                     result.segments.push_back(PackedWeightSegment {
                         result.data.size(), hemisphere, slice, base, row-base});
+                    if (!plane.offsets.empty()) {
+                        const auto start = result.data.size();
+                        result.data.resize(start + (row - base) * width);
+                        for (auto at = base; at < row; ++at)
+                            plane.offsets[at] = start + (at - base) * width;
+                        continue;
+                    }
                     // A contiguous physical segment need not be contiguous
                     // in the host allocator. Preserve its original DMA order.
                     for (auto at = base; at < row;) {
@@ -135,6 +164,7 @@ private:
     struct Plane {
         std::vector<std::unique_ptr<std::uint8_t[]>> pages{};
         std::vector<bool> touched{};
+        std::vector<std::size_t> offsets{};
     };
     const ExecutableHardwareConfig& hardware_;
     std::vector<Plane> planes_{};
@@ -1788,10 +1818,9 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
         // order for every byte, including overlapping logical columns.
         if (columns && rows > data.size() / columns)
             throw std::invalid_argument("truncated paged Vector-MXM weights");
-        std::vector<std::uint8_t*> destinations;
+        std::vector<const std::size_t*> offsets;
+        std::size_t first = columns;
         for (std::size_t reduction = 0; reduction < reductionBlocks; ++reduction) {
-            destinations.clear();
-            std::size_t first = columns;
             for (std::size_t n = 0; n < columns; ++n) {
                 const std::size_t item = n / itemColumns;
                 const std::size_t logicalPage =
@@ -1824,24 +1853,33 @@ PackedWeightImage pack_weight_binding_page(const BinaryBinding& binding,
                     + ((paired ? 0 : localItem * reductionBlocks) + reduction)
                         * rowsPerItem
                     + slot * (attention ? slotRows : rowsPerLoad) + pulse;
-                if (destinations.empty()) first = n;
-                destinations.push_back(image.complete_row(hemisphere,
+                if (offsets.empty()) first = n;
+                offsets.push_back(image.plan_word(hemisphere,
                     binding.page_storage_slices[sliceGroup * loadSlices + stream],
                     physicalRow(address)));
             }
-            // Monotonically numbered items make a page one contiguous
-            // interval in N. Tile the transpose to keep destination words hot.
-            for (std::size_t i = 0; i < destinations.size(); i += 64) {
-                const std::size_t count = std::min<std::size_t>(64, destinations.size()-i);
+        }
+        auto result = image.finish();
+        if (offsets.empty()) return result;
+        // One page selects the same contiguous interval of N in every
+        // reduction block. Write into the final DMA image in the original
+        // K-block/column order, preserving the last writer of aliased rows.
+        const auto width = offsets.size() / reductionBlocks;
+        std::array<std::uint8_t*, 64> destinations;
+        for (std::size_t reduction = 0; reduction < reductionBlocks; ++reduction) {
+            for (std::size_t i = 0; i < width; i += destinations.size()) {
+                const auto count = std::min(width - i, destinations.size());
+                for (std::size_t j = 0; j < count; ++j)
+                    destinations[j] = result.data.data() + *offsets[reduction * width + i + j];
                 for (std::size_t lane = 0; lane < reductionWidth; ++lane) {
                     const auto* src = data.data()
                         + (reduction * reductionWidth + lane) * columns + first + i;
                     for (std::size_t j = 0; j < count; ++j)
-                        destinations[i+j][lane] = src[j];
+                        destinations[j][lane] = src[j];
                 }
             }
         }
-        return image.finish();
+        return result;
     }
 
     for (std::size_t k = 0; k < rows; ++k) {
