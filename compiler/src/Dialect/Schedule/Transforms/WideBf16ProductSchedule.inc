@@ -46,8 +46,24 @@ std::pair<I,I> projectedProductUnit(I ni) const {
       if(!west)early=false;
       if(early)++lead;
     }
+    // When the first context wave mostly runs on West, keep the
+    // following West contexts on the idle sibling for the complete
+    // direct West score prefix. East contexts still use their own
+    // units. Short and balanced prefixes keep the original mapping.
+    I contextFront=wideWaveCapacity();
+    if(node.outputs.front().dtype=="bf16" && leadingWest>wideWaveCapacity()/2 &&
+       planner.policies.get("ftlpu.head_slot_priority") &&
+       planner.policies.get("ftlpu.stagger_page_receivers")) {
+      I scores=0;
+      for(const auto &[id,l]:wideProductLanes) {
+        if(planner.nodes[id].outputs.front().dtype!="f32")continue;
+        if(!l.direct || text(wideProductReads.at(id)[0].front().home,"hemisphere")!="west")break;
+        ++scores;
+      }
+      contextFront+=scores-scores%wideWaveCapacity();
+    }
     if(node.outputs.front().dtype=="bf16" &&
-       leadingWest>=wideWaveCapacity()/2 && prior+lane.slot<wideWaveCapacity() &&
+       leadingWest>=wideWaveCapacity()/2 && prior+lane.slot<contextFront &&
        text(operands[0].front().home,"hemisphere")=="west") {
       // Feed both pairs to the idle sibling of a narrow WS group.
       engine=wideWaveCapacity()-1;
