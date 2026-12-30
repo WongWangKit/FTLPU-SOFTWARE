@@ -1,6 +1,8 @@
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 
+#include "ftlpu/software/runtime/runtime_execution_trace.hpp"
+
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -13,6 +15,65 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void check_issue_reuse(ftlpu::TspSliceSystem& system, std::filesystem::path path)
+{
+    using namespace ftlpu::software::runtime;
+    BinaryProgram program;
+    RuntimeExecutionTrace trace;
+    trace.reset(program);
+    trace.set_window(1, 15);
+    trace.vxm_log() << " SL=0 load=1 execute=1 done=1 columns=1\n";
+    trace.sample(system, 2, true);
+    const auto& current = trace.native_issues();
+    require(current.size() == 3 && current[0].opcode == "NVX2_CONFIGURE"
+            && current[1].opcode == "NVX2_EXECUTE" && current[2].opcode == "NVX2_DONE",
+            "missing simultaneous native launch labels");
+    trace.vxm_log() << " SL=0 load=0 execute=0 done=1\n";
+    trace.sample(system, 3, true);
+    require(current.size() == 1 && current[0].opcode == "NVX1_DONE"
+            && current[0].resource == "VXM.Done", "stale native issue after a shorter edge");
+    BinaryWeightPageUse page;
+    page.binding_index = 32;
+    page.page_index = 3;
+    page.bank = 1;
+    page.ready_cycle = 91;
+    trace.sample(system, 4, false, &page);
+    require(current.empty(), "page hold replayed a launch");
+    trace.sample(system, 5, false, &page);
+    // Same object with different values. Each field participates in the key.
+    ++page.ready_cycle;
+    trace.sample(system, 6, false, &page);
+    page.bank = 0;
+    trace.sample(system, 7, false, &page);
+    ++page.page_index;
+    trace.sample(system, 8, false, &page);
+    ++page.binding_index;
+    trace.sample(system, 9, false, &page);
+    trace.sample(system, 10, false);
+    trace.record_interval(11, 12, "q,\"x\"", "\"quoted\" text,\nlast\"");
+    trace.vxm_log() << " SL=0 load=1 execute=0 done=0\n";
+    trace.sample(system, 14, true);
+    require(current.size() == 1, "last native event was not observed");
+    trace.sample(system, 16, true);
+    require(current.empty(), "window end leaked old launches");
+    trace.begin_segment(program, 12, true);
+    trace.sample(system, 1, false, &page);
+    path += ".launch.csv";
+    trace.write_csv(path);
+    std::ifstream input(path);
+    const std::string csv{std::istreambuf_iterator<char>(input), {}};
+    for (const char* fragment : {
+            "4,6,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=1 consumer_cycle=91 source=runtime issues=2",
+            "6,7,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=1 consumer_cycle=92 ",
+            "7,8,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=0 consumer_cycle=92 ",
+            "8,9,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=4 bank=0 consumer_cycle=92 ",
+            "9,10,\"ICU.PageReadyWait\",\"wait=page_ready binding=33 page=4 bank=0 consumer_cycle=92 ",
+            "10,11,\"ICU.PageReadyWait\",\"wait=page_ready source=runtime issues=1",
+            "11,12,\"q,\"\"x\"\"\",\"\"\"quoted\"\" text,\nlast\"\" source=runtime",
+            "9,10,\"ICU.PageReadyWait\",\"wait=page_ready binding=33 page=4 bank=0 consumer_cycle=92 source=runtime issues=2\",\"repeat2d\",1,0,0,2,4,"})
+        require(csv.find(fragment) != std::string::npos, fragment);
 }
 
 } // namespace
@@ -108,6 +169,7 @@ try {
                 "traced MEM write did not commit the expected SRAM byte");
     }
 
+    check_issue_reuse(system, path);
     std::cout << "mem_execution_trace_test passed: " << path << '\n';
     return 0;
 } catch (const std::exception& error) {

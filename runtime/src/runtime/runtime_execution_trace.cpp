@@ -6,6 +6,7 @@
 
 #include "ftlpu/sxm/native_packet.hpp"
 #include <algorithm>
+#include <string_view>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -16,14 +17,23 @@
 namespace ftlpu::software::runtime {
 namespace {
 
-std::string csv_field(const std::string& value)
+// Escape field contents directly into the output stream. Do not build a
+// second string for each field, particularly for long instruction details.
+struct CsvField { std::string_view text; };
+CsvField csv_field(std::string_view text) { return {text}; }
+std::ostream& operator<<(std::ostream& out, CsvField field)
 {
-    std::string result = "\"";
-    for (const char ch : value) {
-        if (ch == '"') result += '"';
-        result += ch;
+    out.put('"');
+    auto text = field.text;
+    for (;;) {
+        const auto pos = text.find('"');
+        const auto part = text.substr(0, pos);
+        if (!part.empty()) out.write(part.data(), static_cast<std::streamsize>(part.size()));
+        if (pos == std::string_view::npos) break;
+        out.write("\"\"", 2);
+        text.remove_prefix(pos + 1);
     }
-    return result + '"';
+    return out.put('"');
 }
 
 bool issued(IcuQueueAction action)
@@ -488,6 +498,11 @@ struct RuntimeExecutionTrace::NativeLabels {
         std::vector<Label> mac;
         Launch compute, load, parameter, dequant;
     };
+    using Page = std::tuple<decltype(BinaryWeightPageUse::binding_index),
+        decltype(BinaryWeightPageUse::page_index), decltype(BinaryWeightPageUse::bank),
+        decltype(BinaryWeightPageUse::ready_cycle)>;
+    std::optional<Page> page;
+    Label page_wait;
     Label sampled;
     Label hold{"ICU.ComputeHold","evidence=observed"};
     Label frozen{"ICU.ComputeFrozen","evidence=observed"};
@@ -522,11 +537,24 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
 {
     // Read post-edge SL0, once per launch. Other rows are propagation of
     // the same instruction. Native expert programs bypass program.queues.
+    // Reuse the destination strings on consecutive pulses. Keep the
+    // public vector limited to launches on this edge, even on a hold or
+    // early return. Keep no references to mutable label cache entries.
+    struct LaunchFrame {
+        std::vector<NativeIssue>& issues;
+        std::size_t count{};
+        void append(const NativeIssue& issue) {
+            if (count == issues.size()) issues.push_back(issue);
+            else issues[count] = issue;
+            ++count;
+        }
+        ~LaunchFrame() { issues.resize(count); }
+    } frame{native_issues_};
     const auto emit = [&](std::string resource, std::string stage,
                           std::string opcode, std::string detail, std::string fields = {}) {
         record_interval(cycle, cycle + 1, resource,
             opcode + " stage=" + stage + " " + detail, 1, true, std::move(fields));
-        native_issues_.push_back({std::move(resource), std::move(stage),
+        frame.append({std::move(resource), std::move(stage),
             std::move(opcode), std::move(detail)});
     };
     // Keep occupancy separate from launch counts. A program may have no
@@ -641,7 +669,7 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
                 last.state = state;
             }
             one(last.label, fields);
-            native_issues_.push_back(last.event);
+            frame.append(last.event);
         };
         if (const auto& c = out.compute.front(); c)
             launch(unit.compute, "Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
@@ -728,12 +756,13 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     std::uint64_t physicalCycle, bool programIssueEnabled,
     const BinaryWeightPageUse* waitingPage)
 {
-    native_issues_.clear();
     // Include MAC waves that enter the window from earlier row pulses.
     const auto global = cycle_offset_ + static_cast<std::int64_t>(physicalCycle);
     if (global >= window_begin_ - static_cast<std::int64_t>(rtl::Config{}.columns)
         && global <= window_end_)
         sample_native(system, physicalCycle);
+    else
+        native_issues_.clear();
     if (details_ && system.icu().compute_enabled()) ++details_->enabled_edges;
     // Long SXM and legacy VXM intervals may start before the window.
     if (cycle_offset_ + static_cast<std::int64_t>(physicalCycle) >= window_end_) return;
@@ -812,14 +841,28 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             record("ICU.ImemLoadWait", "wait=instruction_image_load_or_prime");
             return;
         }
-        std::ostringstream detail;
-        detail << "wait=page_ready";
-        if (waitingPage != nullptr)
-            detail << " binding=" << waitingPage->binding_index
-                   << " page=" << waitingPage->page_index
-                   << " bank=" << waitingPage->bank
-                   << " consumer_cycle=" << waitingPage->ready_cycle;
-        record("ICU.PageReadyWait", detail.str());
+        if (!native_labels_)
+            native_labels_ = std::make_shared<NativeLabels>(
+                system.hardware_configuration().mxms_per_hemisphere);
+        auto& labels = *native_labels_;
+        std::optional<NativeLabels::Page> page;
+        if (waitingPage)
+            page.emplace(waitingPage->binding_index, waitingPage->page_index,
+                         waitingPage->bank, waitingPage->ready_cycle);
+        if (labels.page_wait.key.name.empty() || labels.page != page) {
+            std::ostringstream detail;
+            detail << "wait=page_ready";
+            if (waitingPage)
+                detail << " binding=" << waitingPage->binding_index
+                       << " page=" << waitingPage->page_index
+                       << " bank=" << waitingPage->bank
+                       << " consumer_cycle=" << waitingPage->ready_cycle;
+            labels.page_wait = NativeLabels::Label("ICU.PageReadyWait", detail.str());
+            labels.page = page;
+        }
+        const auto& wait = labels.page_wait;
+        record_labeled(physicalCycle, physicalCycle + 1, wait.resource, wait.detail,
+                       1, true, {}, wait.key);
     }
 
     const bool capturing = in_window(physicalCycle);
@@ -1072,12 +1115,13 @@ void RuntimeExecutionTrace::write_csv(
     std::vector<Event> compacted;
     compacted.reserve(events.size());
     std::unordered_map<std::string, std::size_t> lastPattern;
+    std::string key;
     for (Event& event : events) {
         const std::int64_t duration = event.end_cycle - event.start_cycle;
-        const std::string key = event.resource + '\0' + event.detail + '\0'
-            + std::to_string(duration) + ':'
-            + std::to_string(event.repeat_count) + ':'
-            + std::to_string(event.repeat_interval);
+        key.assign(event.resource).append(1, '\0').append(event.detail).append(1, '\0')
+            .append(std::to_string(duration)).append(1, ':')
+            .append(std::to_string(event.repeat_count)).append(1, ':')
+            .append(std::to_string(event.repeat_interval));
         const auto previous = lastPattern.find(key);
         if (previous != lastPattern.end()) {
             Event& pattern = compacted[previous->second];
