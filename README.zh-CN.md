@@ -1,6 +1,6 @@
 # FTLPU-SOFTWARE
 
-[Fast 静态时序仿真](runtime/docs/fast_compatibility.zh-CN.md)介绍兼容性预检、统一开关和 Full 对照结果。
+[Fast 静态时序仿真](runtime/docs/fast_compatibility.zh-CN.md)介绍兼容性预检、统一开关和 Full 对照结果。[Fast 开发报告](runtime/docs/fast_report.zh-CN.md)汇总 P0 到 P10 的实现、使用方法、适用范围与 40 组实测数据。
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 

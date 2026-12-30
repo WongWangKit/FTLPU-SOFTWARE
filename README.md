@@ -1,6 +1,6 @@
 # FTLPU-SOFTWARE
 
-See [Fast simulation](runtime/docs/fast_compatibility.zh-CN.md) for static program checks, usage and Full comparisons.
+See [Fast simulation](runtime/docs/fast_compatibility.zh-CN.md) for static program checks, usage and Full comparisons. The [Fast development report (Chinese)](runtime/docs/fast_report.zh-CN.md) covers P0–P10, usage, scope and all 40 benchmarks.
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
