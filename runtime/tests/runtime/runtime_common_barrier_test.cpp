@@ -509,6 +509,53 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
             0x10001, 0x30001, 516, nextUse));
         futurePager.finalize_schedule(futurePage);
         preflightLoad(futurePage);
+        {
+            // The two PCs read the same two rows with different ownership
+            // windows. Neither the previous interval nor its coverage is a
+            // proof for the next PC, even when the executable is reused.
+            BinaryProgram proofImage;
+            proofImage.hardware = program.hardware;
+            proofImage.queues.push_back({QueueKind::Mem, aliasQueue, {}});
+            proofImage.queues.back().requires_raw_macro = true;
+            auto& commands = proofImage.queues.back().commands;
+            commands = {
+                encode_macro_schedule_command(read, {300, 2, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress}),
+                encode_macro_schedule_command(read, {400, 2, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress})};
+            for (unsigned pc = 0; pc < 2; ++pc)
+                proofImage.address_relocations.push_back({1 + pc, BindingAccess::Input,
+                    QueueKind::Mem, static_cast<std::uint16_t>(aliasQueue), pc});
+            const std::array<std::uint32_t, 1> owners{0};
+            CommonPageStorageValidator proof(proofImage);
+            std::array<CommonPageLoadRange, 4> loads{};
+            for (std::size_t i = 0; i < loads.size(); ++i) {
+                auto& load = loads[i];
+                load.queue = aliasQueue;
+                load.binding_index = 1 + i / 2;
+                load.row_begin = segment.base_row + 1 - i % 2;
+                load.row_count = 1;
+                load.launch = 260 + 100 * (i / 2);
+                load.stop = load.launch + 20;
+                load.ready = load.launch + 40;
+                load.release = load.ready + 2;
+            }
+            auto verify = [&] {
+                proof.validate(128, aliasQueue, segment.base_row, 2, owners, 260, loads);
+            };
+            verify();
+            ++loads.back().queue;
+            rejects(verify, "a different MEM queue covered a missing row");
+            --loads.back().queue;
+            ++loads.back().ready;
+            rejects(verify, "a late page reused a previous PC's coverage");
+            --loads.back().ready;
+            --loads.back().release;
+            rejects(verify, "a page released on the final issue was treated as live");
+            ++loads.back().release;
+            --loads.front().launch;
+            rejects(verify, "a replacement before release was accepted");
+            ++loads.front().launch;
+            verify();
+        }
         auto unrelated = futurePage;
         unrelated.address_relocations.back().binding_index = 2;
         rejects([&] { preflightLoad(unrelated); }, "a future page for another binding released an unrelated stable operand");
