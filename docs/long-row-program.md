@@ -56,7 +56,7 @@ torch.export → Kernel IR
 
 ## 使用公共入口
 
-下列命令在 SOFTWARE 根目录执行。构建目录应含同一目标的编译器、文件执行器和 ICU 导出工具。示例中的 `$OPT` 与 `$CC` 分别指向同目录中的 `ftlpu_opt` 和 `ftlpu-compile`。目标 JSON 必须与构建时生成的硬件头一致。不要在两种硬件配置之间共用构建目录或程序。
+下列命令在 SOFTWARE 根目录执行。`$BUILD` 含编译器和 ICU 导出工具。`$OPT` 与 `$CC` 指向同目录中的 `ftlpu_opt` 和 `ftlpu-compile`。`$RANGES_BUILD` 指向独立加速构建的根目录，其下须有 `runtime/resident_stage_pair_runner` 和构建时生成的硬件头。两套工具在同一目录时可省略 `--package-build`。所用运行时工具会分别核对目标配置。不同配置分别构建，不能只替换目标 JSON。
 
 已有可信 Attention 归档可用下列命令重放。FFN 不传 Attention 精度参数和 Attention 的会话存储预算。
 
@@ -79,11 +79,24 @@ python compiler/tests/frontend_h3_video_attention_test.py \
 导出后先检查 `report.json`、`row_program.json`。Attention 还要检查 `row_program.json.d/program/program.json` 的调用、边和会话。**导出成功只代表编译通过。** 运行目录必须是新目录。
 
 ```bash
+ulimit -s 65536
+export FTLPU_SIM_MXM_THREADS=4
 python tools/run_saved_hf_bundle.py --bundle "$BUNDLE" --device-build "$BUILD" \
-  --target-config "$TARGET" --output "$DEVICE"
+  --package-build "$RANGES_BUILD" --target-config "$TARGET" \
+  --package-trace off --output "$NUMERICAL"
 ```
 
-任务中断后，在相同命令中将 `--output` 指向新目录，追加 `--reuse-row-executions "$OLD_DEVICE"`。只使用可信的本地目录。工具会核对目标、工具、图、分块和选择范围，再用 C++ 重建每次物理请求。仅已完整记录的独立调用或整段驻留会话可以复用。运行日志、输入程序、执行镜像、实际流水和完整输出须通过摘要校验，并重新导出 ICU、重算时间窗。缺少完成标记时重新执行这一整段。若已记录的请求或证据不一致，命令会终止，以免混用基线。原目录保持只读。
+日常数值对照用 `off`。每次调用仍校验输入摘要、驻留别名、传输计数、输出大小和拼接范围。没有流水时不产生利用率指标。数值误差另用下节的参考检查。正式验收请指定 `full` 和新的输出目录。
+
+```bash
+python tools/run_saved_hf_bundle.py --bundle "$BUNDLE" --device-build "$BUILD" \
+  --package-build "$RANGES_BUILD" --target-config "$TARGET" \
+  --package-trace full --output "$DEVICE"
+```
+
+本轮固定加速版的 CModel 为 `59823c2b`，配套运行时为 `5bac4e94`。适用 MAX FIFO32、NVX2、BANKED DDR。多次调用共享输入的 `@row-session-v1` 要求运行时支持该输入表。若固定程序只接受首图参数，用已核对的加速源码在独立目录合入该协议，先校验同包的输出、执行镜像及实际周期。保留共享程序和已有任务。启动脚本固定 FIFO 与 AUTO 权重布局，`--package-trace` 与 `--sim-mxm-threads` 优先于同名环境变量。为兼容原有验收命令，未明确指定模式时保留全追踪。
+
+只有 `full` 可用完整归档。任务中断后，在相同命令中将 `--output` 指向新目录，追加 `--reuse-row-executions "$OLD_DEVICE"`。只使用可信的本地目录。工具会核对目标、工具、图、分块和选择范围，再用 C++ 重建每次物理请求。仅已完整记录的独立调用或整段驻留会话可以复用。运行日志、输入程序、执行镜像、实际流水和完整输出须通过摘要校验，并重新导出 ICU、重算时间窗。缺少完成标记时重新执行这一整段。若已记录的请求或证据不一致，命令会终止，以免混用基线。原目录保持只读。
 
 `execution.json` 的 `new_device_launches` 和 `verified_archived_launches` 分别记录本次新启动和复核的次数。全部复用时 `device_execution` 为假。归档记录可以还原此前的设备周期，不代表这次又做了硬件仿真。数值验收仍要单独比对参考输出。
 

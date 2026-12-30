@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "row_session_inputs.hpp"
 #include "ddr_handoff.hpp"
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -36,13 +37,19 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         if (ref==first.end()) throw std::logic_error("missing first-task external input");
         inputs.emplace(value.name,paths.at(ref->binding_index));
     }
-    session.enable_execution_trace();
+    const auto* setting = std::getenv("FTLPU_PACKAGE_TRACE");
+    if (setting && std::string_view(setting) != "full" && std::string_view(setting) != "off")
+        throw std::invalid_argument("FTLPU_PACKAGE_TRACE must be full or off");
+    const bool tracing = !setting || std::string_view(setting) == "full";
+    session.enable_execution_trace(tracing);
     session.load(std::move(package),handoff.next_address);
     std::ofstream storeTrace;
     if (!handoff.requested.empty()) {
-        storeTrace.open(dir/"actual.ddr_store_icu.tsv");
-        storeTrace.exceptions(std::ios::badbit|std::ios::failbit);
-        session.trace_ddr_store_imem(storeTrace);
+        if (tracing) {
+            storeTrace.open(dir/"actual.ddr_store_icu.tsv");
+            storeTrace.exceptions(std::ios::badbit|std::ios::failbit);
+            session.trace_ddr_store_imem(storeTrace);
+        }
     }
     for (const auto index : handoff.requested)
         session.retain_output_in_ddr("output"+std::to_string(index));
@@ -64,11 +71,13 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         try { session.run_invocation_to_completion(i); }
         catch (const std::exception& e) {
             std::cerr<<"task "<<i<<" failed: "<<e.what()<<std::endl;
-            session.write_execution_trace_csv(dir/"partial.pipeline.csv");
+            if (tracing) session.write_execution_trace_csv(dir/"partial.pipeline.csv");
             throw;
         }
-        session.write_last_linked_program(stage/"actual.runtime.ftlpu");
-        session.write_pre_execution_icu_programs(stage/"actual.pre_execution");
+        if (tracing) {
+            session.write_last_linked_program(stage/"actual.runtime.ftlpu");
+            session.write_pre_execution_icu_programs(stage/"actual.pre_execution");
+        }
         const auto& stats=session.stats();
         std::cout<<"completed task "<<i<<" device_aliases="<<stats.device_aliases
                  <<" device_copies="<<stats.device_copies<<" host_uploads="<<stats.host_uploads
@@ -82,7 +91,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
     // This trace contains all invocations. Rewriting every previous event
     // after each image makes large resident runs quadratic in trace I/O.
     // On failure the catch above still publishes the partial trace.
-    session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
+    if (tracing) session.write_execution_trace_csv(dir/"runtime.pipeline.csv");
     for (const auto& v:session.package().values) if (v.external_output) {
         auto& data=session.value(v.name);
         std::ofstream out(dir/(v.name+".bin"),std::ios::binary);
@@ -110,7 +119,16 @@ static int runPackages(int argc,char** argv) {
             }
             if (handoff.requested.empty()) throw std::invalid_argument("missing next package state references");
         }
+        const auto started = std::chrono::steady_clock::now();
+        const auto first = handoff.dma->cycle();
         runPackage(session,handoff,argv[i],argv[i+1],argv[i+2]);
+        if (std::getenv("FTLPU_PACKAGE_TIMING")) {
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            std::clog << "FTLPU package=" << (i-2)/3 << " begin=" << first
+                      << " end=" << handoff.dma->cycle() << " wall_ns="
+                      << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
+                      << std::endl;
+        }
     }
     return 0;
 }

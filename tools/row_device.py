@@ -1,5 +1,6 @@
 """Execute the compiler's row calls in order. Only C++ binds and assembles tensors."""
 import json
+import os
 import row_timing
 import row_checkpoint
 import shutil
@@ -8,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from run_fx_device import _command, proof, runner, task_programs
+from package_execution import simulation_options, task_counters
 from ftlpu_frontend.bundle import validate_bundle, write_json
 from ftlpu_frontend.pipeline import backend_arguments
 
@@ -134,7 +136,9 @@ def bound(root, first, count, identity):
 
 
 def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
-    """Keep raw execution evidence and receipts, discard only transient bindings."""
+    """The numerical path checks all transfers and outputs without reporting occupancy."""
+    tracing = env.get("FTLPU_PACKAGE_TRACE", "full") == "full"
+    require(tracing or previous is None, "archive reuse requires full traces")
     results = out/"results"
     results.mkdir()
     manifest = read(bundle/"row_program.json")
@@ -171,10 +175,15 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                 log = run("package", "--package", package, listing, stage)
             else:
                 log = (stage/"package.log").read_bytes().decode(errors="replace")
-            proof.trace(stage/"runtime.pipeline.csv")
-            evidence = task_programs(log, stage, tools, env, label, single_result=True,
-                                     task_count=count if count > 1 else None,
-                                     session=read(stage/"row_session.json") if count > 1 else None)
+            contract = dict(single_result=True, task_count=count if count > 1 else None,
+                            session=read(stage/"row_session.json") if count > 1 else None)
+            if tracing:
+                proof.trace(stage/"runtime.pipeline.csv")
+                evidence = task_programs(log, stage, tools, env, label, **contract)
+            else:
+                require(not (stage/"runtime.pipeline.csv").exists(),
+                        "the package runner ignored FTLPU_PACKAGE_TRACE=off")
+                counters = task_counters(log, **contract)
             for j, (src, task) in enumerate(zip(calls, tasks, strict=True)):
                 output = stage/f"output{j}.bin"
                 require(output.stat().st_size == task["output_bytes"], "wrong result length")
@@ -184,6 +193,13 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                     shutil.copyfile(src/"binding.json", dst/"binding.json")
                 shutil.copyfile(src/"row_launch.json", dst/"row_launch.json")
                 output.rename(dst/"output0.bin")
+            kinds = set(roles[first:first+count])
+            role = roles[first] if len(kinds) == 1 else "mixed"
+            if not tracing:
+                measured.append({"first": first, "count": count, "role": role,
+                                 "package_sha256": digest(package), "execution_source": "cmodel",
+                                 "signature": signature, "counters": counters})
+                continue
             activity = {}
             measured.append({"first": first, "count": count, "package_sha256": digest(package),
                              "timing": row_timing.raw_timing(stage, tasks, units, activity=activity),
@@ -193,8 +209,7 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
             row_checkpoint.finish(stage, results, tasks, signature, measured[-1], restored)
             # Keep the v1 checkpoint stable. Recompute this breakdown from
             # the authenticated pipeline even when replaying an old result.
-            kinds = set(roles[first:first+count])
-            measured[-1]["role"] = roles[first] if len(kinds) == 1 else "mixed"
+            measured[-1]["role"] = role
             measured[-1]["activity"] = activity
             measured[-1]["execution_source"] = "cmodel" if restored is None else "checked_archive"
     final = out/"assembled"
@@ -215,31 +230,53 @@ def execute(bundle, target, out, tools, env, output_starts=None, previous=None):
                   reused_from=str(previous) if previous else None,
                   numerical_verification="not_requested",
                   identity=manifest["identity"], launches=measured, rows=assembly["rows"],
-                  timing=row_timing.combined([e["timing"] for e in measured], units),
-                  activity=row_timing.combined_activity(measured),
-                  stage_timing=row_timing.stage_timing(measured, units),
-                  fixed_work_bounds=row_timing.fixed_work_bounds(measured, units),
+                  package_trace="full" if tracing else "off",
+                  sim_mxm_threads=int(env.get("FTLPU_SIM_MXM_THREADS", "1")),
                   full_output=complete, row_output_starts=output_starts, dtype=assembly["dtype"],
                   output=str(output), output_sha256=assembly["output_sha256"])
+    if tracing:
+        record.update(timing=row_timing.combined([e["timing"] for e in measured], units),
+                      activity=row_timing.combined_activity(measured),
+                      stage_timing=row_timing.stage_timing(measured, units),
+                      fixed_work_bounds=row_timing.fixed_work_bounds(measured, units))
     write_json(out/"execution.json", record)
     return record
 
 
-def run_row_bundle(bundle, build, target, out, *, output_starts=None, previous=None):
-    bundle, build, target, out = [Path(p).resolve() for p in (bundle, build, target, out)]
-    validate_bundle(bundle)
-    require(read(target)["sxm"]["transpose_architecture"] == "fifo", "expected FIFO")
-    tools = {n: runner.executable(build, "Release", n) for n in ("compile", "package", "export")}
+def runtime_tools(build, package_build, target, full):
+    """Use a separate CModel build without copying or replacing any tools."""
+    builds = {"compile": build, "package": package_build}
+    if full:
+        builds["export"] = build
+    tools = {k: runner.executable(root, "Release", k) for k, root in builds.items()}
     for file in tools.values():
         proof.checked_file(file)
-    args = SimpleNamespace(build_dir=build, config="Release", suite="special", target_config=target)
-    issues = runner.check_runtime_target(args, [], required_tools=tools.keys())
-    require(not issues, " / ".join(issues))
+    # A matched compiler does not certify a second build's physical routes.
+    for root in dict.fromkeys(builds.values()):
+        required = [key for key, path in builds.items() if path == root and key != "compile"]
+        if required:
+            args = SimpleNamespace(build_dir=root, config="Release", suite="special", target_config=target)
+            issues = runner.check_runtime_target(args, [], required_tools=required)
+            require(not issues, " / ".join(issues))
+    return tools
+
+
+def run_row_bundle(bundle, build, target, out, *, output_starts=None, previous=None,
+                   package_trace=None, sim_mxm_threads=None, package_build=None):
+    bundle, build, target, out = [Path(p).resolve() for p in (bundle, build, target, out)]
+    validate_bundle(bundle)
+    hardware = read(target)
+    require(hardware["sxm"]["transpose_architecture"] == "fifo", "expected FIFO")
+    settings = simulation_options(hardware, os.environ, package_trace, sim_mxm_threads)
+    full = settings["FTLPU_PACKAGE_TRACE"] == "full"
+    require(full or previous is None, "archive reuse requires full traces")
+    package_build = Path(package_build).resolve() if package_build is not None else build
+    tools = runtime_tools(build, package_build, target, full)
     if previous is not None:
         previous = Path(previous).resolve(strict=True)
         require(previous.is_dir() and out != previous and not out.is_relative_to(previous)
                 and not previous.is_relative_to(out), "choose a new directory outside the previous run")
     out.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in runner.clean_environment(out).items() if not k.startswith("FTLPU_")}
-    env.update(FTLPU_FILE_RUNNER_SXM_ARCHITECTURE="fifo", FTLPU_WEIGHT_DDR_LAYOUT="AUTO")
+    env.update(settings)
     return execute(bundle, target, out, tools, env, output_starts, previous)
