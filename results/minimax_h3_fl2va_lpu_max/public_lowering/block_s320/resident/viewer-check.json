@@ -1,0 +1,216 @@
+{
+  "browser": "159.0.4402.55",
+  "file": "dddfe8222a6ca90a105536ebd324d2e90b96a8e491f76b859af238e0e2d6d485",
+  "views": [
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        -8102.115,
+        548243.115
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2840,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        0,
+        16282
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 647,
+      "stages": [
+        "msa · 含外存 / 净窗口\n\n16,282 / 7,430 拍\nMXM 0.000% / 0.000%\nVXM 16.618% / 36.417%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        16282,
+        233569
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2663,
+      "stages": [
+        "attention · 含外存 / 净窗口\n\n217,287 / 159,612 拍\nMXM 60.469% / 82.320%\nVXM 8.057% / 10.969%\n有效 MAC 57.070% / 77.692%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        233569,
+        235863
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 328,
+      "stages": [
+        "res1 · 含外存 / 净窗口\n\n2,294 / 1,955 拍\nMXM 0.000% / 0.000%\nVXM 29.643% / 34.783%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        235863,
+        244470
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 817,
+      "stages": [
+        "mlp · 含外存 / 净窗口\n\n8,607 / 7,633 拍\nMXM 0.000% / 0.000%\nVXM 31.437% / 35.449%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        244470,
+        502694
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1640,
+      "stages": [
+        "ffn · 含外存 / 净窗口\n\n258,224 / 187,331 拍\nMXM 71.101% / 98.008%\nVXM 2.835% / 3.908%\n有效 MAC 69.952% / 96.425%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        502694,
+        505585
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 567,
+      "stages": [
+        "res2 · 含外存 / 净窗口\n\n2,891 / 2,540 拍\nMXM 0.000% / 0.000%\nVXM 23.521% / 26.772%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        8852,
+        16282
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 820,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        22390,
+        233569
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2655,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        233908,
+        235863
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 301,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        236837,
+        244470
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 816,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        252252,
+        502694
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1635,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        503045,
+        505585
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 566,
+      "stages": []
+    },
+    {
+      "events": 226077,
+      "core": true,
+      "range": [
+        505585,
+        540141
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 36,
+      "stages": []
+    }
+  ],
+  "board_link": true,
+  "exported": "e297f8ab7ac4618e4056afabcef812c93f1ad23ac4ccfce501a779ace9ef319d"
+}

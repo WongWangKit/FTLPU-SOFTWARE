@@ -1,0 +1,85 @@
+# 复现单层 S320 片上交接
+
+固定范围为 MiniMax-H3 FL2VA 的第 0 个 DiT Block。无跨调用状态。32 文本、32 音频和 256 视频 token 的合成输入使用 [原始记录](../REPRO.md) 的同一份 fixture，沿用原始 timestep、位置和离线 AdaLN 系数。投影使用本地 W8 量化，FP32 计算，按图中原始位置做 BF16 舍入。六个包按真实激活相连，计时过程中不读取中间值。
+
+## 版本与输入
+
+- 本页对应方案 138。编译器代码 `7d9b3d723b25a0682348075f06dd0904105ea5c3`，运行时 `02d4427ebc41a3c4acc65b1bc0d444ed46f1d423`。实际程序、runner、模型来源、合成输入及每个输出的摘要在 [ledger.json](ledger.json)、[launch.json](launch.json) 与 [import-audit.json](import-audit.json)。复现时路径不同会改变部分调试元数据。
+- 仿真器固定为 2026-12-30 的 ranges 加速版 `59823c2ba58273f88c12d5eda4376e21bbf4686f`，使用 `config/ftlpu-max-fifo32.json`，SHA-256 为 `6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3`。核对新的运行没有混入其他目标生成的头文件。
+- 使用 [原复现步骤中的固定文件、环境与金标构建](../REPRO.md) 取得同版本官方分片、`$R/fixture`、`$R/ref` 与 `$R/official-layer.json`。使用下列命令替换原“编译和装包”及其后的执行步骤。仅比较相同输入和硬件配置的运行，保持环境中无额外 `FTLPU_*` 覆盖。W8 矩阵和向量输入从源权重及固定表导入，动态激活在链接后由前一包提供。
+- Windows 上使用同样的 MSVC Release＋MLIR 构建。下列 PowerShell 在 SOFTWARE 根目录运行，沿用上述 `$test`、`$A`、`$T`、`$B`、`$M`。保留新建的独立结果目录，遇到非零返回值立即停止。
+
+```powershell
+$P = "$R/resident"
+cmake --build $B --target ftlpu_compile ftlpu_opt
+python -B "$test/h3_block_compile.py" --weights $M --fixture "$R/fixture" --target $T --build $B --out $P --resident --retain-hidden --segment-conditions --checkpoint-gain
+python -B "$test/h3_block_link.py" $P --resident --retain-hidden --bundle "$R/resident.tgz"
+python -B "$test/h3_block_import_check.py" --compiled $P --fixture "$R/fixture" --reference "$R/ref" --out "$R/import-audit.json"
+python -B "$test/h3_block_resident_compile_test.py" --programs $P --opt "$B/compiler/ftlpu_opt.exe" --config $T --out "$R/resident-replay"
+Get-FileHash "$R/resident.tgz","$P/launch.json"
+```
+
+## 单进程计时与独立诊断
+
+确认远端 CPU、内存、磁盘和已有任务后，在 gpu01 的独立目录匹配源码、配置和输入摘要。共享可执行程序未包含本层使用的 @sram-input 和 @sram-columns 接口。使用独立的 SOFTWARE 运行时加载六段，保留交付包原版仿真器、DDR 时序、线程库与硬件配置。`S`、`C`、`R` 在下列 Bash 命令中为服务器上的绝对路径。C 指向解包后的 ftlpu-cmodel-ranges-20261230 目录，S 指向运行时提交，R 使用本机临时空间保存逐条导出的 ICU 证据。`$R` 中放入本次的 resident.tgz。先核对归档摘要再解包。每个 run 使用不同的空目录。
+
+```bash
+set -euo pipefail
+ulimit -s 65536
+export FTLPU_SIM_MXM_THREADS=4 FTLPU_PIN_MXM_RESULT_STREAMS=0
+export FTLPU_FILE_RUNNER_SXM_ARCHITECTURE=fifo FTLPU_WEIGHT_DDR_LAYOUT=AUTO
+export FTLPU_PACKAGE_TRACE=off
+bash "$S/compiler/tests/h3_block_ranges_build.sh" "$C" "$R/build"
+ln -s "$R/build/b" "$R/b"
+mkdir "$R/resident"
+tar -xzf "$R/resident.tgz" -C "$R/resident"
+cd "$R/resident"
+sha256sum launch.json "$R/b/runtime/"{resident_stage_pair_runner,ftlpu_icu_program_export}
+for stage in attention ffn; do
+  "$R/b/runtime/nvx2_overlap_test" "$stage/task0.ftlpu" >"$stage-nvx2.csv"
+done
+python3 "$S/compiler/tests/h3_block_resident_runtime_test.py" --runner "$R/b/runtime/resident_stage_pair_runner" --launch "$PWD" --out "$R/preflight"
+unset FTLPU_SESSION_DIAGNOSE_RESIDENT FTLPU_SESSION_VALIDATE_FP16
+FTLPU_PACKAGE_TRACE=off bash "$S/compiler/tests/h3_block_run.sh" "$R/b/runtime" off
+export FTLPU_PACKAGE_TRACE=full
+bash "$S/compiler/tests/h3_block_run.sh" "$R/b/runtime" run1
+FTLPU_SESSION_DIAGNOSE_RESIDENT=1 bash "$S/compiler/tests/h3_block_run.sh" "$R/b/runtime" diag1
+cmp off/res2/output0.bin run1/res2/output0.bin
+cmp run1/res2/output0.bin diag1/res2/output0.bin
+```
+
+`run1` 给出正式计时、实际流水和 ICU。仅在 `diag1` 逐段取得中间值，两次均要得到相同最终输出。额外读取不能用于计时。加速版构建目录为 `gpu01:~/timesintelli/h3-block-1230-ranges/wave38`。计时和诊断的起止、秒数和归档摘要见 [ledger.json](ledger.json) 的方案 138。
+
+## 核算与查看
+
+将含三次运行记录、启动文件和程序的目录取回到本机新路径 `$R/observed`，不要复用旧运行输出。使用本次 SOFTWARE 的验证工具。诊断与计时混用、输入或输出不一致、绑定缺失和时间窗不闭合均应拒绝。
+
+```powershell
+$r = "$R/observed"
+$report = "$A/resident"
+$run = "$r/run1"
+python -B "$test/h3_block_bindings_test.py" $run
+python -B "$test/h3_block_evidence.py" $run --diagnostic "$r/diag1" --ref "$R/ref" --out "$r/summary.json" `
+  --trace "$r/runtime.pipeline.csv" --ranges "$r/ranges.json" --icu-index "$r/icu-index.csv"
+python -B "$test/h3_block_resident_trace_test.py" $run --measured "$r/summary.json" --out "$r/mem.json"
+python -B "$A/review.py" --run $run --diagnostic "$r/diag1" --ref "$R/ref" --official "$R/official-layer.json" --measured "$r/summary.json" --out "$r/check.json"
+python -B "$A/timeline.py" --run $run --measured "$r/summary.json" --out "$r"
+python -B "$report/modulation.py" $r $P "$r/measured-modulation.json"
+python -B "$report/transition.py" $r $P "$r/transition.json"
+python -B tools/pipeline_viewer/standalone.py "$r/runtime.pipeline.csv" "$r/pipeline.html" `
+  --title "H3 · S320 · SRAM" --ranges "$r/ranges.json" --metrics "$r/summary.json"
+node tools/pipeline_viewer/standalone_test.cjs "$r/runtime.pipeline.csv"
+```
+
+[各轮原始归档](ledger.json) 存放在本机 `D:/ftlpu-test-archive/h3-block-1229` 的 `obs编号-服务器名.tgz` 中。同目录 `obs编号` 保存展开后的核验结果，0 号为 DDR 基线。大文件、权重、流水 CSV 和生成的离线页面不入库。使用本机完整档案可从仓库根目录复核全部版本及看板。
+
+```powershell
+$w = "D:/ftlpu-test-archive/h3-block-1229"
+python -B "$report/ledger.py" $w "$report/cases.json" "$R/ledger.json" --selected 138
+python -B "$report/verify_ranges.py" $w "$R/ranges-qualification.json" 134=23 135=26 136=29 137 138 139=138
+python -B tools/model_status/status.py validate
+python -B tools/model_status/status.py build
+node "$report/viewer_test.cjs" $report "$R/viewer-check.json" "$S/out/model-status/index.html"
+```
+
+浏览器测试需要 Playwright 和本机 Edge，`NODE_PATH` 和 `EDGE_EXE` 指向对应安装。检查看板链接、完整时间轴、各段计算区间与诊断区间，并重新导出 CSV 对比摘要。

@@ -51,7 +51,7 @@ def scores(value, ref):
     )
 
 
-def residuals(run, ref, official, recorded):
+def residuals(run, ref, official, recorded, diagnostic=None):
     weights = load(ref / "reference.json")
     require(weights["revision"] == recorded["checkpoint"] == official["revision"], "weight revision")
     require(weights["input"] == recorded["synthetic_hidden"], "source input changed")
@@ -65,7 +65,11 @@ def residuals(run, ref, official, recorded):
     for stage in ("res1", "res2"):
         record = recorded["packages"][stage]["result"]
         require(record["sha256"] == weights["outputs"]["native"][stage], "wrong device digest")
-        device = bf16(run / stage / "output0.bin", record["sha256"])
+        separate = record.get("readback") == "separate"
+        if separate:
+            require(diagnostic and run != diagnostic and stage == "res1", "missing intermediate diagnostics")
+            require(not (run / stage / "output0.bin").exists(), "unexpected in-band residual read")
+        device = bf16((diagnostic if separate else run) / stage / "output0.bin", record["sha256"])
         result[stage] = {}
         for mode in ("bf16", "w8_contiguous"):
             expected = official["comparisons"][mode][stage]
@@ -180,10 +184,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for opt in ("run", "ref", "official", "measured", "out"):
         p.add_argument("--" + opt, type=Path, required=True)
+    p.add_argument("--diagnostic", type=Path, help="Second invocation with resident output downloads")
     p.add_argument("--controls", nargs=3, metavar=("UNFUSED", "FUSED", "FRONTEND"), type=Path)
     args = p.parse_args()
     primary = load(args.measured)
-    review = dict(residuals=residuals(args.run, args.ref, load(args.official), primary))
+    review = dict(residuals=residuals(args.run, args.ref, load(args.official), primary, args.diagnostic))
     if args.controls:
         review["windows"] = compare(
             {k: load(f) for k, f in zip(LABELS, [*args.controls, args.measured], strict=True)}

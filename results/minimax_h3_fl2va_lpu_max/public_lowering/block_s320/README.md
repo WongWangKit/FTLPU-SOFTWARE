@@ -1,5 +1,9 @@
 # H3-BLOCK · MiniMax-H3 FL2VA 第 0 层 · S320
 
+**最新片上交接实测**　[查看整层指标与逐版对照](resident/README.md) · [打开离线 Pipeline Viewer](resident/pipeline.html) · [复现命令](resident/REPRO.md)
+
+下文保留六段经 DDR 交接的原始对照。新版用同一输入、权重和精度门槛在片上交接，两个版本均需单独核对官方 BF16 误差。
+
 **CModel 已跑通整层，官方 BF16 精度验收未通过。** 六段输出逐位匹配原生 W8 参考，最终 BF16 张量共 1,720,320 项。相对原版 Diffusers BF16 整层输出，L2 相对误差为 0.66395%，高于 0.1% 门槛。逐项超限 923,622 项。测试使用合成 hidden、官方第 0 层权重和固定条件。
 
 | 窗口 | 周期 | 4 MXM | 16 VXM | 有效 MAC |

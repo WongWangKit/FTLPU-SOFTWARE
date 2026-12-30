@@ -1,0 +1,154 @@
+{
+  "opt": "a97ee827b4c24993f8a8ff6c4b5ba5f856f8dffe182fd05c03054264a164e91d",
+  "config": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
+  "stages": {
+    "msa": {
+      "replayed_ops": 1026,
+      "rejected": [
+        "row",
+        "placement",
+        "destination",
+        "delivery",
+        "export",
+        "graph"
+      ],
+      "stream": "d4e3892a3d10d45ac6bff6ec4262b87e798b3bbe6b77b143632c5230f76b6b93",
+      "physical_graph": "e574de74dde8d9511cb863a60a8b6b4e71652408a214fe8c3c4f35edbfea7c3d",
+      "opt": "a97ee827b4c24993f8a8ff6c4b5ba5f856f8dffe182fd05c03054264a164e91d"
+    },
+    "res1": {
+      "replayed_ops": 331,
+      "rejected": [
+        "row",
+        "placement",
+        "destination",
+        "delivery",
+        "export",
+        "graph"
+      ],
+      "stream": "c9929dbe1f0e03453cd6846aa5e181e3d7af0ab189b33bef5dd468be89576b8a",
+      "physical_graph": "8b8fc9d575335fadb03847c0de10a69ba20ca9752714b592d795faf9ed055de9",
+      "opt": "a97ee827b4c24993f8a8ff6c4b5ba5f856f8dffe182fd05c03054264a164e91d"
+    },
+    "mlp": {
+      "replayed_ops": 1026,
+      "rejected": [
+        "row",
+        "placement",
+        "destination",
+        "delivery",
+        "export",
+        "graph"
+      ],
+      "stream": "e92ad2f3e0d11db681c0613b5095832aac8157d8203e18485d1529ca118d1662",
+      "physical_graph": "1dbf75759a2dd844c6abb4337dcb0beab538a25f94102dfd63090c5492a87aec",
+      "opt": "a97ee827b4c24993f8a8ff6c4b5ba5f856f8dffe182fd05c03054264a164e91d"
+    },
+    "res2": {
+      "replayed_ops": 1177,
+      "rejected": [
+        "row",
+        "placement",
+        "destination",
+        "delivery",
+        "export",
+        "graph"
+      ],
+      "stream": "f38fc3a04ddef4805512dfe42e71faeac5297330db4d79951476091162ba8dd9",
+      "physical_graph": "a8e2a38e70763e52f878bd3bac6279deb76d3ce0c78b6a8a0be11af128da11ac",
+      "opt": "a97ee827b4c24993f8a8ff6c4b5ba5f856f8dffe182fd05c03054264a164e91d"
+    }
+  },
+  "rejected": {
+    "msa_period": {
+      "exit": 1,
+      "message": "invalid broadcast repetition",
+      "log": "109be361356147434259c835119db77a5c19ef6643b2555ab5b4f39872312407"
+    },
+    "msa_unknown": {
+      "exit": 1,
+      "message": "unknown resident interface field",
+      "log": "8e47213be8a403786d9d57a9bc980b7847e0601ca71d95b5eaef8090290698ba"
+    },
+    "msa_unused": {
+      "exit": 1,
+      "message": "unused resident broadcast argument",
+      "log": "0ec703445c53be77d5f6d6fae90e807a501943f5e5684956dd250052dc38eb2f"
+    },
+    "msa_destination": {
+      "exit": 1,
+      "message": "resident destination does not cover the logical matrix",
+      "log": "4382181135d809e769588a68572550fc11fcef2c28979974d51ae581f7ec1270"
+    },
+    "msa_bad_order": {
+      "exit": 1,
+      "message": "invalid ordered FP32 column additions",
+      "log": "61215e899fc268d942feae3ddd0fba3fe1ccdcc932dfeeee97a80556f82c6fab"
+    },
+    "msa_non_unit": {
+      "exit": 1,
+      "message": "invalid paired normalization strategy",
+      "log": "ff0df88d2397ceb060ff4840ee675652551a86dde90aabacd43ae8758c899bdc"
+    },
+    "res1_period": {
+      "exit": 1,
+      "message": "invalid broadcast repetition",
+      "log": "109be361356147434259c835119db77a5c19ef6643b2555ab5b4f39872312407"
+    },
+    "res1_unknown": {
+      "exit": 1,
+      "message": "unknown resident interface field",
+      "log": "8e47213be8a403786d9d57a9bc980b7847e0601ca71d95b5eaef8090290698ba"
+    },
+    "res1_unused": {
+      "exit": 1,
+      "message": "unused resident broadcast argument",
+      "log": "0ec703445c53be77d5f6d6fae90e807a501943f5e5684956dd250052dc38eb2f"
+    },
+    "res1_ambiguous": {
+      "exit": 1,
+      "message": "resident source cannot be broadcast",
+      "log": "07f2cd0acd56603cc3223fff0276d30b8c4213ee65acc1ea2bf9211e0b331506"
+    },
+    "mlp_period": {
+      "exit": 1,
+      "message": "invalid broadcast repetition",
+      "log": "109be361356147434259c835119db77a5c19ef6643b2555ab5b4f39872312407"
+    },
+    "mlp_unknown": {
+      "exit": 1,
+      "message": "unknown resident interface field",
+      "log": "8e47213be8a403786d9d57a9bc980b7847e0601ca71d95b5eaef8090290698ba"
+    },
+    "mlp_unused": {
+      "exit": 1,
+      "message": "unused resident broadcast argument",
+      "log": "0ec703445c53be77d5f6d6fae90e807a501943f5e5684956dd250052dc38eb2f"
+    },
+    "mlp_ambiguous": {
+      "exit": 1,
+      "message": "resident source cannot be broadcast",
+      "log": "07f2cd0acd56603cc3223fff0276d30b8c4213ee65acc1ea2bf9211e0b331506"
+    },
+    "res2_period": {
+      "exit": 1,
+      "message": "invalid broadcast repetition",
+      "log": "109be361356147434259c835119db77a5c19ef6643b2555ab5b4f39872312407"
+    },
+    "res2_unknown": {
+      "exit": 1,
+      "message": "unknown resident interface field",
+      "log": "8e47213be8a403786d9d57a9bc980b7847e0601ca71d95b5eaef8090290698ba"
+    },
+    "res2_unused": {
+      "exit": 1,
+      "message": "unused resident broadcast argument",
+      "log": "0ec703445c53be77d5f6d6fae90e807a501943f5e5684956dd250052dc38eb2f"
+    },
+    "res2_ambiguous": {
+      "exit": 1,
+      "message": "resident source cannot be broadcast",
+      "log": "07f2cd0acd56603cc3223fff0276d30b8c4213ee65acc1ea2bf9211e0b331506"
+    }
+  }
+}

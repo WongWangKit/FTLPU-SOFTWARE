@@ -1,0 +1,148 @@
+{
+  "residuals": {
+    "res1": {
+      "bf16": {
+        "all": {
+          "elements": 1720320,
+          "bit_errors": 1061198,
+          "max_abs": 4.0,
+          "relative_l2": 0.008648515118354334,
+          "cosine": 0.9999629404997067,
+          "outside": 654654,
+          "pass": false
+        },
+        "text": {
+          "elements": 172032,
+          "bit_errors": 125447,
+          "max_abs": 4.0,
+          "relative_l2": 0.009260952243440564,
+          "cosine": 0.999957119328816,
+          "outside": 87210
+        },
+        "audio": {
+          "elements": 172032,
+          "bit_errors": 105754,
+          "max_abs": 1.0,
+          "relative_l2": 0.0060523687812595334,
+          "cosine": 0.9999816953267788,
+          "outside": 62237
+        },
+        "video": {
+          "elements": 1376256,
+          "bit_errors": 829997,
+          "max_abs": 1.5,
+          "relative_l2": 0.00854158711686977,
+          "cosine": 0.9999641769279292,
+          "outside": 505207
+        }
+      },
+      "w8_contiguous": {
+        "all": {
+          "elements": 1720320,
+          "bit_errors": 218228,
+          "max_abs": 4.0,
+          "relative_l2": 0.0015737499650260202,
+          "cosine": 0.9999987636029036,
+          "outside": 71642,
+          "pass": false
+        },
+        "text": {
+          "elements": 172032,
+          "bit_errors": 37378,
+          "max_abs": 4.0,
+          "relative_l2": 0.002143651625435752,
+          "cosine": 0.9999977187988738,
+          "outside": 14440
+        },
+        "audio": {
+          "elements": 172032,
+          "bit_errors": 20656,
+          "max_abs": 0.25,
+          "relative_l2": 0.0011374705425509174,
+          "cosine": 0.9999993530801942,
+          "outside": 6346
+        },
+        "video": {
+          "elements": 1376256,
+          "bit_errors": 160194,
+          "max_abs": 1.0,
+          "relative_l2": 0.0013344595076588315,
+          "cosine": 0.9999991098772067,
+          "outside": 50856
+        }
+      }
+    },
+    "res2": {
+      "bf16": {
+        "all": {
+          "elements": 1720320,
+          "bit_errors": 1316801,
+          "max_abs": 128.0,
+          "relative_l2": 0.006639524423562481,
+          "cosine": 0.9999779922433082,
+          "outside": 923622,
+          "pass": false
+        },
+        "text": {
+          "elements": 172032,
+          "bit_errors": 159939,
+          "max_abs": 128.0,
+          "relative_l2": 0.006574392869347277,
+          "cosine": 0.9999784225406368,
+          "outside": 140910
+        },
+        "audio": {
+          "elements": 172032,
+          "bit_errors": 119966,
+          "max_abs": 1.0,
+          "relative_l2": 0.006205072669161724,
+          "cosine": 0.9999807558781535,
+          "outside": 72274
+        },
+        "video": {
+          "elements": 1376256,
+          "bit_errors": 1036896,
+          "max_abs": 3.0,
+          "relative_l2": 0.017824384925075043,
+          "cosine": 0.9998411818083818,
+          "outside": 710438
+        }
+      },
+      "w8_contiguous": {
+        "all": {
+          "elements": 1720320,
+          "bit_errors": 490346,
+          "max_abs": 64.0,
+          "relative_l2": 0.0016687099765556662,
+          "cosine": 0.9999986494831494,
+          "outside": 195902,
+          "pass": false
+        },
+        "text": {
+          "elements": 172032,
+          "bit_errors": 105400,
+          "max_abs": 64.0,
+          "relative_l2": 0.0016632238419266724,
+          "cosine": 0.999998658940291,
+          "outside": 58347
+        },
+        "audio": {
+          "elements": 172032,
+          "bit_errors": 33066,
+          "max_abs": 0.25,
+          "relative_l2": 0.001197397203652104,
+          "cosine": 0.9999992831221427,
+          "outside": 10051
+        },
+        "video": {
+          "elements": 1376256,
+          "bit_errors": 351880,
+          "max_abs": 2.0,
+          "relative_l2": 0.0029483371821301414,
+          "cosine": 0.9999956543421732,
+          "outside": 127504
+        }
+      }
+    }
+  }
+}

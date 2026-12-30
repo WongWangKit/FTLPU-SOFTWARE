@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import numpy as np
 
+from h3_block_bindings import bindings, check_resident_views
 from h3_block_link import ddr_column_extent
 from h3_block_evidence import (
     STAGES,
@@ -152,9 +153,45 @@ def links(path, spec, rows, earlier):
     return details
 
 
+def resident_links(folder, spec, rows, history, package, segment):
+    """Trace each edge through linked source and destination physical words."""
+    name = spec["name"]
+    transfer = check_resident_views(folder, segment, spec, history, package)
+    require(transfer == rows[name]["transfers"], f"resident handoff changed for {name}")
+    incoming, _ = bindings(folder / "task0" / "actual.runtime.ftlpu")
+    views = []
+    input_edges = spec.get("input_reuse", [])
+    for pos, edge in enumerate(spec["bindings"] + input_edges):
+        retained = pos >= len(spec["bindings"])
+        view = edge["view"]
+        source = STAGES[edge["package"] if retained else edge["source"]["package"]]
+        slot = view["binding_index"]
+        desc = incoming[slot]
+        first_row, first_column = divmod(view["source_offset"], 5376)
+        height, width = desc.shape
+        producer = rows[source]
+        ready = producer["begin"] + producer["timing"]["input"] if retained else producer["output_ready"]
+        count = desc.count * len(desc.slices)
+        require(ready <= rows[name]["begin"], "read before producer completed")
+        views.append(dict(
+            producer=source + (".input" if retained else ""), consumer=name, argument=view["logical_argument"],
+            binding=slot, dtype=view["dtype"], first_row=first_row, rows=height,
+            first_column=first_column, channels=min(width, 5376 - first_column),
+            physical_channels=desc.count * 320 // height, committed=ready,
+            consumer_begin=rows[name]["begin"], side_mask=desc.mask, bank=desc.bank,
+            slices=" ".join(map(str, desc.slices)), base_row=desc.base, stride=desc.stride,
+            east_vectors=count if desc.mask & 1 else 0,
+            west_vectors=count if desc.mask & 2 else 0,
+        ))
+    require(sum(v["east_vectors"] + v["west_vectors"] for v in views)
+            == transfer["matched_resident_words"] + transfer.get("retained_planes", 0), "incorrect SRAM coverage")
+    return views
+
+
 def export(run, metrics, out):
     data = load(metrics)
     rows = data["packages"]
+    resident = data.get("transport") == "sram"
     manifest = run.parent / "launch.json"
     require(sha(manifest) == data["execution"]["manifest"], "different run")
     logs = (run / "run.log").read_text().split("sxm_architecture=fifo")[1:]
@@ -169,7 +206,10 @@ def export(run, metrics, out):
         )
         if r["pages"]:
             transfers += pages(name, trace, r, segment)
-        consumers += links(run / name / "actual.ddr_handoff.tsv", spec, rows, prior)
+        if resident:
+            consumers += resident_links(run / name, spec, rows, prior, len(phases), segment)
+        else:
+            consumers += links(run / name / "actual.ddr_handoff.tsv", spec, rows, prior)
         require(t["net"] == t["net_idle"] + t["mxm_ticks"] + t["vxm_ticks"] - t["simultaneous"], "occupancy")
         phases.append(
             dict(
@@ -178,7 +218,7 @@ def export(run, metrics, out):
                 invocation_start=cursor + t["input"],
                 ready=r["output_ready"],
                 end_including_store=cursor + t["end"],
-                store_role="diagnostic" if name == "res2" else "handoff",
+                store_role="diagnostic" if name == "res2" else ("retained" if resident else "handoff"),
                 **{
                     k: t[k]
                     for k in (
@@ -201,9 +241,10 @@ def export(run, metrics, out):
             )
         )
         cursor += t["end"]
+    retained = sum(row["transfers"].get("retained_inputs", 0) for row in rows.values())
     require(
-        len(transfers) == 169
-        and len(consumers) == 74
+        len(transfers) == 169 and retained in (0, 17)
+        and len(consumers) == (176 + retained if resident else 74)
         and sum(p["additional_wait"] for p in transfers) == data["pure_wait"]
         and cursor == data["total"]["cycles"] + data["diagnostic_readback"],
         "incomplete",
