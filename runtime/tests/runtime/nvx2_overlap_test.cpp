@@ -249,6 +249,26 @@ void test_frozen_leases()
 #else
     require(frozen_page_program(p) && native_page_overlap_supported(p),
             "the first one-edge window or straddling MXM run was rejected");
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    {
+        auto grouped=p;
+        VxmCommand frame;
+        auto &wave=frame.groups.emplace().wave.emplace();
+        wave.slots[0]={true,4,12,{WaveSource::Fp32,16},{},false,true,8};
+        frame.resident.count=23;
+        const unsigned span=wave.last(23,1)+hw::kTileRows+1;
+        auto &words=grouped.native_compute_images.back().words;
+        words=encode_vxm_program_image({{{stop-span,frame,false}}});
+        require(frozen_page_program(grouped) && native_page_overlap_supported(grouped),
+                "drained independent NVX3 frame cannot use HOLD");
+        const CommonOverlapCalendar calendar(grouped);
+        words=encode_vxm_program_image({{{stop-span+1,frame,false}}});
+        require(!native_page_overlap_supported(grouped),"NVX3 guard did not cover last SL");
+        frame.groups.emplace();
+        words=encode_vxm_program_image({{{start,frame,false}}});
+        require(!frozen_page_program(grouped),"unexpected HOLD for broadcast NVX3");
+    }
+#endif
     auto malformed = p;
     --malformed.timelines[1].start_cycle;
     require(!frozen_page_program(malformed) && !native_page_overlap_supported(malformed),

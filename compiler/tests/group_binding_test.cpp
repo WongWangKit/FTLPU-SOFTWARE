@@ -1,0 +1,49 @@
+#include "../src/Dialect/Schedule/Transforms/GroupBinding.hpp"
+#include <cstdlib>
+
+namespace {
+using namespace ftlpu;
+using namespace ftlpu::compiler::schedule::groups;
+
+// A single input crosses seven groups to return a BF16 result on W.E0.
+// A matrix load is injecting toward the outside on the same SR.
+Calendar example(Time load, unsigned byte, bool longRelay) {
+    Calendar c;
+    VxmCommand command;
+    auto &v=command.columns.emplace().columns[0];
+    v.active=v.emit=true;
+    v.op=rtl::VxmOperation::Negate;
+    v.lhs={VxmColumnSource::Stream,0,rtl::Format::Bf16};
+    v.output=rtl::Format::Bf16;
+    v.issue=10;
+    c.frames.push_back({100,command});
+    for (unsigned b=0;b<2;++b) {
+        c.mem.push_back({108,1,0,b,0,32+b,true,1});
+        c.mem.push_back({114,1,1,12+b,0,b,false,4});
+    }
+    c.mem.push_back({load,8,1,0,0,byte,true,1,longRelay});
+    c.schedule();
+    return c;
+}
+
+void reject(Time load, bool longRelay) {
+    try {
+        example(load,0,longRelay);
+    } catch (const std::invalid_argument &e) {
+        if (std::string(e.what()).find("passive output")!=std::string::npos) return;
+    }
+    std::abort();
+}
+} // namespace
+
+int main() {
+    const auto free=example(116,2,true);
+    const auto shared=example(116,0,true);
+    if (free.mem[1].edge()+1<116 || shared.mem[1].edge()+1>=116 ||
+        shared.mem.back().at!=116 || shared.frames.front().start>=free.frames.front().start)
+        std::abort();
+    reject(111,false);
+    // SL0 has enough separation, but later SLs would still collide.
+    example(103,0,false);
+    reject(103,true);
+}

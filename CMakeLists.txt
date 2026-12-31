@@ -34,6 +34,15 @@ set(FTLPU_CMODEL_DIR
     CACHE PATH
     "Path to the FTLPU-CMODEL repository")
 
+option(FTLPU_EXPERIMENTAL_VXM_GROUPS "Compile NVX3 group schedules with a matching CModel" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_GROUPS)
+    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT FTLPU_EXPERIMENTAL_VXM_FP32_IO OR
+       NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/group_wave.hpp")
+        message(FATAL_ERROR "NVX3 requires the group-capable CModel")
+    endif()
+    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_GROUPS=1)
+endif()
+
 option(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL "NVX2 independent EXP/RCP/RSQRT/LOG on all 16 columns" OFF)
 if(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
     if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/column_lut.hpp")

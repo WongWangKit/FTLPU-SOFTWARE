@@ -40,7 +40,8 @@ def measure(folder):
         previous = summary["compute_utilization"]
         return measure_model_compute(folder, summary["runtime"]["output_ready_cycle"],
                                      previous["mxms_per_hemisphere"], previous["macs_per_mxm_cycle"],
-                                     previous["logical_macs_by_op"], vxm_slots=previous.get("vxm_control_slots", 8))  # Legacy summaries.
+                                     previous["logical_macs_by_op"], vxm_slots=previous.get("vxm_control_slots", 8),
+                                     sfu_slots=previous.get("sfu_slots",0))  # Legacy summaries.
     if "hash_columns" in summary and "steps" in summary:
         stages = []
         for stage in summary["steps"]:
@@ -127,7 +128,7 @@ def aggregate(stages, trace_end, ready_interval=None):
 
 
 def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS,cold_duration=False,
-                  trace_name="runtime.pipeline.csv"):
+                  trace_name="runtime.pipeline.csv", sfu_slots=0):
     input_markers = {"C2C.HostInput", "C2C.TableLookup", "C2C.StatePageIn"}
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
@@ -148,7 +149,11 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS
         if not limit:
             raise ValueError(f"No invocation or input transfers in {folder}")
     mxms = [f"MXM.{side}{index}.Compute" for side in ("E","W") for index in range(mxms_per_hemisphere)]
-    units = {name: bytearray(limit) for name in [*mxms, *(f"VXM.C{i}" for i in range(vxm_slots))]}
+    if sfu_slots < 0 or sfu_slots >= vxm_slots:
+        raise ValueError("SFU count must be smaller than total VXM slots")
+    units = {name: bytearray(limit) for name in [*mxms,
+             *(f"VXM.C{i}" for i in range(vxm_slots - sfu_slots)),
+             *(f"VXM.SFU{i}" for i in range(sfu_slots))]}
     invocation = bytearray(limit)
     page_wait = bytearray(limit)
     masks = {**units, "Session.Invocation":invocation, "ICU.PageReadyWait":page_wait}
@@ -160,7 +165,7 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS
                 event_start = int(row["start"])
                 first_input = event_start if first_input is None else min(first_input,event_start)
             if name not in masks:
-                if re.fullmatch(r"MXM\.[EW]\d+\.Compute|VXM\.C\d+", name):
+                if re.fullmatch(r"MXM\.[EW]\d+\.Compute|VXM\.(?:C|SFU)\d+", name):
                     raise ValueError(f"Compute resource outside configured topology: {name}")
                 continue
             start, end = int(row["start"]), int(row["end"])
@@ -194,7 +199,7 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS
         # Stage summaries store elapsed cold cycles, while the trace uses
         # absolute coordinates. Most stage traces start at cycle zero.
         result = measure_trace(folder,first_input+limit,mxms_per_hemisphere=mxms_per_hemisphere,
-                               vxm_slots=vxm_slots,trace_name=trace_name)
+                               vxm_slots=vxm_slots,trace_name=trace_name,sfu_slots=sfu_slots)
         wall = result["input_to_output_ready"]
         result.update(period_cycles=limit,mxm=wall["mxm"],vxm=wall["vxm"])
         result["compute_window"]["outside_invocation_cycles"] -= first_input
@@ -234,11 +239,39 @@ def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS
         count=sum((bits & live).bit_count() for name,bits in issue_bits.items() if name.startswith(key))
         compute_window[key.lower()+"_slot_cycles"]=count
         compute_window[key.lower()]=count/(capacity*duration) if duration else None
+    total_window = occupancy_window(active,first_input,limit)
+    if sfu_slots:
+        for name, prefix, slots in (("alu", "VXM.C", vxm_slots-sfu_slots), ("sfu", "VXM.SFU", sfu_slots)):
+            data = [bits for key,bits in issue_bits.items() if key.startswith(prefix)]
+            for window, counts in ((compute_window, [(bits & live).bit_count() for bits in data]),
+                                   (total_window, [bits.bit_count() for bits in data])):
+                window[name+"_slot_cycles"]=sum(counts)
+                window[name]=sum(counts)/(window["cycles"]*slots) if window["cycles"] else None
     simultaneous = issue_bits[mxms[0]]
     for name in mxms[1:]:
         simultaneous &= issue_bits[name]
+    vector_masks = [v for k,v in units.items() if k.startswith("VXM.")]
+    histogram = {}
+    split = {}
+    for row in zip(*vector_masks):
+        busy = sum(row)
+        histogram[busy] = histogram.get(busy,0)+1
+        if sfu_slots and busy:
+            functions = sum(row[-sfu_slots:])
+            key = f"{busy-functions}+{functions}"
+            split[key] = split.get(key,0)+1
+    matrices = vectors = 0
+    for name,bits in issue_bits.items():
+        if name.startswith("MXM."):
+            matrices |= bits
+        else:
+            vectors |= bits
     return dict(period_cycles=limit, active=active, vxm_issue_runs=vxm_runs, compute_window=compute_window,
-                input_to_output_ready=occupancy_window(active,first_input,limit),
+                vxm_simultaneous_slots=histogram, vxm_alu_sfu_cycles=split,
+                vxm_compute_cycles=vectors.bit_count(),
+                vxm_with_mxm_cycles=(matrices & vectors).bit_count(),
+                vxm_without_mxm_cycles=(vectors & ~matrices).bit_count(),
+                input_to_output_ready=total_window,
                 all_mxms_compute_cycles=simultaneous.bit_count(),
                 mxm=sum(v for k,v in active.items() if k.startswith("MXM"))/(len(mxms)*limit),
                 vxm=sum(v for k,v in active.items() if k.startswith("VXM"))/(vxm_slots*limit))
@@ -260,12 +293,12 @@ def net_mxm_budget(usage, minimum_percent):
 
 
 def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_per_mxm_cycle,
-                          logical_macs_by_op, *, vxm_slots=LPU32_VXM_SLOTS):
+                          logical_macs_by_op, *, vxm_slots=LPU32_VXM_SLOTS, sfu_slots=0):
     """Record runtime slot occupancy and logical model MACs per available peak MAC."""
     if macs_per_mxm_cycle < 1 or mxms_per_hemisphere < 1 or any(v < 0 for v in logical_macs_by_op.values()):
         raise ValueError("invalid MXM capacity or logical MAC count")
     usage = measure_trace(folder, output_ready_cycle, mxms_per_hemisphere=mxms_per_hemisphere,
-                          vxm_slots=vxm_slots)
+                          vxm_slots=vxm_slots,sfu_slots=sfu_slots)
     active = usage["active"]
     mxm_count = sum(key.startswith("MXM.") for key in active)
     useful_macs = sum(logical_macs_by_op.values())
@@ -285,6 +318,8 @@ def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_
                  issued_peak_macs=issued_macs,
                  mxm_useful_fraction_when_issued=useful_macs/issued_macs if issued_macs else None,
                  mxm_useful_mac_utilization=useful_macs/available_macs)
+    if sfu_slots:
+        usage["sfu_slots"]=sfu_slots
     return usage
 
 

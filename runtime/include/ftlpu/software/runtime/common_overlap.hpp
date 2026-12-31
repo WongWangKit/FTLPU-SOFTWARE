@@ -102,6 +102,37 @@ public:
                         const auto decoded = decode_vxm_program_image(image.words);
                         for (const auto& run : decoded.first.runs) {
                             // Only uses before the final stop need C2C reservations.
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+                            if (run.command.groups && run.start <= mixed_floors_.rbegin()->first) {
+                                const auto& groups=*run.command.groups;
+                                if (!groups.wave) throw std::invalid_argument("broadcast NVX3 has no page lease");
+                                const auto& r=run.command.resident;
+                                const auto count=r.count*(run.per_token?decoded.second:1u);
+                                const auto last=std::uint64_t(run.start)+groups.wave->last(count,r.interval);
+                                std::set<unsigned> bytes,wide;
+                                // C2C leases the union of both sides of a byte track.
+                                for (const auto& c:groups.wave->slots) {
+                                    if (!c.active) continue;
+                                    for (auto arg:{c.lhs,c.rhs}) if (arg.stream()) {
+                                        const bool fp32=arg.kind==WaveSource::Fp32;
+                                        for (unsigned b=0;b<(fp32?4u:2u);++b) {
+                                            const auto sr=2*(arg.index%16)+b;
+                                            bytes.insert(sr);
+                                            if (fp32) wide.insert(sr);
+                                        }
+                                    }
+                                    if (c.emit) for (unsigned b=0;b<(c.bf16?2u:4u);++b)
+                                        bytes.insert(2*(c.destination%8)+b);
+                                }
+                                for (auto sr:bytes) {
+                                    if (sr>=streams_) throw std::invalid_argument("invalid NVX3 SR lease");
+                                    if (canTimeColumns) columnUses[sr].add(run.start,last);
+                                    else if (frozen_ && wide.size()==streams_) stream_issues_[sr].add(run.start,last);
+                                    else reserve(sr,1);
+                                }
+                                continue;
+                            }
+#endif
                             if (!run.command.columns || run.start > mixed_floors_.rbegin()->first)
                                 continue;
                             // A full-width FP32 frame uses every return lane.

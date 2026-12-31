@@ -615,7 +615,8 @@ try {
     std::size_t nativeWords = 0;
     for (const auto& native : program.native_compute_images) {
         const bool mxm = native.kind == ftlpu::software::runtime::NativeComputeImage::Kind::Mxm;
-        const std::string format = mxm ? "NMX2" : "NVX1";
+        const std::string format = mxm ? "NMX2" :
+            native.words.at(0)==0x3358564eu ? "NVX3" : "NVX1";
         const auto file = format + "_" + std::to_string(native.unit) + ".bin";
         std::ofstream image(outputDirectory / file, std::ios::binary | std::ios::trunc);
         image.exceptions(std::ios::badbit | std::ios::failbit);
@@ -662,7 +663,21 @@ try {
         for (unsigned q = 0; q < 8; ++q) csv << ",Q" << q;
         for (unsigned q = 0; q < 8; ++q) csv << ",immediate" << q;
         csv << ",phase,task_rows";
-        if (hasColumns) csv << ",isa,word_offset,word_count";
+        const bool grouped=words.front()==0x3358564eu;
+        if (hasColumns || grouped) csv << ",isa,word_offset,word_count";
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+        ftlpu::WaveTable templates;
+        std::ofstream groups;
+        if (grouped) {
+            groups.exceptions(std::ios::badbit | std::ios::failbit);
+            groups.open(outputDirectory/"vxm_groups.csv",std::ios::trunc);
+            groups << "pc,accept_cycle,group,slot,operation,issue_offset,retire_offset,output_format,"
+                      "emit,output_hemisphere,output_byte,output_offset,repeat,interval,feedback";
+            for (const char *port:{"lhs","rhs"})
+                for (const char *key:{"source","index","bits","sample_offset"}) groups << ',' << port << '_' << key;
+            groups << '\n';
+        }
+#endif
         csv << '\n';
         std::size_t offset = headerWords;
         for (std::size_t pc = 0; pc < resident.runs.size(); ++pc) {
@@ -670,6 +685,42 @@ try {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
             const auto& run = resident.runs[pc];
             const auto& cmd = run.command;
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+            if (cmd.groups) {
+                auto &g=*cmd.groups;
+                auto &r=cmd.resident;
+                ftlpu::WaveWords desc;
+                unsigned mask=g.heads;
+                if (g.wave) {
+                    const auto &p=*g.wave;
+                    mask=ftlpu::wave_words(p).front();
+                    ftlpu::encode_wave(desc,templates,p,r.count,r.interval,run.per_token);
+                    for (unsigned i=0;i<24;++i) {
+                        auto &c=p.slots[i];
+                        if (!c.active) continue;
+                        constexpr const char *names[]={"Bypass","Add","Subtract","Multiply","Negate","Max",
+                                                        "Exp","Reciprocal","Rsqrt","Log"};
+                        groups << pc << ',' << run.start << ',' << p.group(i) << ',' << i << ',' << names[c.opcode]
+                               << ',' << c.issue << ',' << c.retire() << ',' << (c.bf16?"BF16":"FP32") << ',' << c.emit;
+                        if (c.emit) groups << ',' << (c.destination/8?"W":"E") << ',' << 2*(c.destination%8)
+                                           << ',' << p.output(i);
+                        else groups << ",,,";
+                        groups << ',' << r.count*(run.per_token?taskRows:1u) << ',' << r.interval << ',' << c.feedback(i);
+                        for (auto a:{c.lhs,c.rhs}) {
+                            constexpr const char *src[]={"None","BF16","FP32","Result","Immediate","Original"};
+                            groups << ',' << src[unsigned(a.kind)] << ',' << a.index << ',' << a.bits << ',';
+                            if (a.stream()) groups << p.sample(i,a);
+                        }
+                        groups << '\n';
+                    }
+                } else ftlpu::encode_vxm_groups(desc,g,r.count,r.interval,run.per_token);
+                csv << ',' << run.start << ',' << run.per_token << ",," << mask << ',' << r.count << ',' << r.interval << ",2";
+                for (unsigned k=0;k<18;++k) csv << ',';
+                csv << ',' << taskRows << ",NVX3," << offset << ',' << desc.size()+1 << '\n';
+                offset+=desc.size()+1;
+                continue;
+            }
+#endif
             if (cmd.columns) {
                 const auto& p = *cmd.columns;
                 const auto size = ftlpu::vxm_column_record_words(p);

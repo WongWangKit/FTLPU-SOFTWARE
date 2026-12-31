@@ -291,6 +291,15 @@ struct RuntimeExecutionTrace::InstructionDetails {
                                        "Original","Auxiliary","Accumulator"};
         std::ostringstream out;
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+        if (c.groups) {
+            auto count=r.count*(run->per_token?vxm_rows:1);
+            out << "params=template isa=NVX3 compute=FP32 repeat=" << count
+                << " interval=" << r.interval << " last_result_offset="
+                << VxmGroupTiming::last(*c.groups,count,r.interval);
+            return out.str();
+        }
+#endif
         if (c.columns) {
             const auto& p2 = *c.columns;
             const auto count = r.count * (run->per_token ? (t ? t->task.valid_rows : vxm_rows) : 1);
@@ -585,6 +594,13 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
             const auto& out = tile.output();
             busy += !tile.idle();
 #endif
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+            if (vxm.grouped()) {
+                consumed += bool(vxm.group_inputs(t,Hemisphere::East) | vxm.group_inputs(t,Hemisphere::West));
+                results += !vxm.outputs_at(t).empty();
+                continue;
+            }
+#endif
             consumed += std::ranges::any_of(out.consume, [](bool v) { return v; });
             results += std::ranges::any_of(out.valid, [](bool v) { return v; });
             // Required is the pre-edge request. Consume is the actual
@@ -612,19 +628,23 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const auto start = log.find(" SL=0 load=");
     if (start != std::string_view::npos) {
         const auto edge = log.substr(start, log.find('\n', start) - start);
+        const bool groups = log.find("NVX3 cycle=")!=std::string_view::npos;
         const bool columns = edge.find(" columns=1") != std::string_view::npos;
         if (edge.find("load=1") != std::string_view::npos) {
-            if (cycle > 0)
+            if (groups)
+                record_interval(cycle,cycle+1,"VXM.Command","NVX3_COMMAND stage=accept evidence=observed",
+                                1,true,details_ ? details_->vector_command(system) : std::string{});
+            else if (cycle > 0)
                 record_interval(cycle - 1, cycle, "VXM.Command",
                     columns ? "NVX2_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one"
                             : "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
                     details_ ? details_->vector_command(system) : std::string{});
-            emit("VXM.Configure", "configure", columns ? "NVX2_CONFIGURE" : "NVX1_CONFIGURE", "evidence=observed sl=0");
+            emit("VXM.Configure", "configure", groups ? "NVX3_CONFIGURE" : columns ? "NVX2_CONFIGURE" : "NVX1_CONFIGURE", "evidence=observed sl=0");
         }
         if (edge.find("execute=1") != std::string_view::npos)
-            emit("VXM.Execute", "execute", columns ? "NVX2_EXECUTE" : "NVX1_EXECUTE", "evidence=observed sl=0");
+            emit("VXM.Execute", "execute", groups ? "NVX3_EXECUTE" : columns ? "NVX2_EXECUTE" : "NVX1_EXECUTE", "evidence=observed sl=0");
         if (edge.find("done=1") != std::string_view::npos)
-            emit("VXM.Done", "done", columns ? "NVX2_DONE" : "NVX1_DONE", "evidence=observed sl=0");
+            emit("VXM.Done", "done", groups ? "NVX3_DONE" : columns ? "NVX2_DONE" : "NVX1_DONE", "evidence=observed sl=0");
     }
     if (!log.empty()) vxm_log_.str({});
 }
@@ -703,6 +723,11 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     ) {
         if (!system.vxm_unit().command_ready())
             record("VXM.CommandBusy", "native command port unavailable after tick");
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+        const auto special = system.vxm_unit().sfu_stages(0);
+        for (unsigned i=0;i<8;++i)
+            if (special & (1u<<i)) record("VXM.SFU"+std::to_string(i),"native arithmetic SL0");
+#endif
         const auto arithmetic = arithmetic_mask(system);
         for (unsigned stage = 0; stage < hw::kVxmAluCount; ++stage)
             if (arithmetic & (1u << stage))

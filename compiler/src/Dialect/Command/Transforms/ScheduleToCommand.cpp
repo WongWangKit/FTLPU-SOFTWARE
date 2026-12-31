@@ -367,6 +367,30 @@ void lower_native_vxm_frames(mlir::OpBuilder& builder, mlir::Location loc,
             command.resident.accumulate = reduce;
             command.resident.output_each = stream;
         }
+        if (op->hasAttr("ftlpu.group_program")) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+            auto attr=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.group_program");
+            if (!attr || op->hasAttr("ftlpu.column_program") || op.getFrames()!=1 || op.getGlobalWord() || op.getActiveMask() ||
+                mask || !command.resident.output_each || !immediate ||
+                llvm::any_of(local,[](auto x){return x!=0;}) ||
+                llvm::any_of(*immediate,[](auto x){return x!=0;}))
+                throw std::invalid_argument("invalid VXM group domain");
+            auto a=attr.asArrayRef();
+            auto decoded=decode_vxm_program_image(std::vector<uint32_t>(a.begin(),a.end()));
+            if (decoded.second!=1 || decoded.first.runs.size()!=1)
+                throw std::invalid_argument("expected one group program");
+            auto &run=decoded.first.runs.front();
+            if (run.start || run.per_token || !run.command.groups || !run.command.groups->wave ||
+                run.command.resident.count!=command.resident.count ||
+                run.command.resident.interval!=command.resident.interval ||
+                op.getFrameInterval()<=VxmGroupTiming::last(*run.command.groups,
+                    command.resident.count,command.resident.interval)+hw::kTileRows)
+                throw std::invalid_argument("inconsistent group timing");
+            command=run.command;
+#else
+            throw std::invalid_argument("experimental VXM group target required");
+#endif
+        }
         if (op->hasAttr("ftlpu.column_program")) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
             auto attr=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");

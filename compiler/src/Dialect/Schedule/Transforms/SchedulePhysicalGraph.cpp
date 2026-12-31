@@ -1,5 +1,8 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "PhysicalStreamContext.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+#include "GroupBinding.hpp"
+#endif
 #include "CompactWeightStripe.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/hold_page_traffic.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/projection_transfer.hpp"
@@ -39,6 +42,7 @@ public:
 #include "ProjectionCapturePipeline.inc"
 #include "ElasticPageCuts.inc"
 #include "TerminalActivationOverlap.inc"
+#include "GroupSchedule.inc"
 #include "ScheduleStreamRegions.inc"
 };
 } // namespace

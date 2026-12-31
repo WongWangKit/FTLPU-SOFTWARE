@@ -45,6 +45,15 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
             for (const auto& run : vxm.runs) {
                 const auto& cmd = run.command.resident;
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+                if (run.command.groups) {
+                    const auto count = cmd.count * (run.per_token ? rows : 1u);
+                    const auto &g = *run.command.groups;
+                    visit(g.wave ? "NVX3" : "NVX3-broadcast", image.unit, std::uint64_t(run.start),
+                          std::uint64_t(run.start) + VxmGroupTiming::last(g, count, cmd.interval));
+                    continue;
+                }
+#endif
                 if (run.command.columns) {
                     // The common drain guard already includes superlane skew.
                     // The final execute pulse may precede the last ALU by
@@ -111,6 +120,11 @@ inline const BinaryTimeline* common_page_window(const BinaryProgram& program,
     return selected;
 }
 
+inline bool timed_vector_program(std::string_view kind)
+{
+    return kind == "NVX2" || kind == "NVX3";
+}
+
 // The one-edge window encodes a HOLD before the next logical issue, not
 // a drained ingress. Recognize only a complete experimental page table.
 // The compiler asks this question before setting transport_overlap_protocol.
@@ -125,12 +139,13 @@ inline bool frozen_page_program(const BinaryProgram& program)
             return false;
     for (const auto& use : program.weight_page_uses)
         if (!use.runtime_prefetch || !common_page_window(program, use)) return false;
-    bool mxm = false, nvx2 = false;
+    bool mxm = false, timed = false, broadcast = false;
     visit_native_issue_windows(program, [&](std::string_view kind, auto, auto, auto) {
         mxm |= kind == "NMX2";
-        nvx2 |= kind == "NVX2";
+        timed |= timed_vector_program(kind);
+        broadcast |= kind == "NVX3-broadcast";
     });
-    return mxm && nvx2;
+    return mxm && timed && !broadcast;
 #else
     (void)program;
     return false;
@@ -159,7 +174,7 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
     bool valid = true;
     auto first_vector = std::numeric_limits<std::uint64_t>::max();
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX2") {
+        if (std::string_view(kind) != "NMX2") {
             first_vector = std::min(first_vector, begin);
             return;
         }
@@ -197,17 +212,17 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
     }
     if (floors.size() < 2 && !frozen) return {};
     bool valid = true, mxm = false;
-    // NVX2 validates all columns and fixed issue times, including the
+    // NVX2 and independent NVX3 validate all slots and fixed issue times, including the
     // last result. It neither waits for data nor retries a failed read.
     // NVX1 can stall, so its presence still serializes the entire epoch.
     // Both kinds must respect the guard and stop-to-ready exclusion.
     std::set<std::uint64_t> vectors, untimed;
     bool timedColumns=false;
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1") {
+        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX3-broadcast") {
             vectors.insert(begin);
             untimed.insert(begin);
-        } else if (std::string_view(kind) == "NVX2") {
+        } else if (timed_vector_program(kind)) {
             vectors.insert(begin);
             timedColumns=true;
         } else mxm = true;
@@ -215,10 +230,10 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         const auto next = floors.upper_bound(begin);
         if (next == floors.end()) return;
         // Only deterministic NMX2 descriptors may straddle a held edge.
-        // Keep the binary's all-superlane NVX2 exclusion and the legacy
+        // Keep the binary's all-superlane vector exclusion and the legacy
         // backpressure guard for NVX1, including very early first stops.
         if (frozen && std::string_view(kind) == "NMX2") return;
-        const auto tail = frozen && std::string_view(kind) == "NVX2"
+        const auto tail = frozen && timed_vector_program(kind)
             ? std::uint64_t(program.hardware.tile_rows) : guard;
         if (next->first <= tail || last >= next->first - tail) valid = false;
     });

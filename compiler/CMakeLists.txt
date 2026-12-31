@@ -1612,6 +1612,11 @@ file(GLOB FTLPU_CONNECTED_GRAPH_HEADERS CONFIGURE_DEPENDS
 set_property(SOURCE src/Dialect/Kernel/Transforms/LogicalKernelGraphToSchedule.cpp
     src/Dialect/Schedule/Transforms/SchedulePhysicalGraph.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${FTLPU_CONNECTED_GRAPH_HEADERS}")
+if(FTLPU_EXPERIMENTAL_VXM_GROUPS)
+    add_executable(ftlpu_group_binding_test tests/group_binding_test.cpp)
+    target_link_libraries(ftlpu_group_binding_test PRIVATE ftlpu_native_codegen)
+    add_test(NAME ftlpu_group_binding_test COMMAND ftlpu_group_binding_test)
+endif()
 add_executable(ftlpu_physical_resource_calendar_test tests/physical_resource_calendar_test.cpp)
 target_compile_features(ftlpu_physical_resource_calendar_test PRIVATE cxx_std_20)
 add_test(NAME ftlpu_physical_resource_calendar_test COMMAND ftlpu_physical_resource_calendar_test)
