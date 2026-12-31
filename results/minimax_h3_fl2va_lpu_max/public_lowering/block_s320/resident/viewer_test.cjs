@@ -20,7 +20,16 @@ async function main() {
     page.on('pageerror', err => errors.push(err.message));
     await page.route(/^https?:/, route => route.abort());
     const manifest = read('summary.json');
-    const views = Object.values(read('ranges.json'));
+    const focused = read('focus.json');
+    assert.equal(focused.pipeline_sha256, manifest.pipeline_sha256);
+    const main = read('ranges.json'), extra = read('viewer-ranges.json');
+    const entries = Object.values(focused.windows);
+    for (const item of entries) {
+      assert.deepEqual(extra[item.label], [item.start, item.end]);
+      assert.equal(item.end - item.start, item.net + item.pure_wait);
+    }
+    assert.deepEqual(Object.entries(extra).slice(0, Object.keys(main).length), Object.entries(main));
+    const views = Object.values(extra);
     const stages = Object.entries(manifest.packages);
     const evidence = {browser: browser.version(), file: digest(file), views: []};
     let viewer = pathToFileURL(file).href;
@@ -33,8 +42,10 @@ async function main() {
       viewer = href;
       evidence.board_link = true;
     }
-    await page.goto(viewer, {waitUntil:'load', timeout:90000});
-    await page.waitForFunction(() => document.body.dataset.traceReady != null, null, {timeout:150000});
+    const first = entries[0];
+    const anchorURL = item => viewer.split('#')[0] + '#range=' + item.start + '-' + item.end;
+    await page.goto(anchorURL(first), {waitUntil: 'load', timeout: 180000});
+    await page.waitForFunction(() => document.body.dataset.traceReady != null, null, {timeout:360000});
     assert.equal(await page.locator('body').getAttribute('data-trace-ready'), 'true');
     assert.equal(await page.locator('#traceRanges option').count(), views.length + 1);
     const metrics = await page.locator('#traceWindowMetrics table').innerText();
@@ -42,6 +53,23 @@ async function main() {
       assert.ok(metrics.includes(t.cycles.toLocaleString('en-US')));
       for (const field of ['mxm','vxm','mac']) assert.ok(metrics.includes((t[field] * 100).toFixed(3) + '%'));
     }
+    const waitRange = async ({start,end}) => {
+      await page.waitForFunction(([a,b]) => state.viewStart === a && state.viewEnd === b,
+        [start,end], {timeout:15000});
+    };
+    await waitRange(first);
+    evidence.bookmarks = [];
+    for (const item of entries) {
+      await page.goto(anchorURL(item));
+      await waitRange(item);
+      const choice = await page.locator('#traceRanges option:checked').textContent();
+      assert.equal(choice, item.label);
+      evidence.bookmarks.push([choice,item.start,item.end]);
+    }
+    await page.goto(viewer.split('#')[0] + '#range=1-999999999');
+    await waitRange(entries.at(-1));
+    await page.goto(viewer.split('#')[0] + '#');
+    await page.waitForFunction(() => document.querySelector('#traceRanges').selectedIndex === 0);
     for (let i = 0; i <= views.length; ++i) {
       if (i) await page.locator('#traceRanges').selectOption({index:i});
       const item = await page.evaluate(async () => {

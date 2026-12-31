@@ -1,54 +1,54 @@
 {
   "Norm 1 + AdaLN": [
     0,
-    16282
+    16222
   ],
   "56-head Joint Attention + O": [
-    16282,
-    233569
+    16222,
+    232898
   ],
   "Gated residual 1": [
-    233569,
-    235863
+    232898,
+    235143
   ],
   "Norm 2 + AdaLN": [
-    235863,
-    244470
+    235143,
+    243347
   ],
   "W1 + SwiGLU + W2": [
-    244470,
-    502694
+    243347,
+    501180
   ],
   "Gated residual 2": [
-    502694,
-    505585
+    501180,
+    503856
   ],
   "Norm 1 + AdaLN · execution": [
     8852,
-    16282
+    16222
   ],
   "56-head Joint Attention + O · execution": [
-    22390,
-    233569
+    22558,
+    232898
   ],
   "Gated residual 1 · execution": [
-    233908,
-    235863
+    233236,
+    235143
   ],
   "Norm 2 + AdaLN · execution": [
-    236837,
-    244470
+    235961,
+    243347
   ],
   "W1 + SwiGLU + W2 · execution": [
-    252252,
-    502694
+    250753,
+    501180
   ],
   "Gated residual 2 · execution": [
-    503045,
-    505585
+    501645,
+    503856
   ],
   "Final readback": [
-    505585,
-    540141
+    503856,
+    538560
   ]
 }

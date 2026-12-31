@@ -4,7 +4,7 @@
 
 ## 版本与输入
 
-- 本页对应方案 138。编译器代码 `7d9b3d723b25a0682348075f06dd0904105ea5c3`，运行时 `02d4427ebc41a3c4acc65b1bc0d444ed46f1d423`。实际程序、runner、模型来源、合成输入及每个输出的摘要在 [ledger.json](ledger.json)、[launch.json](launch.json) 与 [import-audit.json](import-audit.json)。复现时路径不同会改变部分调试元数据。
+- 本页对应方案 149。编译器代码 `e5211adb697e32946a7149aaf97a61a51bf256ce`，运行时 `02d4427ebc41a3c4acc65b1bc0d444ed46f1d423`。实际程序、runner、模型来源、合成输入及每个输出的摘要在 [ledger.json](ledger.json)、[launch.json](launch.json) 与 [import-audit.json](import-audit.json)。复现时路径不同会改变部分调试元数据。
 - 仿真器固定为 2026-12-30 的 ranges 加速版 `59823c2ba58273f88c12d5eda4376e21bbf4686f`，使用 `config/ftlpu-max-fifo32.json`，SHA-256 为 `6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3`。核对新的运行没有混入其他目标生成的头文件。
 - 使用 [原复现步骤中的固定文件、环境与金标构建](../REPRO.md) 取得同版本官方分片、`$R/fixture`、`$R/ref` 与 `$R/official-layer.json`。使用下列命令替换原“编译和装包”及其后的执行步骤。仅比较相同输入和硬件配置的运行，保持环境中无额外 `FTLPU_*` 覆盖。W8 矩阵和向量输入从源权重及固定表导入，动态激活在链接后由前一包提供。
 - Windows 上使用同样的 MSVC Release＋MLIR 构建。下列 PowerShell 在 SOFTWARE 根目录运行，沿用上述 `$test`、`$A`、`$T`、`$B`、`$M`。保留新建的独立结果目录，遇到非零返回值立即停止。
@@ -48,7 +48,7 @@ cmp off/res2/output0.bin run1/res2/output0.bin
 cmp run1/res2/output0.bin diag1/res2/output0.bin
 ```
 
-`run1` 给出正式计时、实际流水和 ICU。仅在 `diag1` 逐段取得中间值，两次均要得到相同最终输出。额外读取不能用于计时。加速版构建目录为 `gpu01:~/timesintelli/h3-block-1230-ranges/wave38`。计时和诊断的起止、秒数和归档摘要见 [ledger.json](ledger.json) 的方案 138。
+`run1` 给出正式计时、实际流水和 ICU。仅在 `diag1` 逐段取得中间值，两次均要得到相同最终输出。额外读取不能用于计时。加速版构建目录为 `gpu01:~/timesintelli/h3-block-1230-ranges/wave38`。计时和诊断的起止、秒数和归档摘要见 [ledger.json](ledger.json) 的方案 149。
 
 ## 核算与查看
 
@@ -66,8 +66,12 @@ python -B "$A/review.py" --run $run --diagnostic "$r/diag1" --ref "$R/ref" --off
 python -B "$A/timeline.py" --run $run --measured "$r/summary.json" --out "$r"
 python -B "$report/modulation.py" $r $P "$r/measured-modulation.json"
 python -B "$report/transition.py" $r $P "$r/transition.json"
+python -B "$report/held.py" $r $P "$r/held.json"
+python -B "$report/receivers.py" $r "$r/receivers"
+python -B "$report/terminal.py" $r $P "$r/terminal.json"
+python -B "$report/focus.py" $r
 python -B tools/pipeline_viewer/standalone.py "$r/runtime.pipeline.csv" "$r/pipeline.html" `
-  --title "H3 · S320 · SRAM" --ranges "$r/ranges.json" --metrics "$r/summary.json"
+  --title "H3 · S320 · SRAM" --ranges "$r/viewer-ranges.json" --metrics "$r/summary.json"
 node tools/pipeline_viewer/standalone_test.cjs "$r/runtime.pipeline.csv"
 ```
 
@@ -75,11 +79,12 @@ node tools/pipeline_viewer/standalone_test.cjs "$r/runtime.pipeline.csv"
 
 ```powershell
 $w = "D:/ftlpu-test-archive/h3-block-1229"
-python -B "$report/ledger.py" $w "$report/cases.json" "$R/ledger.json" --selected 138
-python -B "$report/verify_ranges.py" $w "$R/ranges-qualification.json" 134=23 135=26 136=29 137 138 139=138
+python -B "$report/ledger.py" $w "$report/cases.json" "$R/ledger.json" --selected 149
+python -B "$report/verify_ranges.py" $w "$R/ranges-qualification.json" 134=23 135=26 136=29 137 138 139=138 143 146 149
+python -B "$report/page_changes.py" $w "$R/page-changes.csv" 138 143 146 149
 python -B tools/model_status/status.py validate
 python -B tools/model_status/status.py build
 node "$report/viewer_test.cjs" $report "$R/viewer-check.json" "$S/out/model-status/index.html"
 ```
 
-浏览器测试需要 Playwright 和本机 Edge，`NODE_PATH` 和 `EDGE_EXE` 指向对应安装。检查看板链接、完整时间轴、各段计算区间与诊断区间，并重新导出 CSV 对比摘要。
+看板生成需要已安装 openpyxl 的 Python。浏览器测试需要 Playwright 和本机 Edge，`NODE_PATH` 和 `EDGE_EXE` 指向对应安装。检查看板链接、完整时间轴、各段计算区间与诊断区间，并重新导出 CSV 对比摘要。

@@ -61,6 +61,22 @@ async function loadEmbedded() {
     state.scrollY = 0;
     drawAll();
   };
+  // Bookmarks can select only an interval embedded with this trace.
+  const applyBookmark = () => {
+    if (ranges.disabled || state.fileName !== embeddedName) return;
+    const match = /^#range=([0-9]+)-([0-9]+)$/.exec(location.hash);
+    if (!match && location.hash) return;
+    const selected = match ? Array.from(ranges.options).find(option => {
+      const bounds = JSON.parse(option.value);
+      return bounds && bounds[0] === Number(match[1]) && bounds[1] === Number(match[2]);
+    }) : ranges.options[0];
+    if (selected && !selected.selected) {
+      selected.selected = true;
+      ranges.onchange();
+    }
+  };
+  window.addEventListener("hashchange", applyBookmark);
+  applyBookmark();
   document.querySelector("#traceExport").onclick = async (event) => {
     const button = event.currentTarget;
     button.disabled = true;

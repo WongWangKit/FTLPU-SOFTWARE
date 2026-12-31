@@ -1,5 +1,5 @@
 {
-  "measured": "e297f8ab7ac4618e4056afabcef812c93f1ad23ac4ccfce501a779ace9ef319d",
+  "measured": "16db85fd22c5b36f1550c829b4bc2aba4e1febfdf176e57fb6a86ecc26bd8def",
   "sequence": [
     32,
     32,
@@ -20,21 +20,21 @@
         "input": 8852,
         "host_input": 8852,
         "ddr_load": 0,
-        "invocation": 7430,
-        "ready": 16282,
+        "invocation": 7370,
+        "ready": 16222,
         "store": 0,
-        "end": 16282,
+        "end": 16222,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7430,
+        "net": 7370,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
         "vxm_ticks": 4846,
-        "vxm_busy": 5736,
+        "vxm_busy": 5676,
         "simultaneous": 0,
-        "net_idle": 2584,
+        "net_idle": 2524,
         "sxm_ticks": 4404
       },
       "packing": {
@@ -57,24 +57,24 @@
         "W": 2240
       },
       "timing": {
-        "input": 339,
-        "host_input": 339,
+        "input": 338,
+        "host_input": 338,
         "ddr_load": 0,
-        "invocation": 1955,
-        "ready": 2294,
+        "invocation": 1907,
+        "ready": 2245,
         "store": 0,
-        "end": 2294,
+        "end": 2245,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 1955,
+        "net": 1907,
         "mxm_slots": 0,
         "vxm_slots": 10880,
         "mxm_ticks": 0,
         "vxm_ticks": 1620,
-        "vxm_busy": 1833,
+        "vxm_busy": 1785,
         "simultaneous": 0,
-        "net_idle": 335,
+        "net_idle": 287,
         "sxm_ticks": 0
       },
       "packing": {
@@ -97,25 +97,25 @@
         "W": 8960
       },
       "timing": {
-        "input": 974,
-        "host_input": 974,
+        "input": 818,
+        "host_input": 818,
         "ddr_load": 0,
-        "invocation": 7633,
-        "ready": 8607,
+        "invocation": 7386,
+        "ready": 8204,
         "store": 0,
-        "end": 8607,
+        "end": 8204,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7633,
+        "net": 7386,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
-        "vxm_ticks": 4846,
-        "vxm_busy": 5737,
+        "vxm_ticks": 4852,
+        "vxm_busy": 5682,
         "simultaneous": 0,
-        "net_idle": 2787,
-        "sxm_ticks": 4704
+        "net_idle": 2534,
+        "sxm_ticks": 4428
       },
       "packing": {
         "groups": {
@@ -137,32 +137,31 @@
         "E": 3200
       },
       "timing": {
-        "input": 351,
-        "host_input": 351,
+        "input": 465,
+        "host_input": 465,
         "ddr_load": 0,
-        "invocation": 2540,
-        "ready": 2891,
-        "store": 34556,
-        "end": 37447,
+        "invocation": 2211,
+        "ready": 2676,
+        "store": 34704,
+        "end": 37380,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 2540,
+        "net": 2211,
         "mxm_slots": 0,
         "vxm_slots": 10880,
         "mxm_ticks": 0,
-        "vxm_ticks": 1560,
-        "vxm_busy": 2246,
+        "vxm_ticks": 1482,
+        "vxm_busy": 1931,
         "simultaneous": 0,
-        "net_idle": 980,
+        "net_idle": 729,
         "sxm_ticks": 0
       },
       "packing": {
         "groups": {
-          "2": 2,
-          "4": 16
+          "4": 17
         },
-        "terminal_frames": 18,
+        "terminal_frames": 17,
         "word_rows": 5440
       }
     }

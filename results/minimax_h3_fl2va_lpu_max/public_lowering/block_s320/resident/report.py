@@ -88,6 +88,25 @@ def report():
     add(table(["阶段", "含外存", "装载", "纯等页", "净拍", "实际同算", "净双空闲"], rows))
     add("[逐段利用率](phases.csv) · [逐页停点和等待](pages.csv) · [交接](links.csv) · "
         "[物理读写核对](mem.json) · [误差明细](check.json) · [权重和输入](import-audit.json)")
+    if (root / "focus.json").exists():
+        focus = read("focus.json")
+        check(focus["pipeline_sha256"] == meta["pipeline_sha256"], "different focus trace")
+        sections.append("## 在 Pipeline Viewer 查看两处衔接")
+        rows = []
+        for key, r in focus["windows"].items():
+            start, end = r["start"], r["end"]
+            check(r["net"] + r["pure_wait"] == end - start, "subwindow length")
+            rows.append([f'[{r["label"]}](pipeline.html#range={start}-{end})', f'[{start}, {end})',
+                         f'{end-start:,}', f'{r["pure_wait"]:,}', f'{r["net"]:,}',
+                         f'{r["mxm_total"]:.2%} / {r["mxm_net"]:.2%}',
+                         f'{r["vxm_total"]:.2%} / {r["vxm_net"]:.2%}'])
+        add(table(["区间", "实际起止拍", "原始拍", "纯等页", "净拍",
+                   "MXM 原始 / 净", "VXM 原始 / 净"], rows))
+        add("两个选区使用整层流水的实际拍号。QKV → O 从最后一次 QKV 计算结束到首次 O 计算开始，"
+            "W1 ↔ W2 从首次 W2 计算开始到最后一次 W1 计算结束。"
+            "保留区间内的等待，未包含其他阶段的输入装载。"
+            "如果本地阅读器忽略链接片段，在 Viewer 的区间下拉菜单选择同名条目。"
+            "可用[逐拍核对结果](focus.json)对照。")
     add("## 逐项归因")
     def part(old, new, k):
         return data[old][k] - data[new][k]
