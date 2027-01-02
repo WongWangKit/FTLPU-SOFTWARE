@@ -93,7 +93,7 @@ llvm::json::Array pipelinePanelQueries(const std::set<I> &pairedCaptures) {
     for(Op p=start->getPrevNode();p;p=p->getPrevNode()) {
       if(p->hasAttr("end"))bound=std::max(bound,integer(p,"end")+guard);
       if(!p->hasAttr("cycle"))continue;
-      auto region=describePhysicalRegion({p},false,true,false,true);
+      auto region=describePhysicalRegion({p},false,true,false,/*exactRows=*/false,/*directToVxm=*/false,/*fixedPanel=*/true);
       if(!region.fenceReason.empty())return s.cursor;
       bound=std::max(bound,region.end+guard);
     }
@@ -115,7 +115,7 @@ llvm::json::Array pipelinePanelQueries(const std::set<I> &pairedCaptures) {
            integer(op,"result_stream")>=56;
   };
   auto fixed=[&](ResourceCalendar &calendar,llvm::ArrayRef<Op> ops,I &release,I quantum=0) {
-    auto a=describePhysicalRegion(ops,false,true,false,true,-1,quantum);
+    auto a=describePhysicalRegion(ops,false,true,false,/*exactRows=*/false,/*directToVxm=*/false,/*fixedPanel=*/true,-1,quantum);
     if(!a.fenceReason.empty() || a.empty())return false;
     a.closed=true;
     release=std::max(release,a.end);
@@ -144,7 +144,7 @@ llvm::json::Array pipelinePanelQueries(const std::set<I> &pairedCaptures) {
   auto place=[&](ResourceCalendar &calendar,std::vector<Packet> &packets,I floor,I quantum=0) {
     I previous=std::numeric_limits<I>::min();
     for(auto &p:packets) {
-      auto a=describePhysicalRegion(p.ops,false,true,false,true,-1,quantum);
+      auto a=describePhysicalRegion(p.ops,false,true,false,/*exactRows=*/false,/*directToVxm=*/false,/*fixedPanel=*/true,-1,quantum);
       if(!a.fenceReason.empty() || a.empty())return false;
       a.closed=true;
       p.delta=calendar.place(a,std::max(floor,a.first+previous),p.limit);
@@ -304,7 +304,7 @@ llvm::json::Array pipelinePanelQueries(const std::set<I> &pairedCaptures) {
         for(const auto &a:n.inputs)
           for(Key p:a.refs.producers())if(p.first>=first)return;
       }
-      auto region=describePhysicalRegion(w.ops,false,true,false,true,I(waves.size()%2));
+      auto region=describePhysicalRegion(w.ops,false,true,false,/*exactRows=*/false,/*directToVxm=*/false,/*fixedPanel=*/true,I(waves.size()%2));
       if(!region.fenceReason.empty() || region.empty())return;
       region.closed=true;
       std::string reason;
