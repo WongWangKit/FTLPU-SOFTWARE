@@ -109,3 +109,26 @@ python3 -B "$S/compiler/tests/resident_fifo_reduction_trace_test.py" actual 1536
 ```
 
 计时和窗口以整层为准。独立用例只验证路由和数值。1536 列的 5 个词必须全部直连。旧版重放和其他宽度保留原路径。错误端口、漏字节、地址和相位错误均在读取实际 ICU 后用内存副本施加，不修改原始证据。
+
+## 独立复核方案 151 的换页限制
+
+保留方案 151 原版模拟器和运行时镜像。使用新增了 `--explain` 的 `nvx2_overlap_test` 单独读取未链接计算镜像。相同源代码下，不带该选项的输出须逐行匹配原来的 `*-nvx2.csv`。附加模式用运行时自己的日历验证接口，逐条反查在给定停点之前哪些端口可以提前使用。所有测试均在实际运行之外完成。
+
+```bash
+# S 为包含诊断扩展的 SOFTWARE，R 为单独的加速版构建，在第 151 版启动目录中执行。
+# 在加速版构建的独立副本中，仅重编这个软件测试目标。
+cp "$S/runtime/tests/runtime/nvx2_overlap_test.cpp" "$R/rt/runtime/tests/runtime/"
+cmake --build "$R/b" --target nvx2_overlap_test --parallel 1
+"$R/b/runtime/nvx2_overlap_test"
+for stage in attention ffn; do
+  "$R/b/runtime/nvx2_overlap_test" --explain "$stage/task0.ftlpu" > "$stage-limits.csv"
+done
+```
+
+下例中的 `$r` 包含 151 的 `run1`、`receivers.csv`、`pages.csv` 和原始的两份 `*-nvx2.csv`。`$P` 指这一版的正式编译产物。将新生成的两份 `*-limits.csv` 放到 `$limits`。
+
+```powershell
+python -B "$report/page_ports.py" $r $P $limits "$limits/page-limits-151"
+```
+
+校验脚本复查同一物理页、队列和流，按实际执行 PC 重建 320 行的读写时间并定位对应 QK 头。报告中 `advance_without_mem` 假定 MEM 端口可立即使用，同时保持先前页面的释放、该段 DMA 的实际起点和原有整组 SR 的准入时刻。`advance_one_route` 仅检查第一条可用路由和原 MEM 端口，不能用作八路传输的发令时间。二者都是诊断量。
