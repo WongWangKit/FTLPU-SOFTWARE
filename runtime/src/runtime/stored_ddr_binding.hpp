@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dense_planar_words.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 #include <array>
@@ -28,6 +29,15 @@ void visit_ddr_binding_words(const BinaryBinding& binding, const ExecutableHardw
     if (binding.byte_size > std::numeric_limits<std::uint32_t>::max() ||
         logical_offset > std::numeric_limits<std::uint32_t>::max() - binding.byte_size)
         throw std::invalid_argument("DDR binding labels exceed uint32 range");
+    if (detail::visit_dense_planar_words(binding, hardware,
+        [&](auto word, auto offset, auto live, auto bytes, auto) {
+            std::array<std::uint32_t,width> lanes{};
+            for (std::size_t lane = 0; lane < live; ++lane)
+                lanes[lane] = static_cast<std::uint32_t>(
+                    logical_offset + offset + lane * bytes + 1);
+            visit(word, lanes);
+        }))
+        return;
     std::vector<std::uint8_t> labels(binding.byte_size);
     std::array<PackedWeightImage,4> packed;
     for (unsigned part = 0; part < packed.size(); ++part) {
@@ -123,13 +133,20 @@ inline DdrInputSegments resolve_ddr_input(const StoredDdrBinding& source, const 
     }
     DdrInputSegments result;
     visit_ddr_binding_words(target, hardware, offset, [&](auto word, Labels lanes) {
-        if (firstColumn) {
+        if (firstColumn && (srcPitch != dstPitch || start || valid != dstPitch)) {
+            // Ordinary planar words occupy a single row. Keep the general
+            // mapping for layouts with a new logical row inside a word.
+            std::uint64_t from = 0, to = start + 1;
             for (auto& label : lanes) {
                 if (!label) continue;
-                const auto local = label - 1;
-                const auto col = local % dstPitch;
-                label = col < valid ? static_cast<std::uint32_t>(
-                    (local / dstPitch) * srcPitch + start + col + 1) : 0;
+                const std::uint64_t local = label - 1;
+                if (local - from >= dstPitch) {
+                    const auto row = local / dstPitch;
+                    from = row * dstPitch;
+                    to = row * srcPitch + start + 1;
+                }
+                const auto col = local - from;
+                label = col < valid ? static_cast<std::uint32_t>(to + col) : 0;
             }
         }
         const auto match = addresses.find(lanes);

@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ftlpu::software::runtime {
 
@@ -49,6 +50,24 @@ inline void validate_common_page_storage(const BinaryProgram& program,
             std::optional<std::uint32_t> input_binding;
             std::vector<std::int64_t> written_rows;
         };
+        // Index facts, never admission decisions. Multiple references to
+        // one binding are legal. Reject conflicting bindings only when the
+        // same PC actually overlaps this page after this stop, in PC order.
+        struct Input {
+            std::optional<std::uint32_t> binding;
+            bool ambiguous{};
+        };
+        std::vector<Input> inputs(queue.commands.size());
+        for (const auto& relocation : program.address_relocations) {
+            if (relocation.transport_queue || relocation.write_port ||
+                relocation.queue_kind != QueueKind::Mem || relocation.queue_index != queue.index ||
+                relocation.binding_access != BindingAccess::Input ||
+                relocation.command_index >= inputs.size()) continue;
+            auto& input = inputs[relocation.command_index];
+            if (input.binding && *input.binding != relocation.binding_index)
+                input.ambiguous = true;
+            input.binding = relocation.binding_index;
+        }
         std::vector<Access> accesses;
         std::uint64_t cursor = 0;
         bool sawMacro = false, sawNative = false;
@@ -123,22 +142,11 @@ inline void validate_common_page_storage(const BinaryProgram& program,
             if (low < 0 || high >= program.hardware.sram_depth_rows)
                 throw std::invalid_argument("common storage proof MEM address wraps SRAM");
             if (last < stop || high < rowBegin || static_cast<std::uint64_t>(low) >= rowEnd) continue;
-            const bool incomingWeightRead = std::ranges::any_of(program.address_relocations,
-                [&](const auto& relocation) {
-                    return !relocation.transport_queue && !relocation.write_port
-                        && relocation.queue_kind == QueueKind::Mem && relocation.queue_index == queue.index
-                        && relocation.command_index == pc && relocation.binding_access == BindingAccess::Input
-                        && std::ranges::find(weightBindings, relocation.binding_index) != weightBindings.end();
-                });
-            std::optional<std::uint32_t> inputBinding;
-            for (const auto& relocation : program.address_relocations)
-                if (!relocation.transport_queue && !relocation.write_port
-                    && relocation.queue_kind == QueueKind::Mem && relocation.queue_index == queue.index
-                    && relocation.command_index == pc && relocation.binding_access == BindingAccess::Input) {
-                    if (inputBinding && *inputBinding != relocation.binding_index)
-                        throw std::invalid_argument("common storage proof has ambiguous input relocation");
-                    inputBinding = relocation.binding_index;
-                }
+            if (inputs[pc].ambiguous)
+                throw std::invalid_argument("common storage proof has ambiguous input relocation");
+            const auto& inputBinding = inputs[pc].binding;
+            const bool incomingWeightRead = inputBinding &&
+                std::ranges::find(weightBindings, *inputBinding) != weightBindings.end();
             accesses.push_back({low, high, first, last, instruction.opcode == MemOpcode::Write,
                 dense, incomingWeightRead, inputBinding, {}});
             // Sparse writes can jointly replace a page (e.g. the two halves
@@ -156,6 +164,14 @@ inline void validate_common_page_storage(const BinaryProgram& program,
                     }
             }
         }
+        // The input set is immutable for this proof. Reuse storage across
+        // reads, but never reuse an admission result: both the required rows
+        // and the first/last possible issue change from one PC to the next.
+        std::vector<const CommonPageLoadRange*> queueLoads;
+        for (const auto& load : pageLoads)
+            if (load.queue == memQueue) queueLoads.push_back(&load);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> segments;
+        std::vector<bool> written;
         for (const auto& access : accesses) {
             if (access.write) {
                 if (access.first < weightRelease)
@@ -173,41 +189,42 @@ inline void validate_common_page_storage(const BinaryProgram& program,
                     && write.last < access.first
                     && access.first - write.last >= program.hardware.tile_rows;
             });
+            if (replacement != accesses.end()) continue;
             // A later linked page-in can also replace released storage. Its
             // exact packed segments and its own common barrier guarantee SRAM
             // commit before the reader; DDR completion alone never qualifies.
-            bool replacedByPage = false;
-            if (access.input_binding) {
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
-                for (const auto& load : pageLoads)
-                    if (load.queue == memQueue && load.binding_index == *access.input_binding
-                        && load.launch >= weightRelease && load.stop <= access.first
-                        && load.ready <= access.first && load.release > access.last)
-                        covered.emplace_back(load.row_begin,
-                            static_cast<std::uint64_t>(load.row_begin) + load.row_count);
-                std::ranges::sort(covered);
+            if (access.input_binding && !queueLoads.empty()) {
+                segments.clear();
+                for (const auto* load : queueLoads) {
+                    if (load->binding_index != *access.input_binding
+                        || load->launch < weightRelease || load->stop > access.first
+                        || load->ready > access.first || load->release <= access.last)
+                        continue;
+                    segments.emplace_back(load->row_begin,
+                        static_cast<std::uint64_t>(load->row_begin) + load->row_count);
+                }
+                if (segments.size() > 1) std::ranges::sort(segments);
                 auto next = static_cast<std::uint64_t>(low);
-                for (const auto& [begin, end] : covered) {
+                for (const auto& [begin, end] : segments) {
                     if (begin > next) break;
                     next = std::max(next, end);
                 }
-                replacedByPage = next > static_cast<std::uint64_t>(high);
+                if (next > static_cast<std::uint64_t>(high)) continue;
             }
-            bool replacedByWrites = false;
-            if (replacement == accesses.end() && !replacedByPage) {
-                std::vector<bool> covered(static_cast<std::size_t>(high-low+1),false);
-                for(const auto& write:accesses) {
-                    if(!write.write || write.first<weightRelease || write.last>=access.first
-                        || access.first-write.last<program.hardware.tile_rows)continue;
-                    if(write.dense) {
-                        for(auto row=std::max(low,write.low);row<=std::min(high,write.high);++row)
-                            covered[static_cast<std::size_t>(row-low)]=true;
-                    } else for(auto row:write.written_rows)
-                        if(row>=low && row<=high)covered[static_cast<std::size_t>(row-low)]=true;
+            written.assign(static_cast<std::size_t>(high - low + 1), false);
+            for (const auto& write : accesses) {
+                if (!write.write || write.first < weightRelease || write.last >= access.first
+                    || access.first - write.last < program.hardware.tile_rows) continue;
+                if (write.dense) {
+                    for (auto row = std::max(low, write.low); row <= std::min(high, write.high); ++row)
+                        written[static_cast<std::size_t>(row - low)] = true;
+                } else {
+                    for (auto row : write.written_rows)
+                        if (row >= low && row <= high)
+                            written[static_cast<std::size_t>(row - low)] = true;
                 }
-                replacedByWrites=std::ranges::all_of(covered,[](bool v){return v;});
             }
-            if (replacement == accesses.end() && !replacedByPage && !replacedByWrites)
+            if (!std::ranges::all_of(written, [](bool v) { return v; }))
                 throw std::invalid_argument("unsafe common stop: page write may overwrite SRAM needed by a future computation read: queue="
                     + std::to_string(memQueue) + " stop=" + std::to_string(stop)
                     + " read=" + std::to_string(access.first) + " rows=" + std::to_string(low) + ".." + std::to_string(high));

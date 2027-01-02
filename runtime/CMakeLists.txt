@@ -21,6 +21,8 @@ add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
     "${FTLPU_CMODEL_DIR}/src/system/stream_topology_builder.cpp")
+find_package(Threads REQUIRED)
+target_link_libraries(ftlpu_cmodel_static PUBLIC Threads::Threads)
 
 add_executable(gdn_vector32_solve_system_test tests/runtime/gdn_vector32_solve_system_test.cpp)
 add_executable(gdn_native_chunkwise_test tests/runtime/gdn_native_chunkwise_test.cpp)
@@ -679,6 +681,7 @@ add_executable(resident_stage_pair_runner tests/runtime/resident_stage_pair_runn
 target_link_libraries(resident_stage_pair_runner PRIVATE ftlpu_software)
 add_executable(planar_ddr_link_test tests/runtime/planar_ddr_link_test.cpp)
 target_link_libraries(planar_ddr_link_test PRIVATE ftlpu_software)
+add_test(NAME planar_ddr_word_order COMMAND planar_ddr_link_test --word-order)
 add_executable(model_session_row_table_test tests/runtime/model_session_row_table_test.cpp)
 target_link_libraries(model_session_row_table_test PRIVATE ftlpu_software)
 add_test(NAME model_session_row_table_test COMMAND model_session_row_table_test)
