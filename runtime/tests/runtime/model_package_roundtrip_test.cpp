@@ -23,7 +23,9 @@ try {
     using namespace ftlpu::software::runtime;
     BinaryProgram program;
     program.max_cycle = 17;
-    program.memory_floors.push_back({0, 3, 6144});
+    constexpr auto depth = ftlpu::hw::kSramDepthRows;
+    constexpr auto floor = depth * 3 / 4;
+    program.memory_floors.push_back({0, 3, floor});
     BinaryBinding input;
     input.element_type = BindingElementType::F16;
     input.layout = BindingLayout::Fp16PairPlanar;
@@ -48,7 +50,7 @@ try {
     rope.element_type = BindingElementType::F16;
     rope.layout = BindingLayout::Fp16RopeTable;
     rope.byte_size = 128 * 32 * 2 * sizeof(std::uint16_t);
-    rope.base_row = 7000;
+    rope.base_row = depth - 128;
     rope.instruction_count = 128;
     rope.address_stride = 1;
     rope.shape = {128, 32, 2};
@@ -67,7 +69,7 @@ try {
     key_cache.element_type = BindingElementType::F16;
     key_cache.layout = BindingLayout::Fp16MxmDistributed16;
     key_cache.byte_size = 2048 * 3 * 64 * sizeof(std::uint16_t);
-    key_cache.base_row = 6000;
+    key_cache.base_row = depth - 1536;
     key_cache.instruction_count = 1536;
     key_cache.address_stride = 1;
     key_cache.shape = {2048, 3, 64};
@@ -106,8 +108,8 @@ try {
         "model.embed_tokens.weight", BindingElementType::F16, {2, 2},
         {0, 0, 0, 0, 0, 0, 0, 0}});
     package.tensors.push_back(ModelTensor {
-        "layers.0.page.packed", BindingElementType::I8, {32},
-        std::vector<std::uint8_t>(32, 0x5a),
+        "layers.0.page.packed", BindingElementType::I8, {ftlpu::hw::kPhysicalVectorBytes},
+        std::vector<std::uint8_t>(ftlpu::hw::kPhysicalVectorBytes, 0x5a),
         ModelTensorEncoding::TargetPackedSramVectors});
     package.values = {
         ModelValue {"token_ids", BindingElementType::I32, {2}, true, false},
@@ -157,7 +159,7 @@ try {
             && decoded.executables[0].program.max_cycle == 17
             && decoded.executables[0].program.memory_floors.size() == 1
             && decoded.executables[0].program.memory_floors[0]
-                   .first_free_row == 6144
+                   .first_free_row == floor
             && decoded.executables[0].program.bindings.size() == 5
             && decoded.executables[0].program.timelines.size() == 1
             && decoded.executables[0].program.timelines[0].name
@@ -172,7 +174,7 @@ try {
             && lazy.executables[0].program.timelines.size() == 1
             && lazy.executables[0].program.memory_floors.size() == 1
             && lazy.executables[0].program.memory_floors[0]
-                   .first_free_row == 6144
+                   .first_free_row == floor
             && lazy.executables[0].program.timelines[0].end_cycle == 17
             && !lazy.executables[0].serialized_program.empty(),
         "lazy executable timeline metadata was not preserved");

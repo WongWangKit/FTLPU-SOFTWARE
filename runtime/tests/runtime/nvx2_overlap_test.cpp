@@ -14,6 +14,9 @@
 #include <iostream>
 #include <limits>
 #include <set>
+#include <span>
+#include <utility>
+#include <vector>
 #include <stdexcept>
 #include <string_view>
 
@@ -194,6 +197,60 @@ void test_terminal_ports()
             "interior column treated as a terminal use");
 }
 
+// Isolate one constraint at a time in the immutable calendar. A validation
+// without MEM destinations is a lower bound, never a transport certificate.
+struct LeaseLimits {
+    std::uint32_t firstRoute;
+    std::uint32_t routeSet;
+    std::uint32_t portsWithFirstRoute;
+};
+
+LeaseLimits lease_limits(const CommonOverlapCalendar& calendar, std::uint32_t cut,
+                         std::uint32_t epoch, std::size_t streamCount,
+                         std::span<const std::size_t> queues,
+                         const CommonOverlapCalendar::Selection& selected)
+{
+    using Entry = std::pair<std::uint32_t, std::uint16_t>;
+    const auto firstUse = [&](std::span<const std::size_t> ports, std::uint16_t stream) {
+        const std::array<std::uint16_t, 1> one{stream};
+        auto available = [&](std::uint32_t at) {
+            try {
+                calendar.validate(at, cut, ports, one);
+                return true;
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+        };
+        require(available(cut), "calendar probe has no legal upper endpoint");
+        auto lo = epoch, hi = cut;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (available(mid)) hi = mid;
+            else lo = mid + 1;
+        }
+        require(available(lo) && (lo == epoch || !available(lo - 1)),
+                "calendar release boundary is not exact");
+        return lo;
+    };
+    require(epoch <= cut && streamCount <= std::numeric_limits<std::uint16_t>::max(),
+            "bad release probe domain");
+    std::vector<Entry> releases;
+    for (std::uint16_t stream = 0; stream < streamCount; ++stream) {
+        const std::array<std::uint16_t, 1> one{stream};
+        try {
+            calendar.validate(cut, cut, {}, one);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        releases.emplace_back(firstUse({}, stream), stream);
+    }
+    const auto width = selected.streams.size();
+    require(width && releases.size() >= width, "fewer usable routes than selected");
+    std::ranges::sort(releases);
+    return {releases.front().first, releases[width - 1].first,
+            firstUse(queues, releases.front().second)};
+}
+
 void test_mem_lease()
 {
     // Real repeated raw MEM instructions on two physical queues. A free
@@ -220,6 +277,10 @@ void test_mem_lease()
         constexpr unsigned last_read = 1024 + 2 * 8;
         require(delayed.launch == last_read + p.hardware.tile_rows &&
                 available.launch == first + 1, "MEM bank or final repeated read lost");
+        const auto limits = lease_limits(calendar, stop, first + 1,
+                                         p.hardware.streams_per_direction, same, delayed);
+        require(limits.firstRoute == first + 1 && limits.routeSet == first + 1 &&
+                limits.portsWithFirstRoute == delayed.launch, "MEM tail attributed to SR");
         calendar.validate(delayed.launch, stop, same, delayed.streams);
         rejects([&] { calendar.validate(delayed.launch - 1, stop, same, delayed.streams); },
                 "loader ignored last-SL MEM drain");
@@ -641,6 +702,10 @@ void test_full_width_frozen_lease()
     require(prior.launch == 0, "later full-width reduction blocked an earlier page");
     auto lease = calendar.select(stop, 0, port);
     require(lease.launch == release && !lease.streams.empty(), "wrong full-width NVX2 release");
+    const auto bounds = lease_limits(calendar, stop, first + 1,
+                                     p.hardware.streams_per_direction, port, lease);
+    require(bounds.firstRoute == release && bounds.routeSet == release &&
+            bounds.portsWithFirstRoute == release, "full-width route release not reproduced");
     calendar.validate(lease.launch, stop, port, lease.streams);
     rejects([&] { calendar.validate(lease.launch - 1, stop, port, lease.streams); },
             "full-width frame lost the final propagation guard");
@@ -653,7 +718,7 @@ void test_full_width_frozen_lease()
 // Probe an unlinked paged image without creating a chip, running a session,
 // reading the weights or estimating a DDR completion time. The queue set
 // comes from the same resolved regions as the runtime prefetch planner.
-void inspect_page_leases(const std::filesystem::path& path)
+void inspect_page_leases(const std::filesystem::path& path, bool explain = false)
 {
     const auto p = read_binary_program(path);
     require(p.common_barrier_protocol && p.transport_overlap_protocol &&
@@ -665,7 +730,9 @@ void inspect_page_leases(const std::filesystem::path& path)
     std::set<std::size_t> seen;
     std::size_t failedSelections = 0;
     std::cout << "plan,use,binding,page,bank,rows,queues,previous_release,mem_floor,"
-                 "epoch_floor,launch,stop,available,ready,release,lanes,streams\n";
+                 "epoch_floor,launch,stop,available,ready,release,lanes,streams";
+    if (explain) std::cout << ",first_route,route_set,ports_with_first_route";
+    std::cout << '\n';
     for (std::size_t i = 0; i < plans.size(); ++i) {
         const auto& plan = plans[i];
         require(!plan.pre_execution && plan.runtime_prefetch && !plan.use_indices.empty(),
@@ -715,6 +782,16 @@ void inspect_page_leases(const std::filesystem::path& path)
             continue;
         }
         calendar.validate(lease.launch, cut, queues, lease.streams);
+        LeaseLimits bounds{};
+        if (explain) {
+            const auto epoch = floors.empty() ? 0 : floors.at(cut);
+            require(epoch <= cut, "epoch after stop");
+            bounds = lease_limits(calendar, cut, static_cast<std::uint32_t>(epoch),
+                                  p.hardware.streams_per_direction, queues, lease);
+            const auto combined = std::max<std::uint64_t>(
+                {earliest, bounds.routeSet, bounds.portsWithFirstRoute});
+            require(combined == lease.launch, "route and MEM bounds disagree with selection");
+        }
         if (lease.launch > earliest)
             rejects([&] { calendar.validate(lease.launch - 1, cut, queues, lease.streams); },
                     "calendar accepted an earlier use of the selected ports");
@@ -736,6 +813,9 @@ void inspect_page_leases(const std::filesystem::path& path)
                       << ',' << use.ready_cycle << ',' << use.release_cycle << ',' << lease.streams.size() << ',';
             for (std::size_t k = 0; k < lease.streams.size(); ++k)
                 std::cout << (k ? "|" : "") << lease.streams[k];
+            if (explain)
+                std::cout << ',' << bounds.firstRoute << ',' << bounds.routeSet << ','
+                          << bounds.portsWithFirstRoute;
             std::cout << '\n';
         }
     }
@@ -752,7 +832,11 @@ int main(int argc, char** argv) try {
         inspect_page_leases(argv[1]);
         return 0;
     }
-    require(argc == 1, "usage: nvx2_overlap_test [task0.ftlpu]");
+    if (argc == 3 && std::string_view(argv[1]) == "--explain") {
+        inspect_page_leases(argv[2], true);
+        return 0;
+    }
+    require(argc == 1, "usage: nvx2_overlap_test [[--explain] task0.ftlpu]");
     test_epochs();
     test_fp32_lease();
     test_tail();

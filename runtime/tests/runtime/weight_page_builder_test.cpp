@@ -5,17 +5,15 @@
 #include "ftlpu/core/bf16.hpp"
 
 #include <algorithm>
-#include <cstdint>
-#include <algorithm>
 #include <array>
 #include <cmath>
-#include <sstream>
-#include <set>
-#include <utility>
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -560,18 +558,26 @@ void test_planar_transport(bool includeKernel = true)
     }
 }
 
+// Retain the original 64 x 128 attention fixture on LPU32. Wider MXMs
+// use the native striped Q/K layout and whole 128-channel rotary heads.
+constexpr std::size_t wordBytes = ftlpu::hw::kPhysicalVectorBytes;
+constexpr std::size_t lanesPerTile = ftlpu::hw::kLanesPerTile;
+constexpr std::size_t weightRows = std::lcm(64ul, 2 * wordBytes);
+constexpr std::size_t weightColumns = std::lcm(128ul, 4 * wordBytes);
+
 BinaryBinding make_weight(std::uint16_t bank)
 {
     BinaryBinding binding;
     binding.index = 1;
     binding.access = BindingAccess::Input;
     binding.element_type = BindingElementType::I8;
-    binding.layout = BindingLayout::W8A16AttentionWeightStriped;
-    binding.byte_size = 64 * 128;
+    binding.layout = wordBytes == 32 ? BindingLayout::W8A16AttentionWeightStriped
+                                    : BindingLayout::W8A16MxmWeightStriped;
+    binding.byte_size = weightRows * weightColumns;
     binding.base_row = 32;
-    binding.instruction_count = 128;
+    binding.instruction_count = std::max<std::size_t>(128, binding.byte_size / (16 * wordBytes));
     binding.address_stride = 1;
-    binding.shape = {64, 128};
+    binding.shape = {weightRows, weightColumns};
     binding.slices = {0, 4, 8, 12, 16, 20, 24, 28};
     binding.role = "weight";
     binding.name = "query.weight";
@@ -589,11 +595,15 @@ BinaryProgram make_program(std::uint16_t bank)
 
 std::vector<std::uint8_t> logical_weight()
 {
-    std::vector<std::uint8_t> result(64 * 128);
+    std::vector<std::uint8_t> result(weightRows * weightColumns);
     for (std::size_t index = 0; index < result.size(); ++index)
         result[index] = static_cast<std::uint8_t>(index * 17 + 3);
     return result;
 }
+
+constexpr std::size_t cacheTokens = ((256 + wordBytes - 1) / wordBytes) * wordBytes;
+constexpr std::size_t cacheWidth = std::clamp<std::size_t>(128, 2 * wordBytes, 4 * wordBytes);
+constexpr std::size_t cacheBytes = cacheTokens * 2 * cacheWidth * 2;
 
 BinaryBinding make_kv_cache(BindingLayout layout, std::uint32_t index,
     std::string name, std::vector<std::uint16_t> slices,
@@ -604,11 +614,11 @@ BinaryBinding make_kv_cache(BindingLayout layout, std::uint32_t index,
     binding.access = BindingAccess::Internal;
     binding.element_type = BindingElementType::BF16;
     binding.layout = layout;
-    binding.byte_size = 256 * 2 * 128 * 2;
+    binding.byte_size = cacheBytes;
     binding.base_row = base_row;
     binding.instruction_count = instruction_count;
     binding.address_stride = 1;
-    binding.shape = {256, 2, 128};
+    binding.shape = {cacheTokens, 2, cacheWidth};
     binding.slices = std::move(slices);
     binding.role = layout == BindingLayout::Fp16HeadPlanar
         ? "state.kv.key" : "state.kv.value";
@@ -620,19 +630,21 @@ BinaryBinding make_kv_cache(BindingLayout layout, std::uint32_t index,
 
 void test_kv_cache_roundtrip()
 {
-    std::vector<std::uint8_t> logical(256 * 2 * 128 * 2);
+    std::vector<std::uint8_t> logical(cacheBytes);
     for (std::size_t index = 0; index < logical.size(); ++index)
         logical[index] = static_cast<std::uint8_t>(
             (index * 29 + index / 257 + 11) & 0xff);
 
     std::vector<std::uint16_t> value_slices;
-    for (std::uint16_t slice = 0; slice < 16; ++slice)
+    for (std::uint16_t slice = 0; slice < 2 * lanesPerTile; ++slice)
         value_slices.push_back(slice);
     const std::vector<BinaryBinding> bindings = {
         make_kv_cache(BindingLayout::Fp16HeadPlanar, 65536,
-            "attention.key_cache", {16, 17, 18, 19}, 512, 1024),
+            "attention.key_cache", {16, 17, 18, 19}, 512,
+            cacheTokens * cacheWidth / wordBytes),
         make_kv_cache(BindingLayout::Fp16ValueX16, 65537,
-            "attention.value_cache", std::move(value_slices), 1024, 256),
+            "attention.value_cache", std::move(value_slices), 1024,
+            2 * cacheTokens * cacheWidth / (wordBytes * lanesPerTile)),
     };
     for (const BinaryBinding& binding : bindings) {
         const PackedWeightImage packed = pack_binding_image(
@@ -822,21 +834,32 @@ void test_distributed_activation_target_width()
     activation.access = BindingAccess::Input;
     activation.element_type = BindingElementType::BF16;
     activation.layout = layout;
-    activation.shape = {tokens, 64};
-    activation.byte_size = tokens * 128;
+    activation.shape = {tokens, 2 * wordBytes};
+    activation.byte_size = tokens * 4 * wordBytes;
     activation.base_row = 4;
     activation.instruction_count = tokens * 2;
-    activation.address_stride = 1;
+    const bool planar = layout == BindingLayout::Fp16MxmActivationPlanar;
+    activation.address_stride = planar && tokens == 64 ? 2 : 1;
     activation.bank = 0;
-    activation.hemisphere_mask = 3;
+    activation.hemisphere_mask = planar && tokens == 32 ? 2 : 3;
     for (std::uint16_t slice = 0;
-         slice < (layout == BindingLayout::Fp16MxmActivationPlanar ? 4 : 16); ++slice)
+         slice < (planar ? 4 : 16); ++slice)
         activation.slices.push_back(slice);
     program.bindings.push_back(activation);
     std::vector<std::uint8_t> logical(activation.byte_size);
     for (std::size_t index = 0; index < logical.size(); ++index)
-        logical[index] = static_cast<std::uint8_t>(index * 17 + 13);
+        logical[index] = static_cast<std::uint8_t>(index * 17 + index / 257 + 13);
 
+    if (!planar && 2 * lanesPerTile > activation.slices.size()) {
+        bool rejected = false;
+        try {
+            (void)pack_binding_image(activation, logical, program.hardware);
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("two slices per token lane") != std::string::npos;
+        }
+        require(rejected, "distributed16 accepted too few slices for the target");
+        continue;
+    }
     const auto packed = pack_binding_image(activation, logical, program.hardware);
     require(unpack_binding_image(activation, packed, program.hardware) == logical,
         "distributed activation did not round-trip at target physical width");
@@ -844,6 +867,9 @@ void test_distributed_activation_target_width()
     CModelRuntime runtime(*system);
     runtime.load(program);
     runtime.upload_input(activation.index, logical);
+    if (planar)
+        require(runtime.download_binding(activation) == logical,
+            "MXM activation diagnostic readback lost a word, stride or hemisphere");
     for (const auto& segment : packed.segments)
         for (std::size_t row = 0; row < segment.vector_count; ++row)
             for (std::size_t lane = 0;
@@ -1137,14 +1163,18 @@ void test_dense_split_down_page()
     binding.role = "weight";
     binding.byte_size = 8960 * 512;
     binding.address_stride = 1;
-    binding.slices = {20, 21, 22, 23, 24, 25, 26, 27};
+    // Two groups of sixteen physical slices. Keep all addresses in profile.
+    require(hardware.slices_per_hemisphere >= 32, "dense Down needs 32 slices");
+    const auto firstSlice = hardware.slices_per_hemisphere - 32;
+    for (std::uint16_t i = 0; i < 8; ++i)
+        binding.slices.push_back(firstSlice + i);
     binding.paged_weight = true;
     binding.page_count = 2;
     binding.page_rows = 2048;
     binding.page_granularity = 512;
     binding.page_items_per_slice_group = 128;
     binding.page_bank_count = 2;
-    for (std::uint16_t slice = 20; slice < 52; ++slice)
+    for (std::uint16_t slice = firstSlice; slice < hardware.slices_per_hemisphere; ++slice)
         binding.page_storage_slices.push_back(slice);
     binding.page_banks = {0, 1};
     binding.page_slice_group_bases = {0, 0};
@@ -1328,14 +1358,16 @@ try {
         table.layout = BindingLayout::Fp16RopeTable;
         table.role = "constant";
         table.initializer = BindingInitializer::RopeTable;
-        table.shape = {32, 64, 2};
-        table.byte_size = 32 * 64 * 2 * 2;
+        // Keep at least 48 rotating pairs and an unchanged tail on narrow targets.
+        constexpr auto dims = std::lcm(64ul, 2 * wordBytes);
+        table.shape = {32, dims, 2};
+        table.byte_size = 32 * dims * 2 * 2;
         table.slices = {0, 1, 2, 3};
         table.address_stride = 1;
-        table.instruction_count = 64;
+        table.instruction_count = 32 * (dims / wordBytes);
         table.hemisphere_mask = 3;
         table.rope_theta = 10000.0f;
-        table.rope_head_dim = 128;
+        table.rope_head_dim = 2 * dims;
         table.rope_rotary_dim = 96;
         table.rope_attention_factor = 1.19f;
         for (int d = 0; d < 48; ++d)
@@ -1358,7 +1390,7 @@ try {
         auto system = std::make_unique<ftlpu::TspSliceSystem>();
         CModelRuntime runtime(*system);
         runtime.load(decoded);
-        for (std::size_t d = 0; d < 64; ++d) {
+        for (std::size_t d = 0; d < dims; ++d) {
             const float angle = d < 48 ? 7.0f * table.rope_inverse_frequencies[d] : 0.0f;
             const float factor = d < 48 ? 1.19f : 1.0f;
             const std::uint16_t expected[] = {
@@ -1368,7 +1400,8 @@ try {
                 for (int trig = 0; trig < 2; ++trig)
                     for (int byte = 0; byte < 2; ++byte)
                         require(system->read_mem_sram_lane_byte(static_cast<ftlpu::Hemisphere>(hemisphere),
-                            trig * 2 + byte, 0, (d % 32) / 8, (d / 32) * 32 + 7, d % 8)
+                            trig * 2 + byte, 0, (d % wordBytes) / lanesPerTile,
+                            (d / wordBytes) * 32 + 7, d % lanesPerTile)
                                 == std::uint8_t(expected[trig] >> (byte * 8)),
                             "partial RoPE table has wrong frequency, amplitude or unchanged tail");
         }
@@ -1379,11 +1412,11 @@ try {
         partial.rope_rotary_dim = 96;
         auto source = logical_weight();
         const auto canonical = pack_rope_projection_data(partial, source);
-        for (std::size_t k = 0; k < 64; ++k)
+        for (std::size_t base = 0; base < source.size(); base += 128)
             for (std::size_t n = 0; n < 128; ++n) {
                 const std::size_t expected = n < 48 ? n : n < 64 ? n + 48
                     : n < 112 ? n - 16 : n;
-                require(canonical[k * 128 + n] == source[k * 128 + expected],
+                require(canonical[base + n] == source[base + expected],
                     "partial Q/K packing mixes rotary or unchanged tail features");
             }
         const auto packedPartial = pack_weight_binding(partial, source, ExecutableHardwareConfig{});
@@ -1429,7 +1462,7 @@ try {
     const BinaryBinding binding = make_weight(1);
     const PackedWeightImage packed = pack_weight_binding(
         binding, data, ExecutableHardwareConfig {});
-    require(!packed.data.empty() && packed.data.size() % 32 == 0,
+    require(!packed.data.empty() && packed.data.size() % wordBytes == 0,
         "packed image is not a sequence of SRAM vectors");
     require(packed.segments.size() == 16,
         "attention packing should produce eight slices per hemisphere");
@@ -1442,28 +1475,28 @@ try {
     for (const PackedWeightSegment& segment : packed.segments)
         for (std::uint32_t vector = 0; vector < segment.vector_count;
              ++vector)
-            for (std::uint32_t byte = 0; byte < 32; ++byte) {
+            for (std::uint32_t byte = 0; byte < wordBytes; ++byte) {
                 const std::size_t offset = static_cast<std::size_t>(
-                    segment.byte_offset) + vector * 32 + byte;
+                    segment.byte_offset) + vector * wordBytes + byte;
                 packed_system->initialize_mem_sram_lane_byte(
                     static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                    segment.slice, 1, byte / 8,
-                    segment.base_row + vector, byte % 8,
+                    segment.slice, 1, byte / lanesPerTile,
+                    segment.base_row + vector, byte % lanesPerTile,
                     packed.data[offset]);
                 const auto expected = host_system->read_mem_sram_lane_byte(
                     static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                    segment.slice, 1, byte / 8,
-                    segment.base_row + vector, byte % 8);
+                    segment.slice, 1, byte / lanesPerTile,
+                    segment.base_row + vector, byte % lanesPerTile);
                 const auto actual = packed_system->read_mem_sram_lane_byte(
                     static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                    segment.slice, 1, byte / 8,
-                    segment.base_row + vector, byte % 8);
+                    segment.slice, 1, byte / lanesPerTile,
+                    segment.base_row + vector, byte % lanesPerTile);
                 require(actual == expected,
                     "offline page image differs from CModel host upload");
                 require(host_system->read_mem_sram_lane_byte(
                             static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                            segment.slice, 0, byte / 8,
-                            segment.base_row + vector, byte % 8)
+                            segment.slice, 0, byte / lanesPerTile,
+                            segment.base_row + vector, byte % lanesPerTile)
                         == 0,
                     "bank1 host upload modified bank0");
             }
@@ -1479,7 +1512,7 @@ try {
         const std::string name = "layers." + std::to_string(layer + 4)
             + ".query.weight";
         package.tensors.push_back(ModelTensor {name,
-            BindingElementType::I8, {64, 128}, data,
+            BindingElementType::I8, binding.shape, data,
             ModelTensorEncoding::SymmetricPerTensorI8, -1, 0, {0.01f}});
         package.invocations.push_back(ModelInvocation {
             "layers." + std::to_string(layer + 4), layer, {{1, name}}, {}, {}});

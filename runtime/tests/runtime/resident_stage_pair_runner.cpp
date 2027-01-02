@@ -54,7 +54,7 @@ static void runPackage(ModelSession& session,HandoffContext& handoff,const fs::p
         throw std::invalid_argument("FTLPU_PACKAGE_TRACE must be full or off");
     const bool tracing = !preview && options.path.empty() &&
                          (!setting || std::string_view(setting) == "full");
-    if (tracing || !options.path.empty()) timing.configure(session, *handoff.dma);
+    if (tracing || !options.path.empty()) timing.configure(session, *handoff.dma, handoff.step);
     else session.enable_execution_trace(false);
     session.load(std::move(package),handoff.next_address);
     std::ofstream storeTrace;

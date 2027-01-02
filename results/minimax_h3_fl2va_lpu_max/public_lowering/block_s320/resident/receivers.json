@@ -2,21 +2,21 @@
   "attention": {
     "physical_bytes": 167731200,
     "before_rx": 37168,
-    "after_rx": 167852,
-    "wait": 52782,
+    "after_rx": 168150,
+    "wait": 53063,
     "pages": 64,
-    "source": "0a1ceee914d1265008512945d774699ad218e5bfca3485d70fdfa4f9906f4ed4",
-    "last_ready": 228901,
-    "first_dma": 22558
+    "source": "f240bb7fbd154518973022f513fee24f0e3fce05e4cd8e195f606976ea997565",
+    "last_ready": 228076,
+    "first_dma": 21452
   },
   "ffn": {
     "physical_bytes": 235315200,
     "before_rx": 10669,
-    "after_rx": 236354,
-    "wait": 63096,
+    "after_rx": 236038,
+    "wait": 63272,
     "pages": 105,
-    "source": "e7b9129bb28ce7592466da387a4d27045b4871813d6a859d0e39e1b2157e8e04",
-    "last_ready": 498392,
-    "first_dma": 250753
+    "source": "d3283eea1d6444a9a75a17bc9802b619d4e5d01b4fec51b076dae1252362c44e",
+    "last_ready": 497156,
+    "first_dma": 249341
   }
 }

@@ -1164,20 +1164,21 @@ void CModelRuntime::upload_binding_impl(
     if (binding.layout == BindingLayout::Fp16MxmActivationPlanar
         && is_16bit_float(binding.element_type)
         && binding.slices.size() == 4) {
+        const std::size_t width = hardware_.bytes_per_word;
         for (std::size_t row = 0; row < rows; ++row) {
             for (std::size_t k = 0; k < columns; ++k) {
                 const std::size_t address = static_cast<std::size_t>(binding.base_row)
-                    + (k / 32) * rows + row;
+                    + ((k / width) * rows + row) * row_stride;
                 const std::size_t offset = (row * columns + k) * 2;
                 for_each_binding_hemisphere(binding, [&](Hemisphere hemisphere) {
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[0], address,
-                        k % 32, data[offset]);
+                        k % width, data[offset]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[1], address,
-                        k % 32, data[offset + 1]);
+                        k % width, data[offset + 1]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[2], address,
-                        k % 32, data[offset]);
+                        k % width, data[offset]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[3], address,
-                        k % 32, data[offset + 1]);
+                        k % width, data[offset + 1]);
                 });
             }
         }
@@ -1746,18 +1747,20 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
     if (binding.layout == BindingLayout::Fp16MxmActivationPlanar
         && is_16bit_float(binding.element_type)
         && binding.slices.size() == 4) {
+        const std::size_t width = hardware_.bytes_per_word;
+        const auto hemisphere = single_binding_hemisphere(binding);
         std::vector<std::uint8_t> result(
             static_cast<std::size_t>(binding.byte_size));
         for (std::size_t row = 0; row < rows; ++row) {
             for (std::size_t column = 0; column < columns; ++column) {
                 const std::size_t address =
                     static_cast<std::size_t>(binding.base_row)
-                    + (column / 32) * rows + row;
+                    + ((column / width) * rows + row) * row_stride;
                 const std::size_t offset = (row * columns + column) * 2;
-                result[offset] = read_binding_sram_byte(system_, binding, Hemisphere::East,
-                    binding.slices[0], address, column % 32);
-                result[offset + 1] = read_binding_sram_byte(system_, binding, Hemisphere::East,
-                    binding.slices[1], address, column % 32);
+                result[offset] = read_binding_sram_byte(system_, binding, hemisphere,
+                    binding.slices[0], address, column % width);
+                result[offset + 1] = read_binding_sram_byte(system_, binding, hemisphere,
+                    binding.slices[1], address, column % width);
             }
         }
         return result;
